@@ -331,7 +331,7 @@ impl LLMEngine for OpenEngine {
                 StreamPolicy {
                     defer_stop_until_tokens: false,
                     drop_before_cancelled_chunk: true,
-                    max_message_size: None,
+                    max_message_size: Some(pool.max_message_size()),
                     status: |status| stream_status_to_dynamo("Generate", status),
                 },
             );

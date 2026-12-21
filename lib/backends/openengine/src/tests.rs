@@ -1,11 +1,12 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dynamo_backend_common::{
-    OutputOptions, SamplingOptions, StopConditions,
+    BackendError, ErrorType, OutputOptions, SamplingOptions, StopConditions,
     testing::{mock_context, run_conformance},
 };
 use futures::StreamExt;
@@ -22,6 +23,8 @@ struct Mock {
     model_unavailable_once: Arc<AtomicBool>,
     extra_model: bool,
     generate_error: Option<Status>,
+    generate_request_limit: Option<usize>,
+    first_token_text_bytes: usize,
     abort: Arc<Mutex<Option<pb::AbortRequest>>>,
     telemetry: bool,
 }
@@ -45,13 +48,14 @@ impl pb::inference_server::Inference for Mock {
             Some(pb::generate_request::Input::TokenIds(_))
         ));
         let request_id = request.request_id;
+        let first_token_text_bytes = self.first_token_text_bytes;
         let stream = async_stream::stream! {
             yield Ok(pb::GenerateResponse {
                 request_id: request_id.clone(),
                 event: Some(Event::Token(pb::TokenOutput {
                     output_index: Some(0),
                     tokens: vec![pb::TokenInfo { token_id: 11, ..Default::default() }],
-                    ..Default::default()
+                    text: "x".repeat(first_token_text_bytes),
                 })),
                 usage: None,
             });
@@ -260,9 +264,17 @@ async fn serve(mock: Mock) -> GrpcEndpoint {
     let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = socket.local_addr().unwrap().to_string();
     tokio::spawn(async move {
+        let control = pb::control_server::ControlServer::new(mock.clone());
+        let request_limit = mock.generate_request_limit;
+        let inference = pb::inference_server::InferenceServer::new(mock);
+        let inference = if let Some(limit) = request_limit {
+            inference.max_decoding_message_size(limit)
+        } else {
+            inference
+        };
         Server::builder()
-            .add_service(pb::control_server::ControlServer::new(mock.clone()))
-            .add_service(pb::inference_server::InferenceServer::new(mock))
+            .add_service(control)
+            .add_service(inference)
             .serve_with_incoming(TcpListenerStream::new(socket))
             .await
             .unwrap();
@@ -298,6 +310,47 @@ async fn generate_header_error_uses_stream_mapping() {
         )
     );
     assert!(stream.next().await.is_none());
+    engine.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn generate_distinguishes_oversized_response_from_engine_request_limit() {
+    let endpoint = serve(Mock {
+        generate_request_limit: Some(128),
+        first_token_text_bytes: 4096,
+        ..Default::default()
+    })
+    .await;
+    let transport = GrpcTransportConfig {
+        max_message_size_bytes: NonZeroUsize::new(4096).unwrap(),
+        ..Default::default()
+    };
+    let engine = OpenEngine::new(endpoint, transport);
+    engine.start(0).await.unwrap();
+    for (token_ids, expected, limit) in [
+        (vec![1, 2, 3], BackendError::Unknown, 4096),
+        (vec![u32::MAX; 40], BackendError::InvalidArgument, 128),
+    ] {
+        let request = PreprocessedRequest::builder()
+            .model("mock".to_string())
+            .token_ids(token_ids)
+            .stop_conditions(StopConditions::default())
+            .sampling_options(SamplingOptions::default())
+            .output_options(OutputOptions::default())
+            .build()
+            .unwrap();
+        let ctx = GenerateContext::new(mock_context(), None);
+        let mut stream = engine.generate(request, ctx).await.unwrap();
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(error.error_type(), ErrorType::Backend(expected), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("the limit is: {limit} bytes")),
+            "{error}"
+        );
+        assert!(stream.next().await.is_none());
+    }
     engine.cleanup().await.unwrap();
 }
 
