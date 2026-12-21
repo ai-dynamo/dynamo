@@ -2098,6 +2098,8 @@ fn finalize_workers(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::{InlineLowerTierIndexer, LowerTierContinuation, LowerTierIndexer};
     use crate::prelude::ResidencyOwnerKeyExt;
     use rustc_hash::FxHashMap;
@@ -3443,8 +3445,9 @@ mod tests {
     }
 
     /// A seeded run of stores, removals, resets and queries over a few shared edges, with many
-    /// owners per edge and both domains, as one canonical string per step.
-    fn random_lower_tier_run(seed: u64) -> Vec<String> {
+    /// owners per edge and both domains, as one canonical string per step. `workers` workers
+    /// with `ranks` ranks each store blocks, beside three cache owners.
+    fn random_lower_tier_run(seed: u64, workers: u64, ranks: u64) -> Vec<String> {
         let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let mut next = move |bound: u64| {
             state ^= state << 13;
@@ -3459,11 +3462,17 @@ mod tests {
             )
         };
         let owners = [owner(1), owner(2), owner(3)];
-        let snapshot = ResidencyRoutingSnapshot::new(
+        // The third cache owner projects to a worker that stores no blocks of its own.
+        let projected = [
+            WorkerWithDpRank::new(1, 0),
+            WorkerWithDpRank::new(2, 0),
+            WorkerWithDpRank::new(workers + 1, 0),
+        ];
+        let snapshot = Arc::new(ResidencyRoutingSnapshot::new(
             ResidencyProjection::new([
-                (owners[0], WorkerWithDpRank::new(1, 0)),
-                (owners[1], WorkerWithDpRank::new(2, 0)),
-                (owners[2], WorkerWithDpRank::new(9, 0)),
+                (owners[0], projected[0]),
+                (owners[1], projected[1]),
+                (owners[2], projected[2]),
             ])
             .unwrap(),
             owners[..2].iter().map(|&owner| {
@@ -3477,7 +3486,7 @@ mod tests {
                     None,
                 )
             }),
-        );
+        ));
         // A block's sequence hash follows from its parent and local hash, except for the
         // conflicting stores that `next(16) == 0` makes.
         let child = |parent: u64, local: u64| {
@@ -3517,7 +3526,7 @@ mod tests {
                             &externals,
                         ),
                     });
-                    Some((data, next(11)))
+                    Some((data, next(workers + 3)))
                 }
                 5 | 6 if !held.is_empty() => {
                     let hashes = (0..1 + next(3))
@@ -3527,12 +3536,24 @@ mod tests {
                         KvCacheEventData::Removed(crate::prelude::KvCacheRemoveData {
                             block_hashes: hashes,
                         }),
-                        next(11),
+                        next(workers + 3),
                     ))
                 }
-                7 if next(4) == 0 => Some((KvCacheEventData::Cleared, next(11))),
+                7 if next(4) == 0 => Some((KvCacheEventData::Cleared, next(workers + 3))),
                 8 if next(8) == 0 => {
-                    index.remove_worker(1 + next(8));
+                    let worker = 1 + next(workers);
+                    if ranks > 1 && next(2) == 0 {
+                        let rank = next(ranks) as u32;
+                        index.inline.index.remove_worker_dp_rank(
+                            &mut index.inline.worker_blocks,
+                            worker,
+                            rank,
+                        );
+                        out.push(format!("{step} remove {worker} rank {rank}"));
+                    } else {
+                        index.remove_worker(worker);
+                        out.push(format!("{step} remove {worker}"));
+                    }
                     None
                 }
                 _ => None,
@@ -3540,11 +3561,12 @@ mod tests {
             if let Some((data, who)) = event {
                 let event = crate::prelude::KvCacheEvent {
                     event_id: step,
-                    dp_rank: 0,
+                    dp_rank: if who < workers { next(ranks) as u32 } else { 0 },
                     data,
                 };
-                // Owners 0..8 are workers 1..=8; 8..11 are the cache owners, sent by worker 1.
-                let event = if who < 8 {
+                // `who` below `workers` names worker `1 + who`; the rest name the cache owners,
+                // which worker 1 sends.
+                let event = if who < workers {
                     RouterEvent::with_residency_domain(
                         1 + who,
                         event,
@@ -3556,7 +3578,7 @@ mod tests {
                         1,
                         event,
                         StorageTier::HostPinned,
-                        owners[(who - 8) as usize],
+                        owners[(who - workers) as usize],
                     )
                 };
                 out.push(format!("{step} apply {:?}", index.apply_event(event)));
@@ -3564,12 +3586,14 @@ mod tests {
 
             let query: Vec<u64> = (0..1 + next(8)).map(|_| 1 + next(4)).collect();
             let mut continuations = FxHashMap::default();
-            for worker in 1..=9 {
-                if next(3) != 0 {
-                    continuations.insert(
-                        WorkerWithDpRank::new(worker, 0),
-                        LowerTierContinuation::from_root(0),
-                    );
+            for worker in 1..=workers + 1 {
+                for rank in 0..ranks {
+                    if next(3) != 0 {
+                        continuations.insert(
+                            WorkerWithDpRank::new(worker, rank as u32),
+                            LowerTierContinuation::from_root(0),
+                        );
+                    }
                 }
             }
             let details = index.index().query_match_details_with_options_and_snapshot(
@@ -3612,6 +3636,20 @@ mod tests {
                 .root_workers(LocalBlockHash(query[0]), snapshot.projection());
             roots.sort();
             out.push(format!("{step} roots {roots:?}"));
+
+            let mut blocks: Vec<_> =
+                LowerTierIndexer::worker_block_counts(&index.inline.worker_blocks)
+                    .into_iter()
+                    .collect();
+            blocks.sort();
+            let owner_blocks = index
+                .index()
+                .cache_owner_block_counts(Arc::clone(&snapshot));
+            let owner_blocks: Vec<_> = projected
+                .iter()
+                .map(|&worker| owner_blocks.get(worker))
+                .collect();
+            out.push(format!("{step} blocks {blocks:?} owners {owner_blocks:?}"));
         }
         let mut dump: Vec<String> = index
             .dump_events()
@@ -3634,14 +3672,17 @@ mod tests {
     #[test]
     fn random_lower_tier_runs_match_digest() {
         let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
-        for seed in 1..=32 {
-            for line in random_lower_tier_run(seed) {
+        let runs = (1..=32)
+            .map(|seed| (seed, 8, 1))
+            .chain((33..=40).map(|seed| (seed, 48, 2)));
+        for (seed, workers, ranks) in runs {
+            for line in random_lower_tier_run(seed, workers, ranks) {
                 for byte in line.bytes().chain([b'\n']) {
                     digest = (digest ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
                 }
             }
         }
-        assert_eq!(digest, 0x742834f3683b8c97, "digest {digest:#x}");
+        assert_eq!(digest, 0x3badb43e19c6ca87, "digest {digest:#x}");
     }
 
     /// Times event application and queries on a fleet-sized lower tier: 1,000 workers whose
