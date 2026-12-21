@@ -42,21 +42,25 @@ from __future__ import annotations
 import asyncio
 import importlib
 import logging
+import math
 import os
 import sys
 import tempfile
-from collections.abc import Iterable
-from dataclasses import replace
-from typing import Any
+from dataclasses import dataclass, replace
+from typing import Any, Final
 from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 import numpy as np
 
 from dynamo.common.http import fetch_bytes
 from dynamo.common.http.media_reference import max_media_bytes
 from dynamo.common.http.url_validator import (
+    UrlValidationError,
     UrlValidationPolicy,
+    describe_media_source,
     normalize_allowed_domain,
+    validate_local_path,
     validate_media_url,
 )
 from dynamo.common.multimodal.codec_errors import video_decoder_missing
@@ -363,6 +367,10 @@ def nvdec_video_enabled(model_type: str = "", *, mm_processor_name: str = "") ->
     return mm_processor_name not in NVDEC_RAW_VIDEO_PROCESSORS
 
 
+DEFAULT_MEDIA_FETCH_TIMEOUT_SECS: Final = 30.0
+_MIB: Final = 1024 * 1024
+
+
 def _extract_allowed_domains(raw: Any) -> frozenset[str] | None:
     """Normalize a raw allowlist value to a ``frozenset``, or ``None``.
 
@@ -379,93 +387,252 @@ def _extract_allowed_domains(raw: Any) -> frozenset[str] | None:
     return frozenset(normalize_allowed_domain(domain) for domain in raw)
 
 
-def engine_allowed_media_domains(
-    engine: Any = None, server_args: Any = None
-) -> frozenset[str] | None:
-    """SGLang's effective ``allowed_media_domains`` on this worker, or ``None``.
+def _positive_int(raw: Any) -> int | None:
+    return (
+        raw if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0 else None
+    )
 
-    Reads the same places SGLang 1.0.0 resolves them, in order: the loaded
-    ``media_io`` module's security config, then ``server_args`` / the engine's
-    copies, then the runtime context's loaded multimodal module. Only modules
-    already in ``sys.modules`` are consulted -- resolving the allowlist must
-    not import SGLang as a side effect.
+
+def _positive_float(raw: Any) -> float | None:
+    return (
+        float(raw)
+        if isinstance(raw, (int, float))
+        and not isinstance(raw, bool)
+        and math.isfinite(raw)
+        and raw > 0
+        else None
+    )
+
+
+def _extract_local_paths(raw: Any) -> tuple[str, ...] | None:
+    """Normalize a raw local-path list to a tuple, or ``None`` when unset.
+
+    An explicitly empty list returns ``()`` -- not ``None`` -- so a configured
+    allowlist of zero paths fails closed and rejects every local path.
+    """
+    if (
+        raw is None
+        or isinstance(raw, (str, bytes))
+        or not isinstance(raw, (list, tuple, set, frozenset))
+    ):
+        return None
+    return tuple(p.strip() for p in raw if isinstance(p, str) and p.strip())
+
+
+@dataclass(frozen=True)
+class SglangMediaSecurityPolicy:
+    """Effective media-fetch settings configured on an SGLang engine."""
+
+    allowed_domains: frozenset[str] | None = None
+    max_file_size_bytes: int | None = None
+    timeout: float | None = None
+    allow_local_files: bool = True
+    allowed_local_paths: tuple[str, ...] | None = None
+
+
+def engine_media_security_policy(
+    engine: Any = None, server_args: Any = None
+) -> SglangMediaSecurityPolicy:
+    """SGLang's effective media security settings on this worker.
+
+    Reads the same places SGLang 1.0.0 resolves them: the loaded ``media_io``
+    module's ``media_url_security_config()`` (or its fallback attributes), the
+    server args reachable from the engine, and the runtime context's loaded
+    multimodal module. Only modules already in ``sys.modules`` are consulted
+    -- resolving the policy must not import SGLang as a side effect.
     """
     media_io = sys.modules.get("sglang.srt.multimodal.media_io")
+    config: Any = None
     if media_io is not None:
         get_config = getattr(media_io, "media_url_security_config", None)
         if callable(get_config):
-            config = get_config()
-            raw = (
-                config[0]
-                if isinstance(config, (tuple, list)) and config
-                else getattr(media_io, "_allowed_media_domains", None)
-            )
-        else:
-            raw = getattr(media_io, "_allowed_media_domains", None)
-        domains = _extract_allowed_domains(raw)
-        if domains:
-            return domains
-    for args in (
-        server_args,
-        getattr(engine, "server_args", None),
-        getattr(getattr(engine, "tokenizer_manager", None), "server_args", None),
-    ):
-        domains = _extract_allowed_domains(getattr(args, "allowed_media_domains", None))
-        if domains:
-            return domains
+            result = get_config()
+            if isinstance(result, (tuple, list)):
+                config = result
+
+    def _config_item(index: int) -> Any:
+        return config[index] if config is not None and len(config) > index else None
+
     runtime_context = sys.modules.get("sglang.srt.runtime_context")
+    mm = None
     if runtime_context is not None:
         get_mm = getattr(runtime_context, "get_mm", None)
         if callable(get_mm):
-            mm = None
             try:
                 mm = get_mm()
             except (RuntimeError, LookupError, AttributeError):
                 pass
-            domains = _extract_allowed_domains(
-                getattr(mm, "allowed_media_domains", None)
+
+    sources = [
+        server_args,
+        getattr(engine, "server_args", None),
+        getattr(getattr(engine, "tokenizer_manager", None), "server_args", None),
+        mm,
+    ]
+
+    # allowed_domains: first non-empty set wins.
+    allowed_domains: frozenset[str] | None = None
+    if media_io is not None:
+        allowed_domains = _extract_allowed_domains(
+            _config_item(0)
+            if config is not None
+            else getattr(media_io, "_allowed_media_domains", None)
+        )
+    if allowed_domains is None:
+        for src in sources:
+            allowed_domains = _extract_allowed_domains(
+                getattr(src, "allowed_media_domains", None)
             )
-            if domains:
-                return domains
-    return None
+            if allowed_domains:
+                break
+
+    # max_file_size_bytes: the strictest positive cap across all sources wins.
+    caps: list[int] = []
+    if media_io is not None:
+        size_fn = getattr(media_io, "media_url_max_file_size_bytes", None)
+        if callable(size_fn):
+            cap = _positive_int(size_fn())
+        else:
+            cap = _positive_int(_config_item(1))
+            if cap is not None:
+                cap *= _MIB
+            else:
+                cap = _positive_int(
+                    getattr(media_io, "_media_url_max_file_size_bytes", None)
+                )
+        if cap is not None:
+            caps.append(cap)
+    for src in sources:
+        mb = _positive_int(getattr(src, "media_url_max_file_size_mb", None))
+        # 0 means unlimited in SGLang and contributes no extra cap.
+        if mb is not None:
+            caps.append(mb * _MIB)
+    max_file_size_bytes = min(caps) if caps else None
+
+    # timeout: first positive value wins.
+    timeout: float | None = None
+    if media_io is not None:
+        timeout = _positive_float(
+            _config_item(2)
+            if config is not None
+            else getattr(media_io, "_media_url_timeout", None)
+        )
+    if timeout is None:
+        for src in sources:
+            timeout = _positive_float(getattr(src, "media_url_timeout", None))
+            if timeout is not None:
+                break
+    if timeout is None and media_io is not None:
+        timeout_fn = getattr(media_io, "media_url_timeout", None)
+        if callable(timeout_fn):
+            try:
+                timeout = _positive_float(timeout_fn(DEFAULT_MEDIA_FETCH_TIMEOUT_SECS))
+            except (ValueError, TypeError):
+                pass
+
+    # allow_local_files: any explicit False wins.
+    allow_local_files = True
+    if media_io is not None and (
+        _config_item(3) is False
+        or getattr(media_io, "_allow_local_media_files", None) is False
+    ):
+        allow_local_files = False
+    if allow_local_files:
+        for src in sources:
+            if getattr(src, "allow_local_media_files", None) is False:
+                allow_local_files = False
+                break
+
+    # allowed_local_paths: first configured list wins (``()`` fails closed).
+    allowed_local_paths: tuple[str, ...] | None = None
+    if media_io is not None:
+        allowed_local_paths = _extract_local_paths(
+            _config_item(5)
+            if config is not None
+            else getattr(media_io, "_allowed_local_media_paths", None)
+        )
+    if allowed_local_paths is None:
+        for src in sources:
+            allowed_local_paths = _extract_local_paths(
+                getattr(src, "allowed_local_media_paths", None)
+            )
+            if allowed_local_paths is not None:
+                break
+
+    return SglangMediaSecurityPolicy(
+        allowed_domains=allowed_domains,
+        max_file_size_bytes=max_file_size_bytes,
+        timeout=timeout,
+        allow_local_files=allow_local_files,
+        allowed_local_paths=allowed_local_paths,
+    )
 
 
-def with_sglang_allowed_media_domains(
+def with_sglang_media_policy(
     policy: UrlValidationPolicy,
     *,
+    media_policy: SglangMediaSecurityPolicy | None = None,
     engine: Any = None,
     server_args: Any = None,
-    allowed_media_domains: Iterable[str] | None = None,
 ) -> UrlValidationPolicy:
-    """Intersect ``policy``'s host allowlist with SGLang's effective one.
+    """Intersect ``policy`` with SGLang's effective media security policy.
 
-    ``allowed_media_domains`` explicitly overrides engine resolution when
-    given, except that an *empty* iterable falls back to the engine's
-    allowlist rather than meaning "allow nothing extra" -- an explicitly
-    empty override must not bypass a process-wide ``media_io`` allowlist.
-    When both policies carry a set, the intersection is kept even when it is
-    empty: ``frozenset()`` fails closed and rejects every host.
+    Host allowlists intersect (an empty intersection stays ``frozenset()`` --
+    it fails closed and rejects every host). Local files are refused when
+    SGLang forbids them, or when SGLang configures a domain allowlist without
+    a local-path allowlist (matching ``media_io.py``'s own gating).
     """
-    if isinstance(allowed_media_domains, (str, bytes)):
-        raise TypeError(
-            "allowed_media_domains must be a collection of hostnames, not str/bytes"
-        )
-    sglang_domains: frozenset[str] | None = None
-    if allowed_media_domains is not None:
-        items = list(allowed_media_domains)
-        if items:
-            sglang_domains = frozenset(
-                normalize_allowed_domain(domain) for domain in items
-            )
-    if sglang_domains is None:
-        sglang_domains = engine_allowed_media_domains(
-            engine=engine, server_args=server_args
-        )
-    if sglang_domains is None:
+    effective = (
+        media_policy
+        if media_policy is not None
+        else engine_media_security_policy(engine, server_args)
+    )
+
+    if effective.allowed_domains is None:
+        allowed_domains = policy.allowed_domains
+    elif policy.allowed_domains is None:
+        allowed_domains = effective.allowed_domains
+    else:
+        allowed_domains = policy.allowed_domains & effective.allowed_domains
+
+    sglang_forbids_local = not effective.allow_local_files or (
+        bool(effective.allowed_domains) and effective.allowed_local_paths is None
+    )
+    allowed_local_path = None if sglang_forbids_local else policy.allowed_local_path
+
+    if (
+        allowed_domains == policy.allowed_domains
+        and allowed_local_path == policy.allowed_local_path
+    ):
         return policy
-    if policy.allowed_domains is None:
-        return replace(policy, allowed_domains=sglang_domains)
-    return replace(policy, allowed_domains=policy.allowed_domains & sglang_domains)
+    return replace(
+        policy,
+        allowed_domains=allowed_domains,
+        allowed_local_path=allowed_local_path,
+    )
+
+
+def _validate_sglang_local_paths(
+    local_path: str,
+    policy: UrlValidationPolicy,
+    allowed_local_paths: tuple[str, ...],
+) -> None:
+    """Require ``local_path`` inside one of SGLang's allowed roots.
+
+    Reuses ``validate_local_path`` per root so symlink resolution and
+    ``strict=True`` checking are never duplicated; an empty allowlist
+    rejects every path.
+    """
+    for root in allowed_local_paths:
+        try:
+            validate_local_path(local_path, replace(policy, allowed_local_path=root))
+            return
+        except UrlValidationError:
+            continue
+    raise UrlValidationError(
+        f"Path '{describe_media_source(local_path)}' is outside SGLang's "
+        "allowed local media paths"
+    )
 
 
 def install_load_video_passthrough(
@@ -598,27 +765,48 @@ async def resolve_nvdec_video_input(
     url: str,
     url_policy: UrlValidationPolicy,
     *,
+    media_policy: SglangMediaSecurityPolicy | None = None,
     request_id: str | None = None,
 ) -> NvdecVideoDecoder | bytes | None:
     """Resolve one video URL to what SGLang should decode.
 
     Mirrors the encode worker's ``_maybe_nvdec_decoder``: validate and fetch
-    under Dynamo's URL policy together with SGLang's effective
-    ``allowed_media_domains``, then return an ``NvdecVideoDecoder`` for
+    under Dynamo's URL policy together with SGLang's effective media security
+    settings (``allowed_media_domains``, file-size cap, fetch timeout, and
+    local-file gating), then return an ``NvdecVideoDecoder`` for
     H.264/H.265, the validated bytes for any other codec or a decoder failure,
     or ``None`` for schemes that are never fetched so the caller keeps the URL.
     """
-    effective_policy = with_sglang_allowed_media_domains(url_policy)
+    effective_media = (
+        media_policy if media_policy is not None else engine_media_security_policy()
+    )
+    effective_policy = with_sglang_media_policy(
+        url_policy, media_policy=effective_media
+    )
     normalized = await validate_media_url(url, effective_policy)
     scheme = urlparse(normalized).scheme
     if scheme in ("http", "https"):
+        limit = max_media_bytes()
+        if effective_media.max_file_size_bytes is not None:
+            limit = min(limit, effective_media.max_file_size_bytes)
+        timeout = (
+            effective_media.timeout
+            if effective_media.timeout is not None
+            else DEFAULT_MEDIA_FETCH_TIMEOUT_SECS
+        )
         content = await fetch_bytes(
             normalized,
-            30.0,
+            timeout,
             policy=effective_policy,
-            max_bytes=max_media_bytes(),
+            max_bytes=limit,
         )
     elif is_local_media_url(normalized):
+        if scheme == "file" and effective_media.allowed_local_paths is not None:
+            _validate_sglang_local_paths(
+                url2pathname(urlparse(normalized).path),
+                effective_policy,
+                effective_media.allowed_local_paths,
+            )
         content = await read_local_media_bytes(normalized, effective_policy)
     else:
         return None
@@ -658,9 +846,11 @@ async def resolve_sglang_video_inputs(
     video_urls: list[str] | list[str | bytes | NvdecVideoDecoder] | None,
     *,
     url_policy: UrlValidationPolicy | None = None,
+    engine: Any = None,
+    server_args: Any = None,
     model_type: str = "",
     mm_processor_name: str = "",
-    allowed_media_domains: Iterable[str] | None = None,
+    media_policy: SglangMediaSecurityPolicy | None = None,
     request_id: str | None = None,
 ) -> list[str] | list[str | bytes | NvdecVideoDecoder] | None:
     """Map video URLs to ``NvdecVideoDecoder``/bytes for the SGLang engine.
@@ -673,11 +863,19 @@ async def resolve_sglang_video_inputs(
     """
     if not video_urls:
         return video_urls
-    if not nvdec_video_enabled(model_type, mm_processor_name=mm_processor_name):
+    if not nvdec_video_enabled(
+        model_type or engine_model_type(engine),
+        mm_processor_name=mm_processor_name or engine_mm_processor_name(engine),
+    ):
         return video_urls
-    policy = with_sglang_allowed_media_domains(
+    effective_media = (
+        media_policy
+        if media_policy is not None
+        else engine_media_security_policy(engine, server_args)
+    )
+    policy = with_sglang_media_policy(
         url_policy if url_policy is not None else UrlValidationPolicy.from_env(),
-        allowed_media_domains=allowed_media_domains,
+        media_policy=effective_media,
     )
     resolved: list[str | bytes | NvdecVideoDecoder] = []
     created_decoders: list[NvdecVideoDecoder] = []
@@ -687,7 +885,7 @@ async def resolve_sglang_video_inputs(
                 resolved.append(item)
                 continue
             resolved_item = await resolve_nvdec_video_input(
-                item, policy, request_id=request_id
+                item, policy, media_policy=effective_media, request_id=request_id
             )
             if isinstance(resolved_item, NvdecVideoDecoder):
                 created_decoders.append(resolved_item)

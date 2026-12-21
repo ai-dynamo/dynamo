@@ -595,7 +595,8 @@ def test_software_decoder_importable_returns_true(monkeypatch) -> None:
     assert mod.software_video_decoder_imports() is True
 
 
-# SGLang allowed_media_domains <-> UrlValidationPolicy.allowed_domains
+# ---------------------------------------------------------------------------
+# SGLang media security policy <-> UrlValidationPolicy
 # ---------------------------------------------------------------------------
 
 
@@ -612,72 +613,137 @@ def _clear_sglang_allowlist_sources(monkeypatch) -> None:
         monkeypatch.delitem(sys.modules, name, raising=False)
 
 
+def _engine_with_server_args(**kwargs):
+    return SimpleNamespace(server_args=SimpleNamespace(**kwargs))
+
+
 @pytest.mark.parametrize(
     ("media_io_attrs", "expected"),
     [
         # media_url_security_config() is SGLang 1.0.0's resolution point.
         (
-            {"media_url_security_config": lambda: (["Example.COM"], True)},
-            {"example.com"},
+            {
+                "media_url_security_config": lambda: (
+                    ["Example.COM"],
+                    64,
+                    30.0,
+                    True,
+                    False,
+                )
+            },
+            mod.SglangMediaSecurityPolicy(
+                allowed_domains=frozenset({"example.com"}),
+                max_file_size_bytes=64 * 1024 * 1024,
+                timeout=30.0,
+            ),
         ),
-        ({"_allowed_media_domains": ["a.example.com"]}, {"a.example.com"}),
+        # 6-tuple carries allowed_local_media_paths at index 5.
+        (
+            {
+                "media_url_security_config": lambda: (
+                    ["d.com"],
+                    1,
+                    120.0,
+                    False,
+                    False,
+                    ["/data/media"],
+                )
+            },
+            mod.SglangMediaSecurityPolicy(
+                allowed_domains=frozenset({"d.com"}),
+                max_file_size_bytes=1024 * 1024,
+                timeout=120.0,
+                allow_local_files=False,
+                allowed_local_paths=("/data/media",),
+            ),
+        ),
+        # Fallback module attributes when no config callable exists.
+        (
+            {
+                "_allowed_media_domains": ["a.example.com"],
+                "media_url_max_file_size_bytes": lambda: 8 * 1024 * 1024,
+                "_media_url_timeout": 45.0,
+                "_allow_local_media_files": False,
+                "_allowed_local_media_paths": ["/tmp/vids"],
+            },
+            mod.SglangMediaSecurityPolicy(
+                allowed_domains=frozenset({"a.example.com"}),
+                max_file_size_bytes=8 * 1024 * 1024,
+                timeout=45.0,
+                allow_local_files=False,
+                allowed_local_paths=("/tmp/vids",),
+            ),
+        ),
     ],
-    ids=["security-config", "module-attribute"],
+    ids=["config-5tuple", "config-6tuple", "module-attrs"],
 )
-def test_engine_allowed_media_domains_media_io(
+def test_engine_media_security_policy_media_io(
     monkeypatch, media_io_attrs, expected
 ) -> None:
     _clear_sglang_allowlist_sources(monkeypatch)
     _module_stub(monkeypatch, "sglang.srt.multimodal.media_io", **media_io_attrs)
-    assert mod.engine_allowed_media_domains() == frozenset(expected)
+    assert mod.engine_media_security_policy() == expected
 
 
 @pytest.mark.parametrize(
-    ("engine_kwargs", "expected"),
+    ("engine_kwargs", "expected_fields"),
     [
         (
-            {"server_args": SimpleNamespace(allowed_media_domains=["sa.example.com"])},
-            {"sa.example.com"},
+            {
+                "server_args": _engine_with_server_args(
+                    allowed_media_domains=["sa.example.com"]
+                ).server_args
+            },
+            {"allowed_domains": frozenset({"sa.example.com"})},
         ),
         (
             {
-                "engine": SimpleNamespace(
-                    server_args=SimpleNamespace(allowed_media_domains=["e.example.com"])
+                "engine": _engine_with_server_args(
+                    media_url_max_file_size_mb=2, media_url_timeout=99.0
                 )
             },
-            {"e.example.com"},
+            {"max_file_size_bytes": 2 * 1024 * 1024, "timeout": 99.0},
         ),
         (
             {
                 "engine": SimpleNamespace(
                     tokenizer_manager=SimpleNamespace(
                         server_args=SimpleNamespace(
-                            allowed_media_domains=["tm.example.com"]
+                            allowed_media_domains=["tm.example.com"],
+                            allow_local_media_files=False,
                         )
                     )
                 )
             },
-            {"tm.example.com"},
+            {
+                "allowed_domains": frozenset({"tm.example.com"}),
+                "allow_local_files": False,
+            },
         ),
-        (
-            {"engine": SimpleNamespace()},
-            "runtime_context",
-        ),
+        ({"engine": SimpleNamespace()}, "runtime_context"),
     ],
     ids=["server_args", "engine.server_args", "tokenizer_manager", "runtime_context"],
 )
-def test_engine_allowed_media_domains_from_args(
-    monkeypatch, engine_kwargs, expected
+def test_engine_media_security_policy_from_args(
+    monkeypatch, engine_kwargs, expected_fields
 ) -> None:
     _clear_sglang_allowlist_sources(monkeypatch)
-    if expected == "runtime_context":
+    if expected_fields == "runtime_context":
         _module_stub(
             monkeypatch,
             "sglang.srt.runtime_context",
-            get_mm=lambda: SimpleNamespace(allowed_media_domains=["mm.example.com"]),
+            get_mm=lambda: SimpleNamespace(
+                allowed_media_domains=["mm.example.com"],
+                allowed_local_media_paths=["/mm"],
+            ),
         )
-        expected = {"mm.example.com"}
-    assert mod.engine_allowed_media_domains(**engine_kwargs) == frozenset(expected)
+        expected_fields = {
+            "allowed_domains": frozenset({"mm.example.com"}),
+            "allowed_local_paths": ("/mm",),
+        }
+    out = mod.engine_media_security_policy(**engine_kwargs)
+    for field, value in expected_fields.items():
+        assert getattr(out, field) == value, field
 
 
 @pytest.mark.parametrize(
@@ -686,64 +752,118 @@ def test_engine_allowed_media_domains_from_args(
         None,
         SimpleNamespace(),
         MagicMock(),  # MagicMock attrs are not container allowlists
-        SimpleNamespace(server_args=SimpleNamespace(allowed_media_domains=[])),
-        SimpleNamespace(server_args=SimpleNamespace(allowed_media_domains="x.com")),
+        _engine_with_server_args(allowed_media_domains=[]),
+        _engine_with_server_args(allowed_media_domains="x.com"),
     ],
     ids=["absent", "no-args", "magicmock", "empty-list", "bare-string"],
 )
-def test_engine_allowed_media_domains_absent_returns_none(monkeypatch, engine) -> None:
+def test_engine_media_security_policy_absent_returns_defaults(
+    monkeypatch, engine
+) -> None:
     _clear_sglang_allowlist_sources(monkeypatch)
-    assert mod.engine_allowed_media_domains(engine=engine) is None
+    assert mod.engine_media_security_policy(engine=engine) == (
+        mod.SglangMediaSecurityPolicy()
+    )
+
+
+def test_engine_media_security_policy_zero_mb_is_unlimited(monkeypatch) -> None:
+    """media_url_max_file_size_mb=0 means unlimited in SGLang: no extra cap."""
+    _clear_sglang_allowlist_sources(monkeypatch)
+    out = mod.engine_media_security_policy(
+        server_args=SimpleNamespace(media_url_max_file_size_mb=0)
+    )
+    assert out.max_file_size_bytes is None
+
+
+def test_engine_media_security_policy_strictest_cap_wins(monkeypatch) -> None:
+    _clear_sglang_allowlist_sources(monkeypatch)
+    _module_stub(
+        monkeypatch,
+        "sglang.srt.multimodal.media_io",
+        media_url_security_config=lambda: ([], 1, 30.0, True, False),
+    )
+    out = mod.engine_media_security_policy(
+        server_args=SimpleNamespace(media_url_max_file_size_mb=4)
+    )
+    assert out.max_file_size_bytes == 1024 * 1024
 
 
 @pytest.mark.parametrize(
-    ("policy_domains", "call_kwargs", "expected"),
+    ("policy_domains", "media_policy", "expect_domains", "expect_local"),
     [
-        # No SGLang allowlist anywhere -> policy returned unchanged.
-        (None, {}, "unchanged"),
-        # SGLang allowlist populates policy.allowed_domains.
-        (None, {"allowed_media_domains": ["Example.COM"]}, {"example.com"}),
+        # No SGLang settings -> policy returned unchanged.
+        (None, mod.SglangMediaSecurityPolicy(), "unchanged", "unchanged"),
+        # SGLang allowlist populates policy.allowed_domains and, with no
+        # local-path allowlist alongside it, forbids locals (media_io.py).
+        (
+            None,
+            mod.SglangMediaSecurityPolicy(allowed_domains=frozenset({"example.com"})),
+            {"example.com"},
+            None,
+        ),
         # Dynamo + SGLang allowlists intersect.
         (
             {"a.com", "b.com"},
-            {"allowed_media_domains": ["b.com", "c.com"]},
+            mod.SglangMediaSecurityPolicy(
+                allowed_domains=frozenset({"b.com", "c.com"})
+            ),
             {"b.com"},
+            None,
         ),
-        # A disjoint intersection stays frozenset(): every host is rejected.
-        ({"a.com"}, {"allowed_media_domains": ["z.com"]}, frozenset()),
-        # Explicit empty falls back to the engine's own allowlist.
+        # A disjoint intersection stays frozenset(): every host rejected.
+        (
+            {"a.com"},
+            mod.SglangMediaSecurityPolicy(allowed_domains=frozenset({"z.com"})),
+            frozenset(),
+            None,
+        ),
+        # allow_local_media_files=False strips allowed_local_path.
         (
             None,
-            {
-                "allowed_media_domains": [],
-                "engine": SimpleNamespace(
-                    server_args=SimpleNamespace(allowed_media_domains=["e.com"])
-                ),
-            },
-            {"e.com"},
+            mod.SglangMediaSecurityPolicy(allow_local_files=False),
+            "unchanged",
+            None,
+        ),
+        # ... but not when SGLang also names its allowed local roots.
+        (
+            None,
+            mod.SglangMediaSecurityPolicy(
+                allowed_domains=frozenset({"example.com"}),
+                allowed_local_paths=("/data/media",),
+            ),
+            {"example.com"},
+            "unchanged",
         ),
     ],
-    ids=["none", "set", "intersect", "disjoint", "empty-fallback"],
+    ids=[
+        "none",
+        "domains-strip-local",
+        "intersect",
+        "disjoint",
+        "local-forbidden",
+        "local-paths-keep-local",
+    ],
 )
-def test_with_sglang_allowed_media_domains(
-    monkeypatch, policy_domains, call_kwargs, expected
+def test_with_sglang_media_policy(
+    monkeypatch, policy_domains, media_policy, expect_domains, expect_local
 ) -> None:
     _clear_sglang_allowlist_sources(monkeypatch)
     policy = mod.UrlValidationPolicy(
-        allowed_domains=frozenset(policy_domains) if policy_domains else None
+        allowed_domains=frozenset(policy_domains) if policy_domains else None,
+        allowed_local_path="/tmp/dyn-local",
     )
-    out = mod.with_sglang_allowed_media_domains(policy, **call_kwargs)
-    if expected == "unchanged":
+    out = mod.with_sglang_media_policy(policy, media_policy=media_policy)
+    if expect_domains == "unchanged" and expect_local == "unchanged":
         assert out is policy
+        return
+    if expect_domains == "unchanged":
+        assert out.allowed_domains == policy.allowed_domains
     else:
-        assert out.allowed_domains == frozenset(expected)
-
-
-def test_with_sglang_allowed_media_domains_rejects_bare_string() -> None:
-    with pytest.raises(TypeError, match="not str/bytes"):
-        mod.with_sglang_allowed_media_domains(
-            mod.UrlValidationPolicy(), allowed_media_domains="example.com"
-        )
+        assert out.allowed_domains == frozenset(expect_domains)
+    if expect_local == "unchanged":
+        assert out.allowed_local_path == "/tmp/dyn-local"
+    else:
+        assert out.allowed_local_path is None
 
 
 @pytest.fixture
@@ -779,14 +899,10 @@ def resolve_e2e_env(monkeypatch):
     return SimpleNamespace(FakeNvdec=_FakeNvdec)
 
 
-def _engine_with_domains(domains):
-    return SimpleNamespace(server_args=SimpleNamespace(allowed_media_domains=domains))
-
-
 @pytest.mark.asyncio
 async def test_e2e_disallowed_host_fails_before_any_hop(resolve_e2e_env) -> None:
     """Default UrlValidationPolicy() + SGLang allowlist -> zero hops."""
-    engine = _engine_with_domains(["cdn.example.com"])
+    engine = _engine_with_server_args(allowed_media_domains=["cdn.example.com"])
     hops: list[str] = []
 
     async def _fake(url, timeout, *, max_bytes=None, policy=None, read_timeout=None):
@@ -798,7 +914,7 @@ async def test_e2e_disallowed_host_fails_before_any_hop(resolve_e2e_env) -> None
             await mod.resolve_sglang_video_inputs(
                 ["https://evil.example.net/v.mp4"],
                 url_policy=UrlValidationPolicy(),
-                allowed_media_domains=mod.engine_allowed_media_domains(engine),
+                engine=engine,
             )
     assert hops == []
 
@@ -824,49 +940,31 @@ async def test_e2e_redirect_to_disallowed_host_blocked(
             await mod.resolve_sglang_video_inputs(
                 ["https://cdn.example.com/v.mp4"],
                 url_policy=UrlValidationPolicy(),
-                allowed_media_domains=None,
             )
     assert hops == ["https://cdn.example.com/v.mp4"]
 
 
 @pytest.mark.asyncio
-async def test_e2e_allowed_redirect_succeeds_with_max_bytes(resolve_e2e_env) -> None:
-    engine = _engine_with_domains(["cdn.example.com", "media.example.com"])
+async def test_e2e_allowed_redirect_honors_sglang_caps(resolve_e2e_env) -> None:
+    """Allowed redirect honors SGLang's size cap and fetch timeout."""
+    engine = _engine_with_server_args(
+        allowed_media_domains=["cdn.example.com", "media.example.com"],
+        media_url_max_file_size_mb=1,
+        media_url_timeout=120.0,
+    )
     hops: list[tuple[str, int | None]] = []
+    timeouts: list[float] = []
 
     async def _fake(url, timeout, *, max_bytes=None, policy=None, read_timeout=None):
         hops.append((url, max_bytes))
+        timeouts.append(timeout)
         if len(hops) == 1:
             return None, "https://media.example.com/v.mp4"
-        return b"container:h264", None
 
-    with patch.object(get_default_client(), "_fetch_body_or_redirect", _fake):
-        out = await mod.resolve_sglang_video_inputs(
-            ["https://cdn.example.com/v.mp4"],
-            url_policy=UrlValidationPolicy(),
-            allowed_media_domains=mod.engine_allowed_media_domains(engine),
-        )
-    assert out is not None
-    assert isinstance(out[0], resolve_e2e_env.FakeNvdec)
-    assert [url for url, _ in hops] == [
-        "https://cdn.example.com/v.mp4",
-        "https://media.example.com/v.mp4",
-    ]
-    assert all(max_bytes == mod.max_media_bytes() for _, max_bytes in hops)
-
-
-@pytest.mark.asyncio
-async def test_e2e_oversized_body_raises_url_validation_error(
-    resolve_e2e_env,
-) -> None:
-    """The max_bytes cap rides along with the allowlist policy on every hop."""
-    engine = _engine_with_domains(["cdn.example.com"])
-
-    async def _fake(url, timeout, *, max_bytes=None, policy=None, read_timeout=None):
         async def _chunks():
-            yield b"x" * (max_bytes + 1)
+            yield b"container:h264" + b"x" * (1024 * 1024)  # 1 MiB + 17 B
 
-        # Real capping logic from http.base, so the size contract is genuine.
+        # Real capping logic: the 1 MiB cap must reject this body.
         return await collect_capped(_chunks(), url, max_bytes), None
 
     with patch.object(get_default_client(), "_fetch_body_or_redirect", _fake):
@@ -874,5 +972,122 @@ async def test_e2e_oversized_body_raises_url_validation_error(
             await mod.resolve_sglang_video_inputs(
                 ["https://cdn.example.com/v.mp4"],
                 url_policy=UrlValidationPolicy(),
-                allowed_media_domains=mod.engine_allowed_media_domains(engine),
+                engine=engine,
             )
+    assert all(t == 120.0 for t in timeouts)
+    assert all(mb == 1024 * 1024 for _, mb in hops)
+
+    # A small video passes the same redirect and cap.
+    async def _ok(url, timeout, *, max_bytes=None, policy=None, read_timeout=None):
+        if url.endswith("cdn.example.com/v.mp4"):
+            return None, "https://media.example.com/v.mp4"
+        return b"container:h264", None
+
+    with patch.object(get_default_client(), "_fetch_body_or_redirect", _ok):
+        out = await mod.resolve_sglang_video_inputs(
+            ["https://cdn.example.com/v.mp4"],
+            url_policy=UrlValidationPolicy(),
+            engine=engine,
+        )
+    assert isinstance(out[0], resolve_e2e_env.FakeNvdec)
+
+
+@pytest.mark.asyncio
+async def test_e2e_default_timeout_and_dynamo_cap(resolve_e2e_env, monkeypatch) -> None:
+    """Unset SGLang timeout -> 30s default; Dynamo cap still applies."""
+    monkeypatch.setenv("DYN_MM_MAX_FILE_SIZE_MB", "2")
+    engine = _engine_with_server_args(
+        allowed_media_domains=["cdn.example.com"],
+        media_url_max_file_size_mb=64,
+    )
+    seen: dict = {}
+
+    async def _fake(url, timeout, *, max_bytes=None, policy=None, read_timeout=None):
+        seen["timeout"] = timeout
+        seen["max_bytes"] = max_bytes
+        return b"container:h264", None
+
+    with patch.object(get_default_client(), "_fetch_body_or_redirect", _fake):
+        out = await mod.resolve_sglang_video_inputs(
+            ["https://cdn.example.com/v.mp4"],
+            url_policy=UrlValidationPolicy(),
+            engine=engine,
+        )
+    assert isinstance(out[0], resolve_e2e_env.FakeNvdec)
+    assert seen == {
+        "timeout": mod.DEFAULT_MEDIA_FETCH_TIMEOUT_SECS,
+        "max_bytes": 2 * 1024 * 1024,  # Dynamo's stricter cap wins
+    }
+
+
+@pytest.mark.asyncio
+async def test_e2e_local_files_forbidden_keeps_data_urls(
+    resolve_e2e_env, monkeypatch, tmp_path
+) -> None:
+    """allow_local_media_files=False rejects file:// but not data: URLs."""
+    monkeypatch.setenv("DYN_MM_LOCAL_PATH", str(tmp_path))
+    video = tmp_path / "v.mp4"
+    video.write_bytes(b"container:h264")
+    media_policy = mod.SglangMediaSecurityPolicy(allow_local_files=False)
+
+    with pytest.raises(UrlValidationError):
+        await mod.resolve_sglang_video_inputs(
+            [video.as_uri()],
+            url_policy=UrlValidationPolicy.from_env(),
+            media_policy=media_policy,
+        )
+    with pytest.raises(UrlValidationError):
+        await mod.resolve_sglang_video_inputs(
+            [str(video)],
+            url_policy=UrlValidationPolicy.from_env(),
+            media_policy=media_policy,
+        )
+    # Inline data: URLs never touch the filesystem and still resolve.
+    out = await mod.resolve_sglang_video_inputs(
+        ["data:video/mp4;base64,AAAABBBB"],
+        url_policy=UrlValidationPolicy.from_env(),
+        media_policy=media_policy,
+    )
+    assert out is not None and len(out) == 1
+
+
+@pytest.mark.asyncio
+async def test_e2e_sglang_allowed_local_paths(
+    resolve_e2e_env, monkeypatch, tmp_path
+) -> None:
+    """SGLang's allowed_local_media_paths narrows Dynamo's local root."""
+    monkeypatch.setenv("DYN_MM_LOCAL_PATH", str(tmp_path))
+    inside = tmp_path / "media"
+    inside.mkdir()
+    ok = inside / "ok.mp4"
+    ok.write_bytes(b"container:h264")
+    outside = tmp_path / "other.mp4"
+    outside.write_bytes(b"container:h264")
+    media_policy = mod.SglangMediaSecurityPolicy(
+        allowed_domains=frozenset({"cdn.example.com"}),
+        allowed_local_paths=(str(inside),),
+    )
+
+    out = await mod.resolve_sglang_video_inputs(
+        [ok.as_uri()],
+        url_policy=UrlValidationPolicy.from_env(),
+        media_policy=media_policy,
+    )
+    assert isinstance(out[0], resolve_e2e_env.FakeNvdec)
+
+    # Inside Dynamo's local root but outside SGLang's: rejected.
+    with pytest.raises(UrlValidationError):
+        await mod.resolve_sglang_video_inputs(
+            [outside.as_uri()],
+            url_policy=UrlValidationPolicy.from_env(),
+            media_policy=media_policy,
+        )
+
+    # An explicitly empty allowlist fails closed for every local file.
+    closed = mod.SglangMediaSecurityPolicy(allowed_local_paths=())
+    with pytest.raises(UrlValidationError):
+        await mod.resolve_sglang_video_inputs(
+            [ok.as_uri()],
+            url_policy=UrlValidationPolicy.from_env(),
+            media_policy=closed,
+        )
