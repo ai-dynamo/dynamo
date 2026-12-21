@@ -51,7 +51,7 @@ pub(crate) struct DesiredInstance {
     pub(crate) group_key: GroupKey,
     pub(crate) mdc_checksum: String,
     pub(crate) projection_fingerprint: String,
-    /// Digest of this worker's video sampling and prompt-expansion contract.
+    /// Digest of this worker's Qwen video prompt-expansion contract.
     pub(crate) video_contract: Option<String>,
     /// The worker advertised a complete input-modality list without images.
     pub(crate) excludes_images: bool,
@@ -72,6 +72,16 @@ fn cohort_video_contract(members: &[DesiredInstance]) -> Option<String> {
     let agreed = members.next()?.video_contract.clone()?;
     members
         .all(|member| member.video_contract.as_deref() == Some(agreed.as_str()))
+        .then_some(agreed)
+}
+
+fn cohort_video_sampling(members: &[DesiredInstance]) -> Option<String> {
+    let mut members = members.iter();
+    let agreed = crate::watcher::video_sampling_digest(&members.next()?.card)?;
+    members
+        .all(|member| {
+            crate::watcher::video_sampling_digest(&member.card).as_deref() == Some(agreed.as_str())
+        })
         .then_some(agreed)
 }
 
@@ -137,8 +147,32 @@ fn cohort_fingerprint(
 }
 
 const EXCLUDES_IMAGES_FINGERPRINT: &str = "\0excludes_images";
+const VIDEO_SAMPLING_FINGERPRINT: &str = "\0video_sampling\0";
+
+fn materialization_fingerprint(
+    mdc_checksum: &str,
+    video_contract: Option<&str>,
+    video_sampling: Option<&str>,
+    excludes_images: bool,
+) -> String {
+    let mut fingerprint = cohort_fingerprint(mdc_checksum, video_contract, excludes_images);
+    if let Some(sampling) = video_sampling {
+        fingerprint.push_str(VIDEO_SAMPLING_FINGERPRINT);
+        fingerprint.push_str(sampling);
+    }
+    fingerprint
+}
+
+fn sampling_fingerprint(fingerprint: &str) -> Option<&str> {
+    fingerprint
+        .split_once(VIDEO_SAMPLING_FINGERPRINT)
+        .map(|(_, sampling)| sampling)
+}
 
 fn fingerprint_parts(fingerprint: &str) -> (&str, Option<&str>, bool) {
+    let fingerprint = fingerprint
+        .split_once(VIDEO_SAMPLING_FINGERPRINT)
+        .map_or(fingerprint, |(base, _)| base);
     let (base, excludes_images) = match fingerprint.strip_suffix(EXCLUDES_IMAGES_FINGERPRINT) {
         Some(base) => (base, true),
         None => (fingerprint, false),
@@ -158,6 +192,7 @@ pub(crate) struct GroupSpec {
     pub(crate) representative: DesiredInstance,
     /// Contract shared by the cohort, if any.
     pub(crate) video_contract: Option<String>,
+    pub(crate) video_sampling: Option<String>,
     pub(crate) encoder_policy: EncoderPolicy,
     /// Every cohort member excludes images.
     pub(crate) excludes_images: bool,
@@ -263,6 +298,8 @@ struct RetainedPipeline {
     /// pending, so it is the only record of what the retained workers must publish.
     /// `None` means it was built without exact video routing.
     contract: Option<String>,
+    /// Sampling-only rebuilds keep replacements under the unchanged prompt contract.
+    allow_compatible_new_members: bool,
     encoder_policy: EncoderPolicy,
     /// Whether the retained pipeline was built to omit images.
     excludes_images: bool,
@@ -503,6 +540,8 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
             if existing.mdc_checksum == instance.mdc_checksum
                 && existing.projection_fingerprint == instance.projection_fingerprint
                 && existing.video_contract == instance.video_contract
+                && crate::watcher::video_sampling_digest(&existing.card)
+                    == crate::watcher::video_sampling_digest(&instance.card)
                 && EncoderPolicy::from_card(&existing.card)
                     == EncoderPolicy::from_card(&instance.card)
                 && existing.excludes_images == instance.excludes_images
@@ -683,9 +722,11 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
         let members = self.members(&member_keys);
         let encoder_policy = cohort_encoder_policy(&members);
         let policy_changed = group.encoder_policy != encoder_policy;
-        let fingerprint = cohort_fingerprint(
+        let video_sampling = cohort_video_sampling(&members);
+        let fingerprint = materialization_fingerprint(
             &mdc_checksum,
             cohort_video_contract(&members).as_deref(),
+            video_sampling.as_deref(),
             cohort_excludes_images(&members),
         );
         let contract_changed = status_checksum(&old_status)
@@ -708,6 +749,15 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
             Some(retained) => retained.excludes_images,
             None => fingerprint_parts(status_checksum(&old_status).unwrap_or_default()).2,
         };
+        let allow_compatible_new_members = group
+            .retained
+            .as_ref()
+            .is_some_and(|retained| retained.allow_compatible_new_members)
+            || (cohort_video_contract(&members) == committed_contract
+                && cohort_excludes_images(&members) == committed_excludes_images
+                && status_checksum(&old_status).is_some_and(|previous| {
+                    sampling_fingerprint(previous) != video_sampling.as_deref()
+                }));
         if contract_changed {
             retained_commit = retained_commit.and_then(|committed_members| {
                 let (previous_checksum, _, _) = fingerprint_parts(status_checksum(&old_status)?);
@@ -720,6 +770,7 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                     committed_contract.as_deref(),
                     committed_policy,
                     committed_excludes_images,
+                    allow_compatible_new_members,
                 )
             });
             cancel_build(&old_status);
@@ -730,12 +781,14 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                 // successor builds against a fresh channel.
                 let (successor_tx, _) = watch::channel(Vec::new());
                 let previous_tx = std::mem::replace(&mut group.admission_tx, successor_tx);
-                group.retained.get_or_insert_with(|| RetainedPipeline {
+                let retained = group.retained.get_or_insert_with(|| RetainedPipeline {
                     admission_tx: previous_tx,
                     contract: committed_contract,
+                    allow_compatible_new_members,
                     encoder_policy: committed_policy,
                     excludes_images: committed_excludes_images,
                 });
+                retained.allow_compatible_new_members |= allow_compatible_new_members;
             } else {
                 group.admission_tx.send_replace(Vec::new());
                 if let Some(retained) = group.retained.take() {
@@ -763,6 +816,7 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                     committed_contract.as_deref(),
                     committed_policy,
                     committed_excludes_images,
+                    allow_compatible_new_members,
                 )
             });
             if had_commit && retained_commit.is_none() {
@@ -1012,10 +1066,15 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                 continue;
             };
             let video_contract = cohort_video_contract(&members);
+            let video_sampling = cohort_video_sampling(&members);
             let encoder_policy = cohort_encoder_policy(&members);
             let excludes_images = cohort_excludes_images(&members);
-            let fingerprint =
-                cohort_fingerprint(&mdc_checksum, video_contract.as_deref(), excludes_images);
+            let fingerprint = materialization_fingerprint(
+                &mdc_checksum,
+                video_contract.as_deref(),
+                video_sampling.as_deref(),
+                excludes_images,
+            );
 
             let cancellation = CancellationToken::new();
             let generation = self.next_build_generation;
@@ -1027,6 +1086,7 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                 generation,
                 representative,
                 video_contract,
+                video_sampling,
                 encoder_policy,
                 excludes_images,
             };
@@ -1101,9 +1161,10 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                 .get(&result.spec.mdc_checksum)
                 .is_some_and(|member_keys| {
                     let members = self.members(member_keys);
-                    cohort_fingerprint(
+                    materialization_fingerprint(
                         &result.spec.mdc_checksum,
                         cohort_video_contract(&members).as_deref(),
+                        cohort_video_sampling(&members).as_deref(),
                         cohort_excludes_images(&members),
                     ) == result.spec.fingerprint
                         && cohort_encoder_policy(&members) == result.spec.encoder_policy
@@ -1371,13 +1432,19 @@ fn surviving_commit(
     contract: Option<&str>,
     encoder_policy: EncoderPolicy,
     excludes_images: bool,
+    allow_compatible_new_members: bool,
 ) -> Option<BTreeSet<String>> {
     // Keep serving the committed workers that are still here rather than demanding
     // the whole membership, so dropping the last worker of a rolling upgrade does
     // not withdraw a healthy group.
     let mut surviving = members
         .iter()
-        .filter(|member| committed_members.contains(&member.key))
+        .filter(|member| {
+            committed_members.contains(&member.key)
+                || (allow_compatible_new_members
+                    && contract
+                        .is_none_or(|contract| member.video_contract.as_deref() == Some(contract)))
+        })
         .filter(|member| EncoderPolicy::from_card(&member.card) <= encoder_policy)
         .collect::<Vec<_>>();
     if surviving.is_empty() {
@@ -2014,6 +2081,17 @@ mod tests {
                 if video.is_none() && !excludes_images {
                     assert_eq!(fingerprint, "checksum");
                 }
+                let sampling = materialization_fingerprint(
+                    "checksum",
+                    video,
+                    Some("sampling"),
+                    excludes_images,
+                );
+                assert_eq!(
+                    fingerprint_parts(&sampling),
+                    ("checksum", video, excludes_images)
+                );
+                assert_eq!(sampling_fingerprint(&sampling), Some("sampling"));
             }
         }
     }
@@ -2261,9 +2339,16 @@ mod tests {
             controller.apply_added(upgraded.clone());
             controller.start_queued_builds();
             let mixed_spec = starts.recv().await.unwrap();
-            // The cohort disagrees, so exact video routing stays off.
-            assert_eq!(mixed_spec.video_contract, None);
-            assert_eq!(mixed_spec.fingerprint, mixed_spec.mdc_checksum);
+            assert_eq!(mixed_spec.video_contract, legacy.video_contract);
+            assert_eq!(mixed_spec.video_sampling, None);
+            assert_eq!(
+                mixed_spec.fingerprint,
+                cohort_fingerprint(
+                    &mixed_spec.mdc_checksum,
+                    legacy.video_contract.as_deref(),
+                    false,
+                )
+            );
             host.release.add_permits(1);
             finish_build(&mut controller).await;
             assert_eq!(
@@ -2297,9 +2382,10 @@ mod tests {
             assert_eq!(upgraded_spec.video_contract, upgraded.video_contract);
             assert_eq!(
                 upgraded_spec.fingerprint,
-                cohort_fingerprint(
+                materialization_fingerprint(
                     &upgraded_spec.mdc_checksum,
                     upgraded.video_contract.as_deref(),
+                    crate::watcher::video_sampling_digest(&upgraded.card).as_deref(),
                     false,
                 )
             );
@@ -2308,6 +2394,59 @@ mod tests {
 
             // A retained commit is replaced in place, never committed a second time.
             assert_eq!(host.prepared_replacements.load(Ordering::SeqCst), 1);
+            assert_eq!(host.members(&group_key()), BTreeSet::from([upgraded.key]));
+            assert_eq!(host.removed_groups.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn sampling_upgrade_keeps_replacement_admitted_before_rebuild_starts() {
+        for old_defaults in [None, Some(serde_json::json!({"fps": 1}))] {
+            let (host, mut starts) = FakeHost::new();
+            let mut controller = ModelDiscoveryController::new(host.clone());
+            let new_fps = if old_defaults.is_some() { 2 } else { 1 };
+            let mut legacy = instance_with_contract(1, "same", "round_ties_even");
+            if let Some(defaults) = old_defaults {
+                legacy
+                    .card
+                    .runtime_config
+                    .runtime_data
+                    .insert("vllm_video_io_defaults".into(), defaults);
+            }
+            let mut upgraded = instance_with_contract(2, "same", "round_ties_even");
+            upgraded.card.runtime_config.runtime_data.insert(
+                "vllm_video_io_defaults".into(),
+                serde_json::json!({"fps": new_fps}),
+            );
+            assert_eq!(legacy.card.mdcsum(), upgraded.card.mdcsum());
+            assert_eq!(legacy.video_contract, upgraded.video_contract);
+
+            controller.apply_added(legacy.clone());
+            controller.start_queued_builds();
+            starts.recv().await.unwrap();
+            host.release.add_permits(1);
+            finish_build(&mut controller).await;
+            let admissions = host.admissions.lock().unwrap()[0].clone();
+
+            controller.apply_added(upgraded.clone());
+            assert_eq!(*admissions.borrow(), vec![1, 2]);
+            controller.apply_removed(&legacy.key);
+            assert_eq!(*admissions.borrow(), vec![2]);
+            assert_eq!(host.removed_groups.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                host.inventory.snapshot().pop().unwrap().1.committed,
+                HashSet::from([2])
+            );
+
+            controller.start_queued_builds();
+            let spec = starts.recv().await.unwrap();
+            assert_eq!(spec.video_contract, upgraded.video_contract);
+            assert_eq!(
+                spec.video_sampling,
+                crate::watcher::video_sampling_digest(&upgraded.card)
+            );
+            host.release.add_permits(1);
+            finish_build(&mut controller).await;
             assert_eq!(host.members(&group_key()), BTreeSet::from([upgraded.key]));
             assert_eq!(host.removed_groups.load(Ordering::SeqCst), 0);
         }

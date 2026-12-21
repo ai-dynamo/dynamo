@@ -3495,6 +3495,23 @@ def test_maybe_freeze_gc_after_init_runs_once(monkeypatch, enabled):
 @pytest.mark.parametrize("enable_lora", [True, False])
 @pytest.mark.parametrize("has_multimodal_config", [True, False])
 @pytest.mark.parametrize(
+    "configured_video_backend,sampling_defaults,portable_video_defaults",
+    [
+        (
+            "pynvvideocodec",
+            {"fps": 1, "max_frames": 32},
+            {"fps": 1, "max_frames": 32, "uniform_sampling": True},
+        ),
+        (
+            "opencv",
+            {"fps": 1, "max_frames": 32},
+            {"fps": 1, "max_frames": 32, "uniform_sampling": True},
+        ),
+        ("opencv", {}, {"uniform_sampling": True}),
+        ("qwen3_vl", {"fps": 1, "max_frames": 32}, {"fps": 1, "max_frames": 32}),
+    ],
+)
+@pytest.mark.parametrize(
     "model_type,worker_type,lora_capable",
     [
         (dynamo_llm.ModelType.Chat, dynamo_llm.WorkerType.Aggregated, True),
@@ -3512,6 +3529,9 @@ async def test_register_vllm_model_publishes_registration_contracts(
     monkeypatch,
     enable_lora,
     has_multimodal_config,
+    configured_video_backend,
+    sampling_defaults,
+    portable_video_defaults,
     model_type,
     worker_type,
     lora_capable,
@@ -3523,9 +3543,8 @@ async def test_register_vllm_model_publishes_registration_contracts(
     )
     monkeypatch.setattr(vllm_main, "_gc_frozen_after_init", False)
     video_defaults = {
-        "fps": 1,
-        "max_frames": 32,
-        "video_backend": "pynvvideocodec",
+        **sampling_defaults,
+        "video_backend": configured_video_backend,
         "device": "cuda",
         "pool_size": 2,
         "seek_mode": "approximate",
@@ -3535,7 +3554,7 @@ async def test_register_vllm_model_publishes_registration_contracts(
         order.append("register_model")
         runtime_data = kwargs["runtime_config"].runtime_data
         expected_video_defaults = (
-            {"fps": 1, "max_frames": 32}
+            portable_video_defaults
             if worker_type == dynamo_llm.WorkerType.Aggregated and has_multimodal_config
             else {}
         )

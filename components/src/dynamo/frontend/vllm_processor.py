@@ -39,7 +39,10 @@ from dynamo.common.multimodal.routing_utils import (
     build_mm_routing_info_from_features,
     mm_content_hash_hex,
 )
-from dynamo.common.multimodal.video_loader import portable_video_io_defaults
+from dynamo.common.multimodal.video_loader import (
+    portable_video_io_defaults,
+    uniform_video_backend,
+)
 from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.common.utils.media_decoder import configured_video_num_frames
 from dynamo.frontend.frontend_args import FrontendConfig
@@ -1731,9 +1734,10 @@ class EngineFactory:
             mdc.runtime_config().get("runtime_data", {}).get("vllm_video_io_defaults")
         )
         if video_io_defaults is not None:
-            model_config_kwargs["media_io_kwargs"] = {
-                "video": portable_video_io_defaults(video_io_defaults)
-            }
+            video_io_defaults = portable_video_io_defaults(video_io_defaults)
+            if video_io_defaults.pop("uniform_sampling", False):
+                video_io_defaults["video_backend"] = uniform_video_backend({})
+            model_config_kwargs["media_io_kwargs"] = {"video": video_io_defaults}
         model_config = ModelConfig(**model_config_kwargs)
         # Use processor_only cache so tensor data persists across requests.
         # The default "lru" sender cache drops tensor data on cache hits

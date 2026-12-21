@@ -179,7 +179,7 @@ def _require_vllm_video_media() -> tuple[Any, Any, Any]:
 
 def portable_video_io_defaults(video_kwargs: Dict[str, Any]) -> Dict[str, Any]:
     """Return frame sampling options that can be shared with another process."""
-    return {
+    defaults = {
         key: video_kwargs[key]
         for key in (
             "fps",
@@ -193,6 +193,11 @@ def portable_video_io_defaults(video_kwargs: Dict[str, Any]) -> Dict[str, Any]:
         )
         if key in video_kwargs
     }
+    if video_kwargs.get("uniform_sampling") is True or is_uniform_video_backend(
+        video_kwargs.get("video_backend")
+    ):
+        defaults["uniform_sampling"] = True
+    return defaults
 
 
 def has_explicit_video_sampling(media_io_kwargs: Dict[str, Any] | None) -> bool:
@@ -206,19 +211,23 @@ def has_explicit_video_sampling(media_io_kwargs: Dict[str, Any] | None) -> bool:
     )
 
 
+def is_uniform_video_backend(name: str | None) -> bool:
+    """Whether a registered backend uses vLLM's uniform frame selection."""
+    if not name:
+        return False
+    backend = vllm_video.VIDEO_LOADER_REGISTRY.name2class.get(name)
+    return backend is not None and (
+        backend.compute_frames_index_to_sample.__func__
+        == vllm_video.VideoBackend.compute_frames_index_to_sample.__func__
+    )
+
+
 def uniform_video_backend(video_kwargs: Dict[str, Any]) -> str:
     """Keep a configured uniform decoder when applying frame limits."""
     configured = (
         video_kwargs.get("video_backend") or vllm_envs.VLLM_VIDEO_LOADER_BACKEND
     )
-    backend = vllm_video.VIDEO_LOADER_REGISTRY.name2class.get(configured)
-    return (
-        configured
-        if backend is not None
-        and backend.compute_frames_index_to_sample.__func__
-        == vllm_video.VideoBackend.compute_frames_index_to_sample.__func__
-        else "opencv"
-    )
+    return configured if is_uniform_video_backend(configured) else "opencv"
 
 
 # vLLM samplers whose ``load_bytes`` keeps the frames ``compute_frames_index_to_sample``

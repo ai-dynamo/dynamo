@@ -493,18 +493,24 @@ impl ModelWatcher {
             for key in [
                 VLLM_QWEN_VIDEO_PROCESSOR_CONTRACT_RUNTIME_KEY,
                 SGLANG_QWEN_VIDEO_PROCESSOR_CONTRACT_RUNTIME_KEY,
-                "vllm_video_io_defaults",
             ] {
                 removed_video_contract |= card.runtime_config.runtime_data.remove(key).is_some();
             }
+        }
+        if spec.video_sampling.is_none() {
+            removed_video_contract |= card
+                .runtime_config
+                .runtime_data
+                .remove("vllm_video_io_defaults")
+                .is_some();
         }
         if removed_video_contract {
             tracing::warn!(
                 target: "mm_routing",
                 model_name = card.name(),
                 group = %spec.key.id(),
-                "WorkerSet members publish different video sampling or prompt-expansion contracts; \
-                 model video defaults and exact video routing disabled for this group"
+                "WorkerSet members publish different video settings; \
+                 settings without cohort agreement omitted for this group"
             );
         }
         let router_config =
@@ -1850,7 +1856,7 @@ fn lora_projection_fingerprint(
     Ok(blake3::hash(&serde_json::to_vec(&value)?).to_string())
 }
 
-/// Hashes published video sampling defaults and Qwen prompt-expansion contracts.
+/// Hashes published Qwen video prompt-expansion contracts.
 pub(super) fn qwen_video_contract_digest(card: &ModelDeploymentCard) -> Option<String> {
     let mut contracts = serde_json::Map::new();
     for key in [
@@ -1861,20 +1867,24 @@ pub(super) fn qwen_video_contract_digest(card: &ModelDeploymentCard) -> Option<S
             contracts.insert(key.to_string(), contract.clone());
         }
     }
-    if let Some(defaults) = card
-        .runtime_config
-        .runtime_data
-        .get("vllm_video_io_defaults")
-        .filter(|value| value.as_object().is_some_and(|options| !options.is_empty()))
-    {
-        contracts.insert("vllm_video_io_defaults".to_string(), defaults.clone());
-    }
     if contracts.is_empty() {
         return None;
     }
     let mut contracts = serde_json::Value::Object(contracts);
     canonicalize_json_object_keys(&mut contracts);
     Some(blake3::hash(contracts.to_string().as_bytes()).to_string())
+}
+
+pub(super) fn video_sampling_digest(card: &ModelDeploymentCard) -> Option<String> {
+    let defaults = card
+        .runtime_config
+        .runtime_data
+        .get("vllm_video_io_defaults")?
+        .as_object()
+        .filter(|defaults| !defaults.is_empty())?;
+    let mut defaults = serde_json::Value::Object(defaults.clone());
+    canonicalize_json_object_keys(&mut defaults);
+    Some(blake3::hash(defaults.to_string().as_bytes()).to_string())
 }
 
 /// Keep response-grammar metadata optional without trusting a representative card.
@@ -2107,6 +2117,7 @@ mod tests {
             fingerprint: desired.mdc_checksum.clone(),
             generation: 1,
             video_contract: desired.video_contract.clone(),
+            video_sampling: video_sampling_digest(&desired.card),
             excludes_images: false,
             encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
             representative: desired,
@@ -2237,6 +2248,7 @@ mod tests {
                 fingerprint: desired.mdc_checksum.clone(),
                 generation: 1,
                 video_contract: desired.video_contract.clone(),
+                video_sampling: video_sampling_digest(&desired.card),
                 excludes_images: desired.excludes_images,
                 encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
                 representative: desired,
@@ -2484,6 +2496,7 @@ mod tests {
                 fingerprint: desired.mdc_checksum.clone(),
                 generation: 1,
                 video_contract: desired.video_contract.clone(),
+                video_sampling: video_sampling_digest(&desired.card),
                 excludes_images: desired.excludes_images,
                 encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
                 representative: desired,
@@ -2871,6 +2884,7 @@ mod tests {
             fingerprint: desired.mdc_checksum.clone(),
             generation: 1,
             video_contract: desired.video_contract.clone(),
+            video_sampling: video_sampling_digest(&desired.card),
             excludes_images: desired.excludes_images,
             encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
             representative: desired,
@@ -2994,21 +3008,25 @@ mod tests {
             "vllm_video_io_defaults".into(),
             serde_json::json!({"num_frames": 8, "fps": 1}),
         );
-        assert_ne!(
+        assert_eq!(
             qwen_video_contract_digest(&vllm),
             qwen_video_contract_digest(&with_defaults)
         );
+        assert_ne!(
+            video_sampling_digest(&vllm),
+            video_sampling_digest(&with_defaults)
+        );
         assert_eq!(
-            qwen_video_contract_digest(&with_defaults),
-            qwen_video_contract_digest(&reordered_defaults)
+            video_sampling_digest(&with_defaults),
+            video_sampling_digest(&reordered_defaults)
         );
         with_defaults
             .runtime_config
             .runtime_data
             .insert("vllm_video_io_defaults".into(), serde_json::json!({}));
         assert_eq!(
-            qwen_video_contract_digest(&vllm),
-            qwen_video_contract_digest(&with_defaults)
+            video_sampling_digest(&vllm),
+            video_sampling_digest(&with_defaults)
         );
     }
 
@@ -4164,6 +4182,7 @@ request_classifier:
                 fingerprint: desired.mdc_checksum.clone(),
                 generation: instance as u64 + 1,
                 video_contract: desired.video_contract.clone(),
+                video_sampling: video_sampling_digest(&desired.card),
                 encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
                 excludes_images: desired.excludes_images,
                 representative: desired,
@@ -4334,6 +4353,7 @@ request_classifier:
             generation: 1,
             representative: desired.clone(),
             video_contract: desired.video_contract.clone(),
+            video_sampling: video_sampling_digest(&desired.card),
             encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
             excludes_images: desired.excludes_images,
         };
@@ -4436,6 +4456,7 @@ request_classifier:
                 generation: 1,
                 representative: desired.clone(),
                 video_contract: desired.video_contract.clone(),
+                video_sampling: video_sampling_digest(&desired.card),
                 encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
                 excludes_images: desired.excludes_images,
             };
@@ -4515,6 +4536,7 @@ request_classifier:
             generation: 1,
             representative: desired.clone(),
             video_contract: desired.video_contract.clone(),
+            video_sampling: video_sampling_digest(&desired.card),
             encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
             excludes_images: desired.excludes_images,
         };
@@ -4860,8 +4882,9 @@ request_classifier:
                 fingerprint: format!("projection-{index}"),
                 generation: index as u64 + 1,
                 representative: desired.clone(),
-                video_contract: if index == 1 {
-                    desired.video_contract.clone()
+                video_contract: desired.video_contract.clone(),
+                video_sampling: if index == 1 {
+                    video_sampling_digest(&desired.card)
                 } else {
                     None
                 },
@@ -5011,6 +5034,7 @@ request_classifier:
             encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
             representative: desired,
             video_contract: None,
+            video_sampling: None,
             excludes_images: false,
         };
         let (_admission_tx, admission_rx) = tokio::sync::watch::channel(vec![1]);
@@ -5124,6 +5148,7 @@ request_classifier:
             encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
             representative: desired,
             video_contract: None,
+            video_sampling: None,
             excludes_images: false,
         };
         let (_admission_tx, admission_rx) = tokio::sync::watch::channel(vec![1]);
@@ -5767,6 +5792,7 @@ request_classifier:
                 fingerprint: desired.mdc_checksum.clone(),
                 generation: index + 1,
                 video_contract: desired.video_contract.clone(),
+                video_sampling: video_sampling_digest(&desired.card),
                 encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
                 excludes_images: desired.excludes_images,
                 representative: desired.clone(),

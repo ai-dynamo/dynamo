@@ -126,9 +126,11 @@ under those limits.
 When `--dyn-chat-processor=vllm` renders video in the frontend, it uses the
 aggregated workers' video sampling defaults once all workers in the group
 agree. During a rolling upgrade, a group with mixed defaults remains available
-without publishing those defaults to the frontend. Decoder, device, and pool settings
-always come from the frontend's local configuration. When tensor transfer is
-unavailable, the worker decodes the URL with its own configured defaults.
+without publishing those defaults to the frontend. Decoder, device, and pool
+settings always come from the frontend's local configuration. An explicit uniform
+sampling policy is shared with the frontend, which selects its own uniform
+decoder. When tensor transfer is unavailable, the worker decodes the URL with
+its own configured defaults.
 
 Workers on vLLM 0.34 disable automatic model sampling because that version
 cannot check the model sample's decoded size before allocating frames. This

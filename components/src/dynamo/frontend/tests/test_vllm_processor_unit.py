@@ -1532,15 +1532,25 @@ async def test_generator_cache_salt_survives_multimodal_metadata(
             {
                 "fps": 1,
                 "max_frames": 32,
+                "uniform_sampling": True,
                 "video_backend": "pynvvideocodec",
                 "device": "cuda",
                 "pool_size": 2,
                 "seek_mode": "approximate",
             },
-            {"fps": 1, "max_frames": 32},
+            {"fps": 1, "max_frames": 32, "video_backend": "opencv"},
         ),
+        ({"uniform_sampling": True}, {"video_backend": "opencv"}),
+        ({"video_backend": "opencv"}, {"video_backend": "opencv"}),
     ],
-    ids=["old-worker", "empty-defaults", "configured-defaults", "remote-gpu-decoder"],
+    ids=[
+        "old-worker",
+        "empty-defaults",
+        "configured-defaults",
+        "remote-gpu-decoder",
+        "portable-uniform-sampler",
+        "legacy-uniform-reader",
+    ],
 )
 @pytest.mark.parametrize(
     ("frontend_flags", "expected_options"),
@@ -1591,6 +1601,11 @@ async def test_chat_factory_forwards_renderer_and_mm_cache_options(
     config_error = ValueError("model configuration boundary")
     model_config = Mock(side_effect=config_error)
     monkeypatch.setattr(vllm_processor_module, "ModelConfig", model_config)
+    getattr_env = vllm_envs.__getattr__
+    monkeypatch.setattr(
+        vllm_envs, "__getattr__", getattr(getattr_env, "__wrapped__", getattr_env)
+    )
+    monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", "qwen3_vl")
     runtime_data = (
         {"vllm_video_io_defaults": video_io_defaults}
         if video_io_defaults is not None
@@ -8268,9 +8283,11 @@ def test_chat_render_applies_startup_decoder_restrictions(monkeypatch, configure
 
 
 @pytest.mark.multimodal
+@pytest.mark.parametrize("frontend_backend", ["opencv", "qwen3_vl"])
 @pytest.mark.parametrize(
     "defaults,requested,expected",
     [
+        ({"video_backend": "opencv"}, {}, {"video_backend": "opencv"}),
         ({"fps": 1}, {}, {"fps": 1, "video_backend": "opencv"}),
         ({}, {"max_frames": 64}, {"max_frames": 64}),
         (
@@ -8290,6 +8307,7 @@ def test_chat_render_applies_startup_decoder_restrictions(monkeypatch, configure
         ),
     ],
     ids=[
+        "explicit-uniform-no-count",
         "portable-fps-local-decoder",
         "automatic",
         "startup-pool",
@@ -8298,7 +8316,7 @@ def test_chat_render_applies_startup_decoder_restrictions(monkeypatch, configure
     ],
 )
 def test_chat_render_keeps_model_sampling_for_video_limits(
-    monkeypatch, defaults, requested, expected
+    monkeypatch, defaults, requested, expected, frontend_backend
 ):
     tokenizer = SimpleNamespace(
         chat_template="{{ messages }}",
@@ -8313,7 +8331,7 @@ def test_chat_render_keeps_model_sampling_for_video_limits(
     monkeypatch.setattr(
         vllm_envs, "__getattr__", getattr(getattr_env, "__wrapped__", getattr_env)
     )
-    monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", "opencv")
+    monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", frontend_backend)
     config = SimpleNamespace(
         multimodal_config=SimpleNamespace(media_io_kwargs={"video": defaults})
     )
