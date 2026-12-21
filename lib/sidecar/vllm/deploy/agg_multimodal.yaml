@@ -1,0 +1,101 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Qwen3-VL image and video requests with a 128 MiB message limit.
+# Replace <tag> on both Dynamo images with a release supporting DYN_MAX_REQUEST_SIZE_MB.
+# Each hop counts its serialized payload. The separate per-data-URL limit still applies.
+
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: vllm-sidecar-agg-multimodal
+spec:
+  components:
+  - name: Frontend
+    type: frontend
+    replicas: 1
+    podTemplate:
+      spec:
+        containers:
+        - name: main
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:<tag>
+          env:
+          - name: DYN_MAX_REQUEST_SIZE_MB
+            value: "128"
+          # The frontend checks each encoded data: URL (prefix and base64)
+          # against this 16 MiB default. Raise it here for larger inline media.
+          # The sidecar and engine use the separate message limits below.
+          - name: DYN_MM_MAX_DATA_URL_MB
+            value: "16"
+  - name: worker
+    type: worker
+    replicas: 1
+    podTemplate:
+      spec:
+        initContainers:
+        - name: runtime
+          # dynamo-sidecar ships the native binary. On a Dynamo runtime image
+          # (vllm-runtime), use command: [python3, -m, dynamo.vllm.sidecar].
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
+          env:
+          - name: DYN_MAX_REQUEST_SIZE_MB
+            value: "128"
+          command:
+          - dynamo-vllm-sidecar
+          args:
+          - --grpc-endpoint
+          - 127.0.0.1:30001
+          - --dyn-reasoning-parser
+          - qwen3
+          - --dyn-tool-call-parser
+          - hermes
+          restartPolicy: Always
+        containers:
+        - name: main
+          image: vllm/vllm-openai:v0.35.0
+          env:
+          - name: VLLM_USE_RUST_FRONTEND
+            value: '1'
+          # vLLM Rust shares this byte limit across HTTP and gRPC (128 MiB).
+          - name: VLLM_HTTP_MAX_REQUEST_BODY_SIZE
+            value: "134217728"
+          startupProbe:
+            grpc:
+              port: 30001
+              # Overall gRPC health mirrors Control and Inference (verified on vLLM
+              # v0.28.0); reverify when upgrading vLLM.
+              service: ""
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 180
+          readinessProbe:
+            grpc:
+              port: 30001
+              service: ""
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            grpc:
+              port: 30001
+              service: ""
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            limits:
+              nvidia.com/gpu: '1'
+            requests:
+              ephemeral-storage: 2Gi
+          command:
+          - vllm
+          - serve
+          - Qwen/Qwen3-VL-2B-Thinking
+          args:
+          - --host
+          - 0.0.0.0
+          - --grpc-port
+          - '30001'
+          - --reasoning-parser
+          - qwen3
+  backendFramework: vllm

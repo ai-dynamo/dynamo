@@ -77,8 +77,33 @@ func newDCDWorkloadRenderer(
 	}
 }
 
+// workloadDependencyReadError keeps failed dependency reads retryable during rendering.
+type workloadDependencyReadError struct{ error }
+
+func (e workloadDependencyReadError) Unwrap() error { return e.error }
+
+// workloadDependencyReader distinguishes read failures from invalid render inputs.
+type workloadDependencyReader struct{ client.Reader }
+
+func (r workloadDependencyReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if err := r.Reader.Get(ctx, key, obj, opts...); err != nil {
+		if k8serrors.IsNotFound(err) {
+			return err
+		}
+		return workloadDependencyReadError{err}
+	}
+	return nil
+}
+
+func (r workloadDependencyReader) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if err := r.Reader.List(ctx, list, opts...); err != nil {
+		return workloadDependencyReadError{err}
+	}
+	return nil
+}
+
 func (r *DynamoComponentDeploymentReconciler) workloadRenderer() *dcdWorkloadRenderer {
-	return newDCDWorkloadRenderer(r.Client, r.Config, r.RuntimeConfig, r.DockerSecretRetriever)
+	return newDCDWorkloadRenderer(workloadDependencyReader{r.Client}, r.Config, r.RuntimeConfig, r.DockerSecretRetriever)
 }
 
 // renderMultinodePodTemplateSpecs renders the leader and worker pod templates
@@ -146,6 +171,9 @@ func (r *dcdWorkloadRenderer) renderMultinodePodTemplateSpecsForDGDComponent(
 
 		// Legacy normalization already merged graph env and removed absent policy settings.
 		environmentOptions := dynamo.GenerateBasePodSpecOptions{}
+		if backendFramework == dynamo.BackendFrameworkTRTLLM && component.GetNumberOfNodes() > 1 && dynamo.GetComponentDynamoSidecar(component) == nil && dgd.UID != "" && compatibility.TRTLLMPerDGDMPISSHKey.Enabled(dgd.Annotations) {
+			environmentOptions.MPISSHSecretName = dynamo.MPISSHSecretName(dgd.UID)
+		}
 		if compatibility.OrderedEnvironmentVariables.Enabled(dgd.Annotations) {
 			environmentOptions.GeneralEnvironment = dgd.Spec.Env
 		}
@@ -364,7 +392,15 @@ func (r *dcdWorkloadRenderer) generatePodTemplateSpec(
 			podTemplate.Labels[commonconsts.KubeLabelDynamoWorkerHash] = workerHash
 		}
 	}
-	return r.generateComponentPodTemplateSpec(
+	// Graph children select an owned key only for generated TRT-LLM MPI volumes.
+	environmentOptions := dynamo.GenerateBasePodSpecOptions{
+		GeneralEnvironment: dcd.Spec.Env,
+		KVTransferPolicy:   dynamo.DCDKVTransferPolicyEnvironment(dcd, component),
+	}
+	if uid, managed := managedDGDUIDForDCD(dcd); managed && backendFramework == dynamo.BackendFrameworkTRTLLM && component.GetNumberOfNodes() > 1 && dynamo.GetComponentDynamoSidecar(component) == nil && compatibility.TRTLLMPerDGDMPISSHKey.Enabled(dynamo.GetPodTemplateAnnotations(component)) {
+		environmentOptions.MPISSHSecretName = dynamo.MPISSHSecretName(uid)
+	}
+	template, err := r.generateComponentPodTemplateSpec(
 		ctx,
 		componentForRendering,
 		podLabels,
@@ -379,9 +415,13 @@ func (r *dcdWorkloadRenderer) generatePodTemplateSpec(
 		role,
 		checkpointInfo,
 		containerGPUs,
-		dynamo.GenerateBasePodSpecOptions{GeneralEnvironment: dcd.Spec.Env,
-			KVTransferPolicy: dynamo.DCDKVTransferPolicyEnvironment(dcd, component)},
+		environmentOptions,
 	)
+	if err != nil {
+		return nil, err
+	}
+
+	return template, nil
 }
 
 func (r *dcdWorkloadRenderer) generateComponentPodTemplateSpec(

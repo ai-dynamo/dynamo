@@ -13,10 +13,14 @@ import pytest
 import torch
 from PIL import Image
 from vllm import SamplingParams
-from vllm.multimodal.cache import MultiModalProcessorOnlyCache
+from vllm.multimodal.cache import (
+    LruKeyReplicatedSenderCache,
+    MultiModalProcessorOnlyCache,
+)
 from vllm.multimodal.media.image import ImageMediaIO
 from vllm.multimodal.parse import (
     MultiModalDataItems,
+    MultiModalDataParser,
     VisionChunkProcessorItems,
     parse_mm_uuids,
 )
@@ -25,6 +29,7 @@ from vllm.multimodal.processing.processor import BaseMultiModalProcessor
 from vllm.renderers.base import BaseRenderer
 from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.exceptions import EngineGenerateError
+from vllm.v1.engine.input_processor import InputProcessor
 
 import dynamo.common.multimodal.video_loader as video_loader_module
 from dynamo.common.constants import DisaggregationMode
@@ -315,7 +320,7 @@ async def test_extracts_mixed_url_data_url_and_decoded_media():
 
     assert result == {"image": image, "video": video, "audio": [audio_a, audio_b]}
     processor.image_loader.load_image_batch.assert_awaited_once_with(
-        image_items, cache_scope=None, preserve_uuid_slots=True
+        image_items, cache_scope=None, preserve_uuid_slots=True, to_rgb=None
     )
     processor.video_loader.load_video_batch.assert_awaited_once_with(video_items, {})
     processor.audio_loader.load_audio_batch.assert_awaited_once_with(audio_items)
@@ -337,7 +342,7 @@ async def test_image_cache_uses_frontend_scope():
     )
 
     processor.image_loader.load_image_batch.assert_awaited_once_with(
-        image_items, cache_scope="session-42", preserve_uuid_slots=True
+        image_items, cache_scope="session-42", preserve_uuid_slots=True, to_rgb=None
     )
 
 
@@ -356,7 +361,7 @@ async def test_image_cache_has_no_scope_for_malformed_scope():
     )
 
     processor.image_loader.load_image_batch.assert_awaited_once_with(
-        image_items, cache_scope=None, preserve_uuid_slots=True
+        image_items, cache_scope=None, preserve_uuid_slots=True, to_rgb=None
     )
 
 
@@ -415,8 +420,16 @@ def _pixels(image: Image.Image) -> tuple[str, tuple[int, int], bytes]:
     return image.mode, image.size, image.tobytes()
 
 
-def _vllm_pixels(content: bytes) -> tuple[str, tuple[int, int], bytes]:
-    return _pixels(ImageMediaIO(image_mode="RGB").load_bytes(content).media)
+def _vllm_pixels(
+    content: bytes, image_kwargs: dict | None = None
+) -> tuple[str, tuple[int, int], bytes]:
+    image_io = ImageMediaIO(image_mode="RGB", **(image_kwargs or {}))
+    return _pixels(image_io.load_bytes(content).media)
+
+
+def _red_background() -> dict:
+    # A new dict on each call, so a test cannot change another test's options.
+    return {"rgba_background_color": [255, 0, 0]}
 
 
 @pytest.mark.asyncio
@@ -435,32 +448,117 @@ async def test_worker_transparent_pixels_become_white():
     ]
 
 
+_TRANSPARENT_IMAGES = (
+    pytest.param(_rgba_ink_png, id="rgba"),
+    pytest.param(lambda: _encode_image(_ink_on_transparent("LA")), id="grey_alpha"),
+    pytest.param(_palette_with_transparent_entry, id="palette_transparent_entry"),
+    pytest.param(
+        lambda: _encode_image(_ink_on_transparent("RGBA"), "WEBP", lossless=True),
+        id="webp_alpha",
+    ),
+    pytest.param(
+        lambda: _encode_image(_ink_on_transparent("RGBA"), exif=_exif_rotate_90()),
+        id="rgba_with_exif_rotation",
+    ),
+)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "build_image",
-    [
-        pytest.param(_rgba_ink_png, id="rgba"),
-        pytest.param(lambda: _encode_image(_ink_on_transparent("LA")), id="grey_alpha"),
-        pytest.param(_palette_with_transparent_entry, id="palette_transparent_entry"),
-        pytest.param(
-            lambda: _encode_image(_ink_on_transparent("RGBA"), "WEBP", lossless=True),
-            id="webp_alpha",
-        ),
-        pytest.param(
-            lambda: _encode_image(_ink_on_transparent("RGBA"), exif=_exif_rotate_90()),
-            id="rgba_with_exif_rotation",
-        ),
-    ],
+    "build_options", [None, _red_background], ids=["default", "red_background"]
 )
-async def test_worker_image_matches_vllm_loader(build_image):
+@pytest.mark.parametrize("build_image", _TRANSPARENT_IMAGES)
+async def test_worker_image_matches_vllm_loader(build_image, build_options):
     content = build_image()
     processor = _processor(real_image_loader=True)
+    request = _image_request(content)
+    if build_options is not None:
+        request["media_io_kwargs"] = {"image": build_options()}
 
-    result = await processor.extract_multimodal_data(
-        _image_request(content), "request-1", None
+    result = await processor.extract_multimodal_data(request, "request-1", None)
+
+    options = None if build_options is None else build_options()
+    assert _pixels(result["image"]) == _vllm_pixels(content, options)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "image_kwargs",
+    [
+        pytest.param("white", id="not_an_object"),
+        pytest.param(None, id="null"),
+        pytest.param({"rgba_background_color": [256, 0, 0]}, id="out_of_range"),
+        pytest.param({"rgba_background_color": [255, 0]}, id="two_values"),
+        pytest.param({"image_mode": "L"}, id="grey_mode"),
+        pytest.param({"image_mode": None}, id="keep_alpha"),
+        pytest.param({"decoded_budget": None}, id="loader_argument"),
+    ],
+)
+async def test_worker_rejects_malformed_image_media_io_kwargs(image_kwargs):
+    processor = _processor(real_image_loader=True)
+    request = {
+        **_image_request(_rgba_ink_png()),
+        "media_io_kwargs": {"image": image_kwargs},
+    }
+
+    with pytest.raises(mod.InvalidArgument, match="media_io_kwargs"):
+        await processor.extract_multimodal_data(request, "request-1", None)
+
+
+@pytest.mark.asyncio
+async def test_worker_prompt_keys_vllm_cache_on_background():
+    """With frontend hashes, vLLM's cache key must still change with the background."""
+    processor = _processor()
+
+    async def vllm_hash(media_io_kwargs: dict | None) -> list[str]:
+        request = {
+            **_image_request(_rgba_ink_png()),
+            "token_ids": [1, 2, 3],
+            "extra_args": {"mm_hashes": ["0123456789abcdef"]},
+        }
+        if media_io_kwargs is not None:
+            request["media_io_kwargs"] = media_io_kwargs
+        prompt = await _build_prompt(
+            processor, request, {"image": Image.new("RGB", (4, 2))}, None
+        )
+        inputs = ProcessorInputs(
+            prompt=prompt["prompt_token_ids"],
+            mm_data_items=MultiModalDataParser().parse_mm_data(
+                prompt["multi_modal_data"]
+            ),
+            mm_uuid_items=prompt.get("multi_modal_uuids"),
+            media_io_kwargs=prompt.get("media_io_kwargs") or {},
+        )
+        return inputs.get_mm_hashes("test-model", "blake3")["image"]
+
+    white = await vllm_hash(None)
+    assert (
+        await vllm_hash({"image": {"rgba_background_color": [255, 255, 255]}}) == white
     )
+    assert await vllm_hash({"image": _red_background()}) != white
 
-    assert _pixels(result["image"]) == _vllm_pixels(content)
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bare_url", [False, True], ids=["url_variant", "bare_url"])
+async def test_worker_loads_image_itself_when_request_sets_image_options(bare_url):
+    """The encode worker gets no media_io_kwargs, so the worker loads such an image itself."""
+    processor = _processor(real_image_loader=True)
+    processor.embedding_loader = SimpleNamespace(
+        load_multimodal_embeddings=AsyncMock(return_value={"image": object()})
+    )
+    request = {
+        **_image_request(_rgba_ink_png()),
+        "media_io_kwargs": {"image": _red_background()},
+    }
+    if bare_url:
+        # The encoder path also takes an image item as a bare URL string.
+        items = request["multi_modal_data"]["image_url"]
+        items[0] = items[0]["Url"]
+
+    result = await processor.extract_multimodal_data(request, "request-1", None)
+
+    processor.embedding_loader.load_multimodal_embeddings.assert_not_awaited()
+    assert _pixels(result["image"]) == _vllm_pixels(_rgba_ink_png(), _red_background())
 
 
 @pytest.mark.asyncio
@@ -616,6 +714,18 @@ async def test_worker_video_media_io_kwargs_control_nvdec_decode(
 
 
 @pytest.mark.asyncio
+async def test_worker_rejects_null_video_media_io_kwargs():
+    processor = _processor()
+    request = {
+        "multi_modal_data": {"video_url": [{"Url": "https://example.com/video.mp4"}]},
+        "media_io_kwargs": {"video": None},
+    }
+
+    with pytest.raises(mod.InvalidArgument, match="media_io_kwargs"):
+        await processor.extract_multimodal_data(request, "request-1", None)
+
+
+@pytest.mark.asyncio
 async def test_merges_encoder_images_with_local_video_and_decoded_fallback():
     processor = _processor()
     encoded_image = {"image_embeds": object()}
@@ -679,7 +789,7 @@ async def test_extracts_uuid_only_media_as_aligned_none_slots():
 
     assert result == {"image": [image, None]}
     processor.image_loader.load_image_batch.assert_awaited_once_with(
-        image_items, cache_scope=None, preserve_uuid_slots=True
+        image_items, cache_scope=None, preserve_uuid_slots=True, to_rgb=None
     )
     processor.embedding_loader.load_multimodal_embeddings.assert_not_awaited()
 
@@ -698,7 +808,7 @@ async def test_extracts_uuid_only_unified_vision_chunk_as_bare_none_slot():
 
     assert result == {"vision_chunk": [None]}
     processor.image_loader.load_image_batch.assert_awaited_once_with(
-        image_items, cache_scope=None, preserve_uuid_slots=True
+        image_items, cache_scope=None, preserve_uuid_slots=True, to_rgb=None
     )
 
 
@@ -1067,7 +1177,12 @@ def test_vllm_processor_cache_handles_uuid_only_unified_vision_chunk():
     processor_inputs = ProcessorInputs([], data_items, uuid_items)
     mm_hashes = processor_inputs.get_mm_hashes("test-model", "blake3")
 
-    assert mm_hashes == {"vision_chunk": ["catalog/image:v2"]}
+    # vLLM 0.33 (enterprise) and 0.34 (CPU/XPU) omit the uuid: domain prefix;
+    # remove the unprefixed case once they ship 0.35.
+    assert mm_hashes in (
+        {"vision_chunk": ["uuid:catalog/image:v2"]},
+        {"vision_chunk": ["catalog/image:v2"]},
+    )
 
     empty_items = MultiModalDataItems()
     parse_mm_data = MagicMock(return_value=empty_items)
@@ -1776,7 +1891,7 @@ async def test_non_qwen_decode_keeps_original_tokens_when_image_loads():
     assert "cache_salt" not in prepared.prompt
     assert prepared.prompt.get("type") != "multimodal"
     processor.image_loader.load_image_batch.assert_awaited_once_with(
-        image_items, cache_scope=None, preserve_uuid_slots=True
+        image_items, cache_scope=None, preserve_uuid_slots=True, to_rgb=None
     )
 
 
@@ -1917,7 +2032,7 @@ async def test_non_qwen_decode_awaits_image_loader_for_url():
     assert prepared.prompt["multi_modal_data"] == {"image": image}
     assert "cache_salt" not in prepared.prompt
     processor.image_loader.load_image_batch.assert_awaited_once_with(
-        image_items, cache_scope=None, preserve_uuid_slots=True
+        image_items, cache_scope=None, preserve_uuid_slots=True, to_rgb=None
     )
     called_items = processor.image_loader.load_image_batch.call_args[0][0]
     assert called_items[0]["Url"] == "https://example.com/a1b2c3d4e5f60718.png"
@@ -1953,7 +2068,7 @@ async def test_non_qwen_decode_loads_data_url_via_image_loader():
     assert prepared.prompt["multi_modal_data"] == {"image": image}
     assert "cache_salt" not in prepared.prompt
     processor.image_loader.load_image_batch.assert_awaited_once_with(
-        image_items, cache_scope=None, preserve_uuid_slots=True
+        image_items, cache_scope=None, preserve_uuid_slots=True, to_rgb=None
     )
     called_items = processor.image_loader.load_image_batch.call_args[0][0]
     assert called_items[0]["Url"] == data_url
@@ -1993,7 +2108,7 @@ async def test_non_qwen_decode_loads_decoded_nixl_when_frontend_decoding():
     assert prepared.prompt["multi_modal_data"] == {"image": image}
     assert "cache_salt" not in prepared.prompt
     processor.image_loader.load_image_batch.assert_awaited_once_with(
-        image_items, cache_scope=None, preserve_uuid_slots=True
+        image_items, cache_scope=None, preserve_uuid_slots=True, to_rgb=None
     )
 
 
@@ -2021,11 +2136,20 @@ async def test_decode_reloads_video_media():
     processor.video_loader.load_video_batch.assert_awaited_once()
 
 
+def _lru_engine_client(input_processor) -> SimpleNamespace:
+    return SimpleNamespace(
+        input_processor=input_processor,
+        renderer=SimpleNamespace(
+            mm_processor_cache=MagicMock(spec=LruKeyReplicatedSenderCache)
+        ),
+    )
+
+
 @pytest.mark.asyncio
 async def test_receive_transferred_kwargs_injects_vllm_cache(monkeypatch):
     input_processor = SimpleNamespace(inject_into_mm_cache=MagicMock())
     processor = _processor()
-    processor.engine_client = SimpleNamespace(input_processor=input_processor)
+    processor.engine_client = _lru_engine_client(input_processor)
     item = MagicMock(spec=mod.MultiModalKwargsItem)
     monkeypatch.setattr(mod, "decode_mm_kwargs_item", lambda payload: item)
     receiver = SimpleNamespace(
@@ -2058,7 +2182,7 @@ async def test_receive_transferred_kwargs_injects_vllm_cache(monkeypatch):
 async def test_receive_transferred_kwargs_marks_vllm_feature_hash(monkeypatch):
     input_processor = SimpleNamespace(inject_into_mm_cache=MagicMock())
     processor = _processor()
-    processor.engine_client = SimpleNamespace(input_processor=input_processor)
+    processor.engine_client = _lru_engine_client(input_processor)
     item = MagicMock(spec=mod.MultiModalKwargsItem)
     monkeypatch.setattr(mod, "decode_mm_kwargs_item", lambda payload: item)
     receiver = SimpleNamespace(
@@ -2094,7 +2218,7 @@ async def test_receive_transferred_kwargs_uses_grouped_metadata_and_vision_chunk
 ):
     input_processor = SimpleNamespace(inject_into_mm_cache=MagicMock())
     processor = _processor(unified_vision_chunk=True)
-    processor.engine_client = SimpleNamespace(input_processor=input_processor)
+    processor.engine_client = _lru_engine_client(input_processor)
     item = MagicMock(spec=mod.MultiModalKwargsItem)
     monkeypatch.setattr(mod, "decode_mm_kwargs_item", lambda payload: item)
     receiver = SimpleNamespace(
@@ -2159,7 +2283,7 @@ async def test_receive_transferred_kwargs_falls_back_to_metadata_hashes(monkeypa
 async def test_receive_transferred_kwargs_rejects_partial_feature_transfer(monkeypatch):
     input_processor = SimpleNamespace(inject_into_mm_cache=MagicMock())
     processor = _processor()
-    processor.engine_client = SimpleNamespace(input_processor=input_processor)
+    processor.engine_client = _lru_engine_client(input_processor)
     item = MagicMock(spec=mod.MultiModalKwargsItem)
     monkeypatch.setattr(mod, "decode_mm_kwargs_item", lambda payload: item)
     receiver = SimpleNamespace(
@@ -2182,6 +2306,169 @@ async def test_receive_transferred_kwargs_rejects_partial_feature_transfer(monke
         )
 
     input_processor.inject_into_mm_cache.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cache_type", [MultiModalProcessorOnlyCache, None])
+async def test_receive_transferred_kwargs_skips_injection_without_lru_cache(
+    monkeypatch, cache_type
+):
+    input_processor = SimpleNamespace(inject_into_mm_cache=MagicMock())
+    processor = _processor()
+    cache = None if cache_type is None else MagicMock(spec=cache_type)
+    processor.engine_client = SimpleNamespace(
+        input_processor=input_processor,
+        renderer=SimpleNamespace(mm_processor_cache=cache),
+    )
+    item = MagicMock(spec=mod.MultiModalKwargsItem)
+    monkeypatch.setattr(mod, "decode_mm_kwargs_item", lambda payload: item)
+    receiver = SimpleNamespace(
+        receive=AsyncMock(return_value={"__pickled_kwargs_item__": [b"payload"]})
+    )
+
+    result = await processor._receive_mm_kwargs(
+        {
+            "mm_hashes": ["0123456789abcdef"],
+            "mm_placeholders": [[1, 2]],
+            "expanded_token_ids": [10, 11, 12],
+        },
+        "shm",
+        receiver,
+        SimpleNamespace(modality="image", mm_hashes=[]),
+    )
+
+    assert result["mm_kwargs"] == {"image": [item]}
+    input_processor.inject_into_mm_cache.assert_not_called()
+
+
+class _SenderCacheRenderer(SimpleNamespace):
+    """vLLM's sender-cache invalidation queue, without the rest of the renderer.
+
+    Binds vLLM 0.34.0's private ``BaseRenderer._drain_mm_cache_invalidations``
+    and needs its private ``_mm_cache_invalidation_lock`` and
+    ``_pending_mm_cache_invalidations`` fields; update them if vLLM renames them.
+    """
+
+    queue_mm_cache_invalidations = BaseRenderer.queue_mm_cache_invalidations
+    drain_mm_cache_invalidations = BaseRenderer._drain_mm_cache_invalidations
+
+    def update_mm_cache_stats(self) -> None:
+        pass
+
+
+class _InjectingInputProcessor(SimpleNamespace):
+    inject_into_mm_cache = InputProcessor.inject_into_mm_cache
+
+
+@pytest.mark.asyncio
+async def test_raw_render_after_transfer_does_not_hit_injected_cache_entry(
+    monkeypatch,
+):
+    """A transferred item must not leave its raw-media render empty prompt updates.
+
+    vLLM injects a transferred item into its sender cache with empty
+    prompt_updates. A later raw-media render of the same hash (a mixed-modality
+    request, or a frontend that does not transfer) would hit that entry and fail
+    to apply its prompt replacement.
+    """
+    cache = LruKeyReplicatedSenderCache(
+        SimpleNamespace(
+            get_multimodal_config=lambda: SimpleNamespace(mm_processor_cache_gb=1)
+        )
+    )
+    renderer = _SenderCacheRenderer(
+        mm_processor_cache=cache,
+        _mm_cache_invalidation_lock=threading.Lock(),
+        _pending_mm_cache_invalidations=set(),
+    )
+    processor = _processor()
+    processor.engine_client = SimpleNamespace(
+        input_processor=_InjectingInputProcessor(renderer=renderer),
+        renderer=renderer,
+    )
+    monkeypatch.setattr(
+        mod, "decode_mm_kwargs_item", lambda payload: _real_kwargs_item()
+    )
+    receiver = SimpleNamespace(
+        receive=AsyncMock(return_value={"__pickled_kwargs_item__": [b"payload"]})
+    )
+    image = Image.new("RGB", (1, 1))
+    processor.image_loader.load_image_batch.return_value = [image]
+    processor.video_loader.load_video_batch.return_value = [object()]
+    transferred_hash = "0123456789abcdef"
+    marked_hash = transferred_hash + "0" * 48
+
+    async def transfer(extra_args, metadata_hashes):
+        await processor._receive_mm_kwargs(
+            {
+                **extra_args,
+                "mm_placeholders": [[1, 2]],
+                "expanded_token_ids": [10, 11, 12],
+            },
+            "shm",
+            receiver,
+            SimpleNamespace(modality="image", mm_hashes=metadata_hashes),
+        )
+
+    async def render_raw(multi_modal_data, extra_args):
+        await processor.prepare_input(
+            {
+                "token_ids": [1, 2],
+                "multi_modal_data": multi_modal_data,
+                "extra_args": extra_args,
+            },
+            "raw",
+            None,
+            DisaggregationMode.AGGREGATED,
+        )
+        # vLLM drains the queue when the render starts.
+        renderer.drain_mm_cache_invalidations()
+
+    image_url = {"image_url": [{"Url": "https://example.com/a.png"}]}
+    await transfer({"mm_hashes": [transferred_hash]}, [])
+    assert cache.is_cached_item(marked_hash)
+
+    # A raw request for a hash that was never transferred queues nothing.
+    other_hash = "fedcba9876543210" + "0" * 48
+    cache.get_and_update_item((_real_kwargs_item(), ["update"]), other_hash)
+    await render_raw(image_url, {"mm_hashes": ["fedcba9876543210"]})
+    assert cache.is_cached_item(other_hash)
+
+    await render_raw(image_url, {"mm_hashes": [transferred_hash]})
+    assert not cache.is_cached_item(marked_hash)
+
+    # The render caches the real prompt updates; later requests keep them.
+    cache.get_and_update_item((_real_kwargs_item(), ["update"]), marked_hash)
+    await transfer({"mm_hashes": [transferred_hash]}, [])
+    await render_raw(image_url, {"mm_hashes": [transferred_hash]})
+    assert cache.get_and_update_item(None, marked_hash) == (None, ["update"])
+
+    # A new forwarded hash is recorded; a raw item with no Dynamo UUID cannot
+    # hit it, so it must stay cached below.
+    new_marked_hash = "1111111111111111" + "0" * 48
+    await transfer({"mm_hashes": ["1111111111111111"]}, [])
+    assert processor._injected_mm_hashes == {new_marked_hash: False}
+
+    # Without forwarded hashes, the transfer injects under vLLM's native hash.
+    # Past the prune point, the record drops hashes vLLM no longer caches.
+    processor._injected_mm_hashes["evicted_hash"] = True
+    processor._injected_mm_hashes_prune_at = 1
+    await transfer({}, ["native_hash"])
+    assert cache.is_cached_item("native_hash")
+    assert processor._injected_mm_hashes == {
+        new_marked_hash: False,
+        "native_hash": True,
+    }
+    assert processor._injected_mm_hashes_prune_at == mod._INJECTED_MM_HASHES_PRUNE_AT
+
+    await render_raw(
+        {"video_url": [{"Url": "https://example.com/v.mp4"}]},
+        {"mm_processor_kwargs": {"fps": 1}},
+    )
+    assert not cache.is_cached_item("native_hash")
+    assert cache.is_cached_item(new_marked_hash)
+    assert processor._injected_mm_hashes == {new_marked_hash: False}
+    assert cache.is_cached_item(marked_hash)
 
 
 def _real_kwargs_item(key: str = "pixel_values"):

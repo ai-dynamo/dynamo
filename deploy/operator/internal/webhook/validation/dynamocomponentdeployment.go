@@ -191,6 +191,11 @@ func (v *dynamoComponentDeploymentValidation) validateDynamoComponentDeploymentS
 
 	var allErrs field.ErrorList
 
+	// Runtime power is owned by the graph's power controller.
+	if spec.Experimental != nil && spec.Experimental.Power != nil {
+		allErrs = append(allErrs, field.Forbidden(fldPath.Child("experimental", "power"), "runtime power limits are supported only on DynamoGraphDeployment components"))
+	}
+
 	// Report the backend framework resolution failure rendering would hit, so no admitted component fails later.
 	if _, err := dynamo.DetermineBackendFrameworkForComponent(&spec.DynamoComponentDeploymentSharedSpec, spec.BackendFramework); err != nil {
 		allErrs = append(allErrs, field.Invalid(fldPath.Child("backendFramework"), spec.BackendFramework, err.Error()))

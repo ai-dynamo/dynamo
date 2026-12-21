@@ -125,12 +125,12 @@ async fn output_budget_is_clamped_to_the_remaining_context_window() {
         ));
         assert_eq!(terminal.usage.as_ref().unwrap().completion_tokens, 4);
 
-        for prompt_len in [8, 9] {
+        for (prompt_len, code) in [(8, Code::InvalidArgument), (9, Code::Internal)] {
             clamped.input = Some(pb::generate_request::Input::TokenIds(pb::TokenIds {
                 ids: vec![1; prompt_len],
             }));
             let error = generate_error(&service, clamped.clone()).await;
-            assert_eq!(error.code(), Code::InvalidArgument);
+            assert_eq!(error.code(), code);
             assert!(error.message().contains("context length"), "{error}");
         }
     }
@@ -607,6 +607,39 @@ async fn a_matched_stop_token_ends_the_request_with_stop_and_a_match() {
             r#match: Some(pb::stop_match::Match::StopTokenId(stop_token)),
         })
     );
+}
+
+#[tokio::test]
+async fn a_visible_stop_token_is_streamed_before_the_terminal() {
+    let service = service();
+    let stop_token = deterministic_token_id(config().seed, "req-stop-visible", 2);
+    let mut stopping = request("req-stop-visible", 8);
+    stopping.stopping = Some(pb::StoppingOptions {
+        max_tokens: Some(8),
+        conditions: vec![pb::StopCondition {
+            condition: Some(pb::stop_condition::Condition::StopTokenId(stop_token)),
+        }],
+        include_stop_in_output: Some(true),
+        ..Default::default()
+    });
+
+    let responses = drain(&service, stopping).await.unwrap();
+    let events = events(&responses);
+    let streamed: Vec<u32> = events
+        .iter()
+        .filter_map(|event| match event {
+            pb::generate_response::Event::Token(token) => Some(&token.tokens),
+            _ => None,
+        })
+        .flatten()
+        .map(|token| token.token_id)
+        .collect();
+    assert_eq!(streamed.len(), 3, "the matched stop token must be streamed");
+    assert_eq!(streamed[2], stop_token);
+    let pb::generate_response::Event::Finished(finished) = events.last().unwrap() else {
+        panic!("the stream must end with a terminal");
+    };
+    assert_eq!(finished.reason, pb::FinishReason::Stop as i32);
 }
 
 /// `min_tokens` outranks a stop condition, as it does on a real engine.

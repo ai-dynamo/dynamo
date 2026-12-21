@@ -68,6 +68,7 @@ from dynamo.llm import (
 )
 from dynamo.runtime import Endpoint
 from dynamo.runtime.logging import configure_dynamo_logging
+from dynamo.vllm.kv_connector_protocols import MULTI_CONNECTOR_WRAPPERS
 from dynamo.vllm.kv_hints import kvcr_host_capacity_blocks, publish_kv_hint_capabilities
 from dynamo.vllm.nixl_telemetry import allow_nixl_telemetry_capture
 from dynamo.vllm.worker_factory import WorkerFactory
@@ -75,7 +76,11 @@ from dynamo.vllm.worker_factory import WorkerFactory
 from . import envs
 from .args import Config, configure_rl_logprobs_mode, parse_args_with_model_fetch
 from .backend_args import _configured_artifact_router_profile
-from .cache_info import get_configured_kv_event_block_size
+from .cache_info import (
+    DYNAMO_RECURRENT_KV_LAYOUT_KEY,
+    get_configured_kv_event_block_size,
+    recurrent_kv_layout,
+)
 from .capacity import (
     get_metrics_model_name,
     get_spec_decode_runtime_data,
@@ -117,6 +122,7 @@ from .publisher import DYNAMO_COMPONENT_REGISTRY, StatLoggerFactory
 from .snapshot import apply_restore_served_model_name, prepare_snapshot_engine
 from .state_agent import (
     StateAgentLifecycle,
+    drop_state_agent_section,
     start_attachment_owner,
     state_agent_settings,
 )
@@ -610,6 +616,71 @@ def _resolve_video_token_id(vllm_config: VllmConfig) -> Optional[int]:
     return None
 
 
+def _publishes_kv_events(config: Config) -> bool:
+    if not config.engine_args.enable_prefix_caching:
+        return False
+
+    if config.engine_args.kv_events_config is None:
+        return False
+
+    # Check if kv_cache_events are explicitly disabled
+    if not config.engine_args.kv_events_config.enable_kv_cache_events:
+        logger.info(
+            "KV event publishing skipped: enable_kv_cache_events=False in kv_events_config"
+        )
+        return False
+
+    return True
+
+
+def _warn_if_offloaded_kv_is_invisible_to_router(vllm_config: VllmConfig) -> None:
+    """Warn when an OffloadingConnector publishes CPU KV events the router cannot index.
+
+    Without ``self_describing_kv_events``, vLLM publishes placeholder CPU events
+    with no token payload, so KV routing sees only GPU-resident blocks.
+    ``--kv-offloading-backend native`` builds such a connector config.
+    """
+    kv_cfg = getattr(vllm_config, "kv_transfer_config", None)
+    if kv_cfg is None:
+        return
+    connectors = [
+        (kv_cfg.kv_connector, kv_cfg.kv_connector_extra_config or {}),
+    ]
+    if kv_cfg.kv_connector in MULTI_CONNECTOR_WRAPPERS:
+        connectors.extend(
+            (entry.get("kv_connector"), entry.get("kv_connector_extra_config") or {})
+            for entry in (kv_cfg.kv_connector_extra_config or {}).get("connectors", [])
+            if isinstance(entry, dict)
+        )
+    if any(
+        name == "OffloadingConnector"
+        and extra.get("self_describing_kv_events") is not True
+        for name, extra in connectors
+    ):
+        logger.warning(
+            "OffloadingConnector is publishing CPU KV events without "
+            '"self_describing_kv_events": true, so the KV router cannot see '
+            "CPU-offloaded blocks and routes on GPU-resident KV only. Set it in "
+            "kv_connector_extra_config of --kv-transfer-config "
+            "(--kv-offloading-backend native does not set it)."
+        )
+
+
+def publish_recurrent_kv_layout(
+    runtime_config: ModelRuntimeConfig, vllm_config: VllmConfig
+) -> None:
+    """Advertise the recurrent layout the KV event publisher was set up with.
+
+    Only ``setup_kv_event_publisher`` records one, so a worker that sets up no
+    KV event publisher is not advertised as hybrid.
+    """
+    layout = (vllm_config.additional_config or {}).get(DYNAMO_RECURRENT_KV_LAYOUT_KEY)
+    if isinstance(layout, dict):
+        runtime_config.set_engine_specific(
+            "kv_cache_group_layout_v1", json.dumps(layout)
+        )
+
+
 def setup_kv_event_publisher(
     config: Config,
     generate_endpoint: Endpoint,
@@ -627,18 +698,17 @@ def setup_kv_event_publisher(
     Returns:
         List of KvEventPublisher instances (one per dp_rank) if prefix caching is enabled, None otherwise.
     """
-    if not config.engine_args.enable_prefix_caching:
+    recurrent_layout = recurrent_kv_layout(
+        vllm_config, enabled=env_bool("DYN_VLLM_RECURRENT_KV_EVENTS")
+    )
+    if not _publishes_kv_events(config):
+        if recurrent_layout is not None:
+            raise ValueError(
+                "DYN_VLLM_RECURRENT_KV_EVENTS requires KV cache events: pass "
+                "--kv-events-config with enable_kv_cache_events=true"
+            )
         return None
-
-    if config.engine_args.kv_events_config is None:
-        return None
-
-    # Check if kv_cache_events are explicitly disabled
-    if not config.engine_args.kv_events_config.enable_kv_cache_events:
-        logger.info(
-            "KV event publishing skipped: enable_kv_cache_events=False in kv_events_config"
-        )
-        return None
+    _warn_if_offloaded_kv_is_invisible_to_router(vllm_config)
 
     # Get DP rank range managed by this worker to create publishers for corresponding dp_ranks,
     # all served workers should cover all ranks.
@@ -672,12 +742,28 @@ def setup_kv_event_publisher(
             image_token_id=image_token_id,
             kv_state_endpoint=config.kv_state_endpoint,
             video_token_id=video_token_id,
+            recurrent_groups=(
+                recurrent_layout.recurrent_groups
+                if recurrent_layout is not None
+                else None
+            ),
+            # Events whose lookahead differs from the registered one are
+            # dropped, because the router cannot match them.
+            hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
         )
         kv_publishers.append(kv_publisher)
 
         logger.info(
             f"Worker reading KV events for dp_rank={dp_rank} from {zmq_endpoint}"
         )
+
+    if recurrent_layout is not None and kv_publishers:
+        # Registration advertises the layout from here, so only a worker whose
+        # KV event publishers were all constructed is advertised as hybrid. A
+        # publisher that fails later leaves the worker advertised with no
+        # events: it then gets no checkpoint credit, the safe side.
+        metadata = recurrent_layout.runtime_metadata()
+        vllm_config.additional_config[DYNAMO_RECURRENT_KV_LAYOUT_KEY] = metadata
 
     return kv_publishers if kv_publishers else None
 
@@ -697,13 +783,16 @@ async def setup_kv_state_attachment_owner(
     generate_endpoint: Endpoint,
     vllm_config: VllmConfig,
 ):
-    return await start_attachment_owner(
+    owner = await start_attachment_owner(
         config,
         generate_endpoint,
         vllm_config,
         _resolve_image_token_id(config, vllm_config),
         topology_domains=_worker_topology_config().topology_domains,
     )
+    if owner is not None:
+        _warn_if_offloaded_kv_is_invisible_to_router(vllm_config)
+    return owner
 
 
 def setup_fpm_relay(
@@ -714,10 +803,8 @@ def setup_fpm_relay(
     """
     Set up forward pass metrics relays for the event plane.
 
-    Creates one FpmEventRelay per dp_rank. Each relay subscribes to the
-    local raw ZMQ PUB from InstrumentedScheduler (in the EngineCore child
-    process) and re-publishes to the Dynamo event plane with automatic
-    discovery registration.
+    Subscribe to the worker's EngineCore ZMQ sockets. Numbered passes can
+    be sampled across the ranks before publication to the event plane.
 
     Returns:
         List of FpmEventRelay instances, or None if FPM is not enabled.
@@ -735,21 +822,14 @@ def setup_fpm_relay(
         return None
 
     dp_start, dp_size = get_dp_range_for_worker(vllm_config)
-    relays = []
-
-    for dp_rank in range(dp_start, dp_start + dp_size):
-        base_port = envs.DYN_FORWARDPASS_METRIC_PORT
-        zmq_endpoint = f"tcp://127.0.0.1:{base_port + dp_rank}"
-
-        relay = FpmEventRelay(
-            endpoint=generate_endpoint,
-            zmq_endpoint=zmq_endpoint,
-        )
-        relays.append(relay)
-
-        logger.info(f"FPM relay for dp_rank={dp_rank} subscribing to {zmq_endpoint}")
-
-    return relays if relays else None
+    base_port = envs.DYN_FORWARDPASS_METRIC_PORT
+    sockets = [
+        f"tcp://127.0.0.1:{base_port + rank}"
+        for rank in range(dp_start, dp_start + dp_size)
+    ]
+    if not sockets:
+        return None
+    return [FpmEventRelay.for_ranks(generate_endpoint, dp_start, sockets)]
 
 
 def setup_vllm_engine(
@@ -844,6 +924,7 @@ def setup_vllm_engine(
     # Taken from build_async_engine_client_from_engine_args()
     usage_context = UsageContext.OPENAI_API_SERVER
     vllm_config = engine_args.create_engine_config(usage_context=usage_context)
+    drop_state_agent_section(vllm_config)
     configure_muse_structural_tag_reasoning(config, vllm_config)
     pin_guidance_for_tekken_checkpoints(vllm_config)
     configure_engine_reasoning_parser_for_structured_outputs(config, vllm_config)
@@ -1019,6 +1100,7 @@ async def register_vllm_model(
             (list of alternative AND-sets).
     """
     runtime_config = ModelRuntimeConfig()
+    publish_recurrent_kv_layout(runtime_config, vllm_config)
     max_gpu_lora_count = _base_model_lora_capacity(config, model_type)
     if max_gpu_lora_count is not None:
         # Lazy engine reload requires a locally registered adapter path.
@@ -1132,6 +1214,8 @@ async def register_vllm_model(
         )
         logging.info("Published vLLM spec decode runtime metadata: %s", spec_decode)
 
+    runtime_config.hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
+
     # Set topology and KV transfer policy for topology-aware routing
     apply_topology_config(runtime_config, _worker_topology_config())
 
@@ -1197,9 +1281,17 @@ def get_engine_cache_info(engine: AsyncLLM) -> dict[str, Any]:
             "kv_event_block_size": kv_event_block_size,
         }
 
+        scheduler_config = engine.vllm_config.scheduler_config
+        batched_tokens = scheduler_config.max_num_batched_tokens
+        # Older vLLM versions may not expose a separate scheduling limit.
+        scheduled_tokens = getattr(scheduler_config, "max_num_scheduled_tokens", None)
         scheduler_values = {
-            "max_num_seqs": engine.vllm_config.scheduler_config.max_num_seqs,
-            "max_num_batched_tokens": engine.vllm_config.scheduler_config.max_num_batched_tokens,
+            "max_num_seqs": scheduler_config.max_num_seqs,
+            "max_num_batched_tokens": (
+                batched_tokens
+                if scheduled_tokens is None
+                else min(batched_tokens, scheduled_tokens)
+            ),
         }
 
         logging.debug(f"Cache config values: {cache_values}")
