@@ -104,9 +104,11 @@ where
     G: FnOnce(Python) -> PyResult<Vec<(&'static str, Py<PyAny>)>> + Send + 'static,
 {
     // The span keeps the request fields on the error a raising handler may log.
-    let span = current_handle_payload_span();
+    let span = tracing::Span::current();
     let stream = tokio::task::spawn_blocking(move || {
         let _enter = span.enter();
+        let request_span = current_handle_payload_span();
+        let _request_enter = request_span.enter();
         // Covers GIL acquisition plus the Rust->Python crossing that builds the
         // request object and calls the handler's `generate`. Not token
         // generation: the generator has not been advanced when this range ends.
@@ -617,9 +619,11 @@ where
         Err(error) => {
             // Classifying the exception reads it under the GIL. The span keeps
             // the request fields on the error it may log.
-            let span = current_handle_payload_span();
+            let span = tracing::Span::current();
             let error = tokio::task::spawn_blocking(move || {
                 let _enter = span.enter();
+                let request_span = current_handle_payload_span();
+                let _request_enter = request_span.enter();
                 map_python_exception(error)
             })
             .await

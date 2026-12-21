@@ -710,8 +710,9 @@ pub fn current_span_request_id() -> Option<String> {
         .flatten()
 }
 
-/// Capture the worker request span even when an OTel-only lifecycle span is current.
-/// Other callers keep their current span.
+/// Capture the worker request span on an offloaded thread after entering the caller's
+/// captured span. Entering an ancestor already active on the caller's thread would
+/// leave an OTel-only lifecycle span current. Other callers keep their current span.
 pub fn current_handle_payload_span() -> Span {
     let current = Span::current();
     current
