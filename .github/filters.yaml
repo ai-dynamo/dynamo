@@ -7,6 +7,7 @@
 #   snapshot_operator -> vLLM checkpoint deploy test
 #   power_agent -> power-agent image build
 #   global_discovery_mcs -> Multi-Cluster Services module checks
+#   global_discovery_mcs_image -> Multi-Cluster Services image build and compliance check
 #   deploy   -> deploy tests
 #   dgdr     -> DGDR deploy tests
 #   planner  -> dynamo build-test
@@ -363,6 +364,16 @@ global_discovery_mcs:
   - 'deploy/global-discovery-mcs/**'
   - 'deploy/global-discovery-mcs/.*'
   - 'deploy/helm/charts/global-discovery-mcs/**'
+  - '!**/*.md'
+  - '!**/*.rst'
+
+# The Multi-Cluster Services image. Compliance policy and baseline changes can
+# fail its build, but not the module checks, so they have a filter of their own.
+global_discovery_mcs_image:
+  - *ci
+  - 'deploy/global-discovery-mcs/**'
+  - 'deploy/global-discovery-mcs/.*'
+  - 'container/compliance/**'
   - '!**/*.md'
   - '!**/*.rst'
 
