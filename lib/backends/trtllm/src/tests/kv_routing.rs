@@ -146,6 +146,43 @@ async fn kv_routing_discovers_contract_and_forwards_selected_rank() {
     );
 }
 
+fn grpc_kv_source(rank: u32) -> pb::KvEventSource {
+    pb::KvEventSource {
+        transport: "grpc".into(),
+        encoding: "protobuf".into(),
+        schema_version: Some(1),
+        data_parallel_rank: Some(rank),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn routing_uses_grpc_when_advertised_zmq_source_is_invalid() {
+    let fake = FakeTrtllm {
+        kv_sources_override: Some(vec![
+            pb::KvEventSource {
+                transport: "zmq".into(),
+                encoding: "msgpack".into(),
+                schema_version: Some(1),
+                data_parallel_rank: Some(0),
+                ..Default::default()
+            },
+            grpc_kv_source(0),
+        ]),
+        ..Default::default()
+    };
+    fake.kv_routing.store(true, Ordering::SeqCst);
+    let server = FakeServer::start(fake).await;
+    let engine = engine_with_kv_routing(&server.endpoint);
+    engine.start(0).await.expect("start with gRPC fallback");
+    let sources = engine.kv_event_sources().await.expect("sources");
+    assert!(matches!(
+        sources.as_slice(),
+        [KvEventSource::Push { dp_rank: 0, .. }]
+    ));
+    engine.cleanup().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn dual_transport_rank_delivers_plain_keyed_and_plain_zmq_stores() {
     let ctx = tmq::Context::new();
@@ -155,16 +192,9 @@ async fn dual_transport_rank_delivers_plain_keyed_and_plain_zmq_stores() {
         .unwrap();
     let endpoint = publisher.get_socket().get_last_endpoint().unwrap().unwrap();
     let port = endpoint.rsplit_once(':').unwrap().1.parse().unwrap();
-    let grpc = |rank| pb::KvEventSource {
-        transport: "grpc".into(),
-        encoding: "protobuf".into(),
-        schema_version: Some(1),
-        data_parallel_rank: Some(rank),
-        ..Default::default()
-    };
     let fake = FakeTrtllm {
         kv_sources_override: Some(vec![
-            grpc(0),
+            grpc_kv_source(0),
             pb::KvEventSource {
                 transport: "zmq".into(),
                 encoding: "msgpack".into(),
@@ -178,7 +208,7 @@ async fn dual_transport_rank_delivers_plain_keyed_and_plain_zmq_stores() {
                 }),
                 ..Default::default()
             },
-            grpc(1),
+            grpc_kv_source(1),
         ]),
         ..Default::default()
     };

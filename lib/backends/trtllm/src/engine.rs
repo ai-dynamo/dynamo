@@ -490,7 +490,7 @@ impl LLMEngine for TrtllmEngine {
                 }
                 if events_enabled {
                     if node.is_none() {
-                        prefer_zmq_sources(&mut sources);
+                        prefer_zmq_sources(&mut sources, dp_size);
                     } else {
                         sources.retain(|source| !dynamo_openengine::is_grpc_kv_source(source));
                     }
@@ -775,17 +775,29 @@ pub(crate) fn validate_kv_sources(
     Ok(())
 }
 
-fn prefer_zmq_sources(sources: &mut Vec<pb::KvEventSource>) {
-    let zmq_ranks: HashSet<_> = sources
-        .iter()
-        .filter(|source| source.transport == "zmq")
-        .filter_map(|source| source.data_parallel_rank)
-        .collect();
+fn prefer_zmq_sources(sources: &mut Vec<pb::KvEventSource>, dp_size: u32) {
+    let mut zmq_ranks = HashSet::new();
+    let mut grpc_ranks = HashSet::new();
+    for source in sources.iter() {
+        if let Ok(rank) = validate_kv_source(source, dp_size) {
+            if source.transport == "zmq" {
+                zmq_ranks.insert(rank);
+            } else {
+                grpc_ranks.insert(rank);
+            }
+        }
+    }
     sources.retain(|source| {
-        !dynamo_openengine::is_grpc_kv_source(source)
-            || !source
-                .data_parallel_rank
-                .is_some_and(|rank| zmq_ranks.contains(&rank))
+        let Some(rank) = source.data_parallel_rank else {
+            return true;
+        };
+        if dynamo_openengine::is_grpc_kv_source(source) {
+            !zmq_ranks.contains(&rank)
+        } else if source.transport == "zmq" && grpc_ranks.contains(&rank) {
+            validate_kv_source(source, dp_size).is_ok()
+        } else {
+            true
+        }
     });
 }
 
