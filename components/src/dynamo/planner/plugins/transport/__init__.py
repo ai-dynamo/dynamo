@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 from dynamo.planner.plugins.transport.base import PluginTransport
 from dynamo.planner.plugins.transport.errors import (
     PluginCallError,
+    PluginClientError,
     PluginConnectionError,
     PluginSerializationError,
     PluginTimeoutError,
@@ -41,6 +42,7 @@ __all__ = [
     "InProcessTransport",
     "GrpcTransport",
     "PluginCallError",
+    "PluginClientError",
     "PluginConnectionError",
     "PluginSerializationError",
     "PluginTimeoutError",

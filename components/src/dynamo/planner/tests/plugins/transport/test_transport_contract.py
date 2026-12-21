@@ -26,7 +26,10 @@ from dynamo.planner.plugins.proto.v1 import plugin_pb2_grpc as pbg
 from dynamo.planner.plugins.transport import (
     GrpcTransport,
     InProcessTransport,
+    PluginCallError,
+    PluginClientError,
     PluginConnectionError,
+    PluginSerializationError,
     PluginTimeoutError,
     PluginTransport,
     PluginUnknownMethodError,
@@ -358,3 +361,122 @@ async def test_close_idempotent_all_transports(
     await echo_transport.close()  # idempotent
     with pytest.raises(PluginConnectionError):
         await echo_transport.call("Predict", pb.PredictStageRequest())
+
+
+@pytest.mark.parametrize(
+    "status_code",
+    [
+        grpc.StatusCode.CANCELLED,
+        grpc.StatusCode.INVALID_ARGUMENT,
+        grpc.StatusCode.NOT_FOUND,
+        grpc.StatusCode.ALREADY_EXISTS,
+        grpc.StatusCode.PERMISSION_DENIED,
+        grpc.StatusCode.FAILED_PRECONDITION,
+        grpc.StatusCode.OUT_OF_RANGE,
+        grpc.StatusCode.UNAUTHENTICATED,
+    ],
+)
+@pytest.mark.asyncio
+async def test_grpc_client_error_codes_raise_plugin_client_error(status_code):
+    """4xx-equivalent and CANCELLED gRPC status codes map to PluginClientError."""
+
+    class _AbortServicer(pbg.PredictPluginServicer):
+        async def Predict(self, request, context):
+            await context.abort(status_code, f"rejected:{status_code.name}")
+
+    server = grpc.aio.server()
+    pbg.add_PredictPluginServicer_to_server(_AbortServicer(), server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+    transport = GrpcTransport(
+        "rejecting",
+        f"grpc://127.0.0.1:{port}",
+        allow_insecure=True,
+        timeout_seconds=2.0,
+    )
+    try:
+        with pytest.raises(PluginClientError) as exc_info:
+            await transport.call("Predict", pb.PredictStageRequest())
+        assert exc_info.value.grpc_code == status_code
+        assert exc_info.value.plugin_id == "rejecting"
+        assert exc_info.value.method == "Predict"
+    finally:
+        await transport.close()
+        await server.stop(grace=0.1)
+
+
+@pytest.mark.parametrize(
+    "status_code, expected_exc",
+    [
+        (grpc.StatusCode.UNAVAILABLE, PluginConnectionError),
+        (grpc.StatusCode.INTERNAL, PluginSerializationError),
+        (grpc.StatusCode.DATA_LOSS, PluginSerializationError),
+        (grpc.StatusCode.RESOURCE_EXHAUSTED, PluginCallError),
+        (grpc.StatusCode.DEADLINE_EXCEEDED, PluginCallError),
+    ],
+)
+@pytest.mark.asyncio
+async def test_grpc_backend_fault_codes_remain_fault_errors(status_code, expected_exc):
+    """5xx / transport fault gRPC codes must not be misclassified as PluginClientError."""
+
+    class _FaultServicer(pbg.PredictPluginServicer):
+        async def Predict(self, request, context):
+            await context.abort(status_code, f"fault:{status_code.name}")
+
+    server = grpc.aio.server()
+    pbg.add_PredictPluginServicer_to_server(_FaultServicer(), server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+    transport = GrpcTransport(
+        "faulty",
+        f"grpc://127.0.0.1:{port}",
+        allow_insecure=True,
+        timeout_seconds=2.0,
+    )
+    try:
+        with pytest.raises(expected_exc) as exc_info:
+            await transport.call("Predict", pb.PredictStageRequest())
+        assert not isinstance(exc_info.value, PluginClientError)
+    finally:
+        await transport.close()
+        await server.stop(grace=0.1)
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: KeyError("UnmappedModel"),
+        lambda: TypeError("invalid field type"),
+        lambda: ValueError("invalid field value"),
+    ],
+    ids=["KeyError", "TypeError", "ValueError"],
+)
+@pytest.mark.asyncio
+async def test_grpc_request_serialization_errors_raise_plugin_client_error(
+    monkeypatch, exc_factory
+):
+    """Caller-side pydantic_to_proto errors raise PluginClientError before RPC."""
+    from pydantic import BaseModel
+
+    from dynamo.planner.plugins.transport import _grpc_base
+
+    class _DummyReq(BaseModel):
+        value: int = 1
+
+    server, listen = await _start_grpc_server("127.0.0.1:0")
+    transport = GrpcTransport(
+        "echo", f"grpc://{listen}", allow_insecure=True, timeout_seconds=2.0
+    )
+    try:
+
+        def _boom(_req):
+            raise exc_factory()
+
+        monkeypatch.setattr(_grpc_base, "pydantic_to_proto", _boom)
+        with pytest.raises(PluginClientError) as exc_info:
+            await transport.call("Predict", _DummyReq())
+        assert exc_info.value.grpc_code is None
+        assert exc_info.value.plugin_id == "echo"
+    finally:
+        await transport.close()
+        await server.stop(grace=0.1)

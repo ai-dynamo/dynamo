@@ -17,6 +17,7 @@ import logging
 from typing import Any
 
 import grpc
+from google.protobuf import json_format
 from google.protobuf.message import Message as ProtoMessage
 from pydantic import BaseModel
 
@@ -25,6 +26,7 @@ from dynamo.planner.plugins.transport._method_dispatch import StubDispatcher
 from dynamo.planner.plugins.transport.base import PluginTransport
 from dynamo.planner.plugins.transport.errors import (
     PluginCallError,
+    PluginClientError,
     PluginConnectionError,
     PluginSerializationError,
     PluginTimeoutError,
@@ -35,6 +37,21 @@ log = logging.getLogger(__name__)
 
 _DEFAULT_KEEPALIVE_TIME_MS = 30_000
 _DEFAULT_MAX_MESSAGE_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB
+
+# Non-fault gRPC status codes (4xx equivalents and client cancellation) that
+# reflect caller/request rejections rather than plugin backend unavailability.
+_CLIENT_ERROR_GRPC_CODES = frozenset(
+    {
+        grpc.StatusCode.CANCELLED,
+        grpc.StatusCode.INVALID_ARGUMENT,
+        grpc.StatusCode.NOT_FOUND,
+        grpc.StatusCode.ALREADY_EXISTS,
+        grpc.StatusCode.PERMISSION_DENIED,
+        grpc.StatusCode.FAILED_PRECONDITION,
+        grpc.StatusCode.OUT_OF_RANGE,
+        grpc.StatusCode.UNAUTHENTICATED,
+    }
+)
 
 
 def grpc_channel_options(
@@ -149,13 +166,13 @@ class _GrpcTransportBase(PluginTransport):
             wire_request: Any = (
                 pydantic_to_proto(request) if request_was_pyd else request
             )
-        except KeyError as e:
-            # Unmapped Pydantic request type — surface as a typed
-            # transport error so callers see the documented contract
-            # (PluginCallError hierarchy) rather than a raw KeyError.
-            raise PluginSerializationError(
-                f"plugin {self.plugin_id!r} method {method!r}: unmapped "
-                f"Pydantic request class {type(request).__name__} ({e})",
+        except (KeyError, TypeError, ValueError, json_format.ParseError) as e:
+            # Caller-side request serialization failed before sending the RPC —
+            # surface as a typed client error so it obeys the PluginCallError
+            # contract without tripping the plugin's circuit breaker.
+            raise PluginClientError(
+                f"plugin {self.plugin_id!r} method {method!r}: failed to "
+                f"serialize Pydantic request {type(request).__name__} ({e})",
                 plugin_id=self.plugin_id,
                 method=method,
                 cause=e,
@@ -198,6 +215,15 @@ class _GrpcTransportBase(PluginTransport):
                     plugin_id=self.plugin_id,
                     method=method,
                     cause=e,
+                ) from e
+            if code in _CLIENT_ERROR_GRPC_CODES:
+                raise PluginClientError(
+                    f"plugin {self.plugin_id!r} method {method!r}: "
+                    f"client error ({code.name}: {details})",
+                    plugin_id=self.plugin_id,
+                    method=method,
+                    cause=e,
+                    grpc_code=code,
                 ) from e
             raise PluginCallError(
                 f"plugin {self.plugin_id!r} method {method!r}: "
