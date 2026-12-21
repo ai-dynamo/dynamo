@@ -494,7 +494,10 @@ impl Indexer {
     }
 
     pub fn supports_overlap_refresh(&self) -> bool {
-        matches!(self, Self::Single { .. } | Self::Concurrent { .. })
+        matches!(
+            self,
+            Self::Single { .. } | Self::Concurrent { .. } | Self::Rattle { .. }
+        )
     }
 
     pub fn supports_kv_transfer_chain_retention(&self) -> bool {
@@ -3388,27 +3391,32 @@ pub fn create_indexer_with_metrics(
     )
 }
 
-/// Selects the primary KV indexer: `rattle` for the Rattle KV indexer
-/// (`lib/router/rattle`), which needs a build with the `rattle` feature. Unset,
-/// or any other value, keeps the default.
+/// Selects the primary KV indexer. A build with the `rattle` feature uses the
+/// Rattle KV indexer (`lib/router/rattle`) unless this is set to `default`; a
+/// build without it always uses the default indexer.
 pub const DYN_ROUTER_KV_INDEXER_BACKEND: &str = "DYN_ROUTER_KV_INDEXER_BACKEND";
 
-/// Whether [`DYN_ROUTER_KV_INDEXER_BACKEND`] selects the Rattle KV indexer and
-/// this build links it.
+/// Whether the primary KV indexer is the Rattle KV indexer: in a build that
+/// links it, unless [`DYN_ROUTER_KV_INDEXER_BACKEND`] is `default`.
 pub fn rattle_primary_selected() -> bool {
-    let Ok(value) = std::env::var(DYN_ROUTER_KV_INDEXER_BACKEND) else {
-        return false;
-    };
-    if !value.trim().eq_ignore_ascii_case("rattle") {
-        return false;
+    let requested = std::env::var(DYN_ROUTER_KV_INDEXER_BACKEND).ok();
+    let requested = requested.as_deref().map(str::trim);
+    match requested {
+        Some(value) if value.eq_ignore_ascii_case("default") => false,
+        Some(value) if !value.is_empty() && !value.eq_ignore_ascii_case("rattle") => {
+            tracing::warn!(
+                "{DYN_ROUTER_KV_INDEXER_BACKEND}={value} is neither `rattle` nor `default`; using the build's default"
+            );
+            crate::rattle::LINKED
+        }
+        Some(value) if value.eq_ignore_ascii_case("rattle") && !crate::rattle::LINKED => {
+            tracing::warn!(
+                "{DYN_ROUTER_KV_INDEXER_BACKEND}=rattle needs a build with the `rattle` feature; using the default indexer"
+            );
+            false
+        }
+        _ => crate::rattle::LINKED,
     }
-    if !crate::rattle::LINKED {
-        tracing::warn!(
-            "{DYN_ROUTER_KV_INDEXER_BACKEND}=rattle needs a build with the `rattle` feature; using the default indexer"
-        );
-        return false;
-    }
-    true
 }
 
 /// An event-driven local indexer whose primary is the Rattle KV indexer.

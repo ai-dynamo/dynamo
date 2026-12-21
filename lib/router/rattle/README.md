@@ -15,6 +15,7 @@ language whose contracts are proved in AnTT. Each crate states what its Rust cou
 | `cache_hits` | `cache_hit_estimates_from_tiered_matches` in `dynamo-scheduler`: weighted lower-tier hits and the cached tokens they cover |
 | `kv_indexer` | the KV indexer's primary tree: stores, removes, clears, matches and dumps per worker rank |
 | `lower_tier` | `LowerTierIndexer`'s continuation edges and each owner's block index in `dynamo-kv-indexer`: stores, removes, clears, and the owners of an edge |
+| `router_modes` | the round-robin, random, least-loaded and device-aware-weighted pickers in `dynamo-router-policies` |
 | `queue_admission` | `PolicyQueue`'s queue limits, policy score and DRR credit in `dynamo-admission` |
 | `session_binding` | `apply_replica_update`'s outcome, `rebound_target` and `validate_dispatch_target` in `dynamo-session-affinity` |
 | `slot_limits` | `BusyThresholds::has_room` and `PrefillLoadSnapshot::active_tokens_at` in `dynamo-slot-tracker` |
@@ -43,11 +44,18 @@ links the shared object. `DYNAMO_RATTLE_KV_INDEXER_DIR` names its folder if it i
 tests in dependent crates need it on `LD_LIBRARY_PATH`.
 
 With `dynamo-kv-router`'s `rattle` feature, block hashing, cache-hit estimates, session binding,
-worker cost and softmax draw run in Rattle.
-The indexer runs in Rattle when `DYN_ROUTER_KV_INDEXER_BACKEND=rattle` is set; without the
-feature that setting logs a warning and keeps the default indexer.
+worker cost, the softmax draw and the primary KV indexer run in Rattle, and with
+`dynamo-router-policies`' `rattle` feature so do the routing modes' picks. Rust keeps the
+round-robin cursor and draws the random numbers. `DYN_ROUTER_KV_INDEXER_BACKEND=default`
+switches the primary indexer back to Rust; without the feature, `rattle` there logs a warning and
+keeps the default indexer.
 
-Three more parts are opt-in because each makes a small decision per call, and a call into
+`dynamo-kv-router`'s `rattle-all` feature also turns on the four parts below, and the Python
+bindings' `rattle` feature uses it, so `python3 -m dynamo.frontend` from a `rattle` build runs its
+router on Rattle in every router mode. It logs the stages at startup (`Router stages running in
+Rattle: ...`), and `dynamo._core.rattle_router_stages()` lists them.
+
+The four are separate features because each makes a small decision per call, and a call into
 Rattle costs about 10 ns (its foreign entry looks up the thread's record), against about 1 ns
 for the inlined Rust:
 
@@ -68,10 +76,10 @@ for the inlined Rust:
   hint sources and fetch sources, so an edge with many owners costs one call into Rattle for all
   of them. On `mooncake_bench`'s lower-tier mode (256 or 65,536 host blocks, huge pages on both,
   2 runs each) both keep up and its drain is shorter, 24–39 against 55–74 ms, but its query p50
-  is still higher, 386–423 against 343–409 µs, so it stays off under `rattle`.
+  is still higher, 386–423 against 343–409 µs, so it is off under plain `rattle`.
 
 `dynamo-slot-tracker`'s `rattle-membership` feature also holds active prompts in a Rattle
-`kv_indexer` tree instead of the Rust prompt trie. `rattle` leaves it off because it is slower:
+`kv_indexer` tree instead of the Rust prompt trie. Plain `rattle` leaves it off because it is slower:
 on `active_sequences_bench` (Mooncake, 128 ranks, jemalloc, one backend lane), project and add
 p50 are both 2.6 µs against 1.3 µs, and with seven lanes its single lock raises project p99
 from about 6 µs to 19–54 µs.
@@ -83,7 +91,7 @@ the disaggregated tests time out, with either indexer.
 ```bash
 (cd lib/bindings/python && maturin develop --release --uv --features kv-indexer,slot-tracker,select-service,mm-routing,ais-forward-pass,request-trace-s3,rattle)
 ldd lib/bindings/python/src/dynamo/_core.abi3.so | grep rattle   # the RPATH wins over LD_LIBRARY_PATH
-DYN_ROUTER_KV_INDEXER_BACKEND=rattle python3 -m pytest tests/router/test_router_e2e_with_mockers.py -q
+python3 -m pytest tests/router/test_router_e2e_with_mockers.py -q
 ```
 
 The extension's RPATH lists `$ORIGIN` first, so a wheel carries the shared object next to

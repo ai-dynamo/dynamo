@@ -566,7 +566,6 @@ async fn hint_fixture_on(
     configure: impl Fn(&mut WorkerRequest),
 ) -> (SelectionCore, Arc<SelectionEntry>, Vec<u32>) {
     use dynamo_kv_hashing::routing::{BlockHashOptions, compute_block_hash_for_seq};
-    use dynamo_kv_indexer::KvIndexerInterface;
 
     for worker_id in [1, 2] {
         let mut request = worker_with_kv_events(worker_id);
@@ -584,9 +583,7 @@ async fn hint_fixture_on(
         .apply_event_routed(store_event(1, 0, 1, &[], &hashes, StorageTier::Device))
         .await
         .unwrap();
-    if let Indexer::Single { primary, .. } = &entry.indexer {
-        let _ = primary.flush().await;
-    }
+    entry.indexer.dump_events().await.expect("flush indexer");
     (core, entry, tokens)
 }
 
@@ -937,7 +934,6 @@ async fn fetch_continuation_books_one_source_from_each_actual_local_frontier() {
 #[tokio::test]
 async fn hint_capability_tracks_catalog_membership() {
     use dynamo_kv_hashing::routing::{BlockHashOptions, compute_block_hash_for_seq};
-    use dynamo_kv_indexer::KvIndexerInterface;
 
     let (core, entry, tokens) = hint_fixture(|_| {}).await;
     let hashes: Vec<u64> = compute_block_hash_for_seq(&tokens, 4, BlockHashOptions::default())
@@ -950,9 +946,7 @@ async fn hint_capability_tracks_catalog_membership() {
             .apply_event_routed(store_event(1, 0, 1, &[], &hashes, StorageTier::Device))
             .await
             .unwrap();
-        if let Indexer::Single { primary, .. } = &entry.indexer {
-            let _ = primary.flush().await;
-        }
+        entry.indexer.dump_events().await.expect("flush indexer");
     };
     let capable = |worker_id: WorkerId| {
         let mut request = worker_with_kv_events(worker_id);
@@ -4127,10 +4121,12 @@ async fn loads_and_inspect_loads_filter_and_order_partitions() {
     assert!(partitions(Some("model-b"), Some("group-a")).is_empty());
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn inspect_loads_reports_oldest_request_age_and_expired_requests() {
     let core = core_with_host(SelectionHost::default());
     core.upsert_worker(worker(1)).await.unwrap();
+    // Freeze time only after setup: a threaded indexer's replies come from real threads, and
+    // paused time would auto-advance while the runtime waits on them.
     let inspect = || {
         let partition = core.inspect_loads(Some("model"), Some("default")).remove(0);
         (
@@ -4144,6 +4140,7 @@ async fn inspect_loads_reports_oldest_request_age_and_expired_requests() {
     core.select_and_reserve(reserve_request("never-freed"))
         .await
         .unwrap();
+    tokio::time::pause();
     tokio::time::advance(Duration::from_secs(40)).await;
     assert_eq!(inspect(), (1, Some(40), 0));
 

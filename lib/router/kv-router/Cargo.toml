@@ -36,6 +36,10 @@ rattle-slot-limits = ["rattle", "dynamo-slot-tracker/rattle"]
 # Keeps the lower tier's edges in Rattle (lib/router/rattle/lower_tier). Off under `rattle` until
 # lower-tier `mooncake_bench` shows it at least as fast as the Rust tier.
 rattle-lower-tier = ["rattle", "dynamo-kv-indexer/rattle-lower-tier"]
+# Also holds prompt membership in the Rattle KV tree (dynamo-slot-tracker/rattle-membership).
+rattle-membership = ["rattle", "dynamo-slot-tracker/rattle-membership"]
+# Every Rattle stage: what a `rattle` build of the Python bindings runs.
+rattle-all = ["rattle", "rattle-queue", "rattle-slot-limits", "rattle-lower-tier", "rattle-membership"]
 # Test-only hooks consumed by dependent crates' tests; never enable in release.
 testing = ["dynamo-scheduler/testing", "dynamo-router-protocol/testing", "dynamo-kv-indexer/testing", "dynamo-slot-tracker/testing", "dynamo-session-affinity/testing", "dynamo-worker-selection/testing", "dynamo-admission/testing"]
 

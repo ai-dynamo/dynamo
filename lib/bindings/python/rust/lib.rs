@@ -440,6 +440,7 @@ fn register_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(resolve_routing_image_token_id, m)?)?;
     m.add_function(wrap_pyfunction!(log_message, m)?)?;
     m.add_function(wrap_pyfunction!(nvtx_enabled, m)?)?;
+    m.add_function(wrap_pyfunction!(rattle_router_stages, m)?)?;
     m.add_function(wrap_pyfunction!(nvtx_request_mark, m)?)?;
     m.add_function(wrap_pyfunction!(nvtx_request_range, m)?)?;
     m.add_class::<NvtxRange>()?;
@@ -702,6 +703,31 @@ fn run_select_service(py: Python<'_>, argv: Option<Vec<String>>) -> PyResult<()>
 #[pyo3(text_signature = "(level, message, module, file, line)")]
 fn log_message(level: &str, message: &str, module: &str, file: &str, line: u32) {
     logging::log_message(level, message, module, file, line);
+}
+
+/// The router stages this build runs in Rattle (`lib/router/rattle`); empty without the `rattle`
+/// feature. `kv-indexer` is listed only while it is the primary KV indexer.
+#[pyfunction]
+fn rattle_router_stages() -> Vec<&'static str> {
+    let mut stages = Vec::new();
+    if cfg!(feature = "rattle") {
+        if dynamo_kv_indexer::host::rattle_primary_selected() {
+            stages.push("kv-indexer");
+        }
+        stages.extend([
+            "lower-tier",
+            "block-hash",
+            "cache-hits",
+            "worker-cost",
+            "worker-pick",
+            "routing-modes",
+            "session-binding",
+            "queue-admission",
+            "slot-limits",
+            "prompt-membership",
+        ]);
+    }
+    stages
 }
 
 /// True iff built with the `nvtx` feature and `DYN_NVTX` is on (after runtime init).

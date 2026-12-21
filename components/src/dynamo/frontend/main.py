@@ -28,7 +28,11 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import uvloop
 
-from dynamo._core import get_reasoning_parser_names, get_tool_parser_names
+from dynamo._core import (
+    get_reasoning_parser_names,
+    get_tool_parser_names,
+    rattle_router_stages,
+)
 from dynamo.common.config_dump import dump_config
 from dynamo.common.configuration.groups.router_args import build_router_config
 from dynamo.common.configuration.utils import add_argument
@@ -486,6 +490,10 @@ async def async_main():
             "Only backend workers should set DYN_SYSTEM_PORT.\n"
             "Use --http-port to configure the frontend HTTP API port.\n" + "=" * 80
         )
+
+    rattle_stages = rattle_router_stages()
+    if rattle_stages:
+        logger.info("Router stages running in Rattle: %s", ", ".join(rattle_stages))
 
     loop = asyncio.get_running_loop()
     # Export transport TLS/mTLS settings BEFORE constructing DistributedRuntime:

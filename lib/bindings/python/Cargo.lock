@@ -2173,6 +2173,7 @@ name = "dynamo-admission"
 version = "1.9.0"
 dependencies = [
  "async-trait",
+ "dynamo-rattle-sys",
  "dynamo-router-protocol",
  "dynamo-session-affinity",
  "dynamo-slot-tracker",
@@ -3511,6 +3512,7 @@ dependencies = [
  "anyhow",
  "crossbeam-utils",
  "dashmap",
+ "dynamo-rattle-sys",
  "dynamo-router-protocol",
  "dynamo-tokens",
  "fastrand",

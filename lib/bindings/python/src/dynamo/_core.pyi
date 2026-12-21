@@ -33,6 +33,10 @@ def log_message(level: str, message: str, module: str, file: str, line: int) -> 
     """
     ...
 
+def rattle_router_stages() -> List[str]:
+    """The router stages this build runs in Rattle; empty in a build without the `rattle` feature."""
+    ...
+
 def nvtx_enabled() -> bool:
     """True iff built with the `nvtx` feature and DYN_NVTX is on (after runtime init)."""
     ...
