@@ -126,6 +126,27 @@ def gateway_worker_count(server_args, dynamo_args) -> int:
     return effective_gateway_workers(server_args, dynamo_args)
 
 
+def kubernetes_discovery_mode(dynamo_args) -> Optional[str]:
+    """``"pod"`` or ``"container"`` under Kubernetes discovery, else ``None``.
+
+    In both modes every gateway child of a worker registers under the same
+    instance id and writes the same ``DynamoWorkerMetadata`` CR: pod mode keys it
+    on the pod, container mode on ``CONTAINER_NAME``, which the children inherit.
+    Container mode also deletes that CR when each child's runtime starts."""
+    if getattr(dynamo_args, "discovery_backend", None) != "kubernetes":
+        return None
+    return os.environ.get("DYN_KUBE_DISCOVERY_MODE") or "pod"
+
+
+def event_plane(dynamo_args) -> str:
+    """The event plane the runtime will use; it defaults to ZMQ when unset."""
+    return (
+        getattr(dynamo_args, "event_plane", None)
+        or os.environ.get("DYN_EVENT_PLANE")
+        or "zmq"
+    )
+
+
 def validate_gateway_mode(server_args, dynamo_args, count: int) -> None:
     if count <= 1:
         return
@@ -142,21 +163,30 @@ def validate_gateway_mode(server_args, dynamo_args, count: int) -> None:
             "lives in each gateway process"
         )
     effective = resolved_server_args(server_args)
-    if (
-        getattr(effective, "enable_forward_pass_metrics", False)
-        and (getattr(effective, "nnodes", 1) or 1) > 1
-    ):
-        port_hint = (
+    fpm = getattr(effective, "enable_forward_pass_metrics", False)
+    one_gateway_hint = (
+        (
             " DYN_FORWARDPASS_METRIC_PORT is set and enables these metrics automatically."
             if os.environ.get("DYN_FORWARDPASS_METRIC_PORT")
             else ""
         )
+        + " To keep these metrics, use one gateway "
+        "(--gateway-workers 1 and --tokenizer-worker-num 1)."
+    )
+    if fpm and (getattr(effective, "nnodes", 1) or 1) > 1:
         raise ValueError(
             "gateway mode with forward-pass metrics is not supported on a "
             "multi-node engine yet: only the leader node's gateway child 0 "
-            "re-stamps the schedulers' metrics."
-            f"{port_hint} To keep these metrics, use one gateway "
-            "(--gateway-workers 1 and --tokenizer-worker-num 1)."
+            "re-stamps the schedulers' metrics." + one_gateway_hint
+        )
+    kube_mode = kubernetes_discovery_mode(dynamo_args)
+    if fpm and kube_mode and event_plane(dynamo_args) == "zmq":
+        raise ValueError(
+            "gateway mode with forward-pass metrics is not supported with "
+            f"Kubernetes discovery ({kube_mode} mode) and the ZMQ event plane yet: "
+            "all gateway children write one shared discovery record, so the child "
+            "that registers last can drop the forward-pass metrics channel "
+            "(https://github.com/ai-dynamo/dynamo/issues/21006)." + one_gateway_hint
         )
     if os.environ.get(SNAPSHOT_CONTROL_DIR_ENV):
         raise ValueError(
@@ -180,16 +210,13 @@ def validate_gateway_mode(server_args, dynamo_args, count: int) -> None:
                 "Engine.attach_tokenizer_worker; on this SGLang the gateway children "
                 "only expose the tokenizer manager"
             )
-    if (
-        not is_gateway_child()
-        and getattr(dynamo_args, "discovery_backend", None) == "kubernetes"
-        and os.environ.get("DYN_KUBE_DISCOVERY_MODE", "pod") == "pod"
-    ):
+    if kube_mode and not is_gateway_child():
         logging.warning(
-            "gateway mode with Kubernetes pod-mode discovery: all %d gateway "
-            "children share the pod's instance id and discovery record, so one "
-            "child serves every request and forward-pass metrics may be missing "
+            "gateway mode with Kubernetes discovery (%s mode): all %d gateway "
+            "children share one instance id and discovery record, so one child "
+            "serves every request "
             "(https://github.com/ai-dynamo/dynamo/issues/21006)",
+            kube_mode,
             count,
         )
 
