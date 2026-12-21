@@ -124,7 +124,8 @@ use dynamo_protocols::types::ChatCompletionStreamResponseDelta;
 use dynamo_protocols::types::Choice;
 use dynamo_protocols::types::FinishReason;
 use dynamo_protocols::types::responses::{
-    CountInputTokensRequest, CountInputTokensResponse, ResponseError, ResponseErrorCode,
+    CountInputTokensRequest, CountInputTokensResponse, DeleteResponse, ResponseError,
+    ResponseErrorCode,
 };
 use dynamo_runtime::logging::get_distributed_tracing_context;
 use tracing::Instrument;
@@ -5578,6 +5579,181 @@ fn response_store_unavailable(error: ResponseStoreError) -> ErrorResponse {
     )
 }
 
+/// `GET /v1/responses/{response_id}`: the stored response as the client first
+/// received it.
+async fn handler_get_response(
+    State(store): State<Arc<dyn ResponseStore>>,
+    axum::extract::Path(response_id): axum::extract::Path<String>,
+) -> Result<Response, ErrorResponse> {
+    let record = stored_response(store.as_ref(), &response_id, "Response").await?;
+    Ok(Json(record.response).into_response())
+}
+
+/// `DELETE /v1/responses/{response_id}`: forget a stored response. Responses
+/// that continued it hold their own copy of the conversation and stay usable.
+async fn handler_delete_response(
+    State(store): State<Arc<dyn ResponseStore>>,
+    axum::extract::Path(response_id): axum::extract::Path<String>,
+) -> Result<Response, ErrorResponse> {
+    let deleted = store
+        .delete(&response_id)
+        .await
+        .map_err(response_store_unavailable)?;
+    if !deleted {
+        return Err(ErrorMessage::not_found(format!(
+            "Response with id '{response_id}' not found."
+        )));
+    }
+    Ok(Json(DeleteResponse {
+        object: "response".to_string(),
+        deleted: true,
+        id: response_id,
+    })
+    .into_response())
+}
+
+/// Paging of `GET /v1/responses/{response_id}/input_items`.
+#[derive(Deserialize)]
+struct InputItemsQuery {
+    /// Items per page, 1 to 100. Default 20.
+    limit: Option<usize>,
+    /// `desc` (default) lists the newest item first, `asc` the oldest.
+    order: Option<String>,
+    /// List the items that follow the item with this id.
+    after: Option<String>,
+}
+
+/// `GET /v1/responses/{response_id}/input_items`: the input items the stored
+/// response was generated from, the conversation it continued included.
+async fn handler_list_response_input_items(
+    State(store): State<Arc<dyn ResponseStore>>,
+    axum::extract::Path(response_id): axum::extract::Path<String>,
+    axum::extract::Query(query): axum::extract::Query<InputItemsQuery>,
+) -> Result<Response, ErrorResponse> {
+    let record = stored_response(store.as_ref(), &response_id, "Response").await?;
+    let mut items: Vec<serde_json::Value> = record
+        .input_items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| listed_input_item(item, &record.root_id, index))
+        .collect();
+    match query.order.as_deref() {
+        None | Some("desc") => items.reverse(),
+        Some("asc") => {}
+        Some(other) => {
+            return Err(ErrorMessage::bad_request(format!(
+                "`order` must be `asc` or `desc`, got `{other}`."
+            )));
+        }
+    }
+    if let Some(after) = query.after.as_deref() {
+        let Some(position) = items.iter().position(|item| item["id"] == after) else {
+            return Err(ErrorMessage::bad_request(format!(
+                "`after` names no input item of this response: `{after}`."
+            )));
+        };
+        items.drain(..=position);
+    }
+    let limit = query.limit.unwrap_or(20).clamp(1, 100);
+    let has_more = items.len() > limit;
+    items.truncate(limit);
+    let id_of =
+        |item: Option<&serde_json::Value>| item.map(|item| item["id"].clone()).unwrap_or_default();
+    Ok(Json(serde_json::json!({
+        "object": "list",
+        "first_id": id_of(items.first()),
+        "last_id": id_of(items.last()),
+        "has_more": has_more,
+        "data": items,
+    }))
+    .into_response())
+}
+
+/// A stored input item in the shape the input-items list returns: typed, with
+/// message text as content parts, with an id and with a status.
+///
+/// Items are stored as the client sent them, because that is what a
+/// continuation replays. A client may send a message without a type, with its
+/// text as a plain string, and without an id or a status; the list fills
+/// those in. An assistant message is listed as the output message it stands
+/// for: its text parts are `output_text` and carry `annotations`. The id is
+/// derived from the item and its place in the conversation, so it is the same
+/// on every read and under every response of the conversation.
+fn listed_input_item(item: &serde_json::Value, root_id: &str, index: usize) -> serde_json::Value {
+    use std::hash::{Hash, Hasher};
+
+    let mut listed = item.clone();
+    let Some(object) = listed.as_object_mut() else {
+        return listed;
+    };
+    if !object.contains_key("type") && object.contains_key("role") {
+        object.insert("type".into(), "message".into());
+    }
+    let kind = object
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let missing = |object: &serde_json::Map<String, serde_json::Value>, field: &str| {
+        object.get(field).is_none_or(serde_json::Value::is_null)
+    };
+    if kind == "message" {
+        let assistant = object.get("role").and_then(serde_json::Value::as_str) == Some("assistant");
+        if let Some(serde_json::Value::String(text)) = object.get("content") {
+            let part = if assistant {
+                "output_text"
+            } else {
+                "input_text"
+            };
+            let content = serde_json::json!([{"type": part, "text": text}]);
+            object.insert("content".into(), content);
+        }
+        if assistant && let Some(serde_json::Value::Array(parts)) = object.get_mut("content") {
+            for part in parts
+                .iter_mut()
+                .filter_map(serde_json::Value::as_object_mut)
+            {
+                if part.get("type").and_then(serde_json::Value::as_str) == Some("input_text") {
+                    part.insert("type".into(), "output_text".into());
+                }
+                if part.get("type").and_then(serde_json::Value::as_str) == Some("output_text")
+                    && missing(part, "annotations")
+                {
+                    part.insert("annotations".into(), serde_json::json!([]));
+                }
+            }
+        }
+    }
+    // An item of a stored conversation was sent or generated in full.
+    if matches!(
+        kind.as_str(),
+        "message"
+            | "function_call"
+            | "function_call_output"
+            | "custom_tool_call"
+            | "custom_tool_call_output"
+    ) && missing(object, "status")
+    {
+        object.insert("status".into(), "completed".into());
+    }
+    if missing(object, "id") {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (root_id, index, item.to_string()).hash(&mut hasher);
+        let prefix = match kind.as_str() {
+            "message" => "msg",
+            "function_call" => "fc",
+            "function_call_output" => "fco",
+            "reasoning" => "rs",
+            _ => "item",
+        };
+        object.insert(
+            "id".into(),
+            format!("{prefix}_{:016x}", hasher.finish()).into(),
+        );
+    }
+    listed
+}
+
 fn normalize_responses_input(
     mut body_value: serde_json::Value,
 ) -> Result<(serde_json::Value, Option<ResponseToolIndices>), ErrorResponse> {
@@ -6872,7 +7048,8 @@ pub(super) fn get_model_readiness(
 }
 
 /// Create an Axum [`Router`] for the OpenAI API Responses endpoints
-/// (`/v1/responses` and `/v1/responses/input_tokens`).
+/// (`/v1/responses` and `/v1/responses/input_tokens`), and for stored
+/// responses when the frontend has server-side Responses storage.
 /// If not path is provided, the default path is `/v1/responses`
 pub fn responses_router(
     state: Arc<service_v2::State>,
@@ -6891,13 +7068,36 @@ pub fn responses_router(
     let doc = RouteDoc::new(axum::http::Method::POST, &path);
     let doc = doc.with_openapi_kind(super::OpenApiRouteKind::Responses);
     let input_tokens_doc = RouteDoc::new(axum::http::Method::POST, &input_tokens_path);
-    let router = Router::new()
+    let mut docs = vec![doc, input_tokens_doc];
+    let store = state.responses_store().cloned();
+    let mut router: Router = Router::new()
         .route(&path, post(handler_responses))
         .route(&input_tokens_path, post(handler_responses_input_tokens))
-        .layer(middleware::from_fn(smart_json_error_middleware))
-        .layer(axum::extract::DefaultBodyLimit::max(get_body_limit()))
         .with_state((state, template));
-    (vec![doc, input_tokens_doc], router)
+    // A stored response exists only with server-side storage. Without it
+    // these paths stay unrouted, as they were before storage existed. The
+    // routes take the store as their state, so their handlers always have one.
+    if let Some(store) = store {
+        let response_path = format!("{}/{{response_id}}", path.trim_end_matches('/'));
+        let input_items_path = format!("{response_path}/input_items");
+        let stored_responses: Router = Router::new()
+            .route(
+                &response_path,
+                get(handler_get_response).delete(handler_delete_response),
+            )
+            .route(&input_items_path, get(handler_list_response_input_items))
+            .with_state(store);
+        router = router.merge(stored_responses);
+        docs.extend([
+            RouteDoc::new(axum::http::Method::GET, &response_path),
+            RouteDoc::new(axum::http::Method::DELETE, &response_path),
+            RouteDoc::new(axum::http::Method::GET, &input_items_path),
+        ]);
+    }
+    let router = router
+        .layer(middleware::from_fn(smart_json_error_middleware))
+        .layer(axum::extract::DefaultBodyLimit::max(get_body_limit()));
+    (docs, router)
 }
 
 /// Apply shared edit limits before dispatching generation requests with references.
@@ -11338,6 +11538,69 @@ mod tests {
             .unwrap_err();
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(error.message.contains("resp_gone"), "{}", error.message);
+    }
+
+    #[test]
+    fn listed_input_items_are_typed_have_content_parts_and_stable_ids() {
+        use serde_json::json;
+
+        // A bare user message gains a type, content parts, a status and an id.
+        let bare = json!({"role": "user", "content": "hi"});
+        let listed = listed_input_item(&bare, "resp_root", 0);
+        assert_eq!(listed["type"], "message");
+        assert_eq!(listed["status"], "completed");
+        assert_eq!(
+            listed["content"],
+            json!([{"type": "input_text", "text": "hi"}])
+        );
+        let id = listed["id"].as_str().unwrap().to_owned();
+        assert!(id.starts_with("msg_"), "{id}");
+        // The id depends only on the item and its place in the conversation.
+        assert_eq!(listed_input_item(&bare, "resp_root", 0)["id"], id.as_str());
+        assert_ne!(listed_input_item(&bare, "resp_root", 1)["id"], id.as_str());
+        assert_ne!(listed_input_item(&bare, "resp_other", 0)["id"], id.as_str());
+
+        let output_text = json!([{"type": "output_text", "text": "hello", "annotations": []}]);
+        for content in [
+            json!("hello"),
+            json!([{"type": "input_text", "text": "hello"}]),
+            json!([{"type": "output_text", "text": "hello"}]),
+        ] {
+            let assistant = json!({"role": "assistant", "content": content});
+            let listed = listed_input_item(&assistant, "resp_root", 1);
+            assert_eq!(listed["content"], output_text, "{assistant}");
+            assert_eq!(listed["status"], "completed");
+        }
+
+        // An item that is already complete is returned as it is.
+        let citation = json!({"type": "url_citation", "url": "https://example.com"});
+        let complete = json!({
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "status": "incomplete",
+            "content": [{"type": "output_text", "text": "hello", "annotations": [citation]}],
+        });
+        assert_eq!(listed_input_item(&complete, "resp_root", 2), complete);
+
+        // Other item types keep their fields and get an id of their own kind.
+        let output = json!({"type": "function_call_output", "call_id": "call_1", "output": "ok", "id": null});
+        let listed = listed_input_item(&output, "resp_root", 3);
+        assert!(listed["id"].as_str().unwrap().starts_with("fco_"));
+        assert_eq!(listed["call_id"], "call_1");
+        assert_eq!(listed["output"], "ok");
+        assert_eq!(listed["status"], "completed");
+
+        // An item type that defines no status gets none.
+        let tools = json!({"type": "additional_tools", "tools": []});
+        assert!(
+            listed_input_item(&tools, "resp_root", 4)
+                .get("status")
+                .is_none()
+        );
+
+        // Anything that is not an object passes through.
+        assert_eq!(listed_input_item(&json!("x"), "resp_root", 4), json!("x"));
     }
 
     /// Supported top-level fields (`prompt_cache_key`, `prompt_cache_retention`,
