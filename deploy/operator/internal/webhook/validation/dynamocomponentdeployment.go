@@ -195,6 +195,9 @@ func (v *dynamoComponentDeploymentValidation) validateDynamoComponentDeploymentS
 	if spec.Experimental != nil && spec.Experimental.Power != nil {
 		allErrs = append(allErrs, field.Forbidden(fldPath.Child("experimental", "power"), "runtime power limits are supported only on DynamoGraphDeployment components"))
 	}
+	if spec.Experimental != nil && spec.Experimental.Networking != nil {
+		allErrs = append(allErrs, field.Forbidden(fldPath.Child("experimental", "networking"), "networking overrides are supported only on DynamoGraphDeployment components"))
+	}
 
 	// Report the backend framework resolution failure rendering would hit, so no admitted component fails later.
 	if _, err := dynamo.DetermineBackendFrameworkForComponent(&spec.DynamoComponentDeploymentSharedSpec, spec.BackendFramework); err != nil {

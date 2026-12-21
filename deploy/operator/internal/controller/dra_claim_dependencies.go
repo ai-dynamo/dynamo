@@ -13,7 +13,9 @@ import (
 	commonController "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dra"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
+	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -28,7 +30,8 @@ func deploymentEventFilter(
 	runtimeConfig *commonController.RuntimeConfig,
 ) predicate.Predicate {
 	return predicate.NewPredicateFuncs(func(obj client.Object) bool {
-		if _, ok := obj.(*resourcev1.DeviceClass); ok {
+		switch obj.(type) {
+		case *resourcev1.DeviceClass, *resourcev1.ResourceSlice, *corev1.Node:
 			return true
 		}
 		return commonController.NamespaceAllowed(config, runtimeConfig, obj, obj.GetNamespace())
@@ -175,6 +178,10 @@ func (r *DynamoGraphDeploymentReconciler) mapDRAClaimToDGDRequests(
 	requests := make([]ctrl.Request, 0)
 	for i := range deployments.Items {
 		deployment := &deployments.Items[i]
+		if template && observesNetworking(deployment) {
+			requests = append(requests, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(deployment)})
+			continue
+		}
 		for componentIndex := range deployment.Spec.Components {
 			if componentReferencesDRAClaim(&deployment.Spec.Components[componentIndex], obj.GetName(), template) {
 				requests = append(requests, ctrl.Request{
@@ -189,11 +196,11 @@ func (r *DynamoGraphDeploymentReconciler) mapDRAClaimToDGDRequests(
 
 func (r *DynamoGraphDeploymentReconciler) mapDeviceClassToDGDRequests(
 	ctx context.Context,
-	_ client.Object,
+	obj client.Object,
 ) []ctrl.Request {
 	deployments := &nvidiacomv1beta1.DynamoGraphDeploymentList{}
-	if err := r.List(ctx, deployments); err != nil {
-		log.FromContext(ctx).Error(err, "Failed to list DynamoGraphDeployments for DeviceClass event")
+	if err := r.List(ctx, deployments, client.InNamespace(obj.GetNamespace())); err != nil {
+		log.FromContext(ctx).Error(err, "Failed to list DynamoGraphDeployments for networking dependency")
 		return nil
 	}
 
@@ -201,6 +208,13 @@ func (r *DynamoGraphDeploymentReconciler) mapDeviceClassToDGDRequests(
 	for i := range deployments.Items {
 		deployment := &deployments.Items[i]
 		if !commonController.NamespaceAllowed(r.Config, r.RuntimeConfig, deployment, deployment.Namespace) {
+			continue
+		}
+		if observesNetworking(deployment) {
+			requests = append(requests, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(deployment)})
+			continue
+		}
+		if _, deviceClass := obj.(*resourcev1.DeviceClass); !deviceClass {
 			continue
 		}
 		for componentIndex := range deployment.Spec.Components {
@@ -213,4 +227,14 @@ func (r *DynamoGraphDeploymentReconciler) mapDeviceClassToDGDRequests(
 		}
 	}
 	return requests
+}
+
+// observesNetworking excludes legacy and ordinary graphs from cluster-wide wakeups.
+// dgd must be non-nil.
+func observesNetworking(dgd *nvidiacomv1beta1.DynamoGraphDeployment) bool {
+	if dgd.Spec.Experimental != nil && dgd.Spec.Experimental.Networking != nil {
+		return dgd.Spec.Experimental.Networking.ClassName == "high-speed"
+	}
+	c := meta.FindStatusCondition(dgd.Status.Conditions, networkingResolved)
+	return c != nil && c.Reason != "AutoNoFabric"
 }

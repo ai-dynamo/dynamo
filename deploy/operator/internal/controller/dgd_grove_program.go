@@ -26,6 +26,7 @@ import (
 	podcontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/pods"
 
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/networking"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -36,6 +37,7 @@ import (
 )
 
 type groveProgram struct {
+	network            networking.Reconciler
 	reader             client.Reader
 	sharedResources    *dgdSharedResourcesReconciler
 	rollout            *dgdWorkerRolloutReconciler
@@ -88,7 +90,8 @@ func (r groveReconcileRequest) DelegatedComponents() []nvidiacomv1beta1.DynamoCo
 func (r *DynamoGraphDeploymentReconciler) newGroveProgram() *groveProgram {
 	rollout := newDGDWorkerRolloutReconciler(r.Client, r.Recorder)
 	return &groveProgram{
-		reader: r.Client,
+		network: r.networkReconciler(),
+		reader:  r.Client,
 		sharedResources: newDGDSharedResourcesReconciler(
 			r.Client,
 			r.Recorder,
@@ -129,8 +132,6 @@ func (p *groveProgram) Reconcile(
 		IsDelegated: (*nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec).ManagedByExternalController,
 	}
 	programResult = newWorkloadProgramResult(req.DGD)
-	clearComponentGPUShapes(programResult.Status.Components)
-	clearComponentRuntimeStatuses(programResult.Status.Components)
 
 	// Fail a durable Grove selection when Grove is unavailable rather than falling back.
 	if !p.gate.Enabled(features.Grove) {
@@ -141,6 +142,16 @@ func (p *groveProgram) Reconcile(
 		programResult.Fail(req.DGD.Generation, reasonSelectedWorkloadProviderUnavailable, err)
 		return programResult, reconcile.TerminalError(err)
 	}
+
+	// Resolve the complete graph before computing worker hashes or changing shared resources.
+	req.DGD = programResult.resolveNetworking(ctx, req.DGD, p.network, p.rollout)
+	if req.DGD == nil {
+		return programResult, nil
+	}
+
+	clearComponentGPUShapes(programResult.Status.Components)
+	clearComponentRuntimeStatuses(programResult.Status.Components)
+
 	defer func() {
 		if retErr != nil {
 			reason := reasonFailedToReconcileResources

@@ -568,9 +568,10 @@ func generateSingleDCDFromNormalized(
 	deployment.Namespace = parentDGD.Namespace
 	component = &deployment.Spec.DynamoComponentDeploymentSharedSpec
 
-	// Keep graph-level power intent out of the child spec and worker identity.
+	// Keep graph-level power and networking intent out of the child spec and worker identity.
 	if component.Experimental != nil {
 		component.Experimental.Power = nil
+		component.Experimental.Networking = nil
 		if *component.Experimental == (v1beta1.ExperimentalSpec{}) {
 			component.Experimental = nil
 		}

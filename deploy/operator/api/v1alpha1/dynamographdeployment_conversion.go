@@ -127,9 +127,14 @@ func ConvertFromDynamoGraphDeploymentSpec(src *DynamoGraphDeploymentSpec, dst *v
 		dst.TopologyConstraint = &v1beta1.SpecTopologyConstraint{}
 		ConvertFromSpecTopologyConstraint(src.TopologyConstraint, dst.TopologyConstraint)
 	}
-	if src.Experimental != nil {
+	// Restore beta-only networking separately from the live KV transfer policy.
+	var restoredExperimental *v1beta1.DynamoGraphDeploymentExperimentalSpec
+	if restored != nil && restored.Experimental != nil && restored.Experimental.Networking != nil {
+		restoredExperimental = restored.Experimental
+	}
+	if src.Experimental != nil || restoredExperimental != nil {
 		dst.Experimental = &v1beta1.DynamoGraphDeploymentExperimentalSpec{}
-		ConvertFromDynamoGraphDeploymentExperimentalSpec(src.Experimental, dst.Experimental)
+		ConvertFromDynamoGraphDeploymentExperimentalSpec(src.Experimental, dst.Experimental, restoredExperimental)
 	}
 	dst.Env = src.Envs
 	if save != nil && len(src.PVCs) > 0 {
@@ -441,8 +446,14 @@ func ConvertToDynamoGraphDeploymentSpec(src *v1beta1.DynamoGraphDeploymentSpec, 
 		ConvertToSpecTopologyConstraint(src.TopologyConstraint, dst.TopologyConstraint)
 	}
 	if src.Experimental != nil {
+		// Preserve only the experimental fields that alpha cannot express.
+		var saveExperimental *v1beta1.DynamoGraphDeploymentExperimentalSpec
+		if save != nil && src.Experimental.Networking != nil {
+			save.Experimental = &v1beta1.DynamoGraphDeploymentExperimentalSpec{}
+			saveExperimental = save.Experimental
+		}
 		dst.Experimental = &DynamoGraphDeploymentExperimentalSpec{}
-		ConvertToDynamoGraphDeploymentExperimentalSpec(src.Experimental, dst.Experimental)
+		ConvertToDynamoGraphDeploymentExperimentalSpec(src.Experimental, dst.Experimental, saveExperimental)
 	}
 	dst.Envs = src.Env
 
@@ -585,20 +596,30 @@ func ConvertToRestartStrategy(src *v1beta1.RestartStrategy, dst *RestartStrategy
 }
 
 // ConvertFromDynamoGraphDeploymentExperimentalSpec converts graph-level
-// experimental config from v1alpha1 to v1beta1.
-func ConvertFromDynamoGraphDeploymentExperimentalSpec(src *DynamoGraphDeploymentExperimentalSpec, dst *v1beta1.DynamoGraphDeploymentExperimentalSpec) {
-	if src.KvTransferPolicy != nil {
+// experimental config from v1alpha1 to v1beta1. The destination is non-nil.
+// Either live alpha fields or preserved beta fields may be absent.
+func ConvertFromDynamoGraphDeploymentExperimentalSpec(src *DynamoGraphDeploymentExperimentalSpec, dst *v1beta1.DynamoGraphDeploymentExperimentalSpec, restored *v1beta1.DynamoGraphDeploymentExperimentalSpec) {
+	if src != nil && src.KvTransferPolicy != nil {
 		dst.KvTransferPolicy = &v1beta1.KvTransferPolicy{}
 		ConvertFromKvTransferPolicy(src.KvTransferPolicy, dst.KvTransferPolicy)
+	}
+
+	if restored != nil {
+		dst.Networking = restored.Networking
 	}
 }
 
 // ConvertToDynamoGraphDeploymentExperimentalSpec converts graph-level
-// experimental config from v1beta1 to v1alpha1.
-func ConvertToDynamoGraphDeploymentExperimentalSpec(src *v1beta1.DynamoGraphDeploymentExperimentalSpec, dst *DynamoGraphDeploymentExperimentalSpec) {
+// experimental config from v1beta1 to v1alpha1. The source and destination are
+// non-nil. A nil save omits the beta-only fields.
+func ConvertToDynamoGraphDeploymentExperimentalSpec(src *v1beta1.DynamoGraphDeploymentExperimentalSpec, dst *DynamoGraphDeploymentExperimentalSpec, save *v1beta1.DynamoGraphDeploymentExperimentalSpec) {
 	if src.KvTransferPolicy != nil {
 		dst.KvTransferPolicy = &KvTransferPolicy{}
 		ConvertToKvTransferPolicy(src.KvTransferPolicy, dst.KvTransferPolicy)
+	}
+
+	if save != nil {
+		save.Networking = src.Networking
 	}
 }
 
