@@ -166,7 +166,7 @@ dynamo_frontend_model_migration_max_seq_len_exceeded_total{model="Qwen/Qwen3-0.6
 
 ### Guided Decoding（结构化输出）
 
-对于使用 guided decoding（结构化输出 / JSON schema）的请求，**不支持**请求迁移。当 worker 在 guided-decoding 请求期间发生 stream 中途故障时，错误会传播给客户端，而不是尝试迁移。
+对于使用 guided decoding（结构化输出 / JSON schema）的请求，仅在其生成第一个 token 之前支持请求迁移。若 worker 在尚未生成任何 token 时发生故障（例如 worker 已不可达），该请求会像其他请求一样被重试到新的 worker。一旦已向客户端返回 token，迁移即停止，worker 故障会传播给客户端，而不是尝试迁移。
 
 **原因：** 推理后端会为每个新请求重新初始化 guided-decoding 有限状态机（FSM），并且只在新生成的 token 上推进它，而不会在上下文/prompt token 上推进它。当部分完成的请求迁移到新的 worker 时，新 worker 会把已生成 token 作为上下文重放，但 FSM 会从 schema 根节点开始。这种 token 状态和 FSM 状态之间的不匹配会产生损坏的输出，通常表现为重复或嵌套的 JSON。
 
