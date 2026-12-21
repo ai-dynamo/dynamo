@@ -95,6 +95,8 @@ A translated source with a compatible checkpoint resumes from its saved cursor. 
 
 Dynamo v1.7.1 native snapshots omit cache-group metadata. After restoring one of these snapshots, an indexer can miss an eviction that names only the group ID until a live store identifies the group's type.
 
+Before Dynamo v1.9.0, an indexer matches a vLLM block to requests even when the block's `extra_keys` include a key that requests cannot reproduce, such as a cache salt set outside Dynamo. From v1.9.0, no request matches such a block. An upgraded indexer that restores one of these blocks from the `/dump` of a peer that runs an earlier version can keep the earlier entry after the engine evicts the block, so overlap queries can still report it. To upgrade replicas, list only upgraded replicas in `--peers` (or the selection service's `--indexer-peers`), and start the first upgraded replica without peers so it fills from live events.
+
 When a worker reuses a rank, registration waits for the previous listener to stop and its entries to be removed. Cleanup continues if the caller disconnects. A native worker joining a partition that already uses canonical IDs learns its engine's IDs from fresh stores. The indexer can issue transfer hints once it has the selected source's full native chain.
 
 When scoped registration succeeds, the indexer retires recovered native ranks in that partition that have no local listener. Registered native listeners with indexed blocks, including blocks restored from a peer, still require draining. Independently owned cache entries also remain in the partition. Drain these entries or use a separate `routing_group` before enabling `mm_request_cache_scope`.
