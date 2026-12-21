@@ -132,9 +132,13 @@ The Rust HTTP server also reads these environment variables, which are not expos
   tasks, and KServe gRPC RPCs to finish after shutdown begins. New inference requests are rejected
   while draining. A KServe gRPC RPC still running when the time is up is cancelled.
 
-  At the deadline, the Frontend cancels active OpenAI chat completion streams. If any are active,
-  HTTP connections have up to 250 milliseconds to flush before closing. The Frontend uses this
-  window to attempt to send a Server-Sent Events (SSE) error with type `frontend_shutdown_timeout`.
+  At the deadline, the Frontend cancels active OpenAI chat completion streams. If at least
+  one chat completion stream is subscribed to the shutdown notification at that moment,
+  all open HTTP connections have up to 250 milliseconds to flush before closing.
+
+  During this window, the Frontend attempts to send a Server-Sent Events (SSE) error of type
+  `frontend_shutdown_timeout` on chat completion streams. Other streaming endpoints do not
+  receive this error.
 </ParamField>
 
 <ParamField path="DYN_HTTP_OVERLOAD_STATUS_CODE" type="integer" default="529">
