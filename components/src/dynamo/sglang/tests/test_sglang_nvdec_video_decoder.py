@@ -11,6 +11,7 @@ against ``VideoDecoderWrapper``, then ``len()``, ``avg_fps`` and
 
 from __future__ import annotations
 
+import base64
 import os
 import socket
 import sys
@@ -425,7 +426,7 @@ def resolver_env(monkeypatch):
     monkeypatch.setattr(mod, "fetch_bytes", _fetch)
     monkeypatch.setattr(mod, "is_local_media_url", lambda url: url.startswith("data:"))
 
-    async def _read_local(url, policy):
+    async def _read_local(url, policy, *, max_bytes=None):
         return b"container:h264"
 
     monkeypatch.setattr(mod, "read_local_media_bytes", _read_local)
@@ -1090,4 +1091,36 @@ async def test_e2e_sglang_allowed_local_paths(
             [ok.as_uri()],
             url_policy=UrlValidationPolicy.from_env(),
             media_policy=closed,
+        )
+
+
+@pytest.mark.asyncio
+async def test_e2e_local_file_size_cap(resolve_e2e_env, monkeypatch, tmp_path) -> None:
+    """SGLang's size cap bounds file:// reads like fetch bounds downloads."""
+    monkeypatch.setenv("DYN_MM_LOCAL_PATH", str(tmp_path))
+    small = tmp_path / "small.mp4"
+    small.write_bytes(b"container:h264")
+    big = tmp_path / "big.mp4"
+    big.write_bytes(b"container:h264" + b"x" * (1024 * 1024))  # > 1 MiB
+    engine = _engine_with_server_args(media_url_max_file_size_mb=1)
+    env = UrlValidationPolicy.from_env()
+
+    out = await mod.resolve_sglang_video_inputs(
+        [small.as_uri()], url_policy=env, engine=engine
+    )
+    assert isinstance(out[0], resolve_e2e_env.FakeNvdec)
+
+    with pytest.raises(MediaSizeError):
+        await mod.resolve_sglang_video_inputs(
+            [big.as_uri()], url_policy=env, engine=engine
+        )
+
+    # data: payloads get the same cap through read_local_media_bytes.
+    oversized_data = (
+        "data:video/mp4;base64,"
+        + base64.b64encode(b"container:h264" + b"x" * (1024 * 1024)).decode()
+    )
+    with pytest.raises(MediaSizeError):
+        await mod.resolve_sglang_video_inputs(
+            [oversized_data], url_policy=env, engine=engine
         )

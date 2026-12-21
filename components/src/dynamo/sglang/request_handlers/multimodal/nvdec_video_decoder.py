@@ -785,10 +785,10 @@ async def resolve_nvdec_video_input(
     )
     normalized = await validate_media_url(url, effective_policy)
     scheme = urlparse(normalized).scheme
+    limit = max_media_bytes()
+    if effective_media.max_file_size_bytes is not None:
+        limit = min(limit, effective_media.max_file_size_bytes)
     if scheme in ("http", "https"):
-        limit = max_media_bytes()
-        if effective_media.max_file_size_bytes is not None:
-            limit = min(limit, effective_media.max_file_size_bytes)
         timeout = (
             effective_media.timeout
             if effective_media.timeout is not None
@@ -807,7 +807,9 @@ async def resolve_nvdec_video_input(
                 effective_policy,
                 effective_media.allowed_local_paths,
             )
-        content = await read_local_media_bytes(normalized, effective_policy)
+        content = await read_local_media_bytes(
+            normalized, effective_policy, max_bytes=limit
+        )
     else:
         return None
 
