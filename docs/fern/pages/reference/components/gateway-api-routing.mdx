@@ -134,6 +134,15 @@ Gateway topology.
   Includes active prompt-side prefill tokens in worker load accounting.
 </ParamField>
 
+<ParamField path="DYN_EPP_MAX_GRPC_DECODING_BYTES" type="integer" default="67108864">
+  Maximum size, in bytes, of a single incoming ext_proc gRPC message decoded by the EPP.
+  Overrides `DYN_MAX_REQUEST_SIZE_MB` when set, even when smaller. Defaults to
+  `DYN_MAX_REQUEST_SIZE_MB` (converted to bytes) when set, or 64 MiB (`67108864`) otherwise,
+  matching Dynamo's shared request receive default. Incoming request-phase messages that exceed
+  this limit receive HTTP 413 (`Payload Too Large`) instead of a gRPC stream error. A value of
+  `0` or one that does not parse logs a warning and falls back.
+</ParamField>
+
 The following settings add diagnostics for tracing latency through the EPP. The metrics they control are in [Endpoint Picker Metrics](../observability/metrics-catalog.mdx#endpoint-picker-metrics).
 
 <ParamField path="DYN_EPP_TASK_METRICS" type="boolean" default="false">
