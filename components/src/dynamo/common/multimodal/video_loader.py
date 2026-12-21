@@ -384,6 +384,23 @@ class VideoLoader:
         _, VideoMediaIO, _ = _require_vllm_video_media()
         defaults = dict(self._video_io_defaults)
         defaults.setdefault("video_backend", vllm_envs.VLLM_VIDEO_LOADER_BACKEND)
+        inherited_decoder = False
+        if self._video_backend is not None and not self._video_io_defaults.get(
+            "video_backend"
+        ):
+            model_loader = vllm_video.VIDEO_LOADER_REGISTRY.name2class[
+                self._video_backend
+            ]
+            configured_decoder = defaults["video_backend"]
+            if (
+                "backend" not in defaults
+                and vllm_video.VIDEO_LOADER_REGISTRY.backend_requires_gpu(
+                    configured_decoder
+                )
+                and "backend" in inspect.signature(model_loader.load_bytes).parameters
+            ):
+                defaults["backend"] = configured_decoder
+                inherited_decoder = True
         if self._num_frames is not None:
             defaults["num_frames"] = self._num_frames
         runtime = media_io_kwargs or {}
@@ -392,6 +409,8 @@ class VideoLoader:
         retained_backend = (
             requested_backend and kwargs.get("video_backend") == requested_backend
         )
+        if inherited_decoder and retained_backend and "backend" not in runtime:
+            kwargs.pop("backend", None)
         if self._model_video_sampler and has_explicit_video_sampling(kwargs):
             if not retained_backend:
                 kwargs["video_backend"] = uniform_video_backend(kwargs)
