@@ -3,6 +3,8 @@
 
 //! Thin sidecar client for SGLang's native `sglang.api.v1.SglangService`.
 
+#[cfg(test)]
+use dynamo_backend_common::transport::DEFAULT_MAX_GRPC_MESSAGE_SIZE;
 use tonic_v14 as tonic;
 
 use std::collections::HashSet;
@@ -19,9 +21,7 @@ pub(crate) use dynamo_backend_common::error::{
 };
 pub(crate) use dynamo_backend_common::transport::startup_deadline;
 use dynamo_backend_common::transport::v14::{GrpcChannelPool, generate_stream};
-use dynamo_backend_common::transport::{
-    DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcEndpoint, GrpcTransportConfig,
-};
+use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
 use dynamo_backend_common::{BackendError, DynamoError, ErrorType};
 use tokio::time::error::Elapsed;
 use tokio::time::{Instant, timeout_at};
@@ -353,7 +353,10 @@ pub async fn connect(
         ..*cfg
     };
     let pool = connect_pool(uri, cfg, deadline).await?;
-    Ok(client_from_channel(pool.next_channel()))
+    Ok(client_from_channel(
+        pool.next_channel(),
+        pool.max_message_size(),
+    ))
 }
 
 /// `GrpcChannelPool` starts its own deadline from `cfg.startup_deadline`;
@@ -378,10 +381,10 @@ async fn connect_pool(
     })?
 }
 
-pub(crate) fn client_from_channel(channel: Channel) -> Client {
+pub(crate) fn client_from_channel(channel: Channel, max_message_size: usize) -> Client {
     SglangServiceClient::new(channel)
-        .max_decoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE)
-        .max_encoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE)
+        .max_decoding_message_size(max_message_size)
+        .max_encoding_message_size(max_message_size)
 }
 
 /// Open a `/generate` stream on `channel`: `SglangServiceClient::generate`, with the prompt's
@@ -389,11 +392,13 @@ pub(crate) fn client_from_channel(channel: Channel) -> Client {
 pub(crate) async fn generate(
     channel: Channel,
     request: pb::GenerateRequest,
+    max_message_size: usize,
 ) -> Result<tonic::Response<tonic::Streaming<pb::GenerateStreamItem>>, tonic::Status> {
     generate_stream::<TokenIdsPrompt, _>(
         channel,
         tonic::Request::new(request),
         "/sglang.api.v1.SglangService/Generate",
+        max_message_size,
     )
     .await
 }
@@ -402,6 +407,7 @@ pub(crate) async fn generate(
 /// round-robined so high concurrency does not funnel through one codec task.
 pub struct Pool {
     channels: Vec<Channel>,
+    pub(crate) max_message_size: usize,
     next: AtomicUsize,
 }
 
@@ -415,6 +421,7 @@ impl Pool {
         let channels = (0..pool.len()).map(|_| pool.next_channel()).collect();
         Ok(Self {
             channels,
+            max_message_size: pool.max_message_size(),
             next: AtomicUsize::new(0),
         })
     }
@@ -430,7 +437,7 @@ impl Pool {
     }
 
     pub fn control_client(&self) -> Client {
-        client_from_channel(self.channels[0].clone())
+        client_from_channel(self.channels[0].clone(), self.max_message_size)
     }
 
     #[cfg(test)]
@@ -440,6 +447,7 @@ impl Pool {
             .connect_lazy();
         Self {
             channels: vec![channel],
+            max_message_size: DEFAULT_MAX_GRPC_MESSAGE_SIZE,
             next: AtomicUsize::new(0),
         }
     }
@@ -494,8 +502,8 @@ pub async fn health_check(client: &mut Client, deadline: Instant) -> Result<bool
 }
 
 const SERVING_POLL_INTERVAL: Duration = Duration::from_secs(1);
-const SERVING_POLL_TIMEOUT: Duration = Duration::from_secs(5);
-const SERVING_POLL_FAILURES: u32 = 3;
+pub(crate) const SERVING_POLL_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const SERVING_POLL_FAILURES: u32 = 3;
 
 /// api.v1 has no engine-state stream, so this polls GetModelInfo and returns
 /// why once a poll cannot reach SGLang (UNAVAILABLE), or once
@@ -565,7 +573,7 @@ impl AbortRpc {
     #[cfg(test)]
     pub(crate) fn unreachable() -> Self {
         let channel = tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
-        Self(client_from_channel(channel))
+        Self(client_from_channel(channel, DEFAULT_MAX_GRPC_MESSAGE_SIZE))
     }
 }
 
@@ -647,8 +655,9 @@ pub fn protocol_error(message: impl Into<String>) -> DynamoError {
 
 pub fn status_to_dynamo(rpc: &str, status: tonic::Status) -> DynamoError {
     let kind = match status.code() {
-        tonic::Code::InvalidArgument | tonic::Code::NotFound | tonic::Code::OutOfRange => {
-            BackendError::InvalidArgument
+        tonic::Code::InvalidArgument | tonic::Code::NotFound => BackendError::InvalidArgument,
+        tonic::Code::OutOfRange => {
+            return dynamo_backend_common::transport::v14::status_to_dynamo(rpc, status);
         }
         tonic::Code::Unavailable => BackendError::CannotConnect,
         tonic::Code::Cancelled => BackendError::Cancelled,
@@ -677,6 +686,7 @@ mod tests {
 
     use std::time::Duration;
 
+    use dynamo_backend_common::transport::DEFAULT_MAX_GRPC_MESSAGE_SIZE;
     use dynamo_backend_common::{BackendError, ErrorType};
     use tokio::net::TcpListener;
     use tokio::time::Instant;
@@ -939,7 +949,7 @@ mod tests {
         // `now + Duration::MAX` overflows. The RPC still runs, and fails here
         // because nothing listens at the endpoint.
         let channel = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
-        let mut client = super::client_from_channel(channel);
+        let mut client = super::client_from_channel(channel, DEFAULT_MAX_GRPC_MESSAGE_SIZE);
         // Bounded here, so a connect that blocks fails the test instead of
         // hanging it.
         tokio::time::timeout(
@@ -978,7 +988,7 @@ mod tests {
         let channel = Endpoint::from_shared(format!("http://{address}"))
             .unwrap()
             .connect_lazy();
-        let mut client = client_from_channel(channel);
+        let mut client = client_from_channel(channel, DEFAULT_MAX_GRPC_MESSAGE_SIZE);
         let started = Instant::now();
         let result = discover(&mut client, started + Duration::from_millis(100)).await;
         peer.abort();

@@ -27,7 +27,7 @@ pub fn register(registry: &mut EnginePluginRegistry) -> Result<(), EnginePluginR
     )
 }
 
-/// Build one [`ActionEngine`](dynamo_backend_common::experimental::actions::ActionEngine) per
+/// Build one [`FrameEngine`](dynamo_backend_common::experimental::frames::FrameEngine) per
 /// listed gRPC policy-scheduler endpoint.
 ///
 /// Each replica registers its own Actions card under the model name its scheduler reports.
@@ -46,7 +46,7 @@ fn engine_factory() -> EngineFactory {
                 ..target.worker
             };
             Ok(EngineBuild::one(
-                EngineKind::Action(Arc::new(replica)),
+                EngineKind::Frames(Arc::new(replica)),
                 config,
             ))
         }
