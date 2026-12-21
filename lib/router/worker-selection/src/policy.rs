@@ -1383,11 +1383,15 @@ mod row_source_tests {
     }
 
     fn request() -> WorkerSelectionRequest<'static> {
+        request_tracking_prefill(true)
+    }
+
+    fn request_tracking_prefill(tracks_prefill_tokens: bool) -> WorkerSelectionRequest<'static> {
         let request = WorkerSelectionRequest::new(
             request_info(Some("stage"), 64, None, None, &CallerHints::NONE),
             16,
         )
-        .with_prefill_tracking(true)
+        .with_prefill_tracking(tracks_prefill_tokens)
         .with_tier_matches(true);
         assert_eq!(request.request_blocks(), 4);
         request
@@ -1736,10 +1740,12 @@ mod row_source_tests {
                 },
             );
         }
-        // Rows hold the scorers' and the picker's inputs; the trace keeps the scorers' alone.
-        for (scorer, picker) in [
-            (WorkerInputs::CACHE, WorkerInputs::LOAD),
-            (WorkerInputs::LOAD, WorkerInputs::CACHE),
+        // Rows hold the scorers' and the picker's inputs; the trace keeps the scorers' alone,
+        // and prefill tokens only for a request that tracks them.
+        for (scorer, picker, tracks_prefill) in [
+            (WorkerInputs::CACHE, WorkerInputs::LOAD, true),
+            (WorkerInputs::LOAD, WorkerInputs::CACHE, true),
+            (WorkerInputs::LOAD, WorkerInputs::CACHE, false),
         ] {
             let policy = WorkerSelectionPolicy::new(
                 "test",
@@ -1757,7 +1763,7 @@ mod row_source_tests {
                 let adopted = prepared.is_some();
                 let trace = policy
                     .select_rows(
-                        &request(),
+                        &request_tracking_prefill(tracks_prefill),
                         &table,
                         prepared,
                         Some(SelectionTraceSpec { top_k: 0 }),
@@ -1772,8 +1778,12 @@ mod row_source_tests {
                             row.overlap_blocks.is_some(),
                             row.active_prefill_tokens.is_some()
                         ),
-                        (scorer == WorkerInputs::CACHE, scorer == WorkerInputs::LOAD),
-                        "scorer {scorer:?}, picker {picker:?}, adopted {adopted}"
+                        (
+                            scorer == WorkerInputs::CACHE,
+                            scorer == WorkerInputs::LOAD && tracks_prefill
+                        ),
+                        "scorer {scorer:?}, picker {picker:?}, tracks prefill {tracks_prefill}, \
+                         adopted {adopted}"
                     );
                 }
             }

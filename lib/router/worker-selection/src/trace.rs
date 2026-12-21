@@ -24,7 +24,8 @@ pub struct SelectionTraceRow {
     /// selection's overlap lookup. `None` when the policy's scorers read no cache input.
     pub overlap_blocks: Option<f64>,
     /// Prefill tokens the router had booked on this worker at selection, before this
-    /// request. `None` when the scorers read no load input or the host had no projection.
+    /// request. `None` when the scorers read no load input, the request does not track
+    /// prefill tokens, or the host had no projection.
     pub active_prefill_tokens: Option<u64>,
 }
 

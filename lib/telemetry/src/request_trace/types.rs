@@ -100,7 +100,8 @@ pub struct RequestTraceRouterSelection {
     /// Prefill tokens the router had booked on each candidate before this request, aligned
     /// with `candidates`. `null` for a candidate whose load the router had not observed,
     /// which is not zero load. Empty and omitted when the policy's scorers read no load
-    /// input, or when no candidate's load was observed.
+    /// input, when the request does not track prefill tokens (the decode pass of
+    /// disaggregated serving), or when no candidate's load was observed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub candidate_active_prefill_tokens: Vec<Option<u64>>,
 }

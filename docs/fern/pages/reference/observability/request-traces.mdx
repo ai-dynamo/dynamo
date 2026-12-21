@@ -196,8 +196,9 @@ A payload row stores the client request under `payload.request`, the completed r
 ```
 
 A router selection row lists each retained candidate as a `[worker_id, dp_rank, cost]` triple. This
-example, captured with `DYN_REQUEST_TRACE_ROUTER_SELECTION_TOP_K=3`, kept the three lowest-cost
-candidates out of forty:
+example, from an aggregated deployment (aggregated workers are labelled `decode`) and captured
+with `DYN_REQUEST_TRACE_ROUTER_SELECTION_TOP_K=3`, kept the three lowest-cost candidates out of
+forty:
 
 ```json
 {
