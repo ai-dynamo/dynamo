@@ -692,3 +692,102 @@ func TestComputeBetaDGDWorkersSpecHash_CanonicalizesCompilationCacheMountPath(t 
 	normalized := workerHashSpec(dcd)
 	assert.Equal(t, commonconsts.DefaultVLLMCacheMountPoint, normalized.CompilationCache.MountPath)
 }
+
+// TestComputeBetaDGDWorkersSpecHash_NativeEngineKeepsLegacyHash pins the worker
+// hashes that release/1.6.0 (240b7d359f) computed for a native-sidecar worker
+// launching vllm-rs directly. Detecting that command would move the hash and roll
+// the workload on an operator-only upgrade (#17543).
+func TestComputeBetaDGDWorkersSpecHash_NativeEngineKeepsLegacyHash(t *testing.T) {
+	nativeEngine := func(withCache bool, explicitBackend string) *v1beta1.DynamoGraphDeployment {
+		always := corev1.ContainerRestartPolicyAlways
+		component := v1beta1.DynamoComponentDeploymentSharedSpec{
+			ComponentName: "worker",
+			ComponentType: v1beta1.ComponentTypeWorker,
+			Replicas:      new(int32(1)),
+			PodTemplate: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+				InitContainers: []corev1.Container{{
+					Name:          commonconsts.RuntimeContainerName,
+					Image:         "nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.6.0",
+					RestartPolicy: &always,
+				}},
+				Containers: []corev1.Container{{
+					Name:    commonconsts.MainContainerName,
+					Image:   "vllm/vllm-rs:0.3.0",
+					Command: []string{"/usr/local/bin/vllm-rs"},
+					Args:    []string{"--model", "Qwen/Qwen3-0.6B", "--port", "8000"},
+				}},
+			}},
+		}
+		if withCache {
+			component.CompilationCache = &v1beta1.CompilationCacheConfig{PVCName: "compile-cache", MountPath: "/root/.cache/vllm"}
+		}
+		return &v1beta1.DynamoGraphDeployment{
+			Name: "qwen", Namespace: "demo",
+			Annotations: map[string]string{commonconsts.KubeAnnotationDynamoOperatorOriginVersion: "1.6.0"},
+			Spec: v1beta1.DynamoGraphDeploymentSpec{
+				BackendFramework: explicitBackend,
+				Components:       []v1beta1.DynamoComponentDeploymentSharedSpec{component},
+			},
+		}
+	}
+
+	t.Log("Match the hashes release/1.6.0 computed without and with a compilation cache")
+	assert.Equal(t, "8312f8aa", mustComputeBetaDGDWorkersSpecHash(t, nativeEngine(false, "")))
+	assert.Equal(t, "66eaf1eb", mustComputeBetaDGDWorkersSpecHash(t, nativeEngine(true, "")))
+
+	t.Log("Match the hash release/1.6.0 computed with an explicit vLLM backend")
+	assert.Equal(t, "4a915483", mustComputeBetaDGDWorkersSpecHash(t, nativeEngine(true, "vllm")))
+}
+
+// An opted-in spec.backendFramework change relies on the ordinary worker
+// rollout: new worker DCDs for the new generation and an untouched frontend.
+func TestComputeBetaDGDWorkersSpecHash_BackendFrameworkChangeCreatesRollout(t *testing.T) {
+	t.Log("Build a graph whose backend framework comes only from spec.backendFramework")
+	current := betaDGD(t, baseDGD(map[string]*v1alpha1.DynamoComponentDeploymentSharedSpec{
+		"frontend": {ComponentType: commonconsts.ComponentTypeFrontend},
+		"worker":   {ComponentType: commonconsts.ComponentTypeWorker},
+	}))
+	current.Spec.BackendFramework = string(BackendFrameworkVLLM)
+	currentHash := mustComputeBetaDGDWorkersSpecHash(t, current)
+
+	t.Log("The opt-in annotation alone does not create a worker generation")
+	optedIn := current.DeepCopy()
+	if optedIn.Annotations == nil {
+		optedIn.Annotations = map[string]string{}
+	}
+	optedIn.Annotations[commonconsts.KubeAnnotationEnableBackendFrameworkChange] = commonconsts.KubeLabelValueTrue
+	assert.Equal(t, currentHash, mustComputeBetaDGDWorkersSpecHash(t, optedIn))
+
+	t.Log("A backend framework change creates a worker generation")
+	changed := optedIn.DeepCopy()
+	changed.Spec.BackendFramework = string(BackendFrameworkSGLang)
+	changedHash := mustComputeBetaDGDWorkersSpecHash(t, changed)
+	require.NotEqual(t, currentHash, changedHash)
+
+	t.Log("Setting the field to the framework the launcher already selects does not create a worker generation")
+	inferred := current.DeepCopy()
+	inferred.Spec.BackendFramework = ""
+	inferred.GetComponentByName("worker").PodTemplate = &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
+		Name:    commonconsts.MainContainerName,
+		Command: []string{"python3", "-m", "dynamo.vllm"},
+	}}}}
+	explicit := inferred.DeepCopy()
+	explicit.Spec.BackendFramework = string(BackendFrameworkVLLM)
+	assert.Equal(t, mustComputeBetaDGDWorkersSpecHash(t, inferred), mustComputeBetaDGDWorkersSpecHash(t, explicit))
+
+	t.Log("Generate the DCDs of both generations")
+	currentDCDs, err := GenerateDynamoComponentsDeployments(current, nil, nil, RollingUpdateContext{NewWorkerHash: currentHash})
+	require.NoError(t, err)
+	changedDCDs, err := GenerateDynamoComponentsDeployments(changed, nil, nil, RollingUpdateContext{NewWorkerHash: changedHash})
+	require.NoError(t, err)
+
+	t.Log("The new generation's worker DCD is a new object that carries the new framework")
+	assert.NotEqual(t, currentDCDs["worker"].Name, changedDCDs["worker"].Name)
+	assert.Equal(t, string(BackendFrameworkSGLang), changedDCDs["worker"].Spec.BackendFramework)
+
+	t.Log("The frontend DCD keeps its name, and differs only in the framework the reconciler preserves")
+	assert.Equal(t, currentDCDs["frontend"].Name, changedDCDs["frontend"].Name)
+	changedFrontend := changedDCDs["frontend"].DeepCopy()
+	changedFrontend.Spec.BackendFramework = currentDCDs["frontend"].Spec.BackendFramework
+	assert.Equal(t, currentDCDs["frontend"].Spec, changedFrontend.Spec)
+}

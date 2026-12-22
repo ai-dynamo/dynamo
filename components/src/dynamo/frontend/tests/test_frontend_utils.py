@@ -10,6 +10,8 @@ from dynamo.frontend.utils import (
     handle_engine_error,
     make_backend_error,
     make_internal_error,
+    parsed_finish_reason,
+    request_id_from_context,
     resolve_chat_template,
     validate_legacy_guided_decoding_constraints,
 )
@@ -29,13 +31,16 @@ class TestMakeBackendError:  # FRONTEND.8 — BackendError construction
         assert err["error"]["message"] == "image load failed: 403"
         assert err["error"]["type"] == "backend_error"
 
-    def test_none_message_uses_fallback(self):
-        resp = {"status": "error", "message": None}
-        err = make_backend_error(resp)
-        assert err["error"]["message"] == "unknown backend error"
-
-    def test_missing_message_uses_fallback(self):
-        resp = {"status": "error"}
+    @pytest.mark.parametrize(
+        "resp",
+        [
+            {"status": "error", "message": None},
+            {"status": "error"},
+            {"status": "error", "message": ""},
+        ],
+        ids=["none_message", "missing_message", "empty_string_message"],
+    )
+    def test_missing_or_empty_message_uses_fallback(self, resp):
         err = make_backend_error(resp)
         assert err["error"]["message"] == "unknown backend error"
 
@@ -75,11 +80,6 @@ class TestValidateLegacyGuidedDecodingConstraints:
         with pytest.raises(InvalidArgument, match="guided_choice must be a list"):
             validate_legacy_guided_decoding_constraints({"guided_choice": choice})
 
-    def test_empty_string_message_uses_fallback(self):
-        resp = {"status": "error", "message": ""}
-        err = make_backend_error(resp)
-        assert err["error"]["message"] == "unknown backend error"
-
 
 class TestResolveChatTemplate:
     def test_jinja_backend_file_semantics(self, tmp_path):
@@ -93,6 +93,21 @@ class TestResolveChatTemplate:
         assert resolve_chat_template(str(tmp_path), backend="sglang") == (
             "custom template\n"
         )
+
+
+class TestRequestIdFromContext:
+    def test_uses_context_id_method(self):
+        class Context:
+            def id(self):
+                return "ctx-123"
+
+        assert request_id_from_context(Context()) == "ctx-123"
+
+    def test_falls_back_without_context(self):
+        request_id = request_id_from_context(None)
+
+        assert len(request_id) == 16
+        int(request_id, 16)
 
 
 class TestMakeInternalError:  # FRONTEND.8 — InternalError construction
@@ -194,3 +209,43 @@ class TestBackendInvalidArgumentToHttpError:  # FRONTEND.8 — backend 4xx must 
     )
     def test_unrelated_errors_are_left_alone(self, text):
         assert backend_invalid_argument_to_http_error(ValueError(text)) is None
+
+
+@pytest.mark.parametrize(
+    ("engine_finish", "expected"),
+    [
+        # A stop the processor matched cut the output, whatever ended the worker.
+        ("eos", "stop"),
+        ("stop", "stop"),
+        (None, "stop"),
+        # A cancelled or filtered choice stays that.
+        ("cancelled", "cancelled"),
+        ("abort:cancelled", "cancelled"),
+        ("content_filter:policy", "content_filter"),
+    ],
+)
+def test_parsed_finish_reason_with_a_local_stop(engine_finish, expected):
+    assert parsed_finish_reason("stop", engine_finish, local_stop=True) == expected
+
+
+@pytest.mark.parametrize(
+    ("choice_finish", "engine_finish", "expected"),
+    [
+        (None, "stop", None),  # the parser has not finished the choice
+        ("stop", "eos", "eos"),
+        ("tool_calls", "stop", "stop"),  # Dynamo names it `tool_calls`
+        ("length", "length", "length"),
+        # A worker's cancellation is not a stop the processor matched.
+        ("stop", "cancelled", "cancelled"),
+        ("stop", "abort", "cancelled"),
+        ("tool_calls", "abort:cancelled", "cancelled"),
+        # A prefixed content filter loses its detail (vLLM's choice, then SGLang's).
+        ("stop", "content_filter:policy", "content_filter"),
+        ("content_filter:policy", "content_filter:policy", "content_filter"),
+        # The processor matched a stop itself, whatever the engine said.
+        ("stop", None, "stop"),
+        ("stop", "length", "stop"),
+    ],
+)
+def test_parsed_finish_reason(choice_finish, engine_finish, expected):
+    assert parsed_finish_reason(choice_finish, engine_finish) == expected

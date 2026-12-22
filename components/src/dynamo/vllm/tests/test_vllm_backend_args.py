@@ -555,7 +555,7 @@ class TestParseArgsLoraExclusivity:
 
     def test_realtime_with_enable_lora_is_rejected(self):
         with pytest.raises(ValueError, match="enable-lora"):
-            self._parse(["--realtime", "--enable-lora"])
+            self._parse(["--endpoint-types", "realtime", "--enable-lora"])
 
     def test_classify_worker_with_enable_lora_is_rejected(self):
         """Kept separate from the --realtime case: the classify rule may be
@@ -569,9 +569,23 @@ class TestParseArgsLoraExclusivity:
         assert config.engine_args.enable_lora is True
 
     def test_realtime_alone_is_accepted(self):
-        config = self._parse(["--realtime"])
+        config = self._parse(["--endpoint-types", "realtime"])
         assert config.realtime is True
         assert not config.engine_args.enable_lora
+
+
+@pytest.mark.usefixtures("vllm_cpu_platform_when_no_accelerator")
+@pytest.mark.parametrize(
+    "flag",
+    [
+        ["--default-chat-template-kwargs", '{"enable_thinking": false}'],
+        ['--default_chat_template_kwargs={"enable_thinking": false}'],
+        ["--default-chat-template-kwargs.enable_thinking", "false"],
+    ],
+)
+def test_default_chat_template_kwargs_points_to_the_frontend(flag):
+    with pytest.raises(ValueError, match="python -m dynamo.frontend"):
+        parse_args(["--model", "Qwen/Qwen3-0.6B", *flag])
 
 
 class TestValidateCustomEncoder:
@@ -762,16 +776,19 @@ class TestEmbeddingWorkerProcesses:
         ):
             config._validate_embedding_worker_processes()
 
+    # prometheus_mp: dynamo_nixl_telemetry switches to it while vLLM builds the
+    # engine arguments, before this validation runs.
+    @pytest.mark.parametrize("exporter", ["prometheus", "prometheus_mp"])
     @pytest.mark.parametrize(
         ("system_port", "nixl_port", "reserved_port"),
         [("19089", "19090", "19090"), ("9090", None, "9090")],
     )
     def test_nixl_port_collision_is_rejected(
-        self, monkeypatch, system_port, nixl_port, reserved_port
+        self, monkeypatch, system_port, nixl_port, reserved_port, exporter
     ):
         monkeypatch.setenv("DYN_SYSTEM_PORT", system_port)
         monkeypatch.setenv("NIXL_TELEMETRY_ENABLE", "y")
-        monkeypatch.setenv("NIXL_TELEMETRY_EXPORTER", "prometheus")
+        monkeypatch.setenv("NIXL_TELEMETRY_EXPORTER", exporter)
         if nixl_port is not None:
             monkeypatch.setenv("NIXL_TELEMETRY_PROMETHEUS_PORT", nixl_port)
         config = create_config()

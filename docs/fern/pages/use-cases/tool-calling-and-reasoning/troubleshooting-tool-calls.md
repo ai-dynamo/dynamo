@@ -1,5 +1,5 @@
 ---
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: Troubleshooting Tool Calls
 subtitle: Capture raw model output with logprobs so issues can be localized
@@ -18,8 +18,15 @@ configuration, or the parser itself. This page shows the field to add and
 what the response will look like, so you can capture and share useful
 diagnostic info.
 
-> [!IMPORTANT]
->  Recipe applies to non-streaming requests against Dynamo's OpenAI `/v1/chat/completions` endpoint. For multi-channel reasoning models (`harmony`, `kimi_k2`, `kimi_k25`, `gemma4`), the recipe recovers only the assistant-content channel; the reasoning channel is not surfaced in `logprobs.content`.
+<Info>
+Recipe applies to non-streaming requests against Dynamo's OpenAI `/v1/chat/completions` endpoint.
+On the V2 parser route (see [Parser Generation Routing](#parser-generation-routing)),
+`logprobs.content` lists every token entry the backend returns, in generation order, including
+reasoning, tool-call, and control tokens that the parsed message does not show. Streamed responses
+carry each backend chunk's entries once, on one chunk for that choice, so the entries need not line
+up with the text in `reasoning_content`, `content`, and `tool_calls`. This note does not describe
+the V1 route, where late entries can arrive in a final empty-`delta` chunk after `finish_reason`.
+</Info>
 
 ## The request
 
@@ -88,11 +95,22 @@ engine's raw token stream:
 }
 ```
 
-Each entry in `logprobs.content` is one generated token with its exact UTF-8
-`bytes`. Concatenating those bytes in order reconstructs the raw model
-output, before any tool-call parser touched it. That is the key piece for
-triage: it tells us what the model actually produced, separately from what
-the parser made of it.
+Each entry in `logprobs.content` is one generated token and keeps the score
+the backend returned for it. The `token` text and `bytes` are decoded
+representations: an end-of-sequence token can appear as its literal text and
+bytes, such as `<|im_end|>` with `--dyn-chat-processor sglang`, or as empty
+text and no bytes, and `return_tokens_as_token_ids` can replace the text with a
+`token_id:<id>` label. Without that option, concatenating the `bytes` in
+order approximates the model output before any tool-call parser touched it.
+It can include control-token literals such as a trailing `<|im_end|>`, omits
+tokens that decode to nothing, and, because each token can be decoded on its
+own, can lose spacing that the tokenizer adds only in
+context. That is the key piece for triage: it tells us what the model
+actually produced, separately from what the parser made of it. For an exact
+replay, also request the generated token IDs with
+`"nvext": {"extra_fields": ["completion_token_ids"]}` where the response
+supports them (see
+[NVIDIA Request Extensions](../../developer-guide/additional-resources/nvidia-request-extensions-nvext.md)).
 
 ## What to include when reporting an issue
 
@@ -108,10 +126,44 @@ Share these four things in the bug report or issue thread:
    value if set.
 
 With those four pieces, the Dynamo team can usually localize the bug
-without standing up your model. The team will reconstruct the raw stream
-from the `bytes` arrays and compare it against `message.content` and
+without standing up your model. The team will rebuild the raw stream from
+the per-token entries, using exact token IDs over decoded `bytes` where the
+response provides them, and compare it against `message.content` and
 `message.tool_calls` to decide whether the issue is in the model output,
 the parser configuration, or the parser logic.
+
+## Custom-Tool Grammar Constraints
+
+If generated custom-tool input does not match its declared regex or Lark
+grammar, check the endpoint's decoding contract. Dynamo's Responses endpoint
+accepts these descriptors as **advisory** metadata. The model generates a
+freeform `input` string; decoding does not enforce the grammar. This also
+applies to custom tools inside a `namespace` tool and to tools added through
+`additional_tools` input items. The response retains the descriptor.
+
+The frontend logs this exact warning once per process:
+
+```text
+Responses custom-tool grammars are advisory; decoding does not enforce regex or Lark constraints
+```
+
+Validate each generated custom-tool input before executing it. An HTTP 200
+response or echoed descriptor does not establish grammar enforcement. If your
+client requires constrained output, note that Dynamo doesn't enforce custom-tool
+grammars on any endpoint: Responses treats them as advisory, and Chat Completions rejects them.
+Function-tool and response-format guided decoding use separate constraints; see
+[Structural Tags](structural-tag.md).
+
+Older frontends can reject a Responses custom-tool grammar with:
+
+```text
+Custom tool grammar formats are not supported
+```
+
+If freeform input is acceptable, replace the custom tool's format with
+`{"type":"text"}` and validate the generated input in your application. This
+workaround does not enforce the original grammar. Chat Completions also rejects
+grammar formats; use its `text` format for freeform custom tools.
 
 ## Parser Generation Routing
 
@@ -119,13 +171,13 @@ Set `DYN_PARSER_VERSION` on the frontend running the `dynamo` processor and on w
 
 | `DYN_PARSER_VERSION` | Compatible Unified configuration | Unavailable or incompatible configuration |
 | --- | --- | --- |
-| Unset or `auto` | V2, except reasoning-only Qwen/Nemotron and MiniMax M3 below | V1 if each configured name exists in its V1 registry; otherwise reject |
+| Unset or `auto` | V2 | V1 if each configured name exists in its V1 registry; otherwise reject |
 | `1` | V1 if each configured name exists in its V1 registry | Reject names unavailable in V1 |
 | `2` | V2 | Reject; no V1 configuration fallback |
 
 Only `auto`, `1`, and `2` are accepted; `v1` and `v2` stop startup. Invalid combinations are rejected during model setup with an error naming the configured selectors and the missing implementation. Runtime V2 parse errors never retry through V1. On V1 routes, an empty tool selector is treated as unset; an empty reasoning selector is rejected. Dynamo requires exact, case-sensitive V1 selector names. Omit selectors you do not need.
 
-For token-input chat using a [Python chat processor](chat-processors.mdx), the processor owns both parser registries, so Dynamo does not validate those names against its Rust registries. Parser-generation environment values are still validated. Completions do not use chat parsers; text-input chat retains Rust selector validation.
+For token-input chat using a [Python chat processor](chat-processors.mdx), the processor owns both parser registries, so Dynamo does not validate those names against its Rust registries. Parser-generation environment values are still validated, and so is the Mistral tokenizer requirement below, because the frontend's response handling still reads the selectors. Completions do not use chat parsers; text-input chat retains Rust selector validation.
 
 V2 uses one family grammar for reasoning, text, and tools. Either selector can usually choose that family; when both are set, they must resolve to the same family or a supported shared grammar. Auto requires both selectors to be `beam` for Beam. V1 uses separate reasoning and tool-call parsers, so it can mix formats when both names exist in their respective V1 registries. This table lists parser availability, not model/backend or GPU qualification.
 
@@ -138,8 +190,9 @@ V2 uses one family grammar for reasoning, text, and tools. Either selector can u
 | Kimi K2 / K2.5 | `kimi_k2`, `kimi_k25` |
 | Kimi K3 | `kimi_k3`, `kimi-k3` |
 | MiniMax M3 | `minimax_m3`, `minimax-m3` |
+| Mistral v11+ | `mistral_4`, `mistral`. The tokenizer must have `[ARGS]` (Mistral tokenizer v11 or later); otherwise the model is rejected at registration under `auto` or `2`. Serve an older Mistral tokenizer with `mistral` and `DYN_PARSER_VERSION=1`. |
 | Qwen3 Coder | `qwen3`, `qwen3_coder` |
-| Muse Glimmer | `muse_glimmer`, `muse` |
+| Muse Glimmer | `muse_glimmer`; `muse` is a deprecated alias of `muse_glimmer` |
 | Muse Spark | `muse_spark`, `muse_spark_open` |
 | Nemotron V3 | `nemotron_v3`, `nemotron3` |
 | Beam | `beam` |
@@ -155,7 +208,7 @@ A single tool selector such as `qwen3_coder`, or reasoning selector such as `dee
 
 **Reasoning-only exceptions:** without a tool selector, auto stays on V1 for `qwen3`, `nemotron_v3`, or `nemotron3` reasoning. Qwen thinking/QwQ models can emit Hermes JSON tools rather than Coder XML; a Nemotron reasoning name alone does not identify its tool grammar. Explicit `2` selects the corresponding Unified grammar; use it only for matching output.
 
-**MiniMax M3:** auto stays on V1, including with both selectors configured, because Unified explicit-guided output uses `reasoning_content` instead of `content`. Select `2` to opt into Unified.
+**MiniMax M3:** auto uses Unified for compatible M3 selectors. Use `1` to select legacy parsing.
 
 **Deprecated setting:** replace `DYN_ENABLE_EXPERIMENTAL_PARSERS_V2` with `DYN_PARSER_VERSION`. Legacy `true` means explicit V2; `false` means auto, which now prefers compatible V2. Conflicting pairs (`true` + `1`, `false` + `2`) and malformed booleans reject. For rollback, unset the old variable and use `1` if both selectors exist in V1. Muse Glimmer, Muse Spark, Beam, and DeepSeek V4.1 are Unified-only.
 
@@ -163,11 +216,15 @@ Unified emits reasoning, text, and tools in source order. V1 extracts reasoning 
 
 Unified resolves prompt-prefilled reasoning after template rendering: an opener in the prompt need not recur in generated text. Kimi K3's `<|open|>think<|sep|>` suffix, including supported whitespace between markers, starts reasoning. This is separate from force-reasoning defaults and engine grammar gates.
 
-For legacy MiniMax M3, explicit `guided_json`, `guided_regex`, `guided_choice`, or `guided_grammar` disables thinking and reasoning parsing when no explicit thinking control is supplied. With explicit guided decoding and reasoning parsing enabled, V1 starts unseeded: `</mm:think>` can separate completed reasoning, but truncation before it may return reasoning as `content`. Without explicit guided decoding, prompt-injected reasoning can seed V1.
+For MiniMax M3, explicit `guided_json`, `guided_regex`, `guided_choice`, or `guided_grammar` disables thinking by default when no explicit thinking control is supplied. Explicit-guided requests that enable reasoning require `--dyn-reasoning-parser minimax_m3`; a tool parser alone does not activate guided-reasoning support. When the rendered prompt ends in `<mm:think>`, both parser routes start in reasoning: reasoning streams before `</mm:think>` arrives and remains `reasoning_content` if truncated. Configure dynamo.vllm with `--reasoning-parser minimax_m3`, or dynamo.sglang with `--reasoning-parser minimax-m3`, to defer the answer grammar until reasoning ends; dynamo.frontend also sends SGLang's `require_reasoning` signal for these prompt-open requests. The frontend does not infer grammar timing from generated text. Adaptive/M3.1 templates that leave reasoning unopened receive no additional gate.
 
 Forced choices can install guided JSON or family-native structural tags. A mode requiring the V1 jail cannot silently fall back under explicit V2; unsupported combinations are rejected. See [Structural Tags](structural-tag.md) for builder availability and backend activation.
 
 ## Known limitations and follow-up
+
+When GPT-OSS uses its Harmony tool-call format with `--dyn-tool-call-parser gpt_oss` or `--dyn-tool-call-parser harmony` on the worker, the Chat Completions and Responses APIs return at most one tool call per response on the vLLM and SGLang backends if `tool_choice: "auto"` is set. This limit applies even when `parallel_tool_calls: true` is set.
+
+To allow multiple tool calls in a single response, set `tool_choice: "required"` and `parallel_tool_calls: true`, and use the [V2 parser route](#parser-generation-routing) with [structural tags enabled](structural-tag.md). This mode requires at least one tool call but does not guarantee multiple calls.
 
 The pinned V2 release includes the quoted-control and streaming fixes from [frontend-crates #326](https://github.com/ai-dynamo/frontend-crates/pull/326) and Kimi tool-ID and call-boundary fixes from [#332](https://github.com/ai-dynamo/frontend-crates/pull/332).
 

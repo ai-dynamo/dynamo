@@ -9,15 +9,18 @@
 # Source it, then call:
 #   trtllm_ensure_openengine_bindings "$TRTLLM_PYTHON"
 #   trtllm_resolve_context_length "${EXTRA_ARGS[@]}"
+#   trtllm_write_merged_config "$BASE" "$OVERRIDES" "$OUTPUT" "$TRTLLM_PYTHON"
 #
 # `trtllm_resolve_context_length` sets TRTLLM_MAX_SEQ_LEN_ARGS,
 # TRTLLM_CONTEXT_LENGTH_ARGS, and TRTLLM_CONTEXT_LENGTH.
 
 # `--grpc-protocol openengine` needs the OpenEngine bindings, which resolve only
 # from a custom index. Both packages are pinned to BSR module commit
-# 768a93c7b44e, the same revision the vendored protos in `proto/` were generated
-# from (see `proto/README.md`), so the engine and the sidecar speak the same
-# contract revision.
+# 768a93c7b44e for the baseline aggregate/disaggregate launchers. These packages
+# predate the encoder-handoff contract the sidecar is built against (the
+# `openengine` crate pinned in the root `Cargo.toml`). The EPD launchers require
+# a matching encoder-handoff engine build and check its bundled bindings; these
+# baseline pins do not provide EPD.
 #
 # The protobuf package is pinned by *gencode* version as well: buf publishes one
 # build per protoc release, and a gencode newer than the runtime in the
@@ -39,7 +42,8 @@ TRTLLM_OPENENGINE_PROTOBUF_PYI_VERSION="36.2.0.1.20260730172104+768a93c7b44e"
 # site-packages is read-only, and install them yourself.
 trtllm_ensure_openengine_bindings() {
     local python="$1"
-    if "$python" -c "import openengine.v1.openengine_pb2" >/dev/null 2>&1; then
+    if "$python" -c "from tensorrt_llm.grpc.openengine.bindings import openengine_pb2" >/dev/null 2>&1 \
+        || "$python" -c "import openengine.v1.openengine_pb2" >/dev/null 2>&1; then
         return 0
     fi
     if [[ -n "${TRTLLM_SKIP_BINDINGS_INSTALL:-}" ]]; then
@@ -77,4 +81,55 @@ trtllm_resolve_context_length() {
     if [[ -n "${TRTLLM_CONTEXT_LENGTH:-}" ]]; then
         TRTLLM_CONTEXT_LENGTH_ARGS=(--context-length "$TRTLLM_CONTEXT_LENGTH")
     fi
+}
+
+# Write a TensorRT-LLM options file by recursively applying JSON overrides to
+# an optional YAML/JSON base. Recursive merging preserves sibling settings in
+# nested blocks such as kv_cache_config when the test profiler supplies a
+# max_tokens override. Optional fifth argument supplies defaults for absent keys.
+trtllm_write_merged_config() {
+    local base_config="$1"
+    local overrides_json="$2"
+    local output="$3"
+    local python="$4"
+    local defaults_json='{}'
+    if [[ $# -ge 5 ]]; then
+        defaults_json="$5"
+    fi
+
+    if [[ -n "$base_config" && ! -r "$base_config" ]]; then
+        echo "TensorRT-LLM engine config is not readable: $base_config" >&2
+        return 1
+    fi
+
+    "$python" - "$base_config" "$overrides_json" "$output" "$defaults_json" <<'PY'
+import json
+import sys
+
+import yaml
+
+
+def merge(base, overrides):
+    for key, value in overrides.items():
+        if isinstance(value, dict) and isinstance(base.get(key), dict):
+            merge(base[key], value)
+        else:
+            base[key] = value
+
+
+base_path, overrides_json, output_path, defaults_json = sys.argv[1:]
+config = None
+if base_path:
+    with open(base_path, encoding="utf-8") as source:
+        config = yaml.safe_load(source)
+if config is None:
+    config = {}
+if not isinstance(config, dict):
+    raise TypeError(f"TensorRT-LLM engine config must be a mapping: {base_path}")
+for key, value in json.loads(defaults_json).items():
+    config.setdefault(key, value)
+merge(config, json.loads(overrides_json))
+with open(output_path, "w", encoding="utf-8") as destination:
+    yaml.safe_dump(config, destination, sort_keys=False)
+PY
 }

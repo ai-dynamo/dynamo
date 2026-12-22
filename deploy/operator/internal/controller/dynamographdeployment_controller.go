@@ -23,11 +23,14 @@ import (
 	"fmt"
 	"strings"
 
+	podcontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/pods"
+
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/secret"
 
 	networkingv1beta1 "istio.io/client-go/pkg/apis/networking/v1beta1"
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/rest"
@@ -61,15 +64,15 @@ const (
 	reasonFailedToReconcileResources          Reason = "failed_to_reconcile_the_resources"
 	reasonRollingUpdateFailed                 Reason = "rolling_update_failed"
 	reasonWaitingForCheckpoint                Reason = "waiting_for_checkpoint"
+	reasonComponentCrashLooping               Reason = "component_crash_looping"
 	reasonSelectedWorkloadProviderUnavailable Reason = "selected_workload_provider_unavailable"
 	reasonUnsupportedWorkloadProvider         Reason = "unsupported_workload_provider"
-
-	dgdComponentPodIndex = ".metadata.dgdComponent"
 )
 
 // DynamoGraphDeploymentReconciler reconciles a DynamoGraphDeployment object
 type DynamoGraphDeploymentReconciler struct {
 	client.Client
+	APIReader             client.Reader
 	Config                *configv1alpha1.OperatorConfiguration
 	RuntimeConfig         *commoncontroller.RuntimeConfig
 	RestConfig            *rest.Config
@@ -158,10 +161,17 @@ func (r *DynamoGraphDeploymentReconciler) Reconcile(ctx context.Context, req ctr
 	}
 
 	// Reject unsupported stored configurations before any primary-resource mutation.
+	// Resolve each component as its serving rendering path does so the guards agree
+	// with admission and rendering.
+	graphBackendFramework, frameworkErr := dynamo.BackendFrameworkForGeneratedDCDs(dynamoDeployment)
+	if frameworkErr != nil {
+		graphBackendFramework = dynamoDeployment.Spec.BackendFramework
+	}
 	var compatibilityErrs []error
 	for i := range dynamoDeployment.Spec.Components {
 		component := &dynamoDeployment.Spec.Components[i]
-		if snapshotFailoverErr := dynamo.ValidateSnapshotFailover(component, field.NewPath("spec", "components").Index(i), dynamoDeployment.Spec.BackendFramework).ToAggregate(); snapshotFailoverErr != nil {
+		componentFramework := servingPathFrameworkForComponent(dynamoDeployment, component, graphBackendFramework)
+		if snapshotFailoverErr := dynamo.ValidateSnapshotFailover(component, field.NewPath("spec", "components").Index(i), componentFramework).ToAggregate(); snapshotFailoverErr != nil {
 			compatibilityErrs = append(compatibilityErrs, snapshotFailoverErr)
 		}
 		for _, compatibilityErr := range checkpoint.ValidateCheckpointCompatibility(component.Experimental) {
@@ -230,9 +240,12 @@ func (r *DynamoGraphDeploymentReconciler) persistWorkloadProgramResult(
 	dgd *nvidiacomv1beta1.DynamoGraphDeployment,
 	result workloadProgramResult,
 ) error {
-	dgd.Status = result.Status
-	if err := r.Status().Update(ctx, dgd); err != nil {
-		return fmt.Errorf("update DynamoGraphDeployment status: %w", err)
+	// Metadata-only progress needs no status write when the stored status already matches.
+	if !equality.Semantic.DeepEqual(dgd.Status, result.Status) {
+		dgd.Status = result.Status
+		if err := r.Status().Update(ctx, dgd); err != nil {
+			return fmt.Errorf("update DynamoGraphDeployment status: %w", err)
+		}
 	}
 	if r.Recorder != nil {
 		for _, event := range result.Events {
@@ -276,11 +289,13 @@ func (r *DynamoGraphDeploymentReconciler) SetupWithManager(mgr ctrl.Manager) err
 
 // controllerBuilder shares production watches and indexes with instrumented reconcilers.
 func (r *DynamoGraphDeploymentReconciler) controllerBuilder(mgr ctrl.Manager) (*builder.Builder, error) {
+	// Use the API server to confirm key loss or ownership when the Secret cache lags.
+	r.APIReader = mgr.GetAPIReader()
 	if err := mgr.GetFieldIndexer().IndexField(
 		context.Background(),
 		&corev1.Pod{},
-		dgdComponentPodIndex,
-		dgdComponentPodIndexValues,
+		podcontroller.ComponentIndex,
+		podcontroller.ComponentIndexValues,
 	); err != nil {
 		return nil, fmt.Errorf("register DGD component Pod index: %w", err)
 	}
@@ -307,6 +322,8 @@ func (r *DynamoGraphDeploymentReconciler) controllerBuilder(mgr ctrl.Manager) (*
 			handler.EnqueueRequestsFromMapFunc(mapDGDWorkerPodToRequests),
 			builder.WithPredicates(dgdWorkerPodEventPredicate()),
 		).
+		// Key creation and deletion must enqueue the graph even when its spec is unchanged.
+		Owns(&corev1.Secret{}).
 		Owns(&nvidiacomv1beta1.DynamoComponentDeployment{}, builder.WithPredicates(predicate.Funcs{
 			CreateFunc:  func(ce event.CreateEvent) bool { return true },
 			DeleteFunc:  func(de event.DeleteEvent) bool { return true },
@@ -425,26 +442,6 @@ func isDGDManagedWorkerPod(obj client.Object) bool {
 		labels[consts.KubeLabelDynamoComponent] != "" &&
 		(labels[consts.KubeLabelDynamoSelector] != "" || labels[consts.KubeLabelDynamoWorkerHash] != "") &&
 		dynamo.IsWorkerComponent(labels[consts.KubeLabelDynamoComponentType])
-}
-
-func dgdComponentPodIndexValues(obj client.Object) []string {
-	pod, ok := obj.(*corev1.Pod)
-	if !ok || pod == nil {
-		return nil
-	}
-	labels := pod.GetLabels()
-	dgdName := labels[consts.KubeLabelDynamoGraphDeploymentName]
-	componentName := labels[consts.KubeLabelDynamoComponent]
-	if dgdName == "" || componentName == "" {
-		return nil
-	}
-	return []string{dgdComponentPodIndexValue(dgdName, componentName)}
-}
-
-func dgdComponentPodIndexValue(dgdName, componentName string) string {
-	// Both inputs are label values, which cannot contain '/', so this encoding
-	// is collision-free.
-	return dgdName + "/" + componentName
 }
 
 // dgdWorkerPodEventPredicate admits only events that can change whether a

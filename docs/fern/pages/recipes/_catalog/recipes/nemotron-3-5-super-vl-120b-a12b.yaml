@@ -10,7 +10,7 @@ model:
   name: Nemotron 3.5 Super VL 120B-A12B
   hf_id: nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4
   precision: NVFP4 checkpoint, FP8 KV cache
-status: experimental
+status: validated
 targets:
 - id: vllm-agg-h100
   recommended: false
@@ -168,6 +168,107 @@ targets:
   expected_performance:
     available: true
     summary: 1,050.44 output tok/s/GPU, 60.84 user tok/s P50, TTFT P50 1.073 s at concurrency 128 (3P2D, SWE-bench Pro replay).
+- id: vllm-agg-b200-certified
+  recommended: false
+  hardware:
+    gpu: B200
+    count: 4
+  runtime:
+    framework: vllm
+    image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-enterprise:1.8.0
+  topology: aggregated
+  techniques:
+  - kv-aware-routing
+  - session-affinity
+  - mtp-speculative-decoding
+  - fp8-kv-cache
+  - cpu-kv-offload
+  workload:
+    type: swe-bench-pro-trace
+    sla: 'Target: > 50 user output tokens/s P50; TTFT P50 < 5 s'
+  deploy:
+    asset: recipes/certified/nemotron-3.5-super-vl-120b-a12b/vllm/agg-b200-swebenchpro/deploy.yaml
+  benchmark:
+    tool: aiperf
+    asset: recipes/nemotron-3.5-super-vl-120b-a12b/perf/perf.yaml
+  expected_performance:
+    available: true
+    summary: 1,462.9 output tok/s/GPU, 76.75 user tok/s P50, TTFT P50 0.338 s at concurrency 128 (4 workers,
+      text-only SWE-bench Pro replay, synthetic MTP acceptance 4.06; the recipe defaults to natural acceptance).
+  badge: nvidia-certified
+  certification:
+    source: nim-factory
+    ref: 01M9T555B2PNTRDAQKNPM6ZPPS
+    image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-enterprise:1.8.0
+    date: "2026-12-14"
+- id: vllm-disagg-b200-certified
+  recommended: false
+  hardware:
+    gpu: B200
+    count: 5
+  runtime:
+    framework: vllm
+    image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-enterprise:1.8.0
+  topology: disaggregated
+  techniques:
+  - kv-aware-routing
+  - session-affinity
+  - mtp-speculative-decoding
+  - fp8-kv-cache
+  - cpu-kv-offload
+  - disaggregated-prefill-decode
+  workload:
+    type: swe-bench-pro-trace
+    sla: 'Target: > 50 user output tokens/s P50; TTFT P50 < 5 s'
+  deploy:
+    asset: recipes/certified/nemotron-3.5-super-vl-120b-a12b/vllm/disagg-b200-swebenchpro/deploy.yaml
+  benchmark:
+    tool: aiperf
+    asset: recipes/nemotron-3.5-super-vl-120b-a12b/perf/perf.yaml
+  expected_performance:
+    available: true
+    summary: 1,158.5 output tok/s/GPU, 87.61 user tok/s P50, TTFT P50 0.995 s at concurrency 128 (3P2D,
+      text-only SWE-bench Pro replay, synthetic MTP acceptance 4.06; the recipe defaults to natural acceptance).
+  badge: nvidia-certified
+  certification:
+    source: nim-factory
+    ref: 01M9T555B2PNTRDAQKNPM6ZPPS
+    image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-enterprise:1.8.0
+    date: "2026-12-14"
+- id: vllm-disagg-h200-certified
+  recommended: false
+  hardware:
+    gpu: H200
+    count: 2
+  runtime:
+    framework: vllm
+    image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-enterprise:1.8.0
+  topology: disaggregated
+  techniques:
+  - kv-aware-routing
+  - session-affinity
+  - mtp-speculative-decoding
+  - fp8-kv-cache
+  - cpu-kv-offload
+  - disaggregated-prefill-decode
+  workload:
+    type: swe-bench-pro-trace
+    sla: 'Target: > 50 user output tokens/s P50; TTFT P50 < 5 s'
+  deploy:
+    asset: recipes/certified/nemotron-3.5-super-vl-120b-a12b/vllm/disagg-h200-swebenchpro/deploy.yaml
+  benchmark:
+    tool: aiperf
+    asset: recipes/nemotron-3.5-super-vl-120b-a12b/perf/perf.yaml
+  expected_performance:
+    available: true
+    summary: 349.8 output tok/s/GPU, 60.21 user tok/s P50, TTFT P50 10.4 s at concurrency 32 (1P1D,
+      text-only SWE-bench Pro replay, synthetic MTP acceptance 4.063; the recipe defaults to natural acceptance).
+  badge: nvidia-certified
+  certification:
+    source: nim-factory
+    ref: 01M9T555B2PNTRDAQKNPM6ZPPS
+    image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-enterprise:1.8.0
+    date: "2026-12-14"
 - id: vllm-agg-gb200
   recommended: false
   hardware:
@@ -432,5 +533,7 @@ targets:
     summary: 1,119.13 output tok/s/GPU, 144.61 user tok/s P50, TTFT P50 2.366 s at concurrency 80 (4 GPUs, 2P2D MTP3, SWE-bench Pro replay).
 maintainer: Alexandre Milesi
 gaps:
-- Image and video qualification pending.
+- Image and video qualification pending, except on the certified targets, where NIM Factory accuracy testing covered image input; the certified manifests disable video.
 - Site-specific network devices and health behavior require deployment qualification.
+- The certified targets use the 1.8.0 enterprise images, which publish on NGC with the Dynamo 1.8.0 release.
+- The certified H200 target's TTFT P50 (10.4 s at concurrency 32) misses the 5 s target.

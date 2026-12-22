@@ -65,6 +65,20 @@ Two-node aggregated deployments with a process-local KVCR tier or a resilient
 KVCR memory-service sidecar. See [`kvcr/README.md`](./kvcr/README.md) for image,
 RDMA, and lifecycle requirements.
 
+### 9. **Aggregated Speech Recognition** (`agg_asr.yaml`)
+Serves Qwen3-ASR through `/v1/chat/completions` with `audio_url` content parts. See [Speech Recognition on Kubernetes](../../../../docs/fern/pages/use-cases/speech/voice-pipelines.md#speech-recognition-on-kubernetes) for audio transfer and image requirements, and the [vLLM multimodal guide](https://docs.nvidia.com/dynamo/dev/knowledge-base/modular-components/backends/v-llm/vllm-multimodal#speech-recognition-asr) for request and output format.
+
+**Architecture:**
+- `Frontend`: OpenAI-compatible API server with the vLLM chat processor (`--dyn-chat-processor vllm`), because the original Qwen3-ASR checkpoints ship no `tokenizer.json`. `DYNAMO_DISABLE_NIXL_MM=1` makes the worker load the audio, because shared-memory handoff does not cross pods.
+- `worker`: Single worker with `--enable-multimodal`
+
+### 10. **Aggregated Streaming Speech Recognition** (`agg_asr_realtime.yaml`)
+Streams Qwen3-ASR transcription over the `/v1/realtime` WebSocket. See the [vLLM multimodal guide](https://docs.nvidia.com/dynamo/dev/knowledge-base/modular-components/backends/v-llm/vllm-multimodal#streaming-transcription) for the client and session format.
+
+**Architecture:**
+- `Frontend`: OpenAI-compatible API server. Realtime models do not tokenize in the frontend, so it needs no chat processor.
+- `worker`: Single worker with `--realtime` and the `Qwen3ASRRealtimeGeneration` architecture selected through `--hf-overrides`. A realtime worker cannot also serve `/v1/chat/completions`; deploy `agg_asr.yaml` for that.
+
 ## CRD Structure
 
 All templates use the **DynamoGraphDeployment** CRD:

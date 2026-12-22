@@ -9,6 +9,7 @@ import (
 	"context"
 	"testing"
 
+	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	podcontract "github.com/ai-dynamo/snapshot/api/podcontract"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -104,6 +105,27 @@ func TestProjectedPodSupportsControllerContract(t *testing.T) {
 		assert.True(t, failoverCascadePredicate().Create(event.CreateEvent{Object: pod}))
 	})
 
+	t.Run("Grove multinode restart cascade", func(t *testing.T) {
+		newPod := pod.DeepCopy()
+		newPod.UID = "pod-uid-1"
+		newPod.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: grovev1alpha1.SchemeGroupVersion.String(),
+			Kind:       "PodClique",
+			Name:       "graph-0-worker-ldr",
+			UID:        "pclq-uid-1",
+			Controller: new(true),
+		}}
+		newPod.Labels[groveLabelPCSG] = "graph-0-worker"
+		newPod.Labels[groveLabelPCSGReplicaIndex] = "0"
+		newPod = podcache.Project(newPod)
+		oldPod := newPod.DeepCopy()
+		oldPod.Status.InitContainerStatuses[0].RestartCount = 0
+		assert.Equal(t, newPod.UID, types.UID("pod-uid-1"))
+		assert.NotNil(t, metav1.GetControllerOf(newPod))
+		assert.False(t, groveMultinodeRestartPredicate().Create(event.CreateEvent{Object: newPod}))
+		assert.True(t, groveMultinodeRestartPredicate().Update(event.UpdateEvent{ObjectOld: oldPod, ObjectNew: newPod}))
+	})
+
 	t.Run("GMS Pod replacement", func(t *testing.T) {
 		t.Log("Build a projected Dynamo Pod carrying standalone Snapshot restore state")
 		nativeRestorePod := pod.DeepCopy()
@@ -136,6 +158,46 @@ func TestProjectedPodSupportsControllerContract(t *testing.T) {
 		detail := reconciler.getProfilingJobErrorDetails(context.Background(), dgdr, job)
 		assert.Contains(t, detail, "ExitCode: 23")
 		assert.Contains(t, detail, "profiling failed")
+	})
+
+	t.Run("DGDR Run diagnostics", func(t *testing.T) {
+		t.Log("Project a pod of a Run's Job whose sweeper waits on a mount error")
+		job := &batchv1.Job{Name: "search-1-aisimulate", Namespace: pod.Namespace, UID: types.UID("job-uid")}
+		runPod := podcache.Project(&corev1.Pod{
+			Name:            "search-1-aisimulate-abcde",
+			Namespace:       pod.Namespace,
+			Labels:          map[string]string{batchv1.JobNameLabel: job.Name},
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(job, batchv1.SchemeGroupVersion.WithKind("Job"))},
+			Spec: corev1.PodSpec{
+				NodeName:   "node-a",
+				Containers: []corev1.Container{{Name: dgdrRunSweeperContainer}, {Name: dgdrRunPublisherContainer}},
+			},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodPending,
+				ContainerStatuses: []corev1.ContainerStatus{
+					{Name: dgdrRunPublisherContainer, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+					{Name: dgdrRunSweeperContainer, State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{
+						Reason: "CreateContainerConfigError", Message: `failed to prepare subPath for volumeMount "trace"`,
+					}}},
+				},
+			},
+		})
+
+		t.Log("The Run controller finds the pod of its Job and reports the waiting sweeper verbatim")
+		scheme := runtime.NewScheme()
+		require.NoError(t, corev1.AddToScheme(scheme))
+		reconciler := &DynamoGraphDeploymentRunV1beta2Reconciler{
+			Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(runPod).Build(),
+		}
+		pods, err := reconciler.jobPods(context.Background(), job)
+		require.NoError(t, err)
+		require.Len(t, pods, 1)
+		container, waiting, found := dgdrRunWaitingContainer(pods)
+		assert.True(t, found)
+		assert.Equal(t, dgdrRunSweeperContainer, container)
+		assert.Equal(t, corev1.ContainerStateWaiting{
+			Reason: "CreateContainerConfigError", Message: `failed to prepare subPath for volumeMount "trace"`,
+		}, waiting)
 	})
 
 	t.Run("Recreate", func(t *testing.T) {

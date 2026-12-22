@@ -1,6 +1,7 @@
 
 # Image URL to use all building/pushing image targets
 IMG ?= controller:latest
+PYTHON ?= python3
 
 # ENVTEST_K8S_VERSION refers to the version of kubebuilder assets to be downloaded by envtest binary.
 ENVTEST_K8S_VERSION = 1.30.0
@@ -8,7 +9,8 @@ ENVTEST_PACKAGES ?= ./internal/controller/... ./internal/webhook/defaulting ./in
 ENVTEST_ASSETS_CMD = $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path
 
 CLUSTERTEST_PACKAGES ?= ./internal/testing/clusterenv ./internal/controller/...
-CLUSTERTEST_TIMEOUT ?= 30m
+# Cover three serial 20-minute profiling waits, three 10-minute AISimulate waits, and setup/cleanup.
+CLUSTERTEST_TIMEOUT ?= 2h
 UPGRADE_TEST_PARALLELISM ?= 2
 CLUSTERTEST_KIND_NAME ?= dynamo-clustertest-v136
 CLUSTERTEST_CONTEXT = kind-$(CLUSTERTEST_KIND_NAME)
@@ -96,9 +98,10 @@ REGISTRY ?=
 TAG ?= latest
 
 # CUDA versions used by render.py. Override for non-default builds.
-# Valid values are constrained by container/render.py (currently 13.0 / 13.1).
+# Valid values are constrained by container/render.py (currently 13.0 / 13.2 / 13.4).
 CUDA_VERSION ?= 13.0
-CUDA_VERSION_TRTLLM ?= 13.1
+CUDA_VERSION_VLLM ?= 13.2
+CUDA_VERSION_TRTLLM ?= 13.4
 # CUDA version for the dynamo-framework images (planner, frontend).
 CUDA_VERSION_DYNAMO ?= 13.0
 
@@ -147,7 +150,7 @@ rendered_dockerfile = ../../container/$(1)-$(2)-cuda$(3)-$(_arch)-rendered.Docke
 
 PLANNER_DOCKERFILE  = $(call rendered_dockerfile,dynamo,planner,$(CUDA_VERSION_DYNAMO))
 FRONTEND_DOCKERFILE = $(call rendered_dockerfile,dynamo,frontend,$(CUDA_VERSION_DYNAMO))
-VLLM_DOCKERFILE     = $(call rendered_dockerfile,vllm,runtime,$(CUDA_VERSION))
+VLLM_DOCKERFILE     = $(call rendered_dockerfile,vllm,runtime,$(CUDA_VERSION_VLLM))
 TRTLLM_DOCKERFILE   = $(call rendered_dockerfile,trtllm,runtime,$(CUDA_VERSION_TRTLLM))
 SGLANG_DOCKERFILE   = $(call rendered_dockerfile,sglang,runtime,$(CUDA_VERSION))
 
@@ -166,7 +169,7 @@ docker-build-frontend: ## Build the frontend image.
 
 .PHONY: docker-build-vllm
 docker-build-vllm: ## Build the vLLM runtime image.
-	$(RENDER) --framework vllm --target runtime --cuda-version $(CUDA_VERSION)
+	$(RENDER) --framework vllm --target runtime --cuda-version $(CUDA_VERSION_VLLM)
 	$(CONTAINER_TOOL) build -t $(VLLM_IMG) -f $(VLLM_DOCKERFILE) $(BUILD_CONTEXT)
 
 .PHONY: docker-build-trtllm
@@ -216,7 +219,7 @@ docker-push-all: docker-push-planner docker-push-frontend docker-push-vllm docke
 ##@ Development
 
 .PHONY: check
-check: generate manifests generate-api-docs generate-helm-docs
+check: generate manifests generate-api-docs generate-helm-docs check-aisimulate-schema
 	@echo "> Checking for uncommitted changes"
 	@if [ -n "$$(git status --porcelain)" ]; then \
 		echo "ERROR: Git tree is dirty after running validation steps."; \
@@ -226,6 +229,14 @@ check: generate manifests generate-api-docs generate-helm-docs
 		exit 1; \
 	fi
 	@echo "> Check complete"
+
+.PHONY: generate-aisimulate-schema
+generate-aisimulate-schema: ## Export the pinned AISimulate Pydantic schema and active Go version.
+	$(PYTHON) hack/generate_aisimulate_schema.py
+
+.PHONY: check-aisimulate-schema
+check-aisimulate-schema: ## Reject a missing or stale AISimulate schema after dependency changes.
+	$(PYTHON) hack/generate_aisimulate_schema.py --check
 
 
 .PHONY: tilt-up
@@ -385,12 +396,16 @@ integration: envtest setup-clustertest ## Run envtests and clustertests, creatin
 		$(MAKE) clustertest
 
 .PHONY: lint
-lint: golangci-lint ## Run golangci-lint linter & yamllint
+lint: golangci-lint lint-api ## Run golangci-lint linter, the Kubernetes API linter & yamllint
 	$(GOLANGCI_LINT) run
 
 .PHONY: lint-fix
 lint-fix: golangci-lint ## Run golangci-lint linter and perform fixes
 	$(GOLANGCI_LINT) run --fix
+
+.PHONY: lint-api
+lint-api: kube-api-linter ## Check the CRD API types against Kubernetes API conventions
+	$(KUBE_API_LINTER) run -c .golangci-kal.yml ./api/...
 
 ##@ Build
 
@@ -574,11 +589,13 @@ export PATH := $(LOCALBIN):$(PATH)
 ## Tool Versions
 KUBECTL_VERSION ?= v1.36.1
 KIND_VERSION ?= v0.32.0
-HELM_VERSION ?= v3.17.3
+HELM_VERSION ?= v3.22.2
 YQ_VERSION ?= v4.45.4
 CONTROLLER_TOOLS_VERSION ?= v0.17.3
 ENVTEST_VERSION ?= release-0.19
 GOLANGCI_LINT_VERSION ?= v2.15.0
+# kube-api-linter publishes no tags; this pseudo-version is its 2026-10-12 main.
+KUBE_API_LINTER_VERSION ?= v0.0.0-20261012124120-79b557aa8c8d
 
 ## Tool Binaries
 KUBECTL ?= $(LOCALBIN)/kubectl-$(KUBECTL_VERSION)
@@ -588,6 +605,7 @@ YQ ?= $(LOCALBIN)/yq-$(YQ_VERSION)
 CONTROLLER_GEN ?= $(LOCALBIN)/controller-gen-$(CONTROLLER_TOOLS_VERSION)
 ENVTEST ?= $(LOCALBIN)/setup-envtest-$(ENVTEST_VERSION)
 GOLANGCI_LINT = $(LOCALBIN)/golangci-lint-$(GOLANGCI_LINT_VERSION)
+KUBE_API_LINTER = $(LOCALBIN)/golangci-lint-kube-api-linter-$(KUBE_API_LINTER_VERSION)
 
 ## ---------- Binary download targets ----------
 
@@ -651,6 +669,11 @@ golangci-lint: $(GOLANGCI_LINT) ## Download golangci-lint locally if necessary.
 $(GOLANGCI_LINT): $(LOCALBIN)
 	$(call go-install-tool,$(GOLANGCI_LINT),github.com/golangci/golangci-lint/v2/cmd/golangci-lint,${GOLANGCI_LINT_VERSION})
 
+.PHONY: kube-api-linter
+kube-api-linter: $(KUBE_API_LINTER) ## Build the golangci-lint that includes kube-api-linter locally if necessary.
+$(KUBE_API_LINTER): $(LOCALBIN)
+	$(call go-install-tool,$(KUBE_API_LINTER),sigs.k8s.io/kube-api-linter/cmd/golangci-lint-kube-api-linter,${KUBE_API_LINTER_VERSION})
+
 # go-install-tool will 'go install' any package with custom target and name of binary, if it doesn't exist
 # $1 - target path with name of binary (ideally with version)
 # $2 - package url which can be installed
@@ -713,6 +736,15 @@ clustertest-upgrade-contract-in-cluster: ## Replay in an explicitly selected, ex
 	python3 hack/generate_upgrade_fixtures.py --check
 	go test -tags=clustertest ./internal/testing/clusterenv -run '^TestCluster(HistoryStorage|ComponentHistoryBlocksWorkloads)$$' -count=1 -v -timeout=3m
 	go test -tags='clustertest upgradecontract' ./internal/controller -run '^TestClusterOperatorUpgrade$$' -parallel=$(UPGRADE_TEST_PARALLELISM) -count=1 -v -timeout=30m
+
+.PHONY: clustertest-upgrade-multinode-capture clustertest-upgrade-multinode-capture-in-cluster
+clustertest-upgrade-multinode-capture: kind kubectl ## Capture legacy multinode history in an exclusive disposable Kind cluster.
+	@test -n "$(UPGRADE_CAPTURE_OUTPUT)" || { echo "UPGRADE_CAPTURE_OUTPUT is required (new staging directory)"; exit 1; }
+	KIND_BIN='$(KIND)' bash hack/run_upgrade_clustertest.sh clustertest-upgrade-multinode-capture-in-cluster
+
+clustertest-upgrade-multinode-capture-in-cluster:
+	@test -n "$${DYNAMO_CLUSTERTEST_CONTEXT:-}" || { echo "DYNAMO_CLUSTERTEST_CONTEXT is required"; exit 1; }
+	KUBECTL="$(KUBECTL)" python3 hack/capture_multinode_history.py $(or $(UPGRADE_CAPTURE_PROGRAM),component) --existing-cluster --output "$(UPGRADE_CAPTURE_OUTPUT)"
 
 .PHONY: clustertest-upgrade-fixtures-regen clustertest-upgrade-fixtures-regen-in-cluster
 clustertest-upgrade-fixtures-regen: kind kubectl ## Capture a pinned release tree in a fresh exclusive Kind cluster.

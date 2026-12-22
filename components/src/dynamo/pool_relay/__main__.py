@@ -7,6 +7,7 @@ import asyncio
 import hashlib
 import logging
 import os
+import signal
 import sys
 from collections.abc import Mapping
 
@@ -82,6 +83,9 @@ async def worker(runtime: DistributedRuntime) -> None:
         sources_file=args.sources_file,
         connection_revision=args.connection_revision,
         global_discovery_url=args.global_discovery_url,
+        routing_pool=args.routing_pool,
+        routing_pool_region=args.routing_pool_region,
+        routing_pool_frontends=list(args.routing_pool_frontends),
     )
     await relay.start()
     diagnostics = PoolRelayDiagnostics(relay)
@@ -99,10 +103,16 @@ async def worker(runtime: DistributedRuntime) -> None:
         args.global_discovery_url,
     )
     endpoint_tasks: list[asyncio.Future[object]] = []
+    loop = asyncio.get_running_loop()
+    stop = asyncio.Event()
+    installed: list[signal.Signals] = []
     # A terminal host failure only resolves wait_for_shutdown(); the diagnostics
     # endpoints would otherwise keep the process alive and answering health checks
     # for a relay that is no longer ingesting anything.
     try:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            loop.add_signal_handler(sig, stop.set)
+            installed.append(sig)
         if hasattr(relay, "stats") and hasattr(relay, "snapshot"):
             endpoint_tasks.append(
                 schedule_awaitable(
@@ -143,14 +153,20 @@ async def worker(runtime: DistributedRuntime) -> None:
                 )
             )
         )
-        await monitor_relay(relay, endpoint_tasks)
+        await monitor_relay(relay, endpoint_tasks, stop_event=stop)
     finally:
         classify_host_failure = sys.exc_info()[0] is None
-        for task in endpoint_tasks:
-            task.cancel()
-        await asyncio.gather(*endpoint_tasks, return_exceptions=True)
-        await _shutdown_relay(relay, classify_host_failure=classify_host_failure)
-        logger.info("Pool Relay stopped")
+        try:
+            for task in endpoint_tasks:
+                task.cancel()
+            await asyncio.gather(*endpoint_tasks, return_exceptions=True)
+            await _shutdown_relay(relay, classify_host_failure=classify_host_failure)
+            logger.info("Pool Relay stopped")
+        finally:
+            for sig in installed:
+                loop.remove_signal_handler(sig)
+            if stop.is_set():
+                runtime.shutdown()
 
 
 def main() -> None:

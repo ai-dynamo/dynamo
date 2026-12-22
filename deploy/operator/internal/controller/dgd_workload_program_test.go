@@ -218,6 +218,7 @@ func TestPersistWorkloadProgramResultEmitsEventsAfterStatusUpdate(t *testing.T) 
 	tests := []struct {
 		name      string
 		updateErr error
+		unchanged bool
 		wantEvent bool
 	}{
 		{
@@ -227,6 +228,11 @@ func TestPersistWorkloadProgramResultEmitsEventsAfterStatusUpdate(t *testing.T) 
 		{
 			name:      "failed status update retains queued events without emitting them",
 			updateErr: statusUpdateErr,
+		},
+		{
+			name:      "unchanged stored status needs no write before queued events",
+			unchanged: true,
+			wantEvent: true,
 		},
 	}
 
@@ -253,13 +259,16 @@ func TestPersistWorkloadProgramResultEmitsEventsAfterStatusUpdate(t *testing.T) 
 			reconciler := &DynamoGraphDeploymentReconciler{Client: kubeClient, Recorder: recorder}
 			dgd := &nvidiacomv1beta1.DynamoGraphDeployment{}
 			result := newWorkloadProgramResult(dgd)
+			if !tt.unchanged {
+				result.Status.ObservedGeneration = 1
+			}
 			result.Eventf(corev1.EventTypeNormal, "Transition", "transition persisted")
 
 			t.Log("Persist status through the outer controller boundary")
 			err := reconciler.persistWorkloadProgramResult(context.Background(), dgd, result)
 
 			t.Log("Verify event publication is strictly ordered after successful status persistence")
-			require.True(t, statusUpdated)
+			require.Equal(t, !tt.unchanged, statusUpdated)
 			if tt.updateErr != nil {
 				require.ErrorIs(t, err, tt.updateErr)
 				assert.Empty(t, recorder.Events)
@@ -321,6 +330,35 @@ func TestWorkloadProgramResultOwnsReadyAndObservedGeneration(t *testing.T) {
 		assert.Equal(t, metav1.ConditionFalse, ready.Status)
 		assert.Equal(t, "rolling_update_in_progress", ready.Reason)
 		assert.Equal(t, int64(8), ready.ObservedGeneration)
+	})
+
+	t.Run("active rolling update does not mask a failed workload", func(t *testing.T) {
+		t.Log("Build a crash-looping workload observation during a rolling update")
+		result := newWorkloadProgramResult(&nvidiacomv1beta1.DynamoGraphDeployment{
+			Status: nvidiacomv1beta1.DynamoGraphDeploymentStatus{
+				RollingUpdate: &nvidiacomv1beta1.RollingUpdateStatus{
+					Phase: nvidiacomv1beta1.RollingUpdatePhaseInProgress,
+				},
+			},
+		})
+		workloads := ReconcileResult{
+			State:   nvidiacomv1beta1.DGDStateFailed,
+			Reason:  reasonComponentCrashLooping,
+			Message: "Component worker is crash-looping: pod worker-a container main restarted 2 times, last exit code 1",
+		}
+
+		t.Log("Apply the workload observation to authoritative program status")
+		result.applyReconcileResult(9, workloads)
+
+		t.Log("Verify the failure owns overall state and Ready while the rollout stays in progress")
+		assert.Equal(t, nvidiacomv1beta1.DGDStateFailed, result.Status.State)
+		assert.Equal(t, nvidiacomv1beta1.RollingUpdatePhaseInProgress, result.Status.RollingUpdate.Phase)
+		assert.Equal(t, int64(9), result.Status.ObservedGeneration)
+		ready := meta.FindStatusCondition(result.Status.Conditions, "Ready")
+		require.NotNil(t, ready)
+		assert.Equal(t, metav1.ConditionFalse, ready.Status)
+		assert.Equal(t, string(reasonComponentCrashLooping), ready.Reason)
+		assert.Equal(t, string(workloads.Message), ready.Message)
 	})
 
 	t.Run("failure preserves the last successfully observed generation", func(t *testing.T) {

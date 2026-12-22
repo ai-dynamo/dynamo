@@ -6,7 +6,7 @@ SPDX-License-Identifier: Apache-2.0
 # Many Models per GPU: Reference Manifests and Scripts
 
 This directory holds the manifests and scripts behind the
-[GPU sharing results](../../docs/fern/pages/use-cases/gpu-sharing/gpu-sharing-results.mdx)
+[GPU sharing results](../../docs/fern/pages/use-cases/gpu-sharing/benchmark-gpu-fractions.mdx)
 for many-model serving. It reproduces three experiments on one node with 8x A100 40GB GPUs:
 
 | Experiment | Directory | DGDs | Placement | Isolation |
@@ -14,9 +14,6 @@ for many-model serving. It reproduces three experiments on one node with 8x A100
 | Baseline | [`baseline/`](baseline/) | 8 | One model per GPU (`nvidia.com/gpu: "1"`) | Dedicated GPU |
 | KAI + HAMi | [`kai-hami/`](kai-hami/) | 16 | Two models per GPU (`gpu-fraction: "0.5"`) | Memory cap only (HAMi); compute is time-sliced |
 | KAI + GPU fractions | [`kai-gpu-fractions/`](kai-gpu-fractions/) | 16 | Two models per GPU (`gpu-fraction: "0.5"` + `sm-sharing`) | Memory cap (19,968 MiB) and 50% MPS active threads |
-
-Scripts, manifests, and results by [@marckarp](https://github.com/marckarp) and
-[@scheckerNV](https://github.com/scheckerNV).
 
 ## Common Setup
 
@@ -50,12 +47,15 @@ load generator runs in a pod on another node.
 | [`common/setup-aiperf.sh`](common/setup-aiperf.sh) | Creates a venv with AIPerf 0.11.0 |
 | [`common/run-sweep.sh`](common/run-sweep.sh) | Runs the concurrency sweep against `NUM_MODELS` DGD frontends at once |
 | [`common/aiperf-client-pod.yaml`](common/aiperf-client-pod.yaml) | In-cluster load-generator pod that runs `run-sweep.sh` with `ENDPOINT_MODE=dns` |
+| [`common/lib.sh`](common/lib.sh) | Shell helpers sourced by the generators (`add_node_selector`, which pins every component to `NODE_NAME` when it is set) |
 | [`baseline/gen-dgds.sh`](baseline/gen-dgds.sh), [`baseline/dgds-8x.yaml`](baseline/dgds-8x.yaml) | Generator and rendered manifests for the 8-DGD baseline |
 | [`kai-hami/install-kai-hami.sh`](kai-hami/install-kai-hami.sh) | Installs KAI-Scheduler v0.17.0 with the hamicore plugin, the HAMi resource isolator 1.1.0-chart, and opens the default queue quotas |
 | [`kai-hami/gen-dgds.sh`](kai-hami/gen-dgds.sh), [`kai-hami/dgds-16x.yaml`](kai-hami/dgds-16x.yaml) | Generator and rendered manifests for the 16-DGD KAI + HAMi run |
 | [`kai-gpu-fractions/gen-dgds.sh`](kai-gpu-fractions/gen-dgds.sh), [`kai-gpu-fractions/dgds-16x.yaml`](kai-gpu-fractions/dgds-16x.yaml) | Generator and rendered manifests for the 16-DGD GPU fractions run |
 | [`kai-gpu-fractions/smoke-test-half-gpu.yaml`](kai-gpu-fractions/smoke-test-half-gpu.yaml) | Two idle pods sharing one GPU at 50% each, to verify the caps before deploying models |
 | [`kai-gpu-fractions/microk8s-gpu-fractioning-config.yaml`](kai-gpu-fractions/microk8s-gpu-fractioning-config.yaml) | Reference copy of the MicroK8s `GpuFractioningConfig` that the chart's socket-path flags produce; not meant to be applied |
+| [`one-frontend-many-models/gen-dgd.sh`](one-frontend-many-models/gen-dgd.sh), [`one-frontend-many-models/dgd-2-models.yaml`](one-frontend-many-models/dgd-2-models.yaml) | Generator and rendered manifest for one DGD with one frontend and two model workers sharing a GPU; `NUM_MODELS` sets the count |
+| [`one-frontend-many-models/verify-routing.sh`](one-frontend-many-models/verify-routing.sh) | Checks that the one frontend lists every model and that each request reaches the worker of the model it names |
 
 The checked-in `dgds-*.yaml` files are the generators' default output: namespace
 `default`, the model at `/opt/hf-cache/hub/models--Qwen--Qwen3-4B/snapshots/<revision>`,
@@ -73,7 +73,7 @@ Install the scheduler stack for the experiment first:
   [kai-scheduler/KAI-Scheduler#2368](https://github.com/kai-scheduler/KAI-Scheduler/pull/2368) and
   [kai-scheduler/gpu-fractioning#147](https://github.com/kai-scheduler/gpu-fractioning/pull/147),
   as described in
-  [Build the KAI-Scheduler and GPU Fractioning Forks](../../docs/fern/pages/use-cases/gpu-sharing/build-gpu-fractioning-forks.md).
+  [Build the KAI-Scheduler and GPU Fractioning Forks](docs/build-gpu-fractioning-forks.md).
   This requires driver r615 or later for per-namespace MPS limits. Then verify the caps
   with `kai-gpu-fractions/smoke-test-half-gpu.yaml`.
 
@@ -104,9 +104,9 @@ kubectl cp aiperf-client:/work/results ./results
 For the baseline, use `baseline/gen-dgds.sh` and run the sweep with `NUM_MODELS=8`.
 For GPU fractions, use `kai-gpu-fractions/gen-dgds.sh` with `NUM_MODELS=16`.
 The deployment guides walk through each experiment step by step:
-[baseline](../../docs/fern/pages/use-cases/gpu-sharing/deploy-baseline.md),
-[KAI + HAMi](../../docs/fern/pages/use-cases/gpu-sharing/deploy-kai-hami.md), and
-[KAI + GPU fractions](../../docs/fern/pages/use-cases/gpu-sharing/deploy-kai-gpu-fractions.md).
+[baseline](docs/deploy-baseline.md),
+[KAI + HAMi](docs/deploy-kai-hami.md), and
+[KAI + GPU fractions](docs/deploy-kai-gpu-fractions.md).
 
 The sweep is done when `/work/sweep.exit` exists in the pod; `0` means every AIPerf run
 succeeded. Results land in `results/<run-label>/c<N>/worker-NN/`, with a
@@ -134,6 +134,15 @@ Also confirm the per-worker caps:
 - **KAI + GPU fractions:** the environment has `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=50`
   and `CUDA_MPS_PINNED_DEVICE_MEM_LIMIT=0=19968M`.
 
+## One Frontend for Many Models
+
+The three experiments deploy one DGD and one frontend per model. To put the same
+GPU-fraction workers behind a single frontend instead, so that clients use one endpoint
+and select a model by name, see
+[Serve Many Models Behind One Frontend](docs/deploy-one-frontend-many-models.md). It needs a
+newer Dynamo platform and runtime than the other experiments; see its
+[What Was Tested](docs/deploy-one-frontend-many-models.md#what-was-tested) section for the versions.
+
 ## Known Issues
 
 - **Models never appear on the frontend.** With platform 1.4.x defaults (no etcd or
@@ -159,8 +168,10 @@ Also confirm the per-worker caps:
 
 ## Related Documentation
 
-- [Interpreting GPU Sharing Results](../../docs/fern/pages/use-cases/gpu-sharing/gpu-sharing-results.mdx)
-- [Deploy the Baseline Experiment](../../docs/fern/pages/use-cases/gpu-sharing/deploy-baseline.md)
-- [Deploy the KAI + HAMi Experiment](../../docs/fern/pages/use-cases/gpu-sharing/deploy-kai-hami.md)
-- [Build the KAI-Scheduler and GPU Fractioning Forks](../../docs/fern/pages/use-cases/gpu-sharing/build-gpu-fractioning-forks.md)
-- [Deploy the KAI + GPU Fractions Experiment](../../docs/fern/pages/use-cases/gpu-sharing/deploy-kai-gpu-fractions.md)
+- [GPU Sharing](../../docs/fern/pages/use-cases/gpu-sharing/overview.mdx)
+- [Deploy the Baseline Experiment](docs/deploy-baseline.md)
+- [Deploy the KAI + HAMi Experiment](docs/deploy-kai-hami.md)
+- [Build the KAI-Scheduler and GPU Fractioning Forks](docs/build-gpu-fractioning-forks.md)
+- [Deploy the KAI + GPU Fractions Experiment](docs/deploy-kai-gpu-fractions.md)
+- [Per-GPU Compute and Memory Limits with MPS](docs/mps-per-gpu-limits.md)
+- [Serve Many Models Behind One Frontend](docs/deploy-one-frontend-many-models.md)

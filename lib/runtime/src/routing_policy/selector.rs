@@ -3,14 +3,13 @@
 
 //! How `PushRouter` picks an instance for its routing modes.
 //!
-//! The runtime ships no selection algorithm for round-robin, random, least-loaded or
-//! power-of-two. Whoever builds a `PushRouter` passes [`ModeSelectors`] in
+//! The runtime ships no selection algorithm for round-robin, random or least-loaded. Whoever builds a `PushRouter` passes [`ModeSelectors`] in
 //! [`PushRouterOptions`](crate::pipeline::PushRouterOptions); Dynamo's hosts back them with
 //! the router-mode plugins.
 
 use std::sync::Arc;
 
-use crate::pipeline::RouterMode;
+use crate::{component::DeviceType, pipeline::RouterMode};
 
 /// Picks one instance for a `PushRouter` routing mode.
 ///
@@ -21,12 +20,14 @@ pub trait InstanceSelector: Send + Sync {
     /// reserves the chosen instance.
     fn reads_active_requests(&self) -> bool;
 
-    /// Pick one of `instance_ids`, which are ascending and non-empty. A preview must not
-    /// advance any state, such as a rotation.
+    /// Pick one of `instance_ids`, which are ascending and non-empty. `device_type` returns
+    /// the device an instance registered with, and builds its lookup only when first called.
+    /// A preview must not advance any state, such as a rotation.
     fn select_instance(
         &self,
         instance_ids: &[u64],
         active_requests: &dyn Fn(u64) -> u64,
+        device_type: &dyn Fn(u64) -> Option<DeviceType>,
         preview: bool,
     ) -> Option<u64>;
 }

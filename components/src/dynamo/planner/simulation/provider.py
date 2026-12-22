@@ -8,19 +8,15 @@ from __future__ import annotations
 import itertools
 import math
 import os
-import warnings
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import replace
 from enum import Enum
 from typing import Any, cast
 
-from aisimulate.config.common import Choices, IntegerRange, NumericRange
-from aisimulate.config_adapter import (
-    PredictionAdapterContext,
-    RecommendationAdapterContext,
-)
-from aisimulate.sweeper.provider import (
+from aisim.config.common import Choices, IntegerRange, NumericRange
+from aisim.config_adapter import PredictionAdapterContext, RecommendationAdapterContext
+from aisim.sweeper.provider import (
     AdapterReplaySpec,
     AdapterSearchPlan,
     CandidateContext,
@@ -49,6 +45,7 @@ from .config import (
     PLANNER_PUBLIC_TO_CONFIG,
     PlannerRecommendationConfig,
     Policy,
+    inner_planner_config,
 )
 from .load_predictor import (
     LOAD_PREDICTOR_PRESETS,
@@ -96,6 +93,13 @@ _RETUNE = "retune"
 _WARMUP_TRACE = "load_predictor_warmup_trace"
 _ADVISORY = "advisory"
 _PREDICTION_ONLY_FIELDS = (_WARMUP_TRACE, _RETUNE, _ADVISORY)
+# Alone in the planner section: a live retune sweep's candidates
+# (``RetuneSweepSpec``). Each candidate replays the live Planner's
+# configuration with one point's fields applied. ``aisimulate recommend``
+# searches its points; each candidate's concrete config is the section with
+# its one point, which ``aisimulate predict`` replays as that candidate.
+RETUNE_SWEEP = "retune_sweep"
+RETUNE_POINT = "retune_point"
 
 
 _HOOK = RuntimeHookSpec(
@@ -403,10 +407,165 @@ class LoadPredictorSearch(BaseModel):
         return self
 
 
-_LEGACY_PRESET_REMOVAL_NOTE = (
-    "Legacy flat Dynamo Planner Sweeper preset fields are deprecated and will be "
-    "removed after the 1.5 release. Nest choices under each sub-item's 'preset' field."
+class RetuneSweepSpec(BaseModel):
+    """``planner.retune_sweep``: the candidates of a live retune sweep.
+
+    ``base`` is the live Planner configuration (only
+    ``PLANNER_RETUNE_SWEEP_BASE_FIELDS``), ``points`` the Planner fields each
+    candidate sets (the searchable runtime fields), and ``warmup`` the
+    recorded history before the window, keyed by throughput interval in
+    seconds, as ``TrafficObservation`` rows in field order: the load
+    predictor warmup of a candidate that scales on throughput at that
+    interval.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    base: dict[str, Any]
+    points: list[dict[str, Any]] = Field(min_length=1)
+    warmup: dict[str, list[list[float | None]]] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_fields(self) -> RetuneSweepSpec:
+        from dynamo.planner.reconfiguration import (
+            PREDICTOR_FIELDS,
+            SCALING_POLICY_FIELDS,
+        )
+
+        from .config import (
+            PLANNER_RETUNE_KNOBS,
+            PLANNER_RETUNE_SWEEP_BASE_FIELDS,
+            PLANNER_RETUNE_SWEEP_SCHEDULING_FIELDS,
+        )
+
+        extra = sorted(set(self.base) - PLANNER_RETUNE_SWEEP_BASE_FIELDS)
+        if extra:
+            raise ValueError(f"retune_sweep.base cannot set {extra}")
+        scheduling = self.base.get("scheduling", {})
+        if not isinstance(scheduling, dict) or set(scheduling) - (
+            PLANNER_RETUNE_SWEEP_SCHEDULING_FIELDS
+        ):
+            raise ValueError(
+                "retune_sweep.base.scheduling may set only "
+                f"{sorted(PLANNER_RETUNE_SWEEP_SCHEDULING_FIELDS)}"
+            )
+        searchable = (
+            set(PLANNER_RETUNE_KNOBS.values())
+            | {"load_scaling_down_sensitivity"}
+            | PREDICTOR_FIELDS
+            | SCALING_POLICY_FIELDS
+        )
+        for point in self.points:
+            unknown = sorted(set(point) - searchable)
+            if unknown:
+                raise ValueError(f"retune_sweep point {point} sets {unknown}")
+        for interval, rows in self.warmup.items():
+            if not interval.isdigit() or int(interval) < 1:
+                raise ValueError(
+                    f"retune_sweep.warmup keys are intervals in seconds, got {interval!r}"
+                )
+            if any(len(row) != len(_OBSERVATION_FIELDS) for row in rows):
+                raise ValueError(
+                    f"retune_sweep.warmup rows have {len(_OBSERVATION_FIELDS)} "
+                    f"values ({', '.join(_OBSERVATION_FIELDS)})"
+                )
+        return self
+
+
+_OBSERVATION_FIELDS = (
+    "duration_s",
+    "num_req",
+    "isl",
+    "osl",
+    "kv_hit_rate",
+    "accept_length",
 )
+
+
+def _retune_sweep_planner_config(
+    spec: RetuneSweepSpec,
+    point: Mapping[str, JSONValue],
+    sample: Mapping[str, JSONValue] | None,
+) -> dict[str, JSONValue]:
+    """The inner planner configuration of one retune sweep candidate.
+
+    ``base`` with ``point`` applied, retune off, not advisory (a candidate is
+    scored on the replicas it would drive), without reports or listeners,
+    and with the GPUs per worker of the candidate's pinned engine
+    (``sample``), validated as a whole. Only the fields it sets are
+    serialized, never environment-derived connection settings.
+    """
+
+    payload: dict[str, Any] = inner_planner_config(spec.base, point)
+    if sample is not None:
+        mode = str(sample["deployment_mode"])
+        if mode == "disagg":
+            payload["prefill_engine_num_gpu"] = _int_value(
+                sample, "prefill_tp"
+            ) * _int_value(sample, "prefill_attention_dp")
+            payload["decode_engine_num_gpu"] = _int_value(
+                sample, "decode_tp"
+            ) * _int_value(sample, "decode_attention_dp")
+        else:
+            payload["decode_engine_num_gpu"] = _int_value(sample, "tp") * _int_value(
+                sample, "attention_dp"
+            )
+    resolved = PlannerConfig.model_validate(
+        {
+            **payload,
+            "metric_pulling_prometheus_endpoint": "",
+            "metric_pulling_prometheus_token": None,
+            "metric_pulling_prometheus_token_file": None,
+            "metric_pulling_prometheus_ssl_verify": False,
+            "metric_pulling_prometheus_ca_bundle": None,
+            "metric_pulling_prometheus_request_timeout_seconds": (
+                SLAPlannerDefaults.metric_pulling_prometheus_request_timeout_seconds
+            ),
+        }
+    )
+    # Retune is off, so PlannerConfig requires a scaling mode: a candidate
+    # always replays a planner that scales.
+    return resolved.model_dump(mode="json", include=set(payload))
+
+
+def _retune_sweep_warmup(
+    spec: RetuneSweepSpec, planner_config: Mapping[str, JSONValue]
+) -> tuple[str, list[list[float | None]]] | None:
+    """The candidate's throughput interval and its warmup rows, if any."""
+
+    if not planner_config.get("enable_throughput_scaling"):
+        return None
+    interval = str(planner_config.get("throughput_adjustment_interval_seconds"))
+    rows = spec.warmup.get(interval)
+    return None if rows is None else (interval, rows)
+
+
+def _retune_sweep_replay(
+    spec: RetuneSweepSpec,
+    point: Mapping[str, JSONValue],
+    sample: Mapping[str, JSONValue],
+) -> AdapterReplaySpec:
+    """The replay of one retune sweep candidate.
+
+    Its config is the section narrowed to the point and its own warmup: a
+    Candidate's ``adapters["dynamo.planner"]`` names the point, and the
+    config alone replays it again.
+    """
+
+    planner_config = _retune_sweep_planner_config(spec, point, sample)
+    hook_config: dict[str, JSONValue] = {"planner_config": planner_config}
+    warmup = _retune_sweep_warmup(spec, planner_config)
+    if warmup is not None:
+        hook_config["warmup_observations"] = cast(JSONValue, warmup[1])
+    section = {
+        "base": deepcopy(spec.base),
+        "points": [deepcopy(dict(point))],
+        "warmup": {} if warmup is None else {warmup[0]: deepcopy(warmup[1])},
+    }
+    return AdapterReplaySpec(
+        config={RETUNE_SWEEP: cast(JSONValue, section)},
+        runtime_hooks=(replace(_HOOK, config=hook_config),),
+    )
 
 
 class PlannerSearchSpace(BaseModel):
@@ -439,8 +598,9 @@ class PlannerSearchSpace(BaseModel):
 
     @model_validator(mode="before")
     @classmethod
-    def _upgrade_legacy_flat_presets(cls, data: Any) -> Any:
-        # Backward compatibility: remove this conversion after the 1.5 release.
+    def _normalize_search_space(cls, data: Any) -> Any:
+        # Map the public schema onto the internal fields and expand nested
+        # ``preset`` controls.
         if not isinstance(data, Mapping):
             return data
 
@@ -518,30 +678,6 @@ class PlannerSearchSpace(BaseModel):
             | (_PREDICTOR_KEYS - {"load_predictor"})
         ):
             upgraded.pop(public_knob, None)
-        legacy_fields: list[str] = []
-        for name in ("scaling_policy", "fpm_sampling", "load_sensitivity"):
-            value = upgraded.get(name)
-            if value is not None and not isinstance(value, (Mapping, BaseModel)):
-                upgraded[name] = {"preset": value}
-                legacy_fields.append(name)
-
-        if "load_predictor_candidates" in upgraded:
-            if "load_predictor" in upgraded:
-                raise ValueError(
-                    "load_predictor_candidates cannot be combined with load_predictor"
-                )
-            upgraded["load_predictor"] = {
-                "preset": upgraded.pop("load_predictor_candidates")
-            }
-            legacy_fields.append("load_predictor_candidates")
-
-        if legacy_fields:
-            warnings.warn(
-                f"{_LEGACY_PRESET_REMOVAL_NOTE} Legacy fields: "
-                f"{', '.join(legacy_fields)}.",
-                FutureWarning,
-                stacklevel=4,
-            )
         return upgraded
 
     @model_validator(mode="after")
@@ -596,7 +732,7 @@ def _planner_optimization_target(goal: Mapping[str, JSONValue]) -> str:
         if objectives.intersection({"goodput", "goodput_per_gpu"}):
             return "sla"
         return "throughput"
-    return {
+    legacy = {
         "throughput": "throughput",
         "throughput_per_gpu": "throughput",
         "throughput_per_user": "throughput",
@@ -604,7 +740,19 @@ def _planner_optimization_target(goal: Mapping[str, JSONValue]) -> str:
         "e2e_latency": "latency",
         "goodput": "sla",
         "goodput_per_gpu": "sla",
-    }[target]
+    }
+    if target in legacy:
+        return legacy[target]
+
+    from aisim.aiperf_metrics import AIPerfMetric
+
+    try:
+        metric = AIPerfMetric(target)
+    except ValueError as exc:
+        raise ValueError(
+            f"Unsupported Planner optimization.target {target!r}; select a supported AISim objective"
+        ) from exc
+    return "throughput" if metric.maximize else "latency"
 
 
 def _policy_filter(
@@ -669,6 +817,8 @@ class DynamoPlannerSweepConfigProvider:
         config: Mapping[str, JSONValue],
         context: PredictionAdapterContext,
     ) -> AdapterReplaySpec:
+        if RETUNE_SWEEP in config:
+            return self._compile_retune_sweep_point(config, context)
         unknown = (
             set(config)
             - PLANNER_PUBLIC_TO_CONFIG.keys()
@@ -722,6 +872,8 @@ class DynamoPlannerSweepConfigProvider:
         config: Mapping[str, JSONValue],
         context: RecommendationAdapterContext,
     ) -> AdapterSearchPlan:
+        if RETUNE_SWEEP in config:
+            return self._compile_retune_sweep(config, context)
         if _RETUNE in config:
             raise ValueError(
                 "planner.retune is not supported by aisimulate recommend: each "
@@ -804,12 +956,87 @@ class DynamoPlannerSweepConfigProvider:
             state=state,
         )
 
+    def _compile_retune_sweep(
+        self,
+        config: Mapping[str, JSONValue],
+        context: RecommendationAdapterContext,
+    ) -> AdapterSearchPlan:
+        """A live retune sweep: one choice per candidate point.
+
+        Every point is validated on the base before any candidate runs, so a
+        Request the live Planner built wrong fails as a whole instead of
+        publishing no candidates.
+        """
+
+        extra = sorted(set(config) - {RETUNE_SWEEP})
+        if extra:
+            raise ValueError(f"planner.{RETUNE_SWEEP} cannot be combined with {extra}")
+        spec = RetuneSweepSpec.model_validate(config[RETUNE_SWEEP])
+        for point in spec.points:
+            try:
+                _retune_sweep_planner_config(spec, point, None)
+            except ValueError as error:
+                raise ValueError(
+                    f"planner.{RETUNE_SWEEP} point {point} is invalid: {error}"
+                ) from None
+        points = cast(list[JSONValue], deepcopy(spec.points))
+        return AdapterSearchPlan(
+            fragment=SearchSpaceFragment(
+                choices_by_branch={
+                    mode: {RETUNE_POINT: list(points)}
+                    for mode in _deployment_modes(context.sweep.core_search_space)
+                }
+            ),
+            state={RETUNE_SWEEP: spec.model_dump(mode="json")},
+            potential_runtime_hooks=(_HOOK,),
+        )
+
+    @staticmethod
+    def _compile_retune_sweep_point(
+        config: Mapping[str, JSONValue],
+        context: PredictionAdapterContext,
+    ) -> AdapterReplaySpec:
+        """One live retune sweep candidate (``retune_sweep`` with one point),
+        as a recommendation emits it."""
+
+        extra = sorted(set(config) - {RETUNE_SWEEP})
+        if extra:
+            raise ValueError(f"planner.{RETUNE_SWEEP} cannot be combined with {extra}")
+        spec = RetuneSweepSpec.model_validate(config[RETUNE_SWEEP])
+        if len(spec.points) != 1:
+            raise ValueError(
+                f"aisimulate predict replays one planner.{RETUNE_SWEEP} point, got "
+                f"{len(spec.points)}"
+            )
+        return _retune_sweep_replay(
+            spec, spec.points[0], _prediction_sample(context.engine)
+        )
+
+    @staticmethod
+    def _materialize_retune_sweep(
+        raw: JSONValue,
+        selection: Mapping[str, JSONValue],
+        context: CandidateContext,
+    ) -> AdapterReplaySpec:
+        spec = RetuneSweepSpec.model_validate(raw)
+        point = selection.get(RETUNE_POINT)
+        if not isinstance(point, dict):
+            raise TypeError(f"Planner {RETUNE_POINT} selection must be a mapping")
+        try:
+            return _retune_sweep_replay(spec, point, context.sample)
+        except ValueError as error:
+            raise InfeasibleCandidate(f"Planner candidate: {error}") from error
+
     def materialize_candidate(
         self,
         plan: AdapterSearchPlan,
         selection: Mapping[str, JSONValue],
         context: CandidateContext,
     ) -> AdapterReplaySpec:
+        if isinstance(plan.state, dict) and RETUNE_SWEEP in plan.state:
+            return self._materialize_retune_sweep(
+                plan.state[RETUNE_SWEEP], selection, context
+            )
         if isinstance(plan.state, dict) and plan.state.get("forced_disabled") is True:
             return AdapterReplaySpec(config={"policy": "disabled"})
         materialized = dict(selection)

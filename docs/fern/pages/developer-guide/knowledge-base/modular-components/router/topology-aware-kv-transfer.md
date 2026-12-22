@@ -60,21 +60,7 @@ The KV-transfer policy uses only `kv_transfer_domain` to derive the decode const
 
 ## Request Flow
 
-```mermaid
-sequenceDiagram
-    participant F as Frontend
-    participant PR as Prefill Router
-    participant P as Prefill Worker
-    participant DR as Decode Router
-    participant D as Decode Worker
-
-    F->>PR: request
-    PR->>P: select prefill worker
-    PR->>PR: read selected worker topology metadata
-    PR->>PR: build RoutingConstraints
-    PR->>DR: decode request + topology constraints
-    DR->>D: select compatible or preferred decode worker
-```
+![The frontend sends a request to the prefill router (step 1). The prefill router picks a prefill worker and derives a decode constraint from that worker's transfer-domain topology label, for example zone us-east-1a (steps 2 and 3). It sends the prefill request (step 4) and receives transfer metadata (step 5). It then sends the decode request with the constraint to the decode router (step 6), which picks a decode worker in the same island, required or preferred depending on the policy, and dispatches it (step 7).](../../../../../assets/img/router-topology-aware-flow.svg)
 
 The prefill router builds the decode constraint before dispatching prefill when the selected worker is already known. This keeps `required` policy fail-closed: if the router cannot derive authoritative decode constraints for a required policy, it fails the request instead of dispatching prefill and then discovering that decode cannot be routed safely.
 
@@ -150,7 +136,7 @@ User-provided constraints still apply. A decode worker must satisfy all required
 
 ## KV Fetch Hints
 
-When workers advertise router-hint support, as vLLM workers with KVCR do, the router can attach a `kv.fetch` hint to the selected worker. The hint names a peer that can supply missing KV beyond the worker's local prefix, so the worker can fetch that KV instead of computing it. A fetch over a slow link, such as TCP between hosts without RDMA, is usually slower than recomputing, so with topology enabled the fetch source must be in the target worker's island: its value for the target's `kv_transfer_domain` must equal the target's value.
+When workers advertise router-hint support, as vLLM workers with [KVCR](../../kv-offload/kvcr.md) do, the router can attach a `kv.fetch` hint to the selected worker. The hint names a peer that can supply missing KV beyond the worker's local prefix, so the worker can fetch that KV instead of computing it. A fetch over a slow link, such as TCP between hosts without RDMA, is usually slower than recomputing, so with topology enabled the fetch source must be in the target worker's island: its value for the target's `kv_transfer_domain` must equal the target's value.
 
 - The target worker's `kv_transfer_domain` and `kv_transfer_enforcement` apply. This is the reverse of prefill-to-decode routing, where the prefill worker's policy applies.
 - A source with no value for that domain is in no island.
@@ -159,7 +145,7 @@ When workers advertise router-hint support, as vLLM workers with KVCR do, the ro
 - A target without `kv_transfer_domain` is not filtered.
 - Filtering never fails a request. It only changes or removes the hint.
 
-Worker selection and the fetch source are one decision. For every candidate, the router finds the source the hint would name under these rules. With the default policy's `shared_cache_multiplier` above `0`, it credits the blocks that source would add, so an idle worker that can fetch a prefix can win over a busy worker that holds it. The selected worker's hint names the source that earned the credit, and a source the target cannot use earns no credit. The credit lowers only the score: booked prefill still counts the fetched blocks, because a fetch can miss.
+Worker selection and the fetch source are one decision. For every candidate, the router finds the source the hint would name under these rules. With the `kvcr` policy's `shared_cache_multiplier` above `0`, it credits the blocks that source would add, so an idle worker that can fetch a prefix can win over a busy worker that holds it. The selected worker's hint names the source that earned the credit, and a source the target cannot use earns no credit. The credit lowers only the score: booked prefill still counts the fetched blocks, because a fetch can miss.
 
 KVCR caches are hint sources through their cache owners. A vLLM worker publishes its topology with each cache owner it creates, because KVCR runs in the worker's pod. An owner without published topology, for example one created by an older worker, takes the island of the worker it is attached to. An unattached owner without published topology is in no island.
 
