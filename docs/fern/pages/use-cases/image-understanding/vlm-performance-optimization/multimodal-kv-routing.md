@@ -75,6 +75,11 @@ URI string, while frontend decoding hashes the decoded bytes.
   </Tab>
 </Tabs>
 
+For client-provided vLLM UUIDs, use random UUIDv4 values and keep each UUID tied
+to one media item. These requests use text-prefix routing. See
+[vLLM multimodal cache reuse](../../../developer-guide/knowledge-base/modular-components/backends/multimodal.mdx#reuse-vllm-multimodal-processor-cache-entries)
+for UUID guidance and cache reuse requirements.
+
 ## Launch
 
 <Tabs>
