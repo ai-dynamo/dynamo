@@ -57,6 +57,21 @@ RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token 
     # UCX v1.21.0 (ib_md.c xe srcversion check, ze_copy_md.c HOST bit); restore
     # the fetch + git apply for DEVICE=xpu if this ref ever drops below v1.21.0.
     ./autogen.sh &&      \
+{% if device == "rocm" %}
+    ./contrib/configure-release     \
+        --prefix=/usr/local/ucx     \
+        --enable-shared             \
+        --disable-static            \
+        --disable-doxygen-doc       \
+        --enable-optimizations      \
+        --enable-cma                \
+        --enable-devel-headers      \
+        --with-rocm=${ROCM_PATH:-/opt/rocm} \
+        --with-verbs                \
+        --with-dm                   \
+        --without-cuda              \
+        --enable-mt &&              \
+{% else %}
     ./contrib/configure-release     \
         --prefix=/usr/local/ucx     \
         --enable-shared             \
@@ -68,6 +83,7 @@ RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token 
         --with-verbs {{ "--with-ze --with-dm --with-efa " if device == "xpu" else "" }}\
         --without-cuda              \
         --enable-mt &&              \
+{% endif %}
     make -j &&                      \
     make -j install-strip &&        \
     /tmp/use-sccache.sh show-stats "UCX" && \
@@ -77,10 +93,12 @@ RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token 
 
 {% if device == "xpu" %}
 ENV NIXL_PREFIX=/opt/intel/intel_nixl
+{% elif device == "rocm" %}
+ENV NIXL_PREFIX=/opt/amd/amd_nixl
 {% else %}
 ENV NIXL_PREFIX=/opt/nvidia/nvda_nixl
 {% endif %}
-{# XPU and CPU only support x86_64 #}
+{# XPU, CPU and ROCm only support x86_64 #}
 ENV NIXL_LIB_DIR=${NIXL_PREFIX}/lib/x86_64-linux-gnu
 ENV NIXL_PLUGIN_DIR=${NIXL_LIB_DIR}/plugins
 
@@ -100,8 +118,17 @@ RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token 
     git checkout -q FETCH_HEAD && \
     ./contrib/tomlutil.py --wheel-name "nixl-${DEVICE}" pyproject.toml && \
     mkdir build && \
+{% if device == "rocm" %}
+    meson setup build/ --prefix="${NIXL_PREFIX}" --buildtype=release \
+        -Ducx_path="/usr/local/ucx" \
+        -Dwheel_variant=rocm \
+        -Denable_plugins="UCX,POSIX" \
+        -Dbuild_tests=false \
+        -Dbuild_examples=false && \
+{% else %}
     meson setup build/ --prefix="${NIXL_PREFIX}" --buildtype=release \
         -Ducx_path="/usr/local/ucx" && \
+{% endif %}
     cd build && \
     ninja && \
     ninja install && \
@@ -124,4 +151,16 @@ RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token 
         eval $(/tmp/use-sccache.sh setup-env); \
     fi && \
     cd /workspace/nixl && \
+{% if device == "rocm" %}
+{# Without this the meson-python build re-autodetects the variant from the CUDA
+   major and emits a module literally named nixl_cu12, so `import nixl_rocm`
+   fails even though the build is ROCm. Must match the meson setup above. #}
+    uv build . --wheel --out-dir /opt/dynamo/dist/nixl --python $PYTHON_VERSION \
+        --config-setting=setup-args=-Dwheel_variant=rocm \
+        --config-setting=setup-args=-Denable_plugins=UCX,POSIX \
+        --config-setting=setup-args=-Dbuild_tests=false \
+        --config-setting=setup-args=-Dbuild_examples=false \
+        --config-setting=setup-args=-Ducx_path=/usr/local/ucx
+{% else %}
     uv build . --wheel --out-dir /opt/dynamo/dist/nixl --python $PYTHON_VERSION
+{% endif %}

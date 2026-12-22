@@ -210,6 +210,10 @@ ENV NIXL_LIB_DIR=/opt/intel/intel_nixl/lib/x86_64-linux-gnu  \
 ENV NIXL_PREFIX=/opt/nvidia/nvda_nixl \
     NIXL_LIB_DIR=/opt/nvidia/nvda_nixl/lib/x86_64-linux-gnu \
     NIXL_PLUGIN_DIR=/opt/nvidia/nvda_nixl/lib/x86_64-linux-gnu/plugins
+{% elif device == "rocm" %}
+ENV NIXL_PREFIX=/opt/amd/amd_nixl \
+    NIXL_LIB_DIR=/opt/amd/amd_nixl/lib/x86_64-linux-gnu \
+    NIXL_PLUGIN_DIR=/opt/amd/amd_nixl/lib/x86_64-linux-gnu/plugins
 {% elif framework == "trtllm" %}
 # Reuse TRT-LLM's native SDK for source builds as well as runtime transfers.
 ENV NIXL_PREFIX=/opt/nvidia/nvda_nixl
@@ -279,7 +283,7 @@ ARG WORKSPACE_DIR=/workspace
 
 # Dev environment variables (aligned with framework dev stages)
 # Framework-specific PATH additions are handled in /etc/profile.d/50-framework-paths.sh
-{% if device == "cuda" or framework not in ("vllm", "sglang") %}
+{% if device in ("cuda", "rocm") or framework not in ("vllm", "sglang") %}
 ENV WORKSPACE_DIR=${WORKSPACE_DIR} \
     DYNAMO_HOME=${WORKSPACE_DIR} \
     RUSTUP_HOME=/home/dynamo/.rustup \
@@ -342,8 +346,8 @@ RUN mkdir -p /opt/dynamo/venv && \
 {% elif framework == "vllm" or framework == "trtllm" %}
 # vllm/trtllm inherit upstream's system Python solve; keep dev installs in our venv.
 
-{% if device == "cuda" %}
-# CUDA: Runtime uses system Python, so --system-site-packages correctly inherits packages.
+{% if device in ("cuda", "rocm") %}
+# CUDA/ROCm: Runtime uses system Python, so --system-site-packages correctly inherits packages.
 RUN mkdir -p /opt/dynamo/venv && \
     python3 -m venv --system-site-packages /opt/dynamo/venv && \
     ln -sf /opt/uv/bin/uv /opt/dynamo/venv/bin/uv
@@ -457,7 +461,7 @@ RUN --mount=type=bind,source=./container/launch_message/dev.txt,target=/opt/dyna
 ARG DYNAMO_COMMIT_SHA
 ENV DYNAMO_COMMIT_SHA=$DYNAMO_COMMIT_SHA
 
-{% if device == "xpu" or device == "cpu" %}
+{% if device == "xpu" or device == "cpu" or device == "rocm" %}
 SHELL ["bash", "-c"]
 CMD ["bash", "-c", "source /root/.bashrc && exec bash"]
 {% elif framework == "vllm" %}

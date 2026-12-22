@@ -34,7 +34,9 @@ ARG RUNTIME_IMAGE_TAG={{ context[framework][device_key].runtime_image_tag }}
 {%- endif %}
 
 # wheel builder image selection
-{% if device == "xpu" or device == "cpu" %}
+{# ROCm builds in its own base so UCX/NIXL compile against the image's /opt/rocm
+   and link the same glibc/Python as the runtime. #}
+{% if device == "xpu" or device == "cpu" or device == "rocm" %}
 ARG WHEEL_BUILDER_IMAGE=${BASE_IMAGE}:${BASE_IMAGE_TAG}
 {% elif platform == "multi" %}
 {# Multi-arch: manylinux selection is handled via --platform-pinned stage aliases   #}
@@ -65,7 +67,7 @@ ARG SCCACHE_BUCKET=""
 ARG SCCACHE_REGION=""
 
 # NIXL configuration
-{% if device in ("xpu", "cpu") -%}
+{% if device in ("xpu", "cpu", "rocm") -%}
 {% if "nixl_ucx_ref" in context[framework].get(device_key, {}) -%}
 ARG NIXL_UCX_REF={{ context[framework][device_key].nixl_ucx_ref }}
 {% else -%}
@@ -103,7 +105,10 @@ ARG PLANNER_PYTHON_VERSION={{ context.dynamo.planner_python_version }}
 ARG TRANSFORMERS_VERSION={{ context.vllm[device_key].transformers_version }}
 ARG TOKENIZERS_VERSION={{ context.vllm[device_key].tokenizers_version }}
 {% endif -%}
-ARG VLLM_OMNI_REF={{ context.vllm[device_key].get("vllm_omni_ref", context.vllm.vllm_omni_ref) }}
+{% set vllm_omni_ref = context.vllm[device_key].get("vllm_omni_ref", context.vllm.vllm_omni_ref) %}
+{% if vllm_omni_ref -%}
+ARG VLLM_OMNI_REF={{ vllm_omni_ref }}
+{% endif -%}
 
 {% endif -%}
 

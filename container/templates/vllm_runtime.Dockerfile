@@ -63,11 +63,19 @@ ENV NIXL_LIB_DIR=${NIXL_PREFIX}/lib/x86_64-linux-gnu
 ENV TORCH_LIB_DIR=${SITE_PACKAGES}/torch/lib
 ENV NIXL_PREFIX=/opt/nvidia/nvda_nixl
 ENV NIXL_LIB_DIR=${NIXL_PREFIX}/lib/x86_64-linux-gnu
+{% elif device == "rocm" %}
+ENV TORCH_LIB_DIR=${SITE_PACKAGES}/torch/lib
+ENV NIXL_PREFIX=/opt/amd/amd_nixl
+ENV NIXL_LIB_DIR=${NIXL_PREFIX}/lib/x86_64-linux-gnu
 {% endif %}
 ENV NIXL_PLUGIN_DIR=${NIXL_LIB_DIR}/plugins
 ENV LD_LIBRARY_PATH=${NIXL_LIB_DIR}:${NIXL_PLUGIN_DIR}:/usr/local/ucx/lib:/usr/local/ucx/lib/ucx:${TORCH_LIB_DIR}:${LD_LIBRARY_PATH:-}
+{# The ROCm vllm-openai-rocm base uses the system interpreter; it has no
+   /opt/venv. XPU/CPU bases carry a venv there. #}
+{% if device != "rocm" %}
 ENV VIRTUAL_ENV=/opt/venv
 ENV PATH="${VIRTUAL_ENV}/bin:${PATH}"
+{% endif %}
 {% else %}
 # Register the upstream nixl-cu${CUDA_MAJOR} wheel's libraries with the loader
 # and expose them at a stable prefix, so non-Python consumers (Rust nixl-sys)
@@ -185,17 +193,22 @@ RUN SITE_PACKAGES="$(python3 -c 'import site; print(site.getsitepackages()[0])')
     fi
 
 {% if device != "cuda" %}
-# Copy UCX and NIXL from nixl_builder for CPU/XPU devices
+# Copy UCX and NIXL from nixl_builder for CPU/XPU/ROCm devices
 # (CUDA devices use NIXL from upstream vLLM wheels)
 COPY --from=nixl_builder /usr/local/ucx /usr/local/ucx
 COPY --chown=dynamo:0 --from=nixl_builder ${NIXL_PREFIX} ${NIXL_PREFIX}
 {% if device == "xpu" %}
 # XPU NIXL uses lib/x86_64-linux-gnu; copy to NIXL_LIB_DIR to ensure lib dir is populated
 COPY --chown=dynamo:0 --from=nixl_builder /opt/intel/intel_nixl/lib/x86_64-linux-gnu/. ${NIXL_LIB_DIR}/
+{% elif device == "rocm" %}
+# ROCm NIXL uses lib/x86_64-linux-gnu; copy to NIXL_LIB_DIR to ensure lib dir is populated
+COPY --chown=dynamo:0 --from=nixl_builder /opt/amd/amd_nixl/lib/x86_64-linux-gnu/. ${NIXL_LIB_DIR}/
 {% endif %}
 # Copy NIXL Python wheels
 COPY --chown=dynamo:0 --from=nixl_builder /opt/dynamo/dist/nixl/ /opt/dynamo/wheelhouse/nixl/
+{% if device != "rocm" %}
 COPY --chown=dynamo:0 --from=nixl_builder /workspace/nixl/build/src/bindings/python/nixl-meta/nixl-*.whl /opt/dynamo/wheelhouse/nixl/
+{% endif %}
 
 # Install RDMA libraries required for UCX to find RDMA devices
 RUN apt-get update && \
@@ -257,13 +270,21 @@ RUN set -eux; \
 COPY --chmod=664 --chown=dynamo:0 LICENSE /workspace/
 COPY --chmod=775 --chown=dynamo:0 --from=wheel_builder /opt/dynamo/dist/*.whl /opt/dynamo/wheelhouse/
 
-{% set pip_target = "--system" if device == "cuda" else "--python /opt/venv/bin/python" %}
-{% set python_executable = "python3" if device == "cuda" else "/opt/venv/bin/python" %}
+{% set pip_target = "--system" if device in ("cuda", "rocm") else "--python /opt/venv/bin/python" %}
+{% set python_executable = "python3" if device in ("cuda", "rocm") else "/opt/venv/bin/python" %}
 {% if device != "cuda" %}
+{% if device == "rocm" %}
+{# ROCm uses the system interpreter (no /opt/venv), so expose vllm-rs on the
+   system PATH. The allowlist shim is a venv-only Omni workaround. #}
+{% set vllm_rs_link = "/usr/local/bin/vllm-rs" %}
+{% set vllm_rs_allowlist = "0" %}
+{% set vllm_rs_plugins = "" %}
+{% else %}
 {% set vllm_rs_link = "${VIRTUAL_ENV}/bin/vllm-rs" %}
 {# vLLM <0.31 rejects the extra output fields added by Omni. #}
 {% set vllm_rs_allowlist = "1" if target not in ("dev", "local-dev") else "0" %}
 {% set vllm_rs_plugins = "modelexpress,dynamo_nixl_telemetry" if context.vllm.enable_modelexpress == "true" else "dynamo_nixl_telemetry" %}
+{% endif %}
 {% endif %}
 
 {% if has_transformers_pin -%}
@@ -274,13 +295,16 @@ RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.
         "transformers==${TRANSFORMERS_VERSION}" "tokenizers==${TOKENIZERS_VERSION}"
 
 {% endif -%}
-{% if device != "cuda" %}
+{% if device not in ("cuda", "rocm") %}
 # NIXL meta package always tries to find a cuda-backend
 # https://github.com/ai-dynamo/nixl/blob/v1.1.0/src/bindings/python/nixl-meta/nixl/__init__.py
 #
 # We therefore install nixl-cu* packages, and use LD_LIBRARY_PATH settings to point to our installation of nixl
 # v1.1.0 nixl-cu13 has in-built RPATH point to conflicting built-in libs with symbols unsupported in non-cuda builds.
 # we therefore avoid installing nixl-cu13
+# ROCm is excluded: the nixl_builder emits a real nixl_rocm module, and
+# co-installing the PyPI nixl-cu12 alongside it puts two NIXL pybind11
+# extensions in one interpreter.
 
 RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.cache/uv,sharing=locked \
     set -eu; \
@@ -297,7 +321,31 @@ RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.
 {% if device != "cuda" %}
 RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.cache/uv,sharing=locked \
     export UV_CACHE_DIR=/root/.cache/uv && \
+{% if device == "rocm" %}
+{# On rocm install ONLY the built bindings wheel. The wheelhouse also holds the
+   `nixl` meta wheel, whose loader hunts for a CUDA backend and raises
+   "No NIXL CUDA backend found"; depending on resolver ordering it can also land
+   on top of the real nixl_rocm package and break it. #}
+    uv pip install {{ pip_target }} --no-deps --reinstall /opt/dynamo/wheelhouse/nixl/nixl_rocm-*.whl
+{% else %}
     uv pip install {{ pip_target }} --no-deps /opt/dynamo/wheelhouse/nixl/nixl*.whl
+{% endif %}
+{% endif %}
+{% if device == "rocm" %}
+{# vLLM 0.35 selects the `nixl_rocm` package on ROCm (see
+   vllm/distributed/nixl_utils._get_nixl_package_name). Assert the built wheel
+   is importable and that the CUDA meta package was not co-installed; two NIXL
+   pybind11 extensions in one interpreter abort with "nixl_thread_sync_t is
+   already registered". #}
+RUN python3 -c "import importlib.util, sys; \
+spec = importlib.util.find_spec('nixl_rocm'); \
+sys.exit('nixl_rocm not importable -- check -Dwheel_variant=rocm in nixl_builder') if spec is None else None" && \
+    python3 -c "import importlib.util, sys; \
+sys.exit('nixl_cu12 must not be co-installed with nixl_rocm: two NIXL pybind11 \
+extensions in one interpreter abort with \'nixl_thread_sync_t is already registered\'') \
+if importlib.util.find_spec('nixl_cu12') is not None else None" && \
+    python3 -c "from nixl_rocm._api import nixl_agent; from nixl_rocm._bindings import nixlXferTelemetry; \
+print('nixl_rocm import OK')"
 {% endif %}
 
 {% if target not in ("dev", "local-dev") %}
@@ -316,9 +364,33 @@ RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.
         if [ -n "$GMS_WHEEL" ]; then uv pip install {{ pip_target }} --no-deps "$GMS_WHEEL"; fi; \
     fi
 
-{% if context.vllm[device_key].get("vllm_omni_ref", context.vllm.vllm_omni_ref) -%}
+{% if device != "rocm" and context.vllm[device_key].get("vllm_omni_ref", context.vllm.vllm_omni_ref) -%}
+# Launch-script examples use jq for readable curl output like the upstream omni
+# image. SoX is intentionally NOT installed: vLLM-Omni replaced its sox audio path
+# with a pure-numpy peak_normalize() (vllm_omni/utils/audio.py), pysox isn't
+# installed, and nothing shells out to the sox binary — so `sox`/`libsox-fmt-all`
+# were dead weight that only dragged in a GPL-2.0+ codec cluster (sox, libsox*,
+# libao*, libmad0, libid3tag0, libltdl7) we'd then be redistributing. SoX is
+# inherently GPL (no LGPL replacement), so the compliant fix is to not ship it.
+# (sglang_runtime.Dockerfile is the reference codec-compliance pattern.)
+# libjemalloc2 lets CPython and C code opt into jemalloc via
+# LD_PRELOAD; it is not preloaded by default.
+RUN set -eux; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        jq \
+        libturbojpeg \
+        libjemalloc2; \
+    ldconfig; \
+    ldconfig -p | grep -q 'libturbojpeg.so.0'; \
+    rm -rf /var/lib/apt/lists/*
+
 # Layer the released vLLM-Omni package matching the pinned upstream ref while
 # constraining packages already solved in the upstream vLLM image.
+{# Skipped on rocm: vllm_omni_ref is not set for the ROCm device; the pinned
+   build monkeypatches vllm.v1.request.Request for an older vLLM's positional
+   construction, while the ROCm runtime image ships vLLM 0.35. Layering it
+   would break every worker. #}
 RUN --mount=type=bind,source=./container/deps/vllm/protected_packages.txt,target=/tmp/vllm_omni_protected_packages.txt \
     --mount=type=bind,source=./container/deps/vllm/protected_overrides.txt,target=/tmp/vllm_omni_protected_overrides.txt \
     --mount=type=bind,source=./container/deps/vllm/install_vllm_omni.sh,target=/tmp/install_vllm_omni.sh \
@@ -567,8 +639,8 @@ RUN --mount=type=bind,source=./container/deps/requirements.vllm.txt,target=/tmp/
     uv pip install {{ pip_target }} --reinstall-package imageio-ffmpeg --no-deps \
         --requirement /tmp/requirements.vllm.nonvidia.txt && \
     rm -f /tmp/requirements.vllm.nonvidia.txt && \
-    /opt/venv/bin/python -c "import importlib.util,sys; sys.exit(1 if importlib.util.find_spec('PyNvVideoCodec') else 0)" && \
-    /opt/venv/bin/python -c "import importlib.metadata as m, re, sys; names={re.sub(r'[-_.]+', '-', n).lower() for d in m.distributions() if (n := (d.metadata or {}).get('Name'))}; sys.exit(1 if 'mooncake-transfer-engine-cuda13' in names else 0)" && \
+    {{ python_executable }} -c "import importlib.util,sys; sys.exit(1 if importlib.util.find_spec('PyNvVideoCodec') else 0)" && \
+    {{ python_executable }} -c "import importlib.metadata as m, re, sys; names={re.sub(r'[-_.]+', '-', n).lower() for d in m.distributions() if (n := (d.metadata or {}).get('Name'))}; sys.exit(1 if 'mooncake-transfer-engine-cuda13' in names else 0)" && \
     rm -rf /opt/uv/cache
 {% endif %}
 
@@ -735,7 +807,7 @@ ENTRYPOINT []
    ships runtime/frontend/operator/planner/snapshot-agent), compliance-extract
    already skips them, and their pre_runtime carries no dynamo venv to scan.
    cpu likewise: unshipped, and no baseline_sbom to subtract. #}
-{% if target not in ("dev", "local-dev") and device != "cpu" %}
+{% if target not in ("dev", "local-dev") and device not in ("cpu", "rocm") %}
 {% include "templates/compliance.Dockerfile" %}
 {% endif %}
 
@@ -745,6 +817,6 @@ FROM pre_runtime AS runtime
 # Verify artifact capture and delivery imports in the shipped runtime, not only the test image.
 RUN python3 -c 'import dynamo.artifacts.vllm.capture; import dynamo.artifacts.runtime'
 {% endif %}
-{% if target not in ("dev", "local-dev") and device != "cpu" %}
+{% if target not in ("dev", "local-dev") and device not in ("cpu", "rocm") %}
 COPY --from=licenses /legal /legal
 {% endif %}

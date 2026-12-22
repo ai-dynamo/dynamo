@@ -73,7 +73,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     rm -rf /var/lib/apt/lists/* && \
     {% include "templates/verify_ca_certificates.Dockerfile" %}
 
-{% if device == "cpu" %}
+{% if device == "cpu" or device == "rocm" %}
 RUN apt clean && apt-get update -y && \
     apt-get install -y --no-install-recommends --fix-missing \
     curl ca-certificates zip unzip git lsb-release numactl wget vim

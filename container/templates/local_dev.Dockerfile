@@ -113,7 +113,7 @@ RUN mkdir -p "${CARGO_HOME}" "${RUSTUP_HOME}" \
     && touch $HOME/.commandhistory/.bash_history \
     && echo "$SNIPPET" >> "$HOME/.bashrc"
 
-{% if device == "xpu" or device == "cpu" %}
+{% if device == "xpu" or device == "cpu" or device == "rocm" %}
 SHELL ["bash", "-c"]
 CMD ["bash", "-c", "source /home/$USERNAME/.bashrc && exec bash"]
 {% elif framework == "vllm" %}
