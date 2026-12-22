@@ -1525,9 +1525,17 @@ impl HttpServiceConfigBuilder {
     }
 
     pub fn build(self) -> Result<HttpService, anyhow::Error> {
+        self.build_with_model_readiness(None)
+    }
+
+    pub(crate) fn build_with_model_readiness(
+        self,
+        model_readiness: Option<crate::frontend_input::metrics_reg::ModelReadiness>,
+    ) -> Result<HttpService, anyhow::Error> {
         let config: HttpServiceConfig = self.build_internal()?;
         let core = FrontendCore::new(FrontendCoreConfig {
             metrics_prefix: config.metrics_config.prefix(),
+            model_readiness,
             cancel_token: config.cancel_token.clone(),
             discovery: config.discovery.clone(),
             runtime_metrics: config.drt_metrics.clone(),

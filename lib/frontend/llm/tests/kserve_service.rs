@@ -1992,6 +1992,10 @@ pub mod kserve_test {
         let state = service.state_clone();
         let manager = state.manager();
 
+        manager
+            .add_chat_completions_model("chat-only", "chat-card", Arc::new(AlwaysFailEngine {}))
+            .unwrap();
+
         // Register completion model
         let mut card = ModelDeploymentCard::with_name_only("test_model");
         card.model_type = ModelType::Completions;
@@ -2100,6 +2104,17 @@ pub mod kserve_test {
             metrics_body.contains("dynamo_frontend_active_requests"),
             "Metrics should contain active requests gauge"
         );
+        for (model, ready) in [
+            ("chat-only", 0),
+            ("test_model", 1),
+            ("test_tensor_model", 1),
+        ] {
+            let sample = format!("dynamo_frontend_model_ready{{model=\"{model}\"}} {ready}");
+            assert!(
+                metrics_body.lines().any(|line| line == sample),
+                "missing {sample}"
+            );
+        }
         assert_metric_value(&metrics_body, "test_model", "completions", 1);
         assert_metric_value(&metrics_body, "test_tensor_model", "tensor", 1);
 

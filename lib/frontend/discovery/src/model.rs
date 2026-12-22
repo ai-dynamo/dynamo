@@ -705,7 +705,12 @@ impl Model {
     /// chat engine but no prefill peer would report ready while every request
     /// was rejected.
     pub fn is_ready_to_serve(&self) -> bool {
-        self.select_worker_set_with(|ws| ws.has_any_serving_engine().then_some(()))
+        self.has_ready_worker_set(WorkerSet::has_any_serving_engine)
+    }
+
+    /// Whether this model has a routable worker set matching the caller's requirements.
+    pub fn has_ready_worker_set(&self, matches: impl Fn(&WorkerSet) -> bool) -> bool {
+        self.select_worker_set_with(|ws| matches(ws).then_some(()))
             .is_some()
     }
 

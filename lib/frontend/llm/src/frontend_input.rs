@@ -105,6 +105,7 @@ pub(crate) struct InputSetup {
     rl_worker_discovery: bool,
     in_process_model_name: InProcessModelName,
     system_routes: SystemRoutesMode,
+    pub(crate) model_readiness: Option<metrics_reg::ModelReadiness>,
 }
 
 impl Default for InputSetup {
@@ -118,6 +119,7 @@ impl Default for InputSetup {
             rl_worker_discovery: true,
             in_process_model_name: InProcessModelName::Display,
             system_routes: SystemRoutesMode::None,
+            model_readiness: None,
         }
     }
 }
@@ -473,7 +475,7 @@ pub(crate) async fn run_frontend_input(
 
 async fn host_and_run(
     input: Box<dyn FrontendInput>,
-    setup: InputSetup,
+    mut setup: InputSetup,
     runtime: &DistributedRuntime,
     engine_config: EngineConfig,
     plugins: RouterPluginBuilder,
@@ -490,6 +492,7 @@ async fn host_and_run(
         models_are_discovered && matches!(setup.system_routes, SystemRoutesMode::Embedded);
     let core = FrontendCore::new(FrontendCoreConfig {
         metrics_prefix: model.metrics_config().prefix(),
+        model_readiness: setup.model_readiness.take(),
         cancel_token: Some(runtime.primary_token()),
         discovery: lists_instances.then(|| runtime.discovery()),
         runtime_metrics: Some(runtime.get_metrics_registry().clone()),
