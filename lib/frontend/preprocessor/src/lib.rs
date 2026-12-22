@@ -4325,10 +4325,10 @@ impl OpenAIPreprocessor {
         // generation, so the decoder ignores user stop strings until the reasoning closer
         // passes. Enabled only when it protects real stop strings and can exit: a chat
         // pipeline (raw completions carry no markers), a non-empty stop list (otherwise
-        // pure overhead), decoding that preserves markers (no explicit
-        // skip_special_tokens=true), and thinking on (off opens the response channel in
-        // the prompt). Whether a bare-JSON grammar suppresses markers depends on the
-        // selected decode worker and is resolved in Backend::generate.
+        // pure overhead), decoding that preserves markers, and thinking on (off opens
+        // the response channel in the prompt). Whether a bare-JSON grammar suppresses
+        // markers depends on the selected decode worker and is resolved in
+        // Backend::generate.
         if self.chat_pipeline
             && stop_conditions
                 .stop
@@ -4338,7 +4338,7 @@ impl OpenAIPreprocessor {
                 self.tool_call_parser.as_deref(),
                 self.runtime_config.reasoning_parser.as_deref(),
             ) == Some(dynamo_model_card_types::parser_family::KIMI_K3_UNIFIED_FAMILY)
-            && output_options.skip_special_tokens != Some(true)
+            && !output_options.skip_special_tokens.unwrap_or(true)
             && dynamo_renderer::thinking_bool_from_args(request.chat_template_args()) != Some(false)
         {
             stop_conditions.stop_exempt_until = Some("<|close|>think".to_string());
@@ -12343,12 +12343,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn kimi_k3_stop_exemption_requires_resolved_marker_preservation() {
+        let mut card = ModelDeploymentCard::load_from_disk(
+            "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
+            None,
+        )
+        .unwrap();
+        card.model_type = dynamo_model_card::model_type::ModelType::empty();
+        card.runtime_config.tool_call_parser = Some("kimi_k3".into());
+        card.runtime_config.reasoning_parser = Some("kimi_k3".into());
+        let preprocessor = OpenAIPreprocessor::new(card).unwrap();
+
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "answer"}],
+            "stop": ["</block>"]
+        }))
+        .unwrap();
+        let (preprocessed, _, _) = preprocessor
+            .preprocess_request(&request, None)
+            .await
+            .unwrap();
+        assert_eq!(preprocessed.stop_conditions.stop_exempt_until, None);
+
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "answer"}],
+            "stop": ["</block>"],
+            "skip_special_tokens": false
+        }))
+        .unwrap();
+        let (preprocessed, _, _) = preprocessor
+            .preprocess_request(&request, None)
+            .await
+            .unwrap();
+        assert!(preprocessed.stop_conditions.stop_exempt_until.is_some());
+    }
+
+    #[tokio::test]
     async fn kimi_k3_stop_exemption_requires_preserved_markers() {
         let mut card = ModelDeploymentCard::load_from_disk(
             "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
             None,
         )
         .unwrap();
+        card.model_type = dynamo_model_card::model_type::ModelType::Chat;
         card.runtime_config.tool_call_parser = Some("kimi_k3".into());
         card.runtime_config.reasoning_parser = Some("kimi_k3".into());
         let preprocessor = OpenAIPreprocessor::new(card).unwrap();
@@ -12386,6 +12425,7 @@ mod tests {
             None,
         )
         .unwrap();
+        card.model_type = dynamo_model_card::model_type::ModelType::Chat;
         card.runtime_config.tool_call_parser = Some("kimi_k3".into());
         card.runtime_config.reasoning_parser = Some("kimi_k3".into());
         let preprocessor = OpenAIPreprocessor::new(card).unwrap();
@@ -12455,6 +12495,7 @@ mod tests {
             None,
         )
         .unwrap();
+        card.model_type = dynamo_model_card::model_type::ModelType::Chat;
         card.runtime_config.tool_call_parser = Some("kimi_k3".into());
         card.runtime_config.reasoning_parser = Some("kimi_k3".into());
         let preprocessor = OpenAIPreprocessor::new(card).unwrap();
@@ -12555,6 +12596,7 @@ mod tests {
                 None,
             )
             .unwrap();
+            card.model_type = dynamo_model_card::model_type::ModelType::Chat;
             card.runtime_config.tool_call_parser = Some("kimi_k3".into());
             card.runtime_config.reasoning_parser = Some("kimi_k3".into());
             if let Some(value) = excludes_reasoning {
