@@ -292,6 +292,7 @@ pub(super) async fn build_preprocessed_routing_with_session_affinity_mode(
 
 impl PreprocessedRouting {
     /// The normal way to build an inference pipeline. Connect this directly to HTTP layer.
+    #[allow(clippy::too_many_arguments)]
     pub fn build_pipeline<Req, Resp>(
         &self,
         card: &ModelDeploymentCard,

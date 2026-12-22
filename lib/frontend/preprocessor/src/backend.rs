@@ -1027,6 +1027,7 @@ fn skip_leading_ws(s: &str, from: usize) -> usize {
 ///   match is `Ambiguous` while the tail ends where `<|sep|>` could still complete.
 /// - `<|close|>think` (`require_sep = false`): `<|sep|>` is optional — text right
 ///   after the word ends the header there; only a pending `<|sep|>` is `Ambiguous`.
+///
 /// `<|sep|>` is part of the header and never answer text, so it never enters the stop
 /// filter. Returns the first matching control occurrence, if any.
 fn match_channel_header(tail: &str, header: &str, require_sep: bool) -> Option<HeaderMatch> {
