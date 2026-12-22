@@ -926,8 +926,8 @@ pub struct Decoder {
     // Whether the decoded stream is still inside the reasoning channel. Starts true
     // when `stop_exempt_until` is set; flips to false at the closer and never returns.
     in_reasoning: bool,
-    // Last 64 bytes of decoded text, so a marker split across decoded chunks is
-    // still detected.
+    // Rolling window of decoded text (`TAIL_WINDOW_BYTES`), so a channel header
+    // split across decoded chunks is still detected.
     reasoning_tail: String,
 }
 
@@ -993,6 +993,94 @@ pub struct SeqResult {
     pub tokens: Vec<Option<String>>,       // Individual decoded tokens
     pub text: Option<String>,              // Combined decoded text
     pub stop_trigger: Option<StopTrigger>, // Reason for stopping generation, if any
+}
+
+/// How a channel header matches in the decoded tail.
+enum HeaderMatch {
+    /// Header complete: `word_end` is just past the channel word, `end` is just past
+    /// the full header (`<|sep|>` included when present).
+    Complete { word_end: usize, end: usize },
+    /// Channel word matched but `<|sep|>` has not disambiguated the header yet
+    /// (`rest` is empty or a proper prefix of `<|sep|>`): `word_end` is just past the
+    /// word; following bytes stay undecided until a later fragment resolves it.
+    Ambiguous { word_end: usize },
+}
+
+/// Marker separating a channel header from its content.
+const CHANNEL_SEP: &str = "<|sep|>";
+
+/// Byte length of the rolling detection window (`Decoder::reasoning_tail`). Must
+/// exceed the longest channel header (control token + internal whitespace + channel
+/// word + `<|sep|>`) so a split marker always fits whole.
+const TAIL_WINDOW_BYTES: usize = 64;
+
+/// Offset in `s` just past any whitespace starting at `from` (`from` on a char
+/// boundary; the result is too).
+fn skip_leading_ws(s: &str, from: usize) -> usize {
+    s.len() - s[from..].trim_start().len()
+}
+
+/// Scan for a channel header, mirroring the parser's `kimi_channel_marker_position`.
+/// A header is `control` + whitespace + `channel` word + optional-whitespace +
+/// `<|sep|>`, with one rule per header kind:
+/// - `<|open|>response` (`require_sep = true`): `<|sep|>` is mandatory; without it the
+///   match is `Ambiguous` while the tail ends where `<|sep|>` could still complete.
+/// - `<|close|>think` (`require_sep = false`): `<|sep|>` is optional — text right
+///   after the word ends the header there; only a pending `<|sep|>` is `Ambiguous`.
+/// `<|sep|>` is part of the header and never answer text, so it never enters the stop
+/// filter. Returns the first matching control occurrence, if any.
+fn match_channel_header(tail: &str, header: &str, require_sep: bool) -> Option<HeaderMatch> {
+    let split = header.find('>').map(|index| index + 1)?;
+    let (control, channel) = header.split_at(split);
+    let mut offset = 0;
+    while let Some(found) = tail[offset..].find(control) {
+        let after_control = offset + found + control.len();
+        let word_start = skip_leading_ws(tail, after_control);
+        if tail[word_start..].starts_with(channel) {
+            let word_end = word_start + channel.len();
+            let sep_start = skip_leading_ws(tail, word_end);
+            let rest = &tail[sep_start..];
+            if rest.starts_with(CHANNEL_SEP) {
+                return Some(HeaderMatch::Complete {
+                    word_end,
+                    end: sep_start + CHANNEL_SEP.len(),
+                });
+            }
+            if CHANNEL_SEP.starts_with(rest) {
+                return Some(HeaderMatch::Ambiguous { word_end });
+            }
+            if !require_sep {
+                return Some(HeaderMatch::Complete {
+                    word_end,
+                    end: word_end,
+                });
+            }
+        }
+        offset = after_control;
+    }
+    None
+}
+
+fn match_headers<'a>(tail: &'a str, closer: &str) -> impl Iterator<Item = HeaderMatch> + 'a {
+    let closer_match = if closer.is_empty() {
+        None
+    } else {
+        match_channel_header(tail, closer, false)
+    };
+    let opener_match = match_channel_header(tail, "<|open|>response", true);
+    closer_match.into_iter().chain(opener_match)
+}
+
+/// Result of advancing the exemption phase on one decoded fragment.
+enum ReasoningExit {
+    /// No channel header: release the fragment verbatim.
+    Active,
+    /// A channel word matched but `<|sep|>` may still arrive: `released_now` was
+    /// released; bytes after the word are held in `reasoning_tail` until resolution.
+    Undecided { released_now: String },
+    /// The exemption ended: `header` is released verbatim; `answer` goes through the
+    /// stop filter (undecided bytes join `answer` when `<|sep|>` turns out absent).
+    Ended { header: String, answer: String },
 }
 
 impl Decoder {
@@ -1294,73 +1382,73 @@ impl Decoder {
         Ok(decoded)
     }
 
-    /// Find a complete channel header, mirroring the parser's `kimi_channel_marker_position`:
-    /// `<|sep|>` is required for `<|open|>response` and optional for `<|close|>think`,
-    /// with whitespace tolerated inside the header. Returns the offset just past the
-    /// full header (`<|sep|>` included when present) so `<|sep|>` never enters the stop
-    /// filter. Returns `None` when `<|sep|>` might still arrive in a later fragment.
-    fn channel_header_end(tail: &str, header: &str, require_sep: bool) -> Option<usize> {
-        const SEP: &str = "<|sep|>";
-        let split = header.find('>').map(|index| index + 1)?;
-        let (control, channel) = header.split_at(split);
-        let mut offset = 0;
-        while let Some(found) = tail[offset..].find(control) {
-            let after_control = offset + found + control.len();
-            let word_start = tail.len() - tail[after_control..].trim_start().len();
-            if tail[word_start..].starts_with(channel) {
-                let word_end = word_start + channel.len();
-                let sep_start = tail.len() - tail[word_end..].trim_start().len();
-                let rest = &tail[sep_start..];
-                if rest.starts_with(SEP) {
-                    return Some(sep_start + SEP.len());
-                }
-                if SEP.starts_with(rest) {
-                    return None;
-                }
-                if !require_sep {
-                    return Some(word_end);
-                }
-            }
-            offset = after_control;
-        }
-        None
-    }
-
     /// Advances the exemption phase from decoded channel markers, evaluating no stops.
-    /// Returns `None` while still exempt; otherwise returns `(header, answer)` where
-    /// `header` is this fragment's share of the channel header.
-    fn track_reasoning_exit(&mut self, decoded_text: &Option<String>) -> Option<(String, String)> {
+    fn track_reasoning_exit(&mut self, decoded_text: &Option<String>) -> ReasoningExit {
         if !self.in_reasoning || self.stop_exempt_until.is_none() {
-            return None;
+            return ReasoningExit::Active;
         }
-        let token_text = decoded_text.as_ref()?;
+        let closer = self.stop_exempt_until.as_deref().unwrap_or("");
+        let Some(token_text) = decoded_text.as_ref() else {
+            // Stream end with a pending separator: release the held bytes verbatim.
+            let word_end = match_headers(&self.reasoning_tail, closer)
+                .filter_map(|m| match m {
+                    HeaderMatch::Ambiguous { word_end } => Some(word_end),
+                    HeaderMatch::Complete { .. } => None,
+                })
+                .min();
+            if let Some(word_end) = word_end {
+                let held = self
+                    .reasoning_tail
+                    .get(word_end..)
+                    .unwrap_or("")
+                    .to_string();
+                self.reasoning_tail.clear();
+                return ReasoningExit::Undecided { released_now: held };
+            }
+            return ReasoningExit::Active;
+        };
         let fragment_start = self.reasoning_tail.len();
         self.reasoning_tail.push_str(token_text);
-        let closer = self.stop_exempt_until.as_deref().unwrap_or("");
-        let closer_end = (!closer.is_empty())
-            .then(|| Self::channel_header_end(&self.reasoning_tail, closer, false))
-            .flatten();
-        let opener_end = Self::channel_header_end(&self.reasoning_tail, "<|open|>response", true);
-        let header_end = closer_end.into_iter().chain(opener_end).min();
-        if let Some(header_end) = header_end {
-            let split = header_end
-                .max(fragment_start)
-                .min(self.reasoning_tail.len());
+        let mut complete: Option<(usize, usize)> = None;
+        let mut ambiguous: Option<usize> = None;
+        for matched in match_headers(&self.reasoning_tail, closer) {
+            match matched {
+                HeaderMatch::Complete { word_end, end } => {
+                    if complete.is_none_or(|(_, best_end)| end < best_end) {
+                        complete = Some((word_end, end));
+                    }
+                }
+                HeaderMatch::Ambiguous { word_end } => {
+                    ambiguous = Some(ambiguous.map_or(word_end, |best| best.min(word_end)));
+                }
+            }
+        }
+        if let Some((word_end, end)) = complete {
+            let start = word_end.min(fragment_start);
             let header = self
                 .reasoning_tail
-                .get(fragment_start..split)
+                .get(start..end)
                 .unwrap_or("")
                 .to_string();
-            let answer = self.reasoning_tail.get(split..).unwrap_or("").to_string();
+            let answer = self.reasoning_tail.get(end..).unwrap_or("").to_string();
             self.in_reasoning = false;
             self.reasoning_tail.clear();
-            return Some((header, answer));
+            return ReasoningExit::Ended { header, answer };
         }
-        // Decoded text arrives in chunks and a marker may be split across
-        // them; keep the last 64 bytes (longer than either marker) so the
-        // whole marker sits in the tail once its final piece arrives.
-        Self::maybe_drain_to_max_bytes(&mut self.reasoning_tail, 64);
-        None
+        if let Some(word_end) = ambiguous {
+            let released_now = self
+                .reasoning_tail
+                .get(fragment_start..word_end.max(fragment_start))
+                .unwrap_or("")
+                .to_string();
+            Self::maybe_drain_to_max_bytes(&mut self.reasoning_tail, TAIL_WINDOW_BYTES);
+            return ReasoningExit::Undecided { released_now };
+        }
+        // Decoded text arrives in chunks and a marker may be split across them;
+        // keep the detection window so the whole marker sits in the tail once its
+        // final piece arrives.
+        Self::maybe_drain_to_max_bytes(&mut self.reasoning_tail, TAIL_WINDOW_BYTES);
+        ReasoningExit::Active
     }
 
     fn process_decoded_text(&mut self, decoded_text: Option<String>) -> Result<StepResult> {
@@ -1370,8 +1458,11 @@ impl Decoder {
         // or the `<|open|>response` content opener (no-think fallback) appears.
         if self.in_reasoning && self.stop_exempt_until.is_some() {
             match self.track_reasoning_exit(&decoded_text) {
-                None => return Ok(StepResult::ok(decoded_text)),
-                Some((header, answer)) => {
+                ReasoningExit::Active => return Ok(StepResult::ok(decoded_text)),
+                ReasoningExit::Undecided { released_now } => {
+                    return Ok(StepResult::ok(Some(released_now)));
+                }
+                ReasoningExit::Ended { header, answer } => {
                     let mut result = self.filter_answer_text(Some(answer))?;
                     if !header.is_empty() {
                         result.released_text = Some(match result.released_text.take() {
@@ -1461,6 +1552,25 @@ impl Decoder {
         } else {
             self.process_decoded_text(tail)?
         };
+        // The early min_tokens path above never ran process_decoded_text, so a pending
+        // <|sep|> never got its withheld bytes released: flush them here. (When the
+        // tail already went through track_reasoning_exit, the tail is empty and this
+        // is a no-op.)
+        if self.in_reasoning && !self.reasoning_tail.is_empty() {
+            let closer = self.stop_exempt_until.as_deref().unwrap_or("");
+            let word_end = match_headers(&self.reasoning_tail, closer)
+                .filter_map(|m| match m {
+                    HeaderMatch::Ambiguous { word_end } => Some(word_end),
+                    HeaderMatch::Complete { .. } => None,
+                })
+                .min();
+            if let Some(word_end) = word_end
+                && let Some(held) = self.reasoning_tail.get(word_end..)
+            {
+                result.released_text.get_or_insert_default().push_str(held);
+            }
+            self.reasoning_tail.clear();
+        }
         if result.stop_trigger.is_none()
             && let Some(jailed) = self.flush_jailed()
         {
@@ -3167,35 +3277,6 @@ mod tests {
             .process_decoded_text(Some(" sep".to_string()))
             .unwrap();
         assert!(step.stop_trigger.is_some());
-
-        let mut decoder = new_decoder(vec!["sep".to_string()]);
-        let step = decoder
-            .process_decoded_text(Some("<|open|>response".to_string()))
-            .unwrap();
-        assert!(step.stop_trigger.is_none());
-        let step = decoder
-            .process_decoded_text(Some("<|sep|>hello".to_string()))
-            .unwrap();
-        assert!(step.stop_trigger.is_none());
-        assert_eq!(
-            step.released_text.as_deref(),
-            Some("<|sep|>hello"),
-            "<|sep|> and the following answer text must reach the parser intact"
-        );
-
-        let mut decoder = new_decoder(vec!["sep".to_string()]);
-        decoder
-            .process_decoded_text(Some("<|close|>think<|".to_string()))
-            .unwrap();
-        let step = decoder
-            .process_decoded_text(Some("sep|>ok".to_string()))
-            .unwrap();
-        assert!(step.stop_trigger.is_none());
-        assert_eq!(
-            step.released_text.as_deref(),
-            Some("sep|>ok"),
-            "<| was released during reasoning"
-        );
     }
 
     #[test]
@@ -3288,6 +3369,73 @@ mod tests {
     }
 
     #[test]
+    fn test_leading_space_stop_matches_across_closer_boundary() {
+        let tokenizer: Arc<dyn traits::Tokenizer> = Arc::new(CandidateDecoder);
+        let new_decoder = || {
+            Decoder::new(
+                dynamo_tokenizers::DecodeStream::new(tokenizer.clone(), &[], false),
+                StopConditions {
+                    stop: Some(vec![" answer".to_string()]),
+                    stop_exempt_until: Some("<|close|>think".to_string()),
+                    ..Default::default()
+                },
+                false,
+                false,
+                false,
+                None,
+                None,
+            )
+        };
+        let mut decoder = new_decoder();
+        let step = decoder
+            .process_decoded_text(Some("<|close|>think answer x".to_string()))
+            .unwrap();
+        assert!(step.stop_trigger.is_some());
+        assert_eq!(step.released_text.as_deref(), Some("<|close|>think"));
+
+        let mut decoder = new_decoder();
+        let step = decoder
+            .process_decoded_text(Some("<|close|>think ".to_string()))
+            .unwrap();
+        assert!(step.stop_trigger.is_none());
+        let step = decoder
+            .process_decoded_text(Some("answer x".to_string()))
+            .unwrap();
+        assert!(step.stop_trigger.is_some());
+        assert_eq!(step.released_text, None);
+    }
+
+    #[test]
+    fn test_eof_releases_withheld_separator_bytes() {
+        let tokenizer: Arc<dyn traits::Tokenizer> = Arc::new(CandidateDecoder);
+        let mut decoder = Decoder::new(
+            dynamo_tokenizers::DecodeStream::new(tokenizer, &[], false),
+            StopConditions {
+                stop: Some(vec!["</block>".to_string()]),
+                stop_exempt_until: Some("<|close|>think".to_string()),
+                ..Default::default()
+            },
+            false,
+            false,
+            false,
+            None,
+            None,
+        );
+        let step = decoder
+            .process_decoded_text(Some("reasoning ".to_string()))
+            .unwrap();
+        assert_eq!(step.released_text.as_deref(), Some("reasoning "));
+        let step = decoder
+            .process_decoded_text(Some("<|close|>think ".to_string()))
+            .unwrap();
+        assert!(step.stop_trigger.is_none());
+        // The trailing space is withheld (pending <|sep|>).
+        assert_eq!(step.released_text.as_deref(), Some("<|close|>think"));
+        let step = decoder.finish().unwrap();
+        assert_eq!(step.released_text.as_deref(), Some(" "));
+    }
+
+    #[test]
     fn test_exemption_exit_is_lossless_for_all_fragment_splits() {
         let tokenizer: Arc<dyn traits::Tokenizer> = Arc::new(CandidateDecoder);
         let samples = [
@@ -3298,57 +3446,67 @@ mod tests {
             "<|close|>think<|open|>response<|sep|>ok</block>",
             "<|close|>think\n中文答案 </block>",
         ];
+        let stops_configs = [
+            vec!["</block>".to_string()],
+            vec!["sep".to_string()],
+            vec![" answer".to_string()],
+        ];
         for sample in samples {
             let bounds: Vec<usize> = std::iter::once(0)
                 .chain(sample.char_indices().map(|(i, _)| i))
                 .chain(std::iter::once(sample.len()))
                 .collect();
-            let expected = sample.split_once("</block>").unwrap().0;
-            for &i in &bounds {
-                for &j in &bounds {
-                    if i > j {
-                        continue;
-                    }
-                    let parts = [&sample[..i], &sample[i..j], &sample[j..]];
-                    for stops in [vec!["</block>".to_string()], vec!["sep".to_string()]] {
-                        let mut decoder = Decoder::new(
-                            dynamo_tokenizers::DecodeStream::new(tokenizer.clone(), &[], false),
-                            StopConditions {
-                                stop: Some(stops.clone()),
-                                stop_exempt_until: Some("<|close|>think".to_string()),
-                                ..Default::default()
-                            },
-                            false,
-                            false,
-                            false,
-                            None,
-                            None,
-                        );
-                        let mut released = String::new();
-                        let mut stopped = false;
-                        for part in parts {
-                            let step = decoder
-                                .process_decoded_text(Some(part.to_string()))
-                                .unwrap();
-                            if let Some(t) = step.released_text {
-                                released.push_str(&t);
-                            }
-                            if step.stop_trigger.is_some() {
-                                stopped = true;
-                                break;
-                            }
+            for stops in &stops_configs {
+                let run = |parts: &[&str]| -> (String, bool) {
+                    let mut decoder = Decoder::new(
+                        dynamo_tokenizers::DecodeStream::new(tokenizer.clone(), &[], false),
+                        StopConditions {
+                            stop: Some(stops.clone()),
+                            stop_exempt_until: Some("<|close|>think".to_string()),
+                            ..Default::default()
+                        },
+                        false,
+                        false,
+                        false,
+                        None,
+                        None,
+                    );
+                    let mut released = String::new();
+                    let mut stopped = false;
+                    for part in parts {
+                        let step = decoder
+                            .process_decoded_text(Some((*part).to_string()))
+                            .unwrap();
+                        if let Some(t) = &step.released_text {
+                            released.push_str(t);
                         }
+                        if step.stop_trigger.is_some() {
+                            stopped = true;
+                            break;
+                        }
+                    }
+                    (released, stopped)
+                };
+                let (expected, expected_stopped) = run(&[sample]);
+                for &i in &bounds {
+                    for &j in &bounds {
+                        if i > j {
+                            continue;
+                        }
+                        let parts = [&sample[..i], &sample[i..j], &sample[j..]];
+                        let (released, stopped) = run(&parts);
                         assert!(
                             sample.starts_with(&released),
                             "corrupted stream for {sample:?} parts {parts:?} stops {stops:?}: {released:?}"
                         );
-                        if stops[0] == "</block>" {
-                            assert!(stopped, "expected stop for {sample:?} parts {parts:?}");
-                            assert_eq!(
-                                released, expected,
-                                "wrong cut for {sample:?} parts {parts:?}"
-                            );
-                        }
+                        assert_eq!(
+                            stopped, expected_stopped,
+                            "stop visibility changed by chunking for {sample:?} parts {parts:?} stops {stops:?}"
+                        );
+                        assert_eq!(
+                            released, expected,
+                            "chunking changed output for {sample:?} parts {parts:?} stops {stops:?}\n got: {released:?}\nwant: {expected:?}"
+                        );
                     }
                 }
             }
