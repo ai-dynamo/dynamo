@@ -18136,6 +18136,7 @@ mod tests {
             json!({"stream":true}),
             json!({"stream":false}),
             json!({"stop_token_ids":[1], "stop":"END"}),
+            json!({"stop":["終了", "a<|tool_b"]}),
         ] {
             let (hint, sampling_options) = sampling(&pre, body).await;
             assert_eq!(hint, expected);
@@ -18155,6 +18156,11 @@ mod tests {
             json!({"stop":"end<|tool_response>"}),
             json!({"stop":"<|tool_call>"}),
             json!({"stop":["<tool_response|>", "end"]}),
+            // A stop may end inside a marker or continue into the next token.
+            json!({"stream":true, "stop":"\n<|tool_"}),
+            json!({"stream":false, "stop":"call|>end"}),
+            json!({"stop":["END", "終了<|tool_res"]}),
+            json!({"stop":"response|>終了"}),
             json!({"allowed_token_ids":[3]}),
             json!({"bad_words_token_ids":[[1,2]]}),
             json!({"bad_words_token_ids":[]}),

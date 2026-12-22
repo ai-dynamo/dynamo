@@ -1168,14 +1168,17 @@ async fn thinking_budget_requires_engine_reasoning_parser() {
 }
 
 #[tokio::test]
-async fn tool_exclusions_only_reach_supported_generation_workers() {
+async fn tool_exclusions_require_remote_sampler_capacity() {
     use DisaggregationMode::{Aggregated, Decode, Prefill};
-    for (mode, version, applied) in [
-        (Aggregated, "", false),
-        (Aggregated, "0.5.0", false),
-        (Aggregated, "0.6.0", true),
-        (Decode, pb::VERSION, true),
-        (Prefill, pb::VERSION, false),
+    // Proto 0.6 establishes field support, but even current servers can have
+    // a three-word or three-token limit that discovery does not report.
+    for (mode, version) in [
+        (Aggregated, ""),
+        (Aggregated, "0.5.0"),
+        (Aggregated, "0.6.0"),
+        (Aggregated, pb::VERSION),
+        (Decode, pb::VERSION),
+        (Prefill, pb::VERSION),
     ] {
         let mut server = server_info();
         server.proto_version = version.into();
@@ -1191,20 +1194,14 @@ async fn tool_exclusions_only_reach_supported_generation_workers() {
         collect_result(&engine, request).await.unwrap();
         let requests = fake.service.requests.lock().await;
         let decoding = requests[0].decoding.as_ref().unwrap();
-        let actual: Vec<_> = decoding
-            .bad_words_token_ids
-            .iter()
-            .map(|word| word.ids.clone())
-            .collect();
-        let expected = if applied {
-            vec![vec![3], vec![4], vec![5], vec![6]]
-        } else {
-            vec![]
-        };
-        assert_eq!(actual, expected, "{mode:?} {version}");
+        assert!(
+            decoding.bad_words_token_ids.is_empty(),
+            "{mode:?} {version}"
+        );
         drop(requests);
 
-        if applied && mode == Aggregated {
+        // Caller-supplied restrictions still use the ordinary protocol checks.
+        if mode == Aggregated && version == pb::VERSION {
             for (options, expected) in [
                 (
                     json!({"bad_words_token_ids": [[7]]}),

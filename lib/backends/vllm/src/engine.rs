@@ -880,7 +880,6 @@ impl LLMEngine for VllmEngine {
                 "max_thinking_tokens requires vLLM to run a reasoning parser",
             ));
         }
-        let tool_token_exclusions = request.tool_token_exclusions;
         let mut state = ResponseState::new(&request, self.mode);
         let data_parallel_rank = data_parallel_rank(&request, self.mode);
         let mut proto_request = build_generate_request(
@@ -891,23 +890,6 @@ impl LLMEngine for VllmEngine {
         )?;
         if checks_controls && !self.model.reports_proto_0_6() {
             require_proto_0_6_controls(&proto_request, self.model.proto_version())?;
-        }
-        // Prefill also receives the hint but never returns its sampled token.
-        // An old server must still reject unsupported *explicit* constraints.
-        if let Some(ids) = tool_token_exclusions
-            && matches!(
-                self.mode,
-                DisaggregationMode::Aggregated | DisaggregationMode::Decode
-            )
-            && self.model.reports_proto_0_6()
-            && let Some(decoding) = proto_request.decoding.as_mut()
-            && decoding.bad_words_token_ids.is_empty()
-            && decoding.allowed_token_ids.is_empty()
-        {
-            decoding.bad_words_token_ids = ids
-                .into_iter()
-                .map(|id| pb::TokenIds { ids: vec![id] })
-                .collect();
         }
         proto_request.model.clone_from(&self.model.served_name);
         if self.model.is_base_model_name(&proto_request.lora_name) {

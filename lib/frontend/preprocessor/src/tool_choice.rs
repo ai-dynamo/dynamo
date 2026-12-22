@@ -60,6 +60,19 @@ pub(super) fn gemma4_tool_markers(tokenizer: &dyn Tokenizer) -> Option<[TokenIdT
     Some(ids)
 }
 
+fn stop_overlaps_marker(stop: &str, marker: &str) -> bool {
+    if stop.contains(marker) || marker.contains(stop) {
+        return true;
+    }
+
+    // The decoder matches across token boundaries. A stop can begin in
+    // the marker and finish later, or end partway through the marker.
+    let marker = marker.as_bytes();
+    let stop = stop.as_bytes();
+    (1..marker.len().min(stop.len()))
+        .any(|n| stop.starts_with(&marker[marker.len() - n..]) || stop.ends_with(&marker[..n]))
+}
+
 fn conflicts_with_tool_exclusions(request: &PreprocessedRequest, ids: &[TokenIdType; 4]) -> bool {
     let stops = &request.stop_conditions;
     stops
@@ -70,7 +83,7 @@ fn conflicts_with_tool_exclusions(request: &PreprocessedRequest, ids: &[TokenIdT
         || stops.stop.iter().flatten().any(|stop| {
             GEMMA4_TOOL_MARKERS
                 .iter()
-                .any(|marker| stop.contains(marker) || marker.contains(stop))
+                .any(|marker| stop_overlaps_marker(stop, marker))
         })
         || request
             .extra_args
