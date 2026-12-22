@@ -2059,3 +2059,98 @@ async fn lpx_visible_stop_tokens_preserve_tool_delimiters() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn sglang_worker_weight_checksums_use_one_native_check_for_all_ranks() {
+    use dynamo_runtime::{
+        DistributedRuntime, Runtime,
+        distributed::DistributedConfig,
+        system_status_server::{SystemProbePolicy, spawn_system_status_server},
+    };
+    use std::{sync::Arc, time::Duration};
+
+    let mut peers = sglang_fixture::Fixture::start_node(
+        Controller::default(),
+        FixtureConfig::default(),
+        sglang_fixture::NodeConfig::listeners(2),
+    )
+    .await;
+    for peer in &mut peers {
+        peer.serve_http(Controller::default()).await;
+    }
+    let engine = peers[0].engine().await;
+    engine.start(0).await.unwrap();
+    let runtime = DistributedRuntime::new(
+        Runtime::from_current().unwrap(),
+        DistributedConfig::process_local(),
+    )
+    .await
+    .unwrap();
+    let (address, server) = spawn_system_status_server(
+        "127.0.0.1",
+        0,
+        runtime.primary_token(),
+        Arc::new(runtime.clone()),
+        None,
+        SystemProbePolicy::RuntimeOnly,
+    )
+    .await
+    .unwrap();
+    engine
+        .on_endpoint_ready(
+            runtime
+                .namespace("checksum")
+                .unwrap()
+                .component("backend")
+                .unwrap()
+                .endpoint("generate"),
+        )
+        .await
+        .unwrap();
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let url = format!("http://{address}/engine/control/weights_checker");
+    let bad_method = client.get(&url).send().await.unwrap();
+    assert_eq!(bad_method.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
+    let invalid = client
+        .post(&url)
+        .json(&json!({"action": "reset_tensors"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let requested = json!({"action":"raw_checksum","selector":"target","names":["model.w"]});
+    let reply = client.post(&url).json(&requested).send().await.unwrap();
+    assert_eq!(reply.status(), reqwest::StatusCode::OK);
+    let report: serde_json::Value = reply.json().await.unwrap();
+    assert_eq!(report["per_engine_checksum"], "engine-digest");
+    assert_eq!(report["ranks"].as_array().unwrap().len(), 2);
+    assert_eq!(report["ranks"][1]["checksums"]["model.w"], "b");
+
+    peers[0].http().set_tp_size(2);
+    let sharded = client.post(&url).json(&requested).send().await.unwrap();
+    assert_eq!(sharded.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let draft = json!({"selector":"draft"});
+    let failed = client.post(&url).json(&draft).send().await.unwrap();
+    assert_eq!(failed.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+    let report: serde_json::Value = failed.json().await.unwrap();
+    assert_eq!(report, json!({"success":false,"message":"no draft runner"}));
+
+    engine.cleanup().await.unwrap();
+    let stopped = client.post(&url).send().await.unwrap();
+    assert_eq!(stopped.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(peers[0].http().weight_checks(), vec![requested, draft]);
+    assert!(peers[1].http().weight_checks().is_empty());
+
+    runtime.primary_token().cancel();
+    bounded("system server shutdown", server).await.unwrap();
+    for peer in &mut peers {
+        peer.shutdown().await;
+    }
+}

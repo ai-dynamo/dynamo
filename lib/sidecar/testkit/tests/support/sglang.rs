@@ -944,6 +944,7 @@ pub fn logical_request_id(rid: &str) -> &str {
 pub mod http {
     use std::collections::HashMap;
     use std::io;
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
 
     use dynamo_sidecar_testkit::control::{Controller, Protocol};
@@ -977,6 +978,8 @@ pub mod http {
     pub struct Peer {
         server: TestServer,
         aborts: Aborts,
+        weight_checks: Arc<Mutex<Vec<Value>>>,
+        tp_size: Arc<AtomicU32>,
         held: Arc<Mutex<HashMap<String, Arc<ResponseGate>>>>,
     }
 
@@ -1010,13 +1013,24 @@ pub mod http {
             let held = Arc::new(Mutex::new(HashMap::new()));
             let server_held = Arc::clone(&held);
             let server_aborts = aborts.clone();
+            let weight_checks = Arc::new(Mutex::new(Vec::new()));
+            let server_weight_checks = weight_checks.clone();
+            let tp_size = Arc::new(AtomicU32::new(1));
+            let server_tp_size = tp_size.clone();
             let server = TestServer::start(move |listener, _shutdown| async move {
                 let mut connections = tokio::task::JoinSet::new();
                 loop {
                     tokio::select! {
                         accepted = listener.accept() => {
                             let (socket, _) = accepted?;
-                            connections.spawn(serve(socket, control.clone(), server_aborts.clone(), Arc::clone(&server_held)));
+                            connections.spawn(serve(
+                                socket,
+                                control.clone(),
+                                server_aborts.clone(),
+                                Arc::clone(&server_held),
+                                Arc::clone(&server_weight_checks),
+                                server_tp_size.load(Ordering::Relaxed),
+                            ));
                         }
                         result = connections.join_next(), if !connections.is_empty() => {
                             result.unwrap()??;
@@ -1029,8 +1043,18 @@ pub mod http {
             Self {
                 server,
                 aborts,
+                weight_checks,
+                tp_size,
                 held,
             }
+        }
+
+        pub fn set_tp_size(&self, tp_size: u32) {
+            self.tp_size.store(tp_size, Ordering::Relaxed);
+        }
+
+        pub fn weight_checks(&self) -> Vec<Value> {
+            self.weight_checks.lock().unwrap().clone()
         }
 
         pub fn hold_responses(&self, request_id: &str, responses: Vec<Value>) -> Arc<ResponseGate> {
@@ -1078,6 +1102,8 @@ pub mod http {
         control: Controller<Adapter>,
         aborts: Aborts,
         held: Arc<Mutex<HashMap<String, Arc<ResponseGate>>>>,
+        weight_checks: Arc<Mutex<Vec<Value>>>,
+        tp_size: u32,
     ) -> anyhow::Result<()> {
         let mut reader = BufReader::new(socket);
         let mut line = String::new();
@@ -1086,8 +1112,9 @@ pub mod http {
         }
         let is_health = line.starts_with("GET /health ");
         let is_server_info = line.starts_with("GET /server_info ");
+        let is_weight_check = line.starts_with("POST /weights_checker ");
         assert!(
-            is_health || is_server_info || line.starts_with("POST /generate "),
+            is_health || is_server_info || is_weight_check || line.starts_with("POST /generate "),
             "{line}"
         );
         let mut length = 0;
@@ -1112,18 +1139,48 @@ pub mod http {
             return Ok(());
         }
         if is_server_info {
-            let body = br#"{"language_only":false}"#;
+            let body = json!({"language_only":false,"tp_size":tp_size,"pp_size":1}).to_string();
             let head = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
             reader.write_all(head.as_bytes()).await?;
-            reader.write_all(body).await?;
+            reader.write_all(body.as_bytes()).await?;
             return Ok(());
         }
         let mut body = vec![0; length];
         reader.read_exact(&mut body).await?;
         let request: Value = serde_json::from_slice(&body)?;
+        if is_weight_check {
+            let (status, response) = if request["selector"] == "draft" {
+                (
+                    "400 Bad Request",
+                    json!({"success":false,"message":"no draft runner"}),
+                )
+            } else {
+                (
+                    "200 OK",
+                    json!({
+                        "success": true,
+                        "message": "OK",
+                        "per_engine_checksum": "engine-digest",
+                        "ranks": [
+                            {"per_gpu_checksum":"gpu0","checksums":{"model.w":"a"},"parallelism_info":[{"role":"target","dp_rank":0}]},
+                            {"per_gpu_checksum":"gpu1","checksums":{"model.w":"b"},"parallelism_info":[{"role":"target","dp_rank":1}]}
+                        ],
+                    }),
+                )
+            };
+            weight_checks.lock().unwrap().push(request);
+            let body = response.to_string();
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            reader.write_all(head.as_bytes()).await?;
+            reader.write_all(body.as_bytes()).await?;
+            return Ok(());
+        }
         let native_id = request["rid"].as_str().unwrap();
         let (mut reader, mut writer) = reader.into_inner().into_split();
         let gate = held.lock().unwrap().remove(Adapter::request_id(&request));

@@ -258,6 +258,29 @@ pub(crate) fn build_http_client(connect_timeout: Duration) -> Result<reqwest::Cl
 }
 
 impl NativeHttp {
+    pub(crate) fn register_weight_checksums(
+        &self,
+        routes: &dynamo_runtime::engine_routes::EngineRouteRegistry,
+        shutdown: CancellationToken,
+        engine_cleanup: CancellationToken,
+        engine_lost: CancellationToken,
+    ) -> anyhow::Result<()> {
+        // Send control requests only to the engine discovered over gRPC.
+        let client = reqwest::Client::builder()
+            .connect_timeout(self.abort_timeout)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        crate::weight_checksums::register(
+            routes,
+            client,
+            self.endpoint.clone(),
+            shutdown,
+            engine_cleanup,
+            engine_lost,
+        )
+    }
+
     pub(crate) fn discover(
         grpc_endpoint: &GrpcEndpoint,
         discovery: &EngineInfo,

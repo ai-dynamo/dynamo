@@ -45,6 +45,7 @@ pub mod plugin;
 #[doc(hidden)]
 pub mod proto;
 mod protocol;
+mod weight_checksums;
 
 /// The transport types of [`SglangEngineOptions`].
 pub use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};

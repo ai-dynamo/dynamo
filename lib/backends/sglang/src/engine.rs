@@ -20,6 +20,7 @@ use dynamo_backend_common::{
 use dynamo_model_card::local_model::runtime_config::{
     TOKEN_BUDGET_RUNTIME_KEY, TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY, TokenBudget,
 };
+use dynamo_runtime::prelude::DistributedRuntimeProvider;
 use futures::stream::BoxStream;
 use serde_json::Value;
 use tokio::sync::OnceCell;
@@ -787,6 +788,30 @@ impl LLMEngine for SglangEngine {
             .listeners
             .abort(&ctx, self.transport.connect_attempt_timeout)
             .await;
+    }
+
+    async fn on_endpoint_ready(
+        &self,
+        endpoint: dynamo_runtime::component::Endpoint,
+    ) -> Result<(), DynamoError> {
+        let Some(http) = self
+            .state
+            .get()
+            .and_then(|state| state.listeners.listeners.first())
+            .and_then(|listener| listener.native_http.as_ref())
+        else {
+            return Ok(());
+        };
+        let runtime = endpoint.drt();
+        http.register_weight_checksums(
+            runtime.engine_routes(),
+            runtime.primary_token(),
+            self.cancel.clone(),
+            self.lost.clone(),
+        )
+        .map_err(|error| {
+            client::protocol_error(format!("registering SGLang weight checksum route: {error}"))
+        })
     }
 
     async fn cleanup(&self) -> Result<(), DynamoError> {
