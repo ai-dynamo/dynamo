@@ -121,6 +121,9 @@ fn observe_llm_metrics(
     response_collector: &mut ResponseMetricCollector,
     http_queue_guard: &mut Option<HttpQueueGuard>,
 ) {
+    if metrics.replay_scores().is_some() {
+        return;
+    }
     response_collector.observe_current_osl(metrics.output_tokens);
     response_collector.observe_cached_tokens(metrics.cached_tokens);
     response_collector.observe_multimodal_metrics(
@@ -1804,6 +1807,58 @@ mod tests {
                 ttft_samples: histogram("dynamo_frontend_time_to_first_token_seconds").0,
                 itl_samples: histogram("dynamo_frontend_inter_token_latency_seconds").0,
             }
+        }
+
+        #[tokio::test]
+        async fn canceled_kimi_stream_counts_deferred_reasoning_progress() {
+            use dynamo_frontend_protocols::openai::{
+                GuidedToolConstraint,
+                chat_completions::unified_parser::{
+                    apply_stream_with_kimi_native_tool_call_streaming, stream_prefill,
+                },
+            };
+            use dynamo_model_card::parser_family::KIMI_K3_UNIFIED_FAMILY;
+
+            let prefix = concat!(
+                "<|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|>",
+                "<|open|>argument key=\"city\" type=\"string\"<|sep|>Pa",
+            );
+            let opening = chat_chunk(Some(prefix), None, Some(chunk_metrics(10, 10)));
+            let mut thought = chat_chunk(None, None, Some(chunk_metrics(2, 12)));
+            thought.data.as_mut().unwrap().inner.choices[0]
+                .delta
+                .reasoning_content = Some("still thinking".into());
+            let input = futures::stream::iter([opening, thought]).chain(futures::stream::pending());
+            let mut parsed = Box::pin(apply_stream_with_kimi_native_tool_call_streaming(
+                input,
+                None,
+                GuidedToolConstraint::None,
+                stream_prefill(KIMI_K3_UNIFIED_FAMILY, false),
+                KIMI_K3_UNIFIED_FAMILY,
+                true,
+                false,
+            ));
+
+            let metrics = Arc::new(Metrics::new_with_prefix(None));
+            let registry = Registry::new();
+            metrics.register(&registry).unwrap();
+            let mut collector = response_collector(&metrics, MODEL);
+            for _ in 0..2 {
+                let progress = tokio::time::timeout(Duration::from_secs(1), parsed.next())
+                    .await
+                    .expect("expected progress before the call resolves")
+                    .unwrap();
+                let choice = &progress.data.as_ref().unwrap().inner.choices[0];
+                assert!(choice.delta.reasoning_content.is_none());
+                assert!(choice.delta.tool_calls.is_none());
+                process_chat_response_and_observe_metrics(&progress, &mut collector, &mut None);
+            }
+            // Disconnect before the parser can replay the thought or flush at EOF.
+            drop(parsed);
+            drop(collector);
+            let observed = signature(&registry);
+            assert_eq!(observed.output_tokens_total, 12);
+            assert_eq!(observed.osl, (1, 12));
         }
 
         /// Where the non-streaming handler chain rejected the stream, if it did.

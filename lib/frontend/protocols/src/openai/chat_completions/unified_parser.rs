@@ -55,6 +55,7 @@ use dynamo_protocols::types::{
 use futures::{Stream, StreamExt};
 use uuid::Uuid;
 
+use crate::annotations::ReasoningDelivery;
 use crate::openai::GuidedToolConstraint;
 use dynamo_model_card_types::parser_family::{
     BEAM_UNIFIED_FAMILY, DEEPSEEK_V41_UNIFIED_FAMILY, GLM47_UNIFIED_FAMILY, KIMI_K3_UNIFIED_FAMILY,
@@ -4412,7 +4413,7 @@ fn normalized_source_response(
         // Per-frame counts belong to the source. Cumulative length must not
         // move backwards when a completed call was already observed.
         if let Some(metrics) = &mut data.llm_metrics
-            && metrics.replayed_reasoning
+            && metrics.replay_scores().is_some()
         {
             metrics.output_tokens = output_tokens;
         }
@@ -4792,9 +4793,13 @@ where
             let mut deferred_responses = Vec::new();
             let mut source_metadata_deferred = false;
             let mut progress_ids = None;
+            let mut kimi_progress = false;
             let mut defer_source = |state: &mut ChoiceState, record: &mut ChoiceRecord, original: &mut ChatChoiceStream| {
                 let mut choice = std::mem::replace(original, empty_choice(original.index));
                 original.delta.content = choice.delta.content.take();
+                let score_count = |choice: &ChatChoiceStream| choice.logprobs.as_ref()
+                    .and_then(|lp| lp.content.as_ref()).map_or(0, Vec::len);
+                let own = score_count(&choice);
                 state.queue_reasoning(&mut choice.logprobs);
                 let mut data = chat.clone();
                 if source_metadata_deferred {
@@ -4814,9 +4819,15 @@ where
                             data.nvext = None;
                         }
                     }
-                    if let Some(metrics) = &mut data.llm_metrics {
-                        metrics.replayed_reasoning = true;
-                    }
+                    kimi_progress = true;
+                }
+                if !state.pending_kimi_native_tool_calls.is_empty() {
+                    let end = score_count(&choice);
+                    data.inner.usage = None;
+                    data.llm_metrics = Some(crate::annotations::LLMMetricAnnotation {
+                        reasoning_delivery: ReasoningDelivery::Replay { source_scores: end-own..end },
+                        ..Default::default()
+                    });
                 }
                 source_metadata_deferred = true;
                 record.deferred_reasoning_responses.push_back(DeferredReasoningResponse {
@@ -5424,9 +5435,15 @@ where
 
             if source_metadata_deferred {
                 chat.tool_call_completion.clear();
-                chat.inner.usage = None;
                 chat.nvext = progress_ids;
-                chat.llm_metrics = None;
+                if kimi_progress {
+                    if let Some(metrics) = &mut chat.llm_metrics {
+                        metrics.reasoning_delivery = ReasoningDelivery::Deferred;
+                    }
+                } else {
+                    chat.inner.usage = None;
+                    chat.llm_metrics = None;
+                }
                 chat.prompt_logprobs = None;
             }
 
@@ -7639,6 +7656,32 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn kimi_deferred_continuous_usage_follows_generation_order() {
+        let mut inputs = vec![
+            chunk(KIMI_PARIS_PREFIX, false),
+            reasoning_source("first"),
+            chunk(KIMI_PARIS_TAIL, false),
+            chunk("", true),
+        ];
+        for (input, count) in inputs.iter_mut().zip([10, 11, 15, 16]) {
+            input.data.as_mut().unwrap().inner.usage =
+                Some(dynamo_protocols::types::CompletionUsage {
+                    prompt_tokens: 5,
+                    completion_tokens: count,
+                    total_tokens: count + 5,
+                    prompt_tokens_details: None,
+                    completion_tokens_details: None,
+                });
+        }
+        let responses = kimi_buffered_stream(inputs).await;
+        let snapshots: Vec<_> = responses
+            .iter()
+            .filter_map(|r| Some(r.data.as_ref()?.inner.usage.as_ref()?.completion_tokens))
+            .collect();
+        assert_eq!(snapshots, [10, 11, 15, 16]);
+    }
+
+    #[tokio::test]
     async fn kimi_deferred_bare_eof_preserves_cumulative_output_length() {
         let mut inputs = vec![
             chunk(KIMI_PARIS_PREFIX, false),
@@ -7771,11 +7814,10 @@ pub(crate) mod tests {
             .filter_map(|r| {
                 let data = r.data.as_ref()?;
                 let choice = &data.inner.choices[0];
-                (choice.logprobs.is_some() || data.llm_metrics.is_some()).then_some((
-                    r.id.as_deref(),
-                    choice,
-                    data,
-                ))
+                choice
+                    .logprobs
+                    .is_some()
+                    .then_some((r.id.as_deref(), choice, data))
             })
             .collect::<Vec<_>>();
         assert_eq!(scored.len(), 1);
@@ -7785,7 +7827,15 @@ pub(crate) mod tests {
             choice.logprobs.as_ref().unwrap().content.as_ref().unwrap()[0].token,
             "thought"
         );
-        assert_eq!(data.llm_metrics.as_ref().unwrap().chunk_tokens, 7);
+        assert_eq!(data.llm_metrics.as_ref().unwrap().chunk_tokens, 0);
+        let progress = responses
+            .iter()
+            .filter_map(|r| r.data.as_ref()?.llm_metrics.as_ref())
+            .filter(|m| m.chunk_tokens > 0)
+            .collect::<Vec<_>>();
+        assert_eq!(progress.len(), 1);
+        assert_eq!(progress[0].chunk_tokens, 7);
+        assert_eq!(progress[0].reasoning_delivery, ReasoningDelivery::Deferred);
 
         let mut converter = ResponseStreamConverter::new(
             "kimi".into(),

@@ -267,7 +267,12 @@ impl ResponseStreamConverter {
     /// content (buffered parser output, the hidden EOS) takes the class of the
     /// next content chunk, or of the last one when the stream ends, except on a
     /// message-end chunk, whose scores belong to the message that ends.
-    fn queue_choice_logprobs(&mut self, choice: &ChatChoiceStream, end_boundary: bool) {
+    fn queue_choice_logprobs(
+        &mut self,
+        choice: &ChatChoiceStream,
+        end_boundary: bool,
+        replay_scores: Option<std::ops::Range<usize>>,
+    ) {
         if !self.params.logprobs_requested() {
             return;
         }
@@ -294,6 +299,10 @@ impl ResponseStreamConverter {
             .logprobs
             .as_ref()
             .and_then(|lp| lp.content.as_deref())
+            .map(|entries| match replay_scores {
+                Some(range) => entries.get(range).unwrap_or_default(),
+                None => entries,
+            })
             .map(chat_logprobs_to_output_text)
             .unwrap_or_default();
         if has_text {
@@ -765,7 +774,11 @@ impl ResponseStreamConverter {
                 self.close_current_message(events);
                 self.message_phase = phase;
             }
-            self.queue_choice_logprobs(choice, end_boundary);
+            self.queue_choice_logprobs(
+                choice,
+                end_boundary,
+                chunk.llm_metrics.as_ref().and_then(|m| m.replay_scores()),
+            );
 
             if let Some(reasoning) = reasoning {
                 self.append_reasoning_delta(reasoning, events);
