@@ -809,6 +809,12 @@ impl State {
         })
     }
 
+    pub(crate) fn has_any_http_ready_model(&self) -> bool {
+        self.manager()
+            .catalog_snapshot()
+            .has_model_matching(|model| self.model_http_routes_ready(model))
+    }
+
     pub fn start_draining(&self) {
         self.service_observer.start_draining();
     }
@@ -1501,7 +1507,12 @@ impl HttpServiceConfigBuilder {
         system_routes: SystemRoutes,
     ) -> Result<HostedHttpService, anyhow::Error> {
         let config: HttpServiceConfig = self.build_internal()?;
-        let built = Self::build_transport(&config, &frontend, system_routes)?;
+        let built = Self::build_transport(
+            &config,
+            &frontend,
+            system_routes,
+            State::has_any_http_ready_model,
+        )?;
         Ok(HostedHttpService {
             state: built.state,
             router: built.router,
@@ -1513,6 +1524,13 @@ impl HttpServiceConfigBuilder {
     }
 
     pub fn build(self) -> Result<HttpService, anyhow::Error> {
+        self.build_with_model_readiness(State::has_any_http_ready_model)
+    }
+
+    pub(crate) fn build_with_model_readiness(
+        self,
+        model_ready: impl Fn(&State) -> bool + Send + Sync + 'static,
+    ) -> Result<HttpService, anyhow::Error> {
         let config: HttpServiceConfig = self.build_internal()?;
         let core = FrontendCore::new(FrontendCoreConfig {
             metrics_prefix: config.metrics_config.prefix(),
@@ -1526,7 +1544,7 @@ impl HttpServiceConfigBuilder {
         })?;
         let frontend = core.handle().clone();
         let system_routes = frontend.build_system_routes(&config.frontend_route_extensions)?;
-        let mut built = Self::build_transport(&config, &frontend, system_routes)?;
+        let mut built = Self::build_transport(&config, &frontend, system_routes, model_ready)?;
 
         // Admin routes are served on their own listener, so they are documented after the
         // inference port's `/openapi.json` is built: `route_docs()` lists them, that spec does not.
@@ -1595,6 +1613,7 @@ impl HttpServiceConfigBuilder {
         config: &HttpServiceConfig,
         frontend: &FrontendHandle,
         embedded_system: SystemRoutes,
+        model_ready: impl Fn(&State) -> bool + Send + Sync + 'static,
     ) -> Result<BuiltHttpTransport, anyhow::Error> {
         super::image_edits::validate_config()?;
         LazyLock::force(&DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION);
@@ -1656,7 +1675,12 @@ impl HttpServiceConfigBuilder {
 
         // System routes (health, metrics, route extensions, models) — debug-level spans
         let mut system_routes = vec![
-            (embedded_system.docs, embedded_system.router),
+            (embedded_system.docs, {
+                let state = state.clone();
+                embedded_system
+                    .router
+                    .with_state(Arc::new(move || model_ready(&state)))
+            }),
             if anthropic_endpoints_enabled {
                 super::anthropic::anthropic_models_router(
                     state.clone(),
@@ -2821,6 +2845,22 @@ mod tests {
         });
         let client = reqwest::Client::new();
         let base = format!("http://127.0.0.1:{port}");
+        let health_path = crate::frontend_input::health::configured_health_path();
+        let require_model = format!("{health_path}?require_model=true");
+        control
+            .enable_model_endpoint(EndpointType::Chat, false)
+            .unwrap();
+        assert_eq!(
+            get_status(port, &require_model).await,
+            reqwest::StatusCode::SERVICE_UNAVAILABLE
+        );
+        control
+            .enable_model_endpoint(EndpointType::Chat, true)
+            .unwrap();
+        assert_eq!(
+            get_status(port, &require_model).await,
+            reqwest::StatusCode::OK
+        );
         let response = client
             .get(format!("{base}/v1/models/tensor-only/ready"))
             .send()
@@ -3004,19 +3044,36 @@ mod tests {
             let (service, port, handle) =
                 spawn_derived_route_readiness_service(responses, anthropic).await;
             let path = "/v1/models/derived-chat/ready";
+            let health_path = crate::frontend_input::health::configured_health_path();
+            let health = format!("{health_path}?require_model=true");
+            let lifecycle_only = format!("{health_path}?require_model=false");
+
             assert_eq!(get_status(port, path).await, reqwest::StatusCode::OK);
+            assert_eq!(get_status(port, &health).await, reqwest::StatusCode::OK);
+
             service.enable_model_endpoint(endpoint, false).unwrap();
-            assert_eq!(
-                get_status(port, path).await,
-                if configured {
-                    reqwest::StatusCode::SERVICE_UNAVAILABLE
-                } else {
-                    reqwest::StatusCode::OK
-                }
-            );
+            let expected = if configured {
+                reqwest::StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                reqwest::StatusCode::OK
+            };
             assert!(service.model_endpoint_enabled(EndpointType::Chat));
+            assert_eq!(get_status(port, path).await, expected);
+            assert_eq!(get_status(port, &health).await, expected);
+            assert_eq!(
+                get_status(port, &lifecycle_only).await,
+                reqwest::StatusCode::OK
+            );
+
             service.enable_model_endpoint(endpoint, true).unwrap();
             assert_eq!(get_status(port, path).await, reqwest::StatusCode::OK);
+            assert_eq!(get_status(port, &health).await, reqwest::StatusCode::OK);
+
+            service.state().start_draining();
+            assert_eq!(
+                get_status(port, &health).await,
+                reqwest::StatusCode::SERVICE_UNAVAILABLE
+            );
             handle.abort();
         }
     }

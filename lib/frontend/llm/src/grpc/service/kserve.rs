@@ -422,6 +422,7 @@ impl KserveServiceConfigBuilder {
         let drt_metrics = config.runtime.as_ref().map(|drt| {
             dynamo_runtime::metrics::MetricsHierarchy::get_metrics_registry(drt).clone()
         });
+        let readiness_template = config.request_template.clone();
         let http_service = http_service::HttpService::builder()
             .port(config.http_metrics_port)
             .host(config.http_metrics_host.clone())
@@ -436,7 +437,12 @@ impl KserveServiceConfigBuilder {
             .enable_embeddings_endpoints(false)
             .enable_responses_endpoints(false)
             .enable_anthropic_endpoints(false)
-            .build()?;
+            .build_with_model_readiness(move |state| {
+                has_kserve_ready_model(
+                    &state.manager().catalog_snapshot(),
+                    readiness_template.as_ref(),
+                )
+            })?;
 
         // Share the HTTP service's model manager, metrics, and lifecycle observer with gRPC state
         let state = Arc::new(

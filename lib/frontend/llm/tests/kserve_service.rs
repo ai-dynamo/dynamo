@@ -52,6 +52,7 @@ pub mod kserve_test {
     };
     use dynamo_llm::grpc::service::kserve::KserveService;
     use dynamo_llm::grpc::service::kserve::inference as kserve_inference;
+    use dynamo_llm::http::service::health::configured_health_path;
     use dynamo_runtime::{
         CancellationToken,
         pipeline::{
@@ -2139,6 +2140,7 @@ pub mod kserve_test {
         text_input: inference::model_infer_request::InferInputTensor,
     ) {
         let (grpc_listener, grpc_port) = bind_random_port().await;
+        let (http_listener, http_port) = bind_random_port().await;
         let template = with_template.then(|| RequestTemplate {
             model: "mixed".into(),
             temperature: 0.0,
@@ -2149,11 +2151,26 @@ pub mod kserve_test {
             .build()
             .unwrap();
 
-        let _running = RunningService::spawn_with_listener(service.clone(), grpc_listener);
+        let running = RunningService::spawn_with_listener(service.clone(), grpc_listener);
+        service
+            .http_service()
+            .spawn_with_listener(running.token.clone(), http_listener)
+            .await;
+
         let mut client =
             GrpcInferenceServiceClient::connect(format!("http://127.0.0.1:{grpc_port}"))
                 .await
                 .unwrap();
+        let http_client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let health_url = format!(
+            "http://127.0.0.1:{http_port}{}?require_model=true",
+            configured_health_path()
+        );
+        let probe = || async { http_client.get(&health_url).send().await.unwrap().status() };
 
         // Check server liveness
         let server_live_request = tonic::Request::new(ServerLiveRequest {});
@@ -2169,6 +2186,7 @@ pub mod kserve_test {
             !server_ready,
             "Server should not be ready without model registered"
         );
+        assert_eq!(probe().await, reqwest::StatusCode::SERVICE_UNAVAILABLE);
 
         // Check model readiness for unregistered model
         let model_ready_request = tonic::Request::new(ModelReadyRequest {
@@ -2212,6 +2230,7 @@ pub mod kserve_test {
         let server_ready_response = client.server_ready(server_ready_request).await.unwrap();
         let server_ready = server_ready_response.get_ref().ready;
         assert!(server_ready, "Server should be ready with model registered");
+        assert_eq!(probe().await, reqwest::StatusCode::OK);
 
         // Check model readiness for unregistered model
         let model_ready_request = tonic::Request::new(ModelReadyRequest {
@@ -2239,6 +2258,7 @@ pub mod kserve_test {
                 .into_inner()
                 .ready
         );
+        assert_eq!(probe().await, reqwest::StatusCode::SERVICE_UNAVAILABLE);
 
         // Named requests select tensor, while empty-name requests can use the template.
         manager
@@ -2261,6 +2281,15 @@ pub mod kserve_test {
                 .ready,
             with_template,
         );
+        assert_eq!(
+            probe().await,
+            if with_template {
+                reqwest::StatusCode::OK
+            } else {
+                reqwest::StatusCode::SERVICE_UNAVAILABLE
+            },
+        );
+
         if with_template {
             let response = timeout(
                 Duration::from_secs(5),
@@ -2284,5 +2313,6 @@ pub mod kserve_test {
                 .into_inner()
                 .ready
         );
+        assert_eq!(probe().await, reqwest::StatusCode::OK);
     }
 }
