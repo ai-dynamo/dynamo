@@ -3862,18 +3862,25 @@ def _import_sglang_main_without_reconfiguring_logging(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fpm", [True, False], ids=["fpm", "no-fpm"])
+@pytest.mark.parametrize("mode", ["fpm", "no-fpm", "snapshot"])
 async def test_startup_validates_dcp_after_quantization_resolution(
-    monkeypatch, tmp_path, fpm
+    monkeypatch, tmp_path, mode
 ):
-    monkeypatch.delenv(SNAPSHOT_CONTROL_DIR_ENV, raising=False)
+    if mode == "snapshot":
+        monkeypatch.setenv(SNAPSHOT_CONTROL_DIR_ENV, str(tmp_path))
+        monkeypatch.setattr(sglang_args, "configure_snapshot_capture_env", lambda: None)
+    else:
+        monkeypatch.delenv(SNAPSHOT_CONTROL_DIR_ENV, raising=False)
     monkeypatch.delenv("DYN_FORWARDPASS_METRIC_PORT", raising=False)
     monkeypatch.delenv("DYN_FPM_TRACE", raising=False)
+    monkeypatch.delenv("DYN_GMS_USE_V1", raising=False)
     main_mod = _import_sglang_main_without_reconfiguring_logging(monkeypatch)
     monkeypatch.setattr(main_mod, "load_plugins", Mock())
 
     def resolve_once(server_args):
         assert server_args.quantization == "unquant"
+        # Snapshot mode sizes the KV cache with the memory saver already on.
+        assert server_args.enable_memory_saver is (mode == "snapshot")
         override_server_args(server_args, "test.unquant", quantization=None)
 
     def uses_mla(server_args):
@@ -3890,36 +3897,12 @@ async def test_startup_validates_dcp_after_quantization_resolution(
             "--dcp-size=2",
             "--quantization=unquant",
             "--attention-backend=fa3",
-            *(["--enable-forward-pass-metrics"] if fpm else []),
+            *(["--enable-forward-pass-metrics"] if mode == "fpm" else []),
         ]
     )
-    assert config.server_args.enable_forward_pass_metrics is fpm
+    assert config.server_args.enable_forward_pass_metrics is (mode == "fpm")
     with pytest.raises(ValueError, match="decode attention backend 'fa3'"):
         main_mod._resolve_server_args(config)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("gms_loader_pending", [False, True], ids=["no-gms", "gms"])
-async def test_snapshot_without_fpm_checks_dcp_before_engine(
-    monkeypatch, tmp_path, gms_loader_pending
-):
-    monkeypatch.setenv(SNAPSHOT_CONTROL_DIR_ENV, str(tmp_path))
-    monkeypatch.delenv("DYN_FORWARDPASS_METRIC_PORT", raising=False)
-    monkeypatch.delenv("DYN_FPM_TRACE", raising=False)
-    main_mod = _import_sglang_main_without_reconfiguring_logging(monkeypatch)
-    monkeypatch.setattr(main_mod, "load_plugins", Mock())
-    resolve_once = Mock()
-    monkeypatch.setattr(sglang_args.ServerArgs, "resolve_once", resolve_once)
-    monkeypatch.setattr(sglang_args, "sglang_uses_mla_backend", lambda _: False)
-    config = await parse_args(
-        ["--model", str(tmp_path), "--tp-size=2", "--dcp-size=2"]
-        + ["--attention-backend=fa3"]
-    )
-
-    with pytest.raises(ValueError, match="decode attention backend 'fa3'"):
-        main_mod._resolve_server_args(config, gms_loader_pending=gms_loader_pending)
-    # Without GMS, the snapshot engine resolves after enabling the memory saver.
-    assert resolve_once.called is gms_loader_pending
 
 
 @pytest.mark.timeout(5)

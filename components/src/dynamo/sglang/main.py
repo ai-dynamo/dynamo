@@ -11,7 +11,7 @@ from sglang.srt.plugins import load_plugins
 
 from dynamo.common.config_dump import dump_config
 from dynamo.common.constants import DisaggregationMode
-from dynamo.common.snapshot.lifecycle import elect_and_wake, is_snapshot_enabled
+from dynamo.common.snapshot.lifecycle import elect_and_wake
 from dynamo.common.snapshot.restore_context import (
     parse_snapshot_restore_runtime_config,
     refresh_snapshot_restore_config,
@@ -53,7 +53,7 @@ configure_dynamo_logging()
 logger = logging.getLogger(__name__)
 
 
-def _resolve_server_args(config: Config, *, gms_loader_pending: bool = False) -> None:
+def _resolve_server_args(config: Config) -> None:
     """Load plugins, resolve SGLang's arguments, and check the resolved values.
 
     Call after GMS enables the memory saver and before it declares its loader:
@@ -61,15 +61,6 @@ def _resolve_server_args(config: Config, *, gms_loader_pending: bool = False) ->
     from the model URI.
     """
     server_args = config.server_args
-    # Snapshot without GMS enables the memory saver only at engine build, so
-    # resolving now would mis-size the KV cache; check DCP on CLI values.
-    if (
-        is_snapshot_enabled()
-        and not server_args.enable_forward_pass_metrics
-        and not gms_loader_pending
-    ):
-        config.validate_dcp_attention_backend(server_args)
-        return
 
     # Only the image and video worker stubs lack resolve_once().
     if hasattr(server_args, "resolve_once"):
@@ -132,7 +123,7 @@ async def worker(argv: list[str] | None = None):
         # Enable memory saver before sizing, but select the loader after URI inference.
         gms_loader = setup_gms(config.server_args)
 
-    _resolve_server_args(config, gms_loader_pending=gms_loader is not None)
+    _resolve_server_args(config)
     if gms_loader is not None:
         override_server_args(config.server_args, "dynamo.gms", load_format=gms_loader)
 
