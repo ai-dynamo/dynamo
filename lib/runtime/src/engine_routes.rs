@@ -72,6 +72,20 @@ impl EngineRouteRegistry {
     /// Register a legacy callback, preserving reserved bearer-protected paths.
     pub fn try_register(&self, route: &str, callback: EngineRouteCallback) -> anyhow::Result<()> {
         let mut routes = self.routes.write();
+        Self::ensure_unprotected_route(&routes, route)?;
+        if routes
+            .insert(route.to_owned(), Handler::Legacy(callback))
+            .is_some()
+        {
+            tracing::warn!(route, "Overwriting already-registered engine route");
+        }
+        Ok(())
+    }
+
+    fn ensure_unprotected_route(
+        routes: &HashMap<String, Handler>,
+        route: &str,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(
             !routes.iter().any(|(name, handler)| {
                 matches!(handler, Handler::Http(handler) if handler.bearer_token.is_some())
@@ -82,12 +96,6 @@ impl EngineRouteRegistry {
             }),
             "engine route overlaps a bearer-protected route; unregister the protected route first"
         );
-        if routes
-            .insert(route.to_owned(), Handler::Legacy(callback))
-            .is_some()
-        {
-            tracing::warn!(route, "Overwriting already-registered engine route");
-        }
         Ok(())
     }
 
@@ -151,6 +159,7 @@ impl EngineRouteRegistry {
             "handler name must contain nonempty URL segments"
         );
         let mut routes = self.routes.write();
+        Self::ensure_unprotected_route(&routes, &name)?;
         let prefix = format!("{name}/");
         anyhow::ensure!(
             !routes
@@ -485,6 +494,36 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn protected_engine_route_reserves_http_child_paths() {
+        let registry = EngineRouteRegistry::new();
+        let handler: EngineHttpCallback = Arc::new(|_| {
+            Box::pin(async {
+                Ok(EngineHttpResponse {
+                    status: 200,
+                    body: Value::Null,
+                })
+            })
+        });
+        registry
+            .register_http_with_bearer_token("control".into(), "operator-token", handler.clone())
+            .unwrap();
+
+        assert!(
+            registry
+                .register_http("control/status".into(), handler.clone())
+                .is_err()
+        );
+        registry
+            .register_http("controller/status".into(), handler.clone())
+            .unwrap();
+
+        registry.unregister_http("control");
+        registry
+            .register_http("control/status".into(), handler)
+            .unwrap();
     }
 
     #[tokio::test]
