@@ -136,6 +136,46 @@ def test_get_frames_as_tensor_returns_exactly_the_requested_frames(decoder) -> N
     assert [int(out[i, 0, 0, 0]) for i in range(len(indices))] == indices
 
 
+@pytest.mark.parametrize(
+    "failure", [None, ImportError(), MemoryError(), ValueError(), "short"]
+)
+def test_frame_resource_error_retries_same_indices(decoder, monkeypatch, failure):
+    hardware_error = OSError(errno.ENOMEM, "NVDEC")
+    monkeypatch.setattr(mod, "_frame_to_rgb_hwc", MagicMock(side_effect=hardware_error))
+    monkeypatch.setattr(mod, "SGLANG_VIDEO_DECODER_AVAILABLE", True)
+    wrapper = MagicMock()
+    monkeypatch.setattr(mod, "VideoDecoderWrapper", wrapper)
+    software = wrapper.return_value.__enter__.return_value
+    frames = torch.zeros((2, _HEIGHT, _WIDTH, 3), dtype=torch.uint8)
+    software.get_frames_as_tensor.return_value = frames
+    if failure == "short":
+        software.get_frames_as_tensor.return_value = frames[:1]
+    else:
+        software.get_frames_as_tensor.side_effect = failure
+
+    if failure is None:
+        assert decoder.get_frames_as_tensor([1, 17]) is frames
+    else:
+        expected = failure if isinstance(failure, MemoryError) else hardware_error
+        with pytest.raises(type(expected)) as raised:
+            decoder.get_frames_as_tensor([1, 17])
+        assert raised.value is expected
+    wrapper.assert_called_once_with(b"fake-mp4-bytes")
+    software.get_frames_as_tensor.assert_called_once_with([1, 17])
+    wrapper.return_value.__exit__.assert_called_once()
+
+
+def test_frame_io_error_does_not_retry(decoder, monkeypatch):
+    error = OSError(errno.EIO, "I/O failed")
+    monkeypatch.setattr(mod, "_frame_to_rgb_hwc", MagicMock(side_effect=error))
+    wrapper = MagicMock()
+    monkeypatch.setattr(mod, "VideoDecoderWrapper", wrapper)
+    with pytest.raises(OSError) as raised:
+        decoder.get_frames_as_tensor([1])
+    assert raised.value is error
+    wrapper.assert_not_called()
+
+
 def test_get_frames_as_tensor_rejects_empty_indices(decoder) -> None:
     with pytest.raises(ValueError):
         decoder.get_frames_as_tensor([])

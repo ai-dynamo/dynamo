@@ -32,6 +32,7 @@ from dynamo.common.memory.multimodal_embedding_cache_manager import (
     MultimodalEmbeddingCacheManager,
 )
 from dynamo.common.multimodal import TransferRequest
+from dynamo.sglang._compat import get_mm_encoder_bindings
 from dynamo.sglang.request_handlers.multimodal.encode_worker_handler import (
     Modality,
     MultimodalEncodeWorkerHandler,
@@ -868,12 +869,22 @@ async def test_policy_rejection_is_not_swallowed_into_url_passthrough(
 
 
 @pytest.mark.parametrize("error", [MemoryError(), OSError(errno.EMFILE, "fd limit")])
-def test_software_decoder_probe_preserves_resource_error(monkeypatch, error):
-    probe = Mock(side_effect=[ImportError(), error])
+@pytest.mark.parametrize("first", [True, False])
+def test_software_decoder_probe_preserves_resource_error(monkeypatch, error, first):
+    failures = [error, ImportError()] if first else [ImportError(), error]
+    probe = Mock(side_effect=failures)
     monkeypatch.setattr(importlib, "import_module", probe)
     with pytest.raises(type(error)) as raised:
         _software_video_decoder_imports()
     assert raised.value is error
+
+
+@pytest.mark.parametrize("error", [MemoryError(), OSError(errno.EMFILE, "fd limit")])
+def test_software_decoder_probe_tries_decord_after_resource_error(monkeypatch, error):
+    probe = Mock(side_effect=[error, object()])
+    monkeypatch.setattr(importlib, "import_module", probe)
+    assert _software_video_decoder_imports()
+    probe.assert_called_with("decord")
 
 
 def test_modality_import_preserves_resource_error(monkeypatch):
@@ -909,9 +920,6 @@ def software_loader(nvdec_handler, monkeypatch):
     original = Mock(spec=lambda video: None)
     module = SimpleNamespace(__name__="encoder", load_video=original)
     module.preprocess_video = module.preprocess = AsyncMock(spec=lambda video: None)
-    monkeypatch.setattr(
-        f"{_HANDLER_MOD}.get_encoder_preprocessor_modules", lambda: (module,)
-    )
     monkeypatch.setattr(f"{_HANDLER_MOD}.SGLANG_VIDEO_DECODER_AVAILABLE", True)
     monkeypatch.setattr(
         f"{_HANDLER_MOD}.VideoDecoderWrapper", SimpleNamespace, raising=False
@@ -920,8 +928,8 @@ def software_loader(nvdec_handler, monkeypatch):
         isolated.setattr(importlib, "import_module", Mock(side_effect=ImportError))
         # The wrapper loaded at startup must still work if re-import fails.
         isolated.setitem(sys.modules, "sglang.srt.utils.video_decoder", None)
-        _install_load_video_passthrough()
-        _install_nvdec_video_metadata_shim()
+        _install_load_video_passthrough(module)
+        _install_nvdec_video_metadata_shim(module)
     nvdec_handler.encoder.encode_mock.side_effect = lambda items, _: [
         module.load_video(item) for item in items
     ]
@@ -1251,25 +1259,37 @@ async def test_video_routes_through_nvdec_with_cache_disabled(
     )
 
 
-@pytest.mark.parametrize(
-    "target",
-    [
-        "sglang.srt.disaggregation.encoder.preprocessor",
-        "sglang.srt.multimodal.processors.base_processor",
-    ],
-)
+@pytest.mark.parametrize("legacy", [False, True])
+def test_video_bindings_follow_encoder_layout(monkeypatch, legacy):
+    root = "sglang.srt.disaggregation."
+    server = SimpleNamespace(MMEncoder=object)
+    monkeypatch.setitem(
+        sys.modules, root + "encoder.server", None if legacy else server
+    )
+    binding = server if legacy else SimpleNamespace()
+    probe = Mock(side_effect=[binding, OSError(errno.EMFILE, "inactive layout")])
+    monkeypatch.setattr(importlib, "import_module", probe)
+
+    assert get_mm_encoder_bindings() == (object, binding)
+    probe.assert_called_once_with(
+        root + ("encode_server" if legacy else "encoder.preprocessor")
+    )
+
+
+@pytest.mark.parametrize("target", ["encoder", "processor"])
 def test_video_passthrough_import_preserves_resource_error(monkeypatch, target):
     error = OSError(errno.ENFILE, "file table full")
-
-    def probe(name):
-        if name == target:
-            raise error
-        raise ImportError(name)
-
-    monkeypatch.setattr(f"{_HANDLER_MOD}.SGLANG_VIDEO_DECODER_AVAILABLE", True)
-    monkeypatch.setattr(importlib, "import_module", probe)
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.disaggregation.encoder.server",
+        SimpleNamespace(MMEncoder=object),
+    )
+    monkeypatch.setattr(importlib, "import_module", Mock(side_effect=error))
     with pytest.raises(OSError) as raised:
-        _install_load_video_passthrough()
+        if target == "encoder":
+            get_mm_encoder_bindings()
+        else:
+            _install_load_video_passthrough(SimpleNamespace(__name__="encoder"))
     assert raised.value is error
 
 
@@ -1293,7 +1313,7 @@ def test_load_video_passthrough_patches_the_encoder_binding() -> None:
         )
     from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
-    _install_load_video_passthrough()
+    _install_load_video_passthrough(encoder_preprocessor)
     patched = encoder_preprocessor.load_video
     assert getattr(patched, "_dynamo_nvdec_passthrough", False), (
         "encoder preprocessor load_video is unpatched; NVDEC decoders will be "
@@ -1313,5 +1333,5 @@ def test_load_video_passthrough_patches_the_encoder_binding() -> None:
     with pytest.raises(Exception):
         patched(object())
 
-    _install_load_video_passthrough()  # idempotent
+    _install_load_video_passthrough(encoder_preprocessor)  # idempotent
     assert encoder_preprocessor.load_video is patched

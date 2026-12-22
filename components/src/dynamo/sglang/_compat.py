@@ -38,7 +38,7 @@ from sglang.srt.disaggregation.kv_events import BlockStored
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_platform as sglang_get_platform
 
-from dynamo.common.resource_errors import is_host_resource_error
+from dynamo.common.resource_errors import raise_video_resource_error
 from dynamo.llm.exceptions import InvalidArgument
 
 try:
@@ -299,59 +299,20 @@ def add_sglang_cli_compat(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def get_mm_encoder_class() -> type[Any]:
-    """Load MMEncoder from the supported SGLang package layout.
-
-    Keep this import deferred because the encoder module imports compiled CUDA
-    operators and this compatibility module is also collected on CPU-only CI
-    hosts.
-    """
+def get_mm_encoder_bindings() -> tuple[type[Any], ModuleType]:
+    """Load MMEncoder and its video bindings together, deferring CUDA imports."""
     try:
         from sglang.srt.disaggregation.encoder.server import MMEncoder
     except ImportError:
         # Fallback for XPU SGLang 0.5.11.
         # Remove when the XPU pin is upgraded to 0.5.19+.
-        from sglang.srt.disaggregation.encode_server import MMEncoder
+        legacy = importlib.import_module("sglang.srt.disaggregation.encode_server")
+        return legacy.MMEncoder, legacy
 
-    return MMEncoder
-
-
-def get_encoder_preprocessor_modules() -> tuple[ModuleType, ...]:
-    """Return importable encoder modules that bind video preprocessing APIs."""
-    modules: list[ModuleType] = []
-    for module_path in (
-        "sglang.srt.disaggregation.encoder.preprocessor",
-        # Fallback for XPU SGLang 0.5.11.
-        # Remove when the XPU pin is upgraded to 0.5.19+.
-        "sglang.srt.disaggregation.encode_server",
-    ):
-        try:
-            modules.append(importlib.import_module(module_path))
-        except (ImportError, OSError) as exc:
-            if is_host_resource_error(exc):
-                raise
-    return tuple(modules)
-
-
-def raise_video_resource_error(
-    exc: Exception, nvdec_error: Exception | None = None
-) -> None:
-    """Prefer a wrapped software resource failure to this clip's NVDEC failure."""
-    # SGLang wraps decode failures as bad input. Bound the walk in case of cycles.
-    cause: BaseException | None = exc
-    for _ in range(8):
-        if cause is None:
-            break
-        if is_host_resource_error(cause):
-            if cause is exc:
-                return
-            raise cause from None
-        if cause.__cause__ is not None or cause.__suppress_context__:
-            cause = cause.__cause__
-        else:
-            cause = cause.__context__
-    if nvdec_error is not None:
-        raise nvdec_error from exc
+    preprocessor = importlib.import_module(
+        "sglang.srt.disaggregation.encoder.preprocessor"
+    )
+    return MMEncoder, preprocessor
 
 
 async def mm_encode(
@@ -898,8 +859,7 @@ __all__ = [
     "cache_salt_kwargs",
     "diffusers_text_encoder_precision_kwargs",
     "filter_supported_async_generate_kwargs",
-    "get_encoder_preprocessor_modules",
-    "get_mm_encoder_class",
+    "get_mm_encoder_bindings",
     "get_sglang_model_config",
     "get_tokenizer_worker_class",
     "import_qwen_vl_media_module",

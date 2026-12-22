@@ -51,7 +51,10 @@ from dynamo.common.multimodal.nvdec_decoder import (
     _gpu_id,
     _source_fps,
 )
-from dynamo.common.resource_errors import is_host_resource_error
+from dynamo.common.resource_errors import (
+    is_host_resource_error,
+    raise_video_resource_error,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -161,10 +164,31 @@ class NvdecVideoDecoder(VideoDecoderWrapper):  # type: ignore[misc,valid-type]
         decord branch and keeps the tensor off the GPU, which also avoids the
         ``pin_memory()`` failure that a CUDA-resident tensor would raise.
         """
-        import torch
-
         if not indices:
             raise ValueError("get_frames_as_tensor requires at least one index")
+        try:
+            return self._nvdec_frames(indices)
+        except (MemoryError, OSError) as exc:
+            if not SGLANG_VIDEO_DECODER_AVAILABLE or not is_host_resource_error(exc):
+                raise
+            nvdec_error = exc
+
+        # NVDEC reads lazily. Retry only the frames SGLang selected for this clip.
+        try:
+            with VideoDecoderWrapper(self._source_bytes) as software:
+                frames = software.get_frames_as_tensor(indices)
+                if frames.shape[0] != len(indices):
+                    raise ValueError(
+                        "Software decoder returned an incomplete frame batch"
+                    )
+                return frames
+        except Exception as exc:
+            raise_video_resource_error(exc, nvdec_error)
+            raise
+
+    def _nvdec_frames(self, indices: list):
+        import torch
+
         frames = [_frame_to_rgb_hwc(self._decoder[int(i)]) for i in indices]
         arr = np.ascontiguousarray(np.stack(frames)).astype(np.uint8, copy=False)
         if arr.ndim != 4 or arr.shape[-1] != 3:
