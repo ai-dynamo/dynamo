@@ -2153,7 +2153,7 @@ func volumeMountOriginsMatchNative(origin []VolumeMount, native []corev1.VolumeM
 		return false
 	}
 	for i := range origin {
-		if origin[i].Name != native[i].Name || origin[i].MountPoint != native[i].MountPath {
+		if origin[i].Name != native[i].Name || origin[i].MountPoint != native[i].MountPath || origin[i].SubPath != native[i].SubPath {
 			return false
 		}
 	}

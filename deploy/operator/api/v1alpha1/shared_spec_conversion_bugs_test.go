@@ -1190,3 +1190,76 @@ func TestDGD_IntermediateSpokeDeletesFrontendSidecarContainerDropsHubReference(t
 		}
 	}
 }
+
+func TestBugDGD_SubPathChangeInBetaVolumeMountDoesNotRestoreStaleAlphaMount(t *testing.T) {
+	t.Log("Build a v1alpha1 deployment with a volume mount that has a specific subPath")
+	alpha := &DynamoGraphDeployment{
+		Name: "subpath-mount", Namespace: "ns",
+		Spec: DynamoGraphDeploymentSpec{
+			Services: map[string]*DynamoComponentDeploymentSharedSpec{
+				"worker": {
+					ComponentType: "worker",
+					ExtraPodSpec: &ExtraPodSpec{
+						MainContainer: &corev1.Container{
+							VolumeMounts: []corev1.VolumeMount{
+								{Name: "config", MountPath: "/config", SubPath: "v1"},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	t.Log("Convert to v1beta1")
+	hub := &v1beta1.DynamoGraphDeployment{}
+	if err := alpha.ConvertTo(hub); err != nil {
+		t.Fatalf("ConvertTo: %v", err)
+	}
+
+	t.Log("Edit the v1beta1 volume mount to change only the subPath")
+	main, ok := findContainerByName(hub.Spec.Components[0].PodTemplate.Spec.Containers, mainContainerName)
+	if !ok {
+		t.Fatalf("expected main container in hub podTemplate")
+	}
+	main.VolumeMounts[0].SubPath = "v2"
+	hub.Spec.Components[0].PodTemplate.Spec.Containers[0].VolumeMounts = main.VolumeMounts
+
+	t.Log("Convert back to v1alpha1 - the old subPath mount should NOT be restored")
+	alphaAgain := &DynamoGraphDeployment{}
+	if err := alphaAgain.ConvertFrom(hub); err != nil {
+		t.Fatalf("ConvertFrom: %v", err)
+	}
+
+	got := alphaAgain.Spec.Services["worker"]
+	if got == nil {
+		t.Fatalf("expected worker service, got nil")
+	}
+
+	t.Log("Verify the subPath was updated correctly and no duplicate mount was created")
+	wantMounts := []VolumeMount{{Name: "config", MountPoint: "/config", SubPath: "v2"}}
+	if diff := cmp.Diff(wantMounts, got.VolumeMounts); diff != "" {
+		t.Fatalf("volume mounts with subPath mismatch after round-trip (-want +got):\n%s", diff)
+	}
+
+	t.Log("Convert to v1beta1 again to verify no duplicate mounts accumulate")
+	hubAgain := &v1beta1.DynamoGraphDeployment{}
+	if err := alphaAgain.ConvertTo(hubAgain); err != nil {
+		t.Fatalf("second ConvertTo: %v", err)
+	}
+
+	mainAgain, ok := findContainerByName(hubAgain.Spec.Components[0].PodTemplate.Spec.Containers, mainContainerName)
+	if !ok {
+		t.Fatalf("expected main container in second hub podTemplate")
+	}
+
+	t.Log("Verify no duplicate mount paths exist")
+	mountPaths := make(map[string]bool)
+	for _, mount := range mainAgain.VolumeMounts {
+		key := mount.MountPath + ":" + mount.SubPath
+		if mountPaths[key] {
+			t.Fatalf("duplicate mount path found: %s", key)
+		}
+		mountPaths[key] = true
+	}
+}
