@@ -416,6 +416,7 @@ pub struct WorkerPatchRequest {
     pub max_num_batched_tokens: Option<u64>,
     pub total_kv_blocks: Option<u64>,
     pub max_num_seqs: Option<u64>,
+    pub cache_owner_capacity_blocks: Option<u64>,
     pub stable_routing_id: Option<String>,
     #[serde(alias = "is_eagle")]
     pub lookahead_tokens: Option<u32>,
@@ -475,6 +476,9 @@ impl WorkerCatalogRecord {
         }
         if patch.max_num_seqs.is_some() {
             self.max_num_seqs = patch.max_num_seqs;
+        }
+        if patch.cache_owner_capacity_blocks.is_some() {
+            self.cache_owner_capacity_blocks = patch.cache_owner_capacity_blocks;
         }
         if patch.stable_routing_id.is_some() {
             self.stable_routing_id = patch.stable_routing_id;
