@@ -341,7 +341,8 @@ impl NativeHttp {
     /// Checks the engine's `--language-only` against the sidecar's `--route-to-encoder`. An
     /// engine takes an encoder handoff only when it is language-only, and a language-only engine
     /// is served no other way: SGLang's Rust server (through v1.0.0) never calls its encoder
-    /// (sgl-project/sglang#48705). Warns and continues if `/server_info` is unreadable.
+    /// (sgl-project/sglang#48705). If `/server_info` is unreadable, refuses with
+    /// `--route-to-encoder` and otherwise warns and continues.
     pub(crate) async fn check_language_only(
         &self,
         route_to_encoder: bool,
@@ -358,14 +359,23 @@ impl NativeHttp {
                 .json::<Value>()
                 .await
         };
-        let info = match tokio::time::timeout_at(deadline, info).await {
-            Ok(Ok(info)) => info,
-            Ok(Err(error)) => {
-                tracing::warn!(%endpoint, %error, "could not read SGLang /server_info; not checking for --language-only");
-                return Ok(());
+        let probe = match tokio::time::timeout_at(deadline, info).await {
+            Ok(Ok(info)) => Ok(info),
+            Ok(Err(error)) => Err(format!("could not read SGLang {endpoint}: {error}")),
+            Err(_) => Err(format!("SGLang {endpoint} probe timed out")),
+        };
+        let info = match probe {
+            Ok(info) => info,
+            // An engine without the encoder handoff would answer every media
+            // request with a 400 that blames the client.
+            Err(failure) if route_to_encoder => {
+                return Err(client::invalid_argument(format!(
+                    "--route-to-encoder requires checking that the SGLang engine runs with \
+                     --language-only: {failure}"
+                )));
             }
-            Err(_) => {
-                tracing::warn!(%endpoint, "SGLang /server_info probe timed out; not checking for --language-only");
+            Err(failure) => {
+                tracing::warn!(%failure, "not checking SGLang for --language-only");
                 return Ok(());
             }
         };
@@ -1096,14 +1106,41 @@ mod tests {
 
     #[tokio::test]
     async fn startup_checks_language_only_against_route_to_encoder() {
-        for (language_only, route_to_encoder, refusal) in [
-            (false, false, None),
-            (true, true, None),
-            (true, false, Some("was started with --language-only")),
-            (false, true, Some("--route-to-encoder requires")),
+        let info = |language_only: bool| json!({"language_only": language_only}).to_string();
+        let unreadable = "not json".to_string();
+        for (body, status, route_to_encoder, refusal) in [
+            (info(false), "200 OK", false, None),
+            (info(true), "200 OK", true, None),
+            (
+                info(true),
+                "200 OK",
+                false,
+                Some("was started with --language-only"),
+            ),
+            (
+                info(false),
+                "200 OK",
+                true,
+                Some("--route-to-encoder requires"),
+            ),
+            // An unreadable /server_info skips the check only without
+            // --route-to-encoder, which needs it.
+            (unreadable.clone(), "200 OK", false, None),
+            (info(true), "500 Internal Server Error", false, None),
+            (
+                unreadable,
+                "200 OK",
+                true,
+                Some("--route-to-encoder requires checking"),
+            ),
+            (
+                info(true),
+                "500 Internal Server Error",
+                true,
+                Some("--route-to-encoder requires checking"),
+            ),
         ] {
-            let body = json!({"language_only": language_only}).to_string();
-            let (port, server) = serve_once(body, "200 OK").await;
+            let (port, server) = serve_once(body, status).await;
             let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
             let result = native_http(port)
                 .check_language_only(route_to_encoder, deadline)
@@ -1119,6 +1156,22 @@ mod tests {
                 ErrorType::Backend(BackendError::InvalidArgument)
             );
             assert!(error.to_string().contains(refusal), "{error}");
+        }
+
+        // A /server_info that never answers times out the same way.
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = silent.local_addr().unwrap().port();
+        for route_to_encoder in [false, true] {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+            let result = native_http(port)
+                .check_language_only(route_to_encoder, deadline)
+                .await;
+            if route_to_encoder {
+                let error = result.unwrap_err();
+                assert!(error.to_string().contains("timed out"), "{error}");
+            } else {
+                result.unwrap();
+            }
         }
     }
 

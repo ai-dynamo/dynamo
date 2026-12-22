@@ -443,7 +443,10 @@ impl ErrorReason {
             | "backend.cannot_connect"
             | "backend.disconnected"
             | "backend.engine_shutdown"
-            | "backend.stream_incomplete" => Some(ErrorClass::Unavailable),
+            | "backend.stream_incomplete"
+            // A language worker that takes media only through an encoder
+            // received none: a healthy worker refusing one request.
+            | "backend.encoder_result_missing" => Some(ErrorClass::Unavailable),
             "transport.connection_timeout"
             | "backend.response_timeout"
             | "backend.connection_timeout"

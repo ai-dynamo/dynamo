@@ -52,10 +52,32 @@ fn is_worker_overloaded(err: &(dyn std::error::Error + 'static)) -> bool {
     worker_overload(err).is_some()
 }
 
+/// The stable reason of a language worker refusing a multimodal request that
+/// reached it without its encoder's result. The worker is healthy; only this
+/// request lacks the handoff.
+const ENCODER_RESULT_MISSING_REASON: &str = "backend.encoder_result_missing";
+
+/// Whether a request-scoped refusal from a healthy worker appears anywhere in
+/// an error chain. Like an overload, it arrives as the cause of a pre-stream
+/// `CannotConnect`.
+fn is_request_scoped_refusal(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(err);
+    while let Some(error) = current {
+        if let Some(error) = error.downcast_ref::<DynamoError>()
+            && error.reason().as_str() == ENCODER_RESULT_MISSING_REASON
+        {
+            return true;
+        }
+        current = error.source();
+    }
+    false
+}
+
 /// Check if an error chain indicates the worker should be reported as down.
 ///
-/// Never for a chain that carries a worker's overload, whatever wraps it: see
-/// [`is_worker_overloaded`].
+/// Never for a chain that carries a worker's overload or a request-scoped
+/// refusal, whatever wraps it: see [`is_worker_overloaded`] and
+/// [`is_request_scoped_refusal`].
 pub(super) fn is_inhibited(err: &(dyn std::error::Error + 'static)) -> bool {
     const INHIBITED: &[ErrorType] = &[
         ErrorType::CannotConnect,
@@ -75,6 +97,7 @@ pub(super) fn is_inhibited(err: &(dyn std::error::Error + 'static)) -> bool {
     // A `Conflict` is a worker refusing a request id it is still serving.
     // `PayloadTooLarge` is a size limit the worker enforced on this request.
     !is_worker_overloaded(err)
+        && !is_request_scoped_refusal(err)
         && match_error_chain(
             err,
             INHIBITED,
@@ -700,5 +723,16 @@ mod tests {
                 "unexpected route classification for {error_type:?}: {error}"
             );
         }
+
+        // A language worker refusing a request that lacks its encoder result
+        // is healthy, while the same class without that reason stays a fault
+        // (the `Unavailable` row above).
+        let refusal = DynamoError::builder()
+            .class(ErrorType::Unavailable)
+            .reason(crate::error::ErrorReason::new("backend.encoder_result_missing").unwrap())
+            .message("multimodal request requires a successful Dynamo encoder_result")
+            .build();
+        let error = pre_stream_failure_error(StreamPrologueError::new("Generate Error", refusal));
+        assert!(!is_inhibited(&error), "{error}");
     }
 }
