@@ -182,7 +182,7 @@ func evaluateGroveComponents(
 		var checkErr error
 		resourceName := GroveComponentResourceName(pcsName, componentName)
 		if component.UsesPCSG() {
-			componentReadiness, checkErr = observePCSGReadiness(ctx, reader, resourceName, dgd.Namespace, logger)
+			componentReadiness, checkErr = observePCSGReadiness(ctx, reader, resourceName, dgd.Namespace, component.Replicas, logger)
 		} else {
 			componentReadiness, checkErr = observePodCliqueReadiness(ctx, reader, resourceName, dgd.Namespace, component.Replicas, logger)
 		}
@@ -588,11 +588,11 @@ func podCliqueReadiness(podClique *grovev1alpha1.PodClique, logger logr.Logger) 
 // configuration has been fully applied. This is the PodCliqueScalingGroup equivalent of IsDeploymentReady
 // for standard Kubernetes Deployments.
 func CheckPCSGReady(ctx context.Context, reader client.Reader, resourceName, namespace string, logger logr.Logger) (bool, string, v1beta1.ComponentReplicaStatus, string, error) {
-	componentReadiness, err := observePCSGReadiness(ctx, reader, resourceName, namespace, logger)
+	componentReadiness, err := observePCSGReadiness(ctx, reader, resourceName, namespace, nil, logger)
 	return componentReadiness.ready, componentReadiness.reason, componentReadiness.status, componentReadiness.classification, err
 }
 
-func observePCSGReadiness(ctx context.Context, reader client.Reader, resourceName, namespace string, logger logr.Logger) (groveComponentReadiness, error) {
+func observePCSGReadiness(ctx context.Context, reader client.Reader, resourceName, namespace string, expectedReplicas *int32, logger logr.Logger) (groveComponentReadiness, error) {
 	pcsg := &grovev1alpha1.PodCliqueScalingGroup{}
 	err := reader.Get(ctx, types.NamespacedName{Name: resourceName, Namespace: namespace}, pcsg)
 	if err != nil {
@@ -664,6 +664,13 @@ func observePCSGReadiness(ctx context.Context, reader client.Reader, resourceNam
 	}
 
 	componentReadiness.status.ScheduledReplicas = &scheduledReplicas
+
+	// The cache must observe the requested scale before readiness or namespace cutover.
+	if expectedReplicas != nil && desiredReplicas != *expectedReplicas {
+		componentReadiness.revision.desiredReplicas = *expectedReplicas
+		componentReadiness.revision.generationObserved = false
+		return componentReadiness.withResult(false, fmt.Sprintf("desired replicas=%d, PodCliqueScalingGroup spec replicas=%d", *expectedReplicas, desiredReplicas), v1beta1.DGDReadyReasonUpdating), nil
+	}
 
 	if desiredReplicas == 0 {
 		// No replicas desired, so it's ready.
