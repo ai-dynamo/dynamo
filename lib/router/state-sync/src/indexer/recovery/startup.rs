@@ -309,6 +309,20 @@ impl Attempt {
             self.gate.0.changed.notify_one();
         }
     }
+
+    pub fn invalidate(&self) {
+        let mut state = self.gate.0.state.lock();
+        if state
+            .attempts
+            .get(&self.worker)
+            .is_some_and(|(_, id, _)| *id == self.id)
+        {
+            state.completed -= state.counted(&self.worker);
+            state.attempts.remove(&self.worker);
+            drop(state);
+            self.gate.0.changed.notify_one();
+        }
+    }
 }
 
 #[cfg(test)]

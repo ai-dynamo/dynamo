@@ -345,7 +345,14 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
             return;
         }
 
+        let deactivated_attempt = slot
+            .active
+            .as_ref()
+            .and_then(|binding| binding.startup_attempt.clone());
         let deactivated = self.deactivate_locked(key, &mut slot).await;
+        if let Some(attempt) = deactivated_attempt {
+            attempt.invalidate();
+        }
         let reset_source = slot.pending_reset.take().or(deactivated);
         if let Some(source_id) = reset_source
             && let Err(error) = self.reset_rank_or_fence(key, &source_id, &mut slot).await
@@ -656,6 +663,9 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
         }
 
         self.deactivate_locked(key, &mut slot).await;
+        if let Some(attempt) = &binding.startup_attempt {
+            attempt.invalidate();
+        }
         if let Err(error) = self
             .reset_rank_for_reason_or_fence(
                 key,
@@ -2096,6 +2106,90 @@ mod tests {
                 TargetCall::Admit(100, 3),
             ]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transport_fence_invalidates_startup_attempt_until_reactivated_recovery_finishes() {
+        let serving = EndpointId::from("test.router.generate");
+        let kv_endpoint = EndpointId::from("test.router.kv");
+        let source = source(&kv_endpoint, 100);
+        let worker = source.worker;
+        let view = membership_view(
+            &serving,
+            &kv_endpoint,
+            [(worker, KvSourceStatus::ActiveRecoverable(source.clone()))],
+        );
+        let (_tx, rx) = watch::channel(view);
+        let gate = StartupRecovery::default();
+        let release_first = Arc::new(tokio::sync::Notify::new());
+        let release_second = Arc::new(tokio::sync::Notify::new());
+        let transport = Arc::new(MockTransport {
+            responses: Mutex::new(vec![
+                WorkerKvQueryResponse::TreeDump {
+                    events: vec![store(91)],
+                    last_event_id: 91,
+                    reset_scope: ResetScope::All,
+                },
+                WorkerKvQueryResponse::TreeDump {
+                    events: vec![store(90)],
+                    last_event_id: 90,
+                    reset_scope: ResetScope::All,
+                },
+            ]),
+            release: Mutex::new(Some(release_first.clone())),
+        });
+        let target = RecordingTarget::default();
+        let mut client =
+            WorkerQueryClient::new_target_for_test(target.clone(), rx.clone(), transport.clone());
+        Arc::get_mut(&mut client).unwrap().startup_recovery = Some(gate.clone());
+        let ready = HashSet::from([ready_source(&source)]);
+
+        // Initial activation completes its first recovery attempt while the gate is still open.
+        client.sync_membership_with_ready_sources(&ready).await;
+        release_first.notify_one();
+        while target.initial_completions.load(Ordering::Acquire) < 1 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        // A direct-ZMQ transport disconnect fences and clears the rank.
+        assert!(client.fence_transport(100).await);
+        *transport.release.lock().await = Some(release_second.clone());
+
+        let cancel = CancellationToken::new();
+        let wait = gate.wait(rx, &cancel);
+        tokio::pin!(wait);
+        // Gate must stay closed while the rank is fenced (index is empty).
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), &mut wait)
+                .await
+                .is_err()
+        );
+
+        // Reactivating the same publisher must register a fresh attempt rather than
+        // reusing the retired completion.
+        client.sync_membership_with_ready_sources(&ready).await;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), &mut wait)
+                .await
+                .is_err()
+        );
+
+        // Once the reactivated binding's recovery finishes, the gate opens with the rebuilt state.
+        release_second.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), &mut wait)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(target.initial_completions.load(Ordering::Acquire), 2);
+        assert_eq!(
+            target.calls.lock().await.as_slice(),
+            &[
+                TargetCall::Replace(100),
+                TargetCall::Reset(100, RecoveryResetReason::Lifecycle),
+                TargetCall::Replace(100),
+            ]
+        );
+        client.shutdown().await;
     }
 
     #[tokio::test]

@@ -278,6 +278,29 @@ def test_wait_for_recovery_env_flows_to_binding_kwargs(monkeypatch) -> None:
     assert config.kv_router_kwargs()["wait_for_recovery"] is True
 
 
+def test_wait_for_recovery_preserved_for_non_kv_frontend_mode(monkeypatch) -> None:
+    monkeypatch.delenv("DYN_ROUTER_WAIT_FOR_RECOVERY", raising=False)
+    monkeypatch.delenv("DYN_ROUTER_MODE", raising=False)
+
+    parser = argparse.ArgumentParser()
+    FrontendArgGroup().add_arguments(parser)
+    config = FrontendConfig.from_cli_args(parser.parse_args(["--wait-for-recovery"]))
+    config.validate()
+    assert config.router_mode == "round-robin"
+    router_config = build_router_config(config)
+    assert router_config is not None
+    assert router_config.kv_router_config.wait_for_recovery is True
+
+    default_parser = argparse.ArgumentParser()
+    FrontendArgGroup().add_arguments(default_parser)
+    default_config = FrontendConfig.from_cli_args(default_parser.parse_args([]))
+    default_config.validate()
+    assert default_config.router_mode == "round-robin"
+    default_router_config = build_router_config(default_config)
+    assert default_router_config is not None
+    assert default_router_config.kv_router_config.wait_for_recovery is False
+
+
 def test_load_aware_env_applies_no_cache_load_balancing_preset(monkeypatch) -> None:
     monkeypatch.setenv("DYN_ROUTER_LOAD_AWARE", "true")
     parser = argparse.ArgumentParser()

@@ -318,6 +318,11 @@ impl KvRouterConfig {
     }
 
     #[getter]
+    fn wait_for_recovery(&self) -> bool {
+        self.inner.wait_for_recovery
+    }
+
+    #[getter]
     fn overlap_score_credit(&self) -> f64 {
         self.inner.overlap_score_credit
     }

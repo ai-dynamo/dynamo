@@ -550,10 +550,14 @@ def build_router_config(
             + ", ".join(f"worker_selection.{role}.hints" for role in roles)
             + " from --router-policy-config"
         )
-    # Only KV routing consults KvRouterConfig; passing it for other modes would
-    # imply tuning that is never read. The frontend rejects a policy file with
-    # any other mode, so nothing it was given is dropped here.
-    kv_router_config = (
-        KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None
-    )
+    # Only KV routing consults KV tuning; passing it for other modes would imply
+    # tuning that is never read. Preserve `wait_for_recovery` even on non-KV
+    # modes so a worker set advertising KV routing still inherits the frontend's
+    # startup wait during role resolution.
+    if mode == RouterMode.KV:
+        kv_router_config = KvRouterConfig(**config.kv_router_kwargs())
+    elif getattr(config, "wait_for_recovery", False):
+        kv_router_config = KvRouterConfig(wait_for_recovery=True)
+    else:
+        kv_router_config = None
     return RouterConfig(mode, kv_router_config, **router_kwargs)

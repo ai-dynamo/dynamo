@@ -725,10 +725,18 @@ async fn start_observation_fence(
 
 fn filtered_legacy_membership(
     membership: KvSourceMembershipWatch,
-    mut recognized: watch::Receiver<HashSet<WorkerWithDpRank>>,
+    recognized: watch::Receiver<HashSet<WorkerWithDpRank>>,
     cancel: CancellationToken,
 ) -> KvSourceMembershipWatch {
-    let mut source = membership.clone();
+    let rx = filtered_legacy_membership_rx(watch::Receiver::clone(&membership), recognized, cancel);
+    membership.with_receiver(rx)
+}
+
+fn filtered_legacy_membership_rx(
+    mut source: watch::Receiver<KvSourceMembershipView>,
+    mut recognized: watch::Receiver<HashSet<WorkerWithDpRank>>,
+    cancel: CancellationToken,
+) -> watch::Receiver<KvSourceMembershipView> {
     let initial = suppress_recognized(source.borrow().clone(), &recognized.borrow());
     let (tx, rx) = watch::channel(initial);
     tokio::spawn(async move {
@@ -743,10 +751,17 @@ fn filtered_legacy_membership(
                 source.borrow_and_update().clone(),
                 &recognized.borrow_and_update(),
             );
-            tx.send_replace(view);
+            tx.send_if_modified(|current| {
+                if *current == view {
+                    false
+                } else {
+                    *current = view;
+                    true
+                }
+            });
         }
     });
-    membership.with_receiver(rx)
+    rx
 }
 
 fn suppress_recognized(
@@ -2995,6 +3010,62 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn identical_recognized_republishes_do_not_restart_startup_settle() {
+        let worker = WorkerWithDpRank::new(17, 3);
+        let endpoint = EndpointId::from("ns.backend.generate");
+        let (_source_tx, source_rx) = watch::channel(KvSourceMembershipView {
+            serving_endpoint: endpoint.clone(),
+            endpoint_resolution: KvStateEndpointResolution::Resolved(endpoint),
+            sources: HashMap::from([(worker, KvSourceStatus::Suppressed)]),
+            kv_event_publishing_enabled: HashMap::new(),
+            kv_event_source_mode: HashMap::new(),
+            recovery_expected: HashMap::new(),
+        });
+        let recognized = HashSet::from([worker]);
+        let (recognized_tx, recognized_rx) = watch::channel(recognized.clone());
+        let cancel = CancellationToken::new();
+        let filtered = filtered_legacy_membership_rx(source_rx, recognized_rx, cancel.clone());
+
+        let gate = StartupRecovery::default();
+        gate.expect(worker, Some(super::super::startup::Expected::Versioned));
+        gate.reconciled(filtered.clone());
+        let attempt = gate
+            .register(
+                worker,
+                Source {
+                    versioned: true,
+                    publisher_id: 7,
+                    attachment_generation: Some(1),
+                },
+                Some(owner(1)),
+            )
+            .unwrap();
+        attempt.finish();
+
+        // Simulate staggered V2 retries repeatedly republishing the unchanged recognized set
+        // faster than the 100 ms startup settle interval.
+        let spam_cancel = cancel.child_token();
+        let spam_task = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(20));
+            loop {
+                tokio::select! {
+                    _ = spam_cancel.cancelled() => break,
+                    _ = interval.tick() => {
+                        recognized_tx.send_replace(recognized.clone());
+                    }
+                }
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(1), gate.wait(filtered, &cancel))
+            .await
+            .expect("identical recognized republishes must not starve startup settle")
+            .unwrap();
+        cancel.cancel();
+        let _ = spam_task.await;
     }
 
     #[test]

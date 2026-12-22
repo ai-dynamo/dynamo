@@ -701,12 +701,15 @@ impl Model {
     ///
     /// Delegates to `Self::select_worker_set_with` so readiness reports
     /// exactly what request routing would accept — including the namespace
-    /// completeness gate. Without that, a live decode-only WorkerSet with a
-    /// chat engine but no prefill peer would report ready while every request
-    /// was rejected.
+    /// completeness gate and activation of any required prefill binding.
+    /// Without that, a live decode-only WorkerSet with a chat engine but no
+    /// prefill peer, or with a prefill binding still warming, would report
+    /// ready while requests were rejected.
     pub fn is_ready_to_serve(&self) -> bool {
-        self.select_worker_set_with(|ws| ws.has_any_serving_engine().then_some(()))
-            .is_some()
+        self.select_worker_set_with(|ws| {
+            (ws.has_any_serving_engine() && ws.is_prefill_binding_ready()).then_some(())
+        })
+        .is_some()
     }
 
     /// Whether this model should be visible in /v1/models.
@@ -2874,6 +2877,72 @@ mod tests {
         assert!(
             !model.is_ready_to_serve(),
             "only an incomplete namespace remains: not ready to serve"
+        );
+    }
+
+    #[test]
+    fn test_is_ready_to_serve_waits_for_pending_prefill_binding() {
+        use dynamo_router_host::prefill_router::PrefillRouterLifecycle;
+        use dynamo_router_host::worker_set_target::{RouterTargetState, WorkerSetTarget};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FakePrefillRouter {
+            active: AtomicBool,
+        }
+
+        impl PrefillRouterLifecycle for FakePrefillRouter {
+            fn set_target(&self, _: Option<WorkerSetTarget>) {}
+
+            fn inspect_target(&self, inspect: &dyn Fn(RouterTargetState<'_>) -> bool) -> bool {
+                if self.active.load(Ordering::Acquire) {
+                    inspect(RouterTargetState::Active(None))
+                } else {
+                    inspect(RouterTargetState::Pending)
+                }
+            }
+
+            fn available_worker_ids_for(
+                &self,
+                _: &str,
+                _: &dynamo_runtime::protocols::EndpointId,
+            ) -> Option<std::collections::HashSet<u64>> {
+                None
+            }
+        }
+
+        let model = Model::new("llama".to_string());
+        let (prefill, _tx_p) = ws_with_type(
+            "disagg",
+            "mdc-p",
+            WorkerType::Prefill,
+            vec![vec![WorkerType::Decode]],
+            vec![1],
+        );
+        let prefill_router = Arc::new(FakePrefillRouter {
+            active: AtomicBool::new(false),
+        });
+        let mut decode_card = ModelDeploymentCard::default();
+        decode_card.worker_type = Some(WorkerType::Decode);
+        decode_card.needs = vec![vec![WorkerType::Prefill]];
+        let (_tx_d, rx_d) = watch::channel(vec![2_u64]);
+        let mut decode = WorkerSet::new("disagg".to_string(), "mdc-d".to_string(), decode_card);
+        decode.chat_engine = Some(make_test_chat_engine());
+        decode.set_instance_watcher(rx_d);
+        decode.prefill_router = Some(prefill_router.clone());
+
+        model.add_worker_set("disagg:prefill".to_string(), prefill);
+        model.add_worker_set("disagg".to_string(), Arc::new(decode));
+
+        assert!(model.is_workers_ready("disagg"));
+        assert!(
+            !model.is_ready_to_serve(),
+            "model must remain unready while its required prefill binding is pending"
+        );
+
+        prefill_router.active.store(true, Ordering::Release);
+        assert!(
+            model.is_ready_to_serve(),
+            "model must report ready once its prefill binding activates"
         );
     }
 

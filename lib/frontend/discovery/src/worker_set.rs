@@ -459,6 +459,17 @@ impl WorkerSet {
         }
     }
 
+    /// Whether this set's assigned prefill target, if any, has finished activating.
+    ///
+    /// While a target is `Pending` (for example during initial KV recovery), requests
+    /// through `PrefillRouter::binding_for_request()` fail with 503, so serving readiness
+    /// must wait for activation.
+    pub(crate) fn is_prefill_binding_ready(&self) -> bool {
+        self.prefill_router.as_ref().is_none_or(|router| {
+            router.inspect_target(&|state| !matches!(state, RouterTargetState::Pending))
+        })
+    }
+
     /// Whether this set has any engine capable of producing output for an
     /// inference request. Single source of truth for the "is something attached
     /// that can serve a request?" question — keep the engine-kind list here so
