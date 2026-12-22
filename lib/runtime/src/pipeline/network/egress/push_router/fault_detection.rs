@@ -52,14 +52,12 @@ fn is_worker_overloaded(err: &(dyn std::error::Error + 'static)) -> bool {
     worker_overload(err).is_some()
 }
 
-/// The stable reason of a language worker refusing a multimodal request that
-/// reached it without its encoder's result. The worker is healthy; only this
-/// request lacks the handoff.
+/// The stable reason of a healthy language worker refusing a multimodal
+/// request that reached it without its encoder's result.
 const ENCODER_RESULT_MISSING_REASON: &str = "backend.encoder_result_missing";
 
-/// Whether a request-scoped refusal from a healthy worker appears anywhere in
-/// an error chain. Like an overload, it arrives as the cause of a pre-stream
-/// `CannotConnect`.
+/// Whether an error chain carries a request-scoped refusal from a healthy worker.
+/// Like an overload, it arrives as the cause of a pre-stream `CannotConnect`.
 fn is_request_scoped_refusal(err: &(dyn std::error::Error + 'static)) -> bool {
     let mut current = Some(err);
     while let Some(error) = current {
@@ -75,9 +73,8 @@ fn is_request_scoped_refusal(err: &(dyn std::error::Error + 'static)) -> bool {
 
 /// Check if an error chain indicates the worker should be reported as down.
 ///
-/// Never for a chain that carries a worker's overload or a request-scoped
-/// refusal, whatever wraps it: see [`is_worker_overloaded`] and
-/// [`is_request_scoped_refusal`].
+/// Never for a chain that carries a worker's overload or a request-scoped refusal, whatever
+/// wraps it: see [`is_worker_overloaded`] and [`is_request_scoped_refusal`].
 pub(super) fn is_inhibited(err: &(dyn std::error::Error + 'static)) -> bool {
     const INHIBITED: &[ErrorType] = &[
         ErrorType::CannotConnect,
@@ -724,9 +721,8 @@ mod tests {
             );
         }
 
-        // A language worker refusing a request that lacks its encoder result
-        // is healthy, while the same class without that reason stays a fault
-        // (the `Unavailable` row above).
+        // A missing-encoder-result refusal is not a fault, while the same class
+        // without that reason stays one (the `Unavailable` row above).
         let refusal = DynamoError::builder()
             .class(ErrorType::Unavailable)
             .reason(crate::error::ErrorReason::new("backend.encoder_result_missing").unwrap())

@@ -242,9 +242,8 @@ pub(crate) fn validate_consumer(
         {
             protocol::media_source(source)?;
         }
-        // Unavailable, so the frontend answers 503 and migration may retry
-        // through the encoder router. The reason tells PushRouter that this
-        // worker is healthy and must not be quarantined.
+        // Unavailable lets migration retry through the encoder router; the reason
+        // keeps PushRouter from quarantining this healthy worker.
         return Err(DynamoError::builder()
             .class(ErrorClass::Unavailable)
             .reason(

@@ -345,8 +345,7 @@ async fn request_cancellation_is_isolated_and_shutdown_reaches_grpc_streams() {
 
 /// SGLang's native HTTP encoder: `/health` answers, and `/encode` stays open
 /// as it does until a language worker has taken the embedding. `/server_info`
-/// answers as a `--language-only` engine's does, so that a second one serves
-/// as a language worker's native HTTP.
+/// reports `language_only: true`, so a second one can be a language worker's HTTP.
 struct FakeEncoder {
     address: String,
     /// The body of every `/encode` request.

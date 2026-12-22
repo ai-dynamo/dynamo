@@ -87,9 +87,8 @@ pub struct MockerServerConfig {
     pub enable_dp_attention: bool,
     /// This listener's offset among its node's listeners.
     pub port_offset: u32,
-    /// The native HTTP port GetServerInfo reports. The Mocker serves no
-    /// native HTTP API; a test that serves one elsewhere sets its port.
-    /// `0` reports none.
+    /// The native HTTP port GetServerInfo reports. The Mocker serves none, so
+    /// `0` reports none; a test that serves one elsewhere sets its port.
     pub http_port: u16,
 }
 
