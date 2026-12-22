@@ -256,7 +256,7 @@ pub(crate) fn validate_consumer(
 }
 
 /// Fixed client text for a media URL the policy refuses; the policy's own
-/// text, which can name the host, stays in the diagnostic.
+/// text, which can name the host, goes only to the log.
 const MEDIA_POLICY_REFUSAL: &str = "the media URL is not allowed by this deployment's media policy; send the media inline as a data: URL";
 
 /// The media policy from the environment (`DYN_MM_*`), read once, so that a
@@ -316,9 +316,11 @@ fn encode_requests(
                     let url = url::Url::parse(&source)
                         .map_err(|_| client::invalid_request("invalid media URL"))?;
                     policy.check_if_url_allowed(&url).map_err(|error| {
+                        // The native `/generate` renderer returns the message itself.
+                        tracing::warn!(%error, "media policy refused an SGLang encoder source");
                         DynamoError::builder()
                             .error_type(ErrorType::Backend(BackendError::InvalidArgument))
-                            .message(error.to_string())
+                            .message(MEDIA_POLICY_REFUSAL)
                             .public_message(MEDIA_POLICY_REFUSAL)
                             .build()
                     })?;
@@ -907,6 +909,7 @@ mod tests {
             ErrorType::Backend(BackendError::InvalidArgument)
         );
         assert_eq!(refused.public_message(), Some(MEDIA_POLICY_REFUSAL));
+        assert_eq!(refused.message(), MEDIA_POLICY_REFUSAL);
         encode_requests(request(&[("image_url", &[IMAGE])]), "req", &local_only).unwrap();
         encode_requests(request(&[("image_url", &[remote])]), "req", &policy).unwrap();
         for blocked in ["http://127.0.0.1/a.png", "http://localhost/a.png"] {
