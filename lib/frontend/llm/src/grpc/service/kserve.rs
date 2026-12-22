@@ -14,7 +14,7 @@ use dynamo_metrics::request::Metrics;
 
 use anyhow::Result;
 use derive_builder::Builder;
-use dynamo_discovery::{CommittedCatalog, ModelManager, WorkerSet};
+use dynamo_discovery::{CommittedCatalog, Model, ModelManager, WorkerSet};
 use dynamo_frontend_protocols::tensor::NvCreateTensorRequest;
 use dynamo_model_card::request_template::{RequestTemplate, resolve_request_model};
 use dynamo_model_card::tensor_model::TensorModelConfig;
@@ -514,18 +514,20 @@ fn apply_request_template(
     }
 }
 
+fn is_named_kserve_model_ready(model: &Model) -> bool {
+    // A named request selects tensor by registration before checking worker readiness.
+    if model.has_tensor_engine() {
+        model.has_ready_worker_set(WorkerSet::has_tensor_engine)
+    } else {
+        model.has_ready_worker_set(WorkerSet::has_completions_engine)
+    }
+}
+
 pub(crate) fn has_kserve_ready_model(
     catalog: &CommittedCatalog,
     template: Option<&RequestTemplate>,
 ) -> bool {
-    if catalog.has_model_matching(|model| {
-        // A named request selects tensor by registration before checking worker readiness.
-        if model.has_tensor_engine() {
-            model.has_ready_worker_set(WorkerSet::has_tensor_engine)
-        } else {
-            model.has_ready_worker_set(WorkerSet::has_completions_engine)
-        }
-    }) {
+    if catalog.has_model_matching(is_named_kserve_model_ready) {
         return true;
     }
 
@@ -1148,7 +1150,9 @@ impl GrpcInferenceService for KserveTransport {
                 && self
                     .state
                     .manager()
-                    .is_model_ready_to_serve(request_model_name),
+                    .catalog_snapshot()
+                    .get_model_exact(request_model_name)
+                    .is_some_and(is_named_kserve_model_ready),
         }))
     }
 }
@@ -1316,8 +1320,7 @@ mod readiness_gate_tests {
     /// KServe `ModelReady` / `ServerReady` must reflect the namespace
     /// completeness gate: a live decode-only WorkerSet with a completions engine but no
     /// prefill peer reports NOT ready (even though an engine is attached), and
-    /// flips to ready once the prefill peer joins the same namespace. Drives the
-    /// real gRPC handlers end to end through `is_model_ready_to_serve`.
+    /// flips to ready once the prefill peer joins the same namespace.
     #[tokio::test]
     async fn model_ready_reflects_worker_set_completeness() {
         let svc = KserveService::builder().build().unwrap();

@@ -2231,6 +2231,15 @@ pub mod kserve_test {
             )
             .unwrap();
         manager.remove_tensor_model("tensor").unwrap();
+        let chat_ready = client
+            .model_ready(Request::new(ModelReadyRequest {
+                name: "chat-only".into(),
+                version: String::new(),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .ready;
         assert!(
             !client
                 .server_ready(Request::new(ServerReadyRequest {}))
@@ -2252,6 +2261,23 @@ pub mod kserve_test {
         tensor_workers.set_tensor_engine(tensor);
         tensor_workers.set_instance_watcher(watcher);
         manager.add_worker_set("mixed", "tensor-workers", tensor_workers);
+        let mixed_model_ready = || {
+            Request::new(ModelReadyRequest {
+                name: "mixed".into(),
+                version: String::new(),
+            })
+        };
+        let mixed_ready = client
+            .model_ready(mixed_model_ready())
+            .await
+            .unwrap()
+            .into_inner()
+            .ready;
+        assert_eq!(
+            (chat_ready, mixed_ready),
+            (false, false),
+            "KServe ModelReady must reject chat-only models and mixed models with no live tensor worker"
+        );
         assert_eq!(
             client
                 .server_ready(Request::new(ServerReadyRequest {}))
@@ -2276,6 +2302,14 @@ pub mod kserve_test {
         }
 
         worker_ids.send(vec![1]).unwrap();
+        assert!(
+            client
+                .model_ready(mixed_model_ready())
+                .await
+                .unwrap()
+                .into_inner()
+                .ready
+        );
         assert!(
             client
                 .server_ready(Request::new(ServerReadyRequest {}))
