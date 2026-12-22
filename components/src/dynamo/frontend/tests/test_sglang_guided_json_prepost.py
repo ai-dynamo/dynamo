@@ -366,3 +366,105 @@ class TestGuidedJsonReviewRegressions:
         assert first["delta"].get("content") == "["
         rest = post.process_output({"token_ids": [9], "finish_reason": "stop"})
         assert rest["delta"].get("content") == "123]"
+
+
+class TestGuidedJsonSecondReviewRegressions:
+    """String state, classification caching, and bounded scans."""
+
+    def test_string_state_tracked_before_first_marker_learned(self):
+        # all_special_tokens is empty and the only special token is
+        # unlisted, so the first chunk is scanned with an empty marker
+        # set. It opens a JSON string; if quote state is not tracked
+        # from that chunk, the unlisted token learned in the next
+        # chunk is stripped from inside the string, the closing quote
+        # is read as an opener, and trailing framing leaks.
+        class _NoListedSpecialsTokenizer(_SyntheticTokenizer):
+            _pieces = {**_SyntheticTokenizer._pieces, 11: "<tts_pad>"}
+            _special_ids = _SyntheticTokenizer._special_ids | {11}
+            all_special_tokens = []
+
+        post = SglangStreamingPostProcessor(
+            tokenizer=_NoListedSpecialsTokenizer(),
+            tool_call_parser=None,
+            reasoning_parser=_reasoning_parser(),
+            guided_json_is_content=True,
+        )
+        first = post.process_output({"token_ids": [5], "finish_reason": None})
+        assert first["delta"].get("content") == '{"text": "a '
+        rest = post.process_output(
+            {"token_ids": [11, 7, 11], "finish_reason": "length"}
+        )
+        assert rest["delta"].get("content") == '<tts_pad> b"}'
+        assert json.loads('{"text": "a <tts_pad> b"}') == {"text": "a <tts_pad> b"}
+
+    def test_skip_classification_shared_across_processors(self):
+        # Classifying an unseen id costs standalone decodes; a second
+        # processor (request) sharing the tokenizer must reuse the
+        # first one's classification instead of decoding again.
+        class _CountingTokenizer(_SyntheticTokenizer):
+            _pieces = {**_SyntheticTokenizer._pieces, 11: "<tts_pad>"}
+            _special_ids = _SyntheticTokenizer._special_ids | {11}
+
+            def __init__(self):
+                self.single_decodes = 0
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                if len(token_ids) == 1:
+                    self.single_decodes += 1
+                return super().decode(
+                    token_ids, skip_special_tokens=skip_special_tokens
+                )
+
+        tokenizer = _CountingTokenizer()
+        for _ in range(2):
+            post = SglangStreamingPostProcessor(
+                tokenizer=tokenizer,
+                tool_call_parser=None,
+                reasoning_parser=_reasoning_parser(),
+                guided_json_is_content=True,
+            )
+            assert post._skipped_token_spelling(11) == "<tts_pad>"
+            assert post._skipped_token_spelling(2) is None
+            if tokenizer.single_decodes:
+                first_request_decodes = tokenizer.single_decodes
+            assert tokenizer.single_decodes == first_request_decodes
+        # Two unseen ids, two decodes each, paid once per tokenizer.
+        assert first_request_decodes == 4
+
+    def _post(self):
+        return SglangStreamingPostProcessor(
+            tokenizer=_SyntheticTokenizer(),
+            tool_call_parser=None,
+            reasoning_parser=_reasoning_parser(),
+            guided_json_is_content=True,
+        )
+
+    def test_discarded_framing_not_mistaken_for_stop_suffix(self):
+        # The stop suffix was spelled by ordinary token 6; framing
+        # token 3 after it spells the same marker but contributed no
+        # display text, so both entries belong to the trimmed span.
+        post = self._post()
+        post._pending_logprobs_content = [
+            {"token": "<|end_message|>"},
+            {"token": "<|end_message|>"},
+        ]
+        post._pending_logprobs_token_ids = [6, 3]
+        assert post._trailing_logprobs_count("<|end_message|>") == 2
+
+    def test_trailing_logprobs_count_is_not_combinatorial(self):
+        # Many display-omitted entries with distinct spellings: a
+        # search over decoded candidate strings grows combinatorially
+        # here, while the suffix-length DP stays linear and finds no
+        # covering span for text none of them spell.
+        post = self._post()
+        post._pending_logprobs_content = [{"token": chr(0x100 + i)} for i in range(60)]
+        post._pending_logprobs_token_ids = [3] * 60
+        assert post._trailing_logprobs_count("x" * 20) == 0
+
+    def test_framing_scan_is_linear_in_chunk_length(self):
+        # Outside a JSON string the scan must not copy the remaining
+        # text at each character; a long chunk with framing at the
+        # end strips only the framing.
+        post = self._post()
+        text = "a" * 120_000 + "<|end_message|>"
+        assert post._strip_guided_framing(text, flush=True) == "a" * 120_000

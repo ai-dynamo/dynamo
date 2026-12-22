@@ -7,6 +7,8 @@ import copy
 import json
 import logging
 import re
+import threading
+import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, TypeAlias
@@ -1223,6 +1225,17 @@ class SglangStreamingPostProcessor:
     - Tool call parsing via SGLang FunctionCallParser or JsonArrayParser
     """
 
+    # Skip classification is a property of the tokenizer, not the
+    # request: classifying every unseen ordinary id costs two standalone
+    # decodes, so the cache is shared across processors for the
+    # tokenizer's lifetime. Keying weakly on the tokenizer itself (not
+    # id(tokenizer)) means the entry dies with it -- no leak, and no
+    # stale hit if a later tokenizer reuses the id. Each entry is
+    # [spellings, lock, all_special_ids]; the lock makes first-time
+    # classification of an id happen once even under concurrent streams.
+    _skipped_spelling_caches: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+    _skipped_spelling_caches_lock = threading.Lock()
+
     def __init__(
         self,
         *,
@@ -1295,7 +1308,28 @@ class SglangStreamingPostProcessor:
         # always complete (e.g. Qwen3.6 skips <tts_pad> without
         # listing it), so the list alone cannot identify framing.
         self._guided_framing_discovered_markers: set[str] = set()
-        self._skipped_token_spellings: dict[int, str | None] = {}
+        # Shared per-tokenizer cache (see the class attribute); a
+        # tokenizer that cannot be weak-referenced or hashed falls back
+        # to a private cache for this request.
+        try:
+            with self._skipped_spelling_caches_lock:
+                cache_entry = self._skipped_spelling_caches.get(tokenizer)
+                if cache_entry is None:
+                    try:
+                        all_special_ids = frozenset(
+                            getattr(tokenizer, "all_special_ids", None) or []
+                        )
+                    except Exception:
+                        all_special_ids = frozenset()
+                    cache_entry = [{}, threading.Lock(), all_special_ids]
+                    self._skipped_spelling_caches[tokenizer] = cache_entry
+        except TypeError:
+            cache_entry = [{}, threading.Lock(), frozenset()]
+        (
+            self._skipped_token_spellings,
+            self._skipped_token_spellings_lock,
+            self._all_special_ids,
+        ) = cache_entry
         if recipe_parser is not None:
             self._skip_special_tokens = False
         # Parsers must see their closing delimiters before display trimming.
@@ -1610,76 +1644,119 @@ class SglangStreamingPostProcessor:
             return False
         return self._skipped_token_spelling(token_id) is not None
 
-    def _skipped_token_spelling(self, token_id: int) -> str | None:
-        """Spelling of *token_id* if the tokenizer skips it, else None.
+    def _token_spelling(self, token_id: int) -> tuple[str, bool]:
+        """``(spelling, skipped)`` for *token_id*, cached per tokenizer.
 
         Identification follows the tokenizer's actual skip behavior --
         ``decode`` with and without ``skip_special_tokens`` -- rather
         than ``all_special_tokens``, which some tokenizers leave
-        incomplete for tokens they nevertheless skip.
+        incomplete for tokens they nevertheless skip. An id the
+        tokenizer declares in ``all_special_ids`` is skipped by
+        definition, so it needs only the spelling decode; every other
+        unseen id still needs both, because an unlisted skipped token
+        is exactly the case ``all_special_ids`` cannot rule out. The
+        shared cache means each id pays that once per tokenizer, not
+        once per request.
         """
-        if token_id not in self._skipped_token_spellings:
-            spelling = self.tokenizer.decode([token_id], skip_special_tokens=False)
-            skipped = bool(spelling) and not self.tokenizer.decode(
-                [token_id], skip_special_tokens=True
-            )
-            self._skipped_token_spellings[token_id] = spelling if skipped else None
-        return self._skipped_token_spellings[token_id]
+        with self._skipped_token_spellings_lock:
+            cached = self._skipped_token_spellings.get(token_id)
+            if cached is None:
+                spelling = self.tokenizer.decode([token_id], skip_special_tokens=False)
+                if token_id in self._all_special_ids:
+                    skipped = bool(spelling)
+                else:
+                    skipped = bool(spelling) and not self.tokenizer.decode(
+                        [token_id], skip_special_tokens=True
+                    )
+                cached = (spelling, skipped)
+                self._skipped_token_spellings[token_id] = cached
+            return cached
+
+    def _skipped_token_spelling(self, token_id: int) -> str | None:
+        """Spelling of *token_id* if the tokenizer skips it, else None."""
+        spelling, skipped = self._token_spelling(token_id)
+        return spelling if skipped else None
 
     def _trailing_logprobs_count(self, text: str) -> int:
         """Count trailing logprob entries covering display *text*.
 
         A framing special token inside the trailing span contributes no
         display text, but the same token inside a JSON string value
-        spells part of it, so both readings are tried and the smallest
-        covering count wins. Ordinary tokens spelling a marker are
+        spells part of it, so both readings are tried. The reading
+        that explains *text* with the fewest display-omitted tokens
+        wins -- discarded framing must not be mistaken for the stop
+        suffix when an ordinary token spelled it -- and ties go to the
+        smallest covering count. Ordinary tokens spelling a marker are
         never omitted and always take part in the text match.
+
+        Dynamic programming over (entry, matched suffix length): the
+        state is how much of *text*'s suffix the trailing entries
+        processed so far spell, so there are at most ``len(text) + 1``
+        states per entry and the scan is linear in the entries. The
+        previous search kept every distinct decoded candidate string,
+        which grows combinatorially in the number of omitted tokens.
         """
         if not text:
             return 0
         entries = self._pending_logprobs_content
         token_ids = self._pending_logprobs_token_ids
-        # (index, matched suffix) -> smallest count, searched by count so
-        # a covering match never consumes more entries than it must.
-        from collections import deque
+        text_len = len(text)
 
-        queue: deque[tuple[int, str, int]] = deque([(len(entries), "", 0)])
-        seen: set[tuple[int, str]] = {(len(entries), "")}
-        while queue:
-            index, decoded, count = queue.popleft()
-            if decoded and decoded.endswith(text):
-                # Empty-spelling entries just before the match belong to
-                # the same trailing span.
-                while (
-                    index > 0
-                    and entries[index - 1].get("token") == ""
-                    and not (
-                        index - 1 < len(token_ids)
-                        and self._is_display_omitted(token_ids[index - 1])
-                    )
-                ):
-                    index -= 1
-                    count += 1
-                return count
-            if index == 0 or len(decoded) >= len(text):
-                continue
-            entry = entries[index - 1]
-            token = entry.get("token")
+        def omitted(index: int) -> bool:
+            return index < len(token_ids) and self._is_display_omitted(token_ids[index])
+
+        # matched suffix length -> fewest omitted tokens included to
+        # reach it, for the entries after the current index.
+        reachable: dict[int, int] = {0: 0}
+        best: tuple[int, int] | None = None  # (omitted included, count)
+        for index in range(len(entries) - 1, -1, -1):
+            token = entries[index].get("token")
+            is_omitted = omitted(index)
             if not isinstance(token, str):
+                if not is_omitted:
+                    break
                 continue
-            candidates = [token + decoded]
-            if index - 1 < len(token_ids) and self._is_display_omitted(
-                token_ids[index - 1]
-            ):
-                candidates.append(decoded)
-            for candidate in candidates:
-                if len(candidate) > len(text) and not candidate.endswith(text):
+            next_reachable: dict[int, int] = {}
+            for matched, inclusions in reachable.items():
+                if is_omitted:
+                    # Framing reading: contributes no display text.
+                    if inclusions < next_reachable.get(matched, inclusions + 1):
+                        next_reachable[matched] = inclusions
+                # Included reading: the token must spell the part of
+                # *text* just before the already-matched suffix, or
+                # straddle its start (extra prefix is before *text*).
+                remaining = text_len - matched
+                if len(token) <= remaining:
+                    if token == text[remaining - len(token) : remaining]:
+                        new_matched = matched + len(token)
+                    else:
+                        continue
+                elif token.endswith(text[:remaining]):
+                    new_matched = text_len
+                else:
                     continue
-                state = (index - 1, candidate)
-                if state not in seen:
-                    seen.add(state)
-                    queue.append((index - 1, candidate, count + 1))
-        return 0
+                new_inclusions = inclusions + (1 if is_omitted else 0)
+                if new_inclusions < next_reachable.get(new_matched, new_inclusions + 1):
+                    next_reachable[new_matched] = new_inclusions
+            reachable = next_reachable
+            if not reachable:
+                break
+            if text_len in reachable:
+                count = len(entries) - index
+                # Empty-spelling entries just before the match belong
+                # to the same trailing span.
+                before = index
+                while (
+                    before > 0
+                    and entries[before - 1].get("token") == ""
+                    and not omitted(before - 1)
+                ):
+                    before -= 1
+                    count += 1
+                candidate = (reachable[text_len], count)
+                if best is None or candidate < best:
+                    best = candidate
+        return best[1] if best is not None else 0
 
     def _take_pending_logprobs(self) -> dict[str, Any] | None:
         if not self._pending_logprobs_content:
@@ -2214,13 +2291,13 @@ class SglangStreamingPostProcessor:
                 spelling = self._skipped_token_spelling(token_id)
                 if spelling and not all(char in ' \t\r\n[]{},:"' for char in spelling):
                     self._guided_framing_discovered_markers.add(spelling)
+            # The last token's spelling is already classified above;
+            # reuse it instead of decoding the token twice more.
             ordinary_tail = ""
-            if token_ids and self.tokenizer.decode(
-                [token_ids[-1]], skip_special_tokens=True
-            ):
-                ordinary_tail = self.tokenizer.decode(
-                    [token_ids[-1]], skip_special_tokens=False
-                )
+            if token_ids:
+                spelling, skipped = self._token_spelling(token_ids[-1])
+                if not skipped:
+                    ordinary_tail = spelling
             decoded_text, framing_source_ends = self._strip_guided_framing_mapped(
                 decoded_text,
                 flush=finish_reason is not None,
@@ -2412,17 +2489,23 @@ class SglangStreamingPostProcessor:
         stop matching on filtered text can retain original offsets for
         usage and logprobs.
         """
-        markers = list(
-            {
-                marker
-                for marker in getattr(self.tokenizer, "all_special_tokens", []) or []
-                if isinstance(marker, str) and marker
-            }
-            | self._guided_framing_discovered_markers
-        )
-        if not markers:
-            return text, list(range(len(text) + 1))
-        markers.sort(key=len, reverse=True)
+        markers = {
+            marker
+            for marker in getattr(self.tokenizer, "all_special_tokens", []) or []
+            if isinstance(marker, str) and marker
+        } | self._guided_framing_discovered_markers
+        # No early return when the marker set is still empty: an early
+        # chunk can open a JSON string before the first unlisted
+        # special token is learned, and the quote/escape state must be
+        # tracked from the first chunk or that token is later stripped
+        # as framing from inside the string (and the closing quote is
+        # then read as an opener, letting trailing framing through).
+        markers_by_first: dict[str, list[str]] = {}
+        for marker in markers:
+            markers_by_first.setdefault(marker[0], []).append(marker)
+        for same_first in markers_by_first.values():
+            same_first.sort(key=len, reverse=True)
+        max_marker_len = max((len(marker) for marker in markers), default=0)
         text = self._guided_framing_pending + text
         self._guided_framing_pending = ""
         out: list[str] = []
@@ -2441,25 +2524,26 @@ class SglangStreamingPostProcessor:
                     self._guided_framing_in_string = False
                 i += 1
                 continue
+            candidates = markers_by_first.get(text[i], ())
             matched = next(
-                (marker for marker in markers if text.startswith(marker, i)), None
+                (marker for marker in candidates if text.startswith(marker, i)),
+                None,
             )
             if matched is not None:
                 i += len(matched)
                 continue
-            suffix = text[i:]
-            if (
-                not flush
-                and len(suffix) < len(markers[0])
-                and any(marker.startswith(suffix) for marker in markers)
-                and not (
+            if not flush and candidates and len(text) - i < max_marker_len:
+                # Only a bounded tail can be a marker split across
+                # deltas; slicing the whole remaining text here made
+                # the scan quadratic in the chunk length.
+                suffix = text[i:]
+                if any(marker.startswith(suffix) for marker in candidates) and not (
                     ordinary_tail.endswith(suffix)
                     and all(char in "[{" for char in suffix)
-                )
-            ):
-                # Possible marker split across deltas; wait for the rest.
-                self._guided_framing_pending = suffix
-                break
+                ):
+                    # Possible marker split across deltas; wait for the rest.
+                    self._guided_framing_pending = suffix
+                    break
             char = text[i]
             out.append(char)
             source_ends.append(i + 1)
