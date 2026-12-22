@@ -14,7 +14,10 @@ use crate::{
     pipeline::{
         ManyOut,
         error::PipelineError,
-        network::egress::route_span::{error_type_from_chain, record_route_error, wrap_route_span},
+        network::egress::{
+            has_missing_encoder_result_refusal,
+            route_span::{error_type_from_chain, record_route_error, wrap_route_span},
+        },
     },
     protocols::maybe_error::MaybeError,
 };
@@ -50,24 +53,6 @@ fn worker_overload<'a>(err: &'a (dyn std::error::Error + 'static)) -> Option<&'a
 /// [`worker_overload`].
 fn is_worker_overloaded(err: &(dyn std::error::Error + 'static)) -> bool {
     worker_overload(err).is_some()
-}
-
-/// The stable reason of a healthy language worker refusing a multimodal
-/// request that reached it without its encoder's result.
-const ENCODER_RESULT_MISSING_REASON: &str = "backend.encoder_result_missing";
-
-/// Whether an error chain carries a missing encoder result refusal.
-fn has_missing_encoder_result_refusal(err: &(dyn std::error::Error + 'static)) -> bool {
-    let mut current = Some(err);
-    while let Some(error) = current {
-        if let Some(error) = error.downcast_ref::<DynamoError>()
-            && error.reason().as_str() == ENCODER_RESULT_MISSING_REASON
-        {
-            return true;
-        }
-        current = error.source();
-    }
-    false
 }
 
 /// Check if an error chain indicates the worker should be reported as down.

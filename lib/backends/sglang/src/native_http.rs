@@ -72,6 +72,16 @@ pub(crate) fn request(
     mode: DisaggregationMode,
     target: Target<'_>,
 ) -> Result<Option<NativeRequest>, DynamoError> {
+    request_with_policy(request, rid, mode, target, &crate::encoder::MEDIA_POLICY)
+}
+
+fn request_with_policy(
+    request: &PreprocessedRequest,
+    rid: &str,
+    mode: DisaggregationMode,
+    target: Target<'_>,
+    policy: &dynamo_model_card::media_config::MediaFetcher,
+) -> Result<Option<NativeRequest>, DynamoError> {
     let Some(payload) = request
         .extra_args
         .as_ref()
@@ -104,7 +114,7 @@ pub(crate) fn request(
     }
     for key in ["image_data", "video_data", "audio_data"] {
         if let Some(value) = body.get(key) {
-            check_native_media(value, &crate::encoder::MEDIA_POLICY)?;
+            check_native_media(value, policy)?;
         }
     }
     let rid = rid.to_string();
@@ -773,14 +783,30 @@ mod tests {
         req.extra_args = Some(
             json!({crate::generate_format::PAYLOAD_KEY: {"image_data": "http://127.0.0.1/a.png"}}),
         );
+        let error = super::request_with_policy(
+            &req,
+            "rid",
+            DisaggregationMode::Aggregated,
+            target(None, None),
+            &policy,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(
+            error.public_message(),
+            Some(crate::encoder::MEDIA_POLICY_REFUSAL)
+        );
+        req.extra_args = Some(json!({crate::generate_format::PAYLOAD_KEY: {"image_data": inline}}));
         assert!(
-            request(
+            super::request_with_policy(
                 &req,
                 "rid",
                 DisaggregationMode::Aggregated,
-                target(None, None)
+                target(None, None),
+                &policy,
             )
-            .is_err()
+            .unwrap()
+            .is_some()
         );
     }
 

@@ -5,8 +5,8 @@ use std::future::Future;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use super::unified_client::RequestPlaneClient;
 use super::*;
+use super::{has_missing_encoder_result_refusal, unified_client::RequestPlaneClient};
 use crate::component::Instance;
 use crate::discovery::EndpointInstanceId;
 use crate::dynamo_nvtx_request_range;
@@ -118,19 +118,6 @@ pub fn pre_stream_failure_error(error: StreamPrologueError) -> DynamoError {
         Some(typed) if !is_migration_sensitive(&typed) => builder.cause(typed).build(),
         _ => builder.build(),
     }
-}
-
-fn has_missing_encoder_result_refusal(error: &DynamoError) -> bool {
-    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
-    while let Some(error) = current {
-        if let Some(error) = error.downcast_ref::<DynamoError>()
-            && error.reason().as_str() == "backend.encoder_result_missing"
-        {
-            return true;
-        }
-        current = error.source();
-    }
-    false
 }
 
 /// Worker prologue statuses that reject only this request rather than indicate
