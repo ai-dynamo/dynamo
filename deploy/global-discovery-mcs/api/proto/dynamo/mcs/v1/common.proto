@@ -25,6 +25,9 @@ syntax = "proto3";
 //                           the current lease epoch. Register again.
 //   CLUSTER_NOT_REGISTERED  FAILED_PRECONDITION or NOT_FOUND. The cluster has
 //                           no registration in the clusterset.
+//   CLUSTER_ID_IN_USE       ALREADY_EXISTS. Another cluster instance holds an
+//                           active lease on the cluster id. Do not register
+//                           again until it expires or is deleted.
 //   TOO_MANY_ENDPOINTS      INVALID_ARGUMENT. An endpoint set exceeds 1000
 //                           endpoints.
 //   TOO_MANY_WATCHERS       RESOURCE_EXHAUSTED. The replica serves
