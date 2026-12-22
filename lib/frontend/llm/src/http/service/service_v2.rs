@@ -4426,6 +4426,7 @@ mod tests {
         install_readiness_formats();
         temp_env::with_vars(
             [
+                (dynamo_generate_format::FORMAT_ENV, None),
                 (VLLM_ENABLE_INFERENCE_V1_GENERATE_ENV, None::<&str>),
                 (SGLANG_ENABLE_GENERATE_ENV, None),
             ],

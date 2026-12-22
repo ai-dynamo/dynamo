@@ -93,6 +93,7 @@ fn readiness_requires_public_generate_only_for_a_matching_format() {
     for vllm_generate in [None, Some("1")] {
         temp_env::with_vars(
             [
+                (dynamo_generate_format::FORMAT_ENV, None),
                 (SGLANG_ENABLE_GENERATE_ENV, Some("1")),
                 (VLLM_ENABLE_INFERENCE_V1_GENERATE_ENV, vllm_generate),
             ],
