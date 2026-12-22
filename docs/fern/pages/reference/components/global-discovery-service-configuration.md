@@ -72,17 +72,23 @@ no flag names one. It works with an implementation that does the following:
 
 The network must also let pods reach each other's addresses between clusters, both ways: routers
 reach frontends, and Pool Relays reach routers. The `topology.kubernetes.io/region` label on imported
-slices is optional: `--cluster-region` gives the region of a cluster whose slices have none. The
-service reads EndpointSlices, never `ServiceImport`s: the imported ones, and the router Service's own.
-KEP-1645 makes imported EndpointSlices optional, so an implementation can follow the standard and
-still give only a `ServiceImport` with a ClusterSetIP. That is not enough: each Pool Relay streams
-its pool's state to every router replica, so it needs each replica's own address. With an
-implementation that imports no EndpointSlices, this mode lists no pools and no router replicas, and
-only warns that the EndpointSlices list nothing. In that case, or with an implementation that has its
-own API group in place of `multicluster.x-k8s.io`, run the service with
-`--pool-discovery registrations` instead. The two modes are alternatives. In registrations mode, Pool
-Relays register their pools over HTTP, and routers are listed with `--router` or register themselves
-with `--router-discovery registrations`.
+slices is optional: `--cluster-region` gives the region of a cluster whose slices have none.
+
+The service reads EndpointSlices, never `ServiceImport`s: the imported ones, and the router Service's
+own. Each Pool Relay connects to every router replica to stream its pool's state, so it needs each
+replica's own address, which only EndpointSlices list. KEP-1645 leaves the data path to each
+implementation and makes imported EndpointSlices optional. Its model is a client that connects to a
+Service through the ClusterSetIP of its `ServiceImport`. That model fits the opposite direction, in
+which Global Routers connect to the Pool Relays. Global Routers do that today only for static pools,
+which name their Pool Relay with `--pool-relay`, and not for the pools that this service lists.
+[DEP #21087](https://github.com/ai-dynamo/dynamo/issues/21087) proposes it for listed pools,
+including support in this mode for implementations that import no EndpointSlices. Today, with such
+an implementation, this mode lists no pools and no router replicas, and only warns that the
+EndpointSlices list nothing. Until Global Routers can connect to the Pool Relays that this service
+lists, run the service with `--pool-discovery registrations` in that case. Do the same with an
+implementation that has its own API group in place of `multicluster.x-k8s.io`. The two modes are
+alternatives. In registrations mode, Pool Relays register their pools over HTTP, and routers are
+listed with `--router` or register themselves with `--router-discovery registrations`.
 
 #### How This Mode Lists Pools
 
