@@ -457,6 +457,10 @@ See [Measurement Protocol in the Self-Benchmark Artifact](forward-pass-metrics-t
   Lowest-cost candidates kept per `router_selection` row. `0` keeps every scored candidate; the selected worker is always kept.
 </ParamField>
 
+<ParamField path="DYN_REQUEST_TRACE_PAYLOAD_SAMPLE_RATIO" type="number" default="1.0">
+  Fraction of eligible requests in `[0.0, 1.0]` that emit a `request_payload` row, decided by a deterministic hash of the request ID. Applies whenever `request_payload` capture is enabled, either through `DYN_REQUEST_TRACE_RECORDS` or the legacy `DYN_AUDIT_FORCE_LOGGING` alias, and has no effect otherwise. Invalid values keep every request and log a warning. Other record types are not sampled.
+</ParamField>
+
 <ParamField path="DYN_REQUEST_TRACE_SINKS" type="string" default="file">
   Comma-separated sinks: `file`, `stderr`, `nats`, `otel`, and `s3`.
 </ParamField>
