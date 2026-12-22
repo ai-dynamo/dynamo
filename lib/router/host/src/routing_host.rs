@@ -64,6 +64,7 @@ pub use builder::{LlmDispatch, MultimodalCache, RoutingHostBuilder};
 pub(super) use cancellation::cancelled_error;
 use cancellation::{CleanupBudget, DispatchCancellation, StagedKv, await_with_cleanup_policy};
 pub(crate) use hosted::hosted_request;
+pub(crate) use kv::observe_request_inputs;
 use kv_selection::{RoutingRequestParts, SelectionOptions, WorkerSelection};
 use occupancy::HostedOccupancy;
 pub(crate) use request_guard::prompt_private_blocks;
@@ -719,7 +720,9 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
     ///
     /// On the KV plane, `query_instance_id` performs an advisory selection:
     ///    - Returns the best matching worker ID without routing the request
-    ///    - Does NOT update any router local states
+    ///    - Does NOT update any router local states. A worker-selection policy still sees the
+    ///      selection as admitted, not as a preview, so a policy that keeps its own state may
+    ///      update it: `dynamo-sticky-min-load` binds the session to the returned worker.
     ///    - Response includes worker_instance_id and token_data annotations
     ///
     /// The built-in Random and RoundRobin plane has no KV query path: it selects a worker and

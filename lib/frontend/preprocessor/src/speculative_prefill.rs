@@ -181,6 +181,19 @@ impl OAIChatLikeRequest for SpeculativePrefillRequest {
     }
 }
 
+/// Whether the request gets a next-turn warmup, which renders its messages again after the
+/// response.
+pub(super) fn enabled(request: &NvCreateChatCompletionRequest, runtime_lora: bool) -> bool {
+    request
+        .nvext
+        .as_ref()
+        .and_then(|ext| ext.agent_hints.as_ref())
+        .and_then(|hints| hints.speculative_prefill)
+        .unwrap_or(false)
+        && !runtime_lora
+        && !super::has_custom_content(request)
+}
+
 /// Optionally wraps a chat completion response stream to enable speculative
 /// next-turn prefill. When `nvext.speculative_prefill` is set, the returned
 /// stream accumulates the assistant response text and, on completion, spawns
@@ -205,14 +218,7 @@ pub(super) fn maybe_wrap_stream(
     tasks: &PrefillTasks,
     runtime_lora: bool,
 ) -> Pin<Box<dyn Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send>> {
-    let enabled = request
-        .nvext
-        .as_ref()
-        .and_then(|ext| ext.agent_hints.as_ref())
-        .and_then(|hints| hints.speculative_prefill)
-        .unwrap_or(false);
-
-    if !enabled || runtime_lora || super::has_custom_content(request) {
+    if !enabled(request, runtime_lora) {
         return stream;
     }
 

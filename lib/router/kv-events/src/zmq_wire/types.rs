@@ -3,6 +3,7 @@
 
 use serde::Deserialize;
 use serde::Serialize;
+use serde::de::IgnoredAny;
 
 use dynamo_kv_hashing::multimodal::BlockExtraInfo;
 
@@ -148,6 +149,11 @@ pub enum RawKvEvent {
         /// Session that triggered this store or reuse report.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
+        /// Per block, aligned with `block_hashes`: whether its `extra_keys` hold a key a
+        /// request cannot reproduce, which folds its hash. Derived while decoding, never
+        /// on the wire.
+        #[serde(skip)]
+        extra_key_folds: Option<Vec<bool>>,
     },
     BlockRemoved {
         block_hashes: Vec<BlockHashValue>,
@@ -262,6 +268,10 @@ pub enum ExtraKeyItem {
     Unsigned(u64),
     Float(f64),
     Bool(bool),
+    /// Any shape no other variant decodes: `nil`, a map, another list, or a
+    /// msgpack extension. It decodes so one such key does not drop the batch, and
+    /// its block folds.
+    Opaque(IgnoredAny),
 }
 
 fn deserialize_text<'de, D>(deserializer: D) -> Result<String, D::Error>

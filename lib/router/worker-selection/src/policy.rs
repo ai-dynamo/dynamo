@@ -1428,7 +1428,27 @@ mod row_source_tests {
 
     #[test]
     fn decode_progress_reads_are_lazy_and_scoped_to_the_declaring_picker() {
-        use crate::experimental::decode_progress::{DECODE_PROGRESS, DecodeProgressByRow};
+        use crate::experimental::decode_progress::{
+            DECODE_PROGRESS, DecodeProgress, DecodeProgressByRow, PartialDecodeProgress,
+        };
+        use crate::host::DecodeProgressSource;
+
+        #[derive(Default)]
+        struct RecordingSource {
+            calls: RefCell<Vec<(&'static str, WorkerWithDpRank)>>,
+        }
+
+        impl DecodeProgressSource for RecordingSource {
+            fn complete(&self, worker: WorkerWithDpRank) -> Option<DecodeProgress> {
+                self.calls.borrow_mut().push(("complete", worker));
+                None
+            }
+
+            fn partial(&self, worker: WorkerWithDpRank) -> Option<PartialDecodeProgress> {
+                self.calls.borrow_mut().push(("partial", worker));
+                None
+            }
+        }
 
         struct DeclaresProgress;
         impl WorkerFilter for DeclaresProgress {
@@ -1475,8 +1495,10 @@ mod row_source_tests {
                 input: WorkerInputView<'_>,
             ) -> Result<usize, WorkerSelectionPolicyError> {
                 assert!(input.decode_progress(input.len()).is_none());
+                assert!(input.partial_decode_progress(input.len()).is_none());
                 for _ in 0..self.reads {
                     assert!(input.decode_progress(1).is_none());
+                    assert!(input.partial_decode_progress(1).is_none());
                 }
                 Ok(1)
             }
@@ -1502,11 +1524,7 @@ mod row_source_tests {
             ("repeated live reads", DECODE_PROGRESS, true, 2, 2),
             ("missing source", DECODE_PROGRESS, false, 1, 0),
         ] {
-            let calls = RefCell::new(Vec::new());
-            let provider = |worker| {
-                calls.borrow_mut().push(worker);
-                None
-            };
+            let provider = RecordingSource::default();
             let request = WorkerSelectionRequest::new(
                 request_info(None, 64, None, None, &CallerHints::NONE),
                 16,
@@ -1522,8 +1540,9 @@ mod row_source_tests {
             let pick = policy.select_rows(&request, &table, None, None).unwrap();
             assert_eq!(pick.worker, expected_worker, "{case}");
             assert_eq!(
-                *calls.borrow(),
-                vec![expected_worker; expected_calls],
+                *provider.calls.borrow(),
+                [("complete", expected_worker), ("partial", expected_worker)]
+                    .repeat(expected_calls),
                 "{case}"
             );
         }

@@ -350,6 +350,18 @@ fn internal_error_type() -> String {
         .to_string()
 }
 
+/// `error_type` for a genuine 404 (unknown model, unmatched or disabled route)
+/// that is not a load-shed rejection. Same reasoning as `unavailable_error_type`:
+/// `map_error_code_to_error_type` checks `code == overload_status_code()`
+/// first, and an operator can configure `DYN_HTTP_OVERLOAD_STATUS_CODE=404`,
+/// which would otherwise relabel every one of these 404s as "Overloaded".
+fn not_found_error_type() -> String {
+    StatusCode::NOT_FOUND
+        .canonical_reason()
+        .expect("404 is IANA-registered")
+        .to_string()
+}
+
 /// Classify an untyped error response for legacy request metrics by status code.
 fn classify_error_for_metrics(code: StatusCode) -> ErrorType {
     // Same reason as `map_error_code_to_error_type`: the configured overload
@@ -638,7 +650,7 @@ impl ErrorMessage {
     pub fn model_not_found() -> ErrorResponse {
         let code = StatusCode::NOT_FOUND;
         record_local_failure(ErrorClass::NotFound);
-        let error_type = map_error_code_to_error_type(code);
+        let error_type = not_found_error_type();
         (
             code,
             Json(ErrorMessage {
@@ -647,7 +659,7 @@ impl ErrorMessage {
                 code: code.as_u16(),
                 details: None,
                 context_length: None,
-                metric_error_type: None,
+                metric_error_type: Some(ErrorType::NotFound),
             }),
         )
     }
@@ -1290,7 +1302,7 @@ pub(super) fn context_from_headers<T: Send + Sync + 'static>(
     request_id: String,
     headers: &HeaderMap,
 ) -> Result<Context<T>, ErrorResponse> {
-    context_from_headers_with_input_trigger(request, request_id, headers, |_| None)
+    context_from_headers_with_input_trigger(request, request_id, headers, |_| InputTrigger::Other)
 }
 
 fn context_from_headers_with_input_trigger<T, F>(
@@ -1301,7 +1313,7 @@ fn context_from_headers_with_input_trigger<T, F>(
 ) -> Result<Context<T>, ErrorResponse>
 where
     T: Send + Sync + 'static,
-    F: FnOnce(&T) -> Option<InputTrigger>,
+    F: FnOnce(&T) -> InputTrigger,
 {
     let agent_context = agent_context_from_headers(headers);
     context_from_headers_with_agent_context(
@@ -1322,7 +1334,7 @@ fn context_from_headers_with_agent_context<T, F>(
 ) -> Result<Context<T>, ErrorResponse>
 where
     T: Send + Sync + 'static,
-    F: FnOnce(&T) -> Option<InputTrigger>,
+    F: FnOnce(&T) -> InputTrigger,
 {
     let metadata = extract_metadata_from_http(headers)
         .map_err(|err| ErrorMessage::request_headers_too_large(&err.to_string()))?;
@@ -1333,7 +1345,7 @@ where
             SESSION_AFFINITY_CONTEXT_KEY,
             SessionAffinityId::new(agent_context.session_id.as_str()),
         );
-        agent_context.input_trigger = classify_input_trigger(request.content());
+        agent_context.input_trigger = Some(classify_input_trigger(request.content()));
         request.insert(AGENT_CONTEXT_CONTEXT_KEY, agent_context);
     }
     Ok(request)
@@ -1367,7 +1379,9 @@ pub(super) fn preprocessed_context_from_headers(
 > {
     let agent_context = agent_context_from_headers(headers);
     request.agent_context = agent_context.clone();
-    context_from_headers_with_agent_context(request, request_id, headers, agent_context, |_| None)
+    context_from_headers_with_agent_context(request, request_id, headers, agent_context, |_| {
+        InputTrigger::Other
+    })
 }
 
 fn copy_context_metadata<T: Send + Sync + 'static, U: Send + Sync + 'static>(
@@ -1610,7 +1624,7 @@ async fn handler_completions(
     };
     let mut request =
         context_from_headers_with_input_trigger(request, request_id, &headers, |request| {
-            Some(classify_completion_request(request))
+            classify_completion_request(request)
         })?;
     if let Some(runtime_lora) = runtime_lora {
         request.insert(RUNTIME_LORA_CONTEXT_KEY, runtime_lora);
@@ -3105,7 +3119,7 @@ async fn handler_chat_completions(
     };
     let mut request =
         match context_from_headers_with_input_trigger(request, request_id, &headers, |request| {
-            Some(classify_chat_request(request))
+            classify_chat_request(request)
         }) {
             Ok(request) => request,
             Err(error) => {
@@ -3118,7 +3132,8 @@ async fn handler_chat_completions(
         request.insert(RUNTIME_LORA_CONTEXT_KEY, runtime_lora);
     }
     attach_upstream_elapsed(&mut request, &headers, state.nvext_enabled());
-    if let Some(captured) = dynamo_telemetry::request_trace::payload::capture_http_headers(&headers)
+    if let Some(captured) =
+        dynamo_telemetry::request_trace::payload::capture_http_headers(request.id(), &headers)
     {
         request.insert(
             dynamo_telemetry::request_trace::payload::HTTP_HEADERS_CONTEXT_KEY,
@@ -3359,14 +3374,14 @@ fn unsupported_media_type_error() -> ErrorResponse {
 /// Returns the standard error response for a request body that exceeds the
 /// configured size limit.
 pub(super) fn payload_too_large_error() -> ErrorResponse {
+    let (limit, setting) = dynamo_runtime::config::env_config::http_body_limit_with_setting();
     ErrorMessage::from_http_error(
         ErrorClass::PayloadTooLarge,
         HttpError {
             code: StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
             message: format!(
-                "Request body exceeds the limit of {} MB set by {}",
-                get_body_limit() / (1024 * 1024),
-                env_llm::DYN_HTTP_BODY_LIMIT_MB
+                "Request body exceeds the limit of {} MB set by {setting}",
+                limit / (1024 * 1024),
             ),
         },
     )
@@ -5431,10 +5446,13 @@ fn responses_context_from_headers(
         session_affinity_header_value(headers).or(body_affinity)
     };
     let agent = session_id.map(|session_id| {
-        AgentContext::from(agent_context_header_values_for_session(headers, session_id))
+        AgentContext::from_header_values(
+            agent_context_header_values_for_session(headers, session_id),
+            InputTrigger::Other,
+        )
     });
     context_from_headers_with_agent_context(request, request_id, headers, agent, |request| {
-        Some(classify_response_request(request))
+        classify_response_request(request)
     })
 }
 
@@ -5522,7 +5540,8 @@ async fn handler_responses(
         explicit_body_affinity,
     )?;
     attach_upstream_elapsed(&mut request, &headers, state.nvext_enabled());
-    if let Some(captured) = dynamo_telemetry::request_trace::payload::capture_http_headers(&headers)
+    if let Some(captured) =
+        dynamo_telemetry::request_trace::payload::capture_http_headers(request.id(), &headers)
     {
         request.insert(
             dynamo_telemetry::request_trace::payload::HTTP_HEADERS_CONTEXT_KEY,
@@ -6165,22 +6184,39 @@ pub(crate) fn check_ready(state: &Arc<service_v2::State>) -> Result<(), ErrorRes
     Ok(())
 }
 
-/// Returns an OpenAI-compatible JSON `404` error response for an
-/// unmatched route.
-pub(crate) fn unmatched_route_response(method: &Method, uri: &Uri) -> ErrorResponse {
+/// Builds an OpenAI-compatible JSON `404` error response and records the
+/// not-found failure.
+fn not_found_response(message: String) -> ErrorResponse {
     let code = StatusCode::NOT_FOUND;
     record_local_failure(ErrorClass::NotFound);
     (
         code,
         Json(ErrorMessage {
-            message: format!("Route not found: {} {}", method, uri.path()),
-            error_type: map_error_code_to_error_type(code),
+            message,
+            error_type: not_found_error_type(),
             code: code.as_u16(),
             details: None,
             context_length: None,
             metric_error_type: None,
         }),
     )
+}
+
+/// Returns an OpenAI-compatible JSON `404` error response for an
+/// unmatched route.
+pub(crate) fn unmatched_route_response(method: &Method, uri: &Uri) -> ErrorResponse {
+    not_found_response(format!("Route not found: {} {}", method, uri.path()))
+}
+
+/// Returns an OpenAI-compatible JSON `404` error response for a mounted
+/// inference route whose endpoint type is switched off.
+pub(crate) fn disabled_endpoint_response(uri: &Uri) -> ErrorResponse {
+    not_found_response(format!(
+        "The `{}` endpoint is disabled on this frontend. \
+         If no registered model serves it, \
+         its workers may be stopped or still starting.",
+        uri.path()
+    ))
 }
 
 /// Canonical, customer-facing message for "model is registered but not yet
@@ -8431,6 +8467,8 @@ mod tests {
             .get::<AgentContext>(AGENT_CONTEXT_CONTEXT_KEY)
             .expect("context agent_context");
         assert_eq!(in_context.session_id, on_request.session_id);
+        assert_eq!(on_request.input_trigger, Some(InputTrigger::Other));
+        assert_eq!(in_context.input_trigger, on_request.input_trigger);
         assert!(
             Arc::ptr_eq(&in_context.agent_headers, &on_request.agent_headers),
             "headers are parsed once and the captured map is shared"
@@ -8454,7 +8492,7 @@ mod tests {
         let calls = std::cell::Cell::new(0);
         let classify = |_: &()| {
             calls.set(calls.get() + 1);
-            Some(InputTrigger::Other)
+            InputTrigger::ToolResult
         };
 
         context_from_headers_with_input_trigger(
@@ -8478,6 +8516,16 @@ mod tests {
         assert_eq!(calls.get(), 1);
         assert_eq!(
             source
+                .get::<AgentContext>(AGENT_CONTEXT_CONTEXT_KEY)
+                .unwrap()
+                .input_trigger,
+            Some(InputTrigger::ToolResult)
+        );
+
+        // Routes without a classifier still send a trigger.
+        let unclassified = context_from_headers((), "request-3".to_string(), &headers).unwrap();
+        assert_eq!(
+            unclassified
                 .get::<AgentContext>(AGENT_CONTEXT_CONTEXT_KEY)
                 .unwrap()
                 .input_trigger,
@@ -10258,6 +10306,21 @@ mod tests {
                     .contains("secret")
             );
         }
+    }
+
+    #[test]
+    fn tcp_message_size_error_returns_413_with_public_message() {
+        use dynamo_runtime::pipeline::network::egress::tcp_client::{
+            MAX_MESSAGE_SIZE_USER_MESSAGE, max_message_size_error,
+        };
+
+        let err = max_message_size_error(std::io::Error::other("7315 bytes (max: 4096 bytes)"));
+        let response = ErrorMessage::from_anyhow(err.into(), BACKUP_ERROR_MESSAGE);
+
+        assert_eq!(response.0, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(response.1.code, StatusCode::PAYLOAD_TOO_LARGE.as_u16());
+        assert_eq!(response.1.message, MAX_MESSAGE_SIZE_USER_MESSAGE);
+        assert!(!response.1.message.contains("7315"));
     }
 
     #[test]
@@ -12420,6 +12483,39 @@ mod tests {
             ErrorType::Overload
         );
         assert!(!response.1.message.contains("private"));
+    }
+
+    #[test]
+    fn not_found_routes_are_not_overload_when_status_collides() {
+        const CHILD: &str = "DYNAMO_TEST_NOT_FOUND_404_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "http::service::openai::tests::not_found_routes_are_not_overload_when_status_collides", "--nocapture"])
+                .env(CHILD, "1")
+                .env("DYN_HTTP_OVERLOAD_STATUS_CODE", "404")
+                .output().unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        assert_eq!(overload_status_code().as_u16(), 404);
+        let unknown_model = ErrorMessage::model_not_found();
+        assert_eq!(unknown_model.1.error_type, "Not Found");
+        assert_eq!(
+            extract_error_type_from_response(&unknown_model),
+            ErrorType::NotFound
+        );
+        let unmatched =
+            unmatched_route_response(&Method::GET, &Uri::from_static("/v1/nonexistent"));
+        assert_eq!(unmatched.1.error_type, "Not Found");
+        let disabled = disabled_endpoint_response(&Uri::from_static("/v1/chat/completions"));
+        assert_eq!(disabled.1.error_type, "Not Found");
     }
 
     #[tokio::test]

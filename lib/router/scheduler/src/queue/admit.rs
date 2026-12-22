@@ -4,6 +4,7 @@
 //! One admission on the actor: select a worker, book it, respond.
 
 use super::*;
+use crate::types::ScheduleMode;
 
 struct SelectedWorkerForRequest {
     selection: WorkerSelectionResult,
@@ -127,7 +128,6 @@ impl<
                 } else {
                     None
                 };
-                let progress = |worker| self.slots.decode_progress_for(worker);
                 // Held for this selection, so the snapshot the policy reads borrows live counters.
                 let resident_blocks = self
                     .resident_blocks
@@ -142,7 +142,8 @@ impl<
                             self.block_size,
                         )
                         .with_resident_blocks(resident_blocks.as_deref().map(|counts| &**counts))
-                        .with_decode_progress(Some(&progress)),
+                        .with_decode_progress(Some(&self.slots))
+                        .with_preview(matches!(request.mode, ScheduleMode::Preview { .. })),
                         prepared,
                         trace,
                     )

@@ -119,6 +119,7 @@ class TestOverrideSamplingParams:
             "sampling_options": {
                 "temperature": None,
                 "top_p": None,
+                "watermarking": None,
             }
         }
 
@@ -175,6 +176,12 @@ class TestOverrideSamplingParams:
 
         with pytest.raises(InvalidArgument, match="logit_bias"):
             HandlerBase._override_sampling_params(sampling_params, request)
+
+    @pytest.mark.parametrize("enabled", [False, True])
+    def test_unsupported_watermarking_is_rejected(self, enabled):
+        request = {"sampling_options": {"watermarking": enabled}}
+        with pytest.raises(InvalidArgument, match="watermarking"):
+            HandlerBase._override_sampling_params(MockSamplingParams(), request)
 
     def test_unknown_attributes_raise_error(self):
         """Test that unknown attributes raise a TypeError.

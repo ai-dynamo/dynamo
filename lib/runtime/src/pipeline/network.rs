@@ -43,7 +43,8 @@ use ingress::push_handler::WorkHandlerMetrics;
 
 pub use dynamo_planes::response::ResponsePlaneMode;
 pub(crate) use dynamo_planes::{
-    ACK_UNAVAILABLE_PREFIX, RequestControlMessage, RequestType, ResponseType,
+    ACK_REQUEST_TOO_LARGE_PREFIX, ACK_UNAVAILABLE_PREFIX, RequestControlMessage, RequestType,
+    ResponseType,
 };
 pub use dynamo_planes::{
     ConnectionInfo, ControlMessage, DEFAULT_SEND_BUFFER_COUNT, RESPONSE_ENCODE_CAPACITY_HINT,

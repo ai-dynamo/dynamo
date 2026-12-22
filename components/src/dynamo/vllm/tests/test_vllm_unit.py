@@ -3254,6 +3254,13 @@ class TestRealtimeWorkerFlag:
             parse_args()
 
 
+def test_build_sampling_params_openai_preserves_watermark_opt_out():
+    params = vllm_handlers.build_sampling_params_openai(
+        {"watermarking": False}, default_sampling_params={"watermarking": True}
+    )
+    assert params.watermarking is False
+
+
 def test_build_sampling_params_openai_maps_max_thinking_tokens():
     from dynamo.vllm.handlers import build_sampling_params_openai
 

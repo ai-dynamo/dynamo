@@ -251,48 +251,6 @@ pub type RequestClassifierError = dyn Error + Send + Sync + 'static;
 /// router or the worker path, not by the classifier.
 pub type AbortCause = dyn Error + Send + Sync + 'static;
 
-/// Optional per-request inputs a [`RequestClassifier`] declares.
-///
-/// The host reads [`RequestClassifier::required_request_inputs`] once at install and
-/// collects only the declared inputs, so classifiers that leave them unset pay zero
-/// overhead.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct RequestInputs(u8);
-
-impl RequestInputs {
-    /// Request no optional per-request inputs.
-    pub const NONE: Self = Self(0);
-    /// Request stable content hashes for complete prompt blocks and streamed output blocks
-    /// of choice 0. [`RequestProgress::prompt_sequence_hashes`] and
-    /// [`RequestProgress::output_sequence_hashes`] share the configured public or keyed
-    /// domain even when active-sequence load tracking is disabled or randomized.
-    pub const OUTPUT_HASHES: Self = Self(1 << 0);
-
-    #[inline]
-    pub const fn contains(self, other: Self) -> bool {
-        self.0 & other.0 == other.0
-    }
-
-    #[inline]
-    pub const fn is_empty(self) -> bool {
-        self.0 == 0
-    }
-
-    #[inline]
-    pub fn without(self, other: Self) -> Self {
-        Self(self.0 & !other.0)
-    }
-}
-
-impl std::ops::BitOr for RequestInputs {
-    type Output = Self;
-
-    #[inline]
-    fn bitor(self, rhs: Self) -> Self::Output {
-        Self(self.0 | rhs.0)
-    }
-}
-
 /// Request lifecycle events, delivered to [`RequestClassifier::on_event`] one
 /// at a time in lifecycle order. A terminal event can arrive without a prior
 /// `Sent`: an attempt that recorded a worker via selection but was never
@@ -317,6 +275,11 @@ pub enum ClassifyEvent {
     Completed {
         request_id: String,
         worker: WorkerWithDpRank,
+        /// Final context token count of the completed attempt (expanded replay prompt plus
+        /// output tokens generated on that attempt). Resets on retry so discarded tokens
+        /// from an earlier attempt are not counted; use this for logical work accounting
+        /// rather than [`RequestProgress::context_tokens`], which is a monotonic high-water
+        /// mark across attempts.
         context_tokens: Option<usize>,
     },
     Aborted {
@@ -324,6 +287,46 @@ pub enum ClassifyEvent {
         worker: Option<WorkerWithDpRank>,
         error: Option<Arc<AbortCause>>,
     },
+}
+
+/// Opt-in request-signal groups a [`RequestClassifier`] can declare through
+/// [`RequestClassifier::required_request_inputs`].
+///
+/// The host reads this once at install and records each group only when requested, so
+/// classifiers that do not opt in pay no per-request storage or streaming overhead.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct RequestInputs(u8);
+
+impl RequestInputs {
+    /// No optional request inputs.
+    pub const NONE: Self = Self(0);
+    /// Prompt token IDs, readable through [`RequestProgress::prompt_tokens`].
+    pub const PROMPT_TOKENS: Self = Self(1 << 0);
+    /// Streamed primary-choice output token IDs, readable through
+    /// [`RequestProgress::output_tokens`].
+    pub const OUTPUT_TOKENS: Self = Self(1 << 1);
+    /// Unpadded multimodal routing tokens and per-block media identities.
+    /// See [`RequestProgress::mm_routing_tokens`] and [`RequestProgress::mm_block_hashes`].
+    pub const MM_ROUTING_INFO: Self = Self(1 << 2);
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+}
+
+impl std::ops::BitOr for RequestInputs {
+    type Output = Self;
+
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
 }
 
 /// User-provided request classifier.
@@ -349,6 +352,12 @@ pub trait RequestClassifier: Send + 'static {
         WorkerInputs::NONE
     }
 
+    /// Declare optional per-request signal groups the host records on [`RequestProgress`].
+    /// The host reads this once at install and records each group only when requested.
+    fn required_request_inputs(&self) -> RequestInputs {
+        RequestInputs::NONE
+    }
+
     /// `workers` covers every worker rank eligible for this request under its pin, allowed
     /// workers, availability, and routing constraints, in unspecified order, with the groups
     /// [`Self::required_worker_inputs`] declares; it is empty when that is
@@ -372,14 +381,6 @@ pub trait RequestClassifier: Send + 'static {
     }
 
     async fn on_event(&mut self, _event: ClassifyEvent) {}
-
-    /// Declare optional per-request inputs the host should capture for this classifier.
-    ///
-    /// Read once at install. Defaults to [`RequestInputs::NONE`] so deployments pay zero
-    /// overhead when the active classifier does not request them.
-    fn required_request_inputs(&self) -> RequestInputs {
-        RequestInputs::NONE
-    }
 
     /// The classifier's dispatch gate, read once at install. With a gate installed, the router
     /// asks it about each queue head before dispatch and keeps a held head queued. Key the lane
@@ -535,8 +536,14 @@ pub trait DispatchGate: Send + Sync + 'static {
     /// preference order. The host accepts only the current head with room on its target.
     /// Pass the key used to classify the request and stop at the first accepted candidate.
     /// A readiness probe can run this hook too. Only a dispatch pass wakes the chosen lane.
+    ///
+    /// `is_lane_head(key, request_id)` says whether the request heads its lane now. The queue
+    /// orders each lane, so only its head can dispatch; a request behind it waits even when it
+    /// would fit. Ask it before letting a queued request shape a decision, such as holding
+    /// room for it. The answer can change between passes, so do not cache it.
     fn prepare(
         &self,
+        _is_lane_head: &dyn Fn(LaneKey, &str) -> bool,
         _can_dispatch: &mut dyn FnMut(LaneKey, &str, Option<WorkerWithDpRank>) -> bool,
     ) {
     }
