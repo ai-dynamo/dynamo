@@ -404,6 +404,14 @@ async fn prefill_task(
                 return Ok(None);
             }
             let rendered = formatter.render_prompt(&prefill_request)?;
+            // Warmup re-renders the original history, without the foreground's
+            // printable NUL projection. Skip instead of warming different tokens.
+            if rendered.as_str().contains('\0') {
+                tracing::debug!(
+                    "Skipping speculative prefill: rendered prompt contains a NUL byte"
+                );
+                return Ok(None);
+            }
             if preprocessing_cancel.is_cancelled() {
                 return Ok(None);
             }
@@ -807,6 +815,73 @@ mod tests {
         assert_eq!(wrapped.collect::<Vec<_>>().await.len(), 2);
         assert!(tasks.tracker.is_empty());
         assert_eq!(backend.generate_calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn nul_warmup_is_skipped_before_tokenization_and_dispatch() {
+        use dynamo_tokenizers::traits::{Decoder, Encoder};
+        use dynamo_tokenizers::{DecodeResult, EncodeSegment, Encoding};
+
+        struct UnexpectedTokenizer;
+
+        impl Encoder for UnexpectedTokenizer {
+            fn encode(&self, _input: &str) -> Result<Encoding> {
+                panic!("NUL warmup must stop before flat tokenization");
+            }
+
+            fn encode_segments(&self, _segments: &[EncodeSegment<'_>]) -> Result<Encoding> {
+                panic!("NUL warmup must stop before segmented tokenization");
+            }
+        }
+
+        impl Decoder for UnexpectedTokenizer {
+            fn decode(&self, _token_ids: &[u32], _skip: bool) -> Result<DecodeResult> {
+                panic!("NUL warmup must not decode tokens");
+            }
+        }
+
+        impl Tokenizer for UnexpectedTokenizer {}
+
+        let config: ChatTemplate = serde_json::from_value(json!({
+            "bos_token": "<x>",
+            "chat_template": "{{ bos_token }}{% for m in messages %}{{ m.content }}{% endfor %}"
+        }))
+        .unwrap();
+        let PromptFormatter::OAI(formatter) =
+            PromptFormatter::from_parts(config, ContextMixins::new(&[]), true).unwrap();
+
+        for (segmented, content) in [(false, "hello\0world"), (true, "hello\0<x>world")] {
+            for role in ["user", "system", "tool"] {
+                let mut message = json!({"role": role, "content": content});
+                if role == "tool" {
+                    message["tool_call_id"] = json!("call_nul");
+                }
+                let request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
+                    "model": "test-model", "messages": [message]
+                }))
+                .unwrap();
+                let request = SpeculativePrefillRequest::from_request(&request);
+                let rendered = formatter.render_prompt(&request).unwrap();
+                assert!(rendered.as_str().contains('\0'));
+                assert_eq!(rendered.encode_segments().is_some(), segmented);
+                let backend = Arc::new(StallingBackend::default());
+                let context_slot = PrefillContextSlot::new(None);
+                let tasks = test_tasks(None);
+                prefill_task(
+                    backend.clone(),
+                    tasks.preprocessing(formatter.clone(), Arc::new(UnexpectedTokenizer)),
+                    request,
+                    "answer".to_string(),
+                    &context_slot,
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+                assert!(context_slot.lock().is_none());
+                assert_eq!(backend.generate_calls(), 0, "{role}, segmented={segmented}");
+                assert_eq!(tasks.preprocessing_admission.available_permits(), 1);
+            }
+        }
     }
 
     #[tokio::test]

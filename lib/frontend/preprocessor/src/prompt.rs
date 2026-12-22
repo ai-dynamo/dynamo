@@ -49,11 +49,11 @@ pub trait MediaRequestExt {
     fn media_io_kwargs(&self) -> Option<&serde_json::Value>;
 }
 
-fn escaped_tool_text_buffer(size: Option<usize>) -> Result<String> {
+fn escaped_message_text_buffer(size: Option<usize>) -> Result<String> {
     let allocation_error = || {
         DynamoError::builder()
             .error_type(ErrorType::Internal)
-            .message("Could not reserve memory for escaped tool output")
+            .message("Could not reserve memory for escaped message text")
             .build()
     };
     let mut buffer = String::new();
@@ -63,9 +63,12 @@ fn escaped_tool_text_buffer(size: Option<usize>) -> Result<String> {
     Ok(buffer)
 }
 
-/// Encode binary NULs only in tool result text. In affected strings, quote existing
-/// backslashes too, so an actual NUL and the characters `\u0000` remain distinguishable.
-pub(super) fn escape_tool_output_nuls(messages: &mut serde_json::Value) -> Result<bool> {
+/// Encode NULs in the selected message roles' text. In affected strings, quote
+/// existing backslashes too, so an actual NUL and the characters `\u0000` remain distinguishable.
+pub(super) fn escape_message_text_nuls(
+    messages: &mut serde_json::Value,
+    roles: &[&str],
+) -> Result<bool> {
     use serde_json::Value;
 
     fn escape(text: &mut String) -> Result<bool> {
@@ -80,7 +83,7 @@ pub(super) fn escape_tool_output_nuls(messages: &mut serde_json::Value) -> Resul
                 _ => 0,
             })
         });
-        let mut printable = escaped_tool_text_buffer(size)?;
+        let mut printable = escaped_message_text_buffer(size)?;
         let mut start = 0;
         for (at, matched) in text.match_indices(['\\', '\0']) {
             printable.push_str(&text[start..at]);
@@ -97,7 +100,10 @@ pub(super) fn escape_tool_output_nuls(messages: &mut serde_json::Value) -> Resul
     };
     let mut changed = false;
     for message in messages {
-        if message["role"] != "tool" {
+        if !message["role"]
+            .as_str()
+            .is_some_and(|role| roles.contains(&role))
+        {
             continue;
         }
         match message.get_mut("content") {
@@ -301,14 +307,14 @@ fn prompt_formatter_with_history_from_mdc_with(
 mod tests {
 
     #[test]
-    fn tool_text_allocation_failures_are_internal() {
+    fn message_text_allocation_failures_are_internal() {
         use anyhow::Context;
         use dynamo_error::http::{
             ClientErrorAction, find_canonical_error_in_chain, http_action_for_error,
         };
 
         for size in [None, Some(usize::MAX)] {
-            let error = super::escaped_tool_text_buffer(size)
+            let error = super::escaped_message_text_buffer(size)
                 .context("Failed to apply prompt template")
                 .unwrap_err();
             let error = find_canonical_error_in_chain(error.as_ref()).unwrap();
