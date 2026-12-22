@@ -1241,7 +1241,9 @@ mod tests {
             if route_to_encoder {
                 let error = result.unwrap_err();
                 assert_eq!(error.error_type(), ErrorType::ResponseTimeout);
-                assert!(error.to_string().contains("timed out"), "{error}");
+                assert!(error.message().contains("--route-to-encoder requires"));
+                let cause = std::error::Error::source(&error).unwrap();
+                assert!(cause.to_string().contains("timed out"), "{cause}");
             } else {
                 result.unwrap();
             }
