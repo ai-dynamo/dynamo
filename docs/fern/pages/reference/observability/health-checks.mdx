@@ -82,9 +82,10 @@ enabled. For disaggregated deployments, the worker set must have the required
 prefill and decode roles. The check uses the model catalog without sending
 an inference request or waiting for every worker replica or KV-cache event.
 
-If a registered model's exact ID matches the full suffix, such as `foo/ready`,
-the request resolves to that model's metadata. Check for `"ready": true` in
-the response to confirm readiness.
+If a model is registered with the ID `foo/ready`, `GET /v1/models/foo/ready`
+returns metadata for `foo/ready` with `200 OK`. That response has no `ready`
+field. Check for `"ready": true` in the response to confirm serving readiness
+for `foo`.
 
 | HTTP status | Meaning |
 | --- | --- |

@@ -123,16 +123,38 @@ kubectl port-forward -n <namespace> svc/<frontend-service-name> 8000:8000
 
 Wait for the readiness endpoint to return `200 OK` with `"ready": true` for
 the model you pass to `--model`. URL-encode the model name if it contains a slash.
-The example uses `jq` to check the response.
+The example uses `jq` and makes up to 20 requests with a five-second timeout per
+request.
 
 ```bash
-READINESS=$(curl -fsS 'http://localhost:8000/v1/models/<url-encoded-model-name>/ready') && \
-jq -es 'length == 1 and .[0].ready == true' <<< "$READINESS" >/dev/null
+(
+  READINESS_URL='http://localhost:8000/v1/models/<url-encoded-model-name>/ready'
+  for ((attempt = 1; attempt <= 20; attempt++)); do
+    if result=$(curl -fs --max-time 5 -w '\n%{http_code}' "$READINESS_URL") &&
+      [[ "$result" == *$'\n200' ]]; then
+      body=${result%$'\n200'}
+      if jq -es 'length == 1 and .[0].ready == true' <<< "$body" >/dev/null; then
+        echo 'Model is ready.'
+        exit 0
+      fi
+      if jq -e '.object == "model" and (has("ready") | not)' <<< "$body" >/dev/null; then
+        echo 'The URL returned model metadata. Use the inference check below.' >&2
+        exit 1
+      fi
+    fi
+    if ((attempt < 20)); then
+      sleep 10
+    fi
+  done
+  echo 'Timed out waiting for model readiness. Check the deployment and port-forward.' >&2
+  exit 1
+)
 ```
 
-If a model named `<model>/ready` is registered, the readiness URL resolves to that
-model's metadata. In that case, send a short request to the inference endpoint you
-plan to benchmark, using the same model name you pass to `--model`.
+If a model named `<model>/ready` is registered, the readiness URL returns that
+model's metadata without a `ready` field. In that case, send a short request to
+the inference endpoint you plan to benchmark, using the same model name you
+pass to `--model`.
 
 Once the readiness check or the short inference request succeeds, run AIPerf.
 
