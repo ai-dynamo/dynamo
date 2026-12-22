@@ -1141,22 +1141,6 @@ mod tests {
     use dynamo_runtime::error::ErrorClass;
 
     #[test]
-    fn missing_encoder_result_exception_keeps_its_retry_reason() {
-        pyo3::Python::initialize();
-        pyo3::Python::attach(|py| {
-            let error = crate::errors::EncoderResultMissing::new_err("missing encoder result");
-            let typed = super::python_exception_to_dynamo(py, &error);
-            assert_eq!(typed.class(), ErrorClass::Unavailable);
-            assert_eq!(typed.reason().as_str(), "backend.unavailable");
-            let cause = std::error::Error::source(&typed)
-                .unwrap()
-                .downcast_ref::<dynamo_runtime::error::DynamoError>()
-                .unwrap();
-            assert_eq!(cause.reason().as_str(), "backend.encoder_result_missing");
-        });
-    }
-
-    #[test]
     fn http_statuses_map_to_semantic_classes() {
         assert_eq!(error_class_for_http_status(400), ErrorClass::InvalidRequest);
         assert_eq!(

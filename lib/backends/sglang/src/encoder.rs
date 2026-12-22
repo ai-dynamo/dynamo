@@ -907,6 +907,16 @@ mod tests {
         );
         assert_eq!(refused.public_message(), Some(MEDIA_POLICY_REFUSAL));
         assert_eq!(refused.message(), MEDIA_POLICY_REFUSAL);
+        use dynamo_generate_format::{ErrorPhase, GenerateFormat};
+        let format = crate::generate_format::SglangFormat::native();
+        for phase in [
+            ErrorPhase::Dispatch,
+            ErrorPhase::Stream { cancelled: false },
+        ] {
+            let rendered = format.worker_error(&refused, phase);
+            assert_eq!(rendered.status, StatusCode::BAD_REQUEST);
+            assert_eq!(rendered.message, MEDIA_POLICY_REFUSAL);
+        }
         encode_requests(request(&[("image_url", &[IMAGE])]), "req", &local_only).unwrap();
         for blocked in ["http://127.0.0.1/a.png", "http://localhost/a.png"] {
             assert!(

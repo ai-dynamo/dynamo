@@ -31,7 +31,7 @@ import pytest
 import pytest_asyncio
 from aiohttp import web
 
-from dynamo._core import Context, _raise_routed_http_error
+from dynamo._core import Context, EncoderResultMissing, _raise_routed_http_error
 from dynamo.llm import HttpAsyncEngine, HttpError, HttpService
 from dynamo.runtime import DistributedRuntime
 
@@ -54,6 +54,7 @@ MSG_CONTAINS_INVALID_ARGUMENT = "This message contains an invalid argument."
 MSG_CONTAINS_INTERNAL_ERROR = "This message contains an internal server error."
 MSG_CONTAINS_ROUTED_ERROR = "This message contains a routed worker's error."
 MSG_CONTAINS_ENGINE_BUSY = "This message finds the engine busy."
+MSG_CONTAINS_ENCODER_RESULT_MISSING = "This message is missing its encoder result."
 MSG_CONTAINS_PROFILER_ACTIVE = "This message finds the profiler already active."
 MSG_SETS_RESPONSE_HEADER = "This message sets a response header."
 RUNTIME_ERROR_PREFIX = "runtime-http-error:"
@@ -197,6 +198,8 @@ class MockHttpEngine:
             raise ValueError(MSG_CONTAINS_INVALID_ARGUMENT)
         elif MSG_CONTAINS_INTERNAL_ERROR.lower() in user_message.lower():
             raise RuntimeError("Simulated internal error")
+        elif MSG_CONTAINS_ENCODER_RESULT_MISSING.lower() in user_message.lower():
+            raise EncoderResultMissing("missing encoder result")
         elif MSG_CONTAINS_ROUTED_ERROR.lower() in user_message.lower():
             # A worker's HttpError(503) as a routed engine raises it; escaping
             # the engine keeps the worker's status.
@@ -402,6 +405,12 @@ async def test_chat_completion_success(http_server):
 
 
 HTTP_ERROR_CASES = (
+    (
+        MSG_CONTAINS_ENCODER_RESULT_MISSING,
+        503,
+        "Service temporarily unavailable",
+        "Service Unavailable",
+    ),
     (MSG_CONTAINS_ERROR, 400, "Bad Request", "Bad Request"),
     (
         MSG_CONTAINS_STATUS_ERROR,
