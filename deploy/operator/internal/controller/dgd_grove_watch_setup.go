@@ -24,6 +24,7 @@ import (
 
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	commoncontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
+	groveconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	grovev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	corev1 "k8s.io/api/core/v1"
@@ -166,7 +167,7 @@ func (s *groveWatchSetup) resolveOwningPodCliqueSet(
 	}
 
 	switch controllerRef.Kind {
-	case "PodCliqueSet":
+	case groveconstants.KindPodCliqueSet:
 		return s.getPodCliqueSet(ctx, podClique.Namespace, controllerRef)
 	case "PodCliqueScalingGroup":
 		pcsg := &grovev1alpha1.PodCliqueScalingGroup{}
@@ -191,7 +192,7 @@ func (s *groveWatchSetup) resolvePodCliqueSetOwner(
 	if controllerRef == nil ||
 		(controllerRef.APIVersion != grovev1alpha1.SchemeGroupVersion.String() &&
 			controllerRef.APIVersion != grovev1beta1.SchemeGroupVersion.String()) ||
-		controllerRef.Kind != "PodCliqueSet" {
+		controllerRef.Kind != groveconstants.KindPodCliqueSet {
 		return nil, false
 	}
 	return s.getPodCliqueSet(ctx, pcsg.Namespace, controllerRef)

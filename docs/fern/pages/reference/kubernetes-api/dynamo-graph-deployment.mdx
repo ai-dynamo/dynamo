@@ -176,8 +176,21 @@ metadata:
       {"workerHash":"12345678","digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
 ```
 
-After draining one worker, add its Pod UID as `drainedPodUID` in the JSON object. Dynamo
-publishes permission after staging the digest and rechecking the effective replica budget.
+After draining one worker, set `drainedPodUID` to its Pod UID in the `nvidia.com/grove-runtime-update`
+annotation. Replace the example hash, digest, and Pod UID with your worker's values.
+
+```json
+{
+  "workerHash": "12345678",
+  "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "drainedPodUID": "4d898070-30c4-45ea-9eac-44b7f4e76b88"
+}
+```
+
+After staging the digest and rechecking the effective replica budget, Dynamo writes the
+`grove.io/in-place-sidecar-update` annotation on the PodCliqueSet. This authorizes Grove to
+update the specified Pod's `runtime` sidecar.
+
 Grove checks container status and the engine container ID. Verify runtime registration,
 routing state, and inference manually before restoring traffic or authorizing another UID.
 Remove only `drainedPodUID` to revoke further writes and retain the staged digest for new Pods.

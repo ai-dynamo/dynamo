@@ -22,6 +22,7 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
 	dynamotesting "github.com/ai-dynamo/dynamo/deploy/operator/internal/testing"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/testing/operatorenv"
+	groveconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -406,7 +407,7 @@ func TestGroveRuntimeRevisionController(t *testing.T) {
 	liveWorker := &grovev1alpha1.PodClique{
 		Name: dynamo.GroveComponentResourceName(before.Name, "worker"), Namespace: dgd.Namespace,
 		OwnerReferences: []metav1.OwnerReference{
-			*metav1.NewControllerRef(before, grovev1alpha1.SchemeGroupVersion.WithKind("PodCliqueSet")),
+			*metav1.NewControllerRef(before, grovev1alpha1.SchemeGroupVersion.WithKind(groveconstants.KindPodCliqueSet)),
 		},
 		Spec: *before.Spec.Template.Cliques[0].Spec.DeepCopy(),
 	}

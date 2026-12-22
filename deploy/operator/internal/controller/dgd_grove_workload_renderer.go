@@ -29,6 +29,7 @@ import (
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	commoncontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
+	groveconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	grovev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -149,7 +150,7 @@ func observeGroveRuntimeWorker(ctx context.Context, reader client.Reader, pcs *g
 
 	// A previous or unrelated child cannot authorize a change under this PCS.
 	owner := metav1.GetControllerOf(worker)
-	if !worker.DeletionTimestamp.IsZero() || owner == nil || owner.UID != pcs.UID || owner.Name != pcs.Name || owner.Kind != "PodCliqueSet" ||
+	if !worker.DeletionTimestamp.IsZero() || owner == nil || owner.UID != pcs.UID || owner.Name != pcs.Name || owner.Kind != groveconstants.KindPodCliqueSet ||
 		(owner.APIVersion != grovev1alpha1.SchemeGroupVersion.String() && owner.APIVersion != grovev1beta1.SchemeGroupVersion.String()) {
 		return nil, nil
 	}
