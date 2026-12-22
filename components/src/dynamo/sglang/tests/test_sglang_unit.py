@@ -73,7 +73,7 @@ from dynamo.sglang.publisher import (
     finish_worker_teardown,
     set_forward_pass_metrics_worker_id,
 )
-from dynamo.sglang.request_handlers.handler_base import BaseWorkerHandler
+from dynamo.sglang.request_handlers.handler_base import BaseWorkerHandler, LoraMixin
 from dynamo.sglang.request_handlers.llm.decode_handler import DecodeWorkerHandler
 from dynamo.sglang.tests.conftest import make_cli_args_fixture
 
@@ -3999,3 +3999,42 @@ def test_main_preserves_worker_failure(monkeypatch):
 
     with pytest.raises(RuntimeError, match="worker failed"):
         sglang_main.main()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(5)
+async def test_unload_lora_keeps_the_lock_a_queued_load_waits_on():
+    """An unload that ends with the adapter gone must not drop the lock that a
+    queued load holds, or a later unload takes a new lock and runs beside it."""
+    handler = LoraMixin()
+    handler._init_lora_tracking()
+    handler.lora_id_for_name["tenant-a"] = 1
+    handler.generate_endpoint = None
+    release_unload = asyncio.Event()
+
+    async def _unload_lora_adapter(_req):
+        await release_unload.wait()
+        return SimpleNamespace(success=True, error_message=None)
+
+    handler.engine = SimpleNamespace(
+        tokenizer_manager=SimpleNamespace(unload_lora_adapter=_unload_lora_adapter)
+    )
+
+    async def _unload():
+        return [r async for r in handler.unload_lora({"lora_name": "tenant-a"})]
+
+    unload_task = asyncio.create_task(_unload())
+    await asyncio.sleep(0)
+    queued_lock = handler._get_lora_lock("tenant-a")
+    assert queued_lock.locked()
+    queued_load = asyncio.create_task(queued_lock.acquire())
+    await asyncio.sleep(0)
+
+    release_unload.set()
+    results = await unload_task
+    await queued_load
+
+    assert results[-1]["status"] == "success"
+    assert handler._get_lora_lock("tenant-a") is queued_lock
+    queued_lock.release()
+
