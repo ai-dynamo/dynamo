@@ -1119,8 +1119,13 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn wspt_promotion_can_expose_work_without_another_capacity_event() {
+    async fn busy_wspt_scheduler(
+        cancel: &CancellationToken,
+    ) -> (
+        Arc<crate::test_utils::TestScheduler>,
+        Arc<ActiveSequencesMultiWorker<NoopSequencePublisher>>,
+        watch::Sender<HashMap<WorkerId, SimpleWorkerConfig>>,
+    ) {
         let mut class = PolicyProfile::synthetic(None, RouterQueuePolicy::Wspt)
             .default_class()
             .clone();
@@ -1131,8 +1136,7 @@ mod tests {
             max_num_seqs: Some(1),
             ..Default::default()
         };
-        let cancel = CancellationToken::new();
-        let (scheduler, slots, _configs) = local_test_scheduler_with(
+        let (scheduler, slots, configs) = local_test_scheduler_with(
             HashMap::from([(0, worker.clone()), (1, worker)]),
             PolicyProfile::from_classes(vec![class], None).unwrap(),
             16,
@@ -1147,6 +1151,13 @@ mod tests {
             scheduler.schedule_request(active).await.unwrap();
             scheduler.mark_prefill_completed(id).await.unwrap();
         }
+        (scheduler, slots, configs)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wspt_promotion_can_expose_work_without_another_capacity_event() {
+        let cancel = CancellationToken::new();
+        let (scheduler, slots, _configs) = busy_wspt_scheduler(&cancel).await;
 
         // This lone head is due at 1,000 ms. Spending the promotion interval
         // on it would delay the shared heap's head change until 1,100 ms.
@@ -1181,6 +1192,60 @@ mod tests {
         assert!(admitted_worker(&mut newer).is_none());
         drop(pinned);
         scheduler.admission_barrier().await.unwrap();
+        scheduler.free("right").await.unwrap();
+        let admitted = tokio::time::timeout(Duration::from_secs(1), newer)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(admitted.response.best_worker, WorkerWithDpRank::new(1, 0));
+        for id in ["long", "short"] {
+            scheduler.mark_prefill_completed(id).await.unwrap();
+            scheduler.free(id).await.unwrap();
+        }
+        slots.assert_completely_drained(Instant::now());
+        cancel.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_a_promoted_head_rechecks_the_request_it_deferred() {
+        let cancel = CancellationToken::new();
+        let (scheduler, slots, _configs) = busy_wspt_scheduler(&cancel).await;
+        let start = Instant::now();
+        let mut head = request(ScheduleMode::TrackedWithLifecycle {
+            request_id: "head".into(),
+        });
+        head.allowed_worker_ids = Some(HashSet::from([1]));
+        head.isl_tokens = 50;
+        let head = submit(&scheduler, head).await;
+        tokio::time::advance(Duration::from_millis(40)).await;
+        let mut long = tracked("long");
+        long.allowed_worker_ids = Some(HashSet::from([0]));
+        long.isl_tokens = 900;
+        let mut older = submit(&scheduler, long).await;
+        tokio::time::advance(Duration::from_millis(460)).await;
+        let mut short = tracked("short");
+        short.allowed_worker_ids = Some(HashSet::from([1]));
+        short.isl_tokens = 10;
+        let mut newer = submit(&scheduler, short).await;
+        scheduler.free("left").await.unwrap();
+        scheduler.admission_barrier().await.unwrap();
+
+        // Let the timer promote the head at 1,000 ms and defer the long request
+        // at 1,100 ms. Advancing directly to 1,200 ms would coalesce both checks.
+        tokio::time::sleep_until(start + Duration::from_millis(1_200)).await;
+        assert!(admitted_worker(&mut older).is_none());
+        assert_eq!(scheduler.pending_count(), 3);
+        drop(head);
+
+        // No admission barrier here: cancellation alone must wake the long
+        // request, even though the cheaper replacement still needs the right worker.
+        let admitted = tokio::time::timeout(Duration::from_millis(50), older)
+            .await
+            .expect("cancellation should expose the overdue request")
+            .unwrap();
+        assert_eq!(admitted.response.best_worker, WorkerWithDpRank::new(0, 0));
+        assert!(admitted_worker(&mut newer).is_none());
+        assert_eq!(scheduler.pending_count(), 1);
         scheduler.free("right").await.unwrap();
         let admitted = tokio::time::timeout(Duration::from_secs(1), newer)
             .await

@@ -627,8 +627,8 @@ struct PolicyClassQueue<T> {
     due_entries: BTreeSet<(DueKey, u64)>,
     /// A timer can compare a due entry with its lane head without scanning the heap.
     aging_entries: BTreeMap<(DueKey, u64), (Option<LaneId>, QueuePriority)>,
-    /// Already due, but unable to displace their head when the timer fired. They
-    /// still promote at the next dispatch and must not arm the same timer again.
+    /// Already due, but unable to displace their head when the timer fired.
+    /// They promote at the next dispatch or rearm if that head is removed.
     deferred_aging: BTreeSet<(DueKey, u64)>,
     /// With head expiry, the root of every lane, blocked or not, whose due time is finite.
     expiring_roots: BTreeSet<LaneRoot>,
@@ -1505,8 +1505,8 @@ impl<T> PolicyQueue<T> {
     }
 
     /// Called when [`Self::next_promotion`] fires. A timer-only wake must not spend
-    /// the promotion interval unless a head can change. Check due entries once,
-    /// using the order both entries would have after the same promotion pass.
+    /// the promotion interval unless a head can change. Compare both entries
+    /// as they would order after the same promotion pass.
     pub fn poll_promotion(&mut self, now: Instant) -> bool {
         if self.next_promotion_at.is_some_and(|at| now < at) {
             return false;
@@ -1787,7 +1787,25 @@ impl<T> PolicyQueue<T> {
         }
         let class = &mut self.classes[class_index];
         let mut removed = Vec::with_capacity(remove.len());
+        // Cleanup can skip dispatch when the replacement head is blocked.
+        // A request that lost to the removed head may now outrank the replacement.
+        let mut rearm_deferred = |lane, heap: &BinaryHeap<PolicyQueueEntry<T>>| {
+            let Some(&last) = class.deferred_aging.last() else {
+                return;
+            };
+            for entry in heap {
+                if let Some(due) = entry.aging_key() {
+                    let key = (due, entry.enqueue_seq);
+                    if key <= last && class.deferred_aging.remove(&key) {
+                        class.aging_entries.insert(key, (lane, entry.priority));
+                    }
+                }
+            }
+        };
         let mut root_removed = take_from_heap(&mut class.pending, remove, &mut removed);
+        if root_removed {
+            rearm_deferred(None, &class.pending);
+        }
         let PolicyClassQueue {
             ready_by_lane,
             blocked_lanes,
@@ -1798,6 +1816,7 @@ impl<T> PolicyQueue<T> {
         ready_by_lane.retain(|lane, ready| {
             if take_from_heap(ready, remove, &mut removed) {
                 root_removed = true;
+                rearm_deferred(Some(*lane), ready);
                 // A lane is blocked when its root could not dispatch. Once that root leaves,
                 // nothing has checked the lane's next head: unblock the lane, as head expiry
                 // does, so the next dispatch checks it.
@@ -2498,6 +2517,30 @@ mod tests {
         queue.assert_indexes_match_entries();
         queue.retain(|payload| *payload != "pinned");
         queue.assert_indexes_match_entries();
+    }
+
+    #[test]
+    fn cancellation_rearms_only_the_lane_that_lost_its_head() {
+        let mut queue = wspt_queue();
+        let origin = queue.deadline_origin();
+        let keyed = QueueLane::Keyed(LaneKey::new("session"));
+        enqueue_wspt(&mut queue, QueueLane::Shared, "unrelated", 10, Some(3));
+        enqueue_wspt(&mut queue, keyed, "head", 50, Some(2));
+        enqueue_wspt(&mut queue, keyed, "deferred", 900, Some(4));
+        enqueue_wspt(&mut queue, keyed, "replacement", 10, Some(5));
+        queue.promote_overdue(origin + Duration::from_secs(2));
+        assert!(!queue.poll_promotion(origin + Duration::from_secs(4)));
+        assert_eq!(
+            queue.next_promotion(),
+            Some(origin + Duration::from_secs(5))
+        );
+        queue.retain(|id| *id != "head");
+        queue.assert_indexes_match_entries();
+        assert_eq!(
+            queue.next_promotion(),
+            Some(origin + Duration::from_secs(4))
+        );
+        assert!(queue.poll_promotion(origin + Duration::from_secs(4)));
     }
 
     #[test]
