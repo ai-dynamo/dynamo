@@ -60,9 +60,11 @@ async fn check(
     } else {
         request.body
     };
-    match validate(&body) {
-        Err(error) => return failure(StatusCode::BAD_REQUEST, error),
-        Ok(true) => match single_shard(client, endpoint).await {
+    if let Err(error) = validate(&body) {
+        return failure(StatusCode::BAD_REQUEST, error);
+    }
+    if body.get("names").is_some() {
+        match single_shard(client, endpoint).await {
             Ok(true) => {}
             Ok(false) => {
                 return failure(
@@ -71,8 +73,7 @@ async fn check(
                 );
             }
             Err(error) => return failure(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
-        },
-        Ok(false) => {}
+        }
     }
 
     // One listener fans the check out to the deployment's scheduler ranks.
@@ -131,8 +132,7 @@ async fn check(
     }
 }
 
-/// Returns whether this request needs the tensor and pipeline topology checked.
-fn validate(body: &Value) -> Result<bool, &'static str> {
+fn validate(body: &Value) -> Result<(), &'static str> {
     let body = body.as_object().ok_or("Expected a JSON object")?;
     if body
         .keys()
@@ -153,7 +153,7 @@ fn validate(body: &Value) -> Result<bool, &'static str> {
         return Err("Use selector all, target or draft");
     }
     let Some(names) = body.get("names") else {
-        return Ok(false);
+        return Ok(());
     };
     if action != "raw_checksum"
         || !names.as_array().is_some_and(|names| {
@@ -165,7 +165,7 @@ fn validate(body: &Value) -> Result<bool, &'static str> {
     {
         return Err("names requires raw_checksum and a nonempty list of tensor names");
     }
-    Ok(true)
+    Ok(())
 }
 
 async fn single_shard(
