@@ -346,7 +346,6 @@ async def test_resume_retries_reregistration_after_partial_pause_recovery_failur
     controller._collective_rpc.assert_not_called()
     assert handler._reject_new_requests is False
 
-    # A subsequent call is now a clean idempotent no-op.
     third_resume = await handler.resume_memory_occupation({})
     assert third_resume == {"status": "ok", "message": "Memory already resumed"}
     handler.generate_endpoint.register_endpoint_instance.assert_awaited_once()
@@ -376,6 +375,39 @@ async def test_resume_recovers_after_release_rollback_reregister_failure():
     assert resume_res == {"status": "ok", "message": "Memory resumed"}
     handler.generate_endpoint.register_endpoint_instance.assert_awaited_once()
     handler._pause_controller.resume.assert_not_awaited()
+    assert handler._reject_new_requests is False
+
+
+@pytest.mark.asyncio
+async def test_release_rollback_reregisters_when_unregister_raises():
+    """When unregister_endpoint_instance() raises (e.g., discovery applied
+    removal before failing), rollback must still attempt re-registration and
+    leave resume_memory_occupation() retryable if that re-registration fails.
+    """
+    handler = _make_handler()
+    handler.generate_endpoint.unregister_endpoint_instance = AsyncMock(
+        side_effect=RuntimeError("discovery write failed after apply")
+    )
+
+    result = await handler.release_memory_occupation({})
+    assert result["status"] == "error"
+    handler.generate_endpoint.register_endpoint_instance.assert_awaited_once()
+    assert handler._endpoint_unregistered is False
+    assert handler._reject_new_requests is False
+
+    handler.generate_endpoint.register_endpoint_instance = AsyncMock(
+        side_effect=RuntimeError("discovery unavailable")
+    )
+    failed_rollback = await handler.release_memory_occupation({})
+    assert failed_rollback["status"] == "error"
+    assert handler._endpoint_unregistered is True
+    assert handler._reject_new_requests is True
+
+    handler.generate_endpoint.register_endpoint_instance = AsyncMock()
+    resume_res = await handler.resume_memory_occupation({})
+    assert resume_res == {"status": "ok", "message": "Memory resumed"}
+    handler.generate_endpoint.register_endpoint_instance.assert_awaited_once()
+    assert handler._endpoint_unregistered is False
     assert handler._reject_new_requests is False
 
 

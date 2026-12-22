@@ -288,7 +288,6 @@ async def test_wake_up_retries_reregistration_after_partial_pause_recovery_failu
     handler.engine_client.wake_up.assert_not_awaited()
     handler.engine_client.resume_generation.assert_awaited_once()
 
-    # Subsequent wake_up is now an idempotent no-op.
     third_wake = await handler.wake_up({})
     assert third_wake == {"status": "ok", "message": "Engine already awake"}
     handler.generate_endpoint.register_endpoint_instance.assert_awaited_once()
@@ -319,3 +318,33 @@ async def test_wake_up_recovers_after_sleep_rollback_reregister_failure():
     handler.generate_endpoint.register_endpoint_instance.assert_awaited_once()
     handler.engine_client.wake_up.assert_not_awaited()
     handler.engine_client.resume_generation.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_sleep_rollback_reregisters_when_unregister_raises():
+    """When unregister_endpoint_instance() raises (e.g., discovery applied
+    removal before failing), rollback must still attempt re-registration and
+    leave wake_up() retryable if that re-registration fails.
+    """
+    handler = _make_handler()
+    handler.generate_endpoint.unregister_endpoint_instance = AsyncMock(
+        side_effect=RuntimeError("discovery write failed after apply")
+    )
+
+    result = await handler.sleep({"level": 1})
+    assert result["status"] == "error"
+    handler.generate_endpoint.register_endpoint_instance.assert_awaited_once()
+    assert handler._endpoint_unregistered is False
+
+    handler.generate_endpoint.register_endpoint_instance = AsyncMock(
+        side_effect=RuntimeError("discovery unavailable")
+    )
+    failed_rollback = await handler.sleep({"level": 1})
+    assert failed_rollback["status"] == "error"
+    assert handler._endpoint_unregistered is True
+
+    handler.generate_endpoint.register_endpoint_instance = AsyncMock()
+    wake_res = await handler.wake_up({})
+    assert wake_res == {"status": "ok", "message": "Engine woke"}
+    handler.generate_endpoint.register_endpoint_instance.assert_awaited_once()
+    assert handler._endpoint_unregistered is False

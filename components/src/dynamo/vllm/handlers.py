@@ -1437,8 +1437,10 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             try:
                 # Step 1: Unregister endpoint instance before memory transitions.
                 if self.generate_endpoint is not None:
-                    await self.generate_endpoint.unregister_endpoint_instance()
+                    # Set before awaiting: a discovery write can apply removal
+                    # and still raise, so rollback must attempt re-registration.
                     self._endpoint_unregistered = True
+                    await self.generate_endpoint.unregister_endpoint_instance()
                     logger.info(
                         "[Sleep] Unregistered endpoint from discovery - worker removed from routing pool"
                     )

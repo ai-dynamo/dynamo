@@ -455,8 +455,10 @@ class HandlerBase(BaseGenerativeHandler):
                 await self._set_reject_new_requests(True)
 
                 if self.generate_endpoint is not None:
-                    await self.generate_endpoint.unregister_endpoint_instance()
+                    # Set before awaiting: a discovery write can apply removal
+                    # and still raise, so rollback must attempt re-registration.
                     self._endpoint_unregistered = True
+                    await self.generate_endpoint.unregister_endpoint_instance()
 
                 timeout_s = float(body.get("timeout_s", 30.0))
                 await self._wait_for_inflight_requests(timeout_s)
