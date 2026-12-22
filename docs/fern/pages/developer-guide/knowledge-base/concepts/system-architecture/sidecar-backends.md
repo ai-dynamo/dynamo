@@ -150,6 +150,8 @@ For deployment examples, see the
 the [vLLM guide](../../modular-components/backends/vllm/sidecar.md#deploy-on-kubernetes),
 and the [TensorRT-LLM guide](../../modular-components/backends/tensorrt-llm/sidecar.md#deploy-on-kubernetes).
 
+Engine metrics stay in `main`. The platform chart's `dynamo-worker` `PodMonitor` scrapes them from any worker pod that declares a container port named `engine-http`; see [Scrape Engine Metrics in Sidecar Mode](../../../../kubernetes/operations/observability.mdx#scrape-engine-metrics-in-sidecar-mode) and [Engine Metrics](../../../../kubernetes/model-deployment/migrate-to-sidecar-backends.md#engine-metrics).
+
 ### Shared Files Between Engine and Sidecar
 
 The sidecar loads the tokenizer and chat template itself. Where it finds them
