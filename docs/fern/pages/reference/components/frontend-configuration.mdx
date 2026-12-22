@@ -1676,12 +1676,15 @@ or `on`, case-insensitive.
 
 ### NUL characters in message text
 
-With `--dyn-chat-processor dynamo`, if rendering user, system, or tool-result text would
-leave a NUL in the chat prompt, the Rust chat preprocessor shows that character to the model
-as the six printable characters `\u0000`. This applies to scalar content and text content parts.
-It doubles existing backslashes only in strings containing NUL. NUL-free strings and
-non-text content parts retain their original contents, and the original request is preserved.
-Existing successful tool-output rendering is retained before user or system text is projected.
+With `--dyn-chat-processor dynamo`, the Rust chat preprocessor retries when a rendered chat
+prompt contains NUL. It first escapes tool-result text and uses a successful NUL-free render
+unchanged. If needed, it tries user-only escaping, then system-only escaping, independently
+from the tool-escaped messages, before trying both roles.
+
+Each escaped NUL becomes the six printable characters `\u0000`. This applies to scalar
+content and text content parts. Existing backslashes are doubled only in strings containing
+NUL. NUL-free strings and non-text content parts retain their original contents, and the
+original request is preserved.
 
 This changes the text the model sees rather than passing through the actual NUL.
 The behavior applies with either control-token setting. The frontend still rejects an actual

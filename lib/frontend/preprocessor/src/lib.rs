@@ -4343,15 +4343,20 @@ impl OpenAIPreprocessor {
             // cannot join two control-token halves.
             drop(formatted_prompt);
             let reject_nul = || invalid_argument_error("Rendered chat prompt contains a NUL byte");
-            let mut messages = if let Some(messages) = request.template_messages_json_override() {
-                messages
-            } else if let Some(messages) = request.typed_messages() {
-                dynamo_protocols::types::chat_messages_for_function_template(messages)
-                    .map_err(|_| reject_nul())?
-            } else {
-                serde_json::to_value(request.messages()).map_err(|_| reject_nul())?
+            let tool_retry_messages = || -> Result<_> {
+                let mut messages = if let Some(messages) = request.template_messages_json_override()
+                {
+                    messages
+                } else if let Some(messages) = request.typed_messages() {
+                    dynamo_protocols::types::chat_messages_for_function_template(messages)
+                        .map_err(|_| reject_nul())?
+                } else {
+                    serde_json::to_value(request.messages()).map_err(|_| reject_nul())?
+                };
+                let projected = prompt::escape_message_text_nuls(&mut messages, &["tool"])?;
+                Ok((messages, projected))
             };
-            let tool_text_projected = prompt::escape_message_text_nuls(&mut messages, &["tool"])?;
+            let (messages, tool_text_projected) = tool_retry_messages()?;
             let mut view = NormalizedArgsRequest {
                 inner: request,
                 messages_override: Some(messages),
@@ -4370,14 +4375,57 @@ impl OpenAIPreprocessor {
                 }
                 drop(formatted_prompt);
             }
-            // Preserve successful tool-only retries: the template may already
-            // escape user/system NULs, and projecting them again changes its text.
-            if !prompt::escape_message_text_nuls(
+            // A template may already escape the other role. Try each separately
+            // before changing both; partial render errors can still need both.
+            let user_text_projected = prompt::escape_message_text_nuls(
                 view.messages_override.as_mut().ok_or_else(reject_nul)?,
-                &["user", "system"],
-            )? {
+                &["user"],
+            )?;
+            let user_render_error = if user_text_projected {
+                match self.formatter.render_prompt(&view) {
+                    Ok(prompt) => {
+                        if !prompt.as_str().contains('\0') {
+                            return Ok(Some(prompt));
+                        }
+                        None
+                    }
+                    Err(error) => Some(error),
+                }
+            } else {
+                None
+            };
+            if user_text_projected {
+                // Drop the failed owned message view before rebuilding.
+                view.messages_override = None;
+                view.messages_override = Some(tool_retry_messages()?.0);
+            }
+            let system_text_projected = prompt::escape_message_text_nuls(
+                view.messages_override.as_mut().ok_or_else(reject_nul)?,
+                &["system"],
+            )?;
+            if !system_text_projected {
+                return Err(user_render_error
+                    .map(Self::map_prompt_render_error)
+                    .unwrap_or_else(reject_nul));
+            }
+            match self.formatter.render_prompt(&view) {
+                Ok(prompt) => {
+                    if !prompt.as_str().contains('\0') {
+                        return Ok(Some(prompt));
+                    }
+                }
+                Err(error) if !user_text_projected => {
+                    return Err(Self::map_prompt_render_error(error));
+                }
+                Err(_) => {}
+            }
+            if !user_text_projected {
                 return Err(reject_nul());
             }
+            prompt::escape_message_text_nuls(
+                view.messages_override.as_mut().ok_or_else(reject_nul)?,
+                &["user"],
+            )?;
             formatted_prompt = self
                 .formatter
                 .render_prompt(&view)
@@ -10481,6 +10529,133 @@ mod token_data_tests {
                     "{path}: {error:#}"
                 );
                 assert!(format!("{error:#}").contains("NUL"), "{path}: {error:#}");
+                assert_eq!(serde_json::to_value(&request).unwrap(), original);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn nul_retry_preserves_template_escaped_user_or_system_text() {
+        let tokenizer = ModelDeploymentCard::load_from_disk(TINYLLAMA_DIR, None)
+            .unwrap()
+            .tokenizer;
+        for (json_role, raw_index, printable) in [
+            ("system", 1, r"user\u0000text"),
+            ("user", 0, r"system\u0000text"),
+        ] {
+            let template = "{% for m in messages %}<x>{% if m.role == 'ROLE' %}{{ m.content | tojson }}{% else %}{{ m.content }}{% endif %}{% endfor %}"
+                .replace("ROLE", json_role);
+            let (mut mdc, _dir) = tinyllama_card_with_template(ADDED_TOKEN_TOKENIZER, &template);
+            mdc.tokenizer = tokenizer.clone();
+            for protected in [true, false] {
+                let chat = chat_with_protection(&mdc, protected);
+                for with_tool in [false, true] {
+                    let mut messages = serde_json::json!([
+                        {"role":"system","content":"system\0text"},
+                        {"role":"user","content":"user\0text"}
+                    ]);
+                    if with_tool {
+                        messages.as_array_mut().unwrap().push(serde_json::json!({
+                            "role":"tool","tool_call_id":"c","content":"tool\0text"
+                        }));
+                    }
+                    let request = messages_request(messages.clone());
+                    let original = serde_json::to_value(&request).unwrap();
+                    messages[raw_index]["content"] = serde_json::json!(printable);
+                    if with_tool {
+                        messages[2]["content"] = serde_json::json!(r"tool\u0000text");
+                    }
+                    let reference = messages_request(messages);
+                    let raw = chat.formatter.render_prompt(&request).unwrap();
+                    let expected = chat.formatter.render_prompt(&reference).unwrap();
+                    assert!(raw.as_str().contains('\0'));
+                    assert!(!expected.as_str().contains('\0'));
+                    let rendered = chat.apply_template(&request).unwrap().unwrap();
+                    assert_eq!(
+                        rendered.as_str(),
+                        expected.as_str(),
+                        "json_role={json_role}, protected={protected}, tool={with_tool}"
+                    );
+                    let (processed, _, _) = chat.preprocess_request(&request, None).await.unwrap();
+                    let (expected_ids, _) = chat
+                        .gather_tokens(&reference, Some(&expected), None)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        processed.token_ids.as_slice(),
+                        expected_ids.as_slice(),
+                        "json_role={json_role}, protected={protected}, tool={with_tool}"
+                    );
+                    assert_eq!(serde_json::to_value(&request).unwrap(), original);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nul_retry_defers_partial_render_errors_and_preserves_final_errors() {
+        let template = concat!(
+            "{% if (messages[0].content|length > 2) != (messages[1].content|length > 2) %}",
+            "{{ raise_exception('partial projection is invalid') }}{% endif %}",
+            "{% for m in messages %}<x>{{ m.content }}{% endfor %}",
+        );
+        let (mdc, _dir) = tinyllama_card_with_template(ADDED_TOKEN_TOKENIZER, template);
+        let request_with = |system: &str, user: &str| {
+            messages_request(serde_json::json!([
+                {"role":"system","content":system}, {"role":"user","content":user}
+            ]))
+        };
+        for protected in [true, false] {
+            let chat = chat_with_protection(&mdc, protected);
+            for partial in [
+                request_with(r"s\u0000", "u\0"),
+                request_with("s\0", r"u\u0000"),
+            ] {
+                assert!(chat.formatter.render_prompt(&partial).is_err());
+            }
+            for (system, user, success) in [
+                ("s\0", "u\0", true),
+                ("s\0", "ok", false),
+                ("ok", "u\0", false),
+            ] {
+                let request = request_with(system, user);
+                let original = serde_json::to_value(&request).unwrap();
+                let raw = chat.formatter.render_prompt(&request).unwrap();
+                assert!(raw.as_str().contains('\0'));
+                let result = chat.apply_template(&request);
+                if success {
+                    assert_eq!(
+                        result.unwrap().unwrap().as_str(),
+                        r"<x>s\u0000<x>u\u0000",
+                        "protected={protected}"
+                    );
+                } else {
+                    let reference = request_with(
+                        if system.contains('\0') {
+                            r"s\u0000"
+                        } else {
+                            system
+                        },
+                        if user.contains('\0') {
+                            r"u\u0000"
+                        } else {
+                            user
+                        },
+                    );
+                    let expected = OpenAIPreprocessor::map_prompt_render_error(
+                        chat.formatter.render_prompt(&reference).unwrap_err(),
+                    );
+                    let actual = result.unwrap_err();
+                    let actual = actual.downcast_ref::<DynamoError>().unwrap();
+                    let expected = expected.downcast_ref::<DynamoError>().unwrap();
+                    assert_eq!(actual.error_type(), ErrorType::InvalidArgument);
+                    assert!(actual.message().contains("partial projection is invalid"));
+                    assert_eq!(
+                        actual.message(),
+                        expected.message(),
+                        "protected={protected}"
+                    );
+                }
                 assert_eq!(serde_json::to_value(&request).unwrap(), original);
             }
         }
