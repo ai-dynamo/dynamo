@@ -445,3 +445,31 @@ def test_media_order_cases_pair_every_image_with_its_labelled_owner(case_id):
     assert out_of_order_runs == 1
     # Fits deployments that cap images per prompt at four.
     assert images <= 4
+
+
+@pytest.mark.parametrize(
+    ("cond", "accepted"), [({"op": "<"}, True), ('{"op": "<"}', False)]
+)
+def test_literal_lt_fixture_rejects_a_stringified_object(cond, accepted):
+    case = next(
+        case
+        for case in build_regression_cases(probe.Case, "glm5")
+        if case.case_id == "regression_glm_literal_lt_keeps_argument_types"
+    )
+    arguments = {"cond": cond, "limits": {"<": 12}}
+    # Both shapes satisfy the schema, so only the exact expectation catches the string.
+    Draft202012Validator(case.tools[0]["function"]["parameters"]).validate(arguments)
+    result = probe.ChatResult(
+        finish_reason="tool_calls",
+        tool_calls=[
+            {
+                "id": "call-1",
+                "type": "function",
+                "function": {"name": "set_rule", "arguments": json.dumps(arguments)},
+            }
+        ],
+    )
+    errors, _ = probe.validate_result(case, result)
+    assert (
+        "unexpected_tool_calls" not in {item["kind"] for item in errors}
+    ) == accepted
