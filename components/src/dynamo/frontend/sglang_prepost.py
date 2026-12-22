@@ -2212,9 +2212,7 @@ class SglangStreamingPostProcessor:
             # eating a streamed "[" or "{" would corrupt the JSON.
             for token_id in held_ids + token_ids:
                 spelling = self._skipped_token_spelling(token_id)
-                if spelling and not all(
-                    char in ' \t\r\n[]{},:"' for char in spelling
-                ):
+                if spelling and not all(char in ' \t\r\n[]{},:"' for char in spelling):
                     self._guided_framing_discovered_markers.add(spelling)
             ordinary_tail = ""
             if token_ids and self.tokenizer.decode(
@@ -2417,8 +2415,7 @@ class SglangStreamingPostProcessor:
         markers = list(
             {
                 marker
-                for marker in getattr(self.tokenizer, "all_special_tokens", [])
-                or []
+                for marker in getattr(self.tokenizer, "all_special_tokens", []) or []
                 if isinstance(marker, str) and marker
             }
             | self._guided_framing_discovered_markers

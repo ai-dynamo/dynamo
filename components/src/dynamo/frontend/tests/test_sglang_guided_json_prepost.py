@@ -341,9 +341,7 @@ class TestGuidedJsonReviewRegressions:
             reasoning_parser=_reasoning_parser(),
             guided_json_is_content=True,
         )
-        choice = post.process_output(
-            {"token_ids": [2, 11], "finish_reason": "length"}
-        )
+        choice = post.process_output({"token_ids": [2, 11], "finish_reason": "length"})
         content = choice["delta"].get("content") or ""
         assert content == '{"value":123}'
         assert json.loads(content) == {"value": 123}
