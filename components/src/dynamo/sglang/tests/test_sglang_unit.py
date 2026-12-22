@@ -5,6 +5,7 @@
 
 import argparse
 import asyncio
+import gc
 import json
 import logging
 import os
@@ -13,7 +14,7 @@ import sys
 import tomllib
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 import torch
@@ -73,7 +74,8 @@ from dynamo.sglang.publisher import (
     finish_worker_teardown,
     set_forward_pass_metrics_worker_id,
 )
-from dynamo.sglang.request_handlers.handler_base import BaseWorkerHandler
+from dynamo.sglang.request_handlers import handler_base
+from dynamo.sglang.request_handlers.handler_base import BaseWorkerHandler, LoraMixin
 from dynamo.sglang.request_handlers.llm.decode_handler import DecodeWorkerHandler
 from dynamo.sglang.tests.conftest import make_cli_args_fixture
 
@@ -3056,8 +3058,11 @@ async def test_lora_registration_model_type_gate(
     assert "token_budget" in captured["runtime_config"].runtime_data
 
 
+@pytest.mark.timeout(5)
 @pytest.mark.asyncio
-async def test_lora_lock_serializes_queued_load_and_subsequent_unload(monkeypatch):
+async def test_lora_lock_serializes_queued_load_and_subsequent_unload(
+    monkeypatch, tmp_path
+):
     """Unloading a LoRA while a load is queued must not evict the lock entry.
 
     Regression test for #21308: previously LoraMixin popped the lock from a
@@ -3066,11 +3071,6 @@ async def test_lora_lock_serializes_queued_load_and_subsequent_unload(monkeypatc
     """
     if sglang_register is None:
         pytest.skip("dynamo.sglang.register is unavailable")
-
-    from unittest.mock import AsyncMock, MagicMock
-
-    from dynamo.sglang.request_handlers import handler_base
-    from dynamo.sglang.request_handlers.handler_base import LoraMixin
 
     events: list[str] = []
     unload_a_entered = asyncio.Event()
@@ -3108,7 +3108,7 @@ async def test_lora_lock_serializes_queued_load_and_subsequent_unload(monkeypatc
 
     fake_lora_manager = MagicMock()
     fake_lora_manager.download_lora = AsyncMock(
-        return_value={"status": "success", "local_path": "/tmp/v2"}
+        return_value={"status": "success", "local_path": str(tmp_path / "v2")}
     )
 
     monkeypatch.setattr(handler_base, "register_llm", fake_register_llm)
@@ -3139,9 +3139,8 @@ async def test_lora_lock_serializes_queued_load_and_subsequent_unload(monkeypatc
     handler.config = config
     handler._init_lora_tracking()
 
-    # Pre-seed adapter as loaded.
     handler.lora_id_for_name["tenant-a"] = 101
-    handler.lora_name_to_path["tenant-a"] = "/tmp/v1"
+    handler.lora_name_to_path["tenant-a"] = str(tmp_path / "v1")
 
     async def run_unload():
         return [c async for c in handler.unload_lora({"lora_name": "tenant-a"})]
@@ -3197,6 +3196,7 @@ async def test_lora_lock_serializes_queued_load_and_subsequent_unload(monkeypatc
     ]
 
 
+@pytest.mark.timeout(5)
 @pytest.mark.asyncio
 async def test_lora_lock_survives_failed_load_with_waiter_and_reclaims_when_idle(
     monkeypatch,
@@ -3204,12 +3204,6 @@ async def test_lora_lock_survives_failed_load_with_waiter_and_reclaims_when_idle
     """A failed load_lora must keep the lock shared with queued waiters, and
     reclaim the weak entry once no coroutine holds or awaits it.
     """
-    import gc
-    from unittest.mock import AsyncMock, MagicMock
-
-    from dynamo.sglang.request_handlers import handler_base
-    from dynamo.sglang.request_handlers.handler_base import LoraMixin
-
     fail_entered = asyncio.Event()
     release_fail = asyncio.Event()
     second_entered = asyncio.Event()
