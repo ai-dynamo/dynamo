@@ -137,8 +137,12 @@ as secrets. A caller that learns another identifier can reuse cached content
 stored under that scope for the same URL.
 </Warning>
 
-When session scoping is enabled, a missing or blank scope bypasses the local
-decoded-image cache, in-flight request deduplication, the shared encoded-image
-cache, and Dynamo-owned multimodal embedding caches. A valid scope partitions all of
-those caches. The scope does not partition backend KV cache keys; affinity can
+When session scoping is enabled, a missing or blank scope bypasses the worker
+`ImageLoader` decoded-image cache, in-flight request deduplication, the shared
+encoded-image cache, Dynamo-owned image embedding caches, and the SGLang E/PD
+video embedding cache. A valid scope partitions all of those caches. The
+optional Rust frontend decoded-image cache (`--frontend-decoding` with a
+positive `DYN_MULTIMODAL_LOADER_CACHE_GB`) is keyed by URL only and does not
+honor the scope, so keep it disabled when sessions need isolation. The scope
+does not partition backend KV cache keys; affinity can
 route a session back to the same worker, but KV identity remains content-based.
