@@ -254,6 +254,8 @@ These flags control which role this worker plays in a disaggregated deployment. 
 <ParamField path="--enable-rl" type="boolean" default="false">
   Enable reinforcement-learning training support. Selects RL-friendly vLLM defaults for token-in/token-out (TITO) workloads and per-token logprob parity. Mirrors `--enable-rl` on the SGLang backend.
 
+  Also registers the RL administration routes on the worker system server: `liveness_probe`, `pause_generation`, `resume_generation`, `flush_cache`, `abort_request`, the `update_weights_from_*` routes, `init_weights_update_group`, `destroy_weights_update_group`, `get_weight_version`, and `set_weight_version` (plus `load_lora` and `unload_lora` with LoRA enabled), all under `/engine/`. With this flag off, those routes are not registered and return HTTP 404.
+
   Environment variable: `DYN_ENABLE_RL`
 </ParamField>
 

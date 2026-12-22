@@ -551,7 +551,12 @@ def _cpu_engine_when_no_accelerator(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "reserved_path", ["control/start_profile", "update/model_taints"]
+    "reserved_path",
+    [
+        "control/start_profile",
+        "update/model_taints",
+        "control/update_weights_from_disk",
+    ],
 )
 def test_configured_engine_route_cannot_replace_built_in_route(reserved_path):
     handler = object.__new__(DecodeWorkerHandler)
@@ -606,7 +611,14 @@ def test_engine_generate_capability_registration_gate(
     )
 
 
-def test_builtin_engine_routes_include_model_taint_update(monkeypatch):
+@pytest.mark.parametrize(
+    ("rl_args", "rl_enabled"),
+    [({}, False), ({"enable_rl": False}, False), ({"enable_rl": True}, True)],
+    ids=["no-enable-rl-attribute", "rl-disabled", "rl-enabled"],
+)
+def test_builtin_engine_routes_register_weight_updates_only_when_rl_enabled(
+    monkeypatch, rl_args, rl_enabled
+):
     handler = object.__new__(DecodeWorkerHandler)
     handler.engine = SimpleNamespace(
         tokenizer_manager=SimpleNamespace(
@@ -617,7 +629,9 @@ def test_builtin_engine_routes_include_model_taint_update(monkeypatch):
         )
     )
     handler.generate_endpoint = object()
-    handler.config = SimpleNamespace(dynamo_args=SimpleNamespace(engine_routes=[]))
+    handler.config = SimpleNamespace(
+        dynamo_args=SimpleNamespace(engine_routes=[], **rl_args)
+    )
 
     registered_routes = []
     taint_route_endpoints = []
@@ -645,6 +659,18 @@ def test_builtin_engine_routes_include_model_taint_update(monkeypatch):
         "release_memory_occupation",
         "resume_memory_occupation",
     }
+    weight_update_routes = {
+        "control/update_weights_from_disk",
+        "control/update_weights_from_tensor",
+        "control/update_weights_from_distributed",
+        "control/update_weights_from_ipc",
+        "control/update_weight_version",
+    }
+    registered_paths = {path for path, _ in registered_routes}
+    if rl_enabled:
+        assert registered_paths >= weight_update_routes
+    else:
+        assert registered_paths.isdisjoint(weight_update_routes)
 
 
 def _make_sglang_config(**overrides):

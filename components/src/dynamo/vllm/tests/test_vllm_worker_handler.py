@@ -3826,6 +3826,34 @@ class TestRLAdminRouteHardening:
         assert await handler.get_weight_version({}) == previous
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "route",
+        [
+            "update_weights_from_disk",
+            "update_weights_from_distributed",
+            "init_weights_update_group",
+            "destroy_weights_update_group",
+        ],
+    )
+    async def test_weight_update_handlers_reject_engine_rpc_outside_their_set(
+        self, route
+    ):
+        handler = self._make_rl_handler()
+        handler._paused = True
+
+        response = await getattr(handler, route)(
+            {
+                "model_path": "/models/checkpoint-44",
+                "engine_rpc": "not_a_weight_update_method",
+            }
+        )
+
+        assert response["status"] == "error"
+        assert "'engine_rpc' must be one of" in response["message"]
+        handler.engine_client.collective_rpc.assert_not_awaited()
+        handler.engine_client.reset_prefix_cache.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_init_weights_update_group_succeeds_within_timeout(self):
         handler = _make_handler()
         handler._pause_lock = asyncio.Lock()

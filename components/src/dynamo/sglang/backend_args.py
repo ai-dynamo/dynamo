@@ -166,7 +166,12 @@ class DynamoSGLangArgGroup(ArgGroup):
             flag_name="--enable-rl",
             env_var="DYN_SGL_ENABLE_RL",
             default=False,
-            help="Enable RL metadata upload support.",
+            help=(
+                "Enable RL training support. Registers the built-in "
+                "/engine/control/update_weights_* and "
+                "/engine/control/update_weight_version routes on the worker "
+                "system server."
+            ),
         )
         add_argument(
             g,

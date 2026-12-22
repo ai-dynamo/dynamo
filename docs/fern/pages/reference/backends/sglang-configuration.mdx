@@ -91,7 +91,7 @@ The SGLang wrapper selects a worker role from these flags and the native `--disa
 </ParamField>
 
 <ParamField path="--enable-rl" type="boolean" default="false">
-  Enable reinforcement-learning training support. Registers the `call_tokenizer_manager` engine route for generic `tokenizer_manager` passthrough.
+  Enable reinforcement-learning training support. Registers the built-in weight-update routes on the worker system server: `/engine/control/update_weights_from_disk`, `/engine/control/update_weights_from_tensor`, `/engine/control/update_weights_from_distributed`, `/engine/control/update_weights_from_ipc`, and `/engine/control/update_weight_version`. With this flag off, those routes are not registered and return HTTP 404. Routes listed with `--engine-route` and the default pause, continue, and memory routes do not depend on this flag.
 
   Environment variable: `DYN_SGL_ENABLE_RL`
 </ParamField>

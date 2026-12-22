@@ -13,6 +13,7 @@ from unittest.mock import ANY, AsyncMock, Mock, patch
 import pytest
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 
+from dynamo.common.rl import RLRouteRegistry
 from dynamo.common.utils.endpoint_types import parse_endpoint_types
 from dynamo.llm import ModelInput, ModelType, WorkerType
 from dynamo.vllm.args import Config
@@ -88,6 +89,49 @@ def _make_factory(**overrides) -> WorkerFactory:
     }
     defaults.update(overrides)
     return WorkerFactory(**defaults)
+
+
+@pytest.mark.parametrize("enable_rl", [False, True])
+def test_register_engine_routes_registers_rl_routes_only_when_rl_enabled(enable_rl):
+    runtime = Mock()
+    handler = Mock()
+    handler.config.enable_rl = enable_rl
+    handler.rl_route_registry = RLRouteRegistry(runtime)
+
+    _make_factory().register_engine_routes(runtime, Mock(), handler, lora_enabled=True)
+
+    registered = {call.args[0] for call in runtime.register_engine_route.call_args_list}
+    operational = {
+        "update/model_taints",
+        "control/start_profile",
+        "control/stop_profile",
+        "control/sleep",
+        "control/wake_up",
+        "control/scale_elastic_ep",
+        "control/ep_capacity",
+    }
+    rl_routes = {
+        "liveness_probe",
+        "pause_generation",
+        "resume_generation",
+        "flush_cache",
+        "abort_request",
+        "update_weights_from_disk",
+        "update_weights_from_distributed",
+        "update_weights_from_tensor",
+        "init_weights_update_group",
+        "destroy_weights_update_group",
+        "get_weight_version",
+        "set_weight_version",
+        "load_lora",
+        "unload_lora",
+    }
+    if enable_rl:
+        assert registered == operational | rl_routes
+        assert handler.rl_route_registry.describe()["routes"] == sorted(rl_routes)
+    else:
+        assert registered == operational
+        assert handler.rl_route_registry.describe()["routes"] == []
 
 
 def test_register_request_cache_metrics_includes_multimodal_image_loader():
