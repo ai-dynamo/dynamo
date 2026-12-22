@@ -961,3 +961,17 @@ def test_config_rejects_unsafe_values(overrides: dict[str, object], message: str
 def test_decision_id_is_required():
     with pytest.raises(ValueError, match="decision_id"):
         plan_batch_schedule(_tick_input(), _config(), decision_id="")
+
+
+def test_drain_floor_ignores_floating_point_roundoff_on_exact_fit_headroom():
+    plan = _plan(
+        _tick_input(
+            ready_replicas=3,
+            expected_replicas=3,
+            online_offered_rps=1.0,
+            jobs=[_job("job-a", remaining_requests=100, deadline_offset_s=100.0)],
+        ),
+        _config(safe_rps_per_ready_replica=5.4),
+    )
+    assert plan.diagnostics.required_replica_floor == 1
+    assert plan.replica_floor == 3

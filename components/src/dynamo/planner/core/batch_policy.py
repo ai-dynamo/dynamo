@@ -361,10 +361,12 @@ def plan_batch_schedule(
     # while another scaling opinion simultaneously reduced the fleet to the
     # deadline-only floor.
     if candidate_drain_cap_rps > 0:
-        drain_sustaining_floor = math.ceil(
-            (online_offered_rps + candidate_drain_cap_rps)
-            / config.safe_rps_per_ready_replica
-        )
+        # Subtract a small floating-point tolerance before ceil so exact-fit
+        # headroom with fractional RPS does not spuriously round up a replica.
+        raw_drain_floor = (
+            online_offered_rps + candidate_drain_cap_rps
+        ) / config.safe_rps_per_ready_replica
+        drain_sustaining_floor = math.ceil(raw_drain_floor - 1e-9)
         replica_floor = min(
             config.max_replicas,
             max(replica_floor, drain_sustaining_floor),
