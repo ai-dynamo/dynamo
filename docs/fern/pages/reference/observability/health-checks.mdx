@@ -83,9 +83,10 @@ prefill and decode roles. The check uses the model catalog without sending
 an inference request or waiting for every worker replica or KV-cache event.
 
 If a model is registered with the ID `foo/ready`, `GET /v1/models/foo/ready`
-returns metadata for `foo/ready` with `200 OK`. That response has no `ready`
-field. Check for `"ready": true` in the response to confirm serving readiness
-for `foo`.
+selects that exact model. It returns `200 OK` with model metadata and no
+`ready` field when `foo/ready` is ready, or `503 Service Unavailable` when it
+is unready. To check whether `foo` can serve requests in this case, send a
+short inference request using `foo` as the model ID.
 
 | HTTP status | Meaning |
 | --- | --- |

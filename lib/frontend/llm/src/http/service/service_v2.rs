@@ -793,19 +793,17 @@ impl State {
 
             let systemone = self.systemone_enabled() && worker_set.has_decision_engine();
             let generate = worker_set.has_generate_engine()
-                && (!self.generate_capabilities.is_empty() || !self.systemone_enabled());
+                && self
+                    .generate_capabilities
+                    .iter()
+                    .any(|capability| worker_set.supports_runtime_capability(capability));
 
             (routes.peek().is_some() || systemone || generate)
                 && routes.all(|endpoint| self.flags.get(&endpoint))
                 && (!systemone
                     || (self.flags.get(&EndpointType::SystemOne)
                         && worker_set.has_ready_decision_engine()))
-                && (!generate
-                    || (self.flags.get(&EndpointType::Generate)
-                        && self
-                            .generate_capabilities
-                            .iter()
-                            .any(|capability| worker_set.supports_runtime_capability(capability))))
+                && (!generate || self.flags.get(&EndpointType::Generate))
         })
     }
 

@@ -123,6 +123,8 @@ kubectl port-forward -n <namespace> svc/<frontend-service-name> 8000:8000
 
 Wait for the readiness endpoint to return `200 OK` with `"ready": true` for
 the model you pass to `--model`. URL-encode the model name if it contains a slash.
+If you know a model named `<model>/ready` is registered, use the inference check
+below directly.
 The example uses `jq` and makes up to 20 requests with a five-second timeout per
 request.
 
@@ -146,15 +148,16 @@ request.
       sleep 10
     fi
   done
-  echo 'Timed out waiting for model readiness. Check the deployment and port-forward.' >&2
+  echo 'Timed out waiting for model readiness. Use the inference check below.' >&2
   exit 1
 )
 ```
 
-If a model named `<model>/ready` is registered, the readiness URL returns that
-model's metadata without a `ready` field. In that case, send a short request to
-the inference endpoint you plan to benchmark, using the same model name you
-pass to `--model`.
+If a model named `<model>/ready` is registered, the readiness URL selects that
+model. It returns `200 OK` with model metadata and no `ready` field, or
+`503 Service Unavailable` if the selected model is unready. If the model ID
+collides or the poll times out, send a short request to the inference endpoint
+you plan to benchmark. Use the same model name you pass to `--model`.
 
 Once the readiness check or the short inference request succeeds, run AIPerf.
 
