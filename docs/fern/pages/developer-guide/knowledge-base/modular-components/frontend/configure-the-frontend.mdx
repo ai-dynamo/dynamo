@@ -98,7 +98,7 @@ These limits are environment variables only:
 | Variable | Default | What it limits |
 |---|---|---|
 | `DYN_MAX_REQUEST_SIZE_MB` | Unset | Shared limit in MiB for HTTP bodies, TCP frames, KServe gRPC messages and sidecar engine messages. Set on the frontend and workers. |
-| `DYN_HTTP_BODY_LIMIT_MB` | `45` | Overrides the shared limit for HTTP bodies in MiB. A larger body gets `413`. |
+| `DYN_HTTP_BODY_LIMIT_MB` | `64` | Overrides the shared limit for HTTP bodies in MiB. A larger body gets `413`. TCP also returns `413` for serialized frames above its 32 MiB send limit. To raise that limit, set `DYN_MAX_REQUEST_SIZE_MB` or `DYN_TCP_MAX_MESSAGE_SIZE` on workers first, then on frontends. |
 | `DYN_HTTP_OVERLOAD_STATUS_CODE` | `529` | Status returned when admission control rejects a request. Use `503` only for clients that cannot handle `529`. |
 | `DYN_HTTP_SSE_KEEP_ALIVE_INTERVAL_MS` | `0` (off) | Interval of keep-alive comments on a quiet stream, for proxies that close idle connections. |
 | `DYN_IGNORE_OPENAI_FE_UNSUPPORTED_FIELDS` | off | When on, unknown top-level fields on `/v1/chat/completions` and `/v1/completions` are dropped instead of rejected with `400`. |

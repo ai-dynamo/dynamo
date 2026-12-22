@@ -15,7 +15,7 @@
 //!
 //! The host drives any [`EngineKind`] it can dispatch to: an [`LLMEngine`](crate::LLMEngine)
 //! through the token pipeline, and an experimental
-//! [`ActionEngine`](crate::experimental::actions::ActionEngine) through
+//! [`FrameEngine`](crate::experimental::frames::FrameEngine) through
 //! one bidirectional stream of opaque frames per session. A [`RawEngine`](crate::RawEngine)
 //! is not served in direct mode yet.
 //!
@@ -56,7 +56,7 @@ use crate::adapter::EngineAdapter;
 use crate::disagg::DisaggregationMode;
 use crate::engine::{EngineConfig, KvEventSource};
 use crate::error::{BackendError, DynamoError, ErrorType};
-use crate::experimental::actions::{ActionEngine, ActionFrame, ActionResponse};
+use crate::experimental::frames::{Frame, FrameEngine, FrameResponse};
 use crate::plugins::EngineBuild;
 use crate::worker::{
     EngineKind, WorkerConfig, build_local_model, resolve_model_type, resolve_worker_type_and_needs,
@@ -135,8 +135,8 @@ impl DirectEngineOptions {
 #[derive(Default)]
 pub struct DirectDispatch {
     adapters: parking_lot::RwLock<HashMap<u64, Arc<EngineAdapter>>>,
-    /// Action engines, which serve their sessions without an adapter.
-    actions: parking_lot::RwLock<HashMap<u64, Arc<dyn ActionEngine>>>,
+    /// Frame engines, which serve their sessions without an adapter.
+    frames: parking_lot::RwLock<HashMap<u64, Arc<dyn FrameEngine>>>,
     /// One supervisor per engine. Nothing waits for them on shutdown: an
     /// engine's cleanup releases only this process's client, not the engine,
     /// which runs elsewhere.
@@ -235,14 +235,14 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>> for Dire
 }
 
 #[async_trait]
-impl StreamingDispatch<ActionFrame, ActionResponse> for DirectDispatch {
+impl StreamingDispatch<Frame, FrameResponse> for DirectDispatch {
     async fn generate(
         &self,
-        _request: SingleIn<AddressedRequest<ActionFrame>>,
-    ) -> Result<ManyOut<ActionResponse>, Error> {
+        _request: SingleIn<AddressedRequest<Frame>>,
+    ) -> Result<ManyOut<FrameResponse>, Error> {
         Err(error(
             ErrorType::Backend(BackendError::InvalidArgument),
-            "action engines serve bidirectional sessions only",
+            "frame engines require streaming dispatch",
         )
         .into())
     }
@@ -251,11 +251,11 @@ impl StreamingDispatch<ActionFrame, ActionResponse> for DirectDispatch {
         &self,
         instance: Instance,
         _address: String,
-        input: ManyIn<ActionFrame>,
-    ) -> Result<ManyOut<ActionResponse>, Error> {
+        input: ManyIn<Frame>,
+    ) -> Result<ManyOut<FrameResponse>, Error> {
         let instance_id = instance.id();
         let engine = self
-            .actions
+            .frames
             .read()
             .get(&instance_id)
             .cloned()
@@ -275,7 +275,7 @@ impl StreamingDispatch<ActionFrame, ActionResponse> for DirectDispatch {
                 Box::pin(futures::stream::empty()),
                 session,
             )),
-            Err(setup_error) => Err(action_session_open_error(setup_error).into()),
+            Err(setup_error) => Err(frame_open_error(setup_error).into()),
         }
     }
 }
@@ -356,7 +356,7 @@ async fn serve_engines(
     drt.register_direct_dispatch::<PreprocessedRequest, Annotated<LLMEngineOutput>>(
         dispatch.clone(),
     )
-    .and_then(|()| drt.register_direct_dispatch::<ActionFrame, ActionResponse>(dispatch.clone()))
+    .and_then(|()| drt.register_direct_dispatch::<Frame, FrameResponse>(dispatch.clone()))
     .map_err(|register_error| {
         error(
             ErrorType::Backend(BackendError::InvalidArgument),
@@ -408,7 +408,7 @@ struct HostedEngine {
     /// Cancelled as `engine.cleanup()` starts, so the adapter reports requests
     /// the engine ends during cleanup as `EngineShutdown`, which the frontend
     /// migrates; see `EngineAdapter::with_engine_cleanup`. Nothing observes it
-    /// for an action engine: its `cleanup` ends its sessions, which do not
+    /// for a frame engine: its `cleanup` ends its sessions, which do not
     /// migrate.
     engine_cleanup: CancellationToken,
 }
@@ -450,11 +450,11 @@ impl DirectEngineHost {
                     .write()
                     .insert(self.instance_id, adapter);
             }
-            EngineKind::Action(action) => {
+            EngineKind::Frames(engine) => {
                 self.dispatch
-                    .actions
+                    .frames
                     .write()
-                    .insert(self.instance_id, action.clone());
+                    .insert(self.instance_id, engine.clone());
             }
             // `validate_direct_engine` rejected it before `start`.
             EngineKind::Raw(_) => {}
@@ -495,13 +495,13 @@ impl DirectEngineHost {
             }
         }
         // Only the map `start` put this engine in: every LLM request reads
-        // `adapters`, and every session open reads `actions`.
+        // `adapters`, and every session open reads `frames`.
         match &hosted.engine {
             EngineKind::Llm(_) => {
                 self.dispatch.adapters.write().remove(&self.instance_id);
             }
-            EngineKind::Action(_) => {
-                self.dispatch.actions.write().remove(&self.instance_id);
+            EngineKind::Frames(_) => {
+                self.dispatch.frames.write().remove(&self.instance_id);
             }
             EngineKind::Raw(_) => {}
         }
@@ -620,9 +620,8 @@ impl DirectEngineHost {
             config.model_name = engine_config.model.clone();
         }
         let card = match engine {
-            EngineKind::Action(_) => {
-                // An action policy has no LLM artifacts for Dynamo to fetch,
-                // and serves its sessions as one aggregated worker.
+            EngineKind::Frames(_) => {
+                // Frame engines own preprocessing and need no local model files.
                 let local_model = build_local_model(&config, engine_config, true, None).await?;
                 let mut card = local_model.into_card();
                 card.model_type = ModelType::Actions;
@@ -697,21 +696,21 @@ enum ProbeError {
 
 /// Check an engine this frontend built before starting it. As the sidecar
 /// `Worker` checks, an `LLMEngine` needs token input, since only the token
-/// pipeline's requests have a direct dispatch to reach it. An action engine
+/// pipeline's requests have a direct dispatch to reach it. A frame engine
 /// serves its sessions as one aggregated worker.
 fn validate_direct_engine(engine: &EngineKind, config: &WorkerConfig) -> Result<(), DynamoError> {
     match engine {
         EngineKind::Llm(_) => validate_llm_model_input(config.model_input),
-        EngineKind::Action(_) if config.disaggregation_mode != DisaggregationMode::Aggregated => {
+        EngineKind::Frames(_) if config.disaggregation_mode != DisaggregationMode::Aggregated => {
             Err(error(
                 ErrorType::Backend(BackendError::InvalidArgument),
                 format!(
-                    "an action engine serves aggregated only; got {:?}",
+                    "a frame engine serves aggregated only; got {:?}",
                     config.disaggregation_mode
                 ),
             ))
         }
-        EngineKind::Action(_) => Ok(()),
+        EngineKind::Frames(_) => Ok(()),
         EngineKind::Raw(_) => Err(error(
             ErrorType::Backend(BackendError::InvalidArgument),
             "a RawEngine is not served in direct mode",
@@ -886,7 +885,7 @@ fn error(error_type: ErrorType, message: impl Into<String>) -> DynamoError {
 /// build, as `Internal`.
 const UNCLASSIFIED_REASON: &str = "runtime.unclassified";
 
-/// The error the router gets for an action session its engine failed to open.
+/// The error the router gets when a frame engine fails to open a session.
 ///
 /// An engine types its errors `Backend(..)`, and the router's fault detection
 /// reads top-level types: it reports the instance down for `CannotConnect`,
@@ -910,7 +909,7 @@ const UNCLASSIFIED_REASON: &str = "runtime.unclassified";
 /// has engines type their errors. A canonical class is top-level whatever its
 /// reason: `Unavailable` with `backend.cannot_connect` passes unchanged, and
 /// the router does not report an instance down for it.
-fn action_session_open_error(setup_error: DynamoError) -> DynamoError {
+fn frame_open_error(setup_error: DynamoError) -> DynamoError {
     // Read once: `error_type` checks the error's class against its reason.
     let engine_type = setup_error.error_type();
     let unclassified = matches!(
@@ -1589,13 +1588,13 @@ mod tests {
         );
     }
 
-    struct FakeActionEngine {
+    struct FakeFrameEngine {
         state: Arc<EngineState>,
         refusal: Option<DynamoError>,
     }
 
     #[async_trait]
-    impl ActionEngine for FakeActionEngine {
+    impl FrameEngine for FakeFrameEngine {
         async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
             if !self.state.up.load(Ordering::SeqCst) {
                 return Err(error(
@@ -1611,8 +1610,8 @@ mod tests {
 
         async fn generate(
             &self,
-            frames: ManyIn<ActionFrame>,
-        ) -> Result<ManyOut<ActionResponse>, DynamoError> {
+            frames: ManyIn<Frame>,
+        ) -> Result<ManyOut<FrameResponse>, DynamoError> {
             if let Some(refusal) = &self.refusal {
                 return Err(refusal.clone());
             }
@@ -1620,7 +1619,7 @@ mod tests {
             let (frames, _) = frames.into_parts();
             let frames = frames.take().expect("a session's frames are taken once");
             Ok(ResponseStream::new(
-                Box::pin(frames.map(ActionResponse::from_data)),
+                Box::pin(frames.map(FrameResponse::from_data)),
                 context,
             ))
         }
@@ -1639,16 +1638,16 @@ mod tests {
         }
     }
 
-    fn action_frames(frames: Vec<ActionFrame>) -> ManyIn<ActionFrame> {
+    fn action_frames(frames: Vec<Frame>) -> ManyIn<Frame> {
         Context::new(dynamo_runtime::pipeline::RequestStream::new(Box::pin(
             futures::stream::iter(frames),
         )))
     }
 
-    async fn open_action_session(
+    async fn open_frame_session(
         dispatch: &DirectDispatch,
-        input: ManyIn<ActionFrame>,
-    ) -> Result<ManyOut<ActionResponse>, Error> {
+        input: ManyIn<Frame>,
+    ) -> Result<ManyOut<FrameResponse>, Error> {
         let config = WorkerConfig::default();
         let instance = Instance {
             namespace: config.namespace,
@@ -1659,7 +1658,7 @@ mod tests {
             device_type: None,
             request_plane_codec: None,
         };
-        StreamingDispatch::<ActionFrame, ActionResponse>::generate_bidirectional(
+        StreamingDispatch::<Frame, FrameResponse>::generate_bidirectional(
             dispatch,
             instance,
             String::new(),
@@ -1670,20 +1669,50 @@ mod tests {
 
     async fn action_session(
         dispatch: &DirectDispatch,
-        frames: Vec<ActionFrame>,
-    ) -> Result<Vec<ActionFrame>, Error> {
-        let responses = open_action_session(dispatch, action_frames(frames)).await?;
+        frames: Vec<Frame>,
+    ) -> Result<Vec<Frame>, Error> {
+        let responses = open_frame_session(dispatch, action_frames(frames)).await?;
         Ok(responses
             .map(|response| response.0.data.expect("an echoed frame"))
             .collect()
             .await)
     }
 
+    #[tokio::test]
+    async fn frame_dispatch_opens_before_client_input_and_preserves_the_first_frame() {
+        let dispatch = DirectDispatch::default();
+        dispatch.frames.write().insert(
+            instance_id_for_url(A),
+            Arc::new(FakeFrameEngine {
+                state: Arc::default(),
+                refusal: None,
+            }),
+        );
+
+        // A server-first protocol can open while the client is still waiting.
+        let (send, receive) = futures::channel::oneshot::channel();
+        let input = Context::new(dynamo_runtime::pipeline::RequestStream::new(Box::pin(
+            futures::stream::once(async { receive.await.unwrap() }),
+        )));
+        let mut output =
+            tokio::time::timeout(Duration::from_secs(2), open_frame_session(&dispatch, input))
+                .await
+                .expect("dispatch waited for client input")
+                .unwrap();
+        let first = Frame::binary(vec![0, 0xff]);
+        send.send(first.clone()).unwrap();
+        let echoed = tokio::time::timeout(Duration::from_secs(2), output.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(echoed.0.data, Some(first));
+    }
+
     fn dispatch_to_refusing_action_engine(refusal: DynamoError) -> DirectDispatch {
         let dispatch = DirectDispatch::default();
-        dispatch.actions.write().insert(
+        dispatch.frames.write().insert(
             instance_id_for_url(A),
-            Arc::new(FakeActionEngine {
+            Arc::new(FakeFrameEngine {
                 state: Arc::default(),
                 refusal: Some(refusal),
             }),
@@ -1697,7 +1726,7 @@ mod tests {
 
     async fn refused_action_session(refusal: DynamoError) -> Error {
         let dispatch = dispatch_to_refusing_action_engine(refusal);
-        let Err(setup_error) = open_action_session(&dispatch, action_frames(Vec::new())).await
+        let Err(setup_error) = open_frame_session(&dispatch, action_frames(Vec::new())).await
         else {
             panic!("the engine refuses the session");
         };
@@ -1826,7 +1855,7 @@ mod tests {
         // is not the engine's fault: an error here would report it down.
         let input = action_frames(Vec::new());
         input.context().stop_generating();
-        let Ok(stream) = open_action_session(&dispatch, input).await else {
+        let Ok(stream) = open_frame_session(&dispatch, input).await else {
             panic!("a closed session must not fail as a pre-stream failure");
         };
         assert_eq!(stream.count().await, 0);
@@ -1852,12 +1881,12 @@ mod tests {
         });
         let factory_state = state.clone();
         let factory: DirectEngineFactory = Arc::new(move |_: &DirectEngineSpec| {
-            let engine = Arc::new(FakeActionEngine {
+            let engine = Arc::new(FakeFrameEngine {
                 state: factory_state.clone(),
                 refusal: None,
             });
             futures::future::ready(Ok(EngineBuild::one(
-                EngineKind::Action(engine),
+                EngineKind::Frames(engine),
                 WorkerConfig::default(),
             )))
             .boxed()
@@ -1886,10 +1915,7 @@ mod tests {
             "the card must leave routing to the frontend's router mode"
         );
 
-        let frames = vec![
-            ActionFrame::binary(vec![0xc1, 0xff]),
-            ActionFrame::text("observation"),
-        ];
+        let frames = vec![Frame::binary(vec![0xc1, 0xff]), Frame::text("observation")];
         assert_eq!(
             action_session(&dispatch, frames.clone()).await.unwrap(),
             frames
@@ -1951,7 +1977,7 @@ mod tests {
         }
 
         let config = WorkerConfig::default();
-        let action = EngineKind::Action(Arc::new(FakeActionEngine {
+        let action = EngineKind::Frames(Arc::new(FakeFrameEngine {
             state: Arc::default(),
             refusal: None,
         }));
@@ -1979,11 +2005,11 @@ mod tests {
             assert!(is_configuration_error(&rejected), "{rejected}");
         }
         let two = || {
-            let engine: Arc<dyn ActionEngine> = Arc::new(FakeActionEngine {
+            let engine: Arc<dyn FrameEngine> = Arc::new(FakeFrameEngine {
                 state: Arc::default(),
                 refusal: None,
             });
-            (EngineKind::Action(engine), WorkerConfig::default())
+            (EngineKind::Frames(engine), WorkerConfig::default())
         };
         let Err(rejected) = single_engine(EngineBuild::Engines(vec![two(), two()])) else {
             panic!("a build of two engines is not served");

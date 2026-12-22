@@ -27,6 +27,8 @@ mod dedup_tests;
 mod deserialize;
 mod extra_keys;
 mod filter;
+#[cfg(test)]
+mod fold_tests;
 mod mm_labels;
 mod snapshot;
 #[cfg(test)]

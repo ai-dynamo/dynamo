@@ -83,6 +83,9 @@ func (s *Store) PutCluster(ctx context.Context, rec store.ClusterRecord, now tim
 	err := s.write(ctx, func() error {
 		cs := s.set(rec.Key.ClusterSet, true)
 		stored, exists := cs.clusters[rec.Key.Cluster]
+		if store.ClusterIDInUse(stored, exists, rec, now) {
+			return store.ErrClusterIDInUse
+		}
 		out = rec.Clone()
 		out.Lease = store.Lease{
 			Epoch:     store.NextEpoch(stored.Lease.Epoch, now),

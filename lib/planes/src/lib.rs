@@ -13,13 +13,14 @@ use anyhow::Result;
 use async_trait::async_trait;
 use bytes::Bytes;
 use dynamo_error::{DynamoError, ErrorType};
+use dynamo_transports::config::env_config::{DEFAULT_MAX_MESSAGE_SIZE, max_request_size};
 #[cfg(test)]
 use dynamo_transports::test_utils;
 pub use response::tcp::StreamSender;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::sync::OnceLock;
 
-/// Shared default maximum TCP message size across request-plane components.
+/// Keep sends within the limit of older workers during rolling upgrades.
 pub const DEFAULT_TCP_MAX_MESSAGE_SIZE: usize = 32 * 1024 * 1024;
 
 /// TCP workers send this prefix when an endpoint has no handler or the worker pool
@@ -34,13 +35,20 @@ pub const ACK_UNAVAILABLE_PREFIX: &str = "Server unavailable:";
 /// instead of a successful ACK and do not wait for a response stream.
 pub const ACK_REQUEST_TOO_LARGE_PREFIX: &str = "Server overloaded: request too large:";
 
+dynamo_transports::env_config! {
+    /// Accept larger requests before raising the default send limit.
+    fn tcp_receive_limit() -> usize =
+        dynamo_env_names::request_plane::DYN_TCP_MAX_MESSAGE_SIZE,
+        default = max_request_size()
+            .map_or(DEFAULT_MAX_MESSAGE_SIZE, std::num::NonZeroUsize::get);
+}
+
 static REQUEST_PLANE_PAYLOAD_CODEC: OnceLock<RequestPlanePayloadCodec> = OnceLock::new();
 dynamo_transports::env_config! {
-    /// Read the configured TCP max message size once and share it across client,
-    /// server, and zero-copy decoder code paths.
+    /// Maximum request frame sent by the TCP client.
     pub fn get_tcp_max_message_size() -> usize =
         dynamo_env_names::request_plane::DYN_TCP_MAX_MESSAGE_SIZE,
-        default = dynamo_transports::config::env_config::max_request_size()
+        default = max_request_size()
             .map_or(DEFAULT_TCP_MAX_MESSAGE_SIZE, std::num::NonZeroUsize::get);
 }
 
@@ -356,8 +364,8 @@ impl EndpointInstanceId {
 }
 
 #[cfg(test)]
-#[test]
-fn request_size_precedence() {
+#[tokio::test]
+async fn request_size_precedence() {
     use dynamo_env_names::{
         llm::DYN_HTTP_BODY_LIMIT_MB,
         request_plane::{DYN_MAX_REQUEST_SIZE_MB, DYN_TCP_MAX_MESSAGE_SIZE},
@@ -370,6 +378,25 @@ fn request_size_precedence() {
             get_tcp_max_message_size(),
             expected.parse::<usize>().unwrap()
         );
+        let receive_limit = std::env::var("TEST_EXPECTED_RECEIVE_LIMIT")
+            .unwrap()
+            .parse::<u32>()
+            .unwrap();
+        // Declare a frame with empty endpoint and headers. At the limit the
+        // decoder asks for the missing body, one byte over it rejects the header.
+        for (size, expected) in [
+            (receive_limit, std::io::ErrorKind::UnexpectedEof),
+            (receive_limit + 1, std::io::ErrorKind::InvalidData),
+        ] {
+            let mut header = [0u8; 8];
+            header[4..].copy_from_slice(&(size - 8).to_be_bytes());
+            let mut decoder = codec::ZeroCopyTcpDecoder::new();
+            let err = decoder
+                .read_message(&mut header.as_slice())
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), expected);
+        }
         let (bytes, setting) = http_body_limit_with_setting();
         assert_eq!(
             setting,
@@ -384,13 +411,24 @@ fn request_size_precedence() {
         );
         return;
     }
-    for (shared, http, tcp, http_mb, tcp_bytes) in [
-        (None, None, None, 45, 32 * MIB),
-        (Some("128"), None, None, 128, 128 * MIB),
-        (Some("128"), Some("8"), None, 8, 128 * MIB),
-        (Some("128"), None, Some("4096"), 128, 4096),
-        (Some("0"), None, None, 45, 32 * MIB),
-        (Some("18446744073709551615"), None, None, 45, 32 * MIB),
+    let http_key = DYN_HTTP_BODY_LIMIT_MB;
+    let shared_key = DYN_MAX_REQUEST_SIZE_MB;
+    for (shared, http, tcp, http_mb, setting, send_mb, receive_mb) in [
+        (None, None, None, 64, http_key, 32, 64),
+        (Some("128"), None, None, 128, shared_key, 128, 128),
+        (Some("128"), Some("8"), None, 8, http_key, 128, 128),
+        (Some("128"), None, Some("4194304"), 128, shared_key, 4, 4),
+        (Some("32"), None, None, 32, shared_key, 32, 32),
+        (Some("0"), None, None, 64, http_key, 32, 64),
+        (
+            Some("18446744073709551615"),
+            None,
+            None,
+            64,
+            http_key,
+            32,
+            64,
+        ),
     ] {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap());
         for (key, value) in [
@@ -406,15 +444,12 @@ fn request_size_precedence() {
         assert!(
             child
                 .args(["--exact", std::thread::current().name().unwrap()])
-                .env("TEST_EXPECTED_TCP_LIMIT", tcp_bytes.to_string())
+                .env("TEST_EXPECTED_TCP_LIMIT", (send_mb * MIB).to_string())
                 .env(
-                    "TEST_EXPECTED_HTTP_SETTING",
-                    if http_mb == 128 {
-                        DYN_MAX_REQUEST_SIZE_MB
-                    } else {
-                        DYN_HTTP_BODY_LIMIT_MB
-                    }
+                    "TEST_EXPECTED_RECEIVE_LIMIT",
+                    (receive_mb * MIB).to_string()
                 )
+                .env("TEST_EXPECTED_HTTP_SETTING", setting)
                 .env("TEST_EXPECTED_HTTP_LIMIT", (http_mb * MIB).to_string())
                 .status()
                 .unwrap()

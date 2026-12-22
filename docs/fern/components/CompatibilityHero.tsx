@@ -11,6 +11,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 
+import { hasBackendCompatibility } from "./compatibility";
 import {
   RELEASES,
   MAIN_TOT,
@@ -23,6 +24,7 @@ import {
 
 const VERSION_PARAM = "compat-version";
 const MAIN_VALUE = "main";
+const BACKEND_RELEASES = RELEASES.filter(hasBackendCompatibility);
 
 const HERO_CSS = `
 .dynref-hero-header {
@@ -186,7 +188,7 @@ export function CompatibilityHero() {
 
   useEffect(() => {
     const requested = new URLSearchParams(window.location.search).get(VERSION_PARAM);
-    if (requested === MAIN_VALUE || RELEASES.some((release) => release.version === requested)) {
+    if (requested === MAIN_VALUE || BACKEND_RELEASES.some((release) => release.version === requested)) {
       setSelectedVersion(requested);
     }
   }, []);
@@ -194,7 +196,7 @@ export function CompatibilityHero() {
   const isMain = selectedVersion === MAIN_VALUE;
   const selectedRelease = isMain
     ? undefined
-    : RELEASES.find((release) => release.version === selectedVersion);
+    : BACKEND_RELEASES.find((release) => release.version === selectedVersion);
   const pins: BackendPins = isMain ? MAIN_TOT : (selectedRelease?.pins ?? {});
   const badge = releaseType(selectedRelease);
   const cudaVersion = selectedVersion.replace(/^v/, "");
@@ -232,7 +234,7 @@ export function CompatibilityHero() {
               onChange={(event) => selectVersion(event.target.value)}
             >
               <option value={MAIN_VALUE}>main branch — development</option>
-              {RELEASES.map((release) => (
+              {BACKEND_RELEASES.map((release) => (
                 <option value={release.version} key={release.version}>
                   {optionLabel(release)}
                 </option>

@@ -25,12 +25,27 @@ pub fn http_header_capture_active() -> bool {
 }
 
 /// Collect the allowlisted request headers (case-insensitive, comma-joined on
-/// repeats). `None` unless payload capture is active and the allowlist is non-empty.
-pub fn capture_http_headers(headers: &HeaderMap) -> Option<BTreeMap<String, String>> {
-    if !http_header_capture_active() {
+/// repeats). `None` unless this request's payload is captured and the
+/// allowlist is non-empty.
+pub fn capture_http_headers(
+    request_id: &str,
+    headers: &HeaderMap,
+) -> Option<BTreeMap<String, String>> {
+    if !super::config::capture_enabled() {
         return None;
     }
-    capture_http_headers_with_list(headers, &super::policy().http_header_capture_list)
+    capture_http_headers_with_policy(super::policy(), request_id, headers)
+}
+
+fn capture_http_headers_with_policy(
+    policy: &super::RequestTracePolicy,
+    request_id: &str,
+    headers: &HeaderMap,
+) -> Option<BTreeMap<String, String>> {
+    if policy.http_header_capture_list.is_empty() || !policy.should_capture_payload(request_id) {
+        return None;
+    }
+    capture_http_headers_with_list(headers, &policy.http_header_capture_list)
 }
 
 fn capture_http_headers_with_list(
@@ -157,11 +172,30 @@ pub fn create_handle_with_model_override(
     // `capture_enabled()` is `policy.enabled && CAPTURE_ACTIVE`: it additionally
     // requires request trace initialization, so a stale payload handle cannot be
     // created before/after the request trace lifecycle.
+    create_handle_with_policy(
+        policy,
+        super::config::capture_enabled(),
+        req,
+        request_id,
+        http_request_headers,
+        model_override,
+    )
+}
+
+fn create_handle_with_policy(
+    policy: &super::RequestTracePolicy,
+    capture_enabled: bool,
+    req: &NvCreateChatCompletionRequest,
+    request_id: &str,
+    http_request_headers: Option<Arc<BTreeMap<String, String>>>,
+    model_override: Option<&str>,
+) -> Option<RequestPayloadHandle> {
+    // Decided before the request is cloned, so a request outside the sample costs one hash.
     create_handle_with_config(
         req,
         request_id,
-        super::config::capture_enabled(),
-        policy.emit_request_payload_records(),
+        capture_enabled,
+        policy.should_capture_payload(request_id),
         http_request_headers,
         model_override,
     )
@@ -252,6 +286,58 @@ mod tests {
             handle.is_some(),
             "request_payload records should create a handle even with store=false"
         );
+    }
+
+    fn payload_policy(ratio: &str, header_capture_list: &str) -> super::super::RequestTracePolicy {
+        use dynamo_runtime::config::environment_names::llm::request_trace as env;
+        let mut policy = None;
+        temp_env::with_vars(
+            [
+                (env::DYN_REQUEST_TRACE_RECORDS, Some("request_payload")),
+                (env::DYN_REQUEST_TRACE_PAYLOAD_SAMPLE_RATIO, Some(ratio)),
+                (
+                    env::DYN_REQUEST_TRACE_HTTP_HEADER_CAPTURE_LIST,
+                    Some(header_capture_list),
+                ),
+            ],
+            || policy = Some(super::super::config::load_policy_from_env_for_test()),
+        );
+        policy.unwrap()
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn sample_ratio_gates_payload_handle_and_headers() {
+        let policy = payload_policy("0.5", "x-request-id");
+        let request = create_test_request("test-model", false);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-request-id", "client-id".parse().unwrap());
+
+        let ids: Vec<String> = (0..64).map(|i| format!("sample-{i}")).collect();
+        let (kept, dropped): (Vec<&String>, Vec<&String>) =
+            ids.iter().partition(|id| policy.should_capture_payload(id));
+        assert!(!kept.is_empty() && !dropped.is_empty());
+
+        for id in &kept {
+            assert!(create_handle_with_policy(&policy, true, &request, id, None, None).is_some());
+            assert!(capture_http_headers_with_policy(&policy, id, &headers).is_some());
+        }
+        for id in &dropped {
+            assert!(create_handle_with_policy(&policy, true, &request, id, None, None).is_none());
+            assert!(capture_http_headers_with_policy(&policy, id, &headers).is_none());
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn zero_sample_ratio_skips_headers_and_handle() {
+        let policy = payload_policy("0", "x-request-id");
+        let request = create_test_request("test-model", false);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-request-id", "client-id".parse().unwrap());
+
+        assert!(capture_http_headers_with_policy(&policy, "any-id", &headers).is_none());
+        assert!(create_handle_with_policy(&policy, true, &request, "any-id", None, None).is_none());
     }
 
     #[test]

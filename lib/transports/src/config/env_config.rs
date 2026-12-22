@@ -6,6 +6,7 @@
 use std::{env::VarError, num::NonZeroUsize, str::FromStr, time::Duration};
 
 const MIB: usize = 1024 * 1024;
+pub const DEFAULT_MAX_MESSAGE_SIZE: usize = 64 * MIB;
 
 /// Optional deployment-wide limit in bytes. Each transport retains its own default.
 pub fn max_request_size() -> Option<NonZeroUsize> {
@@ -36,7 +37,7 @@ pub fn http_body_limit_with_setting() -> (usize, &'static str) {
     static FALLBACK: std::sync::LazyLock<(usize, &'static str)> =
         std::sync::LazyLock::new(|| match max_request_size() {
             Some(limit) => (limit.get(), DYN_MAX_REQUEST_SIZE_MB),
-            None => (45 * MIB, DYN_HTTP_BODY_LIMIT_MB),
+            None => (DEFAULT_MAX_MESSAGE_SIZE, DYN_HTTP_BODY_LIMIT_MB),
         });
     std::env::var(DYN_HTTP_BODY_LIMIT_MB)
         .ok()
