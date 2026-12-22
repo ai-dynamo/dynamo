@@ -121,6 +121,9 @@ impl OutcomeBuilder {
     pub(crate) fn push(&mut self, response: pb::GenerateResponse) -> Result<(), DynamoError> {
         if let Some(prompt) = response.prompt_info {
             self.outcome.prompt_tokens = Some(prompt.num_prompt_tokens);
+            if prompt.num_cached_tokens.is_some() {
+                self.outcome.cached_tokens = prompt.num_cached_tokens;
+            }
         }
         let Some(output) = response.outputs else {
             return Ok(());
@@ -139,7 +142,9 @@ impl OutcomeBuilder {
                 "vLLM aborted the prefill request",
             ));
         }
-        self.outcome.cached_tokens = finish.num_cached_tokens;
+        // vLLM may report the cached count only in the prompt frame; a terminal
+        // count, including zero, is authoritative.
+        self.outcome.cached_tokens = finish.num_cached_tokens.or(self.outcome.cached_tokens);
         self.outcome.stop_token = match finish.stop_reason {
             Some(pb::finish_info::StopReason::StopTokenId(id))
             | Some(pb::finish_info::StopReason::EosTokenId(id)) => Some(id),
@@ -323,10 +328,24 @@ mod tests {
         }
     }
 
+    fn prompt_frame(
+        num_prompt_tokens: u32,
+        num_cached_tokens: Option<u32>,
+    ) -> pb::GenerateResponse {
+        pb::GenerateResponse {
+            prompt_info: Some(pb::PromptInfo {
+                num_prompt_tokens,
+                num_cached_tokens,
+                ..Default::default()
+            }),
+            outputs: None,
+        }
+    }
+
     #[test]
     fn outcome_collects_first_token_and_cached_count() {
         let mut builder = OutcomeBuilder::default();
-        builder.push(response(vec![], None, Some(10))).unwrap();
+        builder.push(prompt_frame(10, Some(5))).unwrap();
         builder
             .push(response(
                 vec![42],
@@ -348,6 +367,37 @@ mod tests {
                 cached_tokens: Some(8),
             }
         );
+    }
+
+    #[test]
+    fn outcome_prefers_terminal_cached_count_over_prompt_count() {
+        // (prompt frame count, terminal count, expected)
+        let cases = [
+            (Some(5), None, Some(5)),
+            (Some(5), Some(0), Some(0)),
+            (None, None, None),
+        ];
+        for (prompt_cached, terminal_cached, expected) in cases {
+            let mut builder = OutcomeBuilder::default();
+            builder.push(prompt_frame(10, prompt_cached)).unwrap();
+            builder
+                .push(response(
+                    vec![42],
+                    Some(pb::FinishInfo {
+                        num_output_tokens: 1,
+                        finish_reason: pb::finish_info::FinishReason::Length as i32,
+                        num_cached_tokens: terminal_cached,
+                        ..Default::default()
+                    }),
+                    None,
+                ))
+                .unwrap();
+            assert_eq!(
+                builder.finish().unwrap().cached_tokens,
+                expected,
+                "prompt {prompt_cached:?}, terminal {terminal_cached:?}"
+            );
+        }
     }
 
     #[test]
