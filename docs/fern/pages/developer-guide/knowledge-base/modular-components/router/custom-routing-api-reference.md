@@ -19,7 +19,7 @@ A plugin crate depends only on `dynamo-kv-router` and imports the module for its
 | `plugins::worker_selection` | `WorkerFilter`, `WorkerScorer`, `WorkerPicker`, `SoftmaxPicker`, `WorkerSelectionPolicy`, `WorkerSelectionRequest`, the picker's table, `WorkerSelectionPolicyContext`, `SelectionConfig`, factories, and the root `plugins` items. | Can change in a minor release, with deprecation notes. |
 | `plugins::request_classifier` | `RequestClassifier`, `ClassifyRequest`, `ClassifyEvent`, `RequestProgress`, registration types, and the root `plugins` items. | Same. |
 | `plugins` | What both kinds share: `RouterPluginRegistry`, `WorkerInputs`, `WorkerCandidates`, `WorkerCandidate`, `WorkerLoadInput`, `WorkerCacheInput`, `WorkerInfo`, `RequestInfo`, `SessionContext` and the identity types. | Same. |
-| `plugins::experimental` | One submodule per API: `resident_blocks`, `decode_progress` and `dispatch_gate`. Names move into a kind's module when ready. | None: an item can change or go in any release. |
+| `plugins::experimental` | One submodule per API: `resident_blocks`, `decode_progress`, `prefill_ranks` and `dispatch_gate`. Names move into a kind's module when ready. | None: an item can change or go in any release. |
 | `plugins::testing` | `SelectionCase`, `CaseWorker` and the registration helpers, for tests and benches only. | Same as the plugin API, except `SelectionCase::dispatch_head`, which follows the dispatch gate. |
 
 - A policy and a classifier read workers through the same rows, so a value added to an input group reaches both.

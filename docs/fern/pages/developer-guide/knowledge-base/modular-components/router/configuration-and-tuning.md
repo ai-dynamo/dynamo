@@ -58,9 +58,11 @@ An omitted role uses the built-in selector. To compare a policy with `default` w
 #### Prefill Buckets
 
 **Experimental.** Select `prefill-buckets` under `worker_selection.prefill`.
-Set `DYN_PREFILL_GROUP` on each Prefill worker to its deployment group and use the
-same Prefill endpoint for all groups. The worker publishes the group as a
-`prefill-group=<name>` taint. See the [Prefill buckets configuration](https://github.com/ai-dynamo/dynamo/blob/main/examples/router/custom-policy-example/prefill-buckets.yaml).
+Set `DYN_PREFILL_GROUP` on every Prefill worker to its deployment group. For
+workers in the default group, set it to the value of `default.group`. Use the same
+Prefill endpoint for all groups. The worker publishes the group as a
+`prefill-group=<name>` taint. The picker only selects ranks that carry exactly one
+non-empty Prefill group taint. See the [Prefill buckets configuration](https://github.com/ai-dynamo/dynamo/blob/main/examples/router/custom-policy-example/prefill-buckets.yaml).
 
 The picker evaluates buckets in configuration order. A bucket can match input
 length, the best GPU prefix hit ratio in the default group, or both. Unmatched
