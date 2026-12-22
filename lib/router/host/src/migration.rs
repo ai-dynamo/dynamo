@@ -775,7 +775,7 @@ where
             if let Some(link) = self.last_worker_link.as_ref() {
                 self.request.migration_link = Some(link.clone());
             }
-            // The final attempt takes the media instead of copying it. Inline media can be
+            // Attempts share the retained media. The final one takes it: inline media can be
             // megabytes per request, and nothing replays it once no attempt remains.
             let final_media = self.take_media_if_final();
             let mut attempt_request =
@@ -1068,7 +1068,7 @@ where
     /// state, like the prompt. Hand it to the caller so a multi-megabyte inline video is not
     /// pinned for the rest of the response stream. Frontend-decoded media stays: its
     /// descriptors own registered memory, and this change does not alter that lifetime.
-    fn take_media_if_final(&mut self) -> Option<MultimodalDataMap> {
+    fn take_media_if_final(&mut self) -> Option<Arc<MultimodalDataMap>> {
         if self.attempts.has_remaining() {
             return None;
         }
@@ -1463,6 +1463,32 @@ mod tests {
              missing from addressed_router.rs: {missing_from_router:?}; \
              missing from migration.rs: {missing_from_here:?}"
         );
+    }
+
+    // A worker's size rejection fails identically on every worker, so neither its
+    // ACK form nor its pre-stream form, after the prologue's wire round trip, may
+    // resend the unchanged request.
+    #[test]
+    fn worker_size_rejection_is_not_migratable() {
+        use dynamo_runtime::pipeline::network::egress::addressed_router::pre_stream_failure_error;
+        use dynamo_runtime::pipeline::network::egress::tcp_client::max_message_size_error;
+        use dynamo_runtime::pipeline::network::{ResponseStreamPrologue, StreamPrologueError};
+
+        let rejection = max_message_size_error(std::io::Error::other("7315 bytes"));
+        assert!(!is_migratable(&rejection));
+
+        let prologue = ResponseStreamPrologue {
+            error: Some(rejection.to_string()),
+            typed_error: Some(rejection),
+        };
+        let delivered: ResponseStreamPrologue =
+            serde_json::from_slice(&serde_json::to_vec(&prologue).unwrap()).unwrap();
+        let err = pre_stream_failure_error(StreamPrologueError::new(
+            "Generate Error",
+            delivered.typed_error.unwrap(),
+        ));
+        assert_eq!(err.class(), ErrorType::PayloadTooLarge, "{err}");
+        assert!(!is_migratable(&err), "{err}");
     }
 
     #[test]
@@ -2457,7 +2483,7 @@ mod tests {
 
     struct MediaRecordingEngine {
         inner: MockEngine,
-        seen: Arc<std::sync::Mutex<Vec<Option<MultimodalDataMap>>>>,
+        seen: Arc<std::sync::Mutex<Vec<Option<Arc<MultimodalDataMap>>>>>,
     }
 
     #[async_trait]
@@ -2484,7 +2510,7 @@ mod tests {
         )])
     }
 
-    fn assert_inline_video(media: &Option<MultimodalDataMap>, what: &str) {
+    fn assert_inline_video(media: &Option<Arc<MultimodalDataMap>>, what: &str) {
         let items = media
             .as_ref()
             .and_then(|media| media.get("video_url"))
@@ -2501,11 +2527,11 @@ mod tests {
         media: MultimodalDataMap,
     ) -> (
         RetryManager<BackendOutput>,
-        Arc<std::sync::Mutex<Vec<Option<MultimodalDataMap>>>>,
+        Arc<std::sync::Mutex<Vec<Option<Arc<MultimodalDataMap>>>>>,
     ) {
         let context_id = uuid::Uuid::new_v4().to_string();
         let mut request = create_mock_request(10);
-        request.multi_modal_data = Some(media);
+        request.multi_modal_data = Some(Arc::new(media));
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let next_generate: ServerStreamingEngine<PreprocessedRequest, Annotated<BackendOutput>> =
             Arc::new(MediaRecordingEngine {
@@ -2562,6 +2588,12 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1);
         assert_inline_video(&seen[0], "the first attempt");
+        // The attempt shares the retained media; a second copy would double a queued
+        // request's footprint.
+        assert!(Arc::ptr_eq(
+            retry_manager.request.multi_modal_data.as_ref().unwrap(),
+            seen[0].as_ref().unwrap(),
+        ));
     }
 
     #[tokio::test]
@@ -2604,7 +2636,7 @@ mod tests {
             vec![MultimodalData::Decoded(descriptor)],
         )]);
         let (retry_manager, seen) = build_with_media(MockBehavior::Success, 0, media).await;
-        let is_decoded = |media: &Option<MultimodalDataMap>| {
+        let is_decoded = |media: &Option<Arc<MultimodalDataMap>>| {
             media
                 .as_ref()
                 .and_then(|media| media.get("image_url"))
@@ -2972,16 +3004,37 @@ mod tests {
             expanded_prompt_len: 6,
             block_mm_infos: vec![None, None],
         });
-        assert_eq!(request.logical_routing_len(), 6);
+        assert_eq!(
+            request
+                .mm_routing_info
+                .as_ref()
+                .unwrap()
+                .expanded_prompt_len,
+            6
+        );
         for token in [7, 8, 9] {
             Arc::make_mut(&mut request.token_ids).push(token);
             let attempt = replay_request(&request, Some(prompt_len));
-            assert_eq!(attempt.logical_routing_len(), token as usize);
+            assert_eq!(
+                attempt
+                    .mm_routing_info
+                    .as_ref()
+                    .unwrap()
+                    .expanded_prompt_len,
+                token as usize
+            );
             let (tokens, infos) = attempt.block_mm_routing_info();
             assert_eq!(tokens, (1..=token).collect::<Vec<_>>());
             assert_eq!(infos.unwrap().len(), 2);
         }
-        assert_eq!(request.logical_routing_len(), 6);
+        assert_eq!(
+            request
+                .mm_routing_info
+                .as_ref()
+                .unwrap()
+                .expanded_prompt_len,
+            6
+        );
     }
 
     /// Test case 3: Ongoing request migration
@@ -4974,30 +5027,43 @@ mod tests {
     /// Real byte-fallback tokenizer used to prove migration replays incremental decoder
     /// state rather than treating buffered generated IDs as already-consumed prompt.
     fn byte_fallback_backend() -> Arc<dynamo_preprocessor::backend::Backend> {
-        let hf: tokenizers::Tokenizer = serde_json::from_value(serde_json::json!({
+        let mut vocab: serde_json::Map<String, serde_json::Value> = (0..256u32)
+            .map(|byte| (format!("<0x{byte:02X}>"), byte.into()))
+            .collect();
+        vocab.insert("!".to_string(), BANG.into());
+        let config = serde_json::json!({
             "version": "1.0", "truncation": null, "padding": null,
             "added_tokens": [], "normalizer": null, "pre_tokenizer": null,
             "post_processor": null,
             "decoder": {"type": "Sequence", "decoders": [
                 {"type": "ByteFallback"}, {"type": "Fuse"}]},
-            "model": {"type": "BPE", "vocab": {
-                "<0x61>": 0, "<0xC3>": 1, "<0xA9>": 2, "!": 3
-            }, "merges": [], "byte_fallback": true}
-        }))
-        .unwrap();
+            "model": {"type": "BPE", "vocab": vocab, "merges": [], "byte_fallback": true}
+        });
         let tokenizer: Arc<dyn dynamo_tokenizers::traits::Tokenizer> =
-            Arc::new(dynamo_tokenizers::HuggingFaceTokenizer::from_tokenizer(hf));
+            Arc::new(dynamo_tokenizers::HuggingFaceTokenizer::from_json(config).unwrap());
         dynamo_preprocessor::backend::Backend::from_tokenizer(dynamo_tokenizers::Tokenizer::from(
             tokenizer,
         ))
     }
 
+    // Ids in `byte_fallback_backend`'s vocabulary. `<0xNN>` is id NN: the Hugging Face reader
+    // requires every byte token of a byte-fallback vocabulary.
+    const BYTE_A: u32 = 0x61;
+    const BYTE_LEAD: u32 = 0xC3;
+    const BYTE_TAIL: u32 = 0xA9;
+    const BANG: u32 = 256;
+
     /// A buffered ASCII byte from the failed attempt must be released with the retry's
     /// boundary token, while token IDs, per-token strings, and logprobs remain aligned.
     #[tokio::test]
     async fn migration_replays_ascii_byte_fallback_decoder_state() {
-        let outputs =
-            run_raw_token_migration_outputs(byte_fallback_backend(), None, vec![0], vec![3]).await;
+        let outputs = run_raw_token_migration_outputs(
+            byte_fallback_backend(),
+            None,
+            vec![BYTE_A],
+            vec![BANG],
+        )
+        .await;
         let text: String = outputs
             .iter()
             .filter_map(|data| data.text.as_deref())
@@ -5015,16 +5081,26 @@ mod tests {
                     .map(|((id, token), logprob)| (id, token, logprob))
             })
             .collect();
-        assert_eq!(accounting, vec![(0, Some("a"), 0.0), (3, Some("!"), 3.0)]);
+        assert_eq!(
+            accounting,
+            vec![
+                (BYTE_A, Some("a"), BYTE_A as f64),
+                (BANG, Some("!"), BANG as f64)
+            ]
+        );
     }
 
     /// Split UTF-8 bytes must combine across attempts; neither byte may be dropped or
     /// double-counted when the retry reconstructs the incremental decoder.
     #[tokio::test]
     async fn migration_replays_multibyte_fallback_decoder_state() {
-        let outputs =
-            run_raw_token_migration_outputs(byte_fallback_backend(), None, vec![1], vec![2, 3])
-                .await;
+        let outputs = run_raw_token_migration_outputs(
+            byte_fallback_backend(),
+            None,
+            vec![BYTE_LEAD],
+            vec![BYTE_TAIL, BANG],
+        )
+        .await;
         let text: String = outputs
             .iter()
             .filter_map(|data| data.text.as_deref())
@@ -5045,9 +5121,9 @@ mod tests {
         assert_eq!(
             accounted,
             vec![
-                (1, Some("�"), 1.0),
-                (2, Some("�"), 2.0),
-                (3, Some("!"), 3.0)
+                (BYTE_LEAD, Some("�"), BYTE_LEAD as f64),
+                (BYTE_TAIL, Some("�"), BYTE_TAIL as f64),
+                (BANG, Some("!"), BANG as f64)
             ]
         );
     }

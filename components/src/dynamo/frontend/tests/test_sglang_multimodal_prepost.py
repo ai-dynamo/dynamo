@@ -62,6 +62,19 @@ def test_url_chunk_normalized_to_bare_type(tokenizer, kind):
     assert [c["type"] for c in out[0]["content"]] == [kind]
 
 
+def test_input_audio_gets_audio_slot_in_order(tokenizer):
+    input_audio = {
+        "type": "input_audio",
+        "input_audio": {"data": "AA==", "format": "wav"},
+    }
+    content = [_url_chunk("audio"), input_audio, _url_chunk("audio")]
+    messages = [{"role": "user", "content": content}]
+    out = _normalize_messages_for_template(messages, tokenizer)
+    assert [c["type"] for c in out[0]["content"]] == ["audio", "audio", "audio"]
+    # The caller's messages are shared with extract_mm_urls().
+    assert messages[0]["content"][1] is input_audio
+
+
 def test_text_only_passes_through(tokenizer):
     messages = [{"role": "user", "content": "hello"}]
     assert _normalize_messages_for_template(messages, tokenizer) == messages
@@ -137,6 +150,32 @@ def _render_qwen2_audio(tmp_path, clips, text):
         {}, messages=messages, template_tools=None, resolved_responses_template=None
     )
     return tok.seen
+
+
+def test_qwen2_audio_renders_inline_and_url_clips_in_order(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen2_audio"}))
+    tok = _Qwen2AudioTokenizer()
+    inline = {
+        "type": "input_audio",
+        "input_audio": {"data": "AA==", "format": "wav"},
+    }
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                inline,
+                _url_chunk("audio"),
+                {"type": "text", "text": _TRANSCRIBE},
+            ],
+        }
+    ]
+    renderer = build_prompt_renderer(tok, model_path=str(tmp_path))
+    renderer.render(
+        {}, messages=messages, template_tools=None, resolved_responses_template=None
+    )
+
+    assert tok.seen == [{"role": "user", "content": _spans(1, 2) + _TRANSCRIBE}]
+    assert messages[0]["content"][0] is inline
 
 
 def _spans(*clips):

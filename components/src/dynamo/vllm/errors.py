@@ -10,6 +10,9 @@ from collections.abc import AsyncIterator
 from typing import Any, TypeVar
 
 from vllm.exceptions import (
+    EngineFaultedError,
+    MaxQueuedTokensError,
+    QueueOverflowError,
     VLLMClientError,
     VLLMNotFoundError,
     VLLMUnprocessableEntityError,
@@ -18,7 +21,17 @@ from vllm.exceptions import (
 from vllm.v1.engine.exceptions import EngineGenerateError
 
 from dynamo.common.constants import UUID_ONLY_VARIANT_KEY
-from dynamo.llm.exceptions import HttpError, InvalidArgument
+from dynamo.common.utils.structured_output_errors import (
+    INVALID_STRUCTURED_OUTPUT_MESSAGE,
+    has_xgrammar_compiler_location,
+    strip_xgrammar_compiler_locations,
+)
+from dynamo.llm.exceptions import (
+    HttpError,
+    InvalidArgument,
+    WorkerOverloaded,
+    WorkerUnavailable,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -29,8 +42,6 @@ _HF_PROCESSOR_WRAPPER_PREFIX = "Failed to apply "
 PROCESSOR_REJECTED_INPUT_MESSAGE = "The model's processor rejected the multimodal input"
 
 ResponseT = TypeVar("ResponseT")
-
-_XGRAMMAR_LOG_PREFIX = re.compile(r"\[\d{2}:\d{2}:\d{2}\] \S+:\d+: ")
 
 
 def _from_structured_output_validation(exc: VLLMValidationError) -> bool:
@@ -52,7 +63,7 @@ def _from_structured_output_validation(exc: VLLMValidationError) -> bool:
 def _structured_output_message(exc: VLLMValidationError) -> str | None:
     # Removing this known log format is defense in depth, never permission to
     # publish the remaining arbitrary diagnostic.
-    diagnostic = _XGRAMMAR_LOG_PREFIX.sub("", str(exc)).strip()
+    diagnostic = strip_xgrammar_compiler_locations(str(exc)).strip()
     structured = _from_structured_output_validation(exc)
     if (
         structured
@@ -73,8 +84,21 @@ def _structured_output_message(exc: VLLMValidationError) -> str | None:
         ):
             return "Invalid JSON schema: a required property is unsatisfiable"
     if structured:
-        return "Invalid structured-output constraint"
+        return INVALID_STRUCTURED_OUTPUT_MESSAGE
     return None
+
+
+# vLLM gives these 503, which Dynamo reads as the whole pool being down.
+# Only this worker is busy or faulted, so the router can retry elsewhere.
+WORKER_SCOPED_ERRORS = (QueueOverflowError, MaxQueuedTokensError, EngineFaultedError)
+
+
+def worker_scoped_error(
+    exc: QueueOverflowError | MaxQueuedTokensError | EngineFaultedError,
+) -> WorkerOverloaded | WorkerUnavailable:
+    if isinstance(exc, EngineFaultedError):
+        return WorkerUnavailable(exc.message)
+    return WorkerOverloaded(exc.message)
 
 
 async def _translate_vllm_client_errors(
@@ -88,6 +112,8 @@ async def _translate_vllm_client_errors(
             yield chunk
     except VLLMClientError as exc:
         raise vllm_client_error_to_http_error(exc) from exc
+    except WORKER_SCOPED_ERRORS as exc:
+        raise worker_scoped_error(exc) from exc
     except (ValueError, EngineGenerateError) as exc:
         if request is not None:
             if error := uuid_image_cache_miss_error(exc, request):
@@ -167,8 +193,8 @@ def vllm_client_error_to_public_error(
         return error
     if error.code == 400:
         # HttpError caps its message and can cut a compiler location in half.
-        if _XGRAMMAR_LOG_PREFIX.search(str(exc)):
-            return InvalidArgument("Invalid structured-output constraint")
+        if has_xgrammar_compiler_location(str(exc)):
+            return InvalidArgument(INVALID_STRUCTURED_OUTPUT_MESSAGE)
         return InvalidArgument(error.message)
     return error
 

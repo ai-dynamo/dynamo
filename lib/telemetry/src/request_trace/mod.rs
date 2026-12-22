@@ -147,6 +147,7 @@ pub async fn init_from_env_with_shutdown(shutdown: CancellationToken) -> anyhow:
         sinks = ?policy.sink_names(),
         file_format = policy.file_format.as_str(),
         records = ?policy.record_names(),
+        payload_sample_ratio = policy.payload_sample_ratio,
         "Request trace initialized"
     );
     Ok(())
