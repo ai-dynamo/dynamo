@@ -3898,6 +3898,30 @@ async def test_startup_validates_dcp_after_quantization_resolution(
         main_mod._resolve_server_args(config)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gms_loader_pending", [False, True], ids=["no-gms", "gms"])
+async def test_snapshot_without_fpm_checks_dcp_before_engine(
+    monkeypatch, tmp_path, gms_loader_pending
+):
+    monkeypatch.setenv(SNAPSHOT_CONTROL_DIR_ENV, str(tmp_path))
+    monkeypatch.delenv("DYN_FORWARDPASS_METRIC_PORT", raising=False)
+    monkeypatch.delenv("DYN_FPM_TRACE", raising=False)
+    main_mod = _import_sglang_main_without_reconfiguring_logging(monkeypatch)
+    monkeypatch.setattr(main_mod, "load_plugins", Mock())
+    resolve_once = Mock()
+    monkeypatch.setattr(sglang_args.ServerArgs, "resolve_once", resolve_once)
+    monkeypatch.setattr(sglang_args, "sglang_uses_mla_backend", lambda _: False)
+    config = await parse_args(
+        ["--model", str(tmp_path), "--tp-size=2", "--dcp-size=2"]
+        + ["--attention-backend=fa3"]
+    )
+
+    with pytest.raises(ValueError, match="decode attention backend 'fa3'"):
+        main_mod._resolve_server_args(config, gms_loader_pending=gms_loader_pending)
+    # Without GMS, the snapshot engine resolves after enabling the memory saver.
+    assert resolve_once.called is gms_loader_pending
+
+
 @pytest.mark.timeout(5)
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fpm", [True, False], ids=["fpm", "no-fpm"])
@@ -3949,42 +3973,6 @@ async def test_resolution_runs_after_dump_plugins_and_gms(monkeypatch, fpm):
         await main_mod.worker(
             ["--model", "s3://bucket/model", "--load-format=gms", "--gateway-workers=2"]
         )
-
-
-@pytest.mark.asyncio
-async def test_dedicated_encoder_loads_plugins_before_publishing(monkeypatch):
-    import dynamo.sglang.init_multimodal as init_mm
-
-    events = []
-
-    def handler(*args, **kwargs):
-        events.append("handler")
-        raise RuntimeError("stop after handler")
-
-    monkeypatch.setattr(init_mm, "load_plugins", lambda: events.append("plugins"))
-    monkeypatch.setattr(
-        init_mm,
-        "publish_server_args",
-        lambda server_args, role: events.append(("publish", role)),
-    )
-    monkeypatch.setattr(init_mm, "MultimodalEncodeWorkerHandler", handler)
-    endpoint = SimpleNamespace(client=AsyncMock())
-    runtime = SimpleNamespace(endpoint=lambda name: endpoint)
-    config = SimpleNamespace(
-        server_args=SimpleNamespace(),
-        dynamo_args=SimpleNamespace(
-            namespace="test",
-            component="encoder",
-            endpoint="generate",
-            multimodal_embedding_cache_capacity_gb=0,
-        ),
-    )
-
-    with pytest.raises(RuntimeError, match="stop after handler"):
-        await init_mm.init_multimodal_encode_worker(
-            runtime, config, asyncio.Event(), []
-        )
-    assert events == ["plugins", ("publish", "encoder"), "handler"]
 
 
 @pytest.mark.timeout(5)

@@ -53,7 +53,7 @@ configure_dynamo_logging()
 logger = logging.getLogger(__name__)
 
 
-def _resolve_server_args(config: Config) -> None:
+def _resolve_server_args(config: Config, *, gms_loader_pending: bool = False) -> None:
     """Load plugins, resolve SGLang's arguments, and check the resolved values.
 
     Call after GMS enables the memory saver and before it declares its loader:
@@ -61,9 +61,17 @@ def _resolve_server_args(config: Config) -> None:
     from the model URI.
     """
     server_args = config.server_args
-    # Snapshot declares its own fields before it builds the engine, which
-    # resolves them and checks DCP. Resolving here would miss those fields.
-    if is_snapshot_enabled() and not server_args.enable_forward_pass_metrics:
+    # Without GMS, snapshot enables the memory saver just before it builds the
+    # engine, so resolving here would size the KV cache without it. Check DCP
+    # on the CLI values instead, before the engine can crash on it. With GMS V0
+    # the memory saver is already on and the GMS loader must follow URI
+    # inference, so resolve as usual.
+    if (
+        is_snapshot_enabled()
+        and not server_args.enable_forward_pass_metrics
+        and not gms_loader_pending
+    ):
+        config.validate_dcp_attention_backend(server_args)
         return
 
     # Only the image and video worker stubs lack resolve_once().
@@ -127,7 +135,7 @@ async def worker(argv: list[str] | None = None):
         # Enable memory saver before sizing, but select the loader after URI inference.
         gms_loader = setup_gms(config.server_args)
 
-    _resolve_server_args(config)
+    _resolve_server_args(config, gms_loader_pending=gms_loader is not None)
     if gms_loader is not None:
         override_server_args(config.server_args, "dynamo.gms", load_format=gms_loader)
 
