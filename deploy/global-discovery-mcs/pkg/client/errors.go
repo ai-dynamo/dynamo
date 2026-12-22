@@ -55,6 +55,12 @@ func IsLeaseEpochMismatch(err error) bool {
 	return Reason(err) == api.ReasonLeaseEpochMismatch
 }
 
+// IsClusterIDInUse reports whether a registration was refused because
+// another cluster instance holds an active lease on the cluster id.
+func IsClusterIDInUse(err error) bool {
+	return Reason(err) == api.ReasonClusterIDInUse
+}
+
 // IsClusterNotRegistered reports whether a call failed because the cluster
 // has no registration.
 func IsClusterNotRegistered(err error) bool {
