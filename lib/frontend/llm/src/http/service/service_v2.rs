@@ -3989,7 +3989,15 @@ mod tests {
     #[serial_test::serial]
     async fn test_disabled_generate_endpoints_return_format_error_body() {
         install_readiness_formats();
-        let (port, state, handle) = spawn_service(|builder| builder.enable_engine_apis(true)).await;
+        let (port, state, handle) = temp_env::async_with_vars(
+            [
+                (dynamo_generate_format::FORMAT_ENV, None::<&str>),
+                (HTTP_SVC_VLLM_GENERATE_PATH_ENV, None),
+                (HTTP_SVC_SGLANG_GENERATE_PATH_ENV, None),
+            ],
+            async { spawn_service(|builder| builder.enable_engine_apis(true)).await },
+        )
+        .await;
         state.flags.set(&EndpointType::Generate, false);
 
         let client = reqwest::Client::new();
@@ -4756,6 +4764,7 @@ mod tests {
                 (HTTP_SVC_VLLM_GENERATE_PATH_ENV, Some("/native/vllm")),
                 (SGLANG_ENABLE_GENERATE_ENV, Some("1")),
                 (HTTP_SVC_SGLANG_GENERATE_PATH_ENV, Some("/native/sglang")),
+                (dynamo_generate_format::FORMAT_ENV, None),
             ],
             || {
                 let service = HttpService::builder().build().unwrap();
