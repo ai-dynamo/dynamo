@@ -794,13 +794,13 @@ def test_engine_media_security_policy_strictest_cap_wins(monkeypatch) -> None:
     [
         # No SGLang settings -> policy returned unchanged.
         (None, mod.SglangMediaSecurityPolicy(), "unchanged", "unchanged"),
-        # SGLang allowlist populates policy.allowed_domains and, with no
-        # local-path allowlist alongside it, forbids locals (media_io.py).
+        # SGLang allowlist populates policy.allowed_domains; remote domains
+        # alone do not disable local files (media_io.py gating).
         (
             None,
             mod.SglangMediaSecurityPolicy(allowed_domains=frozenset({"example.com"})),
             {"example.com"},
-            None,
+            "unchanged",
         ),
         # Dynamo + SGLang allowlists intersect.
         (
@@ -809,14 +809,14 @@ def test_engine_media_security_policy_strictest_cap_wins(monkeypatch) -> None:
                 allowed_domains=frozenset({"b.com", "c.com"})
             ),
             {"b.com"},
-            None,
+            "unchanged",
         ),
         # A disjoint intersection stays frozenset(): every host rejected.
         (
             {"a.com"},
             mod.SglangMediaSecurityPolicy(allowed_domains=frozenset({"z.com"})),
             frozenset(),
-            None,
+            "unchanged",
         ),
         # allow_local_media_files=False strips allowed_local_path.
         (
@@ -825,24 +825,25 @@ def test_engine_media_security_policy_strictest_cap_wins(monkeypatch) -> None:
             "unchanged",
             None,
         ),
-        # ... but not when SGLang also names its allowed local roots.
+        # allow_local_files=False strips allowed_local_path even when SGLang
+        # names allowed local roots: the flag is the outer gate.
         (
             None,
             mod.SglangMediaSecurityPolicy(
-                allowed_domains=frozenset({"example.com"}),
+                allow_local_files=False,
                 allowed_local_paths=("/data/media",),
             ),
-            {"example.com"},
             "unchanged",
+            None,
         ),
     ],
     ids=[
         "none",
-        "domains-strip-local",
+        "domains-keep-local",
         "intersect",
         "disjoint",
         "local-forbidden",
-        "local-paths-keep-local",
+        "local-forbidden-with-paths",
     ],
 )
 def test_with_sglang_media_policy(
@@ -1092,6 +1093,17 @@ async def test_e2e_sglang_allowed_local_paths(
             url_policy=UrlValidationPolicy.from_env(),
             media_policy=closed,
         )
+
+    # Remote allowed_domains alone do not disable local files (media_io.py).
+    domains_only = mod.SglangMediaSecurityPolicy(
+        allowed_domains=frozenset({"cdn.example.com"})
+    )
+    out = await mod.resolve_sglang_video_inputs(
+        [ok.as_uri()],
+        url_policy=UrlValidationPolicy.from_env(),
+        media_policy=domains_only,
+    )
+    assert isinstance(out[0], resolve_e2e_env.FakeNvdec)
 
 
 @pytest.mark.asyncio

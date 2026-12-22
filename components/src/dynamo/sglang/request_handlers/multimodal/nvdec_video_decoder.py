@@ -578,9 +578,12 @@ def with_sglang_media_policy(
     """Intersect ``policy`` with SGLang's effective media security policy.
 
     Host allowlists intersect (an empty intersection stays ``frozenset()`` --
-    it fails closed and rejects every host). Local files are refused when
-    SGLang forbids them, or when SGLang configures a domain allowlist without
-    a local-path allowlist (matching ``media_io.py``'s own gating).
+    it fails closed and rejects every host). Local files are refused only when
+    SGLang forbids them (``allow_local_files=False``): like
+    ``media_io.py``'s ``_open_local_media_file``, a remote ``allowed_domains``
+    list alone does not disable local media. When SGLang configures
+    ``allowed_local_paths``, ``resolve_nvdec_video_input`` enforces them
+    separately on top of ``policy.allowed_local_path``.
     """
     effective = (
         media_policy
@@ -595,10 +598,9 @@ def with_sglang_media_policy(
     else:
         allowed_domains = policy.allowed_domains & effective.allowed_domains
 
-    sglang_forbids_local = not effective.allow_local_files or (
-        bool(effective.allowed_domains) and effective.allowed_local_paths is None
+    allowed_local_path = (
+        policy.allowed_local_path if effective.allow_local_files else None
     )
-    allowed_local_path = None if sglang_forbids_local else policy.allowed_local_path
 
     if (
         allowed_domains == policy.allowed_domains
