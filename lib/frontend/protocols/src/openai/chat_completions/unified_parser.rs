@@ -4804,7 +4804,6 @@ where
             let mut phase_boundaries = HashMap::new();
             let mut deferred_responses = Vec::new();
             let mut source_metadata_deferred = false;
-            let mut progress_nvext = None;
             let mut kimi_progress = false;
             let mut defer_source = |state: &mut ChoiceState, record: &mut ChoiceRecord, original: &mut ChatChoiceStream| {
                 let mut choice = std::mem::replace(original, empty_choice(original.index));
@@ -4821,19 +4820,10 @@ where
                     data.llm_metrics = None;
                     data.prompt_logprobs = None;
                 } else if !state.pending_kimi_native_tool_calls.is_empty() {
-                    // Chat aggregates IDs and replaces engine metadata in arrival order.
-                    if let Some(fields) = data.nvext.as_mut().and_then(|v| v.as_object_mut()) {
-                        let progress: serde_json::Map<_, _> = ["completion_token_ids", "engine_data"]
-                            .into_iter()
-                            .filter_map(|key| fields.remove(key).map(|value| (key.to_owned(), value)))
-                            .collect();
-                        if !progress.is_empty() {
-                            progress_nvext = Some(serde_json::Value::Object(progress));
-                        }
-                        if fields.is_empty() {
-                            data.nvext = None;
-                        }
-                    }
+                    // Chat merges extensions in delivery order. Keep each complete
+                    // backend snapshot on progress, including top-level projections
+                    // of engine_data such as routed_experts.
+                    data.nvext = None;
                     kimi_progress = true;
                 }
                 if !state.pending_kimi_native_tool_calls.is_empty() {
@@ -5450,12 +5440,12 @@ where
 
             if source_metadata_deferred {
                 chat.tool_call_completion.clear();
-                chat.nvext = progress_nvext;
                 if kimi_progress {
                     if let Some(metrics) = &mut chat.llm_metrics {
                         metrics.reasoning_delivery = ReasoningDelivery::Deferred;
                     }
                 } else {
+                    chat.nvext = None;
                     chat.inner.usage = None;
                     chat.llm_metrics = None;
                 }
@@ -7725,6 +7715,53 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(aggregate.nvext.unwrap()["engine_data"]["step"], 2);
         assert_eq!(steps, [1, 2]);
+    }
+
+    #[tokio::test]
+    async fn kimi_deferred_routed_experts_stay_with_engine_data() {
+        use crate::nvext::{NvExtResponseFieldSelection, NvExtResponseInput};
+        use serde_json::json;
+        let selection = NvExtResponseFieldSelection {
+            engine_data: true,
+            routed_experts: true,
+            ..Default::default()
+        };
+        let mut thought = reasoning_source("first");
+        let mut close = chunk(KIMI_PARIS_TAIL, false);
+        for (frame, expert) in [(&mut thought, 1), (&mut close, 2)] {
+            let capture = selection
+                .build_response_nvext(NvExtResponseInput {
+                    engine_data: Some(json!({"routed_experts":[expert]})),
+                    ..Default::default()
+                })
+                .unwrap();
+            frame.data.as_mut().unwrap().nvext = Some(json!(capture));
+        }
+        let responses = kimi_buffered_stream(vec![
+            chunk(KIMI_PARIS_PREFIX, false),
+            thought,
+            close,
+            chunk("", true),
+        ])
+        .await;
+        let captures: Vec<_> = responses
+            .iter()
+            .filter_map(|r| r.data.as_ref()?.nvext.clone())
+            .collect();
+        let aggregate = super::super::aggregator::DeltaAggregator::apply(
+            stream::iter(responses),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        let nvext = aggregate.nvext.unwrap();
+        assert_eq!(nvext["engine_data"]["routed_experts"], json!([2]));
+        assert_eq!(nvext["routed_experts"], json!([2]));
+        assert_eq!(captures.len(), 2);
+        for (capture, expert) in captures.iter().zip([1, 2]) {
+            assert_eq!(capture["engine_data"]["routed_experts"], json!([expert]));
+            assert_eq!(capture["routed_experts"], json!([expert]));
+        }
     }
 
     #[tokio::test]

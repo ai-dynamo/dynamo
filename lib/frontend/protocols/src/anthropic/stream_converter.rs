@@ -574,9 +574,18 @@ impl AnthropicStreamConverter {
         events: &mut Vec<Result<Event, anyhow::Error>>,
     ) {
         let mut has_completed_tool = false;
+        // tool_choice none can suppress the call after parsing. Its accounting
+        // marker alone must not close a thinking block.
         if let Some(ReasoningDelivery::ToolBeforeReasoning {
             following_thoughts, ..
         }) = chunk.llm_metrics.as_ref().map(|m| &m.reasoning_delivery)
+            && chunk.inner.choices.iter().any(|choice| {
+                choice
+                    .delta
+                    .tool_calls
+                    .as_ref()
+                    .is_some_and(|calls| !calls.is_empty())
+            })
         {
             self.pending_thoughts = *following_thoughts;
         } else if self.pending_thoughts > 0 {
@@ -726,7 +735,9 @@ impl AnthropicStreamConverter {
             }
 
             // Handle tool call deltas
-            if let Some(tool_calls) = &delta.tool_calls {
+            if let Some(tool_calls) = &delta.tool_calls
+                && !tool_calls.is_empty()
+            {
                 if self.pending_thoughts == 0 {
                     self.append_thinking_block_close(events);
                 }

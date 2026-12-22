@@ -13391,6 +13391,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn kimi_messages_suppressed_call_keeps_thinking_block_open() {
+        use dynamo_frontend_protocols::anthropic::stream_converter::{
+            AnthropicStreamConverter, test_fixtures::sse_values,
+        };
+        use dynamo_frontend_protocols::openai::{
+            GuidedToolConstraint, chat_completions::unified_parser,
+        };
+
+        let prefix = concat!(
+            r#"<|open|>tools<|sep|><|open|>call tool="get_weather" index="1"<|sep|>"#,
+            r#"<|open|>argument key="city" type="string"<|sep|>Pa"#,
+        );
+        let suffix = "ris<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>";
+        let mut stop = reasoning_usage_chunk(None, None, 1);
+        stop.data.as_mut().unwrap().inner.choices[0].finish_reason = Some(FinishReason::Stop);
+        let raw = unified_parser::apply_stream_with_kimi_native_tool_call_streaming(
+            stream::iter([
+                reasoning_usage_chunk(Some("initial"), None, 1),
+                reasoning_usage_chunk(None, Some(prefix), 1),
+                reasoning_usage_chunk(Some("deferred"), None, 1),
+                reasoning_usage_chunk(None, Some(suffix), 1),
+                reasoning_usage_chunk(Some("later"), None, 1),
+                stop,
+            ]),
+            None,
+            GuidedToolConstraint::None,
+            dynamo_parsers_v2::UnifiedParserStartingState::Response,
+            "kimi_k3",
+            true,
+            false,
+        );
+        // tool_choice: none suppresses the call after parsing.
+        let mut filtered =
+            OpenAIPreprocessor::apply_unified_response_policies(Box::pin(raw), false, false, false);
+        let mut converter = AnthropicStreamConverter::new("kimi".into(), 0);
+        let mut events = converter.emit_start_events();
+        let mut suppressed = false;
+        while let Some(response) = filtered.next().await {
+            let data = response.data.unwrap();
+            if matches!(
+                data.llm_metrics.as_ref().map(|m| &m.reasoning_delivery),
+                Some(ReasoningDelivery::ToolBeforeReasoning { .. })
+            ) {
+                assert!(
+                    data.inner
+                        .choices
+                        .iter()
+                        .all(|c| c.delta.tool_calls.is_none())
+                );
+                suppressed = true;
+            }
+            converter.append_chunk_events(&data, &mut events);
+        }
+        assert!(suppressed);
+        converter.append_end_events(&mut events);
+        let values = sse_values(events).await;
+        let order: Vec<_> = values
+            .iter()
+            .filter_map(|v| match v["type"].as_str()? {
+                "content_block_start" => v["content_block"]["type"].as_str(),
+                "content_block_delta" => v["delta"]["thinking"].as_str(),
+                "content_block_stop" => Some("stop"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order, ["thinking", "initial", "deferred", "later", "stop"]);
+    }
+
+    #[tokio::test]
     async fn kimi_disabled_reasoning_keeps_tool_scores_out_of_visible_text() {
         check_kimi_visible_scores(true).await;
     }
