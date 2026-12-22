@@ -72,7 +72,7 @@ tool-result images that the template rendered no slot for. No case needs
 family-specific template arguments, and each request carries at most four
 images.
 
-Qualification selects 72 generic cases, 74 for Kimi K2, 77 for GLM, 77 for
+Qualification selects 72 generic cases, 74 for Kimi K2, 78 for GLM, 77 for
 MiniMax M2, 74 for the inline Qwen Coder profile, 75 for complete Muse, and 76
 for complete Qwen XML. A deployment that declares `vision` adds the eight image
 cases to any of these. Each case runs in both modes.

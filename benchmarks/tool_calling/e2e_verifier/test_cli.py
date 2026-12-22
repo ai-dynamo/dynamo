@@ -108,8 +108,8 @@ def test_custom_selection_appends_matching_model_specific_cases() -> None:
     ("model", "case_profile", "case_count", "record_count"),
     [
         ("moonshotai/Kimi-K3", "kimi_k3", 72, 144),
-        ("z-ai/GLM-5.3-Flash", "glm5", 77, 154),
-        ("z-ai/GLM-4.7", "glm47", 77, 154),
+        ("z-ai/GLM-5.3-Flash", "glm5", 78, 156),
+        ("z-ai/GLM-4.7", "glm47", 78, 156),
         ("MiniMaxAI/MiniMax-M2.7", "minimax_m2", 77, 154),
         ("Qwen/Qwen3.6-35B-A3B", "qwen3_coder", 74, 148),
     ],
