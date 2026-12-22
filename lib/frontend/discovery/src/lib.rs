@@ -12,7 +12,7 @@ pub mod lora;
 mod model;
 pub use model::Model;
 pub use model::{
-    ChatEngineSelection, GenerateEngineSelection, SystemOneExecutionSelection,
+    ChatEngineSelection, DecisionEngine, GenerateEngineSelection, SystemOneExecutionSelection,
     SystemOneSelectionError,
 };
 
@@ -46,5 +46,5 @@ pub mod shared_cache;
 pub mod types;
 
 #[cfg(test)]
-#[path = "../../../runtime/src/test_utils.rs"]
+#[path = "../../../transports/src/test_utils.rs"]
 mod test_utils;

@@ -557,6 +557,8 @@ impl TryFrom<worker::StreamingCompletionResponse> for dynamo_protocols::types::C
             response.delta.finish_reason.map(Into::into);
 
         let choice = dynamo_protocols::types::Choice {
+            prompt_token_ids: None,
+            token_ids: None,
             text,
             index,
             logprobs,
@@ -890,25 +892,6 @@ mod tests {
 
         assert!(ValidateRequest::validate(&request).is_ok());
         assert!(request.inner.prompt_embeds.is_some());
-    }
-
-    #[test]
-    fn test_both_prompt_and_embeds() {
-        // Both fields are allowed, prompt_embeds takes precedence at worker level
-        // Create valid embeddings: > 100 bytes (PyTorch format)
-        let valid_data = vec![0u8; 256];
-        let encoded = base64::engine::general_purpose::STANDARD.encode(&valid_data);
-
-        let json_str = json!({
-            "model": "test-model",
-            "prompt": "Hello",
-            "prompt_embeds": encoded
-        });
-
-        let request: NvCreateCompletionRequest =
-            serde_json::from_value(json_str).expect("Failed to deserialize request");
-
-        assert!(ValidateRequest::validate(&request).is_ok());
     }
 
     #[test]

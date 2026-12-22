@@ -3,15 +3,17 @@
 
 //! A frontend that dials mock SGLang gRPC servers directly, with no sidecar:
 //! the SGLang engine from `dynamo-sglang` runs inside the frontend, and each engine
-//! reports its own role, model and KV publishers.
+//! reports its own role, model and KV publishers. The engines are built as the frontend
+//! builds them: the `sglang` engine type, resolved from the engine plugin registry.
 
 use std::time::Duration;
 
 use dynamo_backend_common::DisaggregationMode;
 use dynamo_backend_common::direct::{DirectEngineOptions, DirectEngineSpec, serve_direct_engines};
+use dynamo_backend_common::plugins::host::{self, EnginePluginRegistryHostExt};
+use dynamo_backend_common::plugins::{EngineHost, EngineParameters};
 use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_runtime::pipeline::RouterMode;
-use dynamo_sglang::direct::direct_engine_factory;
 use dynamo_sidecar_testkit::{bounded, control::Controller};
 
 #[path = "support/process.rs"]
@@ -64,9 +66,20 @@ async fn direct_frontend(env: &Environment, engines: &[&Engine], mode: RouterMod
             url: engine.fixture.endpoint(),
         })
         .collect();
+    let engine = dynamo_engine_plugins::engine_plugin_registry()
+        .resolve(
+            EngineHost::Direct,
+            dynamo_sglang::plugin::ENGINE_TYPE,
+            &EngineParameters::empty(),
+        )
+        .unwrap();
     bounded(
         "direct engine startup",
-        serve_direct_engines(&env.runtime, specs, direct_engine_factory(options)),
+        serve_direct_engines(
+            &env.runtime,
+            specs,
+            host::direct_engine_factory(engine, options),
+        ),
     )
     .await
     .unwrap();

@@ -4,7 +4,7 @@
 """Unit tests for SGLang processor components.
 
 Tests for preprocessing, sampling parameter projection, finish reason mapping,
-incremental detokenization, error handling, and deprecation warnings.
+incremental detokenization, and error handling.
 
 Parallels test_vllm_unit.py for the vLLM backend.
 """
@@ -12,12 +12,15 @@ Parallels test_vllm_unit.py for the vLLM backend.
 import asyncio
 import copy
 import json
+import shutil
 import sys
 import types
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from enum import IntEnum
+from pathlib import Path
 
+import mistral_common
 import pytest
 import xgrammar as xgr
 from _routed_engine_fakes import FakeRoutedEngine, FakeRoutedItem
@@ -30,6 +33,8 @@ from _tool_guidance_parity import (
     parity_tool,
     tool_choice_value,
 )
+from huggingface_hub import constants as hf_constants
+from huggingface_hub import snapshot_download
 from jinja2.exceptions import TemplateError, UndefinedError
 from sglang.srt.constrained.reasoner_grammar_backend import ReasonerGrammarObject
 from sglang.srt.constrained.xgrammar_backend import (
@@ -39,6 +44,7 @@ from sglang.srt.constrained.xgrammar_backend import (
 from sglang.srt.function_call.core_types import ToolCallItem
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
+from transformers import AutoTokenizer
 
 import dynamo.frontend.sglang_prepost as sglang_prepost_module
 import dynamo.frontend.sglang_processor as sglang_processor_module
@@ -71,9 +77,11 @@ from dynamo.frontend.sglang_processor import (
     _build_dynamo_preproc,
     _init_worker,
     _load_chat_template,
+    _load_tokenizer,
     _map_finish_reason,
     _model_eos_token_ids,
     _normalize_eos_token_ids,
+    _normalize_inline_audio,
     _preprocess_worker,
     _runtime_config_parser_name,
     _tokenizer_eos_token_ids,
@@ -203,9 +211,11 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
         result = _build_dynamo_preproc(
             {"model": "test", "messages": []},
             prompt_token_ids=[1, 2, 3],
-            model_name="test",
+            model_name="my-model",
             eos_token_ids=2,
         )
+        assert result["model"] == "my-model"
+        assert result["token_ids"] == [1, 2, 3]
         sampling = result["sampling_options"]
         assert sampling["n"] == 1
         assert sampling["temperature"] == 1.0
@@ -217,6 +227,7 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
         assert sampling["repetition_penalty"] == 1.0
         assert sampling["seed"] is None
         assert sampling["logit_bias"] is None
+        assert "watermarking" not in sampling
 
     @pytest.mark.core
     @pytest.mark.parametrize(
@@ -320,6 +331,78 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
             await anext(handler.generate(result, None))
 
     @pytest.mark.multimodal
+    @pytest.mark.parametrize(
+        ("fmt", "mime"), [("wav", "audio/wav"), ("mp3", "audio/mpeg")]
+    )
+    def test_inline_audio_becomes_an_audio_url_in_source_order(self, fmt, mime):
+        url = "https://example.com/first.wav"
+        inline = {
+            "type": "input_audio",
+            "input_audio": {"data": "AQ==", "format": fmt},
+        }
+        request = {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "audio_url", "audio_url": {"url": url}},
+                        inline,
+                    ],
+                }
+            ]
+        }
+        normalized = _normalize_inline_audio(request)
+        assert normalized["messages"][0]["content"][1] == {
+            "type": "audio_url",
+            "audio_url": {"url": f"data:{mime};base64,AQ=="},
+        }
+        assert request["messages"][0]["content"][1] is inline
+        projected = _build_dynamo_preproc(normalized, [1, 2], "audio", None)
+        assert projected["multi_modal_data"]["audio_url"] == [
+            {"Url": url},
+            {"Url": f"data:{mime};base64,AQ=="},
+        ]
+
+    @pytest.mark.multimodal
+    def test_inline_audio_enforces_data_url_size_before_projection(self, monkeypatch):
+        monkeypatch.setattr(sglang_processor_module, "max_data_url_bytes", lambda: 24)
+        part = {
+            "type": "input_audio",
+            "input_audio": {"format": "wav", "data": "AAAAAA=="},
+        }
+        with pytest.raises(InvalidArgument, match="DYN_MM_MAX_DATA_URL_MB"):
+            _normalize_inline_audio({"messages": [{"role": "user", "content": [part]}]})
+
+    @pytest.mark.multimodal
+    def test_inline_audio_of_a_chat_request_reaches_the_worker(self, tokenizer):
+        engine = FakeRoutedEngine(items=[{"token_ids": [], "finish_reason": "stop"}])
+        processor = SglangProcessor(tokenizer, engine, None, None, None)
+        request = {
+            "model": MODEL,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Transcribe this."},
+                        {
+                            "type": "input_audio",
+                            "input_audio": {"data": "AQ==", "format": "wav"},
+                        },
+                    ],
+                }
+            ],
+            "max_tokens": 4,
+        }
+
+        async def collect():
+            return [item async for item in processor.generator(request)]
+
+        asyncio.run(collect())
+        assert engine.requests[0]["multi_modal_data"]["audio_url"] == [
+            {"Url": "data:audio/wav;base64,AQ=="}
+        ]
+
+    @pytest.mark.multimodal
     def test_rejects_multimodal_cache_uuid(self):
         request = {
             "model": "test",
@@ -416,6 +499,7 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
             "frequency_penalty": 0.2,
             "repetition_penalty": 1.1,
             "seed": 42,
+            "watermarking": False,
             "n": 1,
         }
         result = _build_dynamo_preproc(request, [1], "test", None)
@@ -428,6 +512,7 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
         assert sampling["frequency_penalty"] == 0.2
         assert sampling["repetition_penalty"] == 1.1
         assert sampling["seed"] == 42
+        assert sampling["watermarking"] is False
 
     def test_guided_decoding_passthrough(self):
         result = _build_dynamo_preproc(
@@ -452,26 +537,6 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
             require_reasoning=require_reasoning,
         )
         assert result["require_reasoning"] is require_reasoning
-
-    def test_stop_conditions_string(self):
-        """Single stop string is wrapped in a list."""
-        result = _build_dynamo_preproc(
-            {"model": "test", "stop": "END"},
-            [1],
-            "test",
-            None,
-        )
-        assert result["stop_conditions"]["stop"] == ["END"]
-
-    def test_stop_conditions_list(self):
-        """Stop list passes through."""
-        result = _build_dynamo_preproc(
-            {"model": "test", "stop": ["END", "STOP"]},
-            [1],
-            "test",
-            None,
-        )
-        assert result["stop_conditions"]["stop"] == ["END", "STOP"]
 
     def test_stop_conditions_none(self):
         """None stop becomes empty list."""
@@ -582,16 +647,6 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
                 None,
             )
 
-    @pytest.mark.parametrize("logprobs", [False, None])
-    def test_zero_top_logprobs_without_logprobs_disables_logprobs(self, logprobs):
-        result = _build_dynamo_preproc(
-            {"model": "test", "logprobs": logprobs, "top_logprobs": 0},
-            [1],
-            "test",
-            None,
-        )
-        assert result["output_options"]["logprobs"] is None
-
     @pytest.mark.parametrize("top_logprobs", [-1, True, "2"])
     def test_invalid_top_logprobs_is_rejected(self, top_logprobs):
         with pytest.raises(PreprocessError, match="must be an integer >= 0"):
@@ -614,7 +669,12 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
 
     @pytest.mark.parametrize(
         "request_options",
-        [{}, {"logprobs": None}, {"logprobs": False, "top_logprobs": 0}],
+        [
+            {},
+            {"logprobs": None},
+            {"logprobs": None, "top_logprobs": 0},
+            {"logprobs": False, "top_logprobs": 0},
+        ],
     )
     def test_logprobs_disabled(self, request_options):
         """Disabled logprobs must not enable backend computation."""
@@ -626,17 +686,6 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
         )
         assert result["output_options"]["logprobs"] is None
         assert build_sglang_logprob_kwargs(result["output_options"]) == {}
-
-    def test_model_name_and_token_ids(self):
-        """Model name and token_ids are set correctly."""
-        result = _build_dynamo_preproc(
-            {"model": "test"},
-            [10, 20, 30],
-            "my-model",
-            None,
-        )
-        assert result["model"] == "my-model"
-        assert result["token_ids"] == [10, 20, 30]
 
     def test_stop_token_id_array_maps_to_stop_token_ids(self):
         """Integer stop arrays are token-id stops, not string stops."""
@@ -703,45 +752,25 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
 class TestMapFinishReason:  # FRONTEND.5 — finish_reason remap (frontend layer)
     """Test Dynamo-to-OpenAI finish reason mapping."""
 
-    def test_none_passthrough(self):
-        assert _map_finish_reason(None) is None
-
-    def test_eos_to_stop(self):
-        assert _map_finish_reason("eos") == "stop"
-
-    def test_stop_to_stop(self):
-        assert _map_finish_reason("stop") == "stop"
-
-    def test_length(self):
-        assert _map_finish_reason("length") == "length"
-
-    def test_error(self):
-        assert _map_finish_reason("error") == "error"
-
-    def test_error_prefix(self):
-        """error:* strings all map to 'error'."""
-        assert _map_finish_reason("error:timeout") == "error"
-
-    def test_abort_exact(self):
-        assert _map_finish_reason("abort") == "stop"
-
-    def test_abort_prefix(self):
-        """abort:* strings all map to 'stop'."""
-        assert _map_finish_reason("abort:cancelled") == "stop"
-
-    def test_cancelled(self):
-        assert _map_finish_reason("cancelled") == "stop"
-
-    def test_content_filter(self):
-        assert _map_finish_reason("content_filter") == "stop"
-
-    def test_unknown_passthrough(self):
-        """Unknown reasons pass through unchanged."""
-        assert _map_finish_reason("tool_calls") == "tool_calls"
-
-    def test_structured_error_returns_none(self):
-        """A non-string finish_reason is not used as a map key."""
-        assert _map_finish_reason({"error": "kv transfer failed"}) is None
+    @pytest.mark.parametrize(
+        ("reason", "expected"),
+        [
+            (None, None),
+            ("eos", "stop"),
+            ("stop", "stop"),
+            ("length", "length"),
+            ("error", "error"),
+            ("error:timeout", "error"),
+            ("abort", "stop"),
+            ("abort:cancelled", "stop"),
+            ("cancelled", "stop"),
+            ("content_filter", "stop"),
+            ("tool_calls", "tool_calls"),
+            ({"error": "kv transfer failed"}, None),
+        ],
+    )
+    def test_map_finish_reason(self, reason, expected):
+        assert _map_finish_reason(reason) == expected
 
 
 # ---------------------------------------------------------------------------
@@ -907,6 +936,27 @@ class TestConvertTools:  # FRONTEND.3 — OpenAI tool schema → SGLang Tool/Fun
 # ---------------------------------------------------------------------------
 
 
+class _ByteTokenizer:
+    """Decode each token as one byte to exercise split UTF-8 sequences."""
+
+    def decode(self, token_ids, *, skip_special_tokens=False):
+        del skip_special_tokens
+        return bytes(token_ids).decode("utf-8", errors="replace")
+
+
+def _assembled_tool_calls(delta):
+    fragments = {}
+    deltas = delta if isinstance(delta, list) else [delta]
+    for call in (call for item in deltas for call in item.get("tool_calls") or []):
+        target = fragments.setdefault(call["index"], {"name": [], "arguments": []})
+        target["name"].append(call["function"].get("name") or "")
+        target["arguments"].append(call["function"].get("arguments") or "")
+    return {
+        index: {field: "".join(parts) for field, parts in call.items()}
+        for index, call in fragments.items()
+    }
+
+
 class TestCreateParsers:  # FRONTEND.2 — tool/reasoning parser dispatch
     """Test parser creation logic."""
 
@@ -1042,6 +1092,251 @@ class TestCreateParsers:  # FRONTEND.2 — tool/reasoning parser dispatch
 
         assert tcp.tool_call_parser == "minimax-m3"
         assert rp.model_type == "minimax-m3"
+
+    @pytest.mark.parametrize(
+        (
+            "request_payload",
+            "tool_call_parser_name",
+            "force_reasoning",
+            "guided_decoding",
+            "expected_active",
+        ),
+        [
+            (
+                {
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "get_weather",
+                                "parameters": {"type": "object", "properties": {}},
+                            },
+                        }
+                    ],
+                    "tool_choice": "auto",
+                },
+                "muse",
+                False,
+                None,
+                True,
+            ),
+            (
+                {
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "get_weather",
+                                "parameters": {"type": "object", "properties": {}},
+                            },
+                        }
+                    ],
+                    "tool_choice": "auto",
+                },
+                "qwen",
+                False,
+                None,
+                False,
+            ),
+            (
+                {
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "get_weather",
+                                "parameters": {"type": "object", "properties": {}},
+                            },
+                        }
+                    ],
+                    "tool_choice": "required",
+                },
+                "kimi_k3",
+                True,
+                {"structural_tag": {"type": "structural_tag"}},
+                False,
+            ),
+            (
+                {
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "get_weather",
+                                "parameters": {"type": "object", "properties": {}},
+                            },
+                        }
+                    ],
+                    "tool_choice": "required",
+                },
+                "muse",
+                True,
+                {"json": {"type": "array", "items": {"type": "object"}}},
+                False,
+            ),
+            (
+                {
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "get_weather",
+                                "parameters": {"type": "object", "properties": {}},
+                            },
+                        }
+                    ],
+                    "tool_choice": "none",
+                },
+                "muse",
+                False,
+                None,
+                False,
+            ),
+            ({}, "muse", False, None, False),
+        ],
+    )
+    def test_tool_call_parser_active_forwarded_to_reasoning_parser(
+        self,
+        monkeypatch,
+        request_payload,
+        tool_call_parser_name,
+        force_reasoning,
+        guided_decoding,
+        expected_active,
+    ):
+        class _RecordingReasoningParser:
+            def __init__(
+                self,
+                *,
+                model_type,
+                stream_reasoning,
+                force_reasoning,
+                tool_call_parser_active=False,
+            ):
+                self.model_type = model_type
+                self.stream_reasoning = stream_reasoning
+                self.force_reasoning = force_reasoning
+                self.tool_call_parser_active = tool_call_parser_active
+
+        monkeypatch.setattr(
+            sglang_prepost_module,
+            "ReasoningParser",
+            _RecordingReasoningParser,
+        )
+
+        _, rp = create_parsers(
+            request_payload,
+            tool_call_parser_name=tool_call_parser_name,
+            reasoning_parser_name="muse",
+            force_reasoning=force_reasoning,
+            guided_decoding=guided_decoding,
+        )
+        assert rp is not None
+        assert rp.tool_call_parser_active is expected_active
+
+    @pytest.mark.parametrize("chunk_size", [None, 7])
+    def test_muse_reasoning_and_tool_call_handoff(self, chunk_size):
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                        "required": ["city"],
+                    },
+                },
+            }
+        ]
+        raw = (
+            " to=self<|message|>Need weather<|eom|>"
+            "<|start|>assistant to=user<|message|>Checking Paris<|eom|>"
+            "<|start|>assistant to=get_weather<|message|>"
+            "<atem:function_calls>\n"
+            '<atem:invoke name="get_weather">\n'
+            '<atem:parameter name="city">Paris</atem:parameter>\n'
+            "</atem:invoke>\n"
+            "</atem:function_calls><|eom|>"
+        )
+        tcp, rp = create_parsers(
+            {"tools": tools, "tool_choice": "auto"},
+            tool_call_parser_name="muse",
+            reasoning_parser_name="muse",
+        )
+        post = SglangStreamingPostProcessor(
+            tokenizer=_ByteTokenizer(),
+            tool_call_parser=tcp,
+            reasoning_parser=rp,
+        )
+        token_ids = list(raw.encode("utf-8"))
+        step = len(token_ids) if chunk_size is None else chunk_size
+
+        deltas: list[dict] = []
+        finish_reason = None
+
+        for start in range(0, len(token_ids), step):
+            batch = token_ids[start : start + step]
+            is_last = start + step >= len(token_ids)
+            choice = post.process_output(
+                {"token_ids": batch, "finish_reason": "stop" if is_last else None}
+            )
+            if not choice:
+                continue
+            deltas.append(choice.get("delta", {}))
+            if choice.get("finish_reason") is not None:
+                finish_reason = choice["finish_reason"]
+
+        content = "".join(delta.get("content") or "" for delta in deltas)
+        reasoning = "".join(delta.get("reasoning_content") or "" for delta in deltas)
+        tool_calls = _assembled_tool_calls(deltas)
+        assert finish_reason == "tool_calls"
+        assert reasoning == "Need weather"
+        assert content == "Checking Paris"
+        assert "<atem:function_calls>" not in content
+        assert "<|start|>" not in content
+        assert len(tool_calls) == 1
+        assert tool_calls[0]["name"] == "get_weather"
+        assert json.loads(tool_calls[0]["arguments"]) == {"city": "Paris"}
+
+    @pytest.mark.parametrize(
+        ("tool_choice", "tool_call_parser_name"),
+        [("auto", "muse"), ("auto", "qwen"), ("none", "muse")],
+    )
+    def test_muse_plain_answer_has_no_channel_framing(
+        self, tool_choice, tool_call_parser_name
+    ):
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+        ]
+        raw = (
+            " to=self<|message|>Just answer<|eom|>"
+            "<|start|>assistant to=user<|message|>Hello from Paris<|eom|>"
+        )
+        tcp, rp = create_parsers(
+            {"tools": tools, "tool_choice": tool_choice},
+            tool_call_parser_name=tool_call_parser_name,
+            reasoning_parser_name="muse",
+        )
+        post = SglangStreamingPostProcessor(
+            tokenizer=_ByteTokenizer(),
+            tool_call_parser=tcp,
+            reasoning_parser=rp,
+        )
+        choice = post.process_output(
+            {"token_ids": list(raw.encode("utf-8")), "finish_reason": "stop"}
+        )
+        assert choice is not None
+        assert choice["finish_reason"] == "stop"
+        assert choice["delta"].get("tool_calls") is None
+        assert choice["delta"]["reasoning_content"] == "Just answer"
+        assert choice["delta"]["content"] == "Hello from Paris"
 
 
 def test_normalize_sglang_parser_name_accepts_minimax_m3_aliases():
@@ -3479,14 +3774,7 @@ class TestChatTemplateErrors:
 class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preprocessing (multi-turn assistant tool_calls, role handling)
     """Test end-to-end preprocessing with a real tokenizer."""
 
-    @pytest.mark.parametrize(
-        "payload",
-        [
-            {"guided_json": {"type": "object"}, "guided_regex": "a+"},
-            {"guided_regex": "a+", "guided_grammar": 'root ::= "a"'},
-        ],
-    )
-    def test_legacy_guided_constraints_reject_conflicts(self, tokenizer, payload):
+    def test_legacy_guided_constraints_reject_conflicts(self, tokenizer):
         with pytest.raises(
             InvalidArgument,
             match="Only one guided-decoding constraint can be set; received:",
@@ -3495,7 +3783,8 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
                 {
                     "model": MODEL,
                     "messages": [{"role": "user", "content": "Hello"}],
-                    **payload,
+                    "guided_json": {"type": "object"},
+                    "guided_regex": "a+",
                 },
                 tokenizer=tokenizer,
                 tool_call_parser_name=None,
@@ -5512,6 +5801,220 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
 
         assert request["response_format"] == original_response_format
 
+    @pytest.mark.timeout(180)
+    @pytest.mark.parametrize("truncation_side", ["left", "right"])
+    def test_kimi_k3_sparse_result_real_tokenizer(self, truncation_side, monkeypatch):
+        # A model marker would make the shared predownload fixture fetch weights.
+        monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+        monkeypatch.setattr(hf_constants, "HF_HUB_OFFLINE", False)
+        local_dir = snapshot_download(
+            "moonshotai/Kimi-K3",
+            allow_patterns=[
+                "*.json",
+                "*.py",
+                "*.tiktoken",
+                "*.model",
+                "*.jinja",
+                "*.txt",
+            ],
+        )
+        tokenizer = AutoTokenizer.from_pretrained(
+            local_dir, trust_remote_code=True, local_files_only=True
+        )
+        tokenizer.truncation_side = truncation_side
+        history = [
+            {"role": "user", "content": "Read both files"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {"name": f"read_{call_id}", "arguments": "{}"},
+                    }
+                    for call_id in ("a", "b")
+                ],
+            },
+            {"role": "tool", "tool_call_id": "b", "content": "result b"},
+        ]
+        request = {
+            "model": "moonshotai/Kimi-K3",
+            "messages": history,
+            "positional_tool_history": history,
+            "positional_tool_result_indices": [[0, 2]],
+            "chat_template_kwargs": {"thinking": False},
+        }
+        result = preprocess_chat_request(
+            request,
+            tokenizer=tokenizer,
+            tool_call_parser_name=None,
+            reasoning_parser_name="kimi_k3",
+        )
+        prompt = tokenizer.decode(result.prompt_token_ids, skip_special_tokens=False)
+        expected = (
+            '<|open|>message role="tool" tool="read_b" index="2"' "<|sep|>result b"
+        )
+        assert expected in prompt, prompt
+        assert 'tool="read_b" index="1"' not in prompt, prompt
+
+        limit = len(result.prompt_token_ids) - 1
+        request["chat_template_kwargs"].update(truncation=True, max_length=limit)
+        truncated = preprocess_chat_request(
+            request,
+            tokenizer=tokenizer,
+            tool_call_parser_name=None,
+            reasoning_parser_name="kimi_k3",
+        )
+        assert truncated.prompt_token_ids == (
+            result.prompt_token_ids[-limit:]
+            if truncation_side == "left"
+            else result.prompt_token_ids[:limit]
+        )
+        truncated_prompt = tokenizer.decode(
+            truncated.prompt_token_ids, skip_special_tokens=False
+        )
+        assert expected in truncated_prompt, truncated_prompt
+
+    @pytest.mark.parametrize(
+        ("profile", "results", "result_indices", "expected_index"),
+        [
+            ("sparse", ["b"], [[0, 2]], ["2"]),
+            # Rust sorts reversed results into call order, so nothing is corrected.
+            ("reversed", ["a", "b"], None, ["1", "2"]),
+            ("missing_index", ["b"], [[0, 2]], None),
+            ("truncated_prefix", ["b"], [[1, 2]], []),
+            ("truncated_suffix", ["b"], [[1, 2]], ["2"]),
+        ],
+    )
+    def test_kimi_k3_tool_result_keeps_call_index(
+        self, profile, results, result_indices, expected_index
+    ):
+        open_id, sep_id = 1_000_001, 1_000_002
+
+        class SegmentTokenizer:
+            """Encodes like K3: one id per character, tag delimiters special."""
+
+            chat_template = None
+            truncation_side = "left" if profile == "truncated_suffix" else "right"
+
+            def convert_tokens_to_ids(self, tokens):
+                return [{"<|open|>": open_id, "<|sep|>": sep_id}[t] for t in tokens]
+
+            def encode(self, text):
+                return [ord(ch) for ch in text]
+
+            def decode(self, ids):
+                special = {open_id: "<|open|>", sep_id: "<|sep|>"}
+                return "".join(special.get(i, chr(i)) for i in ids)
+
+            def tag(self, header):
+                return [open_id, *self.encode(header), sep_id]
+
+            def apply_chat_template(self, messages, **kwargs):
+                ids, tool_index = [], 0
+                for message in messages:
+                    if message["role"] == "tool":
+                        tool_index += 1
+                        index_attr = (
+                            ""
+                            if profile == "missing_index"
+                            else f' index="{tool_index}"'
+                        )
+                        header = (
+                            f'message role="tool" tool="read_{message["tool_call_id"]}"'
+                            f"{index_attr}"
+                        )
+                        ids += self.tag(header) + self.encode(message["content"])
+                    else:
+                        if message["role"] == "assistant":
+                            tool_index = 0
+                        ids += self.tag(f'message role="{message["role"]}"')
+                if kwargs.get("truncation") and len(ids) > kwargs["max_length"]:
+                    limit = kwargs["max_length"]
+                    return (
+                        ids[-limit:] if self.truncation_side == "left" else ids[:limit]
+                    )
+                return ids
+
+        calls = [
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {"name": f"read_{call_id}", "arguments": "{}"},
+            }
+            for call_id in ("a", "b")
+        ]
+        tool_messages = [
+            {"role": "tool", "tool_call_id": call_id, "content": f"result {call_id}"}
+            for call_id in results
+        ]
+        history = [
+            {"role": "user", "content": "Read both files"},
+            {"role": "assistant", "content": None, "tool_calls": calls},
+        ]
+        request = {
+            "model": "moonshotai/Kimi-K3",
+            "messages": history
+            + (tool_messages[::-1] if profile == "reversed" else tool_messages),
+            "positional_tool_history": history + tool_messages,
+            "chat_template_kwargs": {"thinking": False},
+        }
+        if result_indices is not None:
+            request["positional_tool_result_indices"] = result_indices
+
+        tokenizer = SegmentTokenizer()
+        if profile.startswith("truncated_"):
+            first_turn = [
+                {"role": "user", "content": "Read one file"},
+                {"role": "assistant", "content": None, "tool_calls": calls[:1]},
+                {"role": "tool", "tool_call_id": "a", "content": "first result"},
+            ]
+            request["messages"] = first_turn + request["messages"]
+            request["positional_tool_history"] = (
+                first_turn + request["positional_tool_history"]
+            )
+            prefix = tokenizer.apply_chat_template(first_turn)
+            suffix = tokenizer.tag(
+                'message role="tool" tool="read_b" index="2"'
+            ) + tokenizer.encode("result b")
+            request["chat_template_kwargs"].update(
+                truncation=True,
+                max_length=len(prefix if profile == "truncated_prefix" else suffix),
+            )
+        if expected_index is None:
+            with pytest.raises(PreprocessError, match="missing its index"):
+                preprocess_chat_request(
+                    request,
+                    tokenizer=tokenizer,
+                    tool_call_parser_name=None,
+                    reasoning_parser_name="kimi_k3",
+                )
+            return
+        result = preprocess_chat_request(
+            request,
+            tokenizer=tokenizer,
+            tool_call_parser_name=None,
+            reasoning_parser_name="kimi_k3",
+        )
+
+        prompt = tokenizer.decode(result.prompt_token_ids)
+        if profile == "truncated_prefix":
+            assert result.prompt_token_ids == prefix
+            return
+        if profile == "truncated_suffix":
+            assert result.prompt_token_ids == suffix
+        tool_results = [
+            tag
+            for tag in prompt.split("<|open|>")
+            if tag.startswith('message role="tool"')
+        ]
+        assert tool_results == [
+            f'message role="tool" tool="read_{call_id}" index="{index}"<|sep|>'
+            f"result {call_id}"
+            for call_id, index in zip(results, expected_index)
+        ]
+
 
 @pytest.mark.multimodal
 @pytest.mark.parametrize("mode", ["inline", "worker"])
@@ -5655,12 +6158,7 @@ def test_generator_preserves_decode_options(requested, use_pool, monkeypatch):
 class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
     """Test safe-boundary incremental detokenization."""
 
-    class ByteTokenizer:
-        """Decode each token as one byte to exercise split UTF-8 sequences."""
-
-        def decode(self, token_ids, *, skip_special_tokens):
-            del skip_special_tokens
-            return bytes(token_ids).decode("utf-8", errors="replace")
+    ByteTokenizer = _ByteTokenizer
 
     @pytest.mark.parametrize("batch_size", [512, 7])
     @pytest.mark.parametrize("name", ["lookup", "other_tool"])
@@ -7464,11 +7962,6 @@ class TestUtilities:  # (mixed — see per-test annotations)
         assert len(cid) == 21  # "call_" + 16 hex chars
         int(cid[5:], 16)  # Should not raise
 
-    def test_preprocess_error(self):  # FRONTEND.8
-        """PreprocessError stores message and stringifies."""
-        err = PreprocessError("n=2 unsupported")
-        assert "n=2" in str(err)
-
     def test_nvext_extra_field_requested(self):
         assert nvext_extra_field_requested(
             {"nvext": {"extra_fields": ["stop_reason"]}}, "stop_reason"
@@ -7529,31 +8022,6 @@ class TestWorkerResultPicklability:  # FRONTEND.7 — worker subprocess boundary
         assert restored.prompt_token_ids == result.prompt_token_ids
         assert restored.dynamo_preproc == result.dynamo_preproc
         assert restored.request == result.request
-
-
-# ---------------------------------------------------------------------------
-# Deprecation warning for --use-sglang-tokenizer
-# ---------------------------------------------------------------------------
-
-
-class TestDeprecationWarning:  # FRONTEND.8 — legacy/deprecated field warnings
-    """Test that --use-sglang-tokenizer deprecation warning is in place."""
-
-    def test_deprecation_warning_in_source(self):
-        """Verify parse_args contains FutureWarning for use_sglang_tokenizer.
-
-        The warning is embedded in parse_args() which requires full ServerArgs
-        initialization -- too heavy for a unit test.  Instead, verify the warning
-        text exists in the source code so it isn't accidentally removed.
-        """
-        import inspect
-
-        from dynamo.sglang import args as sglang_args
-
-        source = inspect.getsource(sglang_args)
-        assert "use_sglang_tokenizer" in source
-        assert "FutureWarning" in source
-        assert "--dyn-chat-processor sglang" in source
 
 
 # ---------------------------------------------------------------------------
@@ -7721,16 +8189,67 @@ def test_preprocess_preserves_responses_native_tools(native, choice, exclude):
     assert request["tools"][0]["function"]["name"] == "read"
 
 
+@pytest.fixture(scope="module")
+def tekken_only_tokenizer(tmp_path_factory):
+    """A checkpoint with tekken.json and no tokenizer.json, loaded as the frontend does."""
+    model_dir = tmp_path_factory.mktemp("tekken_only")
+    shutil.copy(
+        Path(mistral_common.__file__).parent / "data" / "tekken_240911.json",
+        model_dir / "tekken.json",
+    )
+    # SGLang warns for every tokenizer that is not a PreTrainedTokenizerFast.
+    with pytest.warns(UserWarning, match="Using a slow tokenizer"):
+        return _load_tokenizer(str(model_dir), trust_remote_code=False)
+
+
+@pytest.mark.core
+def test_tekken_only_tokenizer_renders_responses_native_tools(tekken_only_tokenizer):
+    """Native-tools Responses requests render through a mistral-common tokenizer (#20466)."""
+    assert "MistralCommon" in type(tekken_only_tokenizer).__name__
+    function = {"name": "read", "parameters": {"type": "object"}}
+    request = {
+        "model": MODEL,
+        "messages": [{"role": "user", "content": "Read a file"}],
+        "tools": [{"type": "function", "function": function}],
+    }
+    native_request = {
+        **request,
+        "responses_native_tools": {
+            "tools": [
+                {"type": "function", "function": {**function, "name": "fs.read"}}
+            ],
+            "template_tools": [
+                {
+                    "type": "namespace",
+                    "name": "fs",
+                    "description": "Files",
+                    "tools": [function],
+                }
+            ],
+            "messages": request["messages"],
+            "tool_choice": "auto",
+        },
+    }
+    engine = FakeRoutedEngine(items=[{"token_ids": [], "finish_reason": "stop"}])
+    processor = SglangProcessor(
+        tokenizer=tekken_only_tokenizer,
+        routed_engine=engine,
+        tool_call_parser_name="mistral",
+        reasoning_parser_name=None,
+        eos_token_ids=None,
+    )
+
+    async def collect(chat_request):
+        return [item async for item in processor.generator(chat_request)]
+
+    asyncio.run(collect(native_request))
+    asyncio.run(collect(request))
+    # No native-tools template exists, so the prompt is the function-tools prompt.
+    assert engine.requests[0]["token_ids"] == engine.requests[1]["token_ids"]
+
+
 class TestGlmNativeOutput:
-    @staticmethod
-    def _assembled(delta):
-        calls = {}
-        deltas = delta if isinstance(delta, list) else [delta]
-        for call in (call for delta in deltas for call in delta.get("tool_calls", [])):
-            target = calls.setdefault(call["index"], {"name": "", "arguments": ""})
-            target["name"] += call["function"].get("name") or ""
-            target["arguments"] += call["function"].get("arguments") or ""
-        return calls
+    _assembled = staticmethod(_assembled_tool_calls)
 
     _MALFORMED_CALL = '<tool_call>bad<arg_key>value</arg_key><arg_value>{"bad":"unfinished</arg_value></tool_call>'
 

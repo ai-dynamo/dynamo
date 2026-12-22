@@ -359,13 +359,17 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
                 # Direct mode's discovery is process-local: no other router can
                 # find a served index, and this one cannot find a remote one.
                 raise ValueError(f"--direct cannot be combined with {indexer_flag}")
-            if self.direct_backend == "policy-scheduler" and self.router_mode not in (
-                "round-robin",
-                "random",
-            ):
-                raise ValueError(
-                    "policy-scheduler supports --router-mode round-robin or random"
-                )
+            if self.direct_backend == "policy-scheduler":
+                if self.router_mode not in ("round-robin", "random", "least-loaded"):
+                    raise ValueError(
+                        "policy-scheduler supports --router-mode round-robin, random, or least-loaded"
+                    )
+                if self.model_name is not None:
+                    raise ValueError(
+                        "policy-scheduler serves each replica under the model name its "
+                        "scheduler reports, so it cannot be combined with --model-name "
+                        "(or DYN_MODEL_NAME)"
+                    )
             # Direct engines are registered in the frontend's own discovery.
             self.discovery_backend = "mem"
         elif self.engine_urls:
@@ -826,11 +830,14 @@ class FrontendArgGroup(ArgGroup):
             flag_name="--direct-backend",
             env_var="DYN_DIRECT_BACKEND",
             default="sglang",
-            choices=["sglang", "policy-scheduler"],
             help=(
-                "Engine family behind --engine-url in --direct mode: SGLang's Rust "
-                "server (SGLANG_RUST_SERVER=1, v0.5.23 or later) with --grpc-port and "
-                "--incremental-streaming-output, or policy-scheduler for a gRPC action policy."
+                "Engine type behind --engine-url in --direct mode: sglang or "
+                "policy-scheduler (experimental gRPC action policy), which Dynamo ships, "
+                "or an engine type that a custom image adds through the engine catalog. "
+                "sglang is SGLang's Rust server (SGLANG_RUST_SERVER=1, v0.5.23 or later) "
+                "with --grpc-port and --incremental-streaming-output. Direct mode does not "
+                "accept the other engines that have a sidecar (LPX, Triton, TensorRT-LLM "
+                "and vLLM). An unknown type fails startup with the list of accepted ones."
             ),
             env=self.env,
         )

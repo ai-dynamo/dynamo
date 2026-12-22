@@ -8,6 +8,7 @@
 //! keep it expected. A record left behind by a hard-killed process therefore
 //! stops holding an aggregate incomplete once that window passes.
 
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::time::{Duration, Instant};
@@ -126,6 +127,14 @@ impl<K: Clone + Eq + Hash + Unpin> Rosters<K> {
                 (key.clone(), recent)
             })
             .collect()
+    }
+
+    /// Whether discovery has confirmed that `key` has no registered publishers.
+    pub(super) fn is_known_empty<Q: Eq + Hash + ?Sized>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+    {
+        self.registered.get(key).is_some_and(HashMap::is_empty)
     }
 
     /// Whether `publisher` is registered under `key`, however long ago.
