@@ -168,7 +168,8 @@ This produces results in `artifacts/` and prints a summary table to the console:
 
 *Actual numbers will vary based on model size, hardware, batch size, and network conditions. Client-side benchmarks include port-forwarding overhead — use [server-side benchmarking](#server-side-benchmarking-in-cluster) for accurate performance measurement.*
 
-To stop the port-forward when done: `kill %1` (or `kill <PID>`).
+If you only need one benchmark run, press Ctrl+C in the port-forward terminal.
+To run the concurrency sweep, leave the port-forward running.
 
 #### Step 3: Concurrency Sweep for Pareto Analysis
 
@@ -196,11 +197,18 @@ done
 
 #### Step 4: [If Comparative] Benchmark a Second Deployment
 
-Teardown deployment A and deploy deployment B with a different configuration. Kill the previous port-forward (`kill %1`), then repeat:
+Press Ctrl+C in the port-forward terminal to stop forwarding to deployment A.
+Tear down deployment A and deploy deployment B with a different configuration.
+In the same port-forward terminal, start forwarding to deployment B:
 
 ```bash
-kubectl port-forward -n <namespace> svc/<frontend-service-b> 8000:8000 > /dev/null 2>&1 &
+kubectl port-forward -n <namespace> svc/<frontend-service-b> 8000:8000
+```
 
+Check deployment B's model readiness as in Step 2, then repeat the sweep in the
+benchmark terminal:
+
+```bash
 for c in 1 2 5 10 50 100; do
     aiperf profile \
         --model "$MODEL" \
@@ -214,6 +222,8 @@ for c in 1 2 5 10 50 100; do
         --artifact-dir "artifacts/deployment-b/c$c"
 done
 ```
+
+Press Ctrl+C in the port-forward terminal when the second sweep finishes.
 
 #### Step 5: Generate Visualizations
 
