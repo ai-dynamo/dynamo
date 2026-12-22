@@ -337,7 +337,7 @@ fn event_metric_value(
 ) -> u64 {
     metrics
         .kv_cache_events_applied
-        .get_metric_with_label_values(&[event_type, status])
+        .get_metric_with_label_values(&[event_type, status, "device"])
         .unwrap()
         .get()
 }
