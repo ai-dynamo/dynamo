@@ -39,12 +39,18 @@ are special tokens. Caller can still override explicitly via
 This is exactly the failure mode that broke `test_reasoning_effort` for
 gpt-oss before the harmony/gpt_oss whitelist landed.
 
-For ordinary chat without tools, the unified Gemma 4 path asks workers
-advertising `vllm_bad_words_token_ids` to exclude special tool-call and
-tool-response delimiters during generation. The tokenizer must identify
-each delimiter as a single special token. Explicit token constraints, raw
-token input, `skip_special_tokens=false`, guided output and requests with
-tools keep their original sampling policy.
+For ordinary chat without tools, the unified Gemma 4 preprocessor can
+send vLLM workers the four special tool-call and tool-response token IDs
+as an optional hint. It uses the effective parser after frontend overrides.
+Each marker must resolve to a distinct special token. Explicit token
+constraints, raw token input, `skip_special_tokens=false`, guided output,
+tools and conflicting stop strings or token IDs suppress the hint.
+
+Only the worker generating the answer applies the exclusions. Older workers
+can ignore the hint without changing worker group membership. Python vLLM
+checks both sampler limits. The native gRPC path requires vllm-proto 0.6
+or later. Its server must support at least four singleton exclusions because
+the protocol does not report custom sampler limits.
 
 ## PRE.2 — Per-request reasoning gate
 

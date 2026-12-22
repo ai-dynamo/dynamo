@@ -1265,7 +1265,6 @@ enum RoutingImageDimensionPolicy {
     ExifTransposed,
 }
 
-#[cfg(feature = "mm-routing")]
 fn runtime_has_vllm_generate_capability(
     runtime_config: &dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig,
 ) -> bool {
@@ -2363,7 +2362,7 @@ pub struct OpenAIPreprocessor {
     /// Vocabulary ID of a standalone reasoning opener, when the model has one.
     think_opener_id: Option<TokenIdType>,
     /// Single-token exclusions for Gemma 4 requests without tools.
-    gemma4_tool_markers: Vec<[TokenIdType; 1]>,
+    gemma4_tool_markers: Option<[TokenIdType; 4]>,
     formatter: Arc<dyn OAIPromptFormatter>,
     chat_pipeline: bool,
     prompt_tool_history: PromptToolHistory,
@@ -3222,32 +3221,14 @@ impl OpenAIPreprocessor {
                 tool_call_parser.as_deref(),
                 mdc.runtime_config.reasoning_parser.as_deref(),
             )?;
-        let mut gemma4_tool_markers = Vec::new();
-        if validate_chat_parsers
+        let gemma4_tool_markers = if validate_chat_parsers
             && unified_family == Some(dynamo_model_card::parser_family::GEMMA4_UNIFIED_FAMILY)
-            && mdc.runtime_config.supports_runtime_capability(
-                dynamo_model_card::local_model::runtime_config::VLLM_BAD_WORDS_TOKEN_IDS_CAPABILITY,
-            )
-            && let Ok(special) = tokenizer.special_token_ids()
+            && runtime_has_vllm_generate_capability(&mdc.runtime_config)
         {
-            // Only apply the exclusion when all four delimiters are distinct special tokens.
-            for marker in [
-                "<|tool_call>",
-                "<tool_call|>",
-                "<|tool_response>",
-                "<tool_response|>",
-            ] {
-                if let Ok(Some(id)) = tokenizer.token_to_id(marker)
-                    && special.contains(&id)
-                    && !gemma4_tool_markers.contains(&[id])
-                {
-                    gemma4_tool_markers.push([id]);
-                } else {
-                    gemma4_tool_markers.clear();
-                    break;
-                }
-            }
-        }
+            tool_choice::gemma4_tool_markers(tokenizer.as_ref())
+        } else {
+            None
+        };
         let mistral_tool_call_grammar = if mdc.model_type.supports_chat()
             && unified_family == Some(dynamo_model_card::parser_family::MISTRAL_UNIFIED_FAMILY)
         {
@@ -18115,16 +18096,18 @@ mod tests {
                 "{{ messages[-1].content }}",
             );
             card.model_type = dynamo_model_card::model_type::ModelType::Chat;
-            card.runtime_config.tool_call_parser = Some(parser.into());
-            card.runtime_config.reasoning_parser = Some(parser.into());
-            card.runtime_config
-                .set_engine_specific(VLLM_INFERENCE_V1_GENERATE_CAPABILITY, true)
-                .unwrap();
             if supported {
                 card.runtime_config
-                    .set_engine_specific("vllm_bad_words_token_ids", true)
+                    .set_engine_specific(VLLM_INFERENCE_V1_GENERATE_CAPABILITY, true)
                     .unwrap();
             }
+            // Discovery groups worker cards before applying frontend overrides.
+            let _ = card.mdcsum();
+            dynamo_model_card::local_model::NativeParserOverrides {
+                tool_call_parser: Some(parser.into()),
+                reasoning_parser: Some(parser.into()),
+            }
+            .apply_parser_names(&mut card.runtime_config);
             OpenAIPreprocessor::new(card).unwrap()
         };
         let sampling = async |pre: &OpenAIPreprocessor, mut body: serde_json::Value| {
@@ -18141,31 +18124,48 @@ mod tests {
             assert_eq!(error.to_string(), "stop before any output", "{error:#}");
             let sent = backend.requests.lock().unwrap().pop().unwrap();
             assert_eq!(sent.stop_conditions.max_tokens, Some(8));
-            sent.extra_args.unwrap_or_default()["sampling_options"].take()
+            (
+                sent.tool_token_exclusions,
+                sent.extra_args.unwrap_or_default()["sampling_options"].take(),
+            )
         };
         let pre = model(&tokenizer, "gemma4", true);
         assert_eq!(pre.unified_family(), Some("gemma4"));
-        let expected = json!([[3], [4], [5], [6]]);
-        let plain = sampling(&pre, json!({"stream":true})).await;
-        assert_eq!(plain["bad_words_token_ids"], expected);
-        let extra = sampling(&pre, json!({"stream":false, "logprob_token_ids":[1]})).await;
-        assert_eq!(
-            extra,
-            json!({"logprob_token_ids":[1], "bad_words_token_ids":expected})
-        );
+        let expected = Some([3, 4, 5, 6]);
+        for body in [
+            json!({"stream":true}),
+            json!({"stream":false}),
+            json!({"stop_token_ids":[1], "stop":"END"}),
+        ] {
+            let (hint, sampling_options) = sampling(&pre, body).await;
+            assert_eq!(hint, expected);
+            assert!(sampling_options.is_null());
+        }
+        let (hint, extra) = sampling(&pre, json!({"logprob_token_ids":[1]})).await;
+        assert_eq!(hint, expected);
+        assert_eq!(extra, json!({"logprob_token_ids":[1]}));
 
         let tools = json!([{"type":"function","function":{"name":"weather","parameters":{"type":"object"}}}]);
         for body in [
             json!({"tools":tools}),
+            json!({"stop_token_ids":[3]}),
+            json!({"stop":[5]}),
+            json!({"stop_token_ids":[1], "stop":[6]}),
+            json!({"stop":"tool_call"}),
+            json!({"stop":"end<|tool_response>"}),
+            json!({"stop":"<|tool_call>"}),
+            json!({"stop":["<tool_response|>", "end"]}),
             json!({"allowed_token_ids":[3]}),
             json!({"bad_words_token_ids":[[1,2]]}),
+            json!({"bad_words_token_ids":[]}),
             json!({"skip_special_tokens":false}),
             json!({"logit_bias":{"3":10.0}}),
             json!({"nvext":{"token_data":[1]}}),
             json!({"response_format":{"type":"json_object"}}),
             json!({"guided_choice":["yes","no"]}),
         ] {
-            let sent = sampling(&pre, body.clone()).await;
+            let (hint, sent) = sampling(&pre, body.clone()).await;
+            assert_eq!(hint, None, "{body}");
             assert_eq!(
                 sent["bad_words_token_ids"], body["bad_words_token_ids"],
                 "{body}"
@@ -18176,19 +18176,19 @@ mod tests {
             model(&tokenizer, "gemma4", false),
             model(&tokenizer, "glm47", true),
         ] {
-            assert!(sampling(&other, json!({})).await.is_null());
+            assert!(sampling(&other, json!({})).await.0.is_none());
         }
 
         tokenizer["added_tokens"][3]["special"] = json!(false);
         let ordinary = model(&tokenizer, "gemma4", true);
-        assert!(sampling(&ordinary, json!({})).await.is_null());
+        assert!(sampling(&ordinary, json!({})).await.0.is_none());
 
         tokenizer["added_tokens"]
             .as_array_mut()
             .unwrap()
             .truncate(3);
         let missing = model(&tokenizer, "gemma4", true);
-        assert!(sampling(&missing, json!({})).await.is_null());
+        assert!(sampling(&missing, json!({})).await.0.is_none());
     }
 
     /// Records dispatched requests, then fails before any output.

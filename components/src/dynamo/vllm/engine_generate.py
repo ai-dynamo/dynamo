@@ -17,7 +17,6 @@ from dynamo.common.output_token_limit import cap_output_tokens
 from dynamo.common.utils.guided_json import reject_nonprogressing_guided_json_ref_cycles
 from dynamo.llm import HttpError, ModelInput, ModelRuntimeConfig, ModelType, WorkerType
 
-VLLM_BAD_WORDS_TOKEN_IDS_CAPABILITY = "vllm_bad_words_token_ids"
 VLLM_GENERATE_CAPABILITY = "vllm_inference_v1_generate"
 VLLM_GENERATE_CONTENT_PARTS_CAPABILITY = "vllm_generate_content_parts"
 VLLM_ENABLE_TOWER_CONNECTOR_LORA_RUNTIME_KEY = "vllm_enable_tower_connector_lora"
@@ -49,7 +48,6 @@ def publish_engine_generate_capability(
     model_type: ModelType,
     worker_type: WorkerType,
     tower_connector_lora_enabled: bool,
-    supports_bad_words_token_ids: bool,
 ) -> bool:
     """Publish native Generate support and its MM-routing-relevant config."""
     if model_input != ModelInput.Tokens or worker_type not in (
@@ -64,10 +62,6 @@ def publish_engine_generate_capability(
         VLLM_GENERATE_CAPABILITY,
         json.dumps(True),
     )
-    if model_type.supports_chat() and supports_bad_words_token_ids:
-        runtime_config.set_engine_specific(
-            VLLM_BAD_WORDS_TOKEN_IDS_CAPABILITY, json.dumps(True)
-        )
     runtime_config.set_engine_specific(
         VLLM_ENABLE_TOWER_CONNECTOR_LORA_RUNTIME_KEY,
         json.dumps(tower_connector_lora_enabled),

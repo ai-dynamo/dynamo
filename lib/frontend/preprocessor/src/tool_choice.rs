@@ -10,7 +10,7 @@ use crate::mistral_grammar::CallMode;
 use crate::structural_tag::{
     ResolvedReasoningBoundary, SelectedStructuralTagBuilder, requires_native_tool_call_format,
 };
-use crate::{OpenAIPreprocessor, PromptReasoningPrefill};
+use crate::{OpenAIPreprocessor, PromptReasoningPrefill, TokenIdType, Tokenizer};
 use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest;
 use dynamo_frontend_protocols::openai::chat_completions::tool_parser_v2::is_beam_parser;
 #[cfg(test)]
@@ -38,6 +38,48 @@ fn invalid_argument(message: impl Into<String>, public_message: Option<&str>) ->
         error = error.public_message(public_message);
     }
     error.build()
+}
+
+const GEMMA4_TOOL_MARKERS: [&str; 4] = [
+    "<|tool_call>",
+    "<tool_call|>",
+    "<|tool_response>",
+    "<tool_response|>",
+];
+
+pub(super) fn gemma4_tool_markers(tokenizer: &dyn Tokenizer) -> Option<[TokenIdType; 4]> {
+    let special = tokenizer.special_token_ids().ok()?;
+    let mut ids = [0; 4];
+    for (i, marker) in GEMMA4_TOOL_MARKERS.iter().enumerate() {
+        let id = tokenizer.token_to_id(marker).ok()??;
+        if !special.contains(&id) || ids[..i].contains(&id) {
+            return None;
+        }
+        ids[i] = id;
+    }
+    Some(ids)
+}
+
+fn conflicts_with_tool_exclusions(request: &PreprocessedRequest, ids: &[TokenIdType; 4]) -> bool {
+    let stops = &request.stop_conditions;
+    stops
+        .stop_token_ids
+        .iter()
+        .flatten()
+        .any(|id| ids.contains(id))
+        || stops.stop.iter().flatten().any(|stop| {
+            GEMMA4_TOOL_MARKERS
+                .iter()
+                .any(|marker| stop.contains(marker) || marker.contains(stop))
+        })
+        || request
+            .extra_args
+            .as_ref()
+            .and_then(|extra| extra.get("sampling_options"))
+            .is_some_and(|options| {
+                options.get("allowed_token_ids").is_some()
+                    || options.get("bad_words_token_ids").is_some()
+            })
 }
 
 impl OpenAIPreprocessor {
@@ -95,9 +137,9 @@ impl OpenAIPreprocessor {
             prompt_prefill.into(),
             tools.as_ref(),
         )?;
-        // An unfinished Gemma call can consume the entire answer at EOF. Keep its
-        // control tokens out of ordinary generation without relaxing the parser.
-        if !self.gemma4_tool_markers.is_empty()
+        // An unfinished call can consume the answer at EOF. Let the worker
+        // generating the answer decide whether it can suppress these tokens.
+        if let Some(ids) = self.gemma4_tool_markers
             && tools.is_empty()
             && request.responses_tools.is_none()
             && request
@@ -108,17 +150,9 @@ impl OpenAIPreprocessor {
             && common_request.sampling_options.logit_bias.is_none()
             && common_request.sampling_options.guided_decoding.is_none()
             && !has_response_format_constraint(request)
-            && let Some(sampling) = crate::request_envelope::extra_args_group(
-                &mut common_request.extra_args,
-                "sampling_options",
-            )
-            && !sampling.contains_key("allowed_token_ids")
-            && !sampling.contains_key("bad_words_token_ids")
+            && !conflicts_with_tool_exclusions(common_request, &ids)
         {
-            sampling.insert(
-                "bad_words_token_ids".into(),
-                serde_json::json!(self.gemma4_tool_markers),
-            );
+            common_request.tool_token_exclusions = Some(ids);
         }
 
         // Beam: a forced choice, an applicable `strict` tool, or explicit single-call mode

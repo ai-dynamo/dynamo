@@ -358,6 +358,7 @@ impl RequestScope {
             multi_modal_order: _,
             mm_routing_info: _,
             output_options: _,
+            tool_token_exclusions: _,
             eos_token_ids: _,
             annotations: _,
             require_reasoning: _,
@@ -496,7 +497,7 @@ impl RequestScope {
 }
 
 /// `extra_args[group]` as an object, created when it is absent or null.
-pub(super) fn extra_args_group<'a>(
+fn extra_args_group<'a>(
     extra_args: &'a mut Option<serde_json::Value>,
     group: &str,
 ) -> Option<&'a mut JsonObject> {

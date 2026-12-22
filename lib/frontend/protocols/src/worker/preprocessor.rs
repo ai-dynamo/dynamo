@@ -469,6 +469,12 @@ pub struct PreprocessedRequest {
     #[serde(default)]
     pub sampling_options: SamplingOptions,
 
+    /// Optional tool delimiters to suppress on workers that can enforce the
+    /// whole set. Separate from caller constraints so older peers can ignore it.
+    #[builder(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_token_exclusions: Option<[TokenIdType; 4]>,
+
     /// OutputOptions are options that control the output of the inference engine such as whether
     /// to return log probabilities, or whether to skip special tokens in output.
     #[serde(default)]
@@ -1219,6 +1225,43 @@ mod tests {
 
         let decoded: PreprocessedRequest = serde_json::from_str(&json).expect("deserializes");
         assert_eq!(decoded.token_ids.as_slice(), &[11, 22, 33]);
+    }
+
+    #[test]
+    fn tool_exclusions_are_optional_for_legacy_workers_and_frontends() {
+        #[derive(Serialize, Deserialize)]
+        struct Legacy {
+            token_ids: Vec<TokenIdType>,
+        }
+        let legacy = Legacy { token_ids: vec![1] };
+        let mut current: PreprocessedRequest =
+            serde_json::from_value(serde_json::to_value(&legacy).unwrap()).unwrap();
+        assert!(current.tool_token_exclusions.is_none());
+        assert!(
+            serde_json::to_value(&current)
+                .unwrap()
+                .get("tool_token_exclusions")
+                .is_none()
+        );
+        let old_wire = rmp_serde::to_vec_named(&legacy).unwrap();
+        let old: PreprocessedRequest = rmp_serde::from_slice(&old_wire).unwrap();
+        assert!(old.tool_token_exclusions.is_none());
+
+        current.tool_token_exclusions = Some([3, 4, 5, 6]);
+        let json = serde_json::to_value(&current).unwrap();
+        assert_eq!(
+            json["tool_token_exclusions"],
+            serde_json::json!([3, 4, 5, 6])
+        );
+        assert_eq!(
+            serde_json::from_value::<Legacy>(json).unwrap().token_ids,
+            legacy.token_ids
+        );
+        let wire = rmp_serde::to_vec_named(&current).unwrap();
+        let back: Legacy = rmp_serde::from_slice(&wire).unwrap();
+        assert_eq!(back.token_ids, legacy.token_ids);
+        let back: PreprocessedRequest = rmp_serde::from_slice(&wire).unwrap();
+        assert_eq!(back.tool_token_exclusions, current.tool_token_exclusions);
     }
 
     #[test]

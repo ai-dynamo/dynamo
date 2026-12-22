@@ -125,9 +125,6 @@ pub const ENV_TOKENIZER_FALLBACK: &str = "DYN_TOKENIZER_FALLBACK";
 /// surfaces without implementing vLLM's Generate contract.
 pub const VLLM_INFERENCE_V1_GENERATE_CAPABILITY: &str = "vllm_inference_v1_generate";
 
-/// Native Generate support alone doesn't imply support for token-level exclusions.
-pub const VLLM_BAD_WORDS_TOKEN_IDS_CAPABILITY: &str = "vllm_bad_words_token_ids";
-
 /// The worker loads `/inference/v1/generate` `content_parts` sent as
 /// `multi_modal_data`. Older workers drop that input and answer without the
 /// media, so absence means unsupported.
