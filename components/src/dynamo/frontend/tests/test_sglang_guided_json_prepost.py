@@ -320,6 +320,44 @@ class TestGuidedJsonReviewRegressions:
             content = "".join(c["delta"].get("content") or "" for c in choices)
             assert content == '{"value":123}', stream
 
+    def test_framing_token_missing_from_all_special_tokens_is_stripped(self):
+        # Some tokenizers (e.g. Qwen3.6) skip a special token such as
+        # <tts_pad> under skip_special_tokens=True without listing it in
+        # all_special_tokens. Framing identification must follow the
+        # tokenizer's actual skip behavior, not that list: outside a
+        # JSON string the token is framing and must not break the JSON,
+        # inside a string value it is data and must survive.
+        class _IncompleteSpecialTokensTokenizer(_SyntheticTokenizer):
+            _pieces = {**_SyntheticTokenizer._pieces, 11: "<tts_pad>"}
+            _special_ids = _SyntheticTokenizer._special_ids | {11}
+
+        tokenizer = _IncompleteSpecialTokensTokenizer()
+        assert "<tts_pad>" not in tokenizer.all_special_tokens
+        assert tokenizer.decode([11], skip_special_tokens=True) == ""
+
+        post = SglangStreamingPostProcessor(
+            tokenizer=tokenizer,
+            tool_call_parser=None,
+            reasoning_parser=_reasoning_parser(),
+            guided_json_is_content=True,
+        )
+        choice = post.process_output(
+            {"token_ids": [2, 11], "finish_reason": "length"}
+        )
+        content = choice["delta"].get("content") or ""
+        assert content == '{"value":123}'
+        assert json.loads(content) == {"value": 123}
+
+        post = SglangStreamingPostProcessor(
+            tokenizer=tokenizer,
+            tool_call_parser=None,
+            reasoning_parser=_reasoning_parser(),
+            guided_json_is_content=True,
+        )
+        content = _stream_content(post, [5, 11, 7, 11], batch_size=2)
+        assert content == '{"text": "a <tts_pad> b"}'
+        assert json.loads(content) == {"text": "a <tts_pad> b"}
+
     def test_streamed_array_bracket_is_not_buffered_as_framing(self):
         # A standalone ordinary "[" starts a JSON array even though the
         # registered special token "[gMASK]" starts with the same

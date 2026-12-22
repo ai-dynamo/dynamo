@@ -1290,6 +1290,12 @@ class SglangStreamingPostProcessor:
         self._guided_framing_in_string = False
         self._guided_framing_escaped = False
         self._guided_framing_pending = ""
+        # Spellings of tokens the tokenizer actually skips, discovered
+        # from the token ids themselves: all_special_tokens is not
+        # always complete (e.g. Qwen3.6 skips <tts_pad> without
+        # listing it), so the list alone cannot identify framing.
+        self._guided_framing_discovered_markers: set[str] = set()
+        self._skipped_token_spellings: dict[int, str | None] = {}
         if recipe_parser is not None:
             self._skip_special_tokens = False
         # Parsers must see their closing delimiters before display trimming.
@@ -1602,9 +1608,23 @@ class SglangStreamingPostProcessor:
         """
         if not (self._skip_special_tokens or self._strip_guided_framing_markers):
             return False
-        return bool(
-            self.tokenizer.decode([token_id], skip_special_tokens=False)
-        ) and not self.tokenizer.decode([token_id], skip_special_tokens=True)
+        return self._skipped_token_spelling(token_id) is not None
+
+    def _skipped_token_spelling(self, token_id: int) -> str | None:
+        """Spelling of *token_id* if the tokenizer skips it, else None.
+
+        Identification follows the tokenizer's actual skip behavior --
+        ``decode`` with and without ``skip_special_tokens`` -- rather
+        than ``all_special_tokens``, which some tokenizers leave
+        incomplete for tokens they nevertheless skip.
+        """
+        if token_id not in self._skipped_token_spellings:
+            spelling = self.tokenizer.decode([token_id], skip_special_tokens=False)
+            skipped = bool(spelling) and not self.tokenizer.decode(
+                [token_id], skip_special_tokens=True
+            )
+            self._skipped_token_spellings[token_id] = spelling if skipped else None
+        return self._skipped_token_spellings[token_id]
 
     def _trailing_logprobs_count(self, text: str) -> int:
         """Count trailing logprob entries covering display *text*.
@@ -2182,6 +2202,20 @@ class SglangStreamingPostProcessor:
             and self._recipe_parser is None
             and (decoded_text or finish_reason is not None)
         ):
+            # Learn framing spellings from the ids in this segment (and
+            # any held from the previous one) by the tokenizer's actual
+            # skip behavior, so a skipped token missing from
+            # all_special_tokens is still stripped outside JSON strings.
+            # A spelling made only of JSON structural characters is not
+            # learned: text-level stripping cannot tell it apart from
+            # the same character spelled by an ordinary token, and
+            # eating a streamed "[" or "{" would corrupt the JSON.
+            for token_id in held_ids + token_ids:
+                spelling = self._skipped_token_spelling(token_id)
+                if spelling and not all(
+                    char in ' \t\r\n[]{},:"' for char in spelling
+                ):
+                    self._guided_framing_discovered_markers.add(spelling)
             ordinary_tail = ""
             if token_ids and self.tokenizer.decode(
                 [token_ids[-1]], skip_special_tokens=True
@@ -2380,11 +2414,15 @@ class SglangStreamingPostProcessor:
         stop matching on filtered text can retain original offsets for
         usage and logprobs.
         """
-        markers = [
-            marker
-            for marker in getattr(self.tokenizer, "all_special_tokens", []) or []
-            if isinstance(marker, str) and marker
-        ]
+        markers = list(
+            {
+                marker
+                for marker in getattr(self.tokenizer, "all_special_tokens", [])
+                or []
+                if isinstance(marker, str) and marker
+            }
+            | self._guided_framing_discovered_markers
+        )
         if not markers:
             return text, list(range(len(text) + 1))
         markers.sort(key=len, reverse=True)
