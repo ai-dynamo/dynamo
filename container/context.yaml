@@ -149,8 +149,13 @@ vllm:
     # Do not install vLLM-Omni on ROCm: the pinned build monkeypatches older
     # vLLM internals and is incompatible with the vLLM 0.35 runtime image.
     vllm_omni_ref: null
-    # baseline_sbom: not yet captured for rocm — runtime build runs without
-    # subtraction and skips the compliance stages.
+    # ModelExpress 0.8.0 only ships CUDA and XPU accelerator backends, so it
+    # cannot load on ROCm. Keep the image free of it until ROCm support exists.
+    enable_modelexpress: "false"
+    # baseline_sbom: not yet captured for rocm — the runtime is unshipped and
+    # experimental, runs without subtraction, and skips the compliance stages.
+    # Before ROCm can ship: capture the baseline SBOM, purge the upstream base's
+    # GPL codec packages (sox/ffmpeg/libav), and include /legal.
   vllm_omni_ref: "v0.34.0"
   enable_media_ffmpeg: "true"
   enable_gpu_memory_service: "true"

@@ -6,7 +6,7 @@
 ##################################
 ##### nixl_builder ###############
 ##################################
-# Builds UCX and NIXL (native + Python wheel) from source for XPU and CPU.
+# Builds UCX and NIXL (native + Python wheel) from source for XPU, CPU, and ROCm.
 # CUDA images use the NIXL that ships in the upstream framework image or PyPI.
 
 FROM wheel_builder_base AS nixl_builder
@@ -57,8 +57,7 @@ RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token 
     # UCX v1.21.0 (ib_md.c xe srcversion check, ze_copy_md.c HOST bit); restore
     # the fetch + git apply for DEVICE=xpu if this ref ever drops below v1.21.0.
     ./autogen.sh &&      \
-{% if device == "rocm" %}
-    ./contrib/configure-release     \
+{% if device == "rocm" %}    ./contrib/configure-release     \
         --prefix=/usr/local/ucx     \
         --enable-shared             \
         --disable-static            \
@@ -71,8 +70,7 @@ RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token 
         --with-dm                   \
         --without-cuda              \
         --enable-mt &&              \
-{% else %}
-    ./contrib/configure-release     \
+{% else %}    ./contrib/configure-release     \
         --prefix=/usr/local/ucx     \
         --enable-shared             \
         --disable-static            \
@@ -83,8 +81,7 @@ RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token 
         --with-verbs {{ "--with-ze --with-dm --with-efa " if device == "xpu" else "" }}\
         --without-cuda              \
         --enable-mt &&              \
-{% endif %}
-    make -j &&                      \
+{% endif %}    make -j &&                      \
     make -j install-strip &&        \
     /tmp/use-sccache.sh show-stats "UCX" && \
     echo "/usr/local/ucx/lib" > /etc/ld.so.conf.d/ucx.conf && \
@@ -118,18 +115,15 @@ RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token 
     git checkout -q FETCH_HEAD && \
     ./contrib/tomlutil.py --wheel-name "nixl-${DEVICE}" pyproject.toml && \
     mkdir build && \
-{% if device == "rocm" %}
-    meson setup build/ --prefix="${NIXL_PREFIX}" --buildtype=release \
+{% if device == "rocm" %}    meson setup build/ --prefix="${NIXL_PREFIX}" --buildtype=release \
         -Ducx_path="/usr/local/ucx" \
         -Dwheel_variant=rocm \
         -Denable_plugins="UCX,POSIX" \
         -Dbuild_tests=false \
         -Dbuild_examples=false && \
-{% else %}
-    meson setup build/ --prefix="${NIXL_PREFIX}" --buildtype=release \
+{% else %}    meson setup build/ --prefix="${NIXL_PREFIX}" --buildtype=release \
         -Ducx_path="/usr/local/ucx" && \
-{% endif %}
-    cd build && \
+{% endif %}    cd build && \
     ninja && \
     ninja install && \
     /tmp/use-sccache.sh show-stats "NIXL"
@@ -141,6 +135,9 @@ RUN echo "$NIXL_LIB_DIR" > /etc/ld.so.conf.d/nixl.conf && \
     ldconfig
 
 # Build NIXL wheel → /opt/dynamo/dist/nixl/nixl*.whl
+{# Without the explicit variants the misnamed CUDA autodetection would emit a
+   module literally named nixl_cu12, so `import nixl_rocm` fails even though the
+   build is ROCm. Must match the meson setup above. #}
 RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token \
     --mount=type=secret,id=aws-role-arn,env=AWS_ROLE_ARN \
     --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.cache/uv,sharing=shared \
@@ -151,16 +148,12 @@ RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token 
         eval $(/tmp/use-sccache.sh setup-env); \
     fi && \
     cd /workspace/nixl && \
-{% if device == "rocm" %}
-{# Without this the meson-python build re-autodetects the variant from the CUDA
-   major and emits a module literally named nixl_cu12, so `import nixl_rocm`
-   fails even though the build is ROCm. Must match the meson setup above. #}
-    uv build . --wheel --out-dir /opt/dynamo/dist/nixl --python $PYTHON_VERSION \
+{% if device == "rocm" %}    source ${VIRTUAL_ENV}/bin/activate && \
+    uv build . --wheel --no-build-isolation --out-dir /opt/dynamo/dist/nixl --python "${VIRTUAL_ENV}/bin/python" \
         --config-setting=setup-args=-Dwheel_variant=rocm \
         --config-setting=setup-args=-Denable_plugins=UCX,POSIX \
         --config-setting=setup-args=-Dbuild_tests=false \
         --config-setting=setup-args=-Dbuild_examples=false \
         --config-setting=setup-args=-Ducx_path=/usr/local/ucx
-{% else %}
-    uv build . --wheel --out-dir /opt/dynamo/dist/nixl --python $PYTHON_VERSION
+{% else %}    uv build . --wheel --out-dir /opt/dynamo/dist/nixl --python $PYTHON_VERSION
 {% endif %}

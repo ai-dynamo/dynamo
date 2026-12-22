@@ -195,7 +195,7 @@ RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.
     uv venv ${VIRTUAL_ENV} --python $PYTHON_VERSION --seed{% if framework == "vllm" and device == "xpu" %} && \
     echo "/opt/venv/lib/python${PYTHON_VERSION}/site-packages" > \
         "${VIRTUAL_ENV}/lib/python${PYTHON_VERSION}/site-packages/vllm-xpu-base.pth"{% endif %} && \
-    uv pip install --upgrade auditwheel meson pybind11 patchelf maturin[patchelf] tomlkit pyyaml
+    uv pip install --upgrade auditwheel meson meson-python pybind11 patchelf maturin[patchelf] tomlkit pyyaml
 
 # sccache binary is pre-installed in dynamo_base; stage it off-PATH so
 # Meson doesn't auto-detect it as a CUDA compiler launcher
@@ -417,6 +417,8 @@ COPY components/ /opt/dynamo/components/
 ARG USE_SCCACHE
 ARG TARGETARCH
 ARG ENABLE_MEDIA_FFMPEG
+{# The ROCm vllm-openai-rocm base is Ubuntu 22.04 (glibc 2.35); claiming a
+   newer tag would make pip reject the wheel on the very image that runs it. #}
 RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token \
     --mount=type=secret,id=aws-role-arn,env=AWS_ROLE_ARN \
     --mount=type=cache,target=/root/.cargo/registry,sharing=shared \
@@ -446,8 +448,6 @@ RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token 
 {% if device == "xpu" %}        ARCH_ALT=x86_64 && \
     MANYLINUX_POLICY=manylinux_2_39_x86_64 && \
 {% elif device == "rocm" %}        ARCH_ALT=x86_64 && \
-    {# The ROCm vllm-openai-rocm base is Ubuntu 22.04 (glibc 2.35); claiming a
-       newer tag would make pip reject the wheel on the very image that runs it. #}
     MANYLINUX_POLICY=manylinux_2_35_x86_64 && \
 {% else %}
         case "${TARGETARCH}" in \

@@ -25,6 +25,7 @@ RUN rm -rf /opt/nim/.local/nginx
 {% endif %}
 
 {% set has_transformers_pin = context.vllm[device_key].transformers_version is defined -%}
+{% set enable_modelexpress = context.vllm[device_key].get("enable_modelexpress", context.vllm.enable_modelexpress) %}
 ARG PYTHON_VERSION
 ARG ENABLE_GPU_MEMORY_SERVICE
 ARG VLLM_OMNI_REF
@@ -283,7 +284,7 @@ COPY --chmod=775 --chown=dynamo:0 --from=wheel_builder /opt/dynamo/dist/*.whl /o
 {% set vllm_rs_link = "${VIRTUAL_ENV}/bin/vllm-rs" %}
 {# vLLM <0.31 rejects the extra output fields added by Omni. #}
 {% set vllm_rs_allowlist = "1" if target not in ("dev", "local-dev") else "0" %}
-{% set vllm_rs_plugins = "modelexpress,dynamo_nixl_telemetry" if context.vllm.enable_modelexpress == "true" else "dynamo_nixl_telemetry" %}
+{% set vllm_rs_plugins = "modelexpress,dynamo_nixl_telemetry" if enable_modelexpress == "true" else "dynamo_nixl_telemetry" %}
 {% endif %}
 {% endif %}
 
@@ -319,16 +320,14 @@ RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.
 # Install device-specific NIXL wheels for non-CUDA devices.
 # These are custom-built in nixl_builder and required for dev builds to link against NIXL libraries.
 {% if device != "cuda" %}
-RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.cache/uv,sharing=locked \
-    export UV_CACHE_DIR=/root/.cache/uv && \
-{% if device == "rocm" %}
 {# On rocm install ONLY the built bindings wheel. The wheelhouse also holds the
    `nixl` meta wheel, whose loader hunts for a CUDA backend and raises
    "No NIXL CUDA backend found"; depending on resolver ordering it can also land
    on top of the real nixl_rocm package and break it. #}
-    uv pip install {{ pip_target }} --no-deps --reinstall /opt/dynamo/wheelhouse/nixl/nixl_rocm-*.whl
-{% else %}
-    uv pip install {{ pip_target }} --no-deps /opt/dynamo/wheelhouse/nixl/nixl*.whl
+RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.cache/uv,sharing=locked \
+    export UV_CACHE_DIR=/root/.cache/uv && \
+{% if device == "rocm" %}    uv pip install {{ pip_target }} --no-deps --reinstall /opt/dynamo/wheelhouse/nixl/nixl_rocm-*.whl
+{% else %}    uv pip install {{ pip_target }} --no-deps /opt/dynamo/wheelhouse/nixl/nixl*.whl
 {% endif %}
 {% endif %}
 {% if device == "rocm" %}
@@ -365,26 +364,6 @@ RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.
     fi
 
 {% if device != "rocm" and context.vllm[device_key].get("vllm_omni_ref", context.vllm.vllm_omni_ref) -%}
-# Launch-script examples use jq for readable curl output like the upstream omni
-# image. SoX is intentionally NOT installed: vLLM-Omni replaced its sox audio path
-# with a pure-numpy peak_normalize() (vllm_omni/utils/audio.py), pysox isn't
-# installed, and nothing shells out to the sox binary — so `sox`/`libsox-fmt-all`
-# were dead weight that only dragged in a GPL-2.0+ codec cluster (sox, libsox*,
-# libao*, libmad0, libid3tag0, libltdl7) we'd then be redistributing. SoX is
-# inherently GPL (no LGPL replacement), so the compliant fix is to not ship it.
-# (sglang_runtime.Dockerfile is the reference codec-compliance pattern.)
-# libjemalloc2 lets CPython and C code opt into jemalloc via
-# LD_PRELOAD; it is not preloaded by default.
-RUN set -eux; \
-    apt-get update; \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        jq \
-        libturbojpeg \
-        libjemalloc2; \
-    ldconfig; \
-    ldconfig -p | grep -q 'libturbojpeg.so.0'; \
-    rm -rf /var/lib/apt/lists/*
-
 # Layer the released vLLM-Omni package matching the pinned upstream ref while
 # constraining packages already solved in the upstream vLLM image.
 {# Skipped on rocm: vllm_omni_ref is not set for the ROCm device; the pinned
@@ -422,7 +401,7 @@ if not any((Path(root) / "sycl/sycl.hpp").is_file() for root in roots):
 PY
 {% endif %}
 
-{% if context.vllm.enable_modelexpress == "true" %}
+{% if enable_modelexpress == "true" %}
 # Install only the ModelExpress client package. --no-deps preserves the upstream
 # vLLM runtime dependency stack. google-crc32c is imported eagerly by the MX
 # vLLM plugin (>=0.5.0) and is not in the XPU base image, so install it
@@ -718,7 +697,7 @@ RUN --mount=type=bind,source=./container/deps/constraints.opencv-build.txt,targe
 ENV NVIDIA_DRIVER_CAPABILITIES=video,compute,utility
 {% endif %}
 
-{% if target not in ("dev", "local-dev") and context.vllm.enable_modelexpress == "true" %}
+{% if target not in ("dev", "local-dev") and enable_modelexpress == "true" %}
 # Regression guard for the --no-deps ModelExpress install above: resolve and
 # invoke the vllm.general_plugins entry points exactly as vLLM does at every
 # startup, so a missing transitive dependency fails the build here instead of
@@ -806,7 +785,9 @@ ENTRYPOINT []
 {# Compliance is skipped for dev/local-dev: those images are not shipped (release
    ships runtime/frontend/operator/planner/snapshot-agent), compliance-extract
    already skips them, and their pre_runtime carries no dynamo venv to scan.
-   cpu likewise: unshipped, and no baseline_sbom to subtract. #}
+   cpu likewise: unshipped, and no baseline_sbom to subtract. rocm is unshipped/
+   experimental too; before it can ship, capture its baseline SBOM, purge the
+   upstream base's GPL codec packages, and include /legal. #}
 {% if target not in ("dev", "local-dev") and device not in ("cpu", "rocm") %}
 {% include "templates/compliance.Dockerfile" %}
 {% endif %}
