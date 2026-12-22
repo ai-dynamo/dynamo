@@ -1,5 +1,5 @@
 name: 'Connect to vCluster'
-description: 'Establish a port-forward to a vCluster and output its kubeconfig as base64'
+description: 'Connect to a vCluster, directly from an in-cluster runner or through a port-forward, and output its kubeconfig as base64'
 
 inputs:
   host_kubeconfig_base64:
@@ -14,7 +14,7 @@ inputs:
     required: true
 outputs:
   kubeconfig_base64:
-    description: 'Base64-encoded kubeconfig for the vCluster (points to 127.0.0.1:8443 via port-forward)'
+    description: 'Base64-encoded kubeconfig for the vCluster (the in-cluster Service, or 127.0.0.1:8443 through a port-forward)'
     value: ${{ steps.connect.outputs.kubeconfig_base64 }}
 
 runs:
@@ -40,6 +40,18 @@ runs:
       run: |
         echo "::group::Port-forward and generate vCluster kubeconfig"
         set -e
+
+        # A runner in the vCluster's host cluster has a ServiceAccount token and no
+        # Teleport kubeconfig; it reaches the vCluster Service directly.
+        IN_CLUSTER=false
+        if [ -s /var/run/secrets/kubernetes.io/serviceaccount/token ] \
+           && [ ! -f /teleport/kubeconfig.yaml ]; then
+          IN_CLUSTER=true
+          VCLUSTER_SERVER="https://${VCLUSTER_NAME}.${NAMESPACE}.svc:443"
+          echo "In-cluster runner; connecting to ${VCLUSTER_SERVER}"
+        else
+          VCLUSTER_SERVER="https://127.0.0.1:8443"
+        fi
 
         PF_LOG="${{ github.workspace }}/.vcluster-port-forward.log"
         PF_PID_FILE="${{ github.workspace }}/.vcluster-port-forward.pid"
@@ -98,7 +110,8 @@ runs:
         # backgrounded `kubectl port-forward` to 127.0.0.1:8443 that survives across
         # steps. Reuse it instead of racing for the same local port (which would
         # fail with "address already in use" and break this step).
-        if curl -fsk --connect-timeout 1 --max-time 2 https://127.0.0.1:8443/healthz >/dev/null; then
+        if [ "${IN_CLUSTER}" != "true" ] \
+           && curl -fsk --connect-timeout 1 --max-time 2 https://127.0.0.1:8443/healthz >/dev/null; then
           echo "Existing port-forward on 127.0.0.1:8443 detected; reusing"
         else
           # kubectl wait exits immediately when the StatefulSet is between pods, so
@@ -126,14 +139,17 @@ runs:
             -n "${NAMESPACE}" \
             --timeout=300s
 
-          start_port_forward
-          wait_for_port_forward
+          if [ "${IN_CLUSTER}" != "true" ]; then
+            start_port_forward
+            wait_for_port_forward
+          fi
         fi
 
         for attempt in $(seq 1 5); do
           if vcluster connect "${VCLUSTER_NAME}" \
             --namespace "${NAMESPACE}" \
-            --server=https://127.0.0.1:8443 \
+            --driver helm \
+            --server="${VCLUSTER_SERVER}" \
             --print > "${KUBECONFIG_TMP}"; then
             mv "${KUBECONFIG_TMP}" "${KUBECONFIG_PATH}"
             # Keep the tunnel available for failure diagnostics.
@@ -150,11 +166,31 @@ runs:
           sleep $((attempt * 2))
         done
 
+        if [ "${IN_CLUSTER}" = "true" ]; then
+          # Verified against the vCluster CA; the serving certificate carries
+          # <vc>.<ns>.svc through controlPlane.proxy.extraSANs.
+          VCLUSTER_CA="${{ github.workspace }}/.vcluster-ca.crt"
+          kubectl config view --kubeconfig="${KUBECONFIG_PATH}" --raw \
+            -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' \
+            | base64 -d > "${VCLUSTER_CA}"
+          deadline=$((SECONDS + 60))
+          until curl -fsS --cacert "${VCLUSTER_CA}" --connect-timeout 2 --max-time 5 \
+              "${VCLUSTER_SERVER}/healthz" >/dev/null; do
+            if [ "${SECONDS}" -ge "${deadline}" ]; then
+              echo "::error::vCluster API at ${VCLUSTER_SERVER} did not pass a verified health check within 60s"
+              exit 1
+            fi
+            sleep 2
+          done
+          echo "vCluster API reachable"
+        fi
+
         echo "Verifying vCluster connectivity..."
         kubectl --kubeconfig="${KUBECONFIG_PATH}" \
           --request-timeout=15s get ns
 
-        if [ ! -f "${WATCHDOG_PID_FILE}" ] || ! kill -0 "$(cat "${WATCHDOG_PID_FILE}")" 2>/dev/null; then
+        if [ "${IN_CLUSTER}" != "true" ] && { [ ! -f "${WATCHDOG_PID_FILE}" ] \
+           || ! kill -0 "$(cat "${WATCHDOG_PID_FILE}")" 2>/dev/null; }; then
           nohup bash -c '
             set +e
             pf_pid_file="$1"

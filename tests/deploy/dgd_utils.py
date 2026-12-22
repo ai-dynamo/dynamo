@@ -31,6 +31,7 @@ from openai.types.chat import ChatCompletion
 from tests.deploy.response_checks import validate_chat
 from tests.deploy.vcluster_utils import (
     VCLUSTER_CONNECTION_RETRY_DELAY_SECONDS,
+    in_cluster_runner,
     retry_vcluster_api,
     retry_vcluster_api_async,
 )
@@ -909,6 +910,28 @@ class DeploymentStartupError(RuntimeError):
 
 
 @dataclass
+class InClusterEndpoint:
+    """A Pod address reached directly from an in-cluster runner.
+
+    Returned by ManagedDeployment.port_forward in place of a kr8s port-forward:
+    it has the same local_port and stop(), and holds no stream.
+    """
+
+    host: str
+    local_port: int
+
+    def stop(self) -> None:
+        pass
+
+
+def forward_base_url(forward: Any) -> str:
+    """Base URL of a ManagedDeployment.port_forward result."""
+    if isinstance(forward, InClusterEndpoint):
+        return f"http://{forward.host}:{forward.local_port}"
+    return f"http://localhost:{forward.local_port}"
+
+
+@dataclass
 class ManagedDeployment:
     log_dir: str
     deployment_spec: DeploymentSpec
@@ -1682,7 +1705,7 @@ class ManagedDeployment:
         content = None
 
         try:
-            url = f"http://localhost:{pf.local_port}/metrics"
+            url = f"{forward_base_url(pf)}/metrics"
 
             response = requests.get(url, timeout=30)
             content = None
@@ -1802,7 +1825,11 @@ class ManagedDeployment:
         thread exception. A forward whose thread exits, or that never answers,
         is stopped and replaced by a new forward on a new random port; a
         stopped forward is never restarted on its old port.
+
+        On an in-cluster runner it returns the Pod's own address instead.
         """
+        if in_cluster_runner():
+            return self._in_cluster_endpoint(pod, remote_port, max_connection_attempts)
         try:
             for forward_attempt in range(1, max_port_forwards + 1):
                 # Use 127.0.0.1 (localhost) instead of 0.0.0.0 to prevent port conflicts
@@ -1908,6 +1935,60 @@ class ManagedDeployment:
             )
             return None
 
+    def _in_cluster_endpoint(
+        self,
+        pod: Pod,
+        remote_port: int,
+        max_connection_attempts: int,
+    ) -> Optional[InClusterEndpoint]:
+        """Return the Pod IP the vCluster API reports, once the port answers."""
+        backoff_delay = 0.5
+        for attempt in range(max_connection_attempts):
+            time.sleep(backoff_delay)
+            backoff_delay = min(backoff_delay * 1.5, 5.0)
+            try:
+                pod.refresh()
+                pod_ip = pod.raw.get("status", {}).get("podIP")
+                if not pod_ip:
+                    self._logger.warning(
+                        "Pod %s has no IP yet (attempt %d/%d)",
+                        pod.name,
+                        attempt + 1,
+                        max_connection_attempts,
+                    )
+                    continue
+                endpoint = InClusterEndpoint(host=pod_ip, local_port=remote_port)
+                response = requests.head(f"{forward_base_url(endpoint)}/", timeout=5)
+            except (
+                requests.ConnectionError,
+                requests.Timeout,
+                *_KR8S_VCLUSTER_CONNECTION_ERRORS,
+            ) as e:
+                self._logger.warning(
+                    "Connection test failed for pod %s (attempt %d/%d): %s",
+                    pod.name,
+                    attempt + 1,
+                    max_connection_attempts,
+                    e,
+                )
+                continue
+            if response.status_code in (200, 404):
+                return endpoint
+            self._logger.warning(
+                "Connection test for pod %s returned HTTP %s (attempt %d/%d)",
+                pod.name,
+                response.status_code,
+                attempt + 1,
+                max_connection_attempts,
+            )
+        self._logger.warning(
+            "Pod %s port %s did not answer after %d attempts",
+            pod.name,
+            remote_port,
+            max_connection_attempts,
+        )
+        return None
+
     def send_request_with_port_forward_retry(
         self,
         pod: Pod,
@@ -1924,7 +2005,7 @@ class ManagedDeployment:
         # Inference POSTs may have reached the backend before their connection
         # failed, so rebuild the port-forward and replay each request only once.
         for attempt in range(PORT_FORWARD_REQUEST_RETRY_LIMIT + 1):
-            url = f"http://localhost:{active_port_forward.local_port}{endpoint}"
+            url = f"{forward_base_url(active_port_forward)}{endpoint}"
             response = None
             try:
                 response = request_sender(url, payload, timeout=timeout, method="POST")

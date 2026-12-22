@@ -30,7 +30,7 @@ from typing import Any, Dict
 
 import requests
 
-from tests.deploy.dgd_utils import ManagedDeployment
+from tests.deploy.dgd_utils import ManagedDeployment, forward_base_url
 
 LOG_FORMAT = "[TEST] %(asctime)s %(levelname)s %(name)s: %(message)s"
 DATE_FORMAT = "%Y-%m-%dT%H:%M:%S"
@@ -237,6 +237,7 @@ def client(
                 )
                 port = 0
                 pod_name = None
+                base_url = f"http://localhost:{port}"
 
                 pods_ready = []
 
@@ -261,9 +262,10 @@ def client(
                     if pod.name in pod_ports:
                         port = pod_ports[pod.name].local_port
                         pod_name = pod.name
+                        base_url = forward_base_url(pod_ports[pod.name])
 
                 # Construct URL
-                url = f"http://localhost:{port}/{deployment_spec.endpoint}"
+                url = f"{base_url}/{deployment_spec.endpoint}"
 
                 # Execute request
                 result = _single_request(

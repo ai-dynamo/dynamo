@@ -541,6 +541,7 @@ class TerminateProcessFailure(Failure):
         Returns:
             Updated status string with Frontend health check result
         """
+        from tests.deploy.dgd_utils import forward_base_url
         from tests.fault_tolerance.deploy.client import get_frontend_port
         from tests.utils.client import wait_for_model_availability
 
@@ -569,10 +570,8 @@ class TerminateProcessFailure(Failure):
                 deployment.deployment_spec, "_endpoint", "/v1/chat/completions"
             )
 
-            logger.info(
-                f"Checking model '{model}' availability at localhost:{local_port}..."
-            )
-            url = f"http://localhost:{local_port}"
+            url = forward_base_url(pod_ports[frontend_pod_name])
+            logger.info("Checking model '%s' availability at %s...", model, url)
             service_healthy = wait_for_model_availability(
                 url=url,
                 endpoint=endpoint,
