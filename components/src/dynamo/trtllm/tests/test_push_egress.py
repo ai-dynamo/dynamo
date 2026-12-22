@@ -505,6 +505,182 @@ class TestChunkDelivery:
 
 
 # ===========================================================================
+# 4b. Early close at the final response
+# ===========================================================================
+
+
+class OrderedSender(FakeSender):
+    """FakeSender that also logs send/close into a shared event list."""
+
+    def __init__(self, events):
+        super().__init__()
+        self.events = events
+
+    def send(self, obj):
+        super().send(obj)
+        self.events.append(("send", obj))
+
+    def close(self):
+        if not self._closed:
+            self.events.append(("close",))
+        super().close()
+
+
+_FINAL = {
+    "token_ids": [7, 8],
+    "index": 0,
+    "finish_reason": "length",
+    "completion_usage": {
+        "prompt_tokens": 10,
+        "completion_tokens": 5,
+        "total_tokens": 15,
+    },
+}
+
+
+def _run_handler(events, responses, request, raise_after=None, extra_after=()):
+    """Drive a decorated handler that runs cleanup after its last response."""
+
+    async def handler(self, request, context):
+        for r in responses:
+            yield r
+        events.append(("teardown",))
+        await asyncio.sleep(0)
+        for r in extra_after:
+            yield r
+        if raise_after is not None:
+            raise raise_after
+
+    sender = OrderedSender(events)
+    decorated = push_egress_capable(handler)
+    g = decorated(object(), request=request, context=None, response_sender=sender)
+
+    async def _drive():
+        async for _ in g:
+            pass
+
+    run(_drive())
+    return sender
+
+
+def _sends(events):
+    return [e[1] for e in events if e[0] == "send"]
+
+
+class TestEarlyClose:
+    """close() follows the response that finishes the last choice.
+
+    The frontend ends the client stream (usage chunk, [DONE]) only at backend
+    end-of-stream, so closing after the handler's post-final cleanup adds that
+    cleanup to every request's tail latency.
+    """
+
+    @pytest.mark.parametrize(
+        "request_",
+        [{"sampling_options": {"n": 1}}, {"sampling_options": {}}, {}],
+        ids=["n-1", "n-unset", "no-sampling-options"],
+    )
+    def test_single_choice_closes_before_cleanup(self, request_):
+        events = []
+        first = {"token_ids": [1, 2, 3], "index": 0}
+        sender = _run_handler(events, [first, dict(_FINAL)], request_)
+        assert _sends(events) == [first, _FINAL]
+        assert events.index(("close",)) < events.index(("teardown",))
+        assert sender.close_count == 1 and sender.error_close_count == 0
+
+    def test_final_response_is_sent_unchanged(self):
+        """Usage and disaggregated_params ride on the final response."""
+        events = []
+        final = dict(_FINAL, disaggregated_params={"opaque_state": "abc"})
+        _run_handler(events, [final], {"sampling_options": {"n": 1}})
+        assert _sends(events) == [final]
+
+    def test_multiple_choices_close_after_the_last_one_finishes(self):
+        events = []
+        responses = [
+            {"token_ids": [1], "index": 0},
+            {"token_ids": [2], "index": 1},
+            {"token_ids": [3], "index": 0, "finish_reason": "stop"},
+            # A repeated finish for the same choice must not count twice.
+            {"token_ids": [], "index": 0, "finish_reason": "stop"},
+            {"token_ids": [4], "index": 1, "finish_reason": "length"},
+        ]
+        sender = _run_handler(events, responses, {"sampling_options": {"n": 2}})
+        assert _sends(events) == responses
+        assert events.index(("close",)) == len(events) - 2  # before teardown
+        assert events[-1] == ("teardown",)
+        assert sender.close_count == 1
+
+    def test_unfinished_choice_keeps_stream_open_until_the_end(self):
+        events = []
+        responses = [{"token_ids": [3], "index": 0, "finish_reason": "stop"}]
+        _run_handler(events, responses, {"sampling_options": {"n": 2}})
+        assert events.index(("teardown",)) < events.index(("close",))
+
+    @pytest.mark.parametrize(
+        "terminal",
+        [
+            {"finish_reason": "error", "token_ids": []},
+            {"finish_reason": {"error": "boom"}, "token_ids": []},
+            {"finish_reason": "cancelled", "token_ids": [], "index": 0},
+        ],
+        ids=["error-str", "error-dict", "cancelled"],
+    )
+    def test_error_terminals_close_only_at_the_end(self, terminal):
+        events = []
+        _run_handler(events, [terminal], {"sampling_options": {"n": 1}})
+        assert events.index(("teardown",)) < events.index(("close",))
+
+    @pytest.mark.parametrize(
+        "request_",
+        [{"sampling_options": {"n": "2"}}, {"sampling_options": {"n": 0}}, None],
+        ids=["n-str", "n-zero", "request-none"],
+    )
+    def test_unknown_choice_count_closes_only_at_the_end(self, request_):
+        events = []
+        _run_handler(events, [dict(_FINAL)], request_)
+        assert events.index(("teardown",)) < events.index(("close",))
+
+    def test_exception_after_final_response_still_propagates(self):
+        events = []
+        with pytest.raises(ValueError, match="post-final"):
+            _run_handler(
+                events,
+                [dict(_FINAL)],
+                {"sampling_options": {"n": 1}},
+                raise_after=ValueError("post-final"),
+            )
+        assert _sends(events) == [_FINAL]
+        assert events.count(("close",)) == 1
+
+    def test_response_after_final_is_dropped_not_sent(self, caplog):
+        events = []
+        stray = {"token_ids": [], "index": 0}
+        with caplog.at_level(logging.WARNING):
+            sender = _run_handler(
+                events,
+                [dict(_FINAL)],
+                {"sampling_options": {"n": 1}},
+                extra_after=[stray],
+            )
+        assert _sends(events) == [_FINAL]
+        assert sender.close_count == 1
+        assert any("after the final response" in r.message for r in caplog.records)
+
+    def test_drive_push_egress_without_choice_count_is_unchanged(self):
+        """Direct callers that pass no choice count keep the end-of-stream close."""
+        events = []
+        sender = OrderedSender(events)
+
+        async def stream():
+            yield dict(_FINAL)
+            events.append(("teardown",))
+
+        run(drive_push_egress(stream(), sender))
+        assert events.index(("teardown",)) < events.index(("close",))
+
+
+# ===========================================================================
 # 5. Fallback path (no sender)
 # ===========================================================================
 

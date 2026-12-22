@@ -34,11 +34,19 @@ Three invariants are load-bearing; breaking any of them is silent:
    inhibition, and a client's bad input would surface as an unknown server
    error. ``close()`` is idempotent, and Rust closes the sink when the
    generator finishes as a safety net.
+
+   ``close()`` comes right after the response that finishes the last choice,
+   not after the generator ends: the frontend ends the client stream (usage
+   chunk, ``[DONE]``) only at backend end-of-stream, and the handler's
+   post-final cleanup (metrics, cancellation-monitor teardown) would otherwise
+   delay it. The generator is still drained to the end so that cleanup runs,
+   and an exception it raises after the close still propagates; by then the
+   client has its full response, so Rust's typed close is a no-op.
 """
 
 import functools
 import logging
-from typing import Any, AsyncGenerator
+from typing import Any, AsyncGenerator, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -46,10 +54,46 @@ logger = logging.getLogger(__name__)
 _logged_no_sender = False
 
 
+def _expected_choices(request: Any) -> Optional[int]:
+    """How many choices ``request`` finishes, or None if that is unknown."""
+    try:
+        n = (request.get("sampling_options") or {}).get("n")
+    except AttributeError:
+        return None
+    if n is None:
+        return 1
+    if isinstance(n, int) and not isinstance(n, bool) and n >= 1:
+        return n
+    return None
+
+
+def _finished_choice(response: Any) -> Optional[int]:
+    """The choice index ``response`` finishes successfully, else None.
+
+    Error terminals (``"error"``, ``{"error": ...}``) and cancellations are
+    excluded so those streams keep closing only at the end of the generator.
+    """
+    if not isinstance(response, dict):
+        return None
+    finish_reason = response.get("finish_reason")
+    if not isinstance(finish_reason, str) or finish_reason in (
+        "error",
+        "cancelled",
+    ):
+        return None
+    return response.get("index") or 0
+
+
 async def drive_push_egress(
-    stream: AsyncGenerator[Any, None], response_sender: Any
+    stream: AsyncGenerator[Any, None],
+    response_sender: Any,
+    num_choices: Optional[int] = None,
 ) -> None:
     """Drain ``stream`` into ``response_sender``, then close it.
+
+    With ``num_choices`` set, the sender is closed as soon as that many
+    distinct choices have finished, and the rest of ``stream`` is drained
+    without sending (see invariant 3 in the module docstring).
 
     Nothing is caught. Every way this can fail -- engine shutdown, a rejected
     request, cancellation, the consumer dropping the stream -- is an exception,
@@ -58,15 +102,29 @@ async def drive_push_egress(
     pull path. See invariant 3 in the module docstring for what catching it
     would cost.
     """
+    finished: set[int] = set()
+    closed = False
     async for response in stream:
+        if closed:
+            logger.warning("dropping a response sent after the final response")
+            continue
         # The actual Python -> Rust crossing: encode to request-plane bytes
         # and enqueue, both under the GIL we are already holding.
         response_sender.send(response)
+        if num_choices is not None:
+            index = _finished_choice(response)
+            if index is not None:
+                finished.add(index)
+                if len(finished) >= num_choices:
+                    response_sender.close()
+                    closed = True
     response_sender.close()
 
 
 async def drive_push_egress_stream(
-    stream: AsyncGenerator[Any, None], response_sender: Any
+    stream: AsyncGenerator[Any, None],
+    response_sender: Any,
+    num_choices: Optional[int] = None,
 ) -> AsyncGenerator[Any, None]:
     """Async-**generator** wrapper around :func:`drive_push_egress`.
 
@@ -78,7 +136,7 @@ async def drive_push_egress_stream(
     async-generator function. Do not remove it, and do not add a reachable one
     -- a push-mode handler that yields now fails its request outright.
     """
-    await drive_push_egress(stream, response_sender)
+    await drive_push_egress(stream, response_sender, num_choices)
     if False:  # pragma: no cover - never runs; makes this an async generator
         yield
 
@@ -126,7 +184,9 @@ def push_egress_capable(func):
             return stream
 
         # An async GENERATOR, not the `drive_push_egress` coroutine.
-        return drive_push_egress_stream(stream, response_sender)
+        return drive_push_egress_stream(
+            stream, response_sender, _expected_choices(request)
+        )
 
     # inspect.signature() follows __wrapped__ and would report the undecorated
     # `generate(self, request, context)`, hiding `response_sender` from the Rust
