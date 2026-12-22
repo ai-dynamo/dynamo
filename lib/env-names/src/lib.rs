@@ -696,6 +696,13 @@ pub mod llm {
         pub const DYN_REQUEST_TRACE_ROUTER_SELECTION_TOP_K: &str =
             "DYN_REQUEST_TRACE_ROUTER_SELECTION_TOP_K";
 
+        /// Fraction of eligible requests that emit a `request_payload` record,
+        /// in `[0.0, 1.0]`. The keep decision is a deterministic hash of the
+        /// request ID. Unset or `1.0` keeps every request; invalid values keep
+        /// every request and log a warning. Other record types are not sampled.
+        pub const DYN_REQUEST_TRACE_PAYLOAD_SAMPLE_RATIO: &str =
+            "DYN_REQUEST_TRACE_PAYLOAD_SAMPLE_RATIO";
+
         /// S3 bucket for the S3 request-trace sink. Required when
         /// `DYN_REQUEST_TRACE_SINKS` includes `s3`.
         pub const DYN_REQUEST_TRACE_S3_BUCKET: &str = "DYN_REQUEST_TRACE_S3_BUCKET";
@@ -1228,6 +1235,7 @@ mod tests {
             llm::request_trace::DYN_REQUEST_TRACE_TOOL_EVENTS_ZMQ_ENDPOINT,
             llm::request_trace::DYN_REQUEST_TRACE_TOOL_EVENTS_ZMQ_TOPIC,
             llm::request_trace::DYN_REQUEST_TRACE_HTTP_HEADER_CAPTURE_LIST,
+            llm::request_trace::DYN_REQUEST_TRACE_PAYLOAD_SAMPLE_RATIO,
             llm::audit::DYN_AUDIT_OTEL_MAX_PAYLOAD_BYTES,
             // Model
             model::model_express::MODEL_EXPRESS_URL,
