@@ -161,15 +161,17 @@ cost. By default each row keeps the 16 lowest-cost candidates plus the dispatche
 `candidate_count` is the number of workers scored before truncation. The dispatched worker is always
 among the candidates; locate it by joining the `request_end` row's worker id on `request_id`. Costs
 are in the policy's units (scheduler-tracked KV blocks for `dynamo-linear-cost-fn` and `kvcr`) at
-full precision. The record does not include the cost formula's inputs; custom policies own their
-formula, so the host only knows the final cost. For ad-hoc inspection without tracing,
+full precision.
+
+Two optional arrays, aligned with `candidates`, carry two of the scorers' inputs for each retained candidate: `candidate_overlap_blocks` is the effective cached prefix the router credited, in blocks (lower-tier matches use the host's cache weights), and `candidate_active_prefill_tokens` is the prefill tokens the router had already booked on that worker. Each array is present only when the policy's scorers declared its input, the cache input for `candidate_overlap_blocks` and the load input for `candidate_active_prefill_tokens`; an input only the picker declared is not recorded, so a picker-only policy records neither. `candidate_active_prefill_tokens` is also omitted when the request does not track prefill tokens, as on the decode pass of disaggregated serving, where `dynamo-linear-cost-fn` reads decode load instead; decode load is not recorded. An entry in `candidate_active_prefill_tokens` is `null` when the router had no load observation for that worker: `null` means not observed, not zero load. The array is omitted when no candidate's load was observed. Together with the cost they show why a selection skipped the worker with the most cached prefix. The record does not include the rest of the cost formula; custom policies own their formula. For ad-hoc inspection without tracing,
 `DYN_LOG='info,dynamo_scheduler::selector=trace'` logs the same per-candidate costs as
 `Scored worker candidate` lines, each stamped with `request_id`, `worker_type`, and `selected`.
 
 Only a policy with a scorer reports costs: `dynamo-linear-cost-fn`, `kvcr`, or a custom policy that
 scores. The default policy for `--router-mode kv`, `dynamo-two-tier-cost-fn`, picks a worker without
 scoring, so every candidate's cost is `0.0` in both the row and the `Scored worker candidate` lines,
-and which candidates a truncated row keeps, apart from the dispatched worker, is arbitrary. To audit
+the row has neither `candidate_overlap_blocks` nor `candidate_active_prefill_tokens`, and which
+candidates a truncated row keeps, apart from the dispatched worker, is arbitrary. To audit
 a default-policy decision, read the `request_end` row with the same `request_id`: `worker` names the
 dispatched worker, `kv_hit_rate` is the fraction of the request's blocks the router counted as
 cached on that worker, and `cached_tokens` is the same estimate in tokens.
@@ -217,8 +219,10 @@ A payload row stores the client request under `payload.request`, the completed r
 ```
 
 A router selection row lists each retained candidate as a `[worker_id, dp_rank, cost]` triple; under
-the default policy every cost is `0.0`. This example, captured with `dynamo-linear-cost-fn` and
-`DYN_REQUEST_TRACE_ROUTER_SELECTION_TOP_K=3`, kept the three lowest-cost candidates out of forty:
+the default policy every cost is `0.0` and the two input arrays are absent. This example, from an
+aggregated deployment (aggregated workers are labelled `decode`) and captured with
+`dynamo-linear-cost-fn` and `DYN_REQUEST_TRACE_ROUTER_SELECTION_TOP_K=3`, kept the three lowest-cost
+candidates out of forty:
 
 ```json
 {
@@ -231,7 +235,9 @@ the default policy every cost is `0.0`. This example, captured with `dynamo-line
     "worker_type": "decode",
     "pinned": false,
     "candidate_count": 40,
-    "candidates": [[7, 0, 1.5], [9, 1, 1.5], [3, 0, 2.25]]
+    "candidates": [[7, 0, 1.5], [9, 1, 1.5], [3, 0, 2.25]],
+    "candidate_overlap_blocks": [12.0, 0.0, 30.0],
+    "candidate_active_prefill_tokens": [0, 512, 8192]
   }
 }
 ```
