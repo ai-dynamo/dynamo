@@ -56,13 +56,17 @@ class _SyntheticTokenizer:
         5: '{"text": "a ',
         6: "<|end_message|>",
         7: ' b"}',
+        8: "[",
+        9: "123]",
+        10: "[gMASK]",
     }
-    _special_ids = {0, 1, 3, 4}
+    _special_ids = {0, 1, 3, 4, 10}
     all_special_tokens = [
         "<|message_model|>",
         "<|content_text|>",
         "<|end_message|>",
         "<|content_model_end_sampling|>",
+        "[gMASK]",
     ]
 
     def decode(self, token_ids, skip_special_tokens=True):
@@ -280,3 +284,49 @@ class TestLocalStopLogprobTrimming:
             "<|content_text|>",
             '{"text": "a ',
         ]
+
+
+class TestGuidedJsonReviewRegressions:
+    """Framing removal must compose with stops, GLM output, and streaming."""
+
+    def _post(self, **kwargs):
+        return SglangStreamingPostProcessor(
+            tokenizer=_SyntheticTokenizer(),
+            tool_call_parser=None,
+            reasoning_parser=_reasoning_parser(),
+            guided_json_is_content=True,
+            **kwargs,
+        )
+
+    def test_stop_string_inside_framing_marker_does_not_trigger(self):
+        # "end_message" occurs only inside the trailing framing special
+        # token, which display decoding removes; it must not cut the
+        # marker in half or finish the response early.
+        post = self._post(stop_strings={"end_message"})
+        content = _stream_content(post, FRAMED_IDS, batch_size=len(FRAMED_IDS))
+        assert content == '{"value":123}'
+        assert post.locally_finished is False
+
+    def test_glm_output_strips_framing_after_json(self):
+        # The GLM branch returns before _process_text; a length-limited
+        # batch carrying EOS/framing after a complete object must not
+        # append the marker spelling in either response mode.
+        for stream in (True, False):
+            post = self._post(native_glm_stream=stream)
+            choice = post.process_output(
+                {"token_ids": [2, 3], "finish_reason": "length"}
+            )
+            choices = choice if isinstance(choice, list) else [choice]
+            content = "".join(c["delta"].get("content") or "" for c in choices)
+            assert content == '{"value":123}', stream
+
+    def test_streamed_array_bracket_is_not_buffered_as_framing(self):
+        # A standalone ordinary "[" starts a JSON array even though the
+        # registered special token "[gMASK]" starts with the same
+        # character; it must be emitted in the first chunk.
+        post = self._post()
+        first = post.process_output({"token_ids": [8], "finish_reason": None})
+        assert first is not None
+        assert first["delta"].get("content") == "["
+        rest = post.process_output({"token_ids": [9], "finish_reason": "stop"})
+        assert rest["delta"].get("content") == "123]"

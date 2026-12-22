@@ -1592,40 +1592,73 @@ class SglangStreamingPostProcessor:
         return ""
 
     def _is_display_omitted(self, token_id: int) -> bool:
-        """Whether display decoding drops this token (framing special)."""
-        return self._skip_special_tokens and not self._decode_ids([token_id])
+        """Whether display decoding may drop this token (framing special).
+
+        In guided-JSON mode decoding keeps markers visible and
+        _strip_guided_framing removes them outside JSON strings, so a
+        special token is display-omitted unless it sits inside a string
+        value, where it is data. Callers that match against display text
+        must consider both readings.
+        """
+        if not (self._skip_special_tokens or self._strip_guided_framing_markers):
+            return False
+        return bool(
+            self.tokenizer.decode([token_id], skip_special_tokens=False)
+        ) and not self.tokenizer.decode([token_id], skip_special_tokens=True)
 
     def _trailing_logprobs_count(self, text: str) -> int:
+        """Count trailing logprob entries covering display *text*.
+
+        A framing special token inside the trailing span contributes no
+        display text, but the same token inside a JSON string value
+        spells part of it, so both readings are tried and the smallest
+        covering count wins. Ordinary tokens spelling a marker are
+        never omitted and always take part in the text match.
+        """
         if not text:
             return 0
-        decoded = ""
-        count = 0
-        for index in range(len(self._pending_logprobs_content) - 1, -1, -1):
-            entry = self._pending_logprobs_content[index]
-            token = entry.get("token")
-            if not isinstance(token, str):
-                return 0
-            if index < len(self._pending_logprobs_token_ids) and (
-                self._is_display_omitted(self._pending_logprobs_token_ids[index])
-            ):
-                # Framing special token omitted from display text: it
-                # cannot be part of `text`, but it lies inside the
-                # trailing span being trimmed, so count it. Ordinary
-                # tokens spelling the same marker are not omitted and
-                # still take part in the text match below.
-                count += 1
-                continue
-            decoded = token + decoded
-            count += 1
-            if len(decoded) >= len(text):
-                if not decoded.endswith(text):
-                    return 0
+        entries = self._pending_logprobs_content
+        token_ids = self._pending_logprobs_token_ids
+        # (index, matched suffix) -> smallest count, searched by count so
+        # a covering match never consumes more entries than it must.
+        from collections import deque
+
+        queue: deque[tuple[int, str, int]] = deque([(len(entries), "", 0)])
+        seen: set[tuple[int, str]] = {(len(entries), "")}
+        while queue:
+            index, decoded, count = queue.popleft()
+            if decoded and decoded.endswith(text):
+                # Empty-spelling entries just before the match belong to
+                # the same trailing span.
                 while (
-                    count < len(self._pending_logprobs_content)
-                    and self._pending_logprobs_content[-count - 1].get("token") == ""
+                    index > 0
+                    and entries[index - 1].get("token") == ""
+                    and not (
+                        index - 1 < len(token_ids)
+                        and self._is_display_omitted(token_ids[index - 1])
+                    )
                 ):
+                    index -= 1
                     count += 1
                 return count
+            if index == 0 or len(decoded) >= len(text):
+                continue
+            entry = entries[index - 1]
+            token = entry.get("token")
+            if not isinstance(token, str):
+                continue
+            candidates = [token + decoded]
+            if index - 1 < len(token_ids) and self._is_display_omitted(
+                token_ids[index - 1]
+            ):
+                candidates.append(decoded)
+            for candidate in candidates:
+                if len(candidate) > len(text) and not candidate.endswith(text):
+                    continue
+                state = (index - 1, candidate)
+                if state not in seen:
+                    seen.add(state)
+                    queue.append((index - 1, candidate, count + 1))
         return 0
 
     def _take_pending_logprobs(self) -> dict[str, Any] | None:
@@ -2132,6 +2165,36 @@ class SglangStreamingPostProcessor:
                 stop_logprobs = content[len(token_ids) :]
                 stop_logprob_ids = scored_ids[len(token_ids) :]
         self._logprob_context_ids = (self._logprob_context_ids + token_ids)[-4:]
+        # Guided-JSON framing is removed before stop matching, as the
+        # token-level skipping did on the base revision: a stop string that
+        # matches only inside a framing marker must not cut the marker
+        # in half or finish the response. Filtering here also covers
+        # the GLM branch below, which returns before _process_text.
+        # The source-offset map retains original offsets for the local
+        # stop boundary (usage) below; logprob trimming matches the
+        # filtered text via _trailing_logprobs_count.
+        framing_stripped = False
+        original_decoded_text = decoded_text
+        framing_pending_len = len(self._guided_framing_pending)
+        framing_source_ends: list[int] | None = None
+        if (
+            self._strip_guided_framing_markers
+            and self._recipe_parser is None
+            and (decoded_text or finish_reason is not None)
+        ):
+            ordinary_tail = ""
+            if token_ids and self.tokenizer.decode(
+                [token_ids[-1]], skip_special_tokens=True
+            ):
+                ordinary_tail = self.tokenizer.decode(
+                    [token_ids[-1]], skip_special_tokens=False
+                )
+            decoded_text, framing_source_ends = self._strip_guided_framing_mapped(
+                decoded_text,
+                flush=finish_reason is not None,
+                ordinary_tail=ordinary_tail,
+            )
+            framing_stripped = True
         delta_text, stop_end, positions = self._filter_stop_string_delta(
             decoded_text, finish_reason, stop_reason, marker
         )
@@ -2141,10 +2204,22 @@ class SglangStreamingPostProcessor:
             self._pending_logprobs_token_ids.extend(stop_logprob_ids)
         else:
             finish_reason = "stop"
+            if framing_source_ends is not None:
+                filtered_end = max(0, min(stop_end, len(decoded_text)))
+                unfiltered_end = max(
+                    0,
+                    min(
+                        framing_source_ends[filtered_end] - framing_pending_len,
+                        len(original_decoded_text),
+                    ),
+                )
+                boundary_text = original_decoded_text[:unfiltered_end]
+            else:
+                boundary_text = decoded_text[:stop_end]
             self._local_stop_boundary = (
                 context_ids,
                 held_ids + token_ids + trailing_ids,
-                decoded_text[:stop_end],
+                boundary_text,
                 hidden_count,
             )
 
@@ -2245,7 +2320,12 @@ class SglangStreamingPostProcessor:
         merged: dict[str, Any] | None = None
         for index, (text, markers) in enumerate(pieces):
             last = index == len(pieces) - 1
-            choice = self._process_text(text, finish_reason if last else None, markers)
+            choice = self._process_text(
+                text,
+                finish_reason if last else None,
+                markers,
+                framing_stripped=framing_stripped,
+            )
             merged = self._merge_choices(merged, choice)
         return merged
 
@@ -2276,12 +2356,29 @@ class SglangStreamingPostProcessor:
         return pieces
 
     def _strip_guided_framing(self, text: str, *, flush: bool = False) -> str:
+        return self._strip_guided_framing_mapped(text, flush=flush)[0]
+
+    def _strip_guided_framing_mapped(
+        self, text: str, *, flush: bool = False, ordinary_tail: str = ""
+    ) -> tuple[str, list[int]]:
         """Strip framing special tokens outside JSON strings.
 
         Only used for guided-JSON content (see __init__): markers inside a
         JSON string value are data, markers outside it are framing. A
         trailing partial marker is held back until the next delta decides
-        whether it completes, unless *flush* ends the stream.
+        whether it completes, unless *flush* ends the stream or the
+        partial suffix is a standalone JSON structural character spelled
+        by an ordinary token (*ordinary_tail* is that token's decoded
+        piece): a special token decodes atomically, so a lone ``[`` from
+        an ordinary token starts a JSON array even when a registered
+        special token such as ``[gMASK]`` starts with the same character,
+        and buffering it would delay the first streamed content.
+
+        Returns the filtered text and, for each filtered length, the
+        offset just past that prefix in the unfiltered input (including
+        any held partial marker prepended from the previous delta), so
+        stop matching on filtered text can retain original offsets for
+        usage and logprobs.
         """
         markers = [
             marker
@@ -2289,16 +2386,18 @@ class SglangStreamingPostProcessor:
             if isinstance(marker, str) and marker
         ]
         if not markers:
-            return text
+            return text, list(range(len(text) + 1))
         markers.sort(key=len, reverse=True)
         text = self._guided_framing_pending + text
         self._guided_framing_pending = ""
         out: list[str] = []
+        source_ends = [0]
         i = 0
         while i < len(text):
             if self._guided_framing_in_string:
                 char = text[i]
                 out.append(char)
+                source_ends.append(i + 1)
                 if self._guided_framing_escaped:
                     self._guided_framing_escaped = False
                 elif char == "\\":
@@ -2313,33 +2412,41 @@ class SglangStreamingPostProcessor:
             if matched is not None:
                 i += len(matched)
                 continue
+            suffix = text[i:]
             if (
                 not flush
-                and len(text) - i < len(markers[0])
-                and any(marker.startswith(text[i:]) for marker in markers)
+                and len(suffix) < len(markers[0])
+                and any(marker.startswith(suffix) for marker in markers)
+                and not (
+                    ordinary_tail.endswith(suffix)
+                    and all(char in "[{" for char in suffix)
+                )
             ):
                 # Possible marker split across deltas; wait for the rest.
-                self._guided_framing_pending = text[i:]
+                self._guided_framing_pending = suffix
                 break
             char = text[i]
             out.append(char)
+            source_ends.append(i + 1)
             if char == '"':
                 self._guided_framing_in_string = True
             i += 1
-        return "".join(out)
+        return "".join(out), source_ends
 
     def _process_text(
         self,
         delta_text: str,
         finish_reason: str | None,
         markers: list[str],
+        *,
+        framing_stripped: bool = False,
     ) -> dict[str, Any] | None:
         """Run already stop-filtered text through reasoning and tool parsing.
 
         *markers* are the delimiters whose token id *delta_text* carries.
         """
         if self._fast_plain_text:
-            if self._strip_guided_framing_markers:
+            if self._strip_guided_framing_markers and not framing_stripped:
                 delta_text = self._strip_guided_framing(
                     delta_text, flush=finish_reason is not None
                 )
