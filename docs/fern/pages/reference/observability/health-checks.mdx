@@ -88,6 +88,11 @@ selects that exact model. It returns `200 OK` with model metadata and no
 is unready. To check whether `foo` can serve requests in this case, send a
 short inference request using `foo` as the model ID.
 
+For a Kubernetes `httpGet` probe of `<model>`, keep the model ID
+`<model>/ready` unregistered. Kubernetes checks the HTTP status without reading
+the `ready` field, so a `200 OK` metadata response from `foo/ready` passes the
+probe even when `foo` is unready.
+
 | HTTP status | Meaning |
 | --- | --- |
 | `200 OK` | The selected model is ready to serve through its registered HTTP routes |
