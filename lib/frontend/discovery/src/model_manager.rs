@@ -131,7 +131,17 @@ impl CommittedCatalog {
     }
 
     pub(crate) fn get_model(&self, name: &str) -> Option<&Model> {
-        self.models.get(self.canonical_name(name)).map(Arc::as_ref)
+        self.get_model_exact(self.canonical_name(name))
+    }
+
+    /// Look up the registered name without canonicalizing aliases.
+    pub fn get_model_exact(&self, name: &str) -> Option<&Model> {
+        self.models.get(name).map(Arc::as_ref)
+    }
+
+    /// Whether any model in this catalog generation matches the predicate.
+    pub fn has_model_matching(&self, matches: impl Fn(&Model) -> bool) -> bool {
+        self.models.values().any(|model| matches(model))
     }
 }
 
@@ -349,7 +359,7 @@ impl ModelManager {
         self.catalog.load().models.get(model_name).cloned()
     }
 
-    /// Pin one catalog generation across runtime-LoRA resolution and engine selection.
+    /// Pin one catalog generation across related model lookups.
     pub fn catalog_snapshot(&self) -> Arc<CommittedCatalog> {
         self.catalog.load_full()
     }

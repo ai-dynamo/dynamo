@@ -360,7 +360,7 @@ pub struct State {
     frontend_api_config: FrontendApiConfig,
     responses_api_enabled: bool,
     anthropic_api_enabled: bool,
-    generate_api_enabled: bool,
+    generate_capabilities: Vec<&'static str>,
     nvext_enabled: bool,
     sse_keep_alive: Option<Duration>,
     streaming_backend_error_check: BackendErrorCheck,
@@ -424,7 +424,7 @@ struct StateConfig {
     frontend_api_config: FrontendApiConfig,
     responses_api_enabled: bool,
     anthropic_api_enabled: bool,
-    generate_api_enabled: bool,
+    generate_capabilities: Vec<&'static str>,
     nvext_enabled: bool,
     sse_keep_alive: Option<Duration>,
     streaming_backend_error_check: BackendErrorCheck,
@@ -699,7 +699,7 @@ impl State {
             frontend_api_config: config.frontend_api_config,
             responses_api_enabled: config.responses_api_enabled,
             anthropic_api_enabled: config.anthropic_api_enabled,
-            generate_api_enabled: config.generate_api_enabled,
+            generate_capabilities: config.generate_capabilities,
             sse_keep_alive: config.sse_keep_alive,
             streaming_backend_error_check: config.streaming_backend_error_check,
             migration_limit: config.migration_limit,
@@ -778,47 +778,35 @@ impl State {
         self.service_observer.is_ready()
     }
 
-    /// Check the model's local HTTP routes independently of process readiness.
-    /// Every registered HTTP engine must have its corresponding route enabled.
+    /// Whether one routable worker set has all of its applicable HTTP routes ready.
     pub(crate) fn model_http_routes_ready(&self, model: &dynamo_discovery::Model) -> bool {
-        let routes = [
-            (model.has_chat_engine(), EndpointType::Chat),
-            (
-                model.has_chat_engine() && self.responses_api_enabled,
-                EndpointType::Responses,
-            ),
-            (
-                model.has_chat_engine() && self.anthropic_api_enabled,
-                EndpointType::AnthropicMessages,
-            ),
-            (model.has_completions_engine(), EndpointType::Completion),
-            (model.has_embeddings_engine(), EndpointType::Embedding),
-            (model.has_classify_engine(), EndpointType::Classify),
-            (model.has_pooling_engine(), EndpointType::Pooling),
-            (model.has_rerank_engine(), EndpointType::Rerank),
-            (model.has_images_engine(), EndpointType::Images),
-            (model.has_videos_engine(), EndpointType::Videos),
-            (model.has_audios_engine(), EndpointType::Audios),
-            (
-                model.has_transcriptions_engine(),
-                EndpointType::Transcriptions,
-            ),
-            (model.has_realtime_engine(), EndpointType::Realtime),
-            (model.has_action_engine(), EndpointType::Actions),
-            (
-                model.has_decision_engine() && self.systemone_enabled(),
-                EndpointType::SystemOne,
-            ),
-            (
-                model.has_generate_engine()
-                    && (self.generate_api_enabled || !self.systemone_enabled()),
-                EndpointType::Generate,
-            ),
-        ];
-        routes.iter().any(|(has_engine, _)| *has_engine)
-            && routes
-                .iter()
-                .all(|(has_engine, endpoint)| !*has_engine || self.flags.get(endpoint))
+        model.has_ready_worker_set(|worker_set| {
+            let routes = worker_set.engine_model_types().as_endpoint_types();
+            let mut routes = routes
+                .into_iter()
+                .filter(|endpoint| match endpoint {
+                    EndpointType::Responses => self.responses_api_enabled,
+                    EndpointType::AnthropicMessages => self.anthropic_api_enabled,
+                    _ => true,
+                })
+                .peekable();
+
+            let systemone = self.systemone_enabled() && worker_set.has_decision_engine();
+            let generate = worker_set.has_generate_engine()
+                && (!self.generate_capabilities.is_empty() || !self.systemone_enabled());
+
+            (routes.peek().is_some() || systemone || generate)
+                && routes.all(|endpoint| self.flags.get(&endpoint))
+                && (!systemone
+                    || (self.flags.get(&EndpointType::SystemOne)
+                        && worker_set.has_ready_decision_engine()))
+                && (!generate
+                    || (self.flags.get(&EndpointType::Generate)
+                        && self
+                            .generate_capabilities
+                            .iter()
+                            .any(|capability| worker_set.supports_runtime_capability(capability))))
+        })
     }
 
     pub fn start_draining(&self) {
@@ -1628,7 +1616,10 @@ impl HttpServiceConfigBuilder {
                 frontend_api_config,
                 responses_api_enabled: config.enable_responses_endpoints,
                 anthropic_api_enabled: anthropic_endpoints_enabled,
-                generate_api_enabled: !generate_routes.is_empty(),
+                generate_capabilities: generate_routes
+                    .iter()
+                    .map(|(_, format)| format.capability())
+                    .collect(),
                 nvext_enabled,
                 sse_keep_alive: config.sse_keep_alive,
                 streaming_backend_error_check: config.streaming_backend_error_check,
@@ -2474,7 +2465,7 @@ mod tests {
                         frontend_api_config: FrontendApiConfig::default(),
                         anthropic_api_enabled: false,
                         responses_api_enabled: false,
-                        generate_api_enabled: false,
+                        generate_capabilities: Vec::new(),
                         nvext_enabled: true,
                         sse_keep_alive: None,
                         streaming_backend_error_check: check,
@@ -2788,22 +2779,36 @@ mod tests {
     async fn model_readiness_rejects_tensor_only_without_blocking_other_models() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let service = HttpService::builder().port(port).build().unwrap();
+        let service = HttpService::builder()
+            .port(port)
+            .enable_chat_endpoints(true)
+            .enable_responses_endpoints(false)
+            .enable_anthropic_endpoints(false)
+            .build()
+            .unwrap();
         let state = service.state_clone();
         let control = service.clone();
         state
             .manager()
             .add_tensor_model("tensor-only", "worker", Arc::new(ReadinessOnlyEngine))
             .unwrap();
+        let mut card = dynamo_model_card::model_card::ModelDeploymentCard::default();
+        card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Decode);
+        card.needs = vec![vec![
+            dynamo_router_protocol::worker_type::WorkerType::Prefill,
+        ]];
+        let mut incomplete =
+            dynamo_discovery::WorkerSet::new("disagg".into(), "decode".into(), card);
+        let chat_engine = Arc::new(dynamo_discovery::engines::StreamingEngineAdapter::new(
+            dynamo_discovery::engines::make_echo_engine(),
+        ));
+        incomplete.set_chat_engine(chat_engine.clone());
         state
             .manager()
-            .add_chat_completions_model(
-                "http-model",
-                "worker",
-                Arc::new(dynamo_discovery::engines::StreamingEngineAdapter::new(
-                    dynamo_discovery::engines::make_echo_engine(),
-                )),
-            )
+            .add_worker_set("tensor-only", "decode", incomplete);
+        state
+            .manager()
+            .add_chat_completions_model("http-model", "worker", chat_engine)
             .unwrap();
         control
             .enable_model_endpoint(EndpointType::Chat, true)
@@ -4720,6 +4725,16 @@ mod tests {
             .build()
             .unwrap();
         let state = service.state_clone();
+        let mut card = dynamo_model_card::model_card::ModelDeploymentCard::default();
+        card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated);
+        let mut workers = dynamo_discovery::WorkerSet::new("test-ns".into(), "worker".into(), card);
+        workers.set_generate_engine(Arc::new(ReadinessOnlyEngine));
+        state
+            .manager()
+            .add_worker_set("unsupported-generate", "test-ns", workers);
+        let unsupported = state.manager().get_model("unsupported-generate").unwrap();
+        assert!(!state.model_http_routes_ready(&unsupported));
+
         state
             .manager()
             .add_generate_model("generate-model", "worker", Arc::new(ReadinessOnlyEngine))

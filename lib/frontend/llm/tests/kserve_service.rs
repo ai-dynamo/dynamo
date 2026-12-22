@@ -18,7 +18,6 @@ pub mod kserve_test {
         TensorModel = 8995,
         TensorModelTypes = 8996,
         TritonModelConfig = 8997,
-        LiveReady = 8998,
     }
 
     // For using gRPC client for test
@@ -28,7 +27,9 @@ pub mod kserve_test {
     use dynamo_frontend_protocols::tensor;
     use dynamo_model_card::model_card::ModelDeploymentCard;
     use dynamo_model_card::model_type::{ModelInput, ModelType};
+    use dynamo_model_card::request_template::RequestTemplate;
     use dynamo_model_card::tensor_model;
+    use dynamo_router_protocol::worker_type::WorkerType;
     use inference::grpc_inference_service_client::GrpcInferenceServiceClient;
     use inference::{
         DataType, ModelConfigRequest, ModelInferRequest, ModelInferResponse, ModelMetadataRequest,
@@ -37,6 +38,8 @@ pub mod kserve_test {
 
     use anyhow::Error;
     use async_stream::stream;
+    use dynamo_discovery::WorkerSet;
+    use dynamo_discovery::engines::{StreamingEngineAdapter, make_echo_engine};
     use dynamo_frontend_protocols::{
         Annotated,
         openai::{
@@ -58,8 +61,12 @@ pub mod kserve_test {
     use rstest::*;
     use std::sync::Arc;
     use std::time::Duration;
-    use tokio::time::timeout;
-    use tonic::{Request, Response, transport::Channel};
+    use tokio::{net::TcpListener, time::timeout};
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::{
+        Request, Response,
+        transport::{Channel, Server},
+    };
 
     use crate::ports::{bind_random_port, get_random_port};
     use dynamo_protocols::types::Prompt;
@@ -365,6 +372,21 @@ pub mod kserve_test {
                 let t = token.clone();
                 async move { service.run(t).await }
             });
+            Self { token }
+        }
+
+        fn spawn_with_listener(service: KserveService, listener: TcpListener) -> Self {
+            let token = CancellationToken::new();
+            tokio::spawn(
+                Server::builder()
+                    .add_service(
+                        kserve_inference::grpc_inference_service_server::GrpcInferenceServiceServer::new(service),
+                    )
+                    .serve_with_incoming_shutdown(
+                        TcpListenerStream::new(listener),
+                        token.clone().cancelled_owned(),
+                    ),
+            );
             Self { token }
         }
     }
@@ -2109,15 +2131,29 @@ pub mod kserve_test {
     }
 
     #[rstest]
+    #[case::without_template(false)]
+    #[case::with_template(true)]
     #[tokio::test]
-    async fn test_live_ready() {
-        let grpc_port = TestPort::LiveReady as u16;
-        let service = KserveService::builder().port(grpc_port).build().unwrap();
+    async fn test_live_ready(
+        #[case] with_template: bool,
+        text_input: inference::model_infer_request::InferInputTensor,
+    ) {
+        let (grpc_listener, grpc_port) = bind_random_port().await;
+        let template = with_template.then(|| RequestTemplate {
+            model: "mixed".into(),
+            temperature: 0.0,
+            max_completion_tokens: 32,
+        });
+        let service = KserveService::builder()
+            .with_request_template(template)
+            .build()
+            .unwrap();
 
-        // start server
-        let _running = RunningService::spawn(service.clone());
-
-        let mut client = get_ready_client(grpc_port, 5).await;
+        let _running = RunningService::spawn_with_listener(service.clone(), grpc_listener);
+        let mut client =
+            GrpcInferenceServiceClient::connect(format!("http://127.0.0.1:{grpc_port}"))
+                .await
+                .unwrap();
 
         // Check server liveness
         let server_live_request = tonic::Request::new(ServerLiveRequest {});
@@ -2185,5 +2221,68 @@ pub mod kserve_test {
         let model_ready_response = client.model_ready(model_ready_request).await.unwrap();
         let model_ready = model_ready_response.get_ref().ready;
         assert!(model_ready, "Registered model should be ready");
+
+        let manager = service.model_manager();
+        manager
+            .add_chat_completions_model(
+                "chat-only",
+                "chat-card",
+                Arc::new(StreamingEngineAdapter::new(make_echo_engine())),
+            )
+            .unwrap();
+        manager.remove_tensor_model("tensor").unwrap();
+        assert!(
+            !client
+                .server_ready(Request::new(ServerReadyRequest {}))
+                .await
+                .unwrap()
+                .into_inner()
+                .ready
+        );
+
+        // Named requests select tensor, while empty-name requests can use the template.
+        manager
+            .add_completions_model("mixed", "completions-card", Arc::new(SplitEngine {}))
+            .unwrap();
+        let (worker_ids, watcher) = tokio::sync::watch::channel(Vec::new());
+        let mut card = ModelDeploymentCard::with_name_only("mixed");
+        card.worker_type = Some(WorkerType::Aggregated);
+        let mut tensor_workers =
+            WorkerSet::new("tensor-workers".into(), "tensor-card".into(), card);
+        tensor_workers.set_tensor_engine(tensor);
+        tensor_workers.set_instance_watcher(watcher);
+        manager.add_worker_set("mixed", "tensor-workers", tensor_workers);
+        assert_eq!(
+            client
+                .server_ready(Request::new(ServerReadyRequest {}))
+                .await
+                .unwrap()
+                .into_inner()
+                .ready,
+            with_template,
+        );
+        if with_template {
+            let response = timeout(
+                Duration::from_secs(5),
+                client.model_infer(ModelInferRequest {
+                    inputs: vec![text_input],
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            validate_infer_response(response, "mixed");
+        }
+
+        worker_ids.send(vec![1]).unwrap();
+        assert!(
+            client
+                .server_ready(Request::new(ServerReadyRequest {}))
+                .await
+                .unwrap()
+                .into_inner()
+                .ready
+        );
     }
 }

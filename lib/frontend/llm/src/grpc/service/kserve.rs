@@ -14,7 +14,7 @@ use dynamo_metrics::request::Metrics;
 
 use anyhow::Result;
 use derive_builder::Builder;
-use dynamo_discovery::ModelManager;
+use dynamo_discovery::{CommittedCatalog, ModelManager, WorkerSet};
 use dynamo_frontend_protocols::tensor::NvCreateTensorRequest;
 use dynamo_model_card::request_template::{RequestTemplate, resolve_request_model};
 use dynamo_model_card::tensor_model::TensorModelConfig;
@@ -512,6 +512,38 @@ fn apply_request_template(
             completion_request.inner.max_tokens = Some(template.max_completion_tokens);
         }
     }
+}
+
+pub(crate) fn has_kserve_ready_model(
+    catalog: &CommittedCatalog,
+    template: Option<&RequestTemplate>,
+) -> bool {
+    if catalog.has_model_matching(|model| {
+        // A named request selects tensor by registration before checking worker readiness.
+        if model.has_tensor_engine() {
+            model.has_ready_worker_set(WorkerSet::has_tensor_engine)
+        } else {
+            model.has_ready_worker_set(WorkerSet::has_completions_engine)
+        }
+    }) {
+        return true;
+    }
+
+    let Some(template) = template else {
+        return false;
+    };
+    // Empty-name requests check tensor registration before applying the template.
+    // The resolved name then goes straight to completions.
+    if catalog
+        .get_model_exact("")
+        .is_some_and(|model| model.has_tensor_engine())
+    {
+        return false;
+    }
+
+    catalog
+        .get_model_exact(resolve_request_model("", Some(template)))
+        .is_some_and(|model| model.has_ready_worker_set(WorkerSet::has_completions_engine))
 }
 
 /// A `ModelInferRequest` resolved to the concrete inference flavor it targets.
@@ -1097,7 +1129,11 @@ impl GrpcInferenceService for KserveTransport {
         // Only report ready when the frontend is admitting traffic and at least
         // one model has a WorkerSet that can actually serve an inference request.
         Ok(Response::new(inference::ServerReadyResponse {
-            ready: self.lifecycle.is_ready() && self.state.manager().has_any_ready_model(),
+            ready: self.lifecycle.is_ready()
+                && has_kserve_ready_model(
+                    &self.state.manager().catalog_snapshot(),
+                    self.request_template.as_ref(),
+                ),
         }))
     }
 
@@ -1186,15 +1222,14 @@ mod readiness_gate_tests {
     use super::inference::grpc_inference_service_server::GrpcInferenceService;
     use super::inference::{ModelReadyRequest, ServerReadyRequest};
     use super::*;
-    use dynamo_discovery::WorkerSet;
     use dynamo_model_card::model_card::ModelDeploymentCard;
     use dynamo_router_protocol::worker_type::WorkerType;
     use tonic::Request;
 
-    /// A WorkerSet with an explicit role/needs, a live worker, and a chat engine
+    /// A WorkerSet with an explicit role/needs, a live worker, and a completions engine
     /// attached. `namespace` is the WorkerSet's own namespace (sets sharing it
     /// form one deployment); the caller passes a distinct DashMap key.
-    fn chat_ws_with_role(
+    fn completions_ws_with_role(
         namespace: &str,
         mdcsum: &str,
         worker_type: WorkerType,
@@ -1207,7 +1242,7 @@ mod readiness_gate_tests {
         let (_tx, rx) = tokio::sync::watch::channel(vec![1u64]);
         let mut ws = WorkerSet::new(namespace.to_string(), mdcsum.to_string(), card);
         ws.set_instance_watcher(rx);
-        ws.set_chat_engine(Arc::new(
+        ws.set_completions_engine(Arc::new(
             dynamo_discovery::engines::StreamingEngineAdapter::new(
                 dynamo_discovery::engines::make_echo_engine(),
             ),
@@ -1236,7 +1271,7 @@ mod readiness_gate_tests {
         core.catalog().add_worker_set(
             "llama",
             "dep1",
-            chat_ws_with_role("dep1", "mdc", WorkerType::Aggregated, vec![]),
+            completions_ws_with_role("dep1", "mdc", WorkerType::Aggregated, vec![]),
         );
         let server_ready = || async {
             transport
@@ -1279,7 +1314,7 @@ mod readiness_gate_tests {
     }
 
     /// KServe `ModelReady` / `ServerReady` must reflect the namespace
-    /// completeness gate: a live decode-only WorkerSet with a chat engine but no
+    /// completeness gate: a live decode-only WorkerSet with a completions engine but no
     /// prefill peer reports NOT ready (even though an engine is attached), and
     /// flips to ready once the prefill peer joins the same namespace. Drives the
     /// real gRPC handlers end to end through `is_model_ready_to_serve`.
@@ -1288,11 +1323,11 @@ mod readiness_gate_tests {
         let svc = KserveService::builder().build().unwrap();
         let mm = svc.model_manager();
 
-        // Incomplete deployment: decode-only (needs a prefill peer), live + chat engine.
+        // Incomplete deployment: decode-only (needs a prefill peer), live + completions engine.
         mm.add_worker_set(
             "llama",
             "dep1",
-            chat_ws_with_role(
+            completions_ws_with_role(
                 "dep1",
                 "mdc-d",
                 WorkerType::Decode,
@@ -1321,7 +1356,7 @@ mod readiness_gate_tests {
         mm.add_worker_set(
             "llama",
             "dep1:prefill",
-            chat_ws_with_role(
+            completions_ws_with_role(
                 "dep1",
                 "mdc-p",
                 WorkerType::Prefill,
@@ -1350,13 +1385,19 @@ mod readiness_gate_tests {
 
 #[cfg(test)]
 mod unary_tensor_metrics_tests {
-    use super::{KserveService, inference};
+    use super::{KserveService, has_kserve_ready_model, inference};
+    use dynamo_discovery::engines::{StreamingEngineAdapter, make_echo_engine};
+    use dynamo_discovery::{ModelManager, WorkerSet};
     use dynamo_frontend_protocols::{
         Annotated,
         tensor::{FlattenTensor, NvCreateTensorRequest, NvCreateTensorResponse, Tensor},
     };
     use dynamo_metrics::request::{Endpoint, ErrorType, RequestType, Status as RequestStatus};
-    use dynamo_model_card::tensor_model::TensorMetadata;
+    use dynamo_model_card::{
+        model_card::ModelDeploymentCard, request_template::RequestTemplate,
+        tensor_model::TensorMetadata,
+    };
+    use dynamo_router_protocol::worker_type::WorkerType;
     use dynamo_runtime::{
         engine::AsyncEngine,
         pipeline::{AsyncEngineContextProvider, ManyOut, ResponseStream, SingleIn},
@@ -1398,6 +1439,43 @@ mod unary_tensor_metrics_tests {
                 context.context(),
             ))
         }
+    }
+
+    #[test]
+    fn kserve_readiness_uses_one_catalog_generation_during_model_handoff() {
+        let manager = ModelManager::new();
+        let completions = Arc::new(StreamingEngineAdapter::new(make_echo_engine()));
+        let template = RequestTemplate {
+            model: "mixed".into(),
+            temperature: 0.0,
+            max_completion_tokens: 32,
+        };
+        manager
+            .add_completions_model("mixed", "completions-card", completions.clone())
+            .unwrap();
+
+        let mut card = ModelDeploymentCard::with_name_only("mixed");
+        card.worker_type = Some(WorkerType::Aggregated);
+        let mut tensor = WorkerSet::new("tensor".into(), "tensor-card".into(), card);
+        let (_worker_ids, watcher) = tokio::sync::watch::channel(Vec::new());
+        tensor.set_instance_watcher(watcher);
+        tensor.set_tensor_engine(Arc::new(TensorEngine(
+            FlattenTensor::Int32(vec![0]),
+            vec![1],
+        )));
+        assert!(manager.add_worker_set("mixed", "tensor", tensor));
+
+        // A probe starts when only the template can reach completions.
+        let before = manager.catalog_snapshot();
+        assert!(!has_kserve_ready_model(&before, None));
+
+        manager
+            .add_completions_model("replacement", "replacement-card", completions)
+            .unwrap();
+        manager.remove_completions_model("mixed").unwrap();
+
+        assert!(has_kserve_ready_model(&before, Some(&template)));
+        assert!(has_kserve_ready_model(&manager.catalog_snapshot(), None));
     }
 
     #[tokio::test]
