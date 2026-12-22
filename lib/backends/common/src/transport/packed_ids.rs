@@ -6,13 +6,13 @@
 //! prost writes a packed repeated integer field one varint byte at a time: each byte is a
 //! separate append to the output buffer, after it has sized the field once per enclosing message.
 //! With a 50k-token prompt that is most of the CPU a sidecar spends sending a request.
-//! `put_packed_ids` writes the same bytes after sizing the ids once.
+//! `PackedIds` writes the same bytes after sizing the ids once.
 
 use bytes::BufMut;
 use prost::encoding::{WireType, encode_key, encode_varint, encoded_len_varint, key_len};
 
 /// A token id as a generated message holds it.
-pub trait PackedId: Copy {
+pub trait PackedId: Copy + Send + Sync + 'static {
     /// The value protobuf writes as a varint.
     fn varint(self) -> u64;
 }
@@ -32,36 +32,50 @@ impl PackedId for i64 {
     }
 }
 
-/// Write `ids` as a packed varint field nested in message fields.
-///
-/// `path` holds the field numbers from the outermost message field to the packed field itself.
-/// The bytes are what prost writes for the same fields: the enclosing messages are always
-/// present, and an empty `ids` leaves the packed field out.
-pub fn put_packed_ids<T: PackedId>(path: &[u32], ids: &[T], dst: &mut impl BufMut) {
-    let (&ids_field, messages) = path.split_last().expect("a path names the packed field");
-    let packed: usize = ids.iter().map(|&id| encoded_len_varint(id.varint())).sum();
-    let ids_len = if ids.is_empty() {
-        0
-    } else {
-        field_len(ids_field, packed)
-    };
-    for (depth, &field) in messages.iter().enumerate() {
-        let content = messages[depth + 1..]
+/// Size the token vector once, before dispatch. Reuse that length for the
+/// protobuf length prefixes when tonic asks the codec to write the request.
+pub struct PackedIds<T> {
+    ids: Vec<T>,
+    packed: usize,
+}
+
+impl<T: PackedId> PackedIds<T> {
+    pub fn new(ids: Vec<T>) -> Self {
+        let packed = ids.iter().map(|&id| encoded_len_varint(id.varint())).sum();
+        Self { ids, packed }
+    }
+
+    pub fn encoded_len(&self, path: &[u32]) -> usize {
+        let (&field, messages) = path.split_last().expect("a path names the packed field");
+        // Prost omits an empty repeated field but retains its enclosing messages.
+        let len = if self.ids.is_empty() {
+            0
+        } else {
+            field_len(field, self.packed)
+        };
+        messages
             .iter()
             .rev()
-            .fold(ids_len, |len, &inner| field_len(inner, len));
-        encode_key(field, WireType::LengthDelimited, dst);
-        encode_varint(content as u64, dst);
+            .fold(len, |size, &field| field_len(field, size))
     }
-    if ids.is_empty() {
-        return;
-    }
-    encode_key(ids_field, WireType::LengthDelimited, dst);
-    encode_varint(packed as u64, dst);
-    let mut block = [0u8; BLOCK_IDS * MAX_VARINT_LEN];
-    for ids in ids.chunks(BLOCK_IDS) {
-        let len = pack_varints(ids, &mut block);
-        dst.put_slice(&block[..len]);
+
+    pub fn write(&self, path: &[u32], dst: &mut impl BufMut) {
+        let (&ids_field, messages) = path.split_last().expect("a path names the packed field");
+        for (depth, &field) in messages.iter().enumerate() {
+            let content = self.encoded_len(&path[depth + 1..]);
+            encode_key(field, WireType::LengthDelimited, dst);
+            encode_varint(content as u64, dst);
+        }
+        if self.ids.is_empty() {
+            return;
+        }
+        encode_key(ids_field, WireType::LengthDelimited, dst);
+        encode_varint(self.packed as u64, dst);
+        let mut block = [0u8; BLOCK_IDS * MAX_VARINT_LEN];
+        for ids in self.ids.chunks(BLOCK_IDS) {
+            let len = pack_varints(ids, &mut block);
+            dst.put_slice(&block[..len]);
+        }
     }
 }
 
@@ -138,7 +152,9 @@ mod tests {
 
     fn put<T: PackedId>(path: &[u32], ids: &[T]) -> Vec<u8> {
         let mut bytes = Vec::new();
-        put_packed_ids(path, ids, &mut bytes);
+        let packed = PackedIds::new(ids.to_vec());
+        packed.write(path, &mut bytes);
+        assert_eq!(packed.encoded_len(path), bytes.len());
         bytes
     }
 
