@@ -944,9 +944,6 @@ async def parse_args(args: list[str]) -> Config:
         )
 
     backend_from_cli = _attention_backend_from_cli(parsed_args)
-    # FPM workers run this model lookup after SGLang normalizes --quantization unquant.
-    if not parsed_args.enable_forward_pass_metrics:
-        _validate_dcp_attention_backend(server_args, backend_from_cli=backend_from_cli)
 
     if dynamo_config.use_sglang_tokenizer:
         warnings.warn(
