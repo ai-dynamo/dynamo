@@ -1379,14 +1379,19 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn stale_commit_cannot_restore_a_previous_worker_on_an_expired_replica() {
+    fn soft_table_with_peer() -> (SessionAffinity, SessionAffinity) {
         let local = SessionAffinity::with_config(
             SessionAffinityConfig::new(TTL).with_mode(SessionAffinityMode::Soft),
         )
         .unwrap();
         let peer = table();
         assert!(local.enable_replication(1, Arc::new(ForwardTo(peer.clone()))));
+        (local, peer)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_commit_cannot_restore_a_previous_worker_on_an_expired_replica() {
+        let (local, peer) = soft_table_with_peer();
         let original = AffinityTarget::new(7, Some(0));
         let replacement = AffinityTarget::new(8, Some(1));
         drop(initialize(&local).commit(original).unwrap());
@@ -1412,6 +1417,30 @@ mod tests {
         assert_eq!(peer.query_target("s", None).unwrap(), None);
         let _lease = local.commit(fresh, replacement).unwrap();
         assert_eq!(peer.query_target("s", None).unwrap(), Some(replacement));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_commit_cannot_refresh_a_binding_that_returned_to_the_same_target() {
+        let (local, peer) = soft_table_with_peer();
+        let original = AffinityTarget::new(7, Some(0));
+        let other = AffinityTarget::new(8, Some(1));
+        drop(initialize(&local).commit(original).unwrap());
+        let stale = local.acquire("s", None).await.unwrap();
+
+        let away = local.acquire("s", None).await.unwrap();
+        drop(local.commit(away, other).unwrap());
+        assert_eq!(peer.query_target("s", None).unwrap(), Some(other));
+        let back = local.acquire("s", None).await.unwrap();
+        let current = local.commit(back, original).unwrap();
+        assert_eq!(peer.query_target("s", None).unwrap(), Some(original));
+
+        // Both leases now match the worker and rank, but only one has the current version.
+        tokio::time::advance(TTL).await;
+        assert_eq!(peer.query_target("s", None).unwrap(), None);
+        drop(local.commit(stale, original).unwrap());
+        assert_eq!(peer.query_target("s", None).unwrap(), None);
+        drop(current);
+        assert_eq!(peer.query_target("s", None).unwrap(), Some(original));
     }
 
     #[tokio::test(start_paused = true)]
