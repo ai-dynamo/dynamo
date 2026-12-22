@@ -2770,7 +2770,7 @@ async def _capture_rendered_reasoning_processors(
 @pytest.mark.parametrize("kwargs", _M3_DISABLED_KWARGS[:2])
 @pytest.mark.parametrize("backend_defers_grammar", [False, True])
 @pytest.mark.parametrize("include_reasoning", [False, True])
-@pytest.mark.parametrize("combined_chunk", [False, True], ids=["characters", "whole"])
+@pytest.mark.parametrize("combined_chunk", [False, True], ids=["tokens", "whole"])
 async def test_m3_json_guidance_matches_response_parsing(
     vllm_processor_module,
     monkeypatch,
@@ -2822,15 +2822,16 @@ async def test_m3_json_guidance_matches_response_parsing(
         )
     answer = '{"a":1}'
     output = "plan</mm:think>" + answer if parses_reasoning else answer
-    pieces = [output] if combined_chunk else list(output)
+    ids = m3_tokenizer.encode(output, add_special_tokens=False)
+    chunks = [ids] if combined_chunk else [[tid] for tid in ids]
     content = reasoning = ""
-    for index, piece in enumerate(pieces):
+    for index, chunk in enumerate(chunks):
         choice = post.process_output(
             SimpleNamespace(
                 index=0,
-                text=piece,
-                token_ids=m3_tokenizer.encode(piece, add_special_tokens=False),
-                finish_reason="stop" if index == len(pieces) - 1 else None,
+                text=m3_tokenizer.decode(chunk),
+                token_ids=chunk,
+                finish_reason="stop" if index == len(chunks) - 1 else None,
                 logprobs=None,
             )
         )
