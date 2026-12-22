@@ -455,11 +455,9 @@ async fn encode_then_generate() {
         MockerServerConfig {
             http_port: language_http
                 .address
-                .rsplit_once(':')
+                .parse::<std::net::SocketAddr>()
                 .unwrap()
-                .1
-                .parse()
-                .unwrap(),
+                .port(),
             ..Default::default()
         },
         fast_engine_args(),
