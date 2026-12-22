@@ -202,20 +202,19 @@ impl MooncakeEventScope {
         // Match the complete prefix, including its separator. The hash must
         // follow immediately, even when a prefix itself contains underscores.
         let (hash, suffix) = key.strip_prefix(&self.prefix)?.split_at_checked(64)?;
-        match self.layout {
-            MooncakeKeyLayout::Hicache if !self.suffixes.contains(suffix) => return None,
+        let valid_suffix = match self.layout {
+            MooncakeKeyLayout::Hicache => self.suffixes.contains(suffix),
             MooncakeKeyLayout::Linker => {
                 // A longer prefix can itself contain a page-sized hex field.
                 // Reject ambiguous keys instead of crediting the wrong page.
-                if (!suffix.is_empty() && !suffix.starts_with('_'))
-                    || suffix
+                (suffix.is_empty() || suffix.starts_with('_'))
+                    && !suffix
                         .split('_')
                         .any(|part| part.len() == 64 && part.bytes().all(|b| b.is_ascii_hexdigit()))
-                {
-                    return None;
-                }
             }
-            _ => {}
+        };
+        if !valid_suffix {
+            return None;
         }
         if !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
             return None;
