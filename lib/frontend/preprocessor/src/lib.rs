@@ -3789,6 +3789,19 @@ impl OpenAIPreprocessor {
         }
 
         let mut preprocessed = builder.build()?;
+        // Only a `response_format` schema: a client's `guided_json` is an engine
+        // extension and stays as written.
+        if (structural_tag::is_kimi_k3_parser(self.tool_call_parser.as_deref())
+            || structural_tag::is_kimi_k3_parser(self.runtime_config.reasoning_parser.as_deref()))
+            && Self::has_structured_response_format(request)
+            && let Some(schema) = preprocessed
+                .sampling_options
+                .guided_decoding
+                .as_mut()
+                .and_then(|guided| guided.json.as_mut())
+        {
+            structural_tag::strip_unique_items(schema);
+        }
         preprocessed.require_reasoning |=
             Self::is_minimax_m3_reasoning_parser(self.runtime_config.reasoning_parser.as_deref())
                 && prompt_injected_reasoning.legacy
@@ -16950,6 +16963,48 @@ mod tests {
                     requested
                 );
             }
+        }
+    }
+
+    /// Kimi Vendor Verifier's `test_json_schema_unique_items_accepted`. Another parser
+    /// sends the schema as the client wrote it.
+    #[tokio::test]
+    async fn kimi_k3_response_format_schema_reaches_the_engine_without_unique_items() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"labels": {
+                "type": "array",
+                "items": {"type": "string", "enum": ["boilerplate", "content", "gamble"]},
+                "uniqueItems": true,
+            }},
+        });
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Return labels as JSON."}],
+            "response_format": {"type": "json_schema", "json_schema": {
+                "name": "labels", "strict": true, "schema": schema}},
+        }))
+        .unwrap();
+        for (parser, kept) in [("kimi_k3", false), ("qwen3", true)] {
+            let mut preprocessor = Arc::try_unwrap(mock_llama_preprocessor()).ok().unwrap();
+            preprocessor.runtime_config.reasoning_parser = Some(parser.into());
+            preprocessor.tool_call_parser = Some(parser.into());
+            let (common, _, _) = preprocessor
+                .preprocess_request(&request, None)
+                .await
+                .unwrap();
+            let sent = common
+                .sampling_options
+                .guided_decoding
+                .and_then(|guided| guided.json)
+                .expect("response_format reaches the engine as guided JSON");
+            let labels = &sent["properties"]["labels"];
+            assert_eq!(
+                labels.get("uniqueItems").is_some(),
+                kept,
+                "{parser}: {sent}"
+            );
+            assert_eq!(labels["items"], schema["properties"]["labels"]["items"]);
         }
     }
 
