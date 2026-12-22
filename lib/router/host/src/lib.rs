@@ -1004,25 +1004,6 @@ impl KvRouter {
         };
         if kv_router_config.wait_for_recovery {
             wait_for_initial_workers().await?;
-            if !has_direct_kv_events
-                && index_inputs.reads_kv_index()
-                && kv_event_source_requirement.should_subscribe()
-                && let Some(membership) = kv_source_membership.as_ref()
-            {
-                let required_workers = if kv_router_config.skip_initial_worker_wait {
-                    0
-                } else {
-                    min_initial_workers
-                };
-                let mut membership_rx = tokio::sync::watch::Receiver::clone(membership);
-                wait_for_membership_runtime_config_sync(
-                    &workers_with_configs,
-                    &mut membership_rx,
-                    required_workers,
-                    &cancellation_token,
-                )
-                .await?;
-            }
         }
         let session_prefix_index = kv_router_config
             .enable_session_prefix_index
@@ -1073,6 +1054,7 @@ impl KvRouter {
                 worker_inputs: index_inputs,
                 kv_event_source_requirement,
                 kv_source_membership,
+                runtime_configs: Some(workers_with_configs.clone()),
                 cancellation_token: cancellation_token.clone(),
                 session_prefix_index: session_prefix_index.clone(),
                 remote_indexer_selectors: plugins::mode_selectors(),
@@ -2265,48 +2247,6 @@ impl Drop for KvRouter {
     fn drop(&mut self) {
         tracing::info!("Dropping KvRouter - cancelling background tasks");
         self.cancellation_token.cancel();
-    }
-}
-
-async fn wait_for_membership_runtime_config_sync(
-    workers_with_configs: &RuntimeConfigWatch,
-    membership: &mut tokio::sync::watch::Receiver<
-        dynamo_state_sync::membership::KvSourceMembershipView,
-    >,
-    min_initial_workers: usize,
-    cancel: &CancellationToken,
-) -> Result<()> {
-    let mut configs = workers_with_configs.clone();
-    loop {
-        let caught_up = {
-            let current_configs = configs.borrow_and_update();
-            let current_membership = membership.borrow_and_update();
-            current_membership.kv_event_publishing_enabled.len() >= min_initial_workers
-                && current_configs.keys().all(|worker_id| {
-                    current_membership
-                        .kv_event_publishing_enabled
-                        .contains_key(worker_id)
-                })
-        };
-        if caught_up {
-            return Ok(());
-        }
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                anyhow::bail!("cancelled while waiting for KV source membership sync");
-            }
-            changed = membership.changed() => {
-                changed.map_err(|_| {
-                    anyhow::anyhow!("KV source membership watch closed during initial worker sync")
-                })?;
-            }
-            changed = configs.changed() => {
-                changed.map_err(|_| {
-                    anyhow::anyhow!("runtime config watch closed during initial worker sync")
-                })?;
-            }
-        }
     }
 }
 
@@ -4624,56 +4564,5 @@ mod tests {
         prefill.override_discovered_instances(vec![PREFILL_WORKER, PREFILL_PEER]);
         let available = prefill.available_instance_ids().unwrap();
         assert!(validate(available.as_ref(), PREFILL_WORKER).is_ok());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn membership_sync_waits_for_lagging_coordinator_and_handles_departures() {
-        use dynamo_state_sync::membership::{KvSourceMembershipView, KvStateEndpointResolution};
-        use std::time::Duration;
-
-        let endpoint = dynamo_runtime::protocols::EndpointId::from("test.worker.generate");
-        let empty_view = || KvSourceMembershipView {
-            serving_endpoint: endpoint.clone(),
-            endpoint_resolution: KvStateEndpointResolution::Resolved(endpoint.clone()),
-            sources: HashMap::new(),
-            kv_event_publishing_enabled: HashMap::new(),
-            kv_event_source_mode: HashMap::new(),
-            recovery_expected: HashMap::new(),
-        };
-
-        let (cfg_tx, cfg_rx) = tokio::sync::watch::channel(HashMap::from([
-            (1_u64, ModelRuntimeConfig::default()),
-            (2_u64, ModelRuntimeConfig::default()),
-        ]));
-        let (mem_tx, mut mem_rx) = tokio::sync::watch::channel(empty_view());
-        let cancel = CancellationToken::new();
-
-        let sync = wait_for_membership_runtime_config_sync(&cfg_rx, &mut mem_rx, 1, &cancel);
-        tokio::pin!(sync);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(200), &mut sync)
-                .await
-                .is_err(),
-            "must wait while membership view lags behind runtime configs"
-        );
-
-        // Worker 1 appears in membership, while worker 2 departs from runtime configs.
-        mem_tx.send_modify(|view| {
-            view.kv_event_publishing_enabled.insert(1, Some(true));
-        });
-        assert!(
-            tokio::time::timeout(Duration::from_millis(200), &mut sync)
-                .await
-                .is_err(),
-            "must wait until worker 2 is either reflected or departs"
-        );
-
-        cfg_tx.send_modify(|configs| {
-            configs.remove(&2);
-        });
-        tokio::time::timeout(Duration::from_millis(200), sync)
-            .await
-            .expect("sync should complete once remaining runtime configs are in membership")
-            .unwrap();
     }
 }

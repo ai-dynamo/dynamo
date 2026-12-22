@@ -209,9 +209,20 @@ impl StartupRecovery {
         self.0.changed.notify_one();
     }
 
+    #[cfg(test)]
     pub(super) async fn wait(
         &self,
+        membership: watch::Receiver<KvSourceMembershipView>,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<()> {
+        self.wait_with_runtime_configs(membership, None, cancel)
+            .await
+    }
+
+    pub(super) async fn wait_with_runtime_configs(
+        &self,
         mut membership: watch::Receiver<KvSourceMembershipView>,
+        mut runtime_configs: Option<crate::runtime_configs::RuntimeConfigWatch>,
         cancel: &CancellationToken,
     ) -> anyhow::Result<()> {
         let deadline = Instant::now() + MAX_WAIT;
@@ -227,6 +238,15 @@ impl StartupRecovery {
                 "cancelled while waiting for initial KV recovery"
             );
             membership.borrow_and_update();
+            let configs_synced = runtime_configs.as_mut().is_none_or(|configs| {
+                let current_configs = configs.borrow_and_update();
+                let current_membership = membership.borrow();
+                current_configs.keys().all(|worker_id| {
+                    current_membership
+                        .kv_event_publishing_enabled
+                        .contains_key(worker_id)
+                })
+            });
             let (expected, completed, enough) = {
                 let mut state = self.0.state.lock();
                 let expected = state.expected.len();
@@ -235,7 +255,7 @@ impl StartupRecovery {
                     .membership
                     .as_ref()
                     .is_some_and(|rx| matches!(rx.has_changed(), Ok(false)));
-                let enough = current && completed == expected;
+                let enough = current && configs_synced && completed == expected;
                 let now = Instant::now();
                 let settled =
                     enough && now.duration_since(*stable_since.get_or_insert(now)) >= SETTLE;
@@ -247,9 +267,13 @@ impl StartupRecovery {
                         !cancel.is_cancelled(),
                         "cancelled while waiting for initial KV recovery"
                     );
-                    if membership.has_changed().map_err(|_| {
+                    let runtime_configs_changed = runtime_configs
+                        .as_ref()
+                        .is_some_and(|rx| matches!(rx.has_changed(), Ok(true)));
+                    if (membership.has_changed().map_err(|_| {
                         anyhow::anyhow!("KV membership watch closed during initial recovery")
-                    })? && now < deadline
+                    })? || runtime_configs_changed)
+                        && now < deadline
                     {
                         stable_since = None;
                         continue;
@@ -275,6 +299,7 @@ impl StartupRecovery {
                 }
                 (expected, completed, enough)
             };
+            let settle_deadline = stable_since.map(|since| since + SETTLE);
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => anyhow::bail!("cancelled while waiting for initial KV recovery"),
@@ -282,9 +307,31 @@ impl StartupRecovery {
                     result.map_err(|_| anyhow::anyhow!("KV membership watch closed during initial recovery"))?;
                     stable_since = None;
                 }
+                result = async {
+                    match runtime_configs.as_mut() {
+                        Some(configs) => configs.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if result.is_err() {
+                        runtime_configs = None;
+                    } else if runtime_configs.as_ref().is_some_and(|configs| {
+                        let current_configs = configs.borrow();
+                        let current_membership = membership.borrow();
+                        !current_configs.keys().all(|worker_id| {
+                            current_membership
+                                .kv_event_publishing_enabled
+                                .contains_key(worker_id)
+                        })
+                    }) {
+                        stable_since = None;
+                    }
+                }
                 _ = changed => { stable_since = None; }
                 _ = tokio::time::sleep_until(deadline) => {},
-                _ = tokio::time::sleep(SETTLE), if enough => {},
+                _ = async {
+                    tokio::time::sleep_until(settle_deadline.unwrap_or(deadline)).await;
+                }, if enough => {},
                 _ = log.tick() => tracing::info!(expected, completed, "Waiting for initial KV recovery attempts"),
             }
         }
@@ -564,5 +611,96 @@ mod tests {
             gate.wait(rx, &cancel).await.unwrap();
             assert!(started.elapsed() < MAX_WAIT);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waits_for_lagging_coordinator_handles_departures_and_mid_wait_arrivals() {
+        use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
+
+        let gate = StartupRecovery::default();
+        let (mem_tx, mem_rx) = watch::channel(view(0));
+        let (cfg_tx, cfg_rx) = watch::channel(HashMap::from([
+            (0_u64, ModelRuntimeConfig::default()),
+            (1_u64, ModelRuntimeConfig::default()),
+        ]));
+        let cancel = CancellationToken::new();
+        reconcile(&gate, &mem_rx);
+
+        let wait = gate.wait_with_runtime_configs(mem_rx.clone(), Some(cfg_rx), &cancel);
+        tokio::pin!(wait);
+
+        // Membership view is empty while runtime_configs already has workers 0 and 1:
+        // the gate must not settle on the lagging empty view.
+        assert!(
+            tokio::time::timeout(SETTLE * 3, &mut wait).await.is_err(),
+            "must not settle while coordinator lags behind runtime configs"
+        );
+
+        // Worker 1 departs before the coordinator publishes both; coordinator publishes worker 0.
+        cfg_tx.send_modify(|configs| {
+            configs.remove(&1);
+        });
+        let mut with_worker_0 = view(1);
+        with_worker_0
+            .kv_event_publishing_enabled
+            .insert(0, Some(true));
+        mem_tx.send_replace(with_worker_0);
+        reconcile(&gate, &mem_rx);
+
+        // Before worker 0 finishes, worker 2 joins runtime_configs while coordinator still lags.
+        cfg_tx.send_modify(|configs| {
+            configs.insert(2, ModelRuntimeConfig::default());
+        });
+        register(&gate, 0, 0).finish();
+        assert!(
+            tokio::time::timeout(SETTLE * 3, &mut wait).await.is_err(),
+            "must not settle before coordinator publishes a worker that arrived during the wait"
+        );
+
+        // Coordinator catches up with worker 2; gate waits for worker 2's attempt and then settles.
+        let endpoint = EndpointId {
+            namespace: "test".into(),
+            component: "worker".into(),
+            name: "generate".into(),
+        };
+        let worker_2 = WorkerWithDpRank::new(2, 0);
+        mem_tx.send_modify(|membership| {
+            membership.kv_event_publishing_enabled.insert(2, Some(true));
+            membership.sources.insert(
+                worker_2,
+                KvSourceStatus::ActiveRecoverable(KvEventSource {
+                    kv_state_endpoint: endpoint.clone(),
+                    worker: worker_2,
+                    publisher_id: 2,
+                    recovery_target: None,
+                }),
+            );
+        });
+        reconcile(&gate, &mem_rx);
+        assert!(tokio::time::timeout(SETTLE * 3, &mut wait).await.is_err());
+
+        register(&gate, 2, 2).finish();
+        tokio::time::timeout(SETTLE * 3, wait)
+            .await
+            .expect("gate should settle once coordinator and recovery catch up")
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn permanently_lagging_coordinator_respects_max_wait_deadline() {
+        use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
+
+        let gate = StartupRecovery::default();
+        let (_mem_tx, mem_rx) = watch::channel(view(0));
+        let (_cfg_tx, cfg_rx) =
+            watch::channel(HashMap::from([(0_u64, ModelRuntimeConfig::default())]));
+        let cancel = CancellationToken::new();
+        reconcile(&gate, &mem_rx);
+
+        let started = Instant::now();
+        gate.wait_with_runtime_configs(mem_rx, Some(cfg_rx), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(started.elapsed(), MAX_WAIT);
     }
 }

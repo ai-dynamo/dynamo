@@ -459,12 +459,18 @@ impl WorkerSet {
         }
     }
 
-    /// Whether this set's assigned prefill target, if any, has finished activating.
+    /// Whether this set's required prefill binding (for disaggregated Decode sets)
+    /// has finished activating.
     ///
     /// While a target is `Pending` (for example during initial KV recovery), requests
     /// through `PrefillRouter::binding_for_request()` fail with 503, so serving readiness
-    /// must wait for activation.
+    /// and pipeline selection must wait for activation.
     pub(crate) fn is_prefill_binding_ready(&self) -> bool {
+        if self.card().effective_worker_type()
+            != dynamo_router_protocol::worker_type::WorkerType::Decode
+        {
+            return true;
+        }
         self.prefill_router.as_ref().is_none_or(|router| {
             router.inspect_target(&|state| !matches!(state, RouterTargetState::Pending))
         })

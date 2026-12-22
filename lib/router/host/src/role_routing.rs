@@ -32,6 +32,11 @@ pub fn serving_set_routing<'a>(
     };
 
     let mut routing = advertised.clone();
+    // Apply any advertised policy file's `router` section now (and drop it from the
+    // parsed cache) so overriding the frontend-local `wait_for_recovery` setting below
+    // survives subsequent `apply_policy_config()` calls when the KV chooser builds.
+    // Unreadable or invalid paths stay unfinalized so the chooser still reports the error.
+    let _ = routing.kv_router_config.finalize_policy_config();
     routing.kv_router_config.router_prefill_policy =
         frontend.kv_router_config.router_prefill_policy.clone();
     routing.kv_router_config.router_decode_policy =
@@ -254,6 +259,33 @@ policy_classes:
         assert_eq!(effective.session_affinity_mode, SessionAffinityMode::Soft);
         assert!(worker.kv_router_config.router_prefill_policy.is_none());
         assert!(worker.kv_router_config.router_decode_policy.is_none());
+    }
+
+    #[test]
+    fn advertised_policy_file_does_not_override_frontend_recovery_wait() {
+        for (frontend_wait, yaml_wait) in [(false, true), (true, false)] {
+            let policy_file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(
+                policy_file.path(),
+                format!(
+                    "router:\n  host_cache_hit_weight: 0.9\n  wait_for_recovery: {yaml_wait}\n"
+                ),
+            )
+            .unwrap();
+
+            let mut frontend = RouterConfig::default();
+            frontend.kv_router_config.wait_for_recovery = frontend_wait;
+
+            let mut worker = RouterConfig::new(RouterMode::KV, KvRouterConfig::default());
+            worker.kv_router_config.router_policy_config =
+                Some(policy_file.path().display().to_string());
+
+            let mut effective = serving_set_routing(Some(&worker), &frontend).into_owned();
+            // Simulate kv_chooser_for_with_policy_and_client() / KvRouter::new() reapplying.
+            effective.kv_router_config.apply_policy_config().unwrap();
+            assert_eq!(effective.kv_router_config.wait_for_recovery, frontend_wait);
+            assert_eq!(effective.kv_router_config.host_cache_hit_weight, 0.9);
+        }
     }
 
     #[test]

@@ -400,6 +400,7 @@ pub(crate) async fn start_subscriber(
     endpoint: Endpoint,
     indexer: &Indexer,
     membership_watch: KvSourceMembershipWatch,
+    runtime_configs: Option<crate::runtime_configs::RuntimeConfigWatch>,
     block_size: u32,
     model: String,
     worker_role: Option<WorkerType>,
@@ -458,7 +459,8 @@ pub(crate) async fn start_subscriber(
     let warmup = startup_recovery.map(|gate| (gate, watch::Receiver::clone(&membership_watch)));
     let wait_for_warmup = async {
         if let Some((gate, membership)) = warmup {
-            gate.wait(membership, &cancel).await?;
+            gate.wait_with_runtime_configs(membership, runtime_configs, &cancel)
+                .await?;
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => anyhow::bail!("cancelled while applying initial recovery"),

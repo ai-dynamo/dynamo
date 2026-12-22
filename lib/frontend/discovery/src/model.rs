@@ -706,10 +706,8 @@ impl Model {
     /// prefill peer, or with a prefill binding still warming, would report
     /// ready while requests were rejected.
     pub fn is_ready_to_serve(&self) -> bool {
-        self.select_worker_set_with(|ws| {
-            (ws.has_any_serving_engine() && ws.is_prefill_binding_ready()).then_some(())
-        })
-        .is_some()
+        self.select_worker_set_with(|ws| ws.has_any_serving_engine().then_some(()))
+            .is_some()
     }
 
     /// Whether this model should be visible in /v1/models.
@@ -1163,7 +1161,10 @@ impl Model {
     {
         if worker_sets.len() == 1 {
             let ws = worker_sets.values().next()?.as_ref();
-            if !self.evaluate_namespace(&[ws]).ready || count_workers(ws) == 0 {
+            if !self.evaluate_namespace(&[ws]).ready
+                || count_workers(ws) == 0
+                || !ws.is_prefill_binding_ready()
+            {
                 return None;
             }
             return extract(ws).map(|value| project(value, ws));
@@ -1194,7 +1195,10 @@ impl Model {
             .iter()
             .filter_map(|&ws| {
                 let count = count_workers(ws);
-                if count == 0 || !ready_namespaces.contains(ws.namespace()) {
+                if count == 0
+                    || !ready_namespaces.contains(ws.namespace())
+                    || !ws.is_prefill_binding_ready()
+                {
                     return None;
                 }
                 extract(ws).map(|val| (val, count, ws))
@@ -2943,6 +2947,107 @@ mod tests {
         assert!(
             model.is_ready_to_serve(),
             "model must report ready once its prefill binding activates"
+        );
+    }
+
+    #[test]
+    fn test_pipeline_selection_skips_deployment_with_pending_prefill_binding() {
+        use dynamo_router_host::prefill_router::PrefillRouterLifecycle;
+        use dynamo_router_host::worker_set_target::{RouterTargetState, WorkerSetTarget};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FakePrefillRouter {
+            active: AtomicBool,
+        }
+
+        impl PrefillRouterLifecycle for FakePrefillRouter {
+            fn set_target(&self, _: Option<WorkerSetTarget>) {}
+
+            fn inspect_target(&self, inspect: &dyn Fn(RouterTargetState<'_>) -> bool) -> bool {
+                if self.active.load(Ordering::Acquire) {
+                    inspect(RouterTargetState::Active(None))
+                } else {
+                    inspect(RouterTargetState::Pending)
+                }
+            }
+
+            fn available_worker_ids_for(
+                &self,
+                _: &str,
+                _: &dynamo_runtime::protocols::EndpointId,
+            ) -> Option<std::collections::HashSet<u64>> {
+                None
+            }
+        }
+
+        let model = Model::new("llama".to_string());
+
+        let make_completions_engine = || {
+            Arc::new(crate::engines::StreamingEngineAdapter::new(
+                crate::engines::make_echo_engine(),
+            ))
+        };
+
+        // Ready deployment (weight 1) with an identifiable parsing option.
+        let mut ready_card = ModelDeploymentCard::default();
+        ready_card.worker_type = Some(WorkerType::Aggregated);
+        ready_card.runtime_config.tool_call_parser = Some("ready-parser".to_string());
+        let (_tx_r, rx_r) = watch::channel(vec![1_u64]);
+        let mut ready_ws = WorkerSet::new("ready".to_string(), "mdc-r".to_string(), ready_card);
+        ready_ws.chat_engine = Some(make_test_chat_engine());
+        ready_ws.completions_engine = Some(make_completions_engine());
+        ready_ws.set_instance_watcher(rx_r);
+        model.add_worker_set("ready".to_string(), Arc::new(ready_ws));
+
+        // Warming disaggregated deployment (weight 10) whose prefill binding is still pending.
+        let (warming_prefill, _tx_p) = ws_with_type(
+            "warming",
+            "mdc-wp",
+            WorkerType::Prefill,
+            vec![vec![WorkerType::Decode]],
+            vec![10],
+        );
+        let prefill_router = Arc::new(FakePrefillRouter {
+            active: AtomicBool::new(false),
+        });
+        let mut warming_decode_card = ModelDeploymentCard::default();
+        warming_decode_card.worker_type = Some(WorkerType::Decode);
+        warming_decode_card.needs = vec![vec![WorkerType::Prefill]];
+        warming_decode_card.runtime_config.tool_call_parser = Some("warming-parser".to_string());
+        let (_tx_wd, rx_wd) = watch::channel((100..110).collect());
+        let mut warming_decode = WorkerSet::new(
+            "warming".to_string(),
+            "mdc-wd".to_string(),
+            warming_decode_card,
+        );
+        warming_decode.chat_engine = Some(make_test_chat_engine());
+        warming_decode.completions_engine = Some(make_completions_engine());
+        warming_decode.set_instance_watcher(rx_wd);
+        warming_decode.prefill_router = Some(prefill_router.clone());
+        model.add_worker_set("warming:prefill".to_string(), warming_prefill);
+        model.add_worker_set("warming".to_string(), Arc::new(warming_decode));
+
+        assert!(model.is_ready_to_serve());
+        for _ in 0..50 {
+            let (_, completions_parsing) = model.get_completions_engine_with_parsing().unwrap();
+            assert_eq!(
+                completions_parsing.tool_call_parser.as_deref(),
+                Some("ready-parser")
+            );
+            let (_, chat_parsing) = model.get_chat_engine_with_parsing().unwrap();
+            assert_eq!(
+                chat_parsing.tool_call_parser.as_deref(),
+                Some("ready-parser")
+            );
+        }
+
+        // Once the warming deployment activates, it joins weighted selection.
+        prefill_router.active.store(true, Ordering::Release);
+        model.remove_worker_set("ready");
+        let (_, completions_parsing) = model.get_completions_engine_with_parsing().unwrap();
+        assert_eq!(
+            completions_parsing.tool_call_parser.as_deref(),
+            Some("warming-parser")
         );
     }
 

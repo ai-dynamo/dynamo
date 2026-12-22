@@ -36,6 +36,7 @@ pub struct RuntimeIngressArgs<'a> {
     pub worker_inputs: WorkerInputs,
     pub kv_event_source_requirement: KvEventSourceRequirement,
     pub kv_source_membership: Option<KvSourceMembershipWatch>,
+    pub runtime_configs: Option<crate::runtime_configs::RuntimeConfigWatch>,
     pub cancellation_token: CancellationToken,
     pub session_prefix_index: Option<Arc<SessionPrefixIndexer>>,
     /// Router-mode selectors for the remote indexer's request-plane routers.
@@ -60,6 +61,7 @@ impl RuntimeIngress {
             worker_inputs,
             kv_event_source_requirement,
             kv_source_membership,
+            runtime_configs,
             cancellation_token,
             session_prefix_index,
             remote_indexer_selectors,
@@ -92,6 +94,7 @@ impl RuntimeIngress {
                     endpoint.clone(),
                     &indexer,
                     membership_watch,
+                    runtime_configs,
                     block_size,
                     model_name.unwrap_or("unknown").to_string(),
                     worker_role,
