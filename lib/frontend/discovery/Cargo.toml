@@ -46,6 +46,7 @@ dynamo-protocols = { workspace = true }
 dynamo-tokenizers = { workspace = true }
 futures = { workspace = true }
 libc = { workspace = true }
+lru = { workspace = true }
 parking_lot = { workspace = true }
 prometheus = { workspace = true }
 rand = { workspace = true }
