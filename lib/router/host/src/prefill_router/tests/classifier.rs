@@ -6,7 +6,8 @@ use crate::prefill_router::provider::TestEndpointProvider;
 use crate::{KvRouter, LlmDispatch};
 use dynamo_frontend_protocols::request_state::migration::MigrationState;
 use dynamo_kv_router::plugins::request_classifier::{
-    ClassifyEvent, ClassifyRequest, RequestClassifier, RequestClassifierError,
+    ClassifyEvent, ClassifyRequest, RequestClassifier, RequestClassifierError, RequestInputs,
+    RequestProgress,
 };
 use dynamo_kv_router::plugins::worker_selection::WorkerCandidates;
 use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
@@ -593,7 +594,40 @@ async fn next_event(rx: &mut mpsc::UnboundedReceiver<ObservedEvent>) -> Observed
 
 #[tokio::test]
 async fn prefill_classifier_lifecycle_completes_on_decode_eof_not_prefill_eof() {
+    use dynamo_kv_router::plugins::request_classifier::{RequestInputs, RequestProgress};
+
+    struct TokenInputRecorder {
+        inner: RecordingClassifier,
+        progress: Arc<Mutex<Option<RequestProgress>>>,
+    }
+
+    #[async_trait]
+    impl RequestClassifier for TokenInputRecorder {
+        fn required_request_inputs(&self) -> RequestInputs {
+            RequestInputs::PROMPT_TOKENS | RequestInputs::OUTPUT_TOKENS
+        }
+
+        fn classify(
+            &mut self,
+            request: ClassifyRequest,
+            workers: WorkerCandidates<'_>,
+        ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
+            assert_eq!(
+                request.progress().prompt_tokens(),
+                Some(&[1, 2, 3, 4][..]),
+                "prompt token IDs must be available before prefill classification"
+            );
+            *self.progress.lock() = Some(request.progress().clone());
+            self.inner.classify(request, workers)
+        }
+
+        async fn on_event(&mut self, event: ClassifyEvent) {
+            self.inner.on_event(event).await;
+        }
+    }
+
     let (tx, mut rx) = mpsc::unbounded_channel();
+    let retained_progress = Arc::new(Mutex::new(None));
     let decode_release = Arc::new(Notify::new());
     let prefill_dispatch = ScriptedDispatch::new(vec![prefill_handoff_response()]);
     let decode_dispatch = ScriptedDispatch::new(vec![decode_gated_response(
@@ -604,10 +638,13 @@ async fn prefill_classifier_lifecycle_completes_on_decode_eof_not_prefill_eof() 
     let fixture = DisaggFixture::new(
         "test-prefill-cls-eof",
         RouterMode::KV,
-        Box::new(RecordingClassifier {
-            events: tx,
-            backend_priority: Some(7),
-            reject_with: None,
+        Box::new(TokenInputRecorder {
+            inner: RecordingClassifier {
+                events: tx,
+                backend_priority: Some(7),
+                reject_with: None,
+            },
+            progress: Arc::clone(&retained_progress),
         }),
         prefill_dispatch.clone(),
         decode_dispatch.clone(),
@@ -685,6 +722,12 @@ async fn prefill_classifier_lifecycle_completes_on_decode_eof_not_prefill_eof() 
             context_tokens: Some(7),
         }
     );
+    let progress = retained_progress
+        .lock()
+        .clone()
+        .expect("classifier must have retained RequestProgress");
+    assert_eq!(progress.prompt_tokens(), Some(&[1, 2, 3, 4][..]));
+    assert_eq!(progress.output_tokens(), vec![10, 11, 12]);
 }
 
 #[tokio::test]
@@ -1018,6 +1061,136 @@ async fn prefill_failure_aborts_classifier_lifecycle_without_migration() {
             has_error: true,
         }
     );
+}
+
+/// Opts in to prompt and output tokens, as Duru does, and keeps the request's progress.
+struct TokenInputProbe {
+    events: mpsc::UnboundedSender<ObservedEvent>,
+    progress: Arc<Mutex<Option<RequestProgress>>>,
+}
+
+#[async_trait]
+impl RequestClassifier for TokenInputProbe {
+    fn required_request_inputs(&self) -> RequestInputs {
+        RequestInputs::PROMPT_TOKENS | RequestInputs::OUTPUT_TOKENS
+    }
+
+    fn classify(
+        &mut self,
+        request: ClassifyRequest,
+        _workers: WorkerCandidates<'_>,
+    ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
+        *self.progress.lock() = Some(request.progress().clone());
+        Ok(request)
+    }
+
+    async fn on_event(&mut self, event: ClassifyEvent) {
+        if let ClassifyEvent::Completed {
+            request_id,
+            worker,
+            context_tokens,
+        } = event
+        {
+            let _ = self.events.send(ObservedEvent::Completed {
+                request_id,
+                worker,
+                context_tokens,
+            });
+        }
+    }
+}
+
+async fn token_input_fixture(
+    namespace: &str,
+    decode_dispatch: Arc<ScriptedDispatch>,
+    prefill_responses: usize,
+) -> (
+    DisaggFixture,
+    mpsc::UnboundedReceiver<ObservedEvent>,
+    Arc<Mutex<Option<RequestProgress>>>,
+) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let progress = Arc::new(Mutex::new(None));
+    let fixture = DisaggFixture::new(
+        namespace,
+        RouterMode::KV,
+        Box::new(TokenInputProbe {
+            events: tx,
+            progress: Arc::clone(&progress),
+        }),
+        ScriptedDispatch::new(
+            (0..prefill_responses)
+                .map(|_| prefill_handoff_response())
+                .collect(),
+        ),
+        decode_dispatch,
+    )
+    .await;
+    (fixture, rx, progress)
+}
+
+#[tokio::test]
+async fn disaggregated_request_reports_prompt_and_output_tokens() {
+    // A classifier that charges work from streamed output must see a disaggregated reply.
+    let decode_dispatch = ScriptedDispatch::new(vec![decode_stream_response(vec![
+        Annotated::from_data(LLMEngineOutput {
+            token_ids: vec![10, 11, 12],
+            ..Default::default()
+        }),
+        Annotated::from_data(LLMEngineOutput {
+            token_ids: vec![13, 14],
+            finish_reason: Some(FinishReason::Stop),
+            ..Default::default()
+        }),
+    ])]);
+    let (fixture, mut rx, progress) =
+        token_input_fixture("test-prefill-cls-token-inputs", decode_dispatch, 1).await;
+
+    let stream = fixture
+        .run("req-tokens", test_request(vec![1, 2, 3, 4]))
+        .await
+        .unwrap();
+    assert_eq!(stream.collect::<Vec<_>>().await.len(), 2);
+    assert!(matches!(
+        next_event(&mut rx).await,
+        ObservedEvent::Completed { request_id, .. } if request_id == "req-tokens"
+    ));
+    let progress = progress.lock().clone().expect("the request was classified");
+    assert_eq!(progress.prompt_tokens(), Some(&[1, 2, 3, 4][..]));
+    assert_eq!(progress.output_tokens(), vec![10, 11, 12, 13, 14]);
+    assert_eq!(progress.output_token_count(), 5);
+}
+
+#[tokio::test]
+async fn disaggregated_retry_reconciles_output_against_the_replayed_prompt() {
+    let migratable_err = DynamoError::builder()
+        .error_type(ErrorType::Disconnected)
+        .message("decode worker disconnected")
+        .build();
+    let decode_dispatch = ScriptedDispatch::new(vec![
+        error_response(migratable_err),
+        decode_immediate_response(vec![21]),
+    ]);
+    let (fixture, mut rx, progress) =
+        token_input_fixture("test-prefill-cls-token-retry", decode_dispatch, 2).await;
+
+    let migration_state = MigrationState::default();
+    let mut attempt1 = test_request(vec![1, 2, 3]);
+    attempt1.migration_state = Some(migration_state.clone());
+    assert!(fixture.run("req-token-retry", attempt1).await.is_err());
+
+    // The retry replays the one token the client already has, then decodes one more.
+    let mut attempt2 = test_request(vec![1, 2, 3, 20]);
+    attempt2.migration_state = Some(migration_state);
+    let stream = fixture.run("req-token-retry", attempt2).await.unwrap();
+    assert_eq!(stream.collect::<Vec<_>>().await.len(), 1);
+    assert!(matches!(
+        next_event(&mut rx).await,
+        ObservedEvent::Completed { request_id, .. } if request_id == "req-token-retry"
+    ));
+    let progress = progress.lock().clone().expect("the request was classified");
+    assert_eq!(progress.prompt_tokens(), Some(&[1, 2, 3][..]));
+    assert_eq!(progress.output_tokens(), vec![20, 21]);
 }
 
 #[tokio::test]

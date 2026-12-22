@@ -775,7 +775,7 @@ where
             if let Some(link) = self.last_worker_link.as_ref() {
                 self.request.migration_link = Some(link.clone());
             }
-            // The final attempt takes the media instead of copying it. Inline media can be
+            // Attempts share the retained media. The final one takes it: inline media can be
             // megabytes per request, and nothing replays it once no attempt remains.
             let final_media = self.take_media_if_final();
             let mut attempt_request =
@@ -1068,7 +1068,7 @@ where
     /// state, like the prompt. Hand it to the caller so a multi-megabyte inline video is not
     /// pinned for the rest of the response stream. Frontend-decoded media stays: its
     /// descriptors own registered memory, and this change does not alter that lifetime.
-    fn take_media_if_final(&mut self) -> Option<MultimodalDataMap> {
+    fn take_media_if_final(&mut self) -> Option<Arc<MultimodalDataMap>> {
         if self.attempts.has_remaining() {
             return None;
         }
@@ -1463,6 +1463,32 @@ mod tests {
              missing from addressed_router.rs: {missing_from_router:?}; \
              missing from migration.rs: {missing_from_here:?}"
         );
+    }
+
+    // A worker's size rejection fails identically on every worker, so neither its
+    // ACK form nor its pre-stream form, after the prologue's wire round trip, may
+    // resend the unchanged request.
+    #[test]
+    fn worker_size_rejection_is_not_migratable() {
+        use dynamo_runtime::pipeline::network::egress::addressed_router::pre_stream_failure_error;
+        use dynamo_runtime::pipeline::network::egress::tcp_client::max_message_size_error;
+        use dynamo_runtime::pipeline::network::{ResponseStreamPrologue, StreamPrologueError};
+
+        let rejection = max_message_size_error(std::io::Error::other("7315 bytes"));
+        assert!(!is_migratable(&rejection));
+
+        let prologue = ResponseStreamPrologue {
+            error: Some(rejection.to_string()),
+            typed_error: Some(rejection),
+        };
+        let delivered: ResponseStreamPrologue =
+            serde_json::from_slice(&serde_json::to_vec(&prologue).unwrap()).unwrap();
+        let err = pre_stream_failure_error(StreamPrologueError::new(
+            "Generate Error",
+            delivered.typed_error.unwrap(),
+        ));
+        assert_eq!(err.class(), ErrorType::PayloadTooLarge, "{err}");
+        assert!(!is_migratable(&err), "{err}");
     }
 
     #[test]
@@ -2457,7 +2483,7 @@ mod tests {
 
     struct MediaRecordingEngine {
         inner: MockEngine,
-        seen: Arc<std::sync::Mutex<Vec<Option<MultimodalDataMap>>>>,
+        seen: Arc<std::sync::Mutex<Vec<Option<Arc<MultimodalDataMap>>>>>,
     }
 
     #[async_trait]
@@ -2484,7 +2510,7 @@ mod tests {
         )])
     }
 
-    fn assert_inline_video(media: &Option<MultimodalDataMap>, what: &str) {
+    fn assert_inline_video(media: &Option<Arc<MultimodalDataMap>>, what: &str) {
         let items = media
             .as_ref()
             .and_then(|media| media.get("video_url"))
@@ -2501,11 +2527,11 @@ mod tests {
         media: MultimodalDataMap,
     ) -> (
         RetryManager<BackendOutput>,
-        Arc<std::sync::Mutex<Vec<Option<MultimodalDataMap>>>>,
+        Arc<std::sync::Mutex<Vec<Option<Arc<MultimodalDataMap>>>>>,
     ) {
         let context_id = uuid::Uuid::new_v4().to_string();
         let mut request = create_mock_request(10);
-        request.multi_modal_data = Some(media);
+        request.multi_modal_data = Some(Arc::new(media));
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let next_generate: ServerStreamingEngine<PreprocessedRequest, Annotated<BackendOutput>> =
             Arc::new(MediaRecordingEngine {
@@ -2562,6 +2588,12 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1);
         assert_inline_video(&seen[0], "the first attempt");
+        // The attempt shares the retained media; a second copy would double a queued
+        // request's footprint.
+        assert!(Arc::ptr_eq(
+            retry_manager.request.multi_modal_data.as_ref().unwrap(),
+            seen[0].as_ref().unwrap(),
+        ));
     }
 
     #[tokio::test]
@@ -2604,7 +2636,7 @@ mod tests {
             vec![MultimodalData::Decoded(descriptor)],
         )]);
         let (retry_manager, seen) = build_with_media(MockBehavior::Success, 0, media).await;
-        let is_decoded = |media: &Option<MultimodalDataMap>| {
+        let is_decoded = |media: &Option<Arc<MultimodalDataMap>>| {
             media
                 .as_ref()
                 .and_then(|media| media.get("image_url"))
@@ -2972,16 +3004,37 @@ mod tests {
             expanded_prompt_len: 6,
             block_mm_infos: vec![None, None],
         });
-        assert_eq!(request.logical_routing_len(), 6);
+        assert_eq!(
+            request
+                .mm_routing_info
+                .as_ref()
+                .unwrap()
+                .expanded_prompt_len,
+            6
+        );
         for token in [7, 8, 9] {
             Arc::make_mut(&mut request.token_ids).push(token);
             let attempt = replay_request(&request, Some(prompt_len));
-            assert_eq!(attempt.logical_routing_len(), token as usize);
+            assert_eq!(
+                attempt
+                    .mm_routing_info
+                    .as_ref()
+                    .unwrap()
+                    .expanded_prompt_len,
+                token as usize
+            );
             let (tokens, infos) = attempt.block_mm_routing_info();
             assert_eq!(tokens, (1..=token).collect::<Vec<_>>());
             assert_eq!(infos.unwrap().len(), 2);
         }
-        assert_eq!(request.logical_routing_len(), 6);
+        assert_eq!(
+            request
+                .mm_routing_info
+                .as_ref()
+                .unwrap()
+                .expanded_prompt_len,
+            6
+        );
     }
 
     /// Test case 3: Ongoing request migration

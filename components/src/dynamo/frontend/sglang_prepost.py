@@ -397,7 +397,7 @@ def create_parsers(
     )
     if reasoning_parser_name and (not guided_decoding_active or force_reasoning):
         reasoning_parser_name = _normalize_sglang_parser_name(reasoning_parser_name)
-        native_request_kwargs = {}
+        reasoning_kwargs: dict[str, Any] = {}
         if reasoning_parser_name == "glm45":
             template_kwargs = dict(
                 request.get("chat_template_kwargs")
@@ -411,16 +411,22 @@ def create_parsers(
                 )
             ):
                 template_kwargs.pop("force_nonempty_content")
-            native_request_kwargs["request"] = ChatCompletionRequest(
+            reasoning_kwargs["request"] = ChatCompletionRequest(
                 model="",
                 messages=[],
                 chat_template_kwargs=template_kwargs,
+            )
+        if _callable_accepts_kwarg(ReasoningParser, "tool_call_parser_active"):
+            # Only the Muse tool detector unwraps the channel framing Muse keeps.
+            reasoning_kwargs["tool_call_parser_active"] = (
+                isinstance(tool_call_parser, FunctionCallParser)
+                and tool_call_parser_name == "muse"
             )
         reasoning_parser = ReasoningParser(
             model_type=reasoning_parser_name,
             stream_reasoning=True,
             force_reasoning=force_reasoning,
-            **native_request_kwargs,
+            **reasoning_kwargs,
             **_parser_tokenizer_kwargs(ReasoningParser, tokenizer),
         )
 

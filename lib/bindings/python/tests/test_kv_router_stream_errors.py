@@ -46,6 +46,15 @@ async def _generate_chained_error(_request, _context=None):
     yield
 
 
+async def _generate_implicit_chained_error(_request, _context=None):
+    # Raised inside `except` without `from`, so the chain is only `__context__`.
+    try:
+        raise RuntimeError("intentional KV-router failure")
+    except RuntimeError:
+        raise _EmptyEngineError()
+    yield
+
+
 @dataclass
 class _Worker:
     """One endpoint served on its own runtime."""
@@ -145,13 +154,17 @@ async def worker_pair(router_runtime):
 @pytest.mark.timeout(30)
 @pytest.mark.parametrize("response_buffer_size", [0, 100])
 @pytest.mark.parametrize(
-    "error_router_endpoint",
-    [_generate_error, _generate_chained_error],
-    ids=["message", "chained_cause"],
-    indirect=True,
+    ("error_router_endpoint", "intermediate_type"),
+    [
+        (_generate_error, None),
+        (_generate_chained_error, "ValueError"),
+        (_generate_implicit_chained_error, None),
+    ],
+    ids=["message", "chained_cause", "implicit_cause"],
+    indirect=["error_router_endpoint"],
 )
 async def test_kv_router_propagates_stream_errors(
-    error_router_endpoint, response_buffer_size, monkeypatch
+    error_router_endpoint, intermediate_type, response_buffer_size, monkeypatch
 ):
     # Wait for the router's worker watcher to observe the registered endpoint before
     # issuing the request. The fixture's endpoint client has a separate watcher.
@@ -167,6 +180,9 @@ async def test_kv_router_propagates_stream_errors(
     assert _PROMPT not in str(excinfo.value)
     # The innermost cause's text is capped.
     assert "x" * 1000 not in str(excinfo.value)
+    if intermediate_type is not None:
+        # An intermediate cause gives its type name instead of its text.
+        assert intermediate_type in str(excinfo.value)
 
 
 @pytest.mark.asyncio
