@@ -61,11 +61,8 @@ def _resolve_server_args(config: Config, *, gms_loader_pending: bool = False) ->
     from the model URI.
     """
     server_args = config.server_args
-    # Without GMS, snapshot enables the memory saver just before it builds the
-    # engine, so resolving here would size the KV cache without it. Check DCP
-    # on the CLI values instead, before the engine can crash on it. With GMS V0
-    # the memory saver is already on and the GMS loader must follow URI
-    # inference, so resolve as usual.
+    # Snapshot without GMS enables the memory saver only at engine build, so
+    # resolving now would mis-size the KV cache; check DCP on CLI values.
     if (
         is_snapshot_enabled()
         and not server_args.enable_forward_pass_metrics

@@ -148,9 +148,8 @@ def main(argv=None) -> int:
     loader_cls = setup_gms(server_args)
     load_plugins()
     server_args.resolve_once()
-    # Declare the loader after resolution, which may infer one from the model
-    # URI (runai_streamer for object storage), and before the engine publishes
-    # the config.
+    # Declare after resolution, which may infer a loader from the model URI
+    # (runai_streamer for object storage), and before the engine publishes it.
     declare(server_args, "gms.smoke.loader", load_format=loader_cls)
 
     # With the default RW_OR_RO lock the server itself decides: the first
