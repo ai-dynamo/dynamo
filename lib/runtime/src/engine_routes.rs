@@ -64,14 +64,31 @@ impl EngineRouteRegistry {
     }
 
     pub fn register(&self, route: &str, callback: EngineRouteCallback) {
-        if self
-            .routes
-            .write()
+        if let Err(error) = self.try_register(route, callback) {
+            tracing::warn!(route, %error, "Engine route registration rejected");
+        }
+    }
+
+    /// Register a legacy callback, preserving reserved bearer-protected paths.
+    pub fn try_register(&self, route: &str, callback: EngineRouteCallback) -> anyhow::Result<()> {
+        let mut routes = self.routes.write();
+        anyhow::ensure!(
+            !routes.iter().any(|(name, handler)| {
+                matches!(handler, Handler::Http(handler) if handler.bearer_token.is_some())
+                    && (name == route
+                        || route
+                            .strip_prefix(name.as_str())
+                            .is_some_and(|suffix| suffix.starts_with('/')))
+            }),
+            "engine route overlaps a bearer-protected route; unregister the protected route first"
+        );
+        if routes
             .insert(route.to_owned(), Handler::Legacy(callback))
             .is_some()
         {
             tracing::warn!(route, "Overwriting already-registered engine route");
         }
+        Ok(())
     }
 
     pub fn get(&self, route: &str) -> Option<EngineRouteCallback> {
@@ -488,6 +505,11 @@ mod tests {
             )
             .unwrap();
 
+        let legacy: EngineRouteCallback = Arc::new(|body| Box::pin(async move { Ok(body) }));
+        for path in ["control/weights_checker", "control/weights_checker/child"] {
+            assert!(registry.try_register(path, legacy.clone()).is_err());
+        }
+
         for (authorization, expected) in [
             (None, StatusCode::UNAUTHORIZED),
             (Some("Bearer wrong"), StatusCode::UNAUTHORIZED),
@@ -510,6 +532,12 @@ mod tests {
             .await;
             assert_eq!(response.status(), expected);
         }
+
+        registry.unregister_http("control/weights_checker");
+        registry
+            .try_register("control/weights_checker", legacy)
+            .unwrap();
+        assert!(registry.get("control/weights_checker").is_some());
     }
 
     #[tokio::test]

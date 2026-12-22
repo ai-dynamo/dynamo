@@ -47,7 +47,6 @@ from dynamo.sglang.capacity import kv_event_block_size
 from dynamo.sglang.drain import DrainConflict, WorkerDrain
 from dynamo.sglang.engine_generate import native_generate_payload
 from dynamo.sglang.engine_routes import (
-    WEIGHTS_CHECKER_ROUTE,
     register_weights_checker_route,
     resolve_configured_engine_routes,
 )
@@ -1004,17 +1003,12 @@ class BaseWorkerHandler(
             ],
         )
 
-        checksum_enabled = register_weights_checker_route(
-            runtime, self.engine.tokenizer_manager, CheckWeightsReqInput
+        register_weights_checker_route(
+            runtime,
+            self.engine.tokenizer_manager,
+            CheckWeightsReqInput,
+            configured_paths=configured_paths,
         )
-        if checksum_enabled and WEIGHTS_CHECKER_ROUTE in configured_paths:
-            runtime.unregister_engine_http_handler(WEIGHTS_CHECKER_ROUTE)
-            raise ValueError(
-                f"Configured SGLang engine route /engine/{WEIGHTS_CHECKER_ROUTE} "
-                "collides with the authenticated checksum route. Remove the alias "
-                "to use the built-in route, or unset DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN "
-                "to keep the alias."
-            )
 
         register_model_taint_route(runtime, self.generate_endpoint)
         for path, handler in built_in_routes.items():

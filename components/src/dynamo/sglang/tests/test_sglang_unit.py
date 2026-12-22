@@ -612,11 +612,11 @@ def test_engine_generate_capability_registration_gate(
     [
         (None, "system-listener", False),
         ("operator-token", None, False),
-        ("operator-token\n", "system-listener", False),
+        ("operator-token\n", "system-listener", True),
         ("operator-token", "system-listener", True),
     ],
 )
-def test_configured_checksum_alias_only_conflicts_with_enabled_builtin(
+def test_configured_checksum_alias_conflicts_with_builtin_opt_in(
     monkeypatch, token, listener, conflict
 ):
     monkeypatch.delenv("DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN", raising=False)
@@ -648,9 +648,7 @@ def test_configured_checksum_alias_only_conflicts_with_enabled_builtin(
             ValueError, match="collides with the authenticated checksum"
         ):
             handler.register_engine_routes(runtime)
-        runtime.unregister_engine_http_handler.assert_called_once_with(
-            "control/weights_checker"
-        )
+        runtime.register_engine_http_handler.assert_not_called()
         runtime.register_engine_route.assert_not_called()
     else:
         handler.register_engine_routes(runtime)

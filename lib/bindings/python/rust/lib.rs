@@ -1882,7 +1882,8 @@ impl DistributedRuntime {
 
         self.inner
             .engine_routes()
-            .register(&route_name, rust_callback);
+            .try_register(&route_name, rust_callback)
+            .map_err(to_pyerr)?;
         tracing::debug!("Registered engine route: /engine/{}", route_name);
         Ok(())
     }

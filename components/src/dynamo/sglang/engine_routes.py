@@ -14,7 +14,7 @@ import os
 import re
 import threading
 import types
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
 from functools import partial
 from typing import (
@@ -38,11 +38,22 @@ logger = logging.getLogger(__name__)
 
 
 def register_weights_checker_route(
-    runtime: Any, manager: Any, request_type: type
+    runtime: Any,
+    manager: Any,
+    request_type: type,
+    *,
+    configured_paths: Collection[str] = (),
 ) -> bool:
     token = os.environ.get(_WEIGHT_CHECKSUM_TOKEN_ENV)
     if not token or runtime.system_status_server_url() is None:
         return False
+    if WEIGHTS_CHECKER_ROUTE in configured_paths:
+        raise ValueError(
+            f"Configured SGLang engine route /engine/{WEIGHTS_CHECKER_ROUTE} "
+            "collides with the authenticated checksum route. Remove the alias "
+            f"to use the built-in route, or unset {_WEIGHT_CHECKSUM_TOKEN_ENV} "
+            "to keep the alias."
+        )
     # Non-leader nodes and tokenizer routers may not own a checker.
     if not callable(getattr(manager, "check_weights", None)):
         return False

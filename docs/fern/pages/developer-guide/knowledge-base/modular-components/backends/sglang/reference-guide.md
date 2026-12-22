@@ -174,9 +174,13 @@ The `/engine/control/weights_checker` route is available on Python SGLang text a
 
 Set `DYN_SYSTEM_PORT=8081` and configure `DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN` from a secret when starting the worker. The token enables only the checksum route. An unset, empty, or malformed token leaves the built-in route disabled. Health probes and metrics remain available when the system listener is enabled.
 
-If you already configure `--engine-route control/weights_checker=check_weights:tm`, remove that alias before enabling the built-in route. Update your client to send the bearer token and read the named response fields. Leave the token unset to keep the legacy alias and its existing response format.
+If you already configure `--engine-route control/weights_checker=check_weights:tm`, remove that alias before enabling the built-in route. Update your client to send the bearer token and read the named response fields. Leave the token unset to keep the legacy alias and its existing response format. With the system listener enabled, setting both the alias and a nonempty token prevents the worker from starting, even if the token is malformed.
 
-Send a POST request to each worker's system port after loading weights and before serving traffic. Keep weights resident and avoid concurrent updates. To compare a local checkpoint load with a ModelExpress load, set `WEIGHT_CHECKSUM_TOKEN` in your shell to the worker token and run:
+For Kubernetes workers, [forward each Pod's system port to localhost](../verify-a-worker.mdx) and
+use the local address for the check. For direct remote calls, use an HTTPS endpoint that protects
+the bearer token in transit, such as a trusted TLS proxy for the worker system listener.
+
+Send a POST request to each worker after loading weights and before serving traffic. Keep weights resident and avoid concurrent updates. To compare a local checkpoint load with a ModelExpress load, set `WEIGHT_CHECKSUM_TOKEN` in your shell to the worker token and run:
 
 ```bash
 WORKER_URL=http://localhost:8081
