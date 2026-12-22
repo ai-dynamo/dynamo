@@ -21,7 +21,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
 use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint};
@@ -259,6 +259,10 @@ pub(crate) fn validate_consumer(
 /// Fixed client text for a media URL the policy refuses; the policy's own
 /// text, which can name the host, stays in the diagnostic.
 const MEDIA_POLICY_REFUSAL: &str = "the media URL is not allowed by this deployment's media policy; send the media inline as a data: URL";
+
+/// The media policy from the environment (`DYN_MM_*`), read once, so that a
+/// malformed setting is logged once rather than on every encode.
+static MEDIA_POLICY: LazyLock<MediaFetcher> = LazyLock::new(MediaFetcher::from_env);
 
 /// The native encoder's `/encode` body.
 #[derive(Debug, Serialize)]
@@ -544,11 +548,8 @@ impl Encoder {
         }
         let request_id = ctx.id().to_string();
         let token = rand::random::<u32>();
-        let (parts, requests) = encode_requests(
-            request,
-            &dispatch_rid(&request_id, token),
-            &MediaFetcher::from_env(),
-        )?;
+        let (parts, requests) =
+            encode_requests(request, &dispatch_rid(&request_id, token), &MEDIA_POLICY)?;
         let descriptor = Descriptor {
             encoder_url: self.advertised.clone(),
             request_id: request_id.clone(),

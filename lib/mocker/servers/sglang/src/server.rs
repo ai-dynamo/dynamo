@@ -87,6 +87,10 @@ pub struct MockerServerConfig {
     pub enable_dp_attention: bool,
     /// This listener's offset among its node's listeners.
     pub port_offset: u32,
+    /// The native HTTP port GetServerInfo reports. The Mocker serves no
+    /// native HTTP API; a test that serves one elsewhere sets its port.
+    /// `0` reports none.
+    pub http_port: u16,
 }
 
 impl Default for MockerServerConfig {
@@ -103,6 +107,7 @@ impl Default for MockerServerConfig {
             dp_size: 1,
             enable_dp_attention: false,
             port_offset: 0,
+            http_port: 0,
         }
     }
 }
@@ -316,8 +321,7 @@ impl SglangMockerService {
             version: ENGINE_VERSION.to_string(),
             internal_states: Vec::new(),
             host: config.bootstrap_host.clone(),
-            // The Mocker serves no native HTTP API.
-            port: 0,
+            port: u32::from(config.http_port),
             incremental_streaming_output: true,
             disaggregation_mode: config.mode.discovery_value().to_string(),
             allow_auto_truncate: false,

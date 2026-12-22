@@ -1544,7 +1544,7 @@ async fn sglang_route_to_encoder_refuses_an_engine_that_is_not_language_only() {
             ("no HTTP port", "this engine reports no HTTP port"),
             (
                 "HTTP never ready",
-                "native HTTP server to check --language-only",
+                "native HTTP server to check --language-only: ",
             ),
         ] {
             let mut fixture = if case == "not language-only" {

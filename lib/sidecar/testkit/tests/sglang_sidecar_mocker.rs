@@ -344,7 +344,9 @@ async fn request_cancellation_is_isolated_and_shutdown_reaches_grpc_streams() {
 }
 
 /// SGLang's native HTTP encoder: `/health` answers, and `/encode` stays open
-/// as it does until a language worker has taken the embedding.
+/// as it does until a language worker has taken the embedding. `/server_info`
+/// answers as a `--language-only` engine's does, so that a second one serves
+/// as a language worker's native HTTP.
 struct FakeEncoder {
     address: String,
     /// The body of every `/encode` request.
@@ -394,6 +396,16 @@ impl FakeEncoder {
                         record.send_modify(|encodes| encodes.push(body));
                         std::future::pending::<()>().await;
                     }
+                    if received.starts_with(b"GET /server_info ") {
+                        let body = br#"{"language_only":true}"#;
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = socket.write_all(head.as_bytes()).await;
+                        let _ = socket.write_all(body).await;
+                        return;
+                    }
                     let _ = socket
                         .write_all(
                             b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
@@ -436,7 +448,23 @@ async fn a_language_worker_generates_from_an_encode_workers_result() {
 
 async fn encode_then_generate() {
     let mut encoder = FakeEncoder::start().await;
-    let server = RunningServer::start(ServerMode::Aggregated, fast_engine_args()).await;
+    // `--route-to-encoder` checks the engine's `--language-only` over its
+    // native HTTP.
+    let language_http = FakeEncoder::start().await;
+    let server = RunningServer::start_with(
+        MockerServerConfig {
+            http_port: language_http
+                .address
+                .rsplit_once(':')
+                .unwrap()
+                .1
+                .parse()
+                .unwrap(),
+            ..Default::default()
+        },
+        fast_engine_args(),
+    )
+    .await;
 
     let mut encode_options = options(&encoder.address);
     encode_options.worker.disaggregation_mode = DisaggregationMode::Encode;
@@ -464,7 +492,7 @@ async fn encode_then_generate() {
     // The language worker cannot encode media itself.
     assert_eq!(
         refusal(&language, media.clone(), &context).await,
-        ErrorType::Backend(BackendError::CannotConnect)
+        ErrorType::Unavailable
     );
 
     let encoded = collect_with_context(&encode_worker, media.clone(), Arc::clone(&context)).await;
