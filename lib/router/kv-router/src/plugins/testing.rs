@@ -247,11 +247,12 @@ impl WorkerConfigLike for CaseWorkerConfig {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum SelectionCaseError {
-    /// A filter, scorer, or picker of the policy returned an error, or the router rejected
-    /// what it returned (a non-finite cost, a row outside the candidate table).
+    /// A filter, scorer, or picker failed, or the router rejected its output
+    /// (a non-finite cost or a row outside the candidate table).
     #[error(transparent)]
     Policy(WorkerSelectionPolicyError),
-    /// The router had no worker to offer or the policy's filters removed every one.
+    /// The router had no worker to offer, the policy filtered every worker, or the policy
+    /// returned [`WorkerSelectionPolicyError::NoCapacity`].
     #[error("no worker selected: {0}")]
     NoWorker(String),
 }

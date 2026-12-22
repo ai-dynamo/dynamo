@@ -225,3 +225,20 @@ pub fn worker_copy_input(source_prefix_blocks: Option<u32>) -> WorkerCopyInput {
         source_prefix_blocks,
     }
 }
+
+/// Project the host's registration, active load, and request overlap into the experimental view.
+pub fn prefill_rank(
+    taints: &std::collections::HashSet<String>,
+    token_budget: Option<u64>,
+    load: Option<WorkerLoadInput>,
+    gpu_cached_tokens: Option<usize>,
+) -> crate::experimental::prefill_ranks::PrefillRank<'_> {
+    crate::experimental::prefill_ranks::PrefillRank {
+        taints,
+        load: load
+            .filter(WorkerLoadInput::is_available)
+            .map(|load| load.active_prefill_tokens())
+            .zip(token_budget.and_then(std::num::NonZeroU64::new)),
+        gpu_cached_tokens,
+    }
+}

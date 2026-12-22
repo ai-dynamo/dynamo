@@ -171,6 +171,11 @@ impl WorkerPicker for LowestCostPicker {
 }
 ```
 
+To use load or cache data from ranks removed by overload filtering, declare
+`PREFILL_RANKS` and read the [experimental Prefill rank view](custom-routing-api-reference.md#experimental-prefill-rank-view).
+Return a row from `input.candidates()` to dispatch, or `WorkerSelectionPolicyError::NoCapacity`
+when your policy's eligible pool is at capacity.
+
 If your policy needs Dynamo's standard picking behavior, reuse `SoftmaxPicker` from `dynamo_kv_router::plugins::worker_selection` instead of implementing softmax yourself. At temperature `0.0` it picks a lowest-cost row, breaking ties uniformly at random; at a positive temperature it samples a range-normalized softmax:
 
 ```rust

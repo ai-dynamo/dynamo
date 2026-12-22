@@ -14,11 +14,13 @@ use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_kv_router::plugins::experimental::dispatch_gate::{
     DispatchDecision, DispatchGate, DispatchHead, LaneKey,
 };
+use dynamo_kv_router::plugins::experimental::prefill_ranks::prefill_ranks;
 use dynamo_kv_router::plugins::host::{
     HostedSelectionRequest, HostedWorkerPicker, RouterPluginRegistryHostExt, RouterPlugins,
     SelectionFailure, WorkerSelectionPolicyHostExt,
 };
 use dynamo_kv_router::plugins::request_classifier::*;
+use dynamo_kv_router::plugins::testing::{CaseWorker, SelectionCase, SelectionCaseError};
 use dynamo_kv_router::plugins::worker_selection::*;
 
 struct ContractPolicy;
@@ -77,6 +79,50 @@ impl WorkerPicker for ContractPolicy {
             .map(|(row, _)| row)
             .ok_or_else(|| WorkerSelectionPolicyError::failed("empty candidate table"))
     }
+}
+
+struct CapacityPicker;
+
+impl WorkerPicker for CapacityPicker {
+    fn required_worker_inputs(&self) -> WorkerInputs {
+        WorkerInputs::PREFILL_RANKS
+    }
+
+    fn pick(
+        &self,
+        _request: &WorkerSelectionRequest<'_>,
+        input: WorkerInputView<'_>,
+    ) -> Result<usize, WorkerSelectionPolicyError> {
+        let ranks = prefill_ranks(input)
+            .ok_or_else(|| WorkerSelectionPolicyError::failed("Prefill rank view unavailable"))?;
+        input
+            .candidates()
+            .iter()
+            .position(|candidate| {
+                ranks
+                    .get(&candidate.worker())
+                    .is_some_and(|rank| rank.taints().contains("prefill-pool"))
+            })
+            .ok_or(WorkerSelectionPolicyError::NoCapacity)
+    }
+}
+
+#[test]
+fn prefill_rank_view_requires_kv_selection() {
+    let policy = WorkerSelectionPolicy::new("prefill", Vec::new(), Box::new(CapacityPicker));
+    assert_eq!(policy.required_worker_inputs(), WorkerInputs::PREFILL_RANKS);
+
+    let case = SelectionCase::new(128, 16).worker(1, CaseWorker::new());
+    assert!(matches!(
+        case.select(&policy),
+        Err(SelectionCaseError::NoWorker(_))
+    ));
+    let case = case.worker(2, CaseWorker::new().taint("prefill-pool"));
+    assert_eq!(
+        case.select(&policy).unwrap(),
+        WorkerWithDpRank::from_worker_id(2)
+    );
+    assert!(policy.into_hosted_picker().is_err());
 }
 
 struct ContractClassifier;

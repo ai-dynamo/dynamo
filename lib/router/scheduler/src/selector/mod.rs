@@ -31,7 +31,8 @@ use crate::kv_hints::{
     KvTransferScope, KvTransferSourceChoice, KvTransferSourceSummary, resolve_transfer_sources,
 };
 use dynamo_worker_selection::host::{
-    WorkerSelectionPolicyHostExt, WorkerSelectionRequestHostExt, request_info, worker_copy_input,
+    WorkerSelectionPolicyHostExt, WorkerSelectionRequestHostExt, prefill_rank, request_info,
+    worker_copy_input,
 };
 use dynamo_worker_selection::{
     CacheSnapshot, CandidateData, ResidentBlockSource, WorkerCacheData, WorkerCapacity,
@@ -588,6 +589,37 @@ impl<C: WorkerConfigLike> CandidateRowSource for SelectionRowSource<'_, C> {
             self.request.unobserved_worker_load()
         })
     }
+
+    fn prefill_ranks(
+        &self,
+        inputs: WorkerInputs,
+    ) -> Option<dynamo_worker_selection::experimental::prefill_ranks::PrefillRanks<'_>> {
+        let mut rows = FxHashMap::default();
+        let reads_load = inputs.contains(WorkerInputs::LOAD);
+        let reads_cache = inputs.contains(WorkerInputs::CACHE);
+        let device_matches = &self.request.overlap.tier_overlap_blocks.device;
+        let block_size = self.block_size as usize;
+        self.eligibility
+            .without_overload()
+            .for_each_eligible_worker_rank(self.workers, |worker, config| {
+                rows.insert(
+                    worker,
+                    prefill_rank(
+                        config.taints(),
+                        config.max_num_batched_tokens(),
+                        reads_load.then(|| self.load(worker)),
+                        reads_cache.then(|| {
+                            device_matches
+                                .get(&worker)
+                                .copied()
+                                .unwrap_or(0)
+                                .saturating_mul(block_size)
+                        }),
+                    ),
+                );
+            });
+        Some(rows)
+    }
 }
 
 impl<C: WorkerConfigLike> ResidentBlockSource for SelectionRowSource<'_, C> {
@@ -953,6 +985,9 @@ fn select_with_policy<C: WorkerConfigLike>(
         Err(SelectionFailure::AllFiltered) => {
             return Err(KvSchedulerError::AllEligibleWorkersFiltered);
         }
+        Err(SelectionFailure::Policy(
+            dynamo_worker_selection::WorkerSelectionPolicyError::NoCapacity,
+        )) => return Err(KvSchedulerError::AllEligibleWorkersOverloaded),
         Err(SelectionFailure::Policy(error)) => return Err(error.into()),
     };
     finish_selection(&source, policy.worker_label(), picked)
