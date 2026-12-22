@@ -492,6 +492,7 @@ class Endpoint:
         self.name = name
 
     async def serve_endpoint(self, callback, **kwargs):
+        self.runtime.serve_tasks.append(asyncio.current_task())
         self.runtime.endpoints[self.name] = callback
         if len(self.runtime.endpoints) == self.runtime.endpoint_count:
             self.runtime.registered.set()
@@ -506,6 +507,7 @@ class Runtime:
         self.endpoint_count = endpoint_count
         self.drain_error = None
         self.endpoints = {}
+        self.serve_tasks = []
         self.registered = asyncio.Event()
         self.stopped = asyncio.Event()
         self.shutdowns = 0
@@ -657,3 +659,80 @@ async def test_entrypoint_signal_stop_reports_drain_failure(
             await asyncio.gather(task, return_exceptions=True)
         signal.signal(signal.SIGTERM, original)
     assert runtime.shutdowns == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_managed_entrypoint_stops_controller_when_endpoints_return(
+    policy, capacity, monkeypatch
+):
+    """Runtime shutdown stops the controller before it can scale again."""
+    controller = ManagedAllocationController(
+        policy, capacity, poll_interval_seconds=0.001
+    )
+    runtime, task = start_entrypoint(monkeypatch, policy, capacity, controller)
+    try:
+        await asyncio.wait_for(runtime.registered.wait(), 2)
+        runtime.shutdown()
+        await asyncio.wait_for(task, 2)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert controller.phase == "recovery_required"
+    assert controller.reason.startswith("controller stopped")
+    writes = list(capacity.writes)
+    controller.submit("interactive", 3, "i1")
+    assert capacity.writes == writes
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_managed_entrypoint_cancels_endpoints_when_controller_fails(
+    policy, capacity, monkeypatch
+):
+    """A controller failure reaches the caller and stops every endpoint."""
+    controller = ManagedAllocationController(
+        policy, capacity, poll_interval_seconds=0.001
+    )
+    runtime, task = start_entrypoint(monkeypatch, policy, capacity, controller)
+    try:
+        await asyncio.wait_for(runtime.registered.wait(), 2)
+        capacity.error = RuntimeError("controller bug")
+        with pytest.raises(RuntimeError, match="controller bug"):
+            await asyncio.wait_for(task, 2)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert controller.phase == "recovery_required"
+    assert all(endpoint_task.cancelled() for endpoint_task in runtime.serve_tasks)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("cancel_controller", [False, True])
+async def test_managed_entrypoint_reports_error_when_both_tasks_finish(
+    policy, capacity, monkeypatch, cancel_controller
+):
+    """Controller errors take precedence; cancellation leaves endpoint errors visible."""
+    controller = ManagedAllocationController(
+        policy, capacity, poll_interval_seconds=0.001
+    )
+    runtime, task = start_entrypoint(monkeypatch, policy, capacity, controller)
+
+    async def finish_controller():
+        await runtime.stopped.wait()
+        if cancel_controller:
+            raise asyncio.CancelledError()
+        raise RuntimeError("controller bug")
+
+    monkeypatch.setattr(controller, "run", finish_controller)
+    runtime.drain_error = RuntimeError("endpoint bug")
+    try:
+        await asyncio.wait_for(runtime.registered.wait(), 2)
+        runtime.shutdown()
+        expected = "endpoint bug" if cancel_controller else "controller bug"
+        with pytest.raises(RuntimeError, match=expected):
+            await asyncio.wait_for(task, 2)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
