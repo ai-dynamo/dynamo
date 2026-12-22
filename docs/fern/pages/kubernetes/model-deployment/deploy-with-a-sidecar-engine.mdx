@@ -230,6 +230,11 @@ More checks are in [Verify a Worker Registered](../../developer-guide/knowledge-
 Keep the workers idle with their weights resident during the check. Use the same
 checkpoint, SGLang version, quantization settings, and parallel layout for each load.
 
+To enable weight checks, create a Kubernetes Secret containing a dedicated operator
+token. Set `DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN` on the worker's `runtime` container
+using `env[].valueFrom.secretKeyRef`. The sidecar omits the route when this
+setting is absent or empty.
+
 Forward the worker Pod's system port (`9090` by default) and leave the command
 running. Repeat for each worker Pod you want to compare.
 
@@ -237,14 +242,16 @@ running. Repeat for each worker Pod you want to compare.
 kubectl port-forward -n "<namespace>" "pod/<worker-pod>" 9090:9090
 ```
 
-In a second terminal, run the check. This example uses `raw_checksum` to check
+In a second terminal, load the same token into `WEIGHT_CHECKSUM_TOKEN` and run
+the check. This example uses `raw_checksum` to check
 the tensor bytes as loaded and requires SGLang 1.0.0 or later. On SGLang v0.5.23,
 send `{"action":"checksum"}` instead. Omitting `action` also selects `checksum`.
 
 ```bash
 WORKER_URL=http://localhost:9090
-curl --fail-with-body -sS "$WORKER_URL/engine/control/weights_checker" \
-  -H 'Content-Type: application/json' -d '{"action":"raw_checksum"}'
+printf 'Authorization: Bearer %s\n' "$WEIGHT_CHECKSUM_TOKEN" |
+  curl --fail-with-body -sS "$WORKER_URL/engine/control/weights_checker" \
+    -H @- -H 'Content-Type: application/json' -d '{"action":"raw_checksum"}'
 ```
 
 One request checks all scheduler ranks in the engine deployment. Compare
@@ -257,7 +264,8 @@ sizes of one.
 
 Use this route on aggregated, prefill, and decode language sidecars. The native
 SGLang HTTP listeners must be reachable at sidecar startup. Standalone encoder
-sidecars omit the route.
+sidecars omit the route. The worker returns `503 Service Unavailable` for new
+checks once it starts draining.
 
 ## Clean Up
 

@@ -16,12 +16,14 @@ pub(crate) fn register(
     registry: &EngineRouteRegistry,
     client: reqwest::Client,
     endpoint: HttpEndpoint,
+    token: &str,
     shutdown: CancellationToken,
     engine_cleanup: CancellationToken,
     engine_lost: CancellationToken,
 ) -> anyhow::Result<()> {
-    registry.register_http(
+    registry.register_http_with_bearer_token(
         ROUTE.into(),
+        token,
         Arc::new(move |request| {
             let client = client.clone();
             let endpoint = endpoint.clone();

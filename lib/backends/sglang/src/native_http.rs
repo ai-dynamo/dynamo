@@ -261,6 +261,7 @@ impl NativeHttp {
     pub(crate) fn register_weight_checksums(
         &self,
         routes: &dynamo_runtime::engine_routes::EngineRouteRegistry,
+        token: &str,
         shutdown: CancellationToken,
         engine_cleanup: CancellationToken,
         engine_lost: CancellationToken,
@@ -275,6 +276,7 @@ impl NativeHttp {
             routes,
             client,
             self.endpoint.clone(),
+            token,
             shutdown,
             engine_cleanup,
             engine_lost,

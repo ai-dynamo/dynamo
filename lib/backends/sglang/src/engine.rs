@@ -20,6 +20,7 @@ use dynamo_backend_common::{
 use dynamo_model_card::local_model::runtime_config::{
     TOKEN_BUDGET_RUNTIME_KEY, TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY, TokenBudget,
 };
+use dynamo_runtime::config::environment_names::runtime::system::DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN;
 use dynamo_runtime::prelude::DistributedRuntimeProvider;
 use futures::stream::BoxStream;
 use serde_json::Value;
@@ -802,10 +803,21 @@ impl LLMEngine for SglangEngine {
         else {
             return Ok(());
         };
+        let token = match std::env::var(DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN) {
+            Ok(token) if !token.is_empty() => token,
+            Ok(_) | Err(std::env::VarError::NotPresent) => return Ok(()),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(client::protocol_error(format!(
+                    "{} must be valid Unicode",
+                    DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN
+                )));
+            }
+        };
         let runtime = endpoint.drt();
         http.register_weight_checksums(
             runtime.engine_routes(),
-            runtime.primary_token(),
+            &token,
+            runtime.runtime().shutdown_started_token(),
             self.cancel.clone(),
             self.lost.clone(),
         )

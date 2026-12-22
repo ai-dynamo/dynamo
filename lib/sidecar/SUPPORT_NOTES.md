@@ -36,7 +36,7 @@ The sidecar follows vLLM's `readiness` gRPC health service, which reports whethe
 
 ## SGLang
 
-Weight checksums require the SGLang Rust server's native HTTP endpoint. Standalone encoder sidecars omit the route. See [Compare SGLang Weight Checksums](../../docs/fern/pages/kubernetes/model-deployment/deploy-with-a-sidecar-engine.mdx#compare-sglang-weight-checksums).
+Weight checksums require the SGLang Rust server's native HTTP endpoint and an operator token configured through `DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN`. Standalone encoder sidecars omit the route. See [Compare SGLang Weight Checksums](../../docs/fern/pages/kubernetes/model-deployment/deploy-with-a-sidecar-engine.mdx#compare-sglang-weight-checksums).
 
 The standard gRPC generation path requires one completion per request (`n=1`). It accepts image, video, and audio input as `http://`, `https://`, or `data:` URLs. The sidecar rejects per-request `mm_processor_kwargs` on media inputs. Per-request `media_io_kwargs` accept only video sampling: `fps`, `num_frames`, `min_frames`, `max_frames`, and `max_tokens_per_frame`. The sidecar sends them with each video to SGLang, which checks the values. SGLang 1.0.0 applies video sampling, and v0.5.23 ignores it. SGLang applies the frame sampling when its Rust server processes the model's video itself, as for Qwen3-VL, and refuses `max_tokens_per_frame` there with a 400. Models that use SGLang's Python multimodal processor ignore these fields. The sidecar provides basic structured output. It supports fewer constraint controls than the in-process backend.
 

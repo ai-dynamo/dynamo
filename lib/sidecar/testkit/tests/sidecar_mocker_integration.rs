@@ -2064,6 +2064,7 @@ async fn lpx_visible_stop_tokens_preserve_tool_delimiters() {
 async fn sglang_worker_weight_checksums_use_one_native_check_for_all_ranks() {
     use dynamo_runtime::{
         DistributedRuntime, Runtime,
+        config::environment_names::runtime::system::DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN,
         distributed::DistributedConfig,
         system_status_server::{SystemProbePolicy, spawn_system_status_server},
     };
@@ -2096,17 +2097,29 @@ async fn sglang_worker_weight_checksums_use_one_native_check_for_all_ranks() {
     )
     .await
     .unwrap();
-    engine
-        .on_endpoint_ready(
-            runtime
-                .namespace("checksum")
-                .unwrap()
-                .component("backend")
-                .unwrap()
-                .endpoint("generate"),
-        )
-        .await
-        .unwrap();
+    let endpoint = runtime
+        .namespace("checksum")
+        .unwrap()
+        .component("backend")
+        .unwrap()
+        .endpoint("generate");
+    const TOKEN: &str = "test-operator-token";
+    temp_env::async_with_vars([(DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN, None::<&str>)], async {
+        engine.on_endpoint_ready(endpoint.clone()).await.unwrap();
+    })
+    .await;
+    assert!(
+        !runtime
+            .engine_routes()
+            .routes()
+            .iter()
+            .any(|route| route == "control/weights_checker")
+    );
+
+    temp_env::async_with_vars([(DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN, Some(TOKEN))], async {
+        engine.on_endpoint_ready(endpoint).await.unwrap();
+    })
+    .await;
 
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -2114,18 +2127,28 @@ async fn sglang_worker_weight_checksums_use_one_native_check_for_all_ranks() {
         .build()
         .unwrap();
     let url = format!("http://{address}/engine/control/weights_checker");
-    let bad_method = client.get(&url).send().await.unwrap();
+    let requested = json!({"action":"raw_checksum","selector":"target","names":["model.w"]});
+    for credential in [None, Some("wrong-operator-token")] {
+        let mut request = client.post(&url).json(&requested);
+        if let Some(token) = credential {
+            request = request.bearer_auth(token);
+        }
+        let reply = request.send().await.unwrap();
+        assert_eq!(reply.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+    assert!(peers[0].http().weight_checks().is_empty());
+
+    let check = || client.post(&url).bearer_auth(TOKEN);
+    let bad_method = client.get(&url).bearer_auth(TOKEN).send().await.unwrap();
     assert_eq!(bad_method.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
-    let invalid = client
-        .post(&url)
+    let invalid = check()
         .json(&json!({"action": "reset_tensors"}))
         .send()
         .await
         .unwrap();
     assert_eq!(invalid.status(), reqwest::StatusCode::BAD_REQUEST);
 
-    let requested = json!({"action":"raw_checksum","selector":"target","names":["model.w"]});
-    let reply = client.post(&url).json(&requested).send().await.unwrap();
+    let reply = check().json(&requested).send().await.unwrap();
     assert_eq!(reply.status(), reqwest::StatusCode::OK);
     let report: serde_json::Value = reply.json().await.unwrap();
     assert_eq!(report["per_engine_checksum"], "engine-digest");
@@ -2133,18 +2156,20 @@ async fn sglang_worker_weight_checksums_use_one_native_check_for_all_ranks() {
     assert_eq!(report["ranks"][1]["checksums"]["model.w"], "b");
 
     peers[0].http().set_tp_size(2);
-    let sharded = client.post(&url).json(&requested).send().await.unwrap();
+    let sharded = check().json(&requested).send().await.unwrap();
     assert_eq!(sharded.status(), reqwest::StatusCode::BAD_REQUEST);
 
     let draft = json!({"selector":"draft"});
-    let failed = client.post(&url).json(&draft).send().await.unwrap();
+    let failed = check().json(&draft).send().await.unwrap();
     assert_eq!(failed.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
     let report: serde_json::Value = failed.json().await.unwrap();
     assert_eq!(report, json!({"success":false,"message":"no draft runner"}));
 
+    runtime.runtime().mark_shutting_down();
+    assert!(!runtime.primary_token().is_cancelled());
+    let draining = check().send().await.unwrap();
+    assert_eq!(draining.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
     engine.cleanup().await.unwrap();
-    let stopped = client.post(&url).send().await.unwrap();
-    assert_eq!(stopped.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(peers[0].http().weight_checks(), vec![requested, draft]);
     assert!(peers[1].http().weight_checks().is_empty());
 
