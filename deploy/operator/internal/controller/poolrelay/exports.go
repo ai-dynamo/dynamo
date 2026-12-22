@@ -27,7 +27,6 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -37,12 +36,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 )
 
-// The pool's exports: when the multiClusterExport gate is on, the Relay
-// controller exports its DGD's PoolRelay and frontend Services to the other
-// clusters of the ClusterSet through the configured Multi-Cluster Services (MCS)
-// implementation. The Relay owns the exports, which follow its own decision: they
-// are reconciled while it publishes its Service for the DGD, and withdrawn
-// whenever it withdraws that Service.
+// The pool's exports: the Relay controller exports its DGD's PoolRelay and
+// frontend Services to the other clusters of the ClusterSet with ServiceExports,
+// while the Relay asks for it and the cluster serves that API. The Relay owns the
+// exports, which follow its own decision: they are reconciled while it publishes
+// its Service for the DGD, and withdrawn whenever it withdraws that Service.
 
 // +kubebuilder:rbac:groups=multicluster.x-k8s.io,resources=serviceexports,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups=about.k8s.io,resources=clusterproperties,verbs=get;list;watch
@@ -70,10 +68,12 @@ const (
 	reasonWithdrawn          = "Withdrawn"
 	reasonServiceNotOwned    = "ServiceNotOwned"
 	reasonInvalidServiceName = "InvalidServiceName"
-	reasonServiceNameTooLong = "ServiceNameTooLong"
 	reasonNoFrontend         = "NoFrontend"
 	reasonClusterIDMismatch  = "ClusterIDMismatch"
 	reasonExportFailed       = "ExportFailed"
+
+	// The reason of a pool that is to be exported while the multiClusterExport gate is off.
+	reasonServiceExportUnavailable = "ServiceExportUnavailable"
 )
 
 // Limits of the API server: an event's note, and a condition's message.
@@ -85,6 +85,14 @@ const (
 // relayGroupKind is the kind that controls a pool's exports.
 var relayGroupKind = v1alpha1.GroupVersion.WithKind("DynamoPoolRelay").GroupKind()
 
+// serviceExportUnavailable is the problem of a pool that is to be exported while
+// the multiClusterExport gate is off: the operator watches no ServiceExports.
+var serviceExportUnavailable = exportProblem{
+	reason: reasonServiceExportUnavailable,
+	message: "The cluster did not serve the multicluster.x-k8s.io ServiceExport API when the operator started, " +
+		"so the pool is not exported; install a Multi-Cluster Services (MCS) implementation, then restart the operator",
+}
+
 // exportSettings configures the pool's exports, which the controller maintains
 // when the multiClusterExport gate is on.
 type exportSettings struct {
@@ -92,14 +100,8 @@ type exportSettings struct {
 	// the informers that the controller's watches start. The manager's client
 	// reads unstructured objects from the API server.
 	cache         client.Reader
-	recorder      events.EventRecorder
 	config        *configv1alpha1.OperatorConfiguration
 	runtimeConfig *commoncontroller.RuntimeConfig
-	// clusterPropertyWatched is true when the controller watches the About API's
-	// ClusterProperties: the MCS implementation labels imports with the cluster's
-	// ID in its ClusterSet, and the cluster serves the API. Otherwise the check of
-	// a pool's cluster ID is skipped.
-	clusterPropertyWatched bool
 }
 
 // eventFilter passes the events of the namespaces that the operator manages, and
@@ -112,24 +114,23 @@ func eventFilter(
 	return predicate.Or(
 		commoncontroller.EphemeralDeploymentEventFilter(config, runtimeConfig),
 		predicate.NewPredicateFuncs(func(object client.Object) bool {
-			return object.GetObjectKind().GroupVersionKind().GroupKind() == multicluster.ClusterPropertyGVK.GroupKind()
+			return object.GetObjectKind().GroupVersionKind().GroupKind() == multicluster.ClusterPropertyGroupKind
 		}),
 	)
 }
 
 // watchExports turns on the pool's exports, and adds the watches that they need:
-// the ServiceExports, the Services that a pool may export and, with a standard
-// implementation in a cluster that serves the About API, the ClusterProperty that
-// holds the cluster's ID in its ClusterSet. The Relay's DGD is watched already.
+// the ServiceExports, the Services that a pool may export and, in a cluster that
+// serves the About API, the ClusterProperty that holds the cluster's ID in its
+// ClusterSet. The Relay's DGD is watched already.
 func (r *reconciler) watchExports(
 	mgr ctrl.Manager,
 	controllerBuilder *builder.Builder,
 	config *configv1alpha1.OperatorConfiguration,
 	runtimeConfig *commoncontroller.RuntimeConfig,
-) (*builder.Builder, error) {
+) *builder.Builder {
 	r.exports = &exportSettings{
 		cache:         mgr.GetCache(),
-		recorder:      mgr.GetEventRecorder("dynamo-pool-relay"),
 		config:        config,
 		runtimeConfig: runtimeConfig,
 	}
@@ -142,24 +143,17 @@ func (r *reconciler) watchExports(
 		handler.EnqueueRequestsFromMapFunc(r.mapServiceToRelays),
 		builder.WithPredicates(serviceControllerChanged),
 	)
-	if !multicluster.UsesClusterSetID(config.MultiCluster.MCSImplementation) {
-		return controllerBuilder, nil
-	}
-	served, err := clusterPropertyServed(mgr.GetRESTMapper())
-	if err != nil {
-		return controllerBuilder, err
-	}
-	if !served {
+	version := runtimeConfig.Gate.ClusterPropertyVersion
+	if version == "" {
 		mgr.GetLogger().Info("The cluster does not serve the About API's ClusterProperty, " +
 			"so the clusterId of DynamoPoolRelays is not checked; to check it, install the About API and restart the operator")
-		return controllerBuilder, nil
+		return controllerBuilder
 	}
-	r.exports.clusterPropertyWatched = true
 	return controllerBuilder.Watches(
-		multicluster.NewClusterProperty(),
+		multicluster.NewClusterProperty(version),
 		handler.EnqueueRequestsFromMapFunc(r.mapClusterPropertyToRelays),
 		builder.WithPredicates(clusterIDPropertyEvents),
-	), nil
+	)
 }
 
 // exportProblem is a problem of the pool's exports that only the operator can
@@ -181,12 +175,12 @@ func (r *reconciler) reconcileExports(
 	relay *v1alpha1.DynamoPoolRelay,
 	dgd *v1beta1.DynamoGraphDeployment,
 ) error {
-	if r.exports == nil {
-		return nil
+	if skipped, err := r.skipExports(ctx, relay); skipped {
+		return err
 	}
+
 	exported, missing, problems, err := r.convergeExports(ctx, relay, dgd)
-	message := fmt.Sprintf("Exported %s through MCS implementation %s",
-		serviceList(exported), r.exports.config.MultiCluster.MCSImplementation)
+	message := fmt.Sprintf("Exported %s to the ClusterSet", serviceList(exported))
 	if len(missing) > 0 {
 		message += fmt.Sprintf("; %s does not exist yet", serviceList(missing))
 	}
@@ -200,15 +194,63 @@ func (r *reconciler) reconcileExports(
 // the Relay's Service, and reports that in the Relay's Exported condition, with
 // problems, if any, as the reasons.
 func (r *reconciler) withdrawExports(ctx context.Context, relay *v1alpha1.DynamoPoolRelay, problems []exportProblem) error {
-	if r.exports == nil {
-		return nil
+	if skipped, err := r.skipExports(ctx, relay); skipped {
+		return err
 	}
+
 	err := r.withdrawAllExports(ctx, relay)
 	withdrawnCondition := metav1.Condition{
 		Type: conditionExported, Status: metav1.ConditionFalse, Reason: reasonWithdrawn,
 		Message: "The Relay withdrew its Service, and with it the pool's exports",
 	}
 	return errors.Join(err, r.setExported(ctx, relay, withdrawnCondition, problems, err))
+}
+
+// skipExports settles a pool whose exports the controller does not maintain, and
+// reports whether it did: a pool that is not to be exported loses its exports,
+// and one that cannot be, without the multiClusterExport gate, is reported.
+func (r *reconciler) skipExports(ctx context.Context, relay *v1alpha1.DynamoPoolRelay) (bool, error) {
+	if !r.exportRequested(relay) {
+		return true, r.stopExporting(ctx, relay)
+	}
+	if r.exports == nil {
+		return true, r.setExported(ctx, relay, metav1.Condition{Type: conditionExported}, []exportProblem{serviceExportUnavailable}, nil)
+	}
+	return false, nil
+}
+
+// exportRequested reports whether the Relay asks for its pool to be exported:
+// spec.export is ServiceExport, or it is unset while the deprecated setting
+// multiCluster.mcsImplementation is set. Any other value exports nothing.
+func (r *reconciler) exportRequested(relay *v1alpha1.DynamoPoolRelay) bool {
+	switch relay.Spec.Export {
+	case v1alpha1.DynamoPoolRelayExportServiceExport:
+		return true
+	case "":
+		return r.exportUnsetRelays
+	}
+	return false
+}
+
+// stopExporting withdraws every export that the Relay controls, for a pool that
+// is not to be exported, and then removes the Relay's Exported condition. A
+// failed withdrawal is reported in the condition instead, and retried.
+func (r *reconciler) stopExporting(ctx context.Context, relay *v1alpha1.DynamoPoolRelay) error {
+	// Without the gate, the cluster served no ServiceExports to withdraw.
+	if r.exports != nil {
+		if err := r.withdrawAllExports(ctx, relay); err != nil {
+			return errors.Join(err, r.setExported(ctx, relay, metav1.Condition{Type: conditionExported}, nil, err))
+		}
+	}
+
+	// A Relay without the condition needs no status write.
+	if !meta.RemoveStatusCondition(&relay.Status.Conditions, conditionExported) {
+		return nil
+	}
+	if err := r.Status().Update(ctx, relay); err != nil {
+		return fmt.Errorf("failed to remove the Exported condition: %w", err)
+	}
+	return nil
 }
 
 // setExported sets the Relay's Exported condition to condition or, with problems
@@ -252,22 +294,22 @@ func (r *reconciler) setExported(
 	}
 	if changed {
 		for _, problem := range problems {
-			r.exports.recorder.Eventf(relay, problem.related, corev1.EventTypeWarning, problem.reason, "Export",
+			r.recorder.Eventf(relay, problem.related, corev1.EventTypeWarning, problem.reason, "Export",
 				"%s", truncate(problem.message, maxEventNote))
 		}
 	}
 	return nil
 }
 
-// unexportedService is a pool Service that the implementation cannot export.
+// unexportedService is a pool Service that the operator does not export, since
+// no Service can have its name.
 type unexportedService struct {
-	name    string
-	problem multicluster.NameProblem
-	detail  string
+	name   string
+	detail string
 }
 
-// convergeExports exports each Service of the pool that the implementation can
-// export, and withdraws the Relay's other exports. It returns the names exported,
+// convergeExports exports each Service of the pool whose name the operator
+// exports, and withdraws the Relay's other exports. It returns the names exported,
 // those whose Service does not exist yet, the pool's problems, and every failed
 // read and write: one failure does not hold back the others.
 func (r *reconciler) convergeExports(
@@ -275,22 +317,21 @@ func (r *reconciler) convergeExports(
 	relay *v1alpha1.DynamoPoolRelay,
 	dgd *v1beta1.DynamoGraphDeployment,
 ) (exported, missing []string, problems []exportProblem, err error) {
-	implementation := r.exports.config.MultiCluster.MCSImplementation
 	existing, err := r.listExports(ctx, relay)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 
-	// The pool exports each of its Services that exists and that the implementation
-	// can export: a missing export is created, and one that the Relay controls is
-	// repaired. A user's export, or one being deleted, stays as it is.
+	// The pool exports each of its Services that exists and whose name the
+	// operator exports: a missing export is created, and one that the Relay
+	// controls is repaired. A user's export, or one being deleted, stays as it is.
 	var errs []error
 	var unexported []unexportedService
 	var notControlled []string
 	keep := map[string]bool{}
 	for _, name := range multicluster.ServiceNames(dgd) {
-		if problem, detail := multicluster.CheckServiceName(implementation, name); problem != multicluster.NameExportable {
-			unexported = append(unexported, unexportedService{name: name, problem: problem, detail: detail})
+		if err := multicluster.CheckServiceName(name); err != nil {
+			unexported = append(unexported, unexportedService{name: name, detail: err.Error()})
 			continue
 		}
 		found, exportable, err := r.resolvePoolService(ctx, relay, dgd, name)
@@ -417,8 +458,8 @@ func (r *reconciler) createExport(
 		}
 		return fmt.Errorf("failed to create ServiceExport %s: %w", name, err)
 	}
-	r.exports.recorder.Eventf(relay, serviceExport, corev1.EventTypeNormal, "CreateServiceExport", "Create",
-		"Exported Service %s through MCS implementation %s", name, r.exports.config.MultiCluster.MCSImplementation)
+	r.recorder.Eventf(relay, serviceExport, corev1.EventTypeNormal, "CreateServiceExport", "Create",
+		"Exported Service %s to the ClusterSet", name)
 	return nil
 }
 
@@ -457,7 +498,7 @@ func (r *reconciler) repairExport(
 	if err != nil {
 		return fmt.Errorf("failed to repair ServiceExport %s: %w", current.Name, err)
 	}
-	r.exports.recorder.Eventf(relay, desired, corev1.EventTypeNormal, "RepairServiceExport", "Apply",
+	r.recorder.Eventf(relay, desired, corev1.EventTypeNormal, "RepairServiceExport", "Apply",
 		"Restored the DGD label and controller reference of the export of Service %s", current.Name)
 	return nil
 }
@@ -501,14 +542,14 @@ func (r *reconciler) withdrawExport(ctx context.Context, relay *v1alpha1.DynamoP
 	// The event names the export deleted.
 	serviceExport.SetUID(export.UID)
 	serviceExport.SetResourceVersion(export.ResourceVersion)
-	r.exports.recorder.Eventf(relay, serviceExport, corev1.EventTypeNormal, "DeleteServiceExport", "Delete",
+	r.recorder.Eventf(relay, serviceExport, corev1.EventTypeNormal, "DeleteServiceExport", "Delete",
 		"Withdrew the export of Service %s", export.Name)
 	return nil
 }
 
 // exportProblems returns the problems of the pool that only the operator can
-// see: a PoolRelay Service that the Relay does not control, a Service that the
-// implementation cannot export, and a DGD without a frontend.
+// see: a PoolRelay Service that the Relay does not control, a Service whose name
+// the operator does not export, and a DGD without a frontend.
 func exportProblems(
 	dgd *v1beta1.DynamoGraphDeployment,
 	unexported []unexportedService,
@@ -519,13 +560,9 @@ func exportProblems(
 		problems = append(problems, exportProblem{reason: reasonServiceNotOwned, message: fmt.Sprintf(
 			"The Relay does not control %s, so it is not exported", serviceList(notControlled))})
 	}
-	if names, detail := unexportedNames(unexported, multicluster.NameInvalid); len(names) > 0 {
+	if len(unexported) > 0 {
 		problems = append(problems, exportProblem{reason: reasonInvalidServiceName, related: dgd, message: fmt.Sprintf(
-			"No Service can be named %s, so it is not exported: %s", strings.Join(names, ", "), detail)})
-	}
-	if names, detail := unexportedNames(unexported, multicluster.NameTooLong); len(names) > 0 {
-		problems = append(problems, exportProblem{reason: reasonServiceNameTooLong, related: dgd, message: fmt.Sprintf(
-			"%s, so %s is not exported; shorten the DGD or component name", detail, strings.Join(names, ", "))})
+			"No Service can be named %s, so it is not exported: %s", unexportedNames(unexported), unexported[0].detail)})
 	}
 	if len(multicluster.FrontendServiceNames(dgd)) == 0 {
 		problems = append(problems, exportProblem{reason: reasonNoFrontend, related: dgd, message: fmt.Sprintf(
@@ -539,10 +576,14 @@ func exportProblems(
 // the pool's exports off, without a watch of that ID, or while the cluster has
 // none, there is no mismatch. A failed read of the ID is an error.
 func (r *reconciler) clusterIDMismatch(ctx context.Context, relay *v1alpha1.DynamoPoolRelay) (exportProblem, bool, error) {
-	if r.exports == nil || !r.exports.clusterPropertyWatched {
+	if r.exports == nil || !r.exportRequested(relay) {
 		return exportProblem{}, false, nil
 	}
-	property, err := multicluster.ReadClusterIDProperty(ctx, r.exports.cache)
+	version := r.exports.runtimeConfig.Gate.ClusterPropertyVersion
+	if version == "" {
+		return exportProblem{}, false, nil
+	}
+	property, err := multicluster.ReadClusterIDProperty(ctx, r.exports.cache, version)
 	if err != nil || property == nil {
 		return exportProblem{}, false, err
 	}
@@ -551,12 +592,14 @@ func (r *reconciler) clusterIDMismatch(ctx context.Context, relay *v1alpha1.Dyna
 		return exportProblem{}, false, nil
 	}
 
-	// A standard implementation labels the pool's imports with the cluster's ID in
-	// its ClusterSet, and the Global Discovery Service lists the pool under it.
-	// Global Routers match a Relay's state stream to a pool by clusterId.
+	// Where the cluster has an ID in its ClusterSet, an MCS implementation that
+	// follows the About API labels the pool's imports with it, so the Global
+	// Discovery Service lists the pool under it. Global Routers match the Relay's
+	// state stream to that pool by clusterId.
 	return exportProblem{reason: reasonClusterIDMismatch, related: property, message: fmt.Sprintf(
 		"clusterId %q differs from the ID %q that ClusterProperty %s gives this cluster in its ClusterSet. "+
-			"Global Routers would not match this Relay's state to this cluster's pool. If cluster %q has a "+
+			"Where the MCS implementation lists the pool under that ID, Global Routers would not match this "+
+			"Relay's state to this cluster's pool. If cluster %q has a "+
 			"pool %s/%s too, they would take this Relay's models and load as that pool's, and could send that "+
 			"pool requests for models that only this cluster serves. The operator removes the Relay's Deployment and "+
 			"Service and the pool's exports until clusterId is %q",
@@ -587,21 +630,13 @@ func truncate(s string, limit int) string {
 	return s[:end]
 }
 
-// unexportedNames returns the names of the services with problem, and the first
-// one's detail.
-func unexportedNames(services []unexportedService, problem multicluster.NameProblem) ([]string, string) {
-	var names []string
-	detail := ""
+// unexportedNames lists the names of services, separated by commas.
+func unexportedNames(services []unexportedService) string {
+	names := make([]string, 0, len(services))
 	for _, service := range services {
-		if service.problem != problem {
-			continue
-		}
-		if len(names) == 0 {
-			detail = service.detail
-		}
 		names = append(names, service.name)
 	}
-	return names, detail
+	return strings.Join(names, ", ")
 }
 
 // mapServiceExportToRelays requeues the Relay that controls the export, and each
@@ -628,8 +663,8 @@ func (r *reconciler) mapServiceToRelays(ctx context.Context, service client.Obje
 	return r.relaysExportingService(ctx, service.GetNamespace(), service.GetName())
 }
 
-// relaysExportingService returns a request for each Relay in namespace whose DGD
-// exports a Service named name.
+// relaysExportingService returns a request for each Relay in namespace that asks
+// for export and whose DGD exports a Service named name.
 func (r *reconciler) relaysExportingService(ctx context.Context, namespace, name string) []ctrl.Request {
 	relays := &v1alpha1.DynamoPoolRelayList{}
 	if err := r.List(ctx, relays, client.InNamespace(namespace)); err != nil {
@@ -638,6 +673,9 @@ func (r *reconciler) relaysExportingService(ctx context.Context, namespace, name
 	}
 	var requests []ctrl.Request
 	for i := range relays.Items {
+		if !r.exportRequested(&relays.Items[i]) {
+			continue
+		}
 		dgd := &v1beta1.DynamoGraphDeployment{}
 		if err := r.Get(ctx, client.ObjectKeyFromObject(&relays.Items[i]), dgd); err != nil {
 			continue
@@ -649,9 +687,9 @@ func (r *reconciler) relaysExportingService(ctx context.Context, namespace, name
 	return requests
 }
 
-// mapClusterPropertyToRelays requeues every Relay in a namespace that the
-// operator manages: each pool's cluster ID is compared with the cluster's ID in
-// its ClusterSet.
+// mapClusterPropertyToRelays requeues every Relay that asks for export in a
+// namespace that the operator manages: each pool's cluster ID is compared with the
+// cluster's ID in its ClusterSet.
 func (r *reconciler) mapClusterPropertyToRelays(ctx context.Context, _ client.Object) []ctrl.Request {
 	relays := &v1alpha1.DynamoPoolRelayList{}
 	if err := r.List(ctx, relays); err != nil {
@@ -661,7 +699,8 @@ func (r *reconciler) mapClusterPropertyToRelays(ctx context.Context, _ client.Ob
 	requests := make([]ctrl.Request, 0, len(relays.Items))
 	for i := range relays.Items {
 		relay := &relays.Items[i]
-		if commoncontroller.NamespaceAllowed(r.exports.config, r.exports.runtimeConfig, relay, relay.Namespace) {
+		if r.exportRequested(relay) &&
+			commoncontroller.NamespaceAllowed(r.exports.config, r.exports.runtimeConfig, relay, relay.Namespace) {
 			requests = append(requests, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(relay)})
 		}
 	}
@@ -702,17 +741,4 @@ func clusterIDPropertyChanged(update event.UpdateEvent) bool {
 	newProperty, newOK := update.ObjectNew.(*unstructured.Unstructured)
 	return oldOK && newOK && newProperty.GetName() == multicluster.ClusterIDProperty &&
 		multicluster.ClusterPropertyValue(oldProperty) != multicluster.ClusterPropertyValue(newProperty)
-}
-
-// clusterPropertyServed reports whether the cluster serves the About API's
-// ClusterProperty, which the controller then watches.
-func clusterPropertyServed(mapper meta.RESTMapper) (bool, error) {
-	_, err := mapper.RESTMapping(multicluster.ClusterPropertyGVK.GroupKind(), multicluster.ClusterPropertyGVK.Version)
-	if meta.IsNoMatchError(err) {
-		return false, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("discover the ClusterProperty API for the pool's exports: %w", err)
-	}
-	return true, nil
 }

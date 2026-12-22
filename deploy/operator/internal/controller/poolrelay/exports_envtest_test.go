@@ -48,11 +48,11 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-// testCRD returns a CustomResourceDefinition that serves kind in group at
-// version only and keeps any field: a stand-in for the MCS and About APIs, whose
-// CRDs the operator does not ship.
-func testCRD(group, kind, plural, version string, scope apiextensionsv1.ResourceScope) *apiextensionsv1.CustomResourceDefinition {
-	return &apiextensionsv1.CustomResourceDefinition{
+// testCRD returns a CustomResourceDefinition that serves kind in group at each of
+// versions, stores the first, and keeps any field: a stand-in for the MCS and
+// About APIs, whose CRDs the operator does not ship.
+func testCRD(group, kind, plural string, scope apiextensionsv1.ResourceScope, versions ...string) *apiextensionsv1.CustomResourceDefinition {
+	crd := &apiextensionsv1.CustomResourceDefinition{
 		Name: plural + "." + group,
 		Spec: apiextensionsv1.CustomResourceDefinitionSpec{
 			Group: group,
@@ -60,38 +60,59 @@ func testCRD(group, kind, plural, version string, scope apiextensionsv1.Resource
 				Kind: kind, ListKind: kind + "List", Plural: plural, Singular: strings.ToLower(kind),
 			},
 			Scope: scope,
-			Versions: []apiextensionsv1.CustomResourceDefinitionVersion{{
-				Name: version, Served: true, Storage: true,
-				Schema: &apiextensionsv1.CustomResourceValidation{OpenAPIV3Schema: &apiextensionsv1.JSONSchemaProps{
-					Type: "object", XPreserveUnknownFields: new(true),
-				}},
-				Subresources: &apiextensionsv1.CustomResourceSubresources{
-					Status: &apiextensionsv1.CustomResourceSubresourceStatus{},
-				},
-			}},
 		},
 	}
+	for i, version := range versions {
+		crd.Spec.Versions = append(crd.Spec.Versions, apiextensionsv1.CustomResourceDefinitionVersion{
+			Name: version, Served: true, Storage: i == 0,
+			Schema: &apiextensionsv1.CustomResourceValidation{OpenAPIV3Schema: &apiextensionsv1.JSONSchemaProps{
+				Type: "object", XPreserveUnknownFields: new(true),
+			}},
+			Subresources: &apiextensionsv1.CustomResourceSubresources{
+				Status: &apiextensionsv1.CustomResourceSubresourceStatus{},
+			},
+		})
+	}
+	return crd
 }
 
 // startExportAPIServer starts an API server with the operator's CRDs and
-// stand-ins for the ServiceExport API, served at serviceExportVersion only, and
-// for the About API's ClusterProperty. It runs no garbage collector.
+// stand-ins for the ServiceExport API, served at serviceExportVersion only, or
+// not at all when it is empty, and for the About API's ClusterProperty, served at
+// clusterPropertyTestVersion only. It runs no garbage collector.
 func startExportAPIServer(t *testing.T, serviceExportVersion string) *rest.Config {
 	t.Helper()
-	// about.k8s.io is a protected API group, so its CRD needs the approval
-	// annotation that the About API's own CRD has.
-	clusterProperties := testCRD(multicluster.ClusterPropertyGVK.Group, multicluster.ClusterPropertyGVK.Kind,
-		"clusterproperties", multicluster.ClusterPropertyGVK.Version, apiextensionsv1.ClusterScoped)
-	clusterProperties.Annotations = map[string]string{
-		apiextensionsv1.KubeAPIApprovedAnnotation: "https://github.com/kubernetes/enhancements/pull/3084",
+	var serviceExportVersions []string
+	if serviceExportVersion != "" {
+		serviceExportVersions = []string{serviceExportVersion}
+	}
+	return startMultiClusterAPIServer(t, serviceExportVersions, []string{clusterPropertyTestVersion})
+}
+
+// startMultiClusterAPIServer starts an API server with the operator's CRDs and
+// stand-ins for the ServiceExport API and the About API's ClusterProperty, each
+// served at its versions with the first stored, or not at all without one. It
+// runs no garbage collector.
+func startMultiClusterAPIServer(t *testing.T, serviceExportVersions, clusterPropertyVersions []string) *rest.Config {
+	t.Helper()
+	var crds []*apiextensionsv1.CustomResourceDefinition
+	if len(clusterPropertyVersions) > 0 {
+		// about.k8s.io is a protected API group, so its CRD needs the approval
+		// annotation that the About API's own CRD has.
+		clusterProperties := testCRD(multicluster.ClusterPropertyGroupKind.Group, multicluster.ClusterPropertyGroupKind.Kind,
+			"clusterproperties", apiextensionsv1.ClusterScoped, clusterPropertyVersions...)
+		clusterProperties.Annotations = map[string]string{
+			apiextensionsv1.KubeAPIApprovedAnnotation: "https://github.com/kubernetes/enhancements/pull/3084",
+		}
+		crds = append(crds, clusterProperties)
+	}
+	if len(serviceExportVersions) > 0 {
+		crds = append(crds, testCRD(multicluster.ServiceExportGroupKind.Group, multicluster.ServiceExportGroupKind.Kind,
+			"serviceexports", apiextensionsv1.NamespaceScoped, serviceExportVersions...))
 	}
 	environment := &envtest.Environment{
-		CRDDirectoryPaths: []string{filepath.Join("..", "..", "..", "config", "crd", "bases")},
-		CRDs: []*apiextensionsv1.CustomResourceDefinition{
-			testCRD(multicluster.ServiceExportGroupKind.Group, multicluster.ServiceExportGroupKind.Kind,
-				"serviceexports", serviceExportVersion, apiextensionsv1.NamespaceScoped),
-			clusterProperties,
-		},
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "..", "config", "crd", "bases")},
+		CRDs:                  crds,
 		ErrorIfCRDPathMissing: true,
 	}
 	config, err := environment.Start()
@@ -108,9 +129,13 @@ func startExportAPIServer(t *testing.T, serviceExportVersion string) *rest.Confi
 
 // relayControllerOptions configures the Relay controller that a test starts.
 type relayControllerOptions struct {
-	// version is the multicluster.x-k8s.io version that the gate resolved: the
-	// one at which the API server serves ServiceExports.
-	version string
+	// serviceExportVersion, when set, replaces the multicluster.x-k8s.io version
+	// that the operator resolves, as for an earlier operator that wrote
+	// ServiceExports only at v1alpha1.
+	serviceExportVersion string
+	// mcsImplementation is the deprecated operator setting, which exports the
+	// Relays that leave spec.export unset.
+	mcsImplementation configv1alpha1.MCSImplementation
 	// restricted is the namespace that a namespace-restricted operator manages,
 	// or empty for an operator that manages every namespace.
 	restricted string
@@ -119,8 +144,8 @@ type relayControllerOptions struct {
 }
 
 // startRelayController starts a manager that runs the Relay controller with the
-// pool's exports on, for standard MCS, and returns a function that stops the
-// manager and waits for it.
+// feature gates that the operator resolves from the API server, and returns a
+// function that stops the manager and waits for it.
 func startRelayController(t *testing.T, config *rest.Config, options relayControllerOptions) func() {
 	t.Helper()
 	managerOptions := ctrl.Options{
@@ -144,13 +169,19 @@ func startRelayController(t *testing.T, config *rest.Config, options relayContro
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := Setup(manager, &configv1alpha1.OperatorConfiguration{
+	operatorConfig := &configv1alpha1.OperatorConfiguration{
 		Discovery:    configv1alpha1.DiscoveryConfiguration{Backend: configv1alpha1.DiscoveryBackendKubernetes},
-		MultiCluster: configv1alpha1.MultiClusterConfiguration{MCSImplementation: configv1alpha1.MCSImplementationStandard},
+		MultiCluster: configv1alpha1.MultiClusterConfiguration{MCSImplementation: options.mcsImplementation},
 		Namespace:    configv1alpha1.NamespaceConfiguration{Restricted: options.restricted},
-	}, &commoncontroller.RuntimeConfig{
-		Gate: features.Gates{MultiClusterExport: true, ServiceExportVersion: options.version},
-	}); err != nil {
+	}
+	gates, err := features.New(context.Background(), manager, operatorConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if options.serviceExportVersion != "" {
+		gates.ServiceExportVersion = options.serviceExportVersion
+	}
+	if err := Setup(manager, operatorConfig, &commoncontroller.RuntimeConfig{Gate: gates}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -318,6 +349,33 @@ func waitForExports(t *testing.T, c client.Client, relay *v1alpha1.DynamoPoolRel
 	})
 }
 
+// setExport sets the Relay's spec.export to export.
+func setExport(t *testing.T, c client.Client, relay *v1alpha1.DynamoPoolRelay, export v1alpha1.DynamoPoolRelayExport) {
+	t.Helper()
+	patch := client.MergeFrom(relay.DeepCopy())
+	relay.Spec.Export = export
+	if err := c.Patch(context.Background(), relay, patch); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// waitForExportedCondition waits until the Relay's Exported condition has
+// reason, or until the Relay has no Exported condition when reason is empty.
+func waitForExportedCondition(t *testing.T, c client.Client, relay *v1alpha1.DynamoPoolRelay, reason string) {
+	t.Helper()
+	eventually(t, fmt.Sprintf("the Exported condition with reason %q", reason), func() (bool, error) {
+		current := &v1alpha1.DynamoPoolRelay{}
+		if err := c.Get(context.Background(), client.ObjectKeyFromObject(relay), current); err != nil {
+			return false, err
+		}
+		condition := meta.FindStatusCondition(current.Status.Conditions, conditionExported)
+		if reason == "" {
+			return condition == nil, nil
+		}
+		return condition != nil && condition.Reason == reason, nil
+	})
+}
+
 // waitForRelayService waits until the controller publishes the Relay's Service,
 // or withdraws it.
 func waitForRelayService(t *testing.T, c client.Client, relay *v1alpha1.DynamoPoolRelay, published bool) {
@@ -396,10 +454,11 @@ func TestRelayControllerFollowsAReplacedDGD(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stop := startRelayController(t, config, relayControllerOptions{version: exportTestVersion})
+	stop := startRelayController(t, config, relayControllerOptions{})
 
-	t.Log("Create a DGD with a frontend component, and its DynamoPoolRelay from the checked-in sample")
+	t.Log("Create a DGD with a frontend component, and its DynamoPoolRelay from the checked-in sample, set to ask for export")
 	relay := readSampleRelay(t)
+	relay.Spec.Export = v1alpha1.DynamoPoolRelayExportServiceExport
 	createNamespace(t, apiClient, relay.Namespace)
 	first := createDGD(t, apiClient, relay, "Frontend")
 	if err := apiClient.Create(ctx, relay); err != nil {
@@ -502,7 +561,7 @@ func TestRelayControllerFollowsAReplacedDGD(t *testing.T) {
 	}
 	waitForDeletion(t, apiClient, second)
 	createDGD(t, apiClient, relay, "Api")
-	startRelayController(t, config, relayControllerOptions{version: exportTestVersion})
+	startRelayController(t, config, relayControllerOptions{})
 	waitForExports(t, apiClient, relay, poolRelayExport, relay.Name+"-api")
 	waitForRelayService(t, apiClient, relay, true)
 }
@@ -537,7 +596,6 @@ func TestRelayControllerRetriesFailedExports(t *testing.T) {
 	}
 	failing := &failingCreates{}
 	startRelayController(t, config, relayControllerOptions{
-		version: exportTestVersion,
 		wrap: func(c client.Client) client.Client {
 			failing.Client = c
 			return failing
@@ -546,6 +604,7 @@ func TestRelayControllerRetriesFailedExports(t *testing.T) {
 
 	t.Log("Create a pool whose DGD reports a terminal workload failure, and wait until its Relay is Ready")
 	relay := readSampleRelay(t)
+	relay.Spec.Export = v1alpha1.DynamoPoolRelayExportServiceExport
 	createNamespace(t, apiClient, relay.Namespace)
 	dgd := createDGD(t, apiClient, relay, "Frontend")
 	reportTerminalFailure(t, apiClient, dgd, "Grove is disabled")
@@ -581,15 +640,17 @@ func TestRelayControllerWorksAtTheResolvedVersion(t *testing.T) {
 	ctx := context.Background()
 	// A version other than the one the other tests' clusters serve.
 	const version = "v1beta1"
-	config := startExportAPIServer(t, version)
+	config := startMultiClusterAPIServer(t, []string{version}, []string{version})
 	apiClient, err := client.New(config, client.Options{Scheme: newExportTestScheme(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	startRelayController(t, config, relayControllerOptions{version: version})
+	startRelayController(t, config, relayControllerOptions{})
 
-	t.Log("Create a pool in a cluster that serves ServiceExports only at " + version)
+	t.Log("Create a pool that asks for export in a cluster that serves ServiceExports and ClusterProperties only at " +
+		version)
 	relay := readSampleRelay(t)
+	relay.Spec.Export = v1alpha1.DynamoPoolRelayExportServiceExport
 	createNamespace(t, apiClient, relay.Namespace)
 	createDGD(t, apiClient, relay, "Frontend")
 	if err := apiClient.Create(ctx, relay); err != nil {
@@ -620,6 +681,101 @@ func TestRelayControllerWorksAtTheResolvedVersion(t *testing.T) {
 		export := poolRelayExport()
 		return export != nil && export.GetUID() != deleted.GetUID(), nil
 	})
+
+	t.Log("Give the cluster an ID in its ClusterSet at " + version + " that differs from the Relay's clusterId")
+	property := newClusterIDProperty(relay.Spec.ClusterID + "-east")
+	property.SetGroupVersionKind(multicluster.ClusterPropertyGroupKind.WithVersion(version))
+	if err := apiClient.Create(ctx, property); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Log("The controller watches and reads ClusterProperties at that version too, so it reports the mismatch")
+	waitForExportedCondition(t, apiClient, relay, reasonClusterIDMismatch)
+}
+
+func TestRelayControllerKeepsTheExportsThatAnEarlierOperatorWrote(t *testing.T) {
+	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
+		t.Skip("KUBEBUILDER_ASSETS is needed for the controller API test")
+	}
+	ctx := context.Background()
+
+	t.Log("Serve ServiceExports as mcs-api v0.5.2 does: at v1beta1, which it stores, and at v1alpha1")
+	config := startMultiClusterAPIServer(t, []string{"v1beta1", "v1alpha1"}, []string{clusterPropertyTestVersion})
+	apiClient, err := client.New(config, client.Options{Scheme: newExportTestScheme(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Log("An operator that writes ServiceExports at v1alpha1 with Create, as 1.8.0 did with " +
+		"multiCluster.mcsImplementation set, exports a pool whose Relay has no export field")
+	relay := readSampleRelay(t)
+	createNamespace(t, apiClient, relay.Namespace)
+	createDGD(t, apiClient, relay, "Frontend")
+	if err := apiClient.Create(ctx, relay); err != nil {
+		t.Fatal(err)
+	}
+	karmada := configv1alpha1.MCSImplementationKarmada
+	stopEarlier := startRelayController(t, config, relayControllerOptions{serviceExportVersion: "v1alpha1", mcsImplementation: karmada})
+	poolRelayExport, frontendExport := multicluster.PoolRelayServiceName(relay.Name), relay.Name+"-frontend"
+	waitForExports(t, apiClient, relay, poolRelayExport, frontendExport)
+	stopEarlier()
+	written := exportsByName(t, apiClient, relay.Namespace)
+
+	t.Log("While no operator runs, someone removes the DGD label from the frontend's export")
+	unlabeled := written[frontendExport].DeepCopy()
+	unlabeled.SetLabels(nil)
+	if err := apiClient.Update(ctx, unlabeled); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Log("Upgrade the operator, which keeps the setting and resolves v1beta1: it repairs the export at that version")
+	stopUpgraded := startRelayController(t, config, relayControllerOptions{mcsImplementation: karmada})
+	eventually(t, "the frontend export's DGD label", func() (bool, error) {
+		export := exportsByName(t, apiClient, relay.Namespace)[frontendExport]
+		return export != nil && maps.Equal(export.GetLabels(), written[poolRelayExport].GetLabels()), nil
+	})
+
+	t.Log("It kept both exports, did not write the untouched one, and repaired the other with one apply at v1beta1")
+	exports := exportsByName(t, apiClient, relay.Namespace)
+	for name, export := range written {
+		if exports[name] == nil || exports[name].GetUID() != export.GetUID() {
+			t.Fatalf("export %s was not kept", name)
+		}
+	}
+	if got, want := exports[poolRelayExport].GetResourceVersion(), written[poolRelayExport].GetResourceVersion(); got != want {
+		t.Fatalf("the untouched export was written: resourceVersion %s, want %s", got, want)
+	}
+	var applies []string
+	for _, entry := range exports[frontendExport].GetManagedFields() {
+		if entry.Manager == exportFieldManager && entry.Operation == metav1.ManagedFieldsOperationApply {
+			applies = append(applies, entry.APIVersion)
+		}
+	}
+	if want := []string{"multicluster.x-k8s.io/v1beta1"}; !slices.Equal(applies, want) {
+		t.Fatalf("the operator's applies to the repaired export are at %v, want %v", applies, want)
+	}
+	waitForExportedCondition(t, apiClient, relay, reasonExported)
+
+	t.Log("Follow the deprecation notice: set export to ServiceExport, and restart the operator without the setting")
+	stopUpgraded()
+	setExport(t, apiClient, relay, v1alpha1.DynamoPoolRelayExportServiceExport)
+	startRelayController(t, config, relayControllerOptions{})
+	eventually(t, "the Relay's new generation observed", func() (bool, error) {
+		current := &v1alpha1.DynamoPoolRelay{}
+		err := apiClient.Get(ctx, client.ObjectKeyFromObject(relay), current)
+		return err == nil && current.Status.ObservedGeneration == relay.Generation, err
+	})
+
+	t.Log("The operator reconciled the new generation without writing, adding or deleting an export")
+	migrated := exportsByName(t, apiClient, relay.Namespace)
+	if len(migrated) != len(exports) {
+		t.Fatalf("the migration left %d exports, want %d", len(migrated), len(exports))
+	}
+	for name, export := range exports {
+		if migrated[name] == nil || migrated[name].GetResourceVersion() != export.GetResourceVersion() {
+			t.Fatalf("export %s changed in the migration", name)
+		}
+	}
 }
 
 func TestNamespaceRestrictedRelayControllerFollowsTheClusterID(t *testing.T) {
@@ -637,9 +793,11 @@ func TestNamespaceRestrictedRelayControllerFollowsTheClusterID(t *testing.T) {
 		t.Fatal(err)
 	}
 	relay := readSampleRelay(t)
-	startRelayController(t, config, relayControllerOptions{version: exportTestVersion, restricted: relay.Namespace})
+	relay.Spec.Export = v1alpha1.DynamoPoolRelayExportServiceExport
+	startRelayController(t, config, relayControllerOptions{restricted: relay.Namespace})
 
-	t.Log("Create a pool in the namespace that a namespace-restricted operator manages, in a cluster with no ID in its ClusterSet")
+	t.Log("Without the deprecated setting multiCluster.mcsImplementation, create a pool that asks for export in the " +
+		"namespace that a namespace-restricted operator manages, in a cluster with no ID in its ClusterSet")
 	createNamespace(t, apiClient, relay.Namespace)
 	createDGD(t, apiClient, relay, "Frontend")
 	if err := apiClient.Create(ctx, relay); err != nil {
@@ -710,6 +868,109 @@ func TestNamespaceRestrictedRelayControllerFollowsTheClusterID(t *testing.T) {
 	}
 	waitForRelayService(t, apiClient, relay, true)
 	waitForExports(t, apiClient, relay, multicluster.PoolRelayServiceName(relay.Name), relay.Name+"-frontend")
+}
+
+func TestRelayControllerExportsWhatTheRelayAsks(t *testing.T) {
+	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
+		t.Skip("KUBEBUILDER_ASSETS is needed for the controller API test")
+	}
+	ctx := context.Background()
+	config := startExportAPIServer(t, exportTestVersion)
+	apiClient, err := client.New(config, client.Options{Scheme: newExportTestScheme(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Log("Create a pool whose Relay leaves export unset")
+	relay := readSampleRelay(t)
+	createNamespace(t, apiClient, relay.Namespace)
+	createDGD(t, apiClient, relay, "Frontend")
+	if err := apiClient.Create(ctx, relay); err != nil {
+		t.Fatal(err)
+	}
+	poolRelayExport := multicluster.PoolRelayServiceName(relay.Name)
+	frontendExport := relay.Name + "-frontend"
+
+	t.Log("Start an operator upgraded from 1.8 that keeps the deprecated setting: it exports the pool")
+	stop := startRelayController(t, config, relayControllerOptions{mcsImplementation: configv1alpha1.MCSImplementationKarmada})
+	waitForExports(t, apiClient, relay, poolRelayExport, frontendExport)
+	waitForExportedCondition(t, apiClient, relay, reasonExported)
+
+	t.Log("Restart the operator without the setting: the Relay withdraws its exports and removes its Exported condition")
+	stop()
+	startRelayController(t, config, relayControllerOptions{})
+	waitForExports(t, apiClient, relay)
+	waitForExportedCondition(t, apiClient, relay, "")
+	waitForRelayService(t, apiClient, relay, true)
+
+	t.Log("Read the Relay's Deployment, to check that spec.export never changes it")
+	deploymentKey := types.NamespacedName{Namespace: relay.Namespace, Name: multicluster.PoolRelayServiceName(relay.Name)}
+	before := &appsv1.Deployment{}
+	if err := apiClient.Get(ctx, deploymentKey, before); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Log("Set export to ServiceExport: the pool is exported again")
+	setExport(t, apiClient, relay, v1alpha1.DynamoPoolRelayExportServiceExport)
+	waitForExports(t, apiClient, relay, poolRelayExport, frontendExport)
+	waitForExportedCondition(t, apiClient, relay, reasonExported)
+
+	t.Log("Set export to None: the Relay withdraws its exports and removes its Exported condition")
+	setExport(t, apiClient, relay, v1alpha1.DynamoPoolRelayExportNone)
+	waitForExports(t, apiClient, relay)
+	waitForExportedCondition(t, apiClient, relay, "")
+	waitForRelayService(t, apiClient, relay, true)
+
+	t.Log("The Relay's Deployment kept its generation, so no Relay Pod restarted")
+	after := &appsv1.Deployment{}
+	if err := apiClient.Get(ctx, deploymentKey, after); err != nil {
+		t.Fatal(err)
+	}
+	if after.Generation != before.Generation {
+		t.Fatalf("the Relay's Deployment went from generation %d to %d", before.Generation, after.Generation)
+	}
+}
+
+func TestRelayControllerReportsAClusterWithoutServiceExports(t *testing.T) {
+	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
+		t.Skip("KUBEBUILDER_ASSETS is needed for the controller API test")
+	}
+	ctx := context.Background()
+	config := startExportAPIServer(t, "")
+	scheme := newExportTestScheme(t)
+	if err := eventsv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	apiClient, err := client.New(config, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	startRelayController(t, config, relayControllerOptions{})
+
+	t.Log("In a cluster that serves no ServiceExport API, create a pool whose Relay asks for export")
+	relay := readSampleRelay(t)
+	relay.Spec.Export = v1alpha1.DynamoPoolRelayExportServiceExport
+	createNamespace(t, apiClient, relay.Namespace)
+	createDGD(t, apiClient, relay, "Frontend")
+	if err := apiClient.Create(ctx, relay); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Log("The Relay publishes its Service, and reports with a Warning event that the pool cannot be exported")
+	waitForRelayService(t, apiClient, relay, true)
+	waitForExportedCondition(t, apiClient, relay, reasonServiceExportUnavailable)
+	eventually(t, "a ServiceExportUnavailable event that says how to fix it", func() (bool, error) {
+		for _, note := range relayEventNotes(t, apiClient, relay, reasonServiceExportUnavailable) {
+			if strings.Contains(note, "install a Multi-Cluster Services (MCS) implementation, then restart the operator") {
+				return true, nil
+			}
+		}
+		return false, nil
+	})
+
+	t.Log("Set export to None: the Relay removes its Exported condition")
+	setExport(t, apiClient, relay, v1alpha1.DynamoPoolRelayExportNone)
+	waitForExportedCondition(t, apiClient, relay, "")
 }
 
 // relayEventNotes returns the notes of the events with reason that regard relay.

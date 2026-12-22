@@ -209,8 +209,9 @@ kubectl get dynamopoolrelays -A \
 
 Give each one a new `clusterId` in the
 [DNS-1123 format](#dynamopoolrelay-cluster-ids-are-dns-1123-subdomains). With MCS, use the name
-that the MCS implementation gives this cluster: its ID in its ClusterSet with `mcs`, or its member
-cluster name with `karmada`. Without MCS, any such name that is unique per cluster works. If the
+under which the Global Discovery Service lists this cluster's pools: the cluster's ID in its
+ClusterSet with an MCS implementation that follows the About API, or its member cluster name with
+Karmada. Without MCS, any such name that is unique per cluster works. If the
 relay's `podTemplate` sets `DYN_RELAY_ROUTING_POOL` (`<cluster>/<namespace>/<DGD>`), set its
 cluster to the new `clusterId` in the same edit. A `clusterId` without `$` reaches the Relay
 unchanged before and after the upgrade.
@@ -230,24 +231,88 @@ every Pod that `kubectl get pods` lists has a line, and all lines show the same 
 the rules above. A `clusterId` such as `$(POD_NAME)` gave each Pod its own value, which changed
 whenever the Pod was replaced, so there is no one name to keep.
 
+##### PoolRelay exports follow `spec.export`
+
+**Change:** A `DynamoPoolRelay`'s new `spec.export` says whether the operator exports its pool to
+the other clusters of its ClusterSet. `ServiceExport` exports the pool with standard
+`multicluster.x-k8s.io` ServiceExports, which the operator writes the same way for every
+Multi-Cluster Services (MCS) implementation, and `None` exports nothing. The operator setting
+`dynamo-operator.dynamo.multiCluster.mcsImplementation` is deprecated. Set to `mcs` or `karmada`, it
+still exports each relay that leaves `spec.export` unset, and the operator logs a deprecation
+message when it starts. Both values now behave the same:
+
+- The operator exports Service names of up to 63 characters. With `karmada`, earlier operators
+  exported none longer than 55 characters, which Karmada cannot import, and reported
+  `ServiceNameTooLong` instead.
+- The operator checks each relay's `clusterId` against the cluster's ID in its ClusterSet wherever
+  the cluster serves the About API, and withholds a relay whose `clusterId` differs, as
+  [the next note](#poolrelays-whose-cluster-id-names-another-cluster-are-withheld) describes.
+  Earlier operators checked it only with `mcs`.
+- The operator writes ServiceExports at `v1beta1` where the cluster serves that version, and
+  otherwise at `v1alpha1`. Earlier operators always used `v1alpha1`.
+
+Clearing the setting now withdraws the exports of the relays that leave `spec.export` unset, and
+removes their `Exported` condition. Earlier operators left those exports in place, no longer
+maintained, until the relays were deleted.
+
+**Affected:**
+
+- With `karmada`, a pool Service whose name has 56 to 63 characters: `<dgd>-pool-relay` for a DGD
+  name of 45 to 52 characters, or a frontend component's `<dgd>-<component name>`. The operator
+  now exports it, and the relay's `Exported` condition no longer reports `ServiceNameTooLong`.
+  Karmada still does not import it, and reports that only on its control plane, as
+  [A Pool Is Missing with Karmada](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/kubernetes/kv-aware-routing/pool-relay.md#a-pool-is-missing-with-karmada)
+  describes.
+- With `karmada`, in a cluster that serves the About API, a relay whose `clusterId` differs from the
+  cluster's ID in its ClusterSet. The operator withholds it, as the next note describes.
+- Exports that an earlier operator left in place after the setting was cleared, of relays that
+  leave `spec.export` unset. The operator withdraws them when it starts.
+
+**Action:** With `karmada`, keep `clusterId` the member cluster's name, under which the Global
+Discovery Service lists the pool. Where the cluster's ID in its ClusterSet is another name, the
+operator withholds the relay: follow the next note's action before upgrading.
+
+To keep the exports that an earlier operator left in place after the setting was cleared, set
+`mcsImplementation` again before upgrading. Earlier CRDs have no `spec.export`, so set that field
+only after the upgrade. To move off the deprecated setting, set `spec.export: ServiceExport` on each
+relay that is to stay exported, and then clear the setting:
+
+```bash
+kubectl -n <namespace> patch dynamopoolrelay <name> --type merge -p '{"spec":{"export":"ServiceExport"}}'
+```
+
+**Existing deployments:** With the setting unchanged, the upgrade keeps every other export. This
+change restarts no relay's Pods, since `spec.export` changes no Relay Deployment; the notes above say
+which relays restart once for other reasons. Each time it starts, with or without the setting, the
+operator now looks up the ServiceExport API and, where the cluster serves it, the About API's
+ClusterProperty. A lookup that fails for any reason other than the API not being served stops the
+start. In a cluster that serves the ServiceExport API, an operator without the setting now watches
+ServiceExports and Services too, and ClusterProperties where they are served, and exports a pool once
+its relay sets `spec.export: ServiceExport`. A relay's `status.observedGeneration` now advances only
+once its exports are reconciled too, so it stays at the earlier generation while an export write keeps
+failing. Earlier operators advanced it before they wrote the exports.
+
 ##### PoolRelays whose cluster ID names another cluster are withheld
 
-**Change:** With `dynamo-operator.dynamo.multiCluster.mcsImplementation` set to `mcs`, the operator
-withholds a `DynamoPoolRelay` whose `clusterId` differs from the cluster's ID in its ClusterSet,
-which the About API's `ClusterProperty` `cluster.clusterset.k8s.io` holds. Until `clusterId`
-matches, it removes the relay's Deployment and Service and the pool's exports, and sets the relay's
-`Ready` and `Exported` conditions to `False` with reason `ClusterIDMismatch`. The 1.8.0 operator
-only reported the mismatch, in the relay's `Exported` condition and a Warning event, and kept the
-relay running; earlier operators did not check it. With `--pool-discovery mcs`, Global Routers now
-take a pool's models from its relay's state, which they match to a pool by `clusterId`, namespace
-and name. A relay that used another cluster's ID could add its models to that cluster's pool of the
-same namespace and name.
+**Change:** In a cluster that serves the About API, the operator withholds a `DynamoPoolRelay` that
+asks for export when its `clusterId` differs from the cluster's ID in its ClusterSet, which the
+About API's `ClusterProperty` `cluster.clusterset.k8s.io` holds. It does so with every MCS
+implementation, since it cannot tell which one imports the pool. Until `clusterId` matches, it
+removes the relay's Deployment and Service and the pool's exports, and sets the relay's `Ready` and
+`Exported` conditions to `False` with reason `ClusterIDMismatch`. The 1.8.0 operator checked the ID
+only with `mcsImplementation` set to `mcs`, only reported the mismatch, in the relay's `Exported`
+condition and a Warning event, and kept the relay running; earlier operators did not check it. With
+`--pool-discovery mcs`, Global Routers now take a pool's models from its relay's state, which they
+match to a pool by `clusterId`, namespace and name. A relay that used another cluster's ID could add
+its models to that cluster's pool of the same namespace and name.
 
-**Affected:** With `mcs`, each relay whose `clusterId` differs from the value of that
-`ClusterProperty`, in a cluster that serves the About API when the upgraded operator starts. With
-`--pool-discovery mcs`, the Global Discovery Service did not list their pools, so withholding them
-takes no requests away. With `--pool-discovery registrations`, it listed each such pool under the
-relay's `clusterId`, and the pool gets no requests while its relay is withheld.
+**Affected:** With `mcsImplementation` set, each relay whose `clusterId` differs from the value of
+that `ClusterProperty`, in a cluster that serves the About API when the upgraded operator starts.
+With `mcs` and `--pool-discovery mcs`, the Global Discovery Service did not list their pools, so
+withholding them takes no requests away. With `--pool-discovery registrations`, it listed each such
+pool under the relay's `clusterId`, and the pool gets no requests while its relay is withheld. With
+`karmada` and `--pool-discovery mcs`, it listed each such pool under the member cluster's name, and
+the pool also gets no requests while its relay is withheld.
 
 **Action:** Before upgrading, list each relay's `clusterId`, and the cluster's ID in its
 ClusterSet:
@@ -262,8 +327,10 @@ If the second command finds no property or prints an empty line, the operator wi
 Otherwise, set the `clusterId` of each relay whose `CLUSTER_ID` differs from that ID to that ID. Its
 Pods restart, and its pool takes the name `<cluster ID>/<namespace>/<DGD>`. If the relay's
 `podTemplate` sets `DYN_RELAY_ROUTING_POOL` (`<cluster>/<namespace>/<DGD>`), set its cluster to the
-same ID in the same edit. Compare the IDs rather than the relays' `Exported` reasons: the 1.8.0
-operator showed `ClusterIDMismatch` there only for a pool with no other export problem.
+same ID in the same edit. With `karmada`, also give the member cluster that ID as its name: Karmada
+cannot rename a member, so remove the cluster from Karmada and join it again under that name.
+Compare the IDs rather than the relays' `Exported` reasons: the 1.8.0 operator showed
+`ClusterIDMismatch` there only with `mcs`, and only for a pool with no other export problem.
 
 ##### LPX units-only deployment contract
 
@@ -1324,7 +1391,7 @@ Kubernetes: `>=1.30.0-0`
 | dynamo-operator.dynamo.serviceMesh.istio.clientCertificate | string | `""` | Path (in the istio-proxy sidecar's filesystem) to the client TLS certificate used for mTLS. REQUIRED when tlsMode is "MUTUAL"; ignored for other modes. |
 | dynamo-operator.dynamo.serviceMesh.istio.privateKey | string | `""` | Path (in the istio-proxy sidecar's filesystem) to the client TLS private key used for mTLS. REQUIRED when tlsMode is "MUTUAL"; ignored for other modes. |
 | dynamo-operator.dynamo.serviceMesh.istio.caCertificates | string | `""` | Optional path (in the istio-proxy sidecar's filesystem) to CA certificates used to verify the EPP server certificate. Used only when tlsMode is "MUTUAL". |
-| dynamo-operator.dynamo.multiCluster.mcsImplementation | string | `""` | MCS implementation that imports the exports: "mcs" for the SIG Multicluster API or "karmada". For each DGD with a DynamoPoolRelay of the same name, the operator then creates a ServiceExport for `<DGD name>-pool-relay` and for each frontend component's Service. Needs the multicluster.x-k8s.io/v1alpha1 ServiceExport API in this cluster. Empty exports nothing; clearing it leaves earlier exports in place until their DynamoPoolRelays are deleted. |
+| dynamo-operator.dynamo.multiCluster.mcsImplementation | string | `""` | Deprecated: set `spec.export: ServiceExport` on each DynamoPoolRelay instead. Set to `mcs` or `karmada`, which now behave the same, it exports each DynamoPoolRelay that leaves `spec.export` unset, and the operator then refuses to start without the multicluster.x-k8s.io ServiceExport API. Clearing it withdraws those exports. |
 | dynamo-operator.dynamo.metrics.prometheusEndpoint | string | `""` | Endpoint that services can use to retrieve metrics. If set, dynamo operator will automatically inject the PROMETHEUS_ENDPOINT environment variable into services it manages. Users can override the value of the PROMETHEUS_ENDPOINT environment variable by modifying the corresponding deployment's environment variables |
 | dynamo-operator.dynamo.mpiRun.secretName | string | `"mpi-run-ssh-secret"` | Name of the secret containing the SSH key for MPI Run |
 | dynamo-operator.webhook.certificateSecret.name | string | `"webhook-server-cert"` | Name of the Kubernetes secret containing webhook TLS certificates. The secret must contain three keys: tls.crt (server certificate), tls.key (server private key), and ca.crt (Certificate Authority certificate). |

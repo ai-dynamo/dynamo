@@ -10,11 +10,11 @@ package multicluster
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 
-	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
@@ -28,41 +28,33 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// ServiceExportGroupKind is the SIG Multicluster ServiceExport. Every supported
-// implementation reads it in the cluster that runs the Service, Karmada included:
-// its ServiceExport controller watches this kind in member clusters. Karmada
-// watches a member only while its control plane has propagated at least one
-// ServiceExport there, so keep one in place in each member. That setup is outside
-// the operator. The operator reads and writes it at the multicluster.x-k8s.io
-// version that the multiClusterExport feature gate resolved.
+// ServiceExportGroupKind is the SIG Multicluster ServiceExport (KEP-1645), which
+// an MCS implementation reads in the cluster that runs the Service. The operator
+// reads and writes it at the multicluster.x-k8s.io version that the
+// multiClusterExport feature gate resolved.
 var ServiceExportGroupKind = schema.GroupKind{
 	Group: "multicluster.x-k8s.io",
 	Kind:  "ServiceExport",
 }
 
-// ClusterPropertyGVK is the About API's ClusterProperty (KEP-2149), which holds
-// facts about the cluster for its ClusterSet.
-var ClusterPropertyGVK = schema.GroupVersionKind{
-	Group:   "about.k8s.io",
-	Version: "v1alpha1",
-	Kind:    "ClusterProperty",
+// ClusterPropertyGroupKind is the About API's ClusterProperty (KEP-2149), which
+// holds facts about the cluster for its ClusterSet. The operator reads it at the
+// newest about.k8s.io version that the cluster serves.
+var ClusterPropertyGroupKind = schema.GroupKind{
+	Group: "about.k8s.io",
+	Kind:  "ClusterProperty",
 }
 
 const (
 	// ClusterIDProperty names the ClusterProperty that holds the cluster's ID in its
-	// ClusterSet. A standard MCS implementation labels the EndpointSlices it imports
-	// with that ID, and the Global Discovery Service takes a pool's cluster from the
-	// label.
+	// ClusterSet. An MCS implementation that follows the About API labels the
+	// EndpointSlices it imports with that ID, and the Global Discovery Service takes
+	// a pool's cluster from the label.
 	ClusterIDProperty = "cluster.clusterset.k8s.io"
 
 	// poolRelayServiceSuffix names a pool's PoolRelay Service, as the Global
 	// Discovery Service expects by default.
 	poolRelayServiceSuffix = "-pool-relay"
-
-	// maxKarmadaServiceNameLength is the longest Service name Karmada imports.
-	// Karmada labels each collected slice kubernetes.io/service-name:
-	// derived-<service>, and a label value has at most 63 characters.
-	maxKarmadaServiceNameLength = 55
 )
 
 // PoolRelayServiceName returns the name of the PoolRelay Service of the DGD named
@@ -103,45 +95,15 @@ func ServiceNames(dgd *v1beta1.DynamoGraphDeployment) []string {
 	return names
 }
 
-// MaxServiceNameLength returns the longest Service name that implementation can
-// export with the cluster it came from. Standard implementations label imported
-// EndpointSlices with their source cluster, so any Service name works.
-func MaxServiceNameLength(implementation configv1alpha1.MCSImplementation) int {
-	if implementation == configv1alpha1.MCSImplementationKarmada {
-		return maxKarmadaServiceNameLength
-	}
-	return validation.DNS1035LabelMaxLength
-}
-
-// NameProblem is why a Service name cannot be exported.
-type NameProblem int
-
-const (
-	// NameExportable means that the implementation can export a Service of the name.
-	NameExportable NameProblem = iota
-	// NameInvalid means that no Service can have the name.
-	NameInvalid
-	// NameTooLong means that the implementation imports no Service name that long.
-	NameTooLong
-)
-
-// CheckServiceName returns whether implementation can export a Service named name
-// with the cluster it came from, and describes the problem when it cannot.
-func CheckServiceName(implementation configv1alpha1.MCSImplementation, name string) (NameProblem, string) {
+// CheckServiceName returns an error that says why no Service can be named name,
+// or nil when one can, and the operator then exports it. The operator applies no
+// MCS implementation's own limit: such limits are documented with the
+// implementation.
+func CheckServiceName(name string) error {
 	if problems := validation.IsDNS1035Label(name); len(problems) > 0 {
-		return NameInvalid, strings.Join(problems, "; ")
+		return errors.New(strings.Join(problems, "; "))
 	}
-	if maxLength := MaxServiceNameLength(implementation); len(name) > maxLength {
-		return NameTooLong, fmt.Sprintf("%s imports no Service name longer than %d characters", implementation, maxLength)
-	}
-	return NameExportable, ""
-}
-
-// UsesClusterSetID reports whether implementation labels the EndpointSlices it
-// imports with the cluster's ID in its ClusterSet, the ClusterIDProperty. Karmada
-// names its member clusters itself.
-func UsesClusterSetID(implementation configv1alpha1.MCSImplementation) bool {
-	return implementation == configv1alpha1.MCSImplementationStandard
+	return nil
 }
 
 // NewServiceExport returns an empty ServiceExport at version, to watch exports or
@@ -218,11 +180,11 @@ func ListExports(
 	return exports, nil
 }
 
-// NewClusterProperty returns an empty ClusterProperty, to watch properties or to
-// read one.
-func NewClusterProperty() *unstructured.Unstructured {
+// NewClusterProperty returns an empty ClusterProperty at the about.k8s.io version,
+// to watch properties or to read one.
+func NewClusterProperty(version string) *unstructured.Unstructured {
 	property := &unstructured.Unstructured{}
-	property.SetGroupVersionKind(ClusterPropertyGVK)
+	property.SetGroupVersionKind(ClusterPropertyGroupKind.WithVersion(version))
 	return property
 }
 
@@ -232,14 +194,13 @@ func ClusterPropertyValue(property *unstructured.Unstructured) string {
 	return value
 }
 
-// ReadClusterIDProperty returns the About API's ClusterProperty named
-// ClusterIDProperty, whose value is the cluster's ID in its ClusterSet, or nil
-// when the cluster has no such property or does not serve the About API. Any
-// other failure is an error. reader should be the manager's cache, which a watch
-// of ClusterProperties fills; without permission to list and watch them, that
-// watch never syncs, and the controller does not start.
-func ReadClusterIDProperty(ctx context.Context, reader client.Reader) (*unstructured.Unstructured, error) {
-	property := NewClusterProperty()
+// ReadClusterIDProperty reads the ClusterProperty that holds the cluster's ID in
+// its ClusterSet at the about.k8s.io version, or returns nil when there is no such
+// property or the cluster does not serve that version. Any other failure is an
+// error. reader should be the manager's cache: a watch at that version fills it,
+// and without permission to list and watch, the controller does not start.
+func ReadClusterIDProperty(ctx context.Context, reader client.Reader, version string) (*unstructured.Unstructured, error) {
+	property := NewClusterProperty(version)
 	err := reader.Get(ctx, client.ObjectKey{Name: ClusterIDProperty}, property)
 	if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
 		return nil, nil

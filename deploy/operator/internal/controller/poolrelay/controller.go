@@ -38,6 +38,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/csaupgrade"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -63,16 +64,27 @@ var errRegistrationEnvConflict = errors.New("remove it from the podTemplate; unt
 
 type reconciler struct {
 	client.Client
-	scheme *runtime.Scheme
+	scheme   *runtime.Scheme
+	recorder events.EventRecorder
+	// exportUnsetRelays is true while the deprecated operator setting
+	// multiCluster.mcsImplementation is set: a Relay that leaves spec.export unset
+	// is then exported, as before spec.export existed.
+	exportUnsetRelays bool
 	// exports configures the pool's ServiceExports, which the controller maintains
-	// when the multiClusterExport gate is on, and is nil otherwise.
+	// when the multiClusterExport gate is on. It is nil otherwise, when the cluster
+	// served no ServiceExport API as the operator started.
 	exports *exportSettings
 }
 
 // Setup registers the one-DGD Relay controller and its DGD dependency watch, and,
 // when the multiClusterExport gate is on, the watches of the pool's exports.
 func Setup(mgr ctrl.Manager, config *configv1alpha1.OperatorConfiguration, runtimeConfig *commoncontroller.RuntimeConfig) error {
-	r := &reconciler{Client: mgr.GetClient(), scheme: mgr.GetScheme()}
+	r := &reconciler{
+		Client:            mgr.GetClient(),
+		scheme:            mgr.GetScheme(),
+		recorder:          mgr.GetEventRecorder("dynamo-pool-relay"),
+		exportUnsetRelays: config.MultiCluster.MCSImplementation != configv1alpha1.MCSImplementationNone,
+	}
 	controllerBuilder := ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.DynamoPoolRelay{}).
 		WithEventFilter(eventFilter(config, runtimeConfig)).
@@ -87,10 +99,7 @@ func Setup(mgr ctrl.Manager, config *configv1alpha1.OperatorConfiguration, runti
 		Owns(&rbacv1.Role{}).
 		Owns(&rbacv1.RoleBinding{})
 	if runtimeConfig.Gate.Enabled(features.MultiClusterExport) {
-		var err error
-		if controllerBuilder, err = r.watchExports(mgr, controllerBuilder, config, runtimeConfig); err != nil {
-			return err
-		}
+		controllerBuilder = r.watchExports(mgr, controllerBuilder, config, runtimeConfig)
 	}
 	return controllerBuilder.Complete(r)
 }
@@ -181,7 +190,25 @@ func (r *reconciler) Reconcile(ctx context.Context, request ctrl.Request) (ctrl.
 		// An error requeues the Relay with backoff, which replaces the result.
 		return ctrl.Result{}, err
 	}
+
+	// Every write for this generation succeeded, the pool's exports included.
+	if err := r.observeGeneration(ctx, &relay); err != nil {
+		return ctrl.Result{}, err
+	}
 	return result, nil
+}
+
+// observeGeneration records in the Relay's status that its generation is
+// reconciled.
+func (r *reconciler) observeGeneration(ctx context.Context, relay *v1alpha1.DynamoPoolRelay) error {
+	if relay.Status.ObservedGeneration == relay.Generation {
+		return nil
+	}
+	relay.Status.ObservedGeneration = relay.Generation
+	if err := r.Status().Update(ctx, relay); err != nil {
+		return fmt.Errorf("failed to update the observed generation: %w", err)
+	}
+	return nil
 }
 
 // publish applies the Relay's resources and Deployment, and reports the
@@ -213,7 +240,7 @@ func (r *reconciler) publish(
 	if ready {
 		reason, message = "ListenerAvailable", "All requested Relay listeners are available"
 	}
-	if err := r.setStatus(ctx, relay, ready, reason, message, multicluster.PoolRelayServiceName(relay.Name), available, true); err != nil {
+	if err := r.setStatus(ctx, relay, ready, reason, message, multicluster.PoolRelayServiceName(relay.Name), available); err != nil {
 		return ctrl.Result{}, err
 	}
 	if !ready {
@@ -280,8 +307,15 @@ func (r *reconciler) withdraw(
 	if err := r.withdrawExports(ctx, relay, problems); err != nil {
 		cleanupErrors = append(cleanupErrors, err)
 	}
-	if err := r.setStatus(ctx, relay, false, reason, message, "", 0, len(cleanupErrors) == 0); err != nil {
+	if err := r.setStatus(ctx, relay, false, reason, message, "", 0); err != nil {
 		cleanupErrors = append(cleanupErrors, err)
+	}
+
+	// The generation is observed only once all of its withdrawal succeeded.
+	if len(cleanupErrors) == 0 {
+		if err := r.observeGeneration(ctx, relay); err != nil {
+			cleanupErrors = append(cleanupErrors, err)
+		}
 	}
 	return ctrl.Result{}, errors.Join(cleanupErrors...)
 }
@@ -432,16 +466,13 @@ func (r *reconciler) reportApplyFailure(ctx context.Context, relay *v1alpha1.Dyn
 	return r.Status().Update(ctx, relay)
 }
 
-func (r *reconciler) setStatus(ctx context.Context, relay *v1alpha1.DynamoPoolRelay, ready bool, reason, message, endpoint string, available int32, advanceGeneration bool) error {
+func (r *reconciler) setStatus(ctx context.Context, relay *v1alpha1.DynamoPoolRelay, ready bool, reason, message, endpoint string, available int32) error {
 	before := relay.DeepCopy()
 	condition := metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, Reason: reason, Message: message, ObservedGeneration: relay.Generation}
 	if ready {
 		condition.Status = metav1.ConditionTrue
 	}
 	meta.SetStatusCondition(&relay.Status.Conditions, condition)
-	if advanceGeneration {
-		relay.Status.ObservedGeneration = relay.Generation
-	}
 	relay.Status.AvailableReplicas = available
 	relay.Status.Endpoint = ""
 	if endpoint != "" {
