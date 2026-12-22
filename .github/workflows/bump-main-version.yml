@@ -400,7 +400,8 @@ jobs:
             exit 0
           else
             # A previous run may have pushed the branch before PR creation failed.
-            lease=$(git ls-remote origin "refs/heads/$branch" | cut -f1)
+            lease=$(git ls-remote origin "refs/heads/$branch" |
+              awk -v ref="refs/heads/$branch" '$2 == ref {print $1}')
             if [[ -n "$lease" ]]; then
               gh api "repos/${GH_REPO}/commits/${lease}" | jq -e --arg bot "$bot" '
                 .author.login == $bot and .committer.login == $bot and
