@@ -806,12 +806,6 @@ async def test_predict_plugin_throttled_by_execution_interval(ctx_factory):
     assert stub.call_counts["Predict"] == 2
 
 
-# ---------------------------------------------------------------------------
-# Circuit breaker fault classification: client errors must not trip CB or
-# evict HOLD_LAST caches, while backend/transport faults still do.
-# ---------------------------------------------------------------------------
-
-
 def test_is_circuit_breaker_fault_classification():
     assert is_circuit_breaker_fault(PluginClientError("bad request")) is False
     assert is_circuit_breaker_fault(PluginTimeoutError("timed out")) is True
