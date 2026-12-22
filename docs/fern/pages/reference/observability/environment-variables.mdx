@@ -84,7 +84,9 @@ Every Dynamo process reads its own environment at startup, so set these on each 
 
 <ParamField path="DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN" type="string" default="unset">
   Operator bearer token for the SGLang sidecar weight-check route on the worker system listener.
-  An unset or empty value disables the route. Configure this token from a Kubernetes Secret.
+  An unset or empty value disables the route. A malformed token, including one with a trailing
+  newline, disables the route and logs a warning. The worker still starts and serves inference.
+  Configure this token from a Kubernetes Secret.
 </ParamField>
 
 <ParamField path="DYN_HTTP_PORT" type="integer" default="8000">

@@ -807,23 +807,29 @@ impl LLMEngine for SglangEngine {
             Ok(token) if !token.is_empty() => token,
             Ok(_) | Err(std::env::VarError::NotPresent) => return Ok(()),
             Err(std::env::VarError::NotUnicode(_)) => {
-                return Err(client::protocol_error(format!(
-                    "{} must be valid Unicode",
-                    DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN
-                )));
+                tracing::warn!(
+                    env_var = DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN,
+                    "SGLang weight checksum route disabled: bearer token must be valid Unicode"
+                );
+                return Ok(());
             }
         };
         let runtime = endpoint.drt();
-        http.register_weight_checksums(
+        // The diagnostic route is optional, so registration failures must not block model publication.
+        if let Err(error) = http.register_weight_checksums(
             runtime.engine_routes(),
             &token,
             runtime.runtime().shutdown_started_token(),
             self.cancel.clone(),
             self.lost.clone(),
-        )
-        .map_err(|error| {
-            client::protocol_error(format!("registering SGLang weight checksum route: {error}"))
-        })
+        ) {
+            tracing::warn!(
+                env_var = DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN,
+                %error,
+                "SGLang weight checksum route disabled"
+            );
+        }
+        Ok(())
     }
 
     async fn cleanup(&self) -> Result<(), DynamoError> {

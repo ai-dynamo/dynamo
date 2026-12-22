@@ -2104,17 +2104,19 @@ async fn sglang_worker_weight_checksums_use_one_native_check_for_all_ranks() {
         .unwrap()
         .endpoint("generate");
     const TOKEN: &str = "test-operator-token";
-    temp_env::async_with_vars([(DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN, None::<&str>)], async {
-        engine.on_endpoint_ready(endpoint.clone()).await.unwrap();
-    })
-    .await;
-    assert!(
-        !runtime
-            .engine_routes()
-            .routes()
-            .iter()
-            .any(|route| route == "control/weights_checker")
-    );
+    for token in [None, Some("test-operator-token\n")] {
+        temp_env::async_with_vars([(DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN, token)], async {
+            engine.on_endpoint_ready(endpoint.clone()).await.unwrap();
+        })
+        .await;
+        assert!(
+            !runtime
+                .engine_routes()
+                .routes()
+                .iter()
+                .any(|route| route == "control/weights_checker")
+        );
+    }
 
     temp_env::async_with_vars([(DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN, Some(TOKEN))], async {
         engine.on_endpoint_ready(endpoint).await.unwrap();
