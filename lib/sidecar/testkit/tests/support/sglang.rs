@@ -944,7 +944,7 @@ pub fn logical_request_id(rid: &str) -> &str {
 pub mod http {
     use std::collections::HashMap;
     use std::io;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
 
     use dynamo_sidecar_testkit::control::{Controller, Protocol};
@@ -975,11 +975,17 @@ pub mod http {
         }
     }
 
+    struct WeightCheckOptions {
+        tp_size: AtomicU32,
+        pp_size: AtomicU32,
+        require_auth: AtomicBool,
+    }
+
     pub struct Peer {
         server: TestServer,
         aborts: Aborts,
         weight_checks: Arc<Mutex<Vec<Value>>>,
-        tp_size: Arc<AtomicU32>,
+        weight_check_options: Arc<WeightCheckOptions>,
         held: Arc<Mutex<HashMap<String, Arc<ResponseGate>>>>,
     }
 
@@ -1015,8 +1021,12 @@ pub mod http {
             let server_aborts = aborts.clone();
             let weight_checks = Arc::new(Mutex::new(Vec::new()));
             let server_weight_checks = weight_checks.clone();
-            let tp_size = Arc::new(AtomicU32::new(1));
-            let server_tp_size = tp_size.clone();
+            let weight_check_options = Arc::new(WeightCheckOptions {
+                tp_size: AtomicU32::new(1),
+                pp_size: AtomicU32::new(1),
+                require_auth: AtomicBool::new(false),
+            });
+            let server_options = weight_check_options.clone();
             let server = TestServer::start(move |listener, _shutdown| async move {
                 let mut connections = tokio::task::JoinSet::new();
                 loop {
@@ -1029,7 +1039,7 @@ pub mod http {
                                 server_aborts.clone(),
                                 Arc::clone(&server_held),
                                 Arc::clone(&server_weight_checks),
-                                server_tp_size.load(Ordering::Relaxed),
+                                Arc::clone(&server_options),
                             ));
                         }
                         result = connections.join_next(), if !connections.is_empty() => {
@@ -1044,13 +1054,27 @@ pub mod http {
                 server,
                 aborts,
                 weight_checks,
-                tp_size,
+                weight_check_options,
                 held,
             }
         }
 
         pub fn set_tp_size(&self, tp_size: u32) {
-            self.tp_size.store(tp_size, Ordering::Relaxed);
+            self.weight_check_options
+                .tp_size
+                .store(tp_size, Ordering::Relaxed);
+        }
+
+        pub fn set_pp_size(&self, pp_size: u32) {
+            self.weight_check_options
+                .pp_size
+                .store(pp_size, Ordering::Relaxed);
+        }
+
+        pub fn require_weight_check_auth(&self) {
+            self.weight_check_options
+                .require_auth
+                .store(true, Ordering::Relaxed);
         }
 
         pub fn weight_checks(&self) -> Vec<Value> {
@@ -1103,7 +1127,7 @@ pub mod http {
         aborts: Aborts,
         held: Arc<Mutex<HashMap<String, Arc<ResponseGate>>>>,
         weight_checks: Arc<Mutex<Vec<Value>>>,
-        tp_size: u32,
+        options: Arc<WeightCheckOptions>,
     ) -> anyhow::Result<()> {
         let mut reader = BufReader::new(socket);
         let mut line = String::new();
@@ -1118,6 +1142,7 @@ pub mod http {
             "{line}"
         );
         let mut length = 0;
+        let mut authorization = None;
         loop {
             line.clear();
             if reader.read_line(&mut line).await? == 0 {
@@ -1126,10 +1151,12 @@ pub mod http {
             if line == "\r\n" {
                 break;
             }
-            if let Some((name, value)) = line.split_once(':')
-                && name.eq_ignore_ascii_case("content-length")
-            {
-                length = value.trim().parse()?;
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = value.trim().parse()?;
+                } else if name.eq_ignore_ascii_case("authorization") {
+                    authorization = Some(value.trim().to_owned());
+                }
             }
         }
         if is_health {
@@ -1138,10 +1165,22 @@ pub mod http {
                 .await?;
             return Ok(());
         }
+        let tp_size = options.tp_size.load(Ordering::Relaxed);
+        let pp_size = options.pp_size.load(Ordering::Relaxed);
+        let require_auth = options.require_auth.load(Ordering::Relaxed);
         if is_server_info {
-            let body = json!({"language_only":false,"tp_size":tp_size,"pp_size":1}).to_string();
+            let (status, body) =
+                if require_auth && authorization.as_deref() != Some("Bearer native-api") {
+                    ("401 Unauthorized", json!({"error":"Unauthorized"}))
+                } else {
+                    (
+                        "200 OK",
+                        json!({"language_only":false,"tp_size":tp_size,"pp_size":pp_size}),
+                    )
+                };
+            let body = body.to_string();
             let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
             reader.write_all(head.as_bytes()).await?;
@@ -1152,7 +1191,11 @@ pub mod http {
         reader.read_exact(&mut body).await?;
         let request: Value = serde_json::from_slice(&body)?;
         if is_weight_check {
-            let (status, response) = if request["selector"] == "draft" {
+            let (status, response) = if require_auth
+                && authorization.as_deref() != Some("Bearer native-admin")
+            {
+                ("401 Unauthorized", json!({"error":"Unauthorized"}))
+            } else if request["selector"] == "draft" {
                 (
                     "400 Bad Request",
                     json!({"success":false,"message":"no draft runner"}),
@@ -1165,8 +1208,8 @@ pub mod http {
                         "message": "OK",
                         "per_engine_checksum": "engine-digest",
                         "ranks": [
-                            {"per_gpu_checksum":"gpu0","checksums":{"model.w":"a"},"parallelism_info":[{"role":"target","dp_rank":0}]},
-                            {"per_gpu_checksum":"gpu1","checksums":{"model.w":"b"},"parallelism_info":[{"role":"target","dp_rank":1}]}
+                            {"per_gpu_checksum":"gpu0","checksums":{"model.w":"a"},"parallelism_info":[{"role":"target","tp_rank":0,"tp_size":tp_size,"pp_rank":0,"pp_size":pp_size,"dp_rank":0}]},
+                            {"per_gpu_checksum":"gpu1","checksums":{"model.w":"b"},"parallelism_info":[{"role":"target","tp_rank":tp_size - 1,"tp_size":tp_size,"pp_rank":0,"pp_size":pp_size,"dp_rank":u32::from(tp_size == 1)}]}
                         ],
                     }),
                 )

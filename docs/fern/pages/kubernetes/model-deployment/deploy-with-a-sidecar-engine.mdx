@@ -235,6 +235,13 @@ token. Set `DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN` on the worker's `runtime` containe
 using `env[].valueFrom.secretKeyRef`. The sidecar omits the route when this
 setting is absent or empty.
 
+On SGLang 1.0.0 and later, set `SGLANG_ADMIN_API_KEY` from the same Secret key on
+both the SGLang engine and the `runtime` container. Use a separate Secret key
+for the operator token. If the engine uses `--admin-api-key`, the runtime value
+must match that key. On v0.5.23, the runtime can omit the native admin key.
+If SGLang 1.0.0 or later also uses `--api-key`, set `SGLANG_API_KEY` on the
+runtime from that key to allow the topology lookup for named tensor checks.
+
 Forward the worker Pod's system port (`9090` by default) and leave the command
 running. Repeat for each worker Pod you want to compare.
 
@@ -254,7 +261,9 @@ printf 'Authorization: Bearer %s\n' "$WEIGHT_CHECKSUM_TOKEN" |
     -H @- -H 'Content-Type: application/json' -d '{"action":"raw_checksum"}'
 ```
 
-One request checks all scheduler ranks in the engine deployment. Compare
+Weight checks support pipeline parallel size one (`PP=1`). The native SGLang
+listener returns weights from pipeline stage zero, and Dynamo rejects reports
+from deployments with multiple pipeline stages. For supported layouts, compare
 `per_engine_checksum` first. If it differs, match entries in `ranks` by
 `parallelism_info` and compare their tensor checksums.
 

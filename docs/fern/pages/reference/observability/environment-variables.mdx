@@ -89,6 +89,18 @@ Every Dynamo process reads its own environment at startup, so set these on each 
   Configure this token from a Kubernetes Secret.
 </ParamField>
 
+<ParamField path="SGLANG_ADMIN_API_KEY" type="string" default="unset">
+  Native SGLang admin key used by the sidecar to call `/weights_checker`.
+  Required on SGLang 1.0.0 and later. Set it on the sidecar from the same
+  Secret key as the engine's admin credential.
+</ParamField>
+
+<ParamField path="SGLANG_API_KEY" type="string" default="unset">
+  Native SGLang API key used by the sidecar for the topology lookup on
+  `/server_info`. Set it on the sidecar if the engine uses `--api-key` and you
+  run named tensor checks.
+</ParamField>
+
 <ParamField path="DYN_HTTP_PORT" type="integer" default="8000">
   Frontend HTTP port, where `dynamo_frontend_*` metrics are served at `/metrics`. Also configurable via the `--http-port` flag.
 

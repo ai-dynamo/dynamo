@@ -188,7 +188,12 @@ fn has_bearer_token(headers: &HeaderMap, expected: &HeaderValue) -> bool {
     values.next().is_none()
         && value.split_once(' ').is_some_and(|(scheme, token)| {
             scheme.eq_ignore_ascii_case("Bearer")
-                && bool::from(token.as_bytes().ct_eq(expected.as_bytes()))
+                && bool::from(
+                    token
+                        .trim_start_matches(' ')
+                        .as_bytes()
+                        .ct_eq(expected.as_bytes()),
+                )
         })
 }
 

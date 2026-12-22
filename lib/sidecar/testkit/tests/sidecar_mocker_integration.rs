@@ -2066,6 +2066,7 @@ async fn sglang_worker_weight_checksums_use_one_native_check_for_all_ranks() {
         DistributedRuntime, Runtime,
         config::environment_names::runtime::system::DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN,
         distributed::DistributedConfig,
+        pipeline::network::ResponsePlaneMode,
         system_status_server::{SystemProbePolicy, spawn_system_status_server},
     };
     use std::{sync::Arc, time::Duration};
@@ -2080,10 +2081,28 @@ async fn sglang_worker_weight_checksums_use_one_native_check_for_all_ranks() {
         peer.serve_http(Controller::default()).await;
     }
     let engine = peers[0].engine().await;
-    engine.start(0).await.unwrap();
+    let no_proxy = std::env::var("NO_PROXY")
+        .or_else(|_| std::env::var("no_proxy"))
+        .map_or_else(
+            |_| "127.0.0.1".to_string(),
+            |value| format!("127.0.0.1,{value}"),
+        );
+    temp_env::async_with_vars(
+        [
+            ("NO_PROXY", Some(no_proxy.as_str())),
+            ("no_proxy", Some(no_proxy.as_str())),
+        ],
+        engine.start(0),
+    )
+    .await
+    .unwrap();
+    peers[0].http().require_weight_check_auth();
     let runtime = DistributedRuntime::new(
         Runtime::from_current().unwrap(),
-        DistributedConfig::process_local(),
+        DistributedConfig {
+            response_plane: Some(ResponsePlaneMode::Tcp),
+            ..DistributedConfig::process_local()
+        },
     )
     .await
     .unwrap();
@@ -2118,9 +2137,14 @@ async fn sglang_worker_weight_checksums_use_one_native_check_for_all_ranks() {
         );
     }
 
-    temp_env::async_with_vars([(DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN, Some(TOKEN))], async {
-        engine.on_endpoint_ready(endpoint).await.unwrap();
-    })
+    temp_env::async_with_vars(
+        [
+            (DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN, Some(TOKEN)),
+            ("SGLANG_ADMIN_API_KEY", Some("native-admin")),
+            ("SGLANG_API_KEY", Some("native-api")),
+        ],
+        async { engine.on_endpoint_ready(endpoint).await.unwrap() },
+    )
     .await;
 
     let client = reqwest::Client::builder()
@@ -2150,7 +2174,13 @@ async fn sglang_worker_weight_checksums_use_one_native_check_for_all_ranks() {
         .unwrap();
     assert_eq!(invalid.status(), reqwest::StatusCode::BAD_REQUEST);
 
-    let reply = check().json(&requested).send().await.unwrap();
+    let reply = client
+        .post(&url)
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer  {TOKEN}"))
+        .json(&requested)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(reply.status(), reqwest::StatusCode::OK);
     let report: serde_json::Value = reply.json().await.unwrap();
     assert_eq!(report["per_engine_checksum"], "engine-digest");
@@ -2160,6 +2190,17 @@ async fn sglang_worker_weight_checksums_use_one_native_check_for_all_ranks() {
     peers[0].http().set_tp_size(2);
     let sharded = check().json(&requested).send().await.unwrap();
     assert_eq!(sharded.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let checksum = json!({"action":"checksum"});
+    let multi_tp = check().json(&checksum).send().await.unwrap();
+    assert_eq!(multi_tp.status(), reqwest::StatusCode::OK);
+
+    peers[0].http().set_pp_size(2);
+    let partial = check().json(&checksum).send().await.unwrap();
+    assert_eq!(partial.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+    let report: serde_json::Value = partial.json().await.unwrap();
+    assert_eq!(report["success"], false);
+    assert!(report.get("per_engine_checksum").is_none());
 
     let draft = json!({"selector":"draft"});
     let failed = check().json(&draft).send().await.unwrap();
@@ -2172,7 +2213,10 @@ async fn sglang_worker_weight_checksums_use_one_native_check_for_all_ranks() {
     let draining = check().send().await.unwrap();
     assert_eq!(draining.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
     engine.cleanup().await.unwrap();
-    assert_eq!(peers[0].http().weight_checks(), vec![requested, draft]);
+    assert_eq!(
+        peers[0].http().weight_checks(),
+        vec![requested, checksum.clone(), checksum, draft]
+    );
     assert!(peers[1].http().weight_checks().is_empty());
 
     runtime.primary_token().cancel();
