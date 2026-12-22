@@ -19,6 +19,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"time"
@@ -88,11 +89,12 @@ func (r groveReconcileRequest) DelegatedComponents() []nvidiacomv1beta1.DynamoCo
 func (r *DynamoGraphDeploymentReconciler) newGroveProgram() *groveProgram {
 	rollout := newDGDWorkerRolloutReconciler(r.Client, r.Recorder)
 	workloads := newGroveWorkloadsReconciler(r.Client, r.Recorder, rollout, r.Config, r.RuntimeConfig, r.DockerSecretRetriever)
-	workloads.apiReader = r.apiReader
+	workloads.apiReader = r.APIReader
 	return &groveProgram{
 		reader: r.Client,
 		sharedResources: newDGDSharedResourcesReconciler(
 			r.Client,
+			r.APIReader,
 			r.Recorder,
 			r.Config,
 			r.RuntimeConfig,
@@ -168,6 +170,12 @@ func (p *groveProgram) Reconcile(
 	checkpoints, err := p.sharedResources.Reconcile(ctx, req.DGD)
 	if checkpoints.Statuses != nil {
 		programResult.Status.Checkpoints = checkpoints.Statuses
+	}
+
+	// Persist the key marker in a separate pass before rendering workloads.
+	if errors.Is(err, errMPISSHKeyPending) {
+		programResult.Requeue = true
+		return programResult, nil
 	}
 	if err != nil {
 		return programResult, err

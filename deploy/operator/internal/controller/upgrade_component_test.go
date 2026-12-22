@@ -149,8 +149,8 @@ func TestUpgradeComponentVersionBindings(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			t.Log("Keep generated component identities exact across an operator version bump")
 			path := "testdata/upgrade/latest/sglang/" + scenario + "/output.yaml"
-			previous := upgradeLatestVariables(t, path, "1.6.0")
-			current := upgradeLatestVariables(t, path, "1.7.0")
+			previous := upgradeLatestVariables(t, path, "1.6.0", "")
+			current := upgradeLatestVariables(t, path, "1.7.0", "")
 			require.NotEqual(t, previous["worker-hash"], current["worker-hash"])
 			bindings := 0
 			for name, value := range current {
