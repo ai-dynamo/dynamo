@@ -544,6 +544,39 @@ async def test_scheduler_tick_resumes_before_pausing_new_overload():
     assert paused == 6
 
 
+@pytest.mark.asyncio
+async def test_weighted_greedy_resume_uses_booked_charge():
+    for weight, b_tokens, expected_active, expected_usage in [
+        (2.0, 100, False, 200),
+        (1.0, 100, True, 800),
+        (0.5, 400, True, 850),
+    ]:
+        cfg = ThunderAgentConfig(
+            pause_threshold=0.95,
+            resume_hysteresis=0.10,
+            acting_token_weight=weight,
+            buffer_per_program=100,
+            scheduler_interval_seconds=10.0,
+        )
+        router, capacity = make_router(config=cfg)
+        await router.before_request("a")
+        place(router, "a", (1, 0))
+        await router.after_request("a", prompt_tokens=500, completion_tokens=0)
+        await router.before_request("b", estimated_prompt_tokens=b_tokens)
+        place(router, "b", (1, 0))
+        capacity.workers = {(1, 0): 1000}
+
+        assert await router._pause_acting("a")
+        tick_usage = usage(router)
+        router._greedy_resume_locked(tick_usage)
+
+        assert tick_usage[(1, 0)].used == usage(router)[(1, 0)].used
+        assert tick_usage[(1, 0)].used == expected_usage
+        assert (
+            router._table.programs["a"].lifecycle == ProgramLifecycle.ACTIVE
+        ) is expected_active
+
+
 @pytest.mark.fault_tolerance
 @pytest.mark.asyncio
 async def test_cancelled_admission_of_new_program_leaves_no_trace():

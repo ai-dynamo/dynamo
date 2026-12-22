@@ -980,7 +980,7 @@ impl<M> State<M> {
             .paused_programs
             .iter()
             .filter_map(|session_id| self.programs.get(session_id))
-            .map(|program| self.buffered_program_tokens(program))
+            .map(|program| program_charge_tokens(&self.config, program))
             .min();
         if smallest_paused.is_none_or(|smallest| smallest > largest_room) {
             return false;
@@ -1009,7 +1009,7 @@ impl<M> State<M> {
         let mut selected = paused
             .into_iter()
             .filter_map(|session_id| {
-                let required = self.buffered_program_tokens(&self.programs[&session_id]);
+                let required = program_charge_tokens(&self.config, &self.programs[&session_id]);
                 (cumulative.saturating_add(required) <= total_capacity).then(|| {
                     cumulative = cumulative.saturating_add(required);
                     (session_id, required)
@@ -1042,13 +1042,16 @@ impl<M> State<M> {
         }
 
         let mut changed = false;
-        for (session_id, required) in selected {
+        for (session_id, _) in selected {
             let Some(&worker) = assignments.get(&session_id) else {
                 continue;
             };
             if self.resume_program(&session_id, Some(worker)) {
+                let booked = self.programs[&session_id]
+                    .booked_charge
+                    .map_or(0, |(_, charge)| charge);
                 let used = usage.entry(worker).or_default();
-                *used = used.saturating_add(required);
+                *used = used.saturating_add(booked);
                 changed = true;
             }
         }
@@ -1292,13 +1295,17 @@ fn program_charge(
         return None;
     }
     let worker = program.assigned_worker?;
+    let charge = program_charge_tokens(config, program);
+    (charge > 0).then_some((worker, charge))
+}
+
+fn program_charge_tokens(config: &ThunderAgentConfig, program: &Program) -> usize {
     let tokens = if program.status == ProgramStatus::Acting {
         scale_tokens(current_token_total(program), config.acting_token_weight)
     } else {
         current_token_total(program)
     };
-    let charge = tokens.saturating_add(config.buffer_per_program);
-    (charge > 0).then_some((worker, charge))
+    tokens.saturating_add(config.buffer_per_program)
 }
 
 fn scale_tokens(tokens: usize, factor: f64) -> usize {
@@ -1790,6 +1797,42 @@ mod tests {
             state.check("a2", &caps, now),
             DispatchDecision::go(Some(worker(1)))
         );
+    }
+
+    #[test]
+    fn weighted_greedy_resume_uses_booked_charge() {
+        for (acting_token_weight, b_tokens, expected_resume, expected_usage) in [
+            (2.0, 100, false, 200),
+            (1.0, 100, true, 800),
+            (0.5, 400, true, 850),
+        ] {
+            let mut state = state(ThunderAgentConfig {
+                acting_token_weight,
+                pause_threshold: 0.95,
+                resume_hysteresis: 0.10,
+                ..config()
+            });
+            let setup_caps = capacities(&[(1, 10_000)]);
+            let caps = capacities(&[(1, 1_000)]);
+            let now = Instant::now();
+            register(&mut state, "a1", "a", 500, now);
+            state.dispatched("a1", Some(worker(1)), &setup_caps, now);
+            complete(&mut state, "a1", worker(1), 500, &setup_caps, now);
+            register(&mut state, "b1", "b", b_tokens, now);
+            state.dispatched("b1", Some(worker(1)), &setup_caps, now);
+            assert!(state.pause_acting("a"));
+
+            let mut usage = state.normal_usage.clone();
+            let resumed = state.greedy_resume(&caps, &mut usage);
+
+            assert_eq!(resumed, expected_resume);
+            assert_eq!(usage, state.normal_usage);
+            assert_eq!(state.normal_usage[&worker(1)], expected_usage);
+            assert_eq!(
+                state.programs["a"].lifecycle == ProgramLifecycle::Active,
+                expected_resume
+            );
+        }
     }
 
     #[test]

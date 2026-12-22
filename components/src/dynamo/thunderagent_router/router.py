@@ -688,7 +688,7 @@ class ThunderAgentScheduler:
         resumable_programs: list[Program] = []
         cumulative = 0
         for program in paused_programs:
-            required = program.token_total + buffer
+            required = self._program_tokens(program) + buffer
             if cumulative + required <= total_capacity:
                 resumable_programs.append(program)
                 cumulative += required
@@ -697,7 +697,7 @@ class ThunderAgentScheduler:
             return
 
         resumable_programs.sort(key=lambda p: -p.token_total)
-        min_required = min(p.token_total for p in resumable_programs) + buffer
+        min_required = min(self._program_tokens(p) for p in resumable_programs) + buffer
 
         resumed_this_tick = 0
         for program in resumable_programs:
@@ -706,13 +706,13 @@ class ThunderAgentScheduler:
             replica, remaining = backend_caps[0]
             if min_required > remaining:
                 break
-            required = program.token_total + buffer
+            required = self._program_tokens(program) + buffer
             if required > remaining:
                 continue
-            self._resume_program(program, replica)
+            booked_charge = self._resume_program(program, replica)
             entry = usage[replica]
             entry.programs.append(program)
-            entry.used += self._program_tokens(program) + buffer
+            entry.used += booked_charge
             resumed_this_tick += 1
             updated_remaining = remaining - required
             if updated_remaining > buffer:
@@ -730,10 +730,10 @@ class ThunderAgentScheduler:
 
     def _resume_program(
         self, program: Program, target_replica: Optional[ReplicaKey]
-    ) -> None:
+    ) -> int:
         # Caller holds self._lock.
         if program.lifecycle != ProgramLifecycle.PAUSED:
-            return
+            return 0
         program.lifecycle = ProgramLifecycle.ACTIVE
         program.assigned_replica = target_replica
         if target_replica is not None:
@@ -753,6 +753,7 @@ class ThunderAgentScheduler:
             program.token_total,
             len(self._table.paused),
         )
+        return self._program_tokens(program) + self._cfg.buffer_per_program
 
     def _worker_snapshot_locked(
         self, usage: dict[ReplicaKey, _ReplicaUsage]
