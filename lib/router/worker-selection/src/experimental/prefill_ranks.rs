@@ -22,14 +22,18 @@ impl PrefillRank<'_> {
         self.taints
     }
 
-    /// Active Prefill tokens estimated for this selection and the engine's advertised
-    /// maximum tokens per step. Returns `None` if the picker did not declare
-    /// `LOAD` or if either value is unavailable.
+    /// The scheduler's projected active Prefill tokens for this selection and
+    /// the engine's advertised maximum tokens per step. The projection can lag
+    /// actual engine load. Returns `None` if the picker did not declare `LOAD`
+    /// or if either value is unavailable.
     pub fn load(&self) -> Option<(usize, NonZeroU64)> {
         self.load
     }
 
-    /// Estimated GPU prefix-hit tokens from full cache blocks for this request.
+    /// Estimated GPU prefix-hit tokens from the request's overlap lookup. The
+    /// lookup can lag changes in the GPU cache, especially while a request waits
+    /// in the queue. The lookup applies any prompt-length limit. The conversion
+    /// multiplies full device blocks by the block size and saturates at `usize::MAX`.
     /// Returns `None` without `CACHE`. `Some(0)` means the router has no GPU
     /// prefix match for this request, including when cache matching is skipped.
     pub fn gpu_cached_tokens(&self) -> Option<usize> {

@@ -205,8 +205,13 @@ to choose a row for dispatch.
 | Method | Value |
 |---|---|
 | `taints()` | The rank's worker registration taints. |
-| `load()` | The projected active Prefill tokens and the engine's advertised token budget per step. Requires `LOAD` and returns `None` if either value is unavailable. |
-| `gpu_cached_tokens()` | Estimated reusable GPU prefix tokens from full cache blocks for this request. Requires `CACHE`. `None` means the picker did not declare it. `Some(0)` means the router has no GPU match, including when cache matching is skipped. |
+| `load()` | The scheduler's projected active Prefill tokens for this selection and the engine's advertised token budget per step. The projection can lag actual engine load. Requires `LOAD` and returns `None` if either value is unavailable. |
+| `gpu_cached_tokens()` | Estimated GPU prefix-hit tokens from the request's overlap lookup. Requires `CACHE`. `None` means the picker did not declare it. `Some(0)` means the router has no GPU match, including when cache matching is skipped. |
+
+The overlap lookup can lag GPU cache changes, especially while the request is
+queued. The lookup applies any prompt-length limit. The router converts the
+lookup's full device blocks to tokens by multiplying by the block size and
+saturating at `usize::MAX`.
 
 Return `WorkerSelectionPolicyError::NoCapacity` when the policy has no usable
 capacity. KV selection classifies this as pool overload. The frontend reports it
