@@ -15,7 +15,12 @@ import pytest
 
 from tests.deploy.api_checks import check_chat_api, check_embedding_api
 from tests.deploy.dgd_utils import ManagedDeployment
-from tests.deploy.n2_matrix import DEFAULT_RELEASE_LINE, RELEASE_CATALOG, version_matrix
+from tests.deploy.n2_matrix import (
+    DEFAULT_RELEASE_LINE,
+    RELEASE_CATALOG,
+    validate_candidate_images,
+    version_matrix,
+)
 from tests.deploy.n2_utils import MODELS, compatibility_spec
 from tests.utils.client import send_request, wait_for_model_availability
 from tests.utils.output_paths import resolve_test_output_path
@@ -33,6 +38,7 @@ def version_pairs(request):
     if not request.config.getoption("--model-cache-pvc"):
         raise pytest.UsageError("N-2 requires a prepared shared --model-cache-pvc")
     line = os.environ.get("N2_RELEASE_LINE") or DEFAULT_RELEASE_LINE
+    validate_candidate_images(line, frontend, worker)
     releases = json.loads(RELEASE_CATALOG.read_text())
     pairs = version_matrix(releases, line, frontend, worker)
     logger.info("N-2 compatibility release line: %s", line)

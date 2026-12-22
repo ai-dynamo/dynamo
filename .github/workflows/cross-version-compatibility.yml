@@ -73,15 +73,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           N2_RELEASE_LINE: ${{ inputs.release_line }}
+          FRONTEND_TAG: ${{ inputs.frontend_tag }}
+          WORKER_TAG: ${{ inputs.worker_tag }}
         run: |
           set -euo pipefail
           images="${RUNNER_TEMP}/n2-historical-images.txt"
+          args=(--frontend-tag "$FRONTEND_TAG" --worker-tag "$WORKER_TAG")
           if [[ -n "$N2_RELEASE_LINE" ]]; then
-            python3 -m tests.deploy.n2_matrix --release-line "$N2_RELEASE_LINE" > "$images"
+            python3 -m tests.deploy.n2_matrix "${args[@]}" --release-line "$N2_RELEASE_LINE" > "$images"
           else
             gh api --paginate 'repos/ai-dynamo/dynamo/releases?per_page=100' \
               --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' \
-              | python3 -m tests.deploy.n2_matrix > "$images"
+              | python3 -m tests.deploy.n2_matrix "${args[@]}" > "$images"
           fi
           while IFS= read -r image; do
             echo "Checking $image"
