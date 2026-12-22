@@ -55,7 +55,8 @@ use crate::{
 
 use super::startup::{Attempt, Source, StartupRecovery};
 use super::{
-    RuntimeWorkerQueryTransport, recovery_lane::RecoveryLane, worker_query_state::RankState,
+    RuntimeWorkerQueryTransport, recovery_lane::RecoveryLane, wait_for_retry,
+    worker_query_state::RankState,
 };
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -581,6 +582,89 @@ impl KvStateRouterHandle {
     }
 }
 
+enum StateAgentScopeExit {
+    Rebind,
+    Stop,
+}
+
+struct StateAgentScope {
+    endpoint: EndpointId,
+    source_stream: DiscoveryStream,
+    fenced_rx: mpsc::UnboundedReceiver<Affected>,
+    fence_task: tokio::task::JoinHandle<()>,
+    scope_cancel: CancellationToken,
+}
+
+impl StateAgentScope {
+    async fn shutdown(self) {
+        self.scope_cancel.cancel();
+        let _ = self.fence_task.await;
+    }
+}
+
+fn update_recognized_on_membership(
+    snapshot: &KvSourceMembershipView,
+    recognized_tx: &watch::Sender<HashSet<WorkerWithDpRank>>,
+) {
+    let mut recognized = source_mode_suppressed_workers(snapshot);
+    recognized.extend(
+        recognized_tx
+            .borrow()
+            .iter()
+            .copied()
+            .filter(|worker| snapshot.sources.contains_key(worker)),
+    );
+    recognized_tx.send_replace(recognized);
+}
+
+async fn open_state_agent_scope(
+    component: &Component,
+    indexer: &Indexer,
+    membership: &KvSourceMembershipWatch,
+    endpoint: EndpointId,
+    recognized_tx: &watch::Sender<HashSet<WorkerWithDpRank>>,
+    fence: &SharedFence,
+    scope_cancel: CancellationToken,
+) -> Result<StateAgentScope> {
+    let discovery = component.drt().discovery();
+    let source_stream = discovery
+        .list_and_watch(
+            DiscoveryQuery::EventSources(EventSourceQuery::endpoint_topic(
+                endpoint.clone(),
+                KV_STATE_SOURCE_TOPIC_V2,
+            )),
+            Some(scope_cancel.child_token()),
+        )
+        .await
+        .context("failed to watch V2 KV state sources")?;
+    let (fenced_tx, fenced_rx) = mpsc::unbounded_channel();
+    let fence_task = match start_observation_fence(
+        component.clone(),
+        indexer.clone(),
+        membership.clone(),
+        endpoint.clone(),
+        recognized_tx.clone(),
+        fence.clone(),
+        fenced_tx,
+        scope_cancel.child_token(),
+    )
+    .await
+    {
+        Ok(task) => task,
+        Err(error) => {
+            scope_cancel.cancel();
+            return Err(error);
+        }
+    };
+    Ok(StateAgentScope {
+        endpoint,
+        source_stream,
+        fenced_rx,
+        fence_task,
+        scope_cancel,
+    })
+}
+
 pub(crate) async fn start_state_agent_router(
     component: Component,
     indexer: Indexer,
@@ -589,24 +673,6 @@ pub(crate) async fn start_state_agent_router(
     cancellation_token: CancellationToken,
     startup_recovery: Option<StartupRecovery>,
 ) -> Result<KvStateRouterHandle> {
-    let endpoint = membership
-        .borrow()
-        .resolved_kv_state_endpoint()
-        .cloned()
-        .context("KV state endpoint is ambiguous while starting state-agent reconciliation")?;
-    let discovery = component.drt().discovery();
-    let source_cancel = cancellation_token.child_token();
-    let sources = discovery
-        .list_and_watch(
-            DiscoveryQuery::EventSources(EventSourceQuery::endpoint_topic(
-                endpoint.clone(),
-                KV_STATE_SOURCE_TOPIC_V2,
-            )),
-            Some(source_cancel),
-        )
-        .await
-        .context("failed to watch V2 KV state sources")?;
-
     let (recognized_tx, recognized_rx) =
         watch::channel(source_mode_suppressed_workers(&membership.borrow()));
     let legacy_membership = filtered_legacy_membership(
@@ -619,29 +685,31 @@ pub(crate) async fn start_state_agent_router(
         startup_recovery,
         ..Default::default()
     }));
-    let (fenced_tx, fenced_rx) = mpsc::unbounded_channel();
-    start_observation_fence(
-        component.clone(),
-        indexer.clone(),
-        membership.clone(),
-        endpoint.clone(),
-        recognized_tx.clone(),
-        fence.clone(),
-        fenced_tx,
-        cancellation_token.child_token(),
-    )
-    .await?;
+    let initial_endpoint = membership.borrow().resolved_kv_state_endpoint().cloned();
+    let initial_scope = match initial_endpoint {
+        Some(endpoint) => Some(
+            open_state_agent_scope(
+                &component,
+                &indexer,
+                &membership,
+                endpoint,
+                &recognized_tx,
+                &fence,
+                cancellation_token.child_token(),
+            )
+            .await?,
+        ),
+        None => None,
+    };
     component.drt().runtime().secondary().spawn(async move {
-        run_state_agent_router(
+        run_state_agent_supervisor(
             indexer,
             membership,
             component,
-            endpoint,
             expected_block_size,
-            sources,
             recognized_tx,
             fence,
-            fenced_rx,
+            initial_scope,
             cancellation_token,
         )
         .await;
@@ -654,6 +722,120 @@ pub(crate) async fn start_state_agent_router(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn run_state_agent_supervisor(
+    indexer: Indexer,
+    mut membership: KvSourceMembershipWatch,
+    component: Component,
+    expected_block_size: u32,
+    recognized_tx: watch::Sender<HashSet<WorkerWithDpRank>>,
+    fence: SharedFence,
+    mut initial_scope: Option<StateAgentScope>,
+    cancel: CancellationToken,
+) {
+    let mut retry_delay = RECONCILE_RETRY_INITIAL_BACKOFF;
+    loop {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let current_view = membership.borrow_and_update().clone();
+        update_recognized_on_membership(&current_view, &recognized_tx);
+        let Some(endpoint) = current_view.resolved_kv_state_endpoint().cloned() else {
+            if let Some(scope) = initial_scope.take() {
+                scope.shutdown().await;
+            }
+            fence.lock().await.withdraw_all(&indexer);
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                changed = membership.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        };
+
+        let scope = match initial_scope.take() {
+            Some(scope) if scope.endpoint == endpoint => scope,
+            stale => {
+                if let Some(stale_scope) = stale {
+                    stale_scope.shutdown().await;
+                    fence.lock().await.withdraw_all(&indexer);
+                }
+                match open_state_agent_scope(
+                    &component,
+                    &indexer,
+                    &membership,
+                    endpoint.clone(),
+                    &recognized_tx,
+                    &fence,
+                    cancel.child_token(),
+                )
+                .await
+                {
+                    Ok(scope) => scope,
+                    Err(error) => {
+                        tracing::warn!(%error, %endpoint, "Failed to bind V2 KV state watches");
+                        fence.lock().await.withdraw_all(&indexer);
+                        if !wait_for_retry(retry_delay, &mut membership, &cancel).await {
+                            break;
+                        }
+                        retry_delay = (retry_delay * 2).min(RECONCILE_RETRY_MAX_BACKOFF);
+                        continue;
+                    }
+                }
+            }
+        };
+        retry_delay = RECONCILE_RETRY_INITIAL_BACKOFF;
+
+        // Re-read the membership watch after opening discovery streams so a concurrent
+        // endpoint transition does not leave the V2 router bound to a stale scope.
+        if membership.borrow().resolved_kv_state_endpoint() != Some(&scope.endpoint) {
+            scope.shutdown().await;
+            fence.lock().await.withdraw_all(&indexer);
+            continue;
+        }
+
+        let StateAgentScope {
+            endpoint,
+            source_stream,
+            fenced_rx,
+            fence_task,
+            scope_cancel,
+        } = scope;
+
+        let exit = run_state_agent_router(
+            indexer.clone(),
+            &mut membership,
+            component.clone(),
+            endpoint,
+            expected_block_size,
+            source_stream,
+            recognized_tx.clone(),
+            fence.clone(),
+            fenced_rx,
+            scope_cancel.clone(),
+        )
+        .await;
+
+        scope_cancel.cancel();
+        let _ = fence_task.await;
+        fence.lock().await.withdraw_all(&indexer);
+
+        match exit {
+            StateAgentScopeExit::Rebind => continue,
+            StateAgentScopeExit::Stop => break,
+        }
+    }
+
+    if let Some(scope) = initial_scope.take() {
+        scope.shutdown().await;
+    }
+    fence.lock().await.withdraw_all(&indexer);
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn start_observation_fence(
     component: Component,
     indexer: Indexer,
@@ -663,7 +845,7 @@ async fn start_observation_fence(
     fence: SharedFence,
     fenced_tx: mpsc::UnboundedSender<Affected>,
     cancel: CancellationToken,
-) -> Result<()> {
+) -> Result<tokio::task::JoinHandle<()>> {
     let discovery = component.drt().discovery();
     let mut sources = discovery
         .list_and_watch(
@@ -683,7 +865,7 @@ async fn start_observation_fence(
             Some(cancel.child_token()),
         )
         .await?;
-    component.drt().runtime().secondary().spawn(async move {
+    let task = component.drt().runtime().secondary().spawn(async move {
         // NOTE: This independent watch must withdraw affected owners while the
         // reconciliation loop is blocked on acknowledged clears or applying a
         // snapshot. Temporary loss of KV-aware routing for those owners is
@@ -720,7 +902,7 @@ async fn start_observation_fence(
             let _ = fenced_tx.send(affected);
         }
     });
-    Ok(())
+    Ok(task)
 }
 
 fn filtered_legacy_membership(
@@ -792,7 +974,7 @@ fn source_mode_suppressed_workers(view: &KvSourceMembershipView) -> HashSet<Work
 #[allow(clippy::too_many_arguments)]
 async fn run_state_agent_router(
     indexer: Indexer,
-    mut membership: KvSourceMembershipWatch,
+    membership: &mut KvSourceMembershipWatch,
     component: Component,
     endpoint: EndpointId,
     expected_block_size: u32,
@@ -801,7 +983,11 @@ async fn run_state_agent_router(
     fence: SharedFence,
     mut fenced_rx: mpsc::UnboundedReceiver<Affected>,
     cancel: CancellationToken,
-) {
+) -> StateAgentScopeExit {
+    let initial_view = membership.borrow().clone();
+    if initial_view.resolved_kv_state_endpoint() != Some(&endpoint) {
+        return StateAgentScopeExit::Rebind;
+    }
     let mut attachment_stream: Option<DiscoveryStream> = None;
     let mut ingest_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut transport: Option<Arc<RuntimeWorkerQueryTransport>> = None;
@@ -809,7 +995,7 @@ async fn run_state_agent_router(
     let mut attachments = HashMap::new();
     let mut runtime: HashMap<CacheOwnerId, OwnerRuntime> = HashMap::new();
     let mut live_workers: HashSet<WorkerWithDpRank> =
-        membership.borrow().sources.keys().copied().collect();
+        initial_view.sources.keys().copied().collect();
     let bindings = IngestBindings::default();
     let (withdrawn_tx, mut withdrawn_rx) = mpsc::unbounded_channel();
     let live_ingest = Arc::new(LiveIngest {
@@ -823,6 +1009,7 @@ async fn run_state_agent_router(
     let mut next_recovery_schedule = 0u64;
     let mut retries = RecoveryRetries::default();
     let mut dirty = DirtyOwners::default();
+    let mut exit = StateAgentScopeExit::Stop;
 
     loop {
         enum Input {
@@ -866,17 +1053,17 @@ async fn run_state_agent_router(
         match input {
             Input::Cancelled => break,
             Input::Membership => {
-                membership.borrow_and_update();
-                let snapshot = membership.borrow().clone();
-                let mut recognized = source_mode_suppressed_workers(&snapshot);
-                recognized.extend(
-                    recognized_tx
-                        .borrow()
-                        .iter()
-                        .copied()
-                        .filter(|worker| snapshot.sources.contains_key(worker)),
-                );
-                recognized_tx.send_replace(recognized);
+                let snapshot = membership.borrow_and_update().clone();
+                update_recognized_on_membership(&snapshot, &recognized_tx);
+                if snapshot.resolved_kv_state_endpoint() != Some(&endpoint) {
+                    tracing::info!(
+                        previous_endpoint = %endpoint,
+                        next_resolution = ?snapshot.endpoint_resolution,
+                        "Rebinding V2 KV state-agent router after KV-state endpoint change"
+                    );
+                    exit = StateAgentScopeExit::Rebind;
+                    break;
+                }
                 let workers: HashSet<_> = snapshot.sources.keys().copied().collect();
                 let changed: HashSet<_> = workers
                     .symmetric_difference(&live_workers)
@@ -905,7 +1092,10 @@ async fn run_state_agent_router(
                 &mut dirty,
             ),
             Input::Ended(reason) => {
-                fail_closed_until_cancelled(&endpoint, reason, &fence, &indexer, &cancel).await;
+                exit = fail_closed_until_cancelled_or_rebind(
+                    &endpoint, reason, membership, &fence, &indexer, &cancel,
+                )
+                .await;
                 break;
             }
             Input::Fenced(Affected::All) => dirty.all = true,
@@ -947,7 +1137,7 @@ async fn run_state_agent_router(
                     &indexer,
                     transport.as_ref(),
                     &status_permits,
-                    &membership,
+                    membership,
                     &sources,
                     &attachments,
                     &mut runtime,
@@ -1025,7 +1215,15 @@ async fn run_state_agent_router(
             )
         });
         if !watches_open {
-            fail_closed_until_cancelled(&endpoint, WATCH_ENDED, &fence, &indexer, &cancel).await;
+            exit = fail_closed_until_cancelled_or_rebind(
+                &endpoint,
+                WATCH_ENDED,
+                membership,
+                &fence,
+                &indexer,
+                &cancel,
+            )
+            .await;
             break;
         }
         if !sources.is_empty() && transport.is_none() {
@@ -1054,9 +1252,10 @@ async fn run_state_agent_router(
                     .await;
                     attachment_stream = Some(attachment_watch);
                     if !snapshot_applied {
-                        fail_closed_until_cancelled(
+                        exit = fail_closed_until_cancelled_or_rebind(
                             &endpoint,
                             WATCH_ENDED,
+                            membership,
                             &fence,
                             &indexer,
                             &cancel,
@@ -1114,25 +1313,44 @@ async fn run_state_agent_router(
             retries.all = RetryTimer::default();
         }
     }
+    cancel.cancel();
     recovery_lane.cancel_all().await;
+    if let Some(task) = ingest_task {
+        let _ = task.await;
+    }
     fence.lock().await.withdraw_all(&indexer);
+    exit
 }
 
 const WATCH_ENDED: &str = "KV state discovery watch ended";
 
-/// Keeps V2 routing withdrawn until shutdown. Waiting keeps the recognized
-/// sender alive, so the derived legacy view continues forwarding membership for
-/// unrecognized ranks.
-async fn fail_closed_until_cancelled(
+/// Keeps V2 routing withdrawn until shutdown or a KV-state endpoint rebind.
+/// Waiting keeps the recognized sender alive, so the derived legacy view
+/// continues forwarding membership for unrecognized ranks.
+async fn fail_closed_until_cancelled_or_rebind(
     endpoint: &EndpointId,
     reason: &str,
+    membership: &mut KvSourceMembershipWatch,
     fence: &SharedFence,
     indexer: &Indexer,
     cancel: &CancellationToken,
-) {
+) -> StateAgentScopeExit {
     tracing::error!(%endpoint, "{reason}; keeping recognized ranks fail-closed");
     fence.lock().await.withdraw_all(indexer);
-    cancel.cancelled().await;
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return StateAgentScopeExit::Stop,
+            changed = membership.changed() => {
+                if changed.is_err() {
+                    return StateAgentScopeExit::Stop;
+                }
+                if membership.borrow_and_update().resolved_kv_state_endpoint() != Some(endpoint) {
+                    return StateAgentScopeExit::Rebind;
+                }
+            }
+        }
+    }
 }
 
 /// Applies one discovery event and queues its owner for reconciliation.
@@ -3526,5 +3744,119 @@ mod tests {
         let state = ingest.lock().await;
         assert!(state.recovery_required);
         assert_eq!(state.recovered_cursor, 0);
+    }
+
+    #[tokio::test]
+    async fn state_agent_router_rebinds_when_resolved_kv_state_endpoint_changes() {
+        use crate::membership::KvSourceMembershipCoordinator;
+        use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
+        use dynamo_runtime::{
+            DistributedRuntime, Runtime,
+            discovery::{DiscoverySpec, EventTransportKind},
+            distributed::{DiscoveryBackend, DistributedConfig, RequestPlaneMode},
+            storage::kv::Selector,
+        };
+
+        let drt = DistributedRuntime::new(
+            Runtime::from_current().unwrap(),
+            DistributedConfig {
+                discovery_backend: DiscoveryBackend::KvStore(Selector::Memory),
+                nats_config: None,
+                request_plane: RequestPlaneMode::Tcp,
+                response_plane: None,
+                event_transport_kind: EventTransportKind::Zmq,
+            },
+        )
+        .await
+        .unwrap();
+        let serving = EndpointId::from("ns.worker.generate");
+        let custom_endpoint = EndpointId::from("ns.kv.state");
+        let component = drt.namespace("ns").unwrap().component("router").unwrap();
+
+        // Start with empty runtime configs so membership initially resolves to the
+        // default serving endpoint, simulating the startup race before a V2 worker's
+        // `--kv-state-endpoint` is published by the membership coordinator.
+        let (cfg_tx, cfg_rx) = watch::channel(HashMap::<u64, ModelRuntimeConfig>::new());
+        let coordinator =
+            KvSourceMembershipCoordinator::start(serving.clone(), cfg_rx, drt.discovery());
+        let cancel = CancellationToken::new();
+        let handle = start_state_agent_router(
+            component,
+            Indexer::None,
+            coordinator.subscribe(),
+            4,
+            cancel.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+        let (mut legacy_membership, completion) = handle.into_parts();
+
+        // Register a V2 source + attachment on the custom KV-state endpoint for worker (17, 3).
+        let selected_owner = owner(4);
+        let worker = WorkerWithDpRank::new(17, 3);
+        let mut source = source_advertisement(selected_owner);
+        source.kv_state_endpoint = custom_endpoint.clone();
+        let attachment = attachment_advertisement(selected_owner, 7);
+        let _source_reg = drt
+            .discovery()
+            .register(DiscoverySpec::EventSource {
+                scope: EventScope::Endpoint {
+                    endpoint: custom_endpoint.clone(),
+                },
+                topic: KV_STATE_SOURCE_TOPIC_V2.to_string(),
+                publisher_id: source.publisher_id,
+                metadata: serde_json::to_value(&source).unwrap(),
+            })
+            .await
+            .unwrap();
+        let _attachment_reg = drt
+            .discovery()
+            .register(DiscoverySpec::EventSource {
+                scope: EventScope::Endpoint {
+                    endpoint: custom_endpoint.clone(),
+                },
+                topic: KV_STATE_ATTACHMENT_TOPIC_V2.to_string(),
+                publisher_id: attachment_record_id(
+                    attachment.publisher_id,
+                    attachment.attachment_generation,
+                ),
+                metadata: serde_json::to_value(&attachment).unwrap(),
+            })
+            .await
+            .unwrap();
+
+        // Publish the worker's runtime config with `kv_state_endpoint = custom_endpoint`
+        // and no `kv_event_source_mode`, so `worker` only becomes `Suppressed` after the
+        // V2 router rebinds to `custom_endpoint` and discovers its V2 advertisements.
+        cfg_tx.send_replace(HashMap::from([(
+            worker.worker_id,
+            ModelRuntimeConfig {
+                data_parallel_start_rank: 3,
+                data_parallel_size: 1,
+                kv_state_endpoint: Some(custom_endpoint.clone()),
+                ..Default::default()
+            },
+        )]));
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            legacy_membership
+                .wait_for(|view| {
+                    view.resolved_kv_state_endpoint() == Some(&custom_endpoint)
+                        && view.status(&worker) == Some(&KvSourceStatus::Suppressed)
+                })
+                .await
+                .unwrap();
+        })
+        .await
+        .expect(
+            "V2 state-agent router should rebind to custom kv_state_endpoint and recognize worker",
+        );
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), completion)
+            .await
+            .expect("state-agent supervisor should exit on cancellation");
+        drt.shutdown();
     }
 }

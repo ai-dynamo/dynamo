@@ -9,14 +9,15 @@ use std::{
     time::Duration,
 };
 
+use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
 use dynamo_router_protocol::identity::CacheOwnerId;
-use dynamo_router_protocol::worker::WorkerWithDpRank;
+use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
 use parking_lot::Mutex;
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::membership::{KvSourceMembershipView, KvSourceStatus};
+use crate::membership::{KvSourceMembershipView, KvSourceStatus, resolve_kv_state_endpoint};
 
 // Reserve the last 30 seconds of the ten-minute startup budget for the index flush.
 const MAX_WAIT: Duration = Duration::from_secs(570);
@@ -64,19 +65,40 @@ impl Expected {
         worker: WorkerWithDpRank,
         view: &KvSourceMembershipView,
     ) -> Option<Self> {
+        if view.kv_event_publishing_enabled(worker.worker_id) == Some(false) {
+            return None;
+        }
         match status {
             KvSourceStatus::ActiveRecoverable(source) => Some(Self::Legacy(source.publisher_id)),
             // Runtime configs can arrive before the event-source discovery snapshot.
-            KvSourceStatus::Missing
-                if view.recovery_expected(&worker) == Some(true)
-                    && view.kv_event_publishing_enabled(worker.worker_id) != Some(false) =>
-            {
+            KvSourceStatus::Missing if view.recovery_expected(&worker) == Some(true) => {
                 Some(Self::AwaitingDiscovery)
             }
-            KvSourceStatus::Suppressed => Some(Self::Versioned),
+            KvSourceStatus::Suppressed
+                if matches!(
+                    view.kv_event_source_mode(worker.worker_id),
+                    None | Some("framework_v1" | "state_agent_v2")
+                ) =>
+            {
+                Some(Self::Versioned)
+            }
             _ => None,
         }
     }
+}
+
+fn configs_synced_with_membership(
+    configs: &HashMap<WorkerId, ModelRuntimeConfig>,
+    membership: &KvSourceMembershipView,
+) -> bool {
+    membership.endpoint_resolution
+        == resolve_kv_state_endpoint(&membership.serving_endpoint, configs.values())
+        && configs.iter().all(|(worker_id, config)| {
+            config.kv_event_publishing_enabled == Some(false)
+                || membership
+                    .kv_event_publishing_enabled
+                    .contains_key(worker_id)
+        })
 }
 
 impl State {
@@ -227,6 +249,8 @@ impl StartupRecovery {
     ) -> anyhow::Result<()> {
         let deadline = Instant::now() + MAX_WAIT;
         let mut stable_since = None;
+        let mut configs_dirty = true;
+        let mut configs_synced = runtime_configs.is_none();
         let mut log = tokio::time::interval(Duration::from_secs(5));
         loop {
             // Register before inspecting state so a completion cannot be lost.
@@ -237,16 +261,15 @@ impl StartupRecovery {
                 !cancel.is_cancelled(),
                 "cancelled while waiting for initial KV recovery"
             );
-            membership.borrow_and_update();
-            let configs_synced = runtime_configs.as_mut().is_none_or(|configs| {
-                let current_configs = configs.borrow_and_update();
-                let current_membership = membership.borrow();
-                current_configs.keys().all(|worker_id| {
-                    current_membership
-                        .kv_event_publishing_enabled
-                        .contains_key(worker_id)
-                })
-            });
+            if configs_dirty {
+                membership.borrow_and_update();
+                configs_synced = runtime_configs.as_mut().is_none_or(|configs| {
+                    let current_configs = configs.borrow_and_update();
+                    let current_membership = membership.borrow();
+                    configs_synced_with_membership(&current_configs, &current_membership)
+                });
+                configs_dirty = false;
+            }
             let (expected, completed, enough) = {
                 let mut state = self.0.state.lock();
                 let expected = state.expected.len();
@@ -275,6 +298,7 @@ impl StartupRecovery {
                     })? || runtime_configs_changed)
                         && now < deadline
                     {
+                        configs_dirty = true;
                         stable_since = None;
                         continue;
                     }
@@ -305,6 +329,7 @@ impl StartupRecovery {
                 _ = cancel.cancelled() => anyhow::bail!("cancelled while waiting for initial KV recovery"),
                 result = membership.changed() => {
                     result.map_err(|_| anyhow::anyhow!("KV membership watch closed during initial recovery"))?;
+                    configs_dirty = true;
                     stable_since = None;
                 }
                 result = async {
@@ -315,16 +340,17 @@ impl StartupRecovery {
                 } => {
                     if result.is_err() {
                         runtime_configs = None;
-                    } else if runtime_configs.as_ref().is_some_and(|configs| {
-                        let current_configs = configs.borrow();
+                        configs_synced = true;
+                        configs_dirty = false;
+                    } else if let Some(configs) = runtime_configs.as_mut() {
+                        let current_configs = configs.borrow_and_update();
                         let current_membership = membership.borrow();
-                        !current_configs.keys().all(|worker_id| {
-                            current_membership
-                                .kv_event_publishing_enabled
-                                .contains_key(worker_id)
-                        })
-                    }) {
-                        stable_since = None;
+                        configs_synced =
+                            configs_synced_with_membership(&current_configs, &current_membership);
+                        configs_dirty = false;
+                        if !configs_synced {
+                            stable_since = None;
+                        }
                     }
                 }
                 _ = changed => { stable_since = None; }
@@ -615,8 +641,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn waits_for_lagging_coordinator_handles_departures_and_mid_wait_arrivals() {
-        use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
-
         let gate = StartupRecovery::default();
         let (mem_tx, mem_rx) = watch::channel(view(0));
         let (cfg_tx, cfg_rx) = watch::channel(HashMap::from([
@@ -688,8 +712,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn permanently_lagging_coordinator_respects_max_wait_deadline() {
-        use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
-
         let gate = StartupRecovery::default();
         let (_mem_tx, mem_rx) = watch::channel(view(0));
         let (_cfg_tx, cfg_rx) =
@@ -702,5 +724,105 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(started.elapsed(), MAX_WAIT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn workers_that_disable_kv_publishing_or_use_unknown_mode_do_not_block_startup() {
+        let disabled_worker = WorkerWithDpRank::new(0, 0);
+        let unknown_mode_worker = WorkerWithDpRank::new(1, 0);
+        let mut membership = view(2);
+        membership
+            .kv_event_publishing_enabled
+            .insert(0, Some(false));
+        membership
+            .kv_event_source_mode
+            .insert(0, Some("state_agent_v2".into()));
+        membership.recovery_expected.insert(disabled_worker, true);
+        membership.kv_event_publishing_enabled.insert(1, Some(true));
+        membership
+            .kv_event_source_mode
+            .insert(1, Some("unsupported_v99".into()));
+
+        for status in [
+            KvSourceStatus::Missing,
+            KvSourceStatus::Suppressed,
+            membership.sources[&disabled_worker].clone(),
+        ] {
+            assert_eq!(
+                Expected::from_status(&status, disabled_worker, &membership),
+                None,
+                "explicitly disabled KV publisher must never block startup"
+            );
+        }
+        assert_eq!(
+            Expected::from_status(
+                &KvSourceStatus::Suppressed,
+                unknown_mode_worker,
+                &membership
+            ),
+            None,
+            "unknown kv_event_source_mode must not wait for V2 recovery"
+        );
+
+        // Even while the membership coordinator lags behind a worker that explicitly
+        // disables KV publishing, startup does not stall waiting for it.
+        let gate = StartupRecovery::default();
+        let (_mem_tx, mem_rx) = watch::channel(view(0));
+        let (_cfg_tx, cfg_rx) = watch::channel(HashMap::from([(
+            0_u64,
+            ModelRuntimeConfig {
+                kv_event_publishing_enabled: Some(false),
+                kv_event_source_mode: Some("state_agent_v2".into()),
+                ..Default::default()
+            },
+        )]));
+        let cancel = CancellationToken::new();
+        reconcile(&gate, &mem_rx);
+
+        let started = Instant::now();
+        gate.wait_with_runtime_configs(mem_rx, Some(cfg_rx), &cancel)
+            .await
+            .unwrap();
+        assert!(started.elapsed() < MAX_WAIT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waits_until_membership_endpoint_resolution_matches_runtime_configs() {
+        let custom_endpoint = EndpointId {
+            namespace: "test".into(),
+            component: "kv".into(),
+            name: "state".into(),
+        };
+        let gate = StartupRecovery::default();
+        let mut stale = view(1);
+        stale.kv_event_publishing_enabled.insert(0, Some(true));
+        let (mem_tx, mem_rx) = watch::channel(stale);
+        let (_cfg_tx, cfg_rx) = watch::channel(HashMap::from([(
+            0_u64,
+            ModelRuntimeConfig {
+                kv_state_endpoint: Some(custom_endpoint.clone()),
+                ..Default::default()
+            },
+        )]));
+        let cancel = CancellationToken::new();
+        reconcile(&gate, &mem_rx);
+        register(&gate, 0, 0).finish();
+
+        let wait = gate.wait_with_runtime_configs(mem_rx.clone(), Some(cfg_rx), &cancel);
+        tokio::pin!(wait);
+        assert!(
+            tokio::time::timeout(SETTLE * 3, &mut wait).await.is_err(),
+            "must wait while membership still reports the stale serving endpoint"
+        );
+
+        let mut synced = view(1);
+        synced.endpoint_resolution = KvStateEndpointResolution::Resolved(custom_endpoint);
+        synced.kv_event_publishing_enabled.insert(0, Some(true));
+        mem_tx.send_replace(synced);
+        reconcile(&gate, &mem_rx);
+        tokio::time::timeout(SETTLE * 3, wait)
+            .await
+            .expect("gate should settle once membership endpoint resolution catches up")
+            .unwrap();
     }
 }
