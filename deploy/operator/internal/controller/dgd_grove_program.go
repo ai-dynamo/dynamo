@@ -232,14 +232,14 @@ func (p *groveProgram) Reconcile(
 		meta.SetStatusCondition(&programResult.Status.Conditions, condition)
 	}
 
-	if req.DGD.HasLPXComponent() && restartChanged {
-		// Persist the selected restart before delivering its token to the child.
-		programResult.RequeueAfter = time.Nanosecond
-		return programResult, nil
-	}
-
 	// Keep LPX creation and updates after ordinary reconciliation and restart selection.
 	if req.DGD.HasLPXComponent() {
+		// Persist the selected restart before delivering its token to the child.
+		if restartChanged {
+			programResult.RequeueAfter = time.Nanosecond
+			return programResult, nil
+		}
+
 		child, err := p.lpx.Reconcile(ctx, req.DGD)
 		if err != nil {
 			return programResult, fmt.Errorf("reconcile LPX child: %w", err)
