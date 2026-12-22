@@ -94,11 +94,13 @@ Use a model-specific probe if the deployment requires a particular model.
 
 ## Model-Specific Serving Readiness
 
-`GET /v1/models/<model>/ready` checks that a single worker set has the required
-worker roles, a usable serving engine, and all applicable HTTP inference routes
-enabled. For disaggregated deployments, the worker set must have the required
-prefill and decode roles. The check uses the model catalog without sending
-an inference request or waiting for every worker replica or KV-cache event.
+For `GET /v1/models/<model>/ready`, Dynamo checks that the model's declared worker
+roles are present across worker sets in the same namespace. In a disaggregated
+deployment, separate sets in that namespace can supply the required prefill and
+decode roles. Dynamo then checks that at least one routable worker set in a
+qualifying namespace has a usable HTTP serving engine and all applicable HTTP
+inference routes enabled. The check uses the model catalog without sending an
+inference request or waiting for every worker replica or KV-cache event.
 
 If a registered model's exact ID matches the full suffix, such as `foo/ready`,
 the request resolves to that model's metadata. Check for `"ready": true` in
