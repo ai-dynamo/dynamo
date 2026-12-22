@@ -1568,6 +1568,89 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn deferred_kimi_reasoning_resets_chat_inactivity_timeout() {
+        use super::super::openai::is_empty_stream_response;
+        use dynamo_discovery::types::Annotated;
+        use dynamo_frontend_protocols::openai::{
+            GuidedToolConstraint,
+            chat_completions::unified_parser::{
+                apply_stream_with_kimi_native_tool_call_streaming, stream_prefill,
+            },
+        };
+        use dynamo_model_card::parser_family::KIMI_K3_UNIFIED_FAMILY;
+        use serde_json::json;
+
+        let input = async_stream::stream! {
+            let opening = concat!(
+                "<|open|>response<|sep|>Starting<|close|>response<|sep|>",
+                "<|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|>",
+                "<|open|>argument key=\"city\" type=\"string\"<|sep|>Pa",
+            );
+            let closing = concat!(
+                "ris<|close|>argument<|sep|><|close|>call<|sep|>",
+                "<|close|>tools<|sep|><|close|>message<|sep|>",
+            );
+            for (index, delta) in [
+                json!({"content": opening}),
+                json!({"reasoning_content": "first thought"}),
+                json!({"reasoning_content": "second thought"}),
+                json!({"content": closing}),
+            ].into_iter().enumerate() {
+                if index != 0 {
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                }
+                yield Annotated::from_data(serde_json::from_value(json!({
+                    "id": "chatcmpl-kimi", "object": "chat.completion.chunk",
+                    "created": 0, "model": "kimi",
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": (index == 3).then_some("stop")}],
+                })).unwrap());
+            }
+        };
+        let parsed = apply_stream_with_kimi_native_tool_call_streaming(
+            input,
+            None,
+            GuidedToolConstraint::None,
+            stream_prefill(KIMI_K3_UNIFIED_FAMILY, false),
+            KIMI_K3_UNIFIED_FAMILY,
+            true,
+            false,
+        );
+        let (activity_tx, activity_rx) = mpsc::unbounded_channel();
+        let events = async_stream::stream! {
+            tokio::pin!(parsed);
+            while let Some(response) = parsed.next().await {
+                let data = response.data.unwrap();
+                if is_empty_stream_response(&data) {
+                    activity_tx.send(()).unwrap();
+                } else {
+                    yield Ok(Event::default().json_data(data.inner).unwrap());
+                }
+            }
+        };
+        let (_metrics, guard, context, handle) = setup_test("kimi", "req-kimi");
+        let monitored = monitor_for_disconnects_with_timeout_error_and_keep_alive(
+            events,
+            context,
+            guard,
+            handle,
+            Some(Duration::from_secs(5)),
+            openai_stream_error,
+            StreamMonitorOptions {
+                activity_rx: Some(activity_rx),
+                ..Default::default()
+            },
+        );
+        let body = tokio::time::timeout(Duration::from_secs(20), collect_sse_body(monitored))
+            .await
+            .unwrap();
+        let call = body.find("Paris").expect("the buffered call must complete");
+        assert!(body.find("Starting").unwrap() < call);
+        assert!(call < body.find("first thought").unwrap());
+        assert!(body.find("first thought").unwrap() < body.find("second thought").unwrap());
+        assert!(body.contains("[DONE]"));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn test_activity_signal_resets_inactivity_timeout() {
         let model = "keep-alive-model";
         let (metrics, guard, _context, handle) = setup_test(model, "req-keep-alive");

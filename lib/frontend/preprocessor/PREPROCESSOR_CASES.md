@@ -144,6 +144,13 @@ chunks / choices.
 
 ---
 
+## Native Kimi K3 streaming usage
+
+In complete-only mode, a reasoning frame received while a native tool call
+is buffered can reach the usage estimator after the completed call. Count
+the replayed frame once, without reopening the reasoning phase for a later
+stripped EOS. An explicit backend reasoning count still takes precedence.
+
 ## Per-parser truth table
 
 Walk this table when adding a new parser. **`?`** means unverified —

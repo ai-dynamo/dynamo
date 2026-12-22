@@ -3277,8 +3277,19 @@ impl ChoiceState {
         // Queued reasoning arrived before this chunk, so this chunk's logprobs must
         // not ride ahead of it: hold them while it is queued, then follow it.
         let mut logprobs = original.logprobs.take();
+        let mut hidden = None;
         if let Some(deferred) = &mut self.deferred {
-            if let Some(mut held) = deferred.logprobs.take() {
+            if let Some(after) = after_kimi_sources {
+                // Held argument fragments do not tile the closing chunk. Keep
+                // them separate while splitting that chunk's visible scores.
+                hidden = deferred.logprobs.take();
+                // A score-only child would inherit the next text's class.
+                if after == count
+                    && let Some(scores) = logprobs.take()
+                {
+                    append_scores(&mut hidden, scores);
+                }
+            } else if let Some(mut held) = deferred.logprobs.take() {
                 if let Some(source) = logprobs.take() {
                     extend_logprobs(&mut held, source);
                 }
@@ -3299,12 +3310,8 @@ impl ChoiceState {
             // A chunk that fans out into several choices gives each one the scores
             // of its own tokens when the token texts tile the chunk; otherwise the
             // whole record stays on the last choice.
-            // Splitting across a Kimi source would move the closing chunk's
-            // prefix scores onto the call, ahead of the earlier source scores.
             let raw = match original.delta.content.as_ref() {
-                Some(ChatCompletionMessageContent::Text(text))
-                    if !last_is_queued && after_kimi_sources.is_none() =>
-                {
+                Some(ChatCompletionMessageContent::Text(text)) if !last_is_queued => {
                     Some(text.as_str())
                 }
                 _ => None,
@@ -3317,6 +3324,17 @@ impl ChoiceState {
                 && let Some(choice) = choices.last_mut()
             {
                 choice.logprobs = Some(logprobs);
+            }
+        }
+        if let Some(after) = after_kimi_sources {
+            // The call precedes the queued thoughts, but its closing tokens
+            // follow them. Keep those scores hidden, after the last source.
+            let (earlier, last) = choices.split_at_mut(after - 1);
+            last[0].logprobs = hidden;
+            for choice in earlier {
+                if let Some(scores) = choice.logprobs.take() {
+                    append_scores(&mut last[0].logprobs, scores);
+                }
             }
         }
 
@@ -3922,7 +3940,6 @@ struct ChoiceRecord {
 }
 
 struct DeferredReasoningResponse {
-    text: String,
     choice: ChatChoiceStream,
     response: Annotated<NvCreateChatCompletionStreamResponse>,
 }
@@ -4094,6 +4111,13 @@ fn split_logprobs_by_token_spans(
     Ok(())
 }
 
+fn append_scores(target: &mut Option<ChatChoiceLogprobs>, scores: ChatChoiceLogprobs) {
+    match target {
+        Some(held) => extend_logprobs(held, scores),
+        None => *target = Some(scores),
+    }
+}
+
 fn extend_logprobs(held: &mut ChatChoiceLogprobs, later: ChatChoiceLogprobs) {
     if let Some(content) = later.content {
         held.content.get_or_insert_default().extend(content);
@@ -4105,6 +4129,7 @@ fn extend_logprobs(held: &mut ChatChoiceLogprobs, later: ChatChoiceLogprobs) {
 
 fn take_reasoning_response(
     record: &mut ChoiceRecord,
+    following_scores: Option<ChatChoiceLogprobs>,
 ) -> Annotated<Box<NvCreateChatCompletionStreamResponse>> {
     let pending = record
         .deferred_reasoning_responses
@@ -4112,7 +4137,9 @@ fn take_reasoning_response(
         .expect("queued reasoning event must have a source response");
     let mut response = pending.response;
     let mut source_reasoning = pending.choice;
-    source_reasoning.delta.reasoning_content = Some(pending.text);
+    if let Some(scores) = following_scores {
+        append_scores(&mut source_reasoning.logprobs, scores);
+    }
     source_reasoning.finish_reason = None;
     response
         .data
@@ -4133,7 +4160,7 @@ fn stream_chunks_for_choices(
         .enumerate()
         .map(|(position, choice)| {
             if state.is_deferred_reasoning_choice(position) {
-                FinishedStreamChunk::Source(take_reasoning_response(record))
+                FinishedStreamChunk::Source(take_reasoning_response(record, choice.logprobs))
             } else if let Some(boundary) = state.message_boundaries.get(position).cloned().flatten()
             {
                 FinishedStreamChunk::Boundary(choice, boundary)
@@ -4261,7 +4288,9 @@ fn finish_unterminated_choices(
                     chunks.push(FinishedStreamChunk::Choice(choice));
                 }
                 while !record.deferred_reasoning_responses.is_empty() {
-                    chunks.push(FinishedStreamChunk::Source(take_reasoning_response(record)));
+                    chunks.push(FinishedStreamChunk::Source(take_reasoning_response(
+                        record, None,
+                    )));
                 }
                 resolve_complete_parsed_tool_calls_at_eof(
                     &mut record.pending_parsed_tool_calls,
@@ -4374,11 +4403,19 @@ fn normalize_completion_evidence(
 
 fn normalized_source_response(
     response: Annotated<Box<NvCreateChatCompletionStreamResponse>>,
+    output_tokens: usize,
     states: &HashMap<u32, ChoiceState>,
     records: &HashMap<u32, ChoiceRecord>,
 ) -> Annotated<NvCreateChatCompletionStreamResponse> {
     response.map_data(|data| {
         let mut data = *data;
+        // Per-frame counts belong to the source. Cumulative length must not
+        // move backwards when a completed call was already observed.
+        if let Some(metrics) = &mut data.llm_metrics
+            && metrics.replayed_reasoning
+        {
+            metrics.output_tokens = output_tokens;
+        }
         for evidence in &mut data.tool_call_completion {
             normalize_completion_evidence(evidence, states, records);
         }
@@ -4608,8 +4645,8 @@ where
     )
 }
 
-#[cfg(test)]
-fn apply_stream_with_kimi_native_tool_call_streaming<S>(
+#[cfg(any(test, feature = "testing"))]
+pub fn apply_stream_with_kimi_native_tool_call_streaming<S>(
     stream_in: S,
     tool_definitions: Option<Vec<ToolDefinition>>,
     guided_tool_constraint: GuidedToolConstraint,
@@ -4675,6 +4712,7 @@ where
         // envelope (id, model, created) to attach synthesized chunks to.
         let mut template: Option<NvCreateChatCompletionStreamResponse> = None;
 
+        let mut output_tokens = 0;
         tokio::pin!(stream_in);
 
         while let Some(mut response) = stream_in.next().await {
@@ -4682,16 +4720,15 @@ where
                 yield response;
                 return;
             }
-            let response_id = response.id.clone();
-            let response_event = response.event.clone();
-            let response_comment = response.comment.clone();
-            let response_error = response.error.clone();
             let Some(chat) = response.data.as_mut() else {
                 // Non-data annotations (errors, comments) pass through untouched.
                 yield response;
                 continue;
             };
 
+            if let Some(metrics) = &chat.llm_metrics {
+                output_tokens = output_tokens.max(metrics.output_tokens);
+            }
             {
                 let mut next = Annotated::from_data(chat.clone());
                 super::scrub_synthetic_chunk_metadata(&mut next);
@@ -4738,7 +4775,7 @@ where
 
                             }
 
-                            FinishedStreamChunk::Source(response) => yield normalized_source_response(response, &states, &records),
+                            FinishedStreamChunk::Source(response) => yield normalized_source_response(response, output_tokens, &states, &records),
                         }
                     }
                 }
@@ -4754,6 +4791,45 @@ where
             let mut phase_boundaries = HashMap::new();
             let mut deferred_responses = Vec::new();
             let mut source_metadata_deferred = false;
+            let mut progress_ids = None;
+            let mut defer_source = |state: &mut ChoiceState, record: &mut ChoiceRecord, original: &mut ChatChoiceStream| {
+                let mut choice = std::mem::replace(original, empty_choice(original.index));
+                original.delta.content = choice.delta.content.take();
+                state.queue_reasoning(&mut choice.logprobs);
+                let mut data = chat.clone();
+                if source_metadata_deferred {
+                    data.tool_call_completion.clear();
+                    data.inner.usage = None;
+                    data.nvext = None;
+                    data.llm_metrics = None;
+                    data.prompt_logprobs = None;
+                } else if !state.pending_kimi_native_tool_calls.is_empty() {
+                    // Token IDs are concatenated in arrival order, independently of
+                    // when the parser can publish the associated reasoning.
+                    if let Some(fields) = data.nvext.as_mut().and_then(|v| v.as_object_mut())
+                        && let Some(ids) = fields.remove("completion_token_ids")
+                    {
+                        progress_ids = Some(serde_json::json!({"completion_token_ids": ids}));
+                        if fields.is_empty() {
+                            data.nvext = None;
+                        }
+                    }
+                    if let Some(metrics) = &mut data.llm_metrics {
+                        metrics.replayed_reasoning = true;
+                    }
+                }
+                source_metadata_deferred = true;
+                record.deferred_reasoning_responses.push_back(DeferredReasoningResponse {
+                    choice,
+                    response: Annotated {
+                        data: Some(data),
+                        id: response.id.take(),
+                        event: response.event.take(),
+                        comment: response.comment.take(),
+                        error: response.error.take(),
+                    },
+                });
+            };
             for mut original in originals {
                 if already_parsed(&original) {
                     if let Some(prefix) = undecided_guided_prefix.remove(&original.index)
@@ -4905,54 +4981,12 @@ where
                         // argument object. Kimi may still be buffering an open JSON
                         // string before its first tool-call event.
                         if queue_reasoning {
-                            let reasoning = original
-                                .delta
-                                .reasoning_content
-                                .take()
-                                .expect("reasoning-only chunk has reasoning content");
-                            states
-                                .get_mut(&original.index)
-                                .expect("preserved parser state must still exist")
-                                .queue_reasoning(&mut original.logprobs);
-                            let mut source_data = chat.clone();
-                            source_data.inner.choices.clear();
-                            let keep_source_metadata = !source_metadata_deferred;
-                            source_metadata_deferred = true;
-                            if !keep_source_metadata {
-                                source_data.tool_call_completion.clear();
-                                source_data.inner.usage = None;
-                                source_data.nvext = None;
-                                source_data.llm_metrics = None;
+                            let state = states.get_mut(&original.index).expect("preserved parser state");
+                            defer_source(state, record, &mut original);
+                            if has_buffered_native_kimi_call {
+                                // Keep the HTTP activity signal alive while the content waits.
+                                emitted.push(empty_choice(original.index));
                             }
-                            record.deferred_reasoning_responses.push_back(
-                                DeferredReasoningResponse {
-                                    text: reasoning,
-                                    choice: original.clone(),
-                                    response: Annotated {
-                                        data: Some(source_data),
-                                        id: if keep_source_metadata {
-                                            response_id.clone()
-                                        } else {
-                                            None
-                                        },
-                                        event: if keep_source_metadata {
-                                            response_event.clone()
-                                        } else {
-                                            None
-                                        },
-                                        comment: if keep_source_metadata {
-                                            response_comment.clone()
-                                        } else {
-                                            None
-                                        },
-                                        error: if keep_source_metadata {
-                                            response_error.clone()
-                                        } else {
-                                            None
-                                        },
-                                    },
-                                },
-                            );
                         }
                     } else if let Some(mut state) = states.remove(&original.index) {
                         // A prior raw chunk on this choice may have emitted a tool
@@ -5336,6 +5370,22 @@ where
                     yield Annotated::from_error(error.to_string());
                     return;
                 }
+                // Mixed frames still feed their raw bytes to the parser. Queue
+                // only their reasoning if this batch leaves the call unresolved.
+                if !state.pending_kimi_native_tool_calls.is_empty()
+                    && terminal.is_none()
+                    && original.delta.reasoning_content.as_ref().is_some_and(|text| !text.is_empty())
+                    && original.delta.tool_calls.is_none()
+                    && original.delta.function_call.is_none()
+                    && original.delta.refusal.is_none()
+                    && !deltas.iter().any(|event| match event {
+                        UnifiedParserEvent::ToolCall(call) => call.complete,
+                        UnifiedParserEvent::ToolCallAbandoned { .. } => true,
+                        _ => false,
+                    })
+                {
+                    defer_source(state, records.entry(original.index).or_default(), &mut original);
+                }
                 let mut choices = state.choices_for(&original, deltas, true, terminal);
                 merge_passthrough_completion(
                     &mut state.parser_call_completion,
@@ -5375,12 +5425,9 @@ where
             if source_metadata_deferred {
                 chat.tool_call_completion.clear();
                 chat.inner.usage = None;
-                chat.nvext = None;
+                chat.nvext = progress_ids;
                 chat.llm_metrics = None;
-                response.id = None;
-                response.event = None;
-                response.comment = None;
-                response.error = None;
+                chat.prompt_logprobs = None;
             }
 
             if emitted.is_empty() && deferred_responses.is_empty() {
@@ -5402,7 +5449,7 @@ where
                     let (_, response) = deferred_responses
                         .next()
                         .expect("peeked source response should be present");
-                    yield normalized_source_response(response, &states, &records);
+                    yield normalized_source_response(response, output_tokens, &states, &records);
                 }
                 let Some(choice) = emitted.get(position).cloned() else {
                     continue;
@@ -5455,7 +5502,7 @@ where
 
                     }
 
-                    FinishedStreamChunk::Source(response) => yield normalized_source_response(response, &states, &records),
+                    FinishedStreamChunk::Source(response) => yield normalized_source_response(response, output_tokens, &states, &records),
                 }
             }
         }
@@ -7459,20 +7506,11 @@ pub(crate) mod tests {
         tail.data.as_mut().unwrap().inner.choices[0]
             .delta
             .reasoning_content = Some("second".into());
-        let responses = apply_stream_with_kimi_native_tool_call_streaming(
-            stream::iter([
-                chunk(KIMI_PARIS_PREFIX, false),
-                reasoning_source("first"),
-                tail,
-            ]),
-            Some(weather_tools()),
-            GuidedToolConstraint::None,
-            UnifiedParserStartingState::Response,
-            KIMI_K3_UNIFIED_FAMILY,
-            true,
-            false,
-        )
-        .collect::<Vec<_>>()
+        let responses = kimi_buffered_stream(vec![
+            chunk(KIMI_PARIS_PREFIX, false),
+            reasoning_source("first"),
+            tail,
+        ])
         .await;
         let choices = collect_choices(&responses);
         let ordered = choices
@@ -7506,19 +7544,11 @@ pub(crate) mod tests {
         assert_eq!(choice.finish_reason, Some(FinishReason::ToolCalls));
     }
 
-    #[tokio::test]
-    async fn kimi_resolving_chunk_keeps_scores_after_deferred_sources() {
-        let prefix = concat!(
-            "ris<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|>",
-            "<|open|>response<|sep|>",
-        );
-        let tail = scored_tokens(chunk(&format!("{prefix}answer"), true), &[prefix, "answer"]);
+    async fn kimi_buffered_stream(
+        inputs: Vec<Annotated<NvCreateChatCompletionStreamResponse>>,
+    ) -> Vec<Annotated<NvCreateChatCompletionStreamResponse>> {
         let responses = apply_stream_with_kimi_native_tool_call_streaming(
-            stream::iter([
-                chunk(KIMI_PARIS_PREFIX, false),
-                scored_tokens(reasoning_source("first"), &["first"]),
-                tail,
-            ]),
+            stream::iter(inputs),
             Some(weather_tools()),
             GuidedToolConstraint::None,
             UnifiedParserStartingState::Response,
@@ -7528,13 +7558,162 @@ pub(crate) mod tests {
         )
         .collect::<Vec<_>>()
         .await;
+        assert!(responses.iter().all(|r| !r.is_error()));
+        responses
+    }
+
+    #[tokio::test]
+    async fn kimi_deferred_mixed_continuation_waits_for_call() {
+        let mut mixed = reasoning_source("second");
+        mixed.data.as_mut().unwrap().inner.choices[0].delta.content =
+            Some(ChatCompletionMessageContent::Text("r".into()));
+        let responses = kimi_buffered_stream(vec![
+            chunk(KIMI_PARIS_PREFIX, false),
+            reasoning_source("first"),
+            mixed,
+            chunk(&KIMI_PARIS_TAIL[1..], true),
+        ])
+        .await;
         let choices = collect_choices(&responses);
-        assert!(choices.iter().any(|c| matches!(&c.delta.content, Some(ChatCompletionMessageContent::Text(t)) if t == "answer")));
+        assert_eq!(
+            streamed_calls(&choices),
+            [("get_weather".into(), r#"{"city":"Paris"}"#.into())]
+        );
+        let ordered = choices
+            .iter()
+            .filter_map(|c| {
+                c.delta
+                    .reasoning_content
+                    .as_deref()
+                    .or_else(|| c.delta.tool_calls.as_ref().map(|_| "call"))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ordered, ["call", "first", "second"]);
+        assert_eq!(
+            responses
+                .iter()
+                .filter_map(|r| r.id.as_deref())
+                .collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        assert!(!choices.iter().any(|c| c.delta.content.is_some()));
+    }
+
+    #[tokio::test]
+    async fn kimi_deferred_completion_ids_follow_generation_order() {
+        let mut inputs = vec![
+            chunk(KIMI_PARIS_PREFIX, false),
+            reasoning_source("first"),
+            chunk(KIMI_PARIS_TAIL, false),
+            chunk("", true),
+        ];
+        for (id, input) in inputs.iter_mut().enumerate() {
+            input.data.as_mut().unwrap().nvext =
+                Some(serde_json::json!({"completion_token_ids":[id]}));
+        }
+        let responses = kimi_buffered_stream(inputs).await;
+        let ids = responses
+            .iter()
+            .filter_map(|r| {
+                r.data
+                    .as_ref()?
+                    .nvext
+                    .as_ref()?
+                    .get("completion_token_ids")?
+                    .as_array()
+            })
+            .flatten()
+            .filter_map(|id| id.as_u64())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [0, 1, 2, 3]);
+        let aggregate = super::super::aggregator::DeltaAggregator::apply(
+            stream::iter(responses),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            aggregate.nvext.unwrap()["completion_token_ids"],
+            serde_json::json!([0, 1, 2, 3])
+        );
+    }
+
+    #[tokio::test]
+    async fn kimi_deferred_bare_eof_preserves_cumulative_output_length() {
+        let mut inputs = vec![
+            chunk(KIMI_PARIS_PREFIX, false),
+            reasoning_source("first"),
+            chunk(KIMI_PARIS_TAIL, false),
+        ];
+        for (input, (output_tokens, chunk_tokens)) in
+            inputs.iter_mut().zip([(10, 10), (11, 1), (15, 4)])
+        {
+            input.data.as_mut().unwrap().llm_metrics =
+                Some(crate::annotations::LLMMetricAnnotation {
+                    output_tokens,
+                    chunk_tokens,
+                    ..Default::default()
+                });
+        }
+        let responses = kimi_buffered_stream(inputs).await;
+        let metrics = responses
+            .iter()
+            .filter_map(|r| r.data.as_ref()?.llm_metrics.as_ref())
+            .collect::<Vec<_>>();
+        assert_eq!(metrics.iter().map(|m| m.chunk_tokens).sum::<usize>(), 15);
+        assert_eq!(metrics.last().unwrap().output_tokens, 15);
+        assert!(
+            metrics
+                .windows(2)
+                .all(|pair| pair[0].output_tokens <= pair[1].output_tokens)
+        );
+    }
+
+    pub(crate) async fn kimi_scored_tail(
+        split_argument: bool,
+        split_answer: bool,
+    ) -> (
+        Vec<Annotated<NvCreateChatCompletionStreamResponse>>,
+        Vec<&'static str>,
+    ) {
+        let prefix = concat!(
+            "ris<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|>",
+            "<|open|>response<|sep|>",
+        );
+        let mut inputs = vec![
+            chunk(KIMI_PARIS_PREFIX, false),
+            scored_tokens(reasoning_source("first"), &["first"]),
+        ];
+        let mut expected = vec!["first"];
+        let tail = if split_argument {
+            inputs.push(scored_tokens(chunk("r", false), &["r"]));
+            expected.push("r");
+            &prefix[1..]
+        } else {
+            prefix
+        };
+        expected.extend([tail, "answer"]);
+        if split_answer {
+            inputs.push(scored_tokens(chunk(tail, false), &[tail]));
+            inputs.push(scored_tokens(chunk("answer", true), &["answer"]));
+        } else {
+            inputs.push(scored_tokens(
+                chunk(&format!("{tail}answer"), true),
+                &[tail, "answer"],
+            ));
+        }
+        (kimi_buffered_stream(inputs).await, expected)
+    }
+
+    #[tokio::test]
+    async fn kimi_resolving_chunk_keeps_scores_after_deferred_sources() {
+        let (responses, expected) = kimi_scored_tail(false, false).await;
+        let choices = collect_choices(&responses);
         let tokens = choices
             .iter()
             .flat_map(|c| choice_tokens(c))
             .collect::<Vec<_>>();
-        assert_eq!(tokens, ["first", prefix, "answer"]);
+        assert_eq!(tokens, expected);
     }
 
     #[tokio::test]
@@ -7554,23 +7733,13 @@ pub(crate) mod tests {
             }))
             .unwrap(),
         );
-        let responses = apply_stream_with_kimi_native_tool_call_streaming(
-            stream::iter([
-                chunk(KIMI_PARIS_PREFIX, false),
-                thought,
-                reasoning_source(" again"),
-                chunk(KIMI_PARIS_TAIL, true),
-            ]),
-            Some(weather_tools()),
-            GuidedToolConstraint::None,
-            UnifiedParserStartingState::Response,
-            KIMI_K3_UNIFIED_FAMILY,
-            true,
-            false,
-        )
-        .collect::<Vec<_>>()
+        let responses = kimi_buffered_stream(vec![
+            chunk(KIMI_PARIS_PREFIX, false),
+            thought,
+            reasoning_source(" again"),
+            chunk(KIMI_PARIS_TAIL, true),
+        ])
         .await;
-        assert!(responses.iter().all(|response| !response.is_error()));
         let choices = collect_choices(&responses);
         let ordered = choices
             .iter()
@@ -7672,17 +7841,7 @@ pub(crate) mod tests {
             if terminal {
                 inputs.push(chunk("", true));
             }
-            let responses = apply_stream_with_kimi_native_tool_call_streaming(
-                stream::iter(inputs),
-                Some(weather_tools()),
-                GuidedToolConstraint::None,
-                UnifiedParserStartingState::Response,
-                KIMI_K3_UNIFIED_FAMILY,
-                true,
-                false,
-            )
-            .collect::<Vec<_>>()
-            .await;
+            let responses = kimi_buffered_stream(inputs).await;
             let choices = collect_choices(&responses);
             assert!(streamed_calls(&choices).is_empty());
             assert_eq!(
@@ -13815,7 +13974,6 @@ pub(crate) mod tests {
                     0,
                     ChoiceRecord {
                         deferred_reasoning_responses: VecDeque::from([DeferredReasoningResponse {
-                            text: "detour".into(),
                             choice: expected.clone(),
                             response: source.clone(),
                         }]),

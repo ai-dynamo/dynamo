@@ -773,6 +773,7 @@ fn build_llm_metric_annotation(
         input_tokens,
         output_tokens,
         chunk_tokens,
+        replayed_reasoning: false,
         text_after_think_opener: None,
         cached_tokens,
         image_count: mm_counts.image,
@@ -890,6 +891,15 @@ impl ReasoningUsageEstimator {
             }
         }
 
+        // Replayed tokens count toward usage, but the call that followed
+        // them has already closed the reasoning phase.
+        if chunk
+            .llm_metrics
+            .as_ref()
+            .is_some_and(|m| m.replayed_reasoning)
+        {
+            return;
+        }
         for choice in &chunk.inner.choices {
             if choice.delta.reasoning_content.is_some() {
                 self.settle_held(choice.index, true);
@@ -13353,6 +13363,61 @@ mod tests {
                 .and_then(|details| details.reasoning_tokens),
             Some(thought.len() as u32),
             "only the thought chunks are reasoning, not the chunks of the held call"
+        );
+    }
+
+    #[tokio::test]
+    async fn kimi_replayed_reasoning_excludes_stripped_eos_from_usage() {
+        use dynamo_frontend_protocols::openai::GuidedToolConstraint;
+        use dynamo_frontend_protocols::openai::chat_completions::unified_parser;
+
+        let prefix = concat!(
+            "<|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|>",
+            "<|open|>argument key=\"city\" type=\"string\"<|sep|>Pa",
+        );
+        let suffix = concat!(
+            "ris<|close|>argument<|sep|><|close|>call<|sep|>",
+            "<|close|>tools<|sep|><|close|>message<|sep|>",
+        );
+        let mut eos = reasoning_usage_chunk(None, None, 1);
+        eos.data.as_mut().unwrap().inner.choices[0].finish_reason = Some(FinishReason::Stop);
+        let raw = unified_parser::apply_stream_with_kimi_native_tool_call_streaming(
+            stream::iter([
+                reasoning_usage_chunk(None, Some(prefix), 1),
+                reasoning_usage_chunk(Some("thought"), None, 2),
+                reasoning_usage_chunk(None, Some(suffix), 1),
+                eos,
+                reasoning_usage_trailer(5, None),
+            ]),
+            None,
+            GuidedToolConstraint::None,
+            dynamo_parsers_v2::UnifiedParserStartingState::Response,
+            "kimi_k3",
+            true,
+            false,
+        );
+        let output =
+            OpenAIPreprocessor::apply_unified_response_policies(Box::pin(raw), true, false, false)
+                .collect::<Vec<_>>()
+                .await;
+        let mut choices = output
+            .iter()
+            .filter_map(|response| response.data.as_ref())
+            .flat_map(|chunk| &chunk.inner.choices);
+        assert!(choices.any(|choice| choice.delta.tool_calls.is_some()));
+        assert!(choices.any(|choice| choice.delta.reasoning_content.as_deref() == Some("thought")));
+        assert!(choices.any(|choice| choice.finish_reason == Some(FinishReason::ToolCalls)));
+        let usage = output
+            .last()
+            .and_then(|response| response.data.as_ref())
+            .and_then(|chunk| chunk.inner.usage.as_ref())
+            .unwrap();
+        assert_eq!(
+            usage
+                .completion_tokens_details
+                .as_ref()
+                .and_then(|details| details.reasoning_tokens),
+            Some(2),
         );
     }
 

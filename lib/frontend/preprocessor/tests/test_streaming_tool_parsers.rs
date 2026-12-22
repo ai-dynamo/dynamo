@@ -1943,6 +1943,7 @@ mod tests {
             input_tokens: 7,
             output_tokens,
             chunk_tokens,
+            replayed_reasoning: false,
             text_after_think_opener: None,
             cached_tokens: None,
             image_count: 0,

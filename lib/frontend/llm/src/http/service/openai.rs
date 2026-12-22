@@ -4095,7 +4095,7 @@ fn carries_generated_token(resp: &NvCreateChatCompletionStreamResponse) -> bool 
 }
 
 /// Empty stream chunk produced by multi-byte token assembly (e.g. emoji).
-fn is_empty_stream_response(resp: &NvCreateChatCompletionStreamResponse) -> bool {
+pub(super) fn is_empty_stream_response(resp: &NvCreateChatCompletionStreamResponse) -> bool {
     if resp.nvext.is_some() {
         return false;
     }

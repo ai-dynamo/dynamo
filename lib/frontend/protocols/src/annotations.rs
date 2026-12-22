@@ -26,6 +26,9 @@ pub struct LLMMetricAnnotation {
     pub input_tokens: usize,
     pub output_tokens: usize,
     pub chunk_tokens: usize,
+    /// An earlier thought emitted after the tool call that delayed it.
+    #[serde(skip)]
+    pub replayed_reasoning: bool,
     /// Text following a standalone opening token in a multi-token chunk. Used
     /// only in-process to match the reasoning parser's output back to its tokens.
     #[serde(skip)]
