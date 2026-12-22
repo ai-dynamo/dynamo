@@ -7,6 +7,7 @@ import asyncio
 import gc
 import json
 import tempfile
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -19,6 +20,7 @@ from dynamo.common.memory.multimodal_embedding_cache_manager import (
     CachedEmbedding,
     MultimodalEmbeddingCacheManager,
 )
+from dynamo.common.multimodal import embedding_transfer
 from dynamo.common.multimodal.embedding_transfer import (
     LocalEmbeddingReceiver,
     LocalEmbeddingSender,
@@ -445,13 +447,20 @@ async def _local_image_batch(tmp_path, monkeypatch, count):
 
 @pytest.mark.asyncio
 async def test_loader_releases_all_local_image_transfers(tmp_path, monkeypatch):
-    loader, receiver, items, images, paths = await _local_image_batch(
-        tmp_path, monkeypatch, 3
-    )
+    loader, _, items, images, paths = await _local_image_batch(tmp_path, monkeypatch, 3)
+    unlink = Path.unlink
+    unlink_threads = []
+
+    def record_unlink(path, missing_ok=False):
+        unlink_threads.append(threading.get_ident())
+        unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", record_unlink)
     result = await loader.load_multimodal_embeddings(items, "local-images", model=MODEL)
 
     assert not any(path.exists() for path in paths)
-    assert receiver.received_tensors == {}
+    assert len(unlink_threads) == 3
+    assert threading.get_ident() not in unlink_threads
     torch.testing.assert_close(result["image"], torch.cat(images))
 
 
@@ -479,27 +488,26 @@ async def test_loader_releases_completed_sibling_on_receive_error(
 
     assert first_loaded.is_set()
     assert not paths[0].exists()
-    assert receiver.received_tensors == {}
 
 
 @pytest.mark.asyncio
 async def test_loader_tolerates_already_removed_local_file(tmp_path, monkeypatch):
-    loader, receiver, items, images, paths = await _local_image_batch(
-        tmp_path, monkeypatch, 2
+    loader, _, items, images, paths = await _local_image_batch(tmp_path, monkeypatch, 2)
+    load_file = embedding_transfer.safetensors_torch.load_file
+
+    def load_then_remove(path):
+        tensors = load_file(path)
+        if path == str(paths[0]):
+            paths[0].unlink()
+        return tensors
+
+    monkeypatch.setattr(
+        embedding_transfer.safetensors_torch, "load_file", load_then_remove
     )
-    release = receiver.release_tensor
-
-    def remove_before_release(tensor_id):
-        if tensor_id == 0:
-            Path(receiver.received_tensors[tensor_id]).unlink()
-        release(tensor_id)
-
-    monkeypatch.setattr(receiver, "release_tensor", remove_before_release)
     result = await loader.load_multimodal_embeddings(
         items, "unlinked-image", model=MODEL
     )
     assert not any(path.exists() for path in paths)
-    assert receiver.received_tensors == {}
     torch.testing.assert_close(result["image"], torch.cat(images))
 
 
@@ -540,7 +548,6 @@ async def test_completed_local_transfers_release_files_and_preserve_tensors(
 
     assert pending is None
     assert not path.exists()
-    assert receiver.received_tensors == {}
     del receiver
     gc.collect()
     actual = torch.cat([group.loaded_embedding for group in groups], dim=1)
@@ -560,4 +567,3 @@ async def test_local_transfer_attachment_error_releases_completed_file(tmp_path)
         await mod._fetch_from_encode_workers(client, items, "local-invalid", receiver)
 
     assert not path.exists()
-    assert receiver.received_tensors == {}
