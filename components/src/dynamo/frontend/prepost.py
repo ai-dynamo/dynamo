@@ -835,6 +835,13 @@ def _response_format_after_reasoning(
     marker, then the JSON, as vLLM's own tool-call structural tags do with
     ``reasoning=True``. Returns None when the constraint should stay as is.
     """
+    # Disabled-thinking M3 skips response parsing for response_format, so its
+    # grammar must require JSON from the first generated token.
+    if _is_minimax_m3_reasoning_parser(reasoning_parser_class) and (
+        chat_template_kwargs.get("enable_thinking") is False
+        or chat_template_kwargs.get("thinking_mode") == "disabled"
+    ):
+        return None
     schema = guided_decoding.get("json")
     if schema is None or set(guided_decoding) != {"json"}:
         return None

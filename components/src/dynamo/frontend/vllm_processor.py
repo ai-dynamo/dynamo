@@ -709,6 +709,10 @@ def _build_reasoning_parser_metadata(
     if _is_minimax_m3_reasoning_parser(reasoning_parser_class) and (
         thinking_disabled or chat_template_kwargs.get("thinking_mode") == "disabled"
     ):
+        # A worker without grammar deferral emits bare JSON immediately, even
+        # when the rendered prompt ends inside reasoning.
+        if bare_json and not backend_defers_grammar:
+            return _ReasoningParserMetadata(True, True, parser_kwargs)
         if _minimax_m3_disabled_thinking_skips_parser(
             reasoning_parser_class,
             tokenizer,
@@ -728,7 +732,8 @@ def _build_reasoning_parser_metadata(
                 }
             }
         return _ReasoningParserMetadata(
-            not getattr(request_for_sampling, "include_reasoning", True),
+            not getattr(request_for_sampling, "include_reasoning", True)
+            and not (bare_json and backend_defers_grammar),
             False,
             parser_kwargs,
         )

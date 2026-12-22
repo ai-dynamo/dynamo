@@ -1145,7 +1145,16 @@ class TestMiniMaxM3DisabledThinking:
         return request
 
     @staticmethod
-    def _metadata(tokenizer, request, prompt, chat_template_kwargs, parser=None):
+    def _metadata(
+        tokenizer,
+        request,
+        prompt,
+        chat_template_kwargs,
+        parser=None,
+        *,
+        guided_decoding=None,
+        backend_defers_grammar=False,
+    ):
         from dynamo.frontend.vllm_processor import _build_reasoning_parser_metadata
 
         return _build_reasoning_parser_metadata(
@@ -1155,6 +1164,8 @@ class TestMiniMaxM3DisabledThinking:
             request,
             tokenizer.encode(prompt, add_special_tokens=False) if prompt else [],
             None,
+            guided_decoding=guided_decoding,
+            backend_defers_grammar=backend_defers_grammar,
         )
 
     def test_request_gate_stays_open_only_for_minimax_m3(self):
@@ -1251,12 +1262,14 @@ class TestMiniMaxM3DisabledThinking:
     def test_explicit_guidance_after_open_think_keeps_the_parser(
         self, m3_tokenizer, whitespace, stream_response, kwargs
     ):
-        """#18017: explicit guidance follows the reasoning the prompt opened."""
+        """A deferring worker applies explicit guidance after the opened reasoning."""
         metadata = self._metadata(
             m3_tokenizer,
             self._request(m3_tokenizer, guided_json={"type": "object"}),
             _M3_THINK_OPEN_PROMPT + whitespace,
             kwargs,
+            guided_decoding={"json": {"type": "object"}},
+            backend_defers_grammar=True,
         )
 
         assert metadata.response_reasoning_ended is False
@@ -1271,6 +1284,8 @@ class TestMiniMaxM3DisabledThinking:
             'plan</mm:think>{"a":1}',
             stream_response=stream_response,
             guided_json={"type": "object"},
+            guided_decoding={"json": {"type": "object"}},
+            backend_defers_grammar=True,
         )
 
         assert reasoning == "plan"
@@ -1303,7 +1318,16 @@ class TestMiniMaxM3DisabledThinking:
         assert metadata.engine_reasoning_ended is True
 
     def _stream(
-        self, tokenizer, prompt, kwargs, text, *, stream_response=True, **overrides
+        self,
+        tokenizer,
+        prompt,
+        kwargs,
+        text,
+        *,
+        stream_response=True,
+        guided_decoding=None,
+        backend_defers_grammar=False,
+        **overrides,
     ):
         # A non-streaming response with a tool parser buffers the whole output and
         # splits reasoning from it in one extract_reasoning() call.
@@ -1317,7 +1341,14 @@ class TestMiniMaxM3DisabledThinking:
             tool_parser = ToolParserManager.get_tool_parser("hermes")(
                 tokenizer, tools=request.tools
             )
-        metadata = self._metadata(tokenizer, request, prompt, kwargs)
+        metadata = self._metadata(
+            tokenizer,
+            request,
+            prompt,
+            kwargs,
+            guided_decoding=guided_decoding,
+            backend_defers_grammar=backend_defers_grammar,
+        )
         post = StreamingPostProcessor(
             tokenizer=tokenizer,
             request_for_sampling=request,
@@ -1328,6 +1359,7 @@ class TestMiniMaxM3DisabledThinking:
             chat_template_kwargs=metadata.parser_kwargs["chat_template_kwargs"],
             response_reasoning_ended=metadata.response_reasoning_ended,
             stream_response=stream_response,
+            backend_defers_grammar=backend_defers_grammar,
         )
         ids = tokenizer.encode(text, add_special_tokens=False)
         reasoning = content = ""
@@ -2728,6 +2760,86 @@ async def _capture_rendered_reasoning_processors(
         assert template_kwargs[key] == value
 
     return captured["dynamo_preproc"], captured["post"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.core
+@pytest.mark.parametrize(
+    "guidance", ["response-format", "response-schema", "guided-json", "structured-json"]
+)
+@pytest.mark.parametrize("kwargs", _M3_DISABLED_KWARGS[:2])
+@pytest.mark.parametrize("backend_defers_grammar", [False, True])
+@pytest.mark.parametrize("include_reasoning", [False, True])
+@pytest.mark.parametrize("combined_chunk", [False, True], ids=["characters", "whole"])
+async def test_m3_json_guidance_matches_response_parsing(
+    vllm_processor_module,
+    monkeypatch,
+    m3_tokenizer,
+    guidance,
+    kwargs,
+    backend_defers_grammar,
+    include_reasoning,
+    combined_chunk,
+):
+    """Effective worker guidance and response parsing must agree about reasoning."""
+    request = {
+        "model": MODEL,
+        "messages": [{"role": "user", "content": "Hi"}],
+        "chat_template_kwargs": kwargs,
+        "include_reasoning": include_reasoning,
+        "stream": True,
+    }
+    if guidance == "response-format":
+        request["response_format"] = {"type": "json_object"}
+    elif guidance == "response-schema":
+        request["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {"name": "answer", "schema": {"type": "object"}},
+        }
+    elif guidance == "guided-json":
+        request["guided_json"] = {"type": "object"}
+    else:
+        request["structured_outputs"] = {"json": {"type": "object"}}
+    metadata, post = await _capture_rendered_reasoning_processors(
+        vllm_processor_module,
+        monkeypatch,
+        m3_tokenizer,
+        request,
+        _M3_THINK_OPEN_PROMPT,
+        "minimax_m3",
+        backend_defers_grammar,
+    )
+    assert metadata["sampling_options"]["guided_decoding"] == {
+        "json": {"type": "object"}
+    }
+    parses_reasoning = not guidance.startswith("response-") and backend_defers_grammar
+    assert metadata["reasoning_ended"] is (not parses_reasoning)
+    assert (post.reasoning_parser is not None) is parses_reasoning
+    if parses_reasoning:
+        assert (
+            metadata["reasoning_parser_kwargs"]["chat_template_kwargs"]["thinking_mode"]
+            == "enabled"
+        )
+    answer = '{"a":1}'
+    output = "plan</mm:think>" + answer if parses_reasoning else answer
+    pieces = [output] if combined_chunk else list(output)
+    content = reasoning = ""
+    for index, piece in enumerate(pieces):
+        choice = post.process_output(
+            SimpleNamespace(
+                index=0,
+                text=piece,
+                token_ids=m3_tokenizer.encode(piece, add_special_tokens=False),
+                finish_reason="stop" if index == len(pieces) - 1 else None,
+                logprobs=None,
+            )
+        )
+        delta = (choice or {}).get("delta") or {}
+        content += delta.get("content") or ""
+        reasoning += delta.get("reasoning_content") or ""
+    assert content == answer
+    assert reasoning == ("plan" if parses_reasoning and include_reasoning else "")
+    assert choice["finish_reason"] == "stop"
 
 
 @pytest.mark.asyncio
