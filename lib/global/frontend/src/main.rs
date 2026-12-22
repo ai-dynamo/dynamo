@@ -111,7 +111,7 @@ struct Args {
     session_idle_secs: u64,
     /// Take each request's tenant from this header, not from `authorization`.
     /// Only for a proxy in front that sets it and removes any copy a client
-    /// sent. The header is forwarded to the pool like any other.
+    /// sent. The pool gets the header too, unless `connection` names it.
     #[arg(long, env = "DYN_GLOBAL_TENANT_HEADER")]
     tenant_header: Option<HeaderName>,
     #[command(flatten)]

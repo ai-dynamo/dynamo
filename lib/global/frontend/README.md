@@ -222,8 +222,10 @@ header instead, so the proxy sets one value for each customer. A request with
 no value, or a blank one, keeps the digest of its `authorization`. A request
 whose header appears twice, has a comma, or is not visible ASCII gets 400, so
 a client copy that the proxy appended to is not used. Only the digest keys a
-binding; the pool receives the header as it does any other. Use the option
-only behind a proxy that sets the header and removes any copy a client sent.
+binding. The pool receives the header as it does any other, unless the proxy
+names it in `Connection`: the frontend still reads it, then strips it as a
+hop-by-hop header. Use the option only behind a proxy that sets the header and
+removes any copy a client sent.
 
 #### IAM
 
