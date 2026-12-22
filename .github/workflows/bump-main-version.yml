@@ -435,7 +435,7 @@ jobs:
 
   notify-slack:
     name: Notify Slack
-    needs: [start-on-main, authorize, bump]
+    needs: [start-on-main, authorize, bump, bump-n2]
     if: failure()
     runs-on: test-runner
     timeout-minutes: 5
@@ -445,8 +445,10 @@ jobs:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_NOTIFY_NIGHTLY_WEBHOOK_URL }}
           OPS_SUPPORT_GROUP_ID: ${{ secrets.OPS_SUPPORT_SLACK_GROUP_ID }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          JOB_RESULTS: ${{ toJSON(needs) }}
         run: |
           set -euo pipefail
-          MSG=":alert: *GitHub Bump Main Version Pipeline Failure*  <${RUN_URL}|Workflow Summary>  <!subteam^${OPS_SUPPORT_GROUP_ID}> main was not moved to the next version; please take a look."
+          FAILED_JOBS=$(jq -r '[to_entries[] | select(.value.result == "failure") | .key] | join(", ")' <<< "$JOB_RESULTS")
+          MSG=":alert: *Bump Main Version* failed in ${FAILED_JOBS}. <${RUN_URL}|View workflow run> <!subteam^${OPS_SUPPORT_GROUP_ID}>"
           curl -sSf --retry 3 --retry-all-errors -X POST -H "Content-Type: application/json" \
             -d "$(jq -n --arg t "$MSG" '{text: $t}')" "${SLACK_WEBHOOK_URL}"
