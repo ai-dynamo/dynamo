@@ -155,7 +155,7 @@ pub(crate) fn build_generate_request(
     let [image_data, video_data, audio_data] = if encoder_handoff.is_some() {
         [None, None, None]
     } else {
-        media_data(request)?
+        media_data(request, &crate::encoder::MEDIA_POLICY)?
     };
 
     // `routed_dp_rank` is not sent: SGLang's Rust listeners run a request on
@@ -221,7 +221,10 @@ pub(crate) fn build_generate_request(
 /// The request's image, video and audio items, one list per modality. SGLang
 /// matches each list to that modality's placeholder runs in `input_ids`, so
 /// each list keeps the request order.
-fn media_data(request: &PreprocessedRequest) -> Result<[Option<pb::MediaInput>; 3], DynamoError> {
+fn media_data(
+    request: &PreprocessedRequest,
+    policy: &dynamo_model_card::media_config::MediaFetcher,
+) -> Result<[Option<pb::MediaInput>; 3], DynamoError> {
     let (mut image_data, mut video_data, mut audio_data) = (Vec::new(), Vec::new(), Vec::new());
     for (key, items) in request.multi_modal_data.as_deref().into_iter().flatten() {
         let data = match key.as_str() {
@@ -235,7 +238,9 @@ fn media_data(request: &PreprocessedRequest) -> Result<[Option<pb::MediaInput>; 
             }
         };
         for item in items {
-            data.push(media_source(item)?.to_owned());
+            let source = media_source(item)?;
+            crate::encoder::check_media_source(source, policy)?;
+            data.push(source.to_owned());
         }
     }
     // Text requests ignore media_io_kwargs.

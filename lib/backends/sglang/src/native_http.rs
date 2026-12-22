@@ -39,6 +39,31 @@ pub(crate) struct NativeRequest {
     keep_prefill_output: bool,
 }
 
+fn check_native_media(
+    value: &Value,
+    policy: &dynamo_model_card::media_config::MediaFetcher,
+) -> Result<(), DynamoError> {
+    match value {
+        Value::String(source)
+            if source
+                .get(..7)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+                || source
+                    .get(..8)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://")) =>
+        {
+            crate::encoder::check_media_source(source, policy)
+        }
+        Value::Array(items) => {
+            for item in items {
+                check_native_media(item, policy)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Rebuild the installed SGLang version's request from the opaque frontend
 /// envelope, replacing only fields owned by Dynamo routing.
 pub(crate) fn request(
@@ -76,6 +101,11 @@ pub(crate) fn request(
             body.remove(key);
         }
         body.insert("encoder_handoff".into(), crate::encoder::handoff(result)?);
+    }
+    for key in ["image_data", "video_data", "audio_data"] {
+        if let Some(value) = body.get(key) {
+            check_native_media(value, &crate::encoder::MEDIA_POLICY)?;
+        }
     }
     let rid = rid.to_string();
     body.insert("input_ids".into(), serde_json::json!(request.token_ids));
@@ -361,18 +391,29 @@ impl NativeHttp {
         };
         let probe = match tokio::time::timeout_at(deadline, info).await {
             Ok(Ok(info)) => Ok(info),
-            Ok(Err(error)) => Err(format!("could not read SGLang {endpoint}: {error}")),
-            Err(_) => Err(format!("SGLang {endpoint} probe timed out")),
+            Ok(Err(error)) => Err(DynamoError::builder()
+                .error_type(if error.is_timeout() {
+                    dynamo_backend_common::ErrorType::ResponseTimeout
+                } else if error.is_connect() {
+                    dynamo_backend_common::ErrorType::CannotConnect
+                } else {
+                    dynamo_backend_common::ErrorType::BackendProtocol
+                })
+                .message(format!("could not read SGLang {endpoint}: {error}"))
+                .build()),
+            Err(_) => Err(DynamoError::builder()
+                .error_type(dynamo_backend_common::ErrorType::ResponseTimeout)
+                .message(format!("SGLang {endpoint} probe timed out"))
+                .build()),
         };
         let info = match probe {
             Ok(info) => info,
-            // An engine without the encoder handoff would answer every media
-            // request with a 400 that blames the client.
             Err(failure) if route_to_encoder => {
-                return Err(client::invalid_argument(format!(
-                    "--route-to-encoder requires checking that the SGLang engine runs with \
-                     --language-only: {failure}"
-                )));
+                return Err(DynamoError::builder()
+                    .error_type(failure.error_type())
+                    .message("--route-to-encoder requires checking that the SGLang engine runs with --language-only")
+                    .cause(failure)
+                    .build());
             }
             Err(failure) => {
                 tracing::warn!(%failure, "not checking SGLang for --language-only");
@@ -712,6 +753,35 @@ mod tests {
             .stop_conditions(StopConditions::default())
             .build()
             .unwrap()
+    }
+
+    #[test]
+    fn native_media_obeys_the_worker_policy() {
+        let policy = dynamo_model_card::media_config::MediaFetcher {
+            allow_remote_urls: false,
+            ..Default::default()
+        };
+        let inline = json!(["data:image/png;base64,AA==", "AA=="]);
+        super::check_native_media(&inline, &policy).unwrap();
+        let mixed = json!(["data:image/png;base64,AA==", "https://example.test/a.png"]);
+        let error = super::check_native_media(&mixed, &policy).unwrap_err();
+        assert_eq!(
+            error.public_message(),
+            Some(crate::encoder::MEDIA_POLICY_REFUSAL)
+        );
+        let mut req = canonical_request();
+        req.extra_args = Some(
+            json!({crate::generate_format::PAYLOAD_KEY: {"image_data": "http://127.0.0.1/a.png"}}),
+        );
+        assert!(
+            request(
+                &req,
+                "rid",
+                DisaggregationMode::Aggregated,
+                target(None, None)
+            )
+            .is_err()
+        );
     }
 
     /// Discovery of an engine that reports HTTP `port`.
@@ -1123,8 +1193,6 @@ mod tests {
                 true,
                 Some("--route-to-encoder requires"),
             ),
-            // An unreadable /server_info skips the check only without
-            // --route-to-encoder, which needs it.
             (unreadable.clone(), "200 OK", false, None),
             (info(true), "500 Internal Server Error", false, None),
             (
@@ -1153,7 +1221,11 @@ mod tests {
             let error = result.unwrap_err();
             assert_eq!(
                 error.error_type(),
-                ErrorType::Backend(BackendError::InvalidArgument)
+                if refusal.contains("checking") {
+                    ErrorType::BackendProtocol
+                } else {
+                    ErrorType::Backend(BackendError::InvalidArgument)
+                }
             );
             assert!(error.to_string().contains(refusal), "{error}");
         }
@@ -1168,6 +1240,7 @@ mod tests {
                 .await;
             if route_to_encoder {
                 let error = result.unwrap_err();
+                assert_eq!(error.error_type(), ErrorType::ResponseTimeout);
                 assert!(error.to_string().contains("timed out"), "{error}");
             } else {
                 result.unwrap();

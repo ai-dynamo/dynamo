@@ -1,7 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{collections::BTreeMap, sync::Arc};
+use dynamo_model_card::media_config::MediaFetcher;
+use dynamo_preprocessor::media::MediaFetcherPolicy;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, LazyLock},
+};
+static MEDIA_POLICY: LazyLock<MediaFetcher> = LazyLock::new(MediaFetcher::from_env);
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use dynamo_backend_common::{
@@ -753,10 +759,29 @@ fn strip_multimodal_prompt_token_ids(prefill_result: &mut Option<PrefillResult>)
     }
 }
 
+fn check_remote_media_source(source: &str, policy: &MediaFetcher) -> Result<(), DynamoError> {
+    let url = source
+        .parse()
+        .map_err(|_| client::invalid_argument("invalid media URL"))?;
+    policy.check_if_url_allowed(&url).map_err(|error| {
+        tracing::warn!(%error, "media policy refused a vLLM source");
+        client::invalid_argument("the media URL is not allowed by this deployment's media policy; send the media inline as a data: URL")
+    })
+}
+
 fn media_source(modality: &str, source: String) -> Result<pb::media_item::Source, DynamoError> {
+    media_source_with_policy(modality, source, &MEDIA_POLICY)
+}
+
+fn media_source_with_policy(
+    modality: &str,
+    source: String,
+    policy: &MediaFetcher,
+) -> Result<pb::media_item::Source, DynamoError> {
     if source.starts_with("data:") {
         Ok(pb::media_item::Source::DataUri(source))
     } else if source.starts_with("http://") || source.starts_with("https://") {
+        check_remote_media_source(&source, policy)?;
         Ok(pb::media_item::Source::Url(source))
     } else {
         Err(client::invalid_argument(format!(

@@ -1529,8 +1529,7 @@ async fn sglang_stalled_server_info_does_not_hold_up_startup() {
 }
 
 /// The HTTP peer reports `language_only: false`, as an engine without the
-/// encoder handoff does. An engine whose native HTTP is missing or never
-/// becomes ready cannot be checked, which `--route-to-encoder` also refuses.
+/// encoder handoff does.
 #[tokio::test]
 async fn sglang_route_to_encoder_refuses_an_engine_that_is_not_language_only() {
     use std::time::Duration;
@@ -1559,14 +1558,16 @@ async fn sglang_route_to_encoder_refuses_an_engine_that_is_not_language_only() {
                     .unwrap();
             let mut options = dynamo_sglang::SglangEngineOptions::new(endpoint);
             options.worker.route_to_encoder = true;
+            let mut silent = None;
             if case == "HTTP never ready" {
                 let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 fixture.set_http_port(closed.local_addr().unwrap().port());
-                drop(closed);
+                silent = Some(closed);
                 options.transport.startup_deadline = Duration::from_secs(2);
             }
             let (engine, _) = dynamo_sglang::SglangEngine::connect(options).await.unwrap();
             let error = engine.start(0).await.unwrap_err();
+            drop(silent);
             assert!(error.to_string().contains(refusal), "{case}: {error}");
             if case != "HTTP never ready" {
                 assert_eq!(

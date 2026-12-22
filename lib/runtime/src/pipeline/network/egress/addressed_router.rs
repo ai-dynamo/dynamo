@@ -88,6 +88,9 @@ fn is_migration_sensitive(err: &DynamoError) -> bool {
 /// a healthy worker and make migration resend a request every worker would
 /// refuse.
 ///
+/// A missing encoder result refusal also keeps its own typed error so route
+/// telemetry reports a reachable worker as unavailable.
+///
 /// Every other failure keeps the outer [`ErrorType::CannotConnect`], so retry
 /// classification of the outer error is unchanged. A typed error from the
 /// worker's prologue is attached as the cause, which consumers reach with the
@@ -106,13 +109,28 @@ pub fn pre_stream_failure_error(error: StreamPrologueError) -> DynamoError {
 
     match error.typed_error {
         Some(typed)
-            if !is_migration_sensitive(&typed) && is_worker_request_rejection(typed.class()) =>
+            if !is_migration_sensitive(&typed)
+                && (is_worker_request_rejection(typed.class())
+                    || has_missing_encoder_result_refusal(&typed)) =>
         {
             typed
         }
         Some(typed) if !is_migration_sensitive(&typed) => builder.cause(typed).build(),
         _ => builder.build(),
     }
+}
+
+fn has_missing_encoder_result_refusal(error: &DynamoError) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(error) = current {
+        if let Some(error) = error.downcast_ref::<DynamoError>()
+            && error.reason().as_str() == "backend.encoder_result_missing"
+        {
+            return true;
+        }
+        current = error.source();
+    }
+    false
 }
 
 /// Worker prologue statuses that reject only this request rather than indicate

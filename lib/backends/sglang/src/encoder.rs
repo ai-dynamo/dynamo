@@ -29,7 +29,6 @@ use dynamo_backend_common::{
     BackendError, DynamoError, EngineConfig, ErrorType, FinishReason, GenerateContext,
     LLMEngineOutput, PreprocessedRequest,
 };
-use dynamo_error::{ErrorClass, ErrorReason};
 use dynamo_frontend_protocols::worker::preprocessor::{
     ENCODER_RESULT_RELEASE_SUPPORTED, REQUIRES_ENCODER_RESULT,
 };
@@ -244,24 +243,35 @@ pub(crate) fn validate_consumer(
         }
         // Unavailable lets migration retry through the encoder router; the reason
         // keeps PushRouter from quarantining this healthy worker.
-        return Err(DynamoError::builder()
-            .class(ErrorClass::Unavailable)
-            .reason(
-                ErrorReason::new("backend.encoder_result_missing").expect("a registered reason"),
-            )
-            .message("multimodal request requires a successful Dynamo encoder_result")
-            .build());
+        return Err(DynamoError::encoder_result_missing(
+            "multimodal request requires a successful Dynamo encoder_result",
+        ));
     }
     Ok(None)
 }
 
 /// Fixed client text for a media URL the policy refuses; the policy's own
 /// text, which can name the host, goes only to the log.
-const MEDIA_POLICY_REFUSAL: &str = "the media URL is not allowed by this deployment's media policy; send the media inline as a data: URL";
+pub(crate) const MEDIA_POLICY_REFUSAL: &str = "the media URL is not allowed by this deployment's media policy; send the media inline as a data: URL";
 
 /// The media policy from the environment (`DYN_MM_*`), read once, so that a
 /// malformed setting is logged once rather than on every encode.
-static MEDIA_POLICY: LazyLock<MediaFetcher> = LazyLock::new(MediaFetcher::from_env);
+pub(crate) static MEDIA_POLICY: LazyLock<MediaFetcher> = LazyLock::new(MediaFetcher::from_env);
+
+pub(crate) fn check_media_source(source: &str, policy: &MediaFetcher) -> Result<(), DynamoError> {
+    if source.starts_with("data:") {
+        return Ok(());
+    }
+    let url = url::Url::parse(source).map_err(|_| client::invalid_request("invalid media URL"))?;
+    policy.check_if_url_allowed(&url).map_err(|error| {
+        tracing::warn!(%error, "media policy refused an SGLang source");
+        DynamoError::builder()
+            .error_type(ErrorType::Backend(BackendError::InvalidArgument))
+            .message(MEDIA_POLICY_REFUSAL)
+            .public_message(MEDIA_POLICY_REFUSAL)
+            .build()
+    })
+}
 
 /// The native encoder's `/encode` body.
 #[derive(Debug, Serialize)]
@@ -312,19 +322,7 @@ fn encode_requests(
             .into_iter()
             .map(|item| {
                 let source = protocol::into_media_source(item)?;
-                if !source.starts_with("data:") {
-                    let url = url::Url::parse(&source)
-                        .map_err(|_| client::invalid_request("invalid media URL"))?;
-                    policy.check_if_url_allowed(&url).map_err(|error| {
-                        // The native `/generate` renderer returns the message itself.
-                        tracing::warn!(%error, "media policy refused an SGLang encoder source");
-                        DynamoError::builder()
-                            .error_type(ErrorType::Backend(BackendError::InvalidArgument))
-                            .message(MEDIA_POLICY_REFUSAL)
-                            .public_message(MEDIA_POLICY_REFUSAL)
-                            .build()
-                    })?;
-                }
+                check_media_source(&source, policy)?;
                 Ok(source)
             })
             .collect::<Result<Vec<_>, DynamoError>>()?;
@@ -892,7 +890,6 @@ mod tests {
         encoded.encoder_result = Some(json!({}));
         assert!(encode_requests(encoded, "req", &policy).is_err());
 
-        // The media policy applies to every remote source; data: URLs pass.
         let remote = "https://example.test/b.png";
         let local_only = MediaFetcher {
             allow_remote_urls: false,
@@ -911,7 +908,6 @@ mod tests {
         assert_eq!(refused.public_message(), Some(MEDIA_POLICY_REFUSAL));
         assert_eq!(refused.message(), MEDIA_POLICY_REFUSAL);
         encode_requests(request(&[("image_url", &[IMAGE])]), "req", &local_only).unwrap();
-        encode_requests(request(&[("image_url", &[remote])]), "req", &policy).unwrap();
         for blocked in ["http://127.0.0.1/a.png", "http://localhost/a.png"] {
             assert!(
                 encode_requests(request(&[("image_url", &[blocked])]), "req", &policy).is_err(),
@@ -928,7 +924,16 @@ mod tests {
         // under a reason that keeps the worker in routing.
         let missing = validate_consumer(&req, "public", true).unwrap_err();
         assert_eq!(missing.class(), ErrorType::Unavailable);
-        assert_eq!(missing.reason().as_str(), "backend.encoder_result_missing");
+        assert_eq!(missing.reason().as_str(), "backend.unavailable");
+        assert_eq!(
+            std::error::Error::source(&missing)
+                .unwrap()
+                .downcast_ref::<DynamoError>()
+                .unwrap()
+                .reason()
+                .as_str(),
+            "backend.encoder_result_missing"
+        );
         assert_eq!(
             dynamo_error::http::http_action_for_error(&missing),
             dynamo_error::http::ClientErrorAction::Respond {

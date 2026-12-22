@@ -1434,3 +1434,19 @@ fn the_prompt_codec_writes_the_message_prost_writes() {
         text.encode_to_vec()
     );
 }
+
+#[test]
+fn native_media_obeys_the_worker_policy() {
+    let policy = MediaFetcher {
+        allow_remote_urls: false,
+        ..Default::default()
+    };
+    let error = media_source_with_policy("image_url", "https://example.test/a.png".into(), &policy)
+        .unwrap_err();
+    assert_invalid(error);
+    let inline = "data:image/png;base64,AA==";
+    assert_eq!(
+        media_source_with_policy("image_url", inline.into(), &policy).unwrap(),
+        pb::media_item::Source::DataUri(inline.into())
+    );
+}

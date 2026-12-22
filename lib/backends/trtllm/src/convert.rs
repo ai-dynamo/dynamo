@@ -608,7 +608,7 @@ fn reject_media_override(name: &str, value: Option<&serde_json::Value>) -> Resul
     }
 }
 
-fn has_media(request: &PreprocessedRequest) -> bool {
+pub(crate) fn has_media(request: &PreprocessedRequest) -> bool {
     request
         .multi_modal_data
         .as_ref()

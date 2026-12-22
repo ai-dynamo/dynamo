@@ -653,6 +653,9 @@ pub(crate) fn map_python_exception(error: PyErr) -> DynamoError {
 
 /// Classifies a Python exception, logging one no mapping recognizes.
 pub(crate) fn python_exception_to_dynamo(py: Python<'_>, error: &PyErr) -> DynamoError {
+    if error.is_instance_of::<super::errors::EncoderResultMissing>(py) {
+        return DynamoError::encoder_result_missing(error.to_string());
+    }
     // Checked before the backend mapping, whose `DynamoException` fallback
     // would otherwise classify it as `Unknown`.
     if let Some(error) = worker_unavailable_to_dynamo(py, error) {
@@ -1136,6 +1139,22 @@ impl AsyncEngine<ManyIn<PythonPayload>, ManyOut<PythonResponseItem>, Error>
 mod tests {
     use crate::errors::error_class_for_http_status;
     use dynamo_runtime::error::ErrorClass;
+
+    #[test]
+    fn missing_encoder_result_exception_keeps_its_retry_reason() {
+        pyo3::Python::initialize();
+        pyo3::Python::attach(|py| {
+            let error = crate::errors::EncoderResultMissing::new_err("missing encoder result");
+            let typed = super::python_exception_to_dynamo(py, &error);
+            assert_eq!(typed.class(), ErrorClass::Unavailable);
+            assert_eq!(typed.reason().as_str(), "backend.unavailable");
+            let cause = std::error::Error::source(&typed)
+                .unwrap()
+                .downcast_ref::<dynamo_runtime::error::DynamoError>()
+                .unwrap();
+            assert_eq!(cause.reason().as_str(), "backend.encoder_result_missing");
+        });
+    }
 
     #[test]
     fn http_statuses_map_to_semantic_classes() {
