@@ -684,29 +684,29 @@ class ThunderAgentScheduler:
 
         backend_caps.sort(key=lambda x: -x[1])
 
+        largest_room = backend_caps[0][1]
         total_capacity = sum(r for _, r in backend_caps)
-        resumable_programs: list[Program] = []
+        resumable_programs: list[tuple[Program, int]] = []
         cumulative = 0
         for program in paused_programs:
             required = self._program_tokens(program) + buffer
-            if cumulative + required <= total_capacity:
-                resumable_programs.append(program)
+            if required <= largest_room and cumulative + required <= total_capacity:
+                resumable_programs.append((program, required))
                 cumulative += required
 
         if not resumable_programs:
             return
 
-        resumable_programs.sort(key=lambda p: -p.token_total)
-        min_required = min(self._program_tokens(p) for p in resumable_programs) + buffer
+        resumable_programs.sort(key=lambda item: -item[1])
+        min_required = min(required for _, required in resumable_programs)
 
         resumed_this_tick = 0
-        for program in resumable_programs:
+        for program, required in resumable_programs:
             if not backend_caps:
                 break
             replica, remaining = backend_caps[0]
             if min_required > remaining:
                 break
-            required = self._program_tokens(program) + buffer
             if required > remaining:
                 continue
             booked_charge = self._resume_program(program, replica)

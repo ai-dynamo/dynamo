@@ -577,6 +577,85 @@ async def test_weighted_greedy_resume_uses_booked_charge():
         ) is expected_active
 
 
+@pytest.mark.asyncio
+async def test_weighted_greedy_resume_packs_largest_weighted_charge_first():
+    cfg = ThunderAgentConfig(
+        pause_threshold=1.0,
+        resume_hysteresis=0.0,
+        acting_token_weight=2.0,
+        buffer_per_program=100,
+        scheduler_interval_seconds=10.0,
+        resume_timeout_seconds=2.0,
+    )
+    router, capacity = make_router(config=cfg)
+    await router.before_request("acting")
+    place(router, "acting", (1, 0))
+    await router.after_request("acting", prompt_tokens=400, completion_tokens=0)
+    assert await router._pause_acting("acting")
+
+    capacity.workers = {(1, 0): 1000, (2, 0): 700}
+    reasoning_waiter = asyncio.create_task(
+        router.before_request("reasoning", estimated_prompt_tokens=500)
+    )
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(asyncio.shield(reasoning_waiter), timeout=0.05)
+    assert router._table.programs["reasoning"].lifecycle == ProgramLifecycle.PAUSED
+    assert router._table.programs["reasoning"].status == ProgramStatus.REASONING
+
+    tick_usage = usage(router)
+    router._greedy_resume_locked(tick_usage)
+
+    assert router._table.programs["acting"].lifecycle == ProgramLifecycle.ACTIVE
+    assert router._table.programs["acting"].assigned_replica == (1, 0)
+    assert router._table.programs["reasoning"].lifecycle == ProgramLifecycle.ACTIVE
+    assert router._table.programs["reasoning"].assigned_replica == (2, 0)
+    assert tick_usage[(1, 0)].used == 900
+    assert tick_usage[(2, 0)].used == 600
+    assert tick_usage[(1, 0)].used == usage(router)[(1, 0)].used
+    assert tick_usage[(2, 0)].used == usage(router)[(2, 0)].used
+
+    decision = await asyncio.wait_for(reasoning_waiter, timeout=1.0)
+    assert decision.was_paused is True
+    assert decision.assigned_replica_hint == (2, 0)
+
+
+@pytest.mark.asyncio
+async def test_weighted_greedy_resume_skips_unplaceable_candidate_in_budget():
+    cfg = ThunderAgentConfig(
+        pause_threshold=1.0,
+        resume_hysteresis=0.0,
+        acting_token_weight=2.0,
+        buffer_per_program=100,
+        scheduler_interval_seconds=10.0,
+    )
+    router, capacity = make_router(config=cfg)
+    await router.before_request("a")
+    place(router, "a", (1, 0))
+    await router.after_request("a", prompt_tokens=500, completion_tokens=0)
+
+    await router.before_request("b")
+    place(router, "b", (1, 0))
+    await router.after_request("b", prompt_tokens=100, completion_tokens=0)
+    await router.before_request("b")
+    await router.after_request("b", prompt_tokens=100, completion_tokens=0)
+
+    assert await router._pause_acting("a")
+    assert await router._pause_acting("b")
+    assert router._table.programs["a"].step_count == 1
+    assert router._table.programs["b"].step_count == 2
+
+    capacity.workers = {(1, 0): 650, (2, 0): 650}
+    tick_usage = usage(router)
+    router._greedy_resume_locked(tick_usage)
+
+    assert router._table.programs["a"].lifecycle == ProgramLifecycle.PAUSED
+    assert router._table.programs["b"].lifecycle == ProgramLifecycle.ACTIVE
+    assert router._table.programs["b"].assigned_replica == (1, 0)
+    assert tick_usage[(1, 0)].used == 300
+    assert tick_usage[(2, 0)].used == 0
+    assert tick_usage[(1, 0)].used == usage(router)[(1, 0)].used
+
+
 @pytest.mark.fault_tolerance
 @pytest.mark.asyncio
 async def test_cancelled_admission_of_new_program_leaves_no_trace():
