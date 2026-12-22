@@ -15,6 +15,7 @@
 
 import logging
 import math
+import re
 import typing
 from dataclasses import dataclass
 from typing import Dict, Optional
@@ -190,6 +191,13 @@ class PrometheusAPIClient:
                 total += container.value[1]
         return total if matched else None
 
+    def _router_namespace_filter(self) -> str:
+        # Match any worker hash, not only the active one: a router keeps the
+        # namespace label it first registered, even after a worker rollout.
+        ns = re.escape(self.dynamo_namespace.replace("-", "_"))
+        pattern = self._quote_label_value(f"{ns}(_[0-9a-f]{{8}})?")
+        return f'{prometheus_names.labels.NAMESPACE}=~"{pattern}"'
+
     def _get_average_metric(
         self,
         full_metric_name: str,
@@ -219,8 +227,7 @@ class PrometheusAPIClient:
                 # which auto-injects dynamo_namespace with underscores (e.g.
                 # "darfeen_dynamo_cloud_gp_prefill_1"). DYN_NAMESPACE uses dashes, so
                 # normalize before building the PromQL filter.
-                ns = self.dynamo_namespace.replace("-", "_")
-                ns_filter = f'{prometheus_names.labels.NAMESPACE}="{ns}"'
+                ns_filter = self._router_namespace_filter()
                 query = (
                     f"sum(increase({full_metric_name}_sum{{{ns_filter}}}[{interval}])) / "
                     f"sum(increase({full_metric_name}_count{{{ns_filter}}}[{interval}]))"
@@ -326,8 +333,7 @@ class PrometheusAPIClient:
 
     def get_avg_request_count(self, interval: str, model_name: str):
         if self.metrics_source == "router":
-            ns = self.dynamo_namespace.replace("-", "_")
-            ns_filter = f'{prometheus_names.labels.NAMESPACE}="{ns}"'
+            ns_filter = self._router_namespace_filter()
             router_requests_started = (
                 f"{prometheus_names.name_prefix.COMPONENT}_"
                 f"{prometheus_names.router.REQUESTS_STARTED_TOTAL}"
@@ -471,8 +477,7 @@ class PrometheusAPIClient:
         """
         try:
             if self.metrics_source == "router":
-                ns = self.dynamo_namespace.replace("-", "_")
-                ns_filter = f'{prometheus_names.labels.NAMESPACE}="{ns}"'
+                ns_filter = self._router_namespace_filter()
                 router_requests_total = (
                     f"{prometheus_names.name_prefix.COMPONENT}_"
                     f"{prometheus_names.router.REQUESTS_TOTAL}"
@@ -700,8 +705,7 @@ class PrometheusAPIClient:
         """
         try:
             metric = f"{prometheus_names.name_prefix.COMPONENT}_{prometheus_names.router.REQUESTS_TOTAL}"
-            ns = self.dynamo_namespace.replace("-", "_")
-            ns_filter = f'{prometheus_names.labels.NAMESPACE}="{ns}"'
+            ns_filter = self._router_namespace_filter()
             result = self.prom.custom_query(query=f"absent({metric}{{{ns_filter}}})")
             if result:
                 logger.warning(
@@ -712,7 +716,7 @@ class PrometheusAPIClient:
                     "(2) LocalRouter pods have DYN_SYSTEM_PORT=9090, "
                     "(3) pods have label nvidia.com/metrics-enabled=true.",
                     metric,
-                    ns,
+                    self.dynamo_namespace,
                 )
         except Exception as e:
             logger.warning(f"Could not check router scraping status: {e}")
