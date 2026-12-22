@@ -922,6 +922,27 @@ def test_best_effort_drain_keeps_a_floor_that_can_sustain_it():
     assert plan.diagnostics.minimum_deadline_slack_s is None
 
 
+@pytest.mark.parametrize("deadline_offset_s", [None, 100.0])
+def test_draining_current_headroom_does_not_request_an_extra_replica(deadline_offset_s):
+    plan = _plan(
+        _tick_input(
+            ready_replicas=3,
+            expected_replicas=3,
+            online_offered_rps=1.0,
+            jobs=[
+                _job(
+                    "job-a", remaining_requests=100, deadline_offset_s=deadline_offset_s
+                )
+            ],
+        ),
+        _config(safe_rps_per_ready_replica=5.4),
+    )
+
+    assert plan.diagnostics.required_replica_floor == 1
+    assert plan.drain_limit.max_admission_rps == pytest.approx(15.2)
+    assert plan.replica_floor == 3
+
+
 def test_drain_is_clipped_when_replica_ceiling_cannot_sustain_headroom():
     plan = _plan(
         _tick_input(

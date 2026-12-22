@@ -365,6 +365,9 @@ def plan_batch_schedule(
             (online_offered_rps + candidate_drain_cap_rps)
             / config.safe_rps_per_ready_replica
         )
+        # The drain is bounded by current headroom. Rounding its rate back
+        # to a replica count must not trigger a scale-up.
+        drain_sustaining_floor = min(drain_sustaining_floor, usable_replicas)
         replica_floor = min(
             config.max_replicas,
             max(replica_floor, drain_sustaining_floor),
