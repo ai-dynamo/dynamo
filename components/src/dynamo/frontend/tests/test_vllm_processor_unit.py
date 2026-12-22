@@ -2787,6 +2787,7 @@ async def test_m3_json_guidance_matches_response_parsing(
         "messages": [{"role": "user", "content": "Hi"}],
         "chat_template_kwargs": kwargs,
         "include_reasoning": include_reasoning,
+        "max_completion_tokens": 32,
         "stream": True,
     }
     if guidance == "response-format":
