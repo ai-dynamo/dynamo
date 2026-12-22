@@ -15,6 +15,7 @@
 
 import logging
 import math
+import re
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -882,7 +883,7 @@ class TestPrometheusAPIClientRouterSource:
         if coalesced:
             query = router_client.prom.custom_query.call_args.kwargs["query"]
             assert "unless ignoring(__name__)" in query
-            assert query.count('dynamo_namespace="test_fe_namespace"') == 2
+            assert query.count('dynamo_namespace=~"test_fe_namespace(') == 2
 
     def test_router_zero_is_unknown_when_legacy_series_check_fails(self, router_client):
         router_client.prom.custom_query.side_effect = [
@@ -947,6 +948,23 @@ class TestPrometheusAPIClientRouterSource:
         router_client.prom.custom_query.return_value = [{"value": [0, "NaN"]}]
         result = router_client.get_avg_inter_token_latency("60s", "mymodel")
         assert result == 0
+
+    @pytest.mark.parametrize(
+        "method",
+        [
+            "get_avg_request_count",
+            "get_completed_request_count",
+            "get_avg_input_sequence_tokens",
+        ],
+    )
+    def test_router_queries_match_worker_hash_namespace(self, router_client, method):
+        getattr(router_client, method)("60s", "mymodel")
+        query = router_client.prom.custom_query.call_args.kwargs["query"]
+        pattern = re.search(r'dynamo_namespace=~"([^"]*)"', query).group(1)
+
+        assert re.fullmatch(pattern, "test_fe_namespace")
+        assert re.fullmatch(pattern, "test_fe_namespace_c76086f3")
+        assert not re.fullmatch(pattern, "test_fe_namespace_1")
 
     def test_warn_if_router_not_scraped_logs_warning_when_absent(
         self, router_client, caplog
