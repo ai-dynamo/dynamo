@@ -28,6 +28,13 @@ pub enum ReasoningDelivery {
     Live,
     /// Count the source tokens now, even if the stream is canceled before replay.
     Deferred,
+    /// A completed call immediately followed by buffered thoughts and,
+    /// optionally, reasoning from the closing frame itself.
+    ToolBeforeReasoning {
+        following_thoughts: usize,
+        mixed: bool,
+        metered: bool,
+    },
     /// Only this range of Chat scores belongs to the thought. Surrounding
     /// entries belong to tool fragments buffered before or after it.
     Replay {

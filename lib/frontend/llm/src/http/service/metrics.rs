@@ -5,7 +5,7 @@ use axum::response::sse::Event;
 use serde::Serialize;
 
 use dynamo_frontend_protocols::{
-    annotations::{ANNOTATION_LLM_METRICS, LLMMetricAnnotation},
+    annotations::{ANNOTATION_LLM_METRICS, LLMMetricAnnotation, ReasoningDelivery},
     openai::chat_completions::NvCreateChatCompletionStreamResponse,
 };
 use dynamo_metrics::request::{HttpQueueGuard, ResponseMetricCollector};
@@ -121,7 +121,11 @@ fn observe_llm_metrics(
     response_collector: &mut ResponseMetricCollector,
     http_queue_guard: &mut Option<HttpQueueGuard>,
 ) {
-    if metrics.replay_scores().is_some() {
+    if matches!(
+        metrics.reasoning_delivery,
+        ReasoningDelivery::Replay { .. }
+            | ReasoningDelivery::ToolBeforeReasoning { metered: false, .. }
+    ) {
         return;
     }
     response_collector.observe_current_osl(metrics.output_tokens);
@@ -1849,15 +1853,55 @@ mod tests {
             )
         }
 
-        #[tokio::test]
-        async fn kimi_legacy_metrics_count_once_and_stay_off_chat_sse() {
-            use axum::response::{IntoResponse, Sse};
+        fn kimi_closing_chunk() -> Annotated<NvCreateChatCompletionStreamResponse> {
             let close = "ris<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>";
-            let tail = chat_chunk(
+            chat_chunk(
                 Some(close),
                 Some(dynamo_protocols::types::FinishReason::Stop),
                 Some(chunk_metrics(3, 15)),
-            );
+            )
+        }
+
+        #[tokio::test]
+        async fn kimi_disconnect_after_call_counts_closing_tokens() {
+            for mixed in [false, true] {
+                let mut close = kimi_closing_chunk();
+                if mixed {
+                    close.data.as_mut().unwrap().inner.choices[0]
+                        .delta
+                        .reasoning_content = Some("second".into());
+                }
+                let mut parsed =
+                    Box::pin(kimi_progress_stream(false, futures::stream::iter([close])));
+                let metrics = Arc::new(Metrics::new_with_prefix(None));
+                let registry = Registry::new();
+                metrics.register(&registry).unwrap();
+                let mut collector = response_collector(&metrics, MODEL);
+                loop {
+                    let chunk = parsed.next().await.expect("expected a completed call");
+                    process_chat_response_and_observe_metrics(&chunk, &mut collector, &mut None);
+                    if chunk
+                        .data
+                        .unwrap()
+                        .inner
+                        .choices
+                        .iter()
+                        .any(|c| c.delta.tool_calls.is_some())
+                    {
+                        break;
+                    }
+                }
+                drop(parsed);
+                drop(collector);
+                let observed = signature(&registry);
+                assert_eq!((observed.output_tokens_total, observed.osl), (15, (1, 15)));
+            }
+        }
+
+        #[tokio::test]
+        async fn kimi_legacy_metrics_count_once_and_stay_off_chat_sse() {
+            use axum::response::{IntoResponse, Sse};
+            let tail = kimi_closing_chunk();
             let mut parsed = Box::pin(kimi_progress_stream(true, futures::stream::iter([tail])));
             let metrics = Arc::new(Metrics::new_with_prefix(None));
             let registry = Registry::new();

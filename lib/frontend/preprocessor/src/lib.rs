@@ -866,11 +866,19 @@ impl ReasoningUsageEstimator {
             _ => {}
         }
 
-        let has_reasoning = chunk
-            .inner
-            .choices
-            .iter()
-            .any(|choice| choice.delta.reasoning_content.is_some());
+        // For mixed closing frames the call carries the token count before
+        // the reasoning child arrives. Keep the original usage classification.
+        let mixed = !reasoning_disabled
+            && matches!(
+                chunk.llm_metrics.as_ref().map(|m| &m.reasoning_delivery),
+                Some(ReasoningDelivery::ToolBeforeReasoning { mixed: true, .. })
+            );
+        let has_reasoning = mixed
+            || chunk
+                .inner
+                .choices
+                .iter()
+                .any(|choice| choice.delta.reasoning_content.is_some());
         let held_choice = chunk
             .inner
             .choices
@@ -13554,6 +13562,16 @@ mod tests {
 
     #[tokio::test]
     async fn kimi_replayed_reasoning_excludes_stripped_eos_from_usage() {
+        check_kimi_closing_usage(false, false, 2).await;
+    }
+
+    #[tokio::test]
+    async fn kimi_mixed_closing_frame_counts_reasoning_once() {
+        check_kimi_closing_usage(true, false, 3).await;
+        check_kimi_closing_usage(true, true, 0).await;
+    }
+
+    async fn check_kimi_closing_usage(mixed: bool, disabled: bool, expected: u32) {
         use dynamo_frontend_protocols::openai::GuidedToolConstraint;
         use dynamo_frontend_protocols::openai::chat_completions::unified_parser;
 
@@ -13565,16 +13583,21 @@ mod tests {
             "ris<|close|>argument<|sep|><|close|>call<|sep|>",
             "<|close|>tools<|sep|><|close|>message<|sep|>",
         );
-        let mut eos = reasoning_usage_chunk(None, None, 1);
-        eos.data.as_mut().unwrap().inner.choices[0].finish_reason = Some(FinishReason::Stop);
+        let mut input = vec![
+            reasoning_usage_chunk(None, Some(prefix), 1),
+            reasoning_usage_chunk(Some("thought"), None, 2),
+        ];
+        let mut stop = if mixed {
+            reasoning_usage_chunk(Some("second"), Some(suffix), 1)
+        } else {
+            input.push(reasoning_usage_chunk(None, Some(suffix), 1));
+            reasoning_usage_chunk(None, None, 1)
+        };
+        stop.data.as_mut().unwrap().inner.choices[0].finish_reason = Some(FinishReason::Stop);
+        input.push(stop);
+        input.push(reasoning_usage_trailer(if mixed { 4 } else { 5 }, None));
         let raw = unified_parser::apply_stream_with_kimi_native_tool_call_streaming(
-            stream::iter([
-                reasoning_usage_chunk(None, Some(prefix), 1),
-                reasoning_usage_chunk(Some("thought"), None, 2),
-                reasoning_usage_chunk(None, Some(suffix), 1),
-                eos,
-                reasoning_usage_trailer(5, None),
-            ]),
+            stream::iter(input),
             None,
             GuidedToolConstraint::None,
             dynamo_parsers_v2::UnifiedParserStartingState::Response,
@@ -13582,16 +13605,24 @@ mod tests {
             true,
             false,
         );
-        let output =
-            OpenAIPreprocessor::apply_unified_response_policies(Box::pin(raw), true, false, false)
-                .collect::<Vec<_>>()
-                .await;
+        let output = OpenAIPreprocessor::apply_unified_response_policies(
+            Box::pin(raw),
+            true,
+            false,
+            disabled,
+        )
+        .collect::<Vec<_>>()
+        .await;
         let mut choices = output
             .iter()
             .filter_map(|response| response.data.as_ref())
             .flat_map(|chunk| &chunk.inner.choices);
         assert!(choices.any(|choice| choice.delta.tool_calls.is_some()));
-        assert!(choices.any(|choice| choice.delta.reasoning_content.as_deref() == Some("thought")));
+        if !disabled {
+            assert!(
+                choices.any(|choice| choice.delta.reasoning_content.as_deref() == Some("thought"))
+            );
+        }
         assert!(choices.any(|choice| choice.finish_reason == Some(FinishReason::ToolCalls)));
         let usage = output
             .last()
@@ -13603,7 +13634,7 @@ mod tests {
                 .completion_tokens_details
                 .as_ref()
                 .and_then(|details| details.reasoning_tokens),
-            Some(2),
+            Some(expected),
         );
     }
 

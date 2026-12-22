@@ -4804,7 +4804,7 @@ where
             let mut phase_boundaries = HashMap::new();
             let mut deferred_responses = Vec::new();
             let mut source_metadata_deferred = false;
-            let mut progress_ids = None;
+            let mut progress_nvext = None;
             let mut kimi_progress = false;
             let mut defer_source = |state: &mut ChoiceState, record: &mut ChoiceRecord, original: &mut ChatChoiceStream| {
                 let mut choice = std::mem::replace(original, empty_choice(original.index));
@@ -4821,12 +4821,15 @@ where
                     data.llm_metrics = None;
                     data.prompt_logprobs = None;
                 } else if !state.pending_kimi_native_tool_calls.is_empty() {
-                    // Token IDs are concatenated in arrival order, independently of
-                    // when the parser can publish the associated reasoning.
-                    if let Some(fields) = data.nvext.as_mut().and_then(|v| v.as_object_mut())
-                        && let Some(ids) = fields.remove("completion_token_ids")
-                    {
-                        progress_ids = Some(serde_json::json!({"completion_token_ids": ids}));
+                    // Chat aggregates IDs and replaces engine metadata in arrival order.
+                    if let Some(fields) = data.nvext.as_mut().and_then(|v| v.as_object_mut()) {
+                        let progress: serde_json::Map<_, _> = ["completion_token_ids", "engine_data"]
+                            .into_iter()
+                            .filter_map(|key| fields.remove(key).map(|value| (key.to_owned(), value)))
+                            .collect();
+                        if !progress.is_empty() {
+                            progress_nvext = Some(serde_json::Value::Object(progress));
+                        }
                         if fields.is_empty() {
                             data.nvext = None;
                         }
@@ -5447,7 +5450,7 @@ where
 
             if source_metadata_deferred {
                 chat.tool_call_completion.clear();
-                chat.nvext = progress_ids;
+                chat.nvext = progress_nvext;
                 if kimi_progress {
                     if let Some(metrics) = &mut chat.llm_metrics {
                         metrics.reasoning_delivery = ReasoningDelivery::Deferred;
@@ -5468,7 +5471,28 @@ where
             // when present so the downstream reasoning-usage estimator preserves the
             // source chunk's classification without counting it twice.
             let last = emitted.len().checked_sub(1);
-            let llm_metrics_position = fanout_llm_metrics_position(&emitted);
+            let mut llm_metrics_position = fanout_llm_metrics_position(&emitted);
+            // Chat can disconnect immediately after the call. Deliver the closing
+            // metrics there and tell Messages how many thoughts precede tool_use.
+            if family == KIMI_K3_UNIFIED_FAMILY
+                && let Some(&(after_call, _)) = deferred_responses.first()
+                && let Some(call) = after_call.checked_sub(1)
+                && emitted[call].delta.tool_calls.is_some()
+            {
+                let replays = deferred_responses.iter().take_while(|(pos, _)| *pos == after_call).count();
+                let mixed = emitted.get(after_call).is_some_and(|c| c.delta.reasoning_content.is_some());
+                llm_metrics_position = Some(call);
+                let metered = chat.llm_metrics.is_some();
+                let metrics = chat.llm_metrics.get_or_insert_with(|| crate::annotations::LLMMetricAnnotation {
+                    output_tokens,
+                    ..Default::default()
+                });
+                metrics.reasoning_delivery = ReasoningDelivery::ToolBeforeReasoning {
+                    following_thoughts: replays + usize::from(mixed),
+                    mixed,
+                    metered,
+                };
+            }
             let mut deferred_responses = deferred_responses.into_iter().peekable();
             for position in 0..=emitted.len() {
                 while deferred_responses
@@ -7626,6 +7650,81 @@ pub(crate) mod tests {
             ["first", "second"]
         );
         assert!(!choices.iter().any(|c| c.delta.content.is_some()));
+    }
+
+    #[tokio::test]
+    async fn kimi_messages_replays_thoughts_before_closing_thinking_block() {
+        use crate::anthropic::stream_converter::{
+            AnthropicStreamConverter, test_fixtures::sse_values,
+        };
+        for mixed in [false, true] {
+            let mut input = vec![
+                reasoning_source("initial"),
+                chunk(KIMI_PARIS_PREFIX, false),
+                reasoning_source("first"),
+            ];
+            let mut close = chunk(KIMI_PARIS_TAIL, true);
+            if mixed {
+                close.data.as_mut().unwrap().inner.choices[0]
+                    .delta
+                    .reasoning_content = Some("second".into());
+            } else {
+                input.push(reasoning_source("second"));
+            }
+            input.push(close);
+            let responses = kimi_buffered_stream(input).await;
+            let mut converter = AnthropicStreamConverter::new("kimi".into(), 0);
+            let mut events = converter.emit_start_events();
+            for response in responses {
+                converter.append_chunk_events(&response.data.unwrap(), &mut events);
+            }
+            converter.append_end_events(&mut events);
+            let values = sse_values(events).await;
+            let order: Vec<_> = values
+                .iter()
+                .filter_map(|v| {
+                    if let Some(thought) = v["delta"]["thinking"].as_str() {
+                        assert_eq!(v["index"], 0);
+                        Some(thought)
+                    } else if v["type"] == "content_block_stop" && v["index"] == 0 {
+                        Some("stop")
+                    } else {
+                        v["content_block"]["type"].as_str()
+                    }
+                })
+                .collect();
+            assert_eq!(
+                order,
+                ["thinking", "initial", "first", "second", "stop", "tool_use"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn kimi_deferred_engine_data_preserves_latest_value() {
+        let mut thought = reasoning_source("first");
+        thought.data.as_mut().unwrap().nvext = Some(serde_json::json!({"engine_data":{"step":1}}));
+        let mut close = chunk(KIMI_PARIS_TAIL, false);
+        close.data.as_mut().unwrap().nvext = Some(serde_json::json!({"engine_data":{"step":2}}));
+        let responses = kimi_buffered_stream(vec![
+            chunk(KIMI_PARIS_PREFIX, false),
+            thought,
+            close,
+            chunk("", true),
+        ])
+        .await;
+        let steps: Vec<_> = responses
+            .iter()
+            .filter_map(|r| r.data.as_ref()?.nvext.as_ref()?["engine_data"]["step"].as_u64())
+            .collect();
+        let aggregate = super::super::aggregator::DeltaAggregator::apply(
+            stream::iter(responses),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(aggregate.nvext.unwrap()["engine_data"]["step"], 2);
+        assert_eq!(steps, [1, 2]);
     }
 
     #[tokio::test]
