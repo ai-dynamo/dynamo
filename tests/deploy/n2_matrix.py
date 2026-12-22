@@ -12,7 +12,7 @@ from pathlib import Path
 
 RELEASE_CATALOG = Path(__file__).with_name("n2") / "releases.json"
 
-DEFAULT_RELEASE_LINE = "1.8"
+DEFAULT_RELEASE_LINE = "1.9"
 
 
 @dataclass(frozen=True)

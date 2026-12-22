@@ -61,12 +61,13 @@ they are functional prerequisites rather than a strict experimental control.
 
 The default compatibility baseline is `DEFAULT_RELEASE_LINE` in
 `tests/deploy/n2_matrix.py`, independently of the development version in
-`Cargo.toml`. The default `1.8` window tests candidate images against published
-1.7.1 and 1.6.2 components. The CI log records the effective window and each
-frontend and worker image pair. Nightly uses development images from `main`.
-To qualify a release, pass images built from that release branch. Set
-`N2_RELEASE_LINE`, or the workflow's `release_line` input, to select a different
-window for one run. Before starting GPU deployments, CI checks that the default
+`Cargo.toml`. The default `1.9` window tests development images from `main`
+against published 1.8.0 and 1.7.1 components. The CI log records the effective
+window and each frontend and worker image pair.
+To qualify a release, pass candidate image tags from that release branch and
+set the workflow's `release_line` input, or `N2_RELEASE_LINE` for a local run.
+For example, `release_line=1.8` selects the published 1.7.1 and 1.6.2 components.
+Before starting GPU deployments, CI checks that the default
 window is one minor ahead of the latest published stable GitHub release and that
 all four historical image manifests are available. An explicit window checks
 its own image pins and skips the nightly default-window check. After a new
