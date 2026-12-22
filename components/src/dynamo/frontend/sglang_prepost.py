@@ -1239,6 +1239,7 @@ class SglangStreamingPostProcessor:
         self._named_zero_arg_tool = named_zero_arg_tool
         self._named_tool = named_tool or named_zero_arg_tool
         self._fast_plain_text = tool_call_parser is None and reasoning_parser is None
+        self._guided_json_content = False
         # Bare answer JSON is already structured by generation. Keep the original
         # decoding policy, and retain the parser for forced tool-call JSON arrays.
         if guided_json_is_content and not isinstance(tool_call_parser, JsonArrayParser):
@@ -1249,16 +1250,27 @@ class SglangStreamingPostProcessor:
             ):
                 self.reasoning_parser = reasoning_parser = None
             self._fast_plain_text = reasoning_parser is None
+            self._guided_json_content = self._fast_plain_text
         # Preserve special tokens when a parser is active so tool-call and
         # reasoning delimiters remain visible during incremental decoding.
-        # Computed after the guided-JSON drop above: once the parsers are
-        # gone nothing needs the delimiters, and decoding must skip the
-        # framing special tokens at the token level, so control-token
-        # framing is removed while the same spellings inside JSON string
-        # values (ordinary tokens, not special tokens) survive.
         self._skip_special_tokens = resolve_skip_special_tokens(
             skip_special_tokens, has_parser=not self._fast_plain_text
         )
+        if self._guided_json_content and self._skip_special_tokens:
+            # Guided JSON is content, so a special token inside a JSON
+            # string value is data and must survive, while framing special
+            # tokens outside the JSON value must not leak into the response
+            # (#18951). Token-level skipping cannot tell the two apart --
+            # the same special token id spells both -- so decode with the
+            # markers visible and strip them in _strip_guided_framing,
+            # which tracks JSON string state across deltas.
+            self._skip_special_tokens = False
+            self._strip_guided_framing_markers = True
+        else:
+            self._strip_guided_framing_markers = False
+        self._guided_framing_in_string = False
+        self._guided_framing_escaped = False
+        self._guided_framing_pending = ""
         if recipe_parser is not None:
             self._skip_special_tokens = False
         # Parsers must see their closing delimiters before display trimming.
@@ -2244,6 +2256,59 @@ class SglangStreamingPostProcessor:
             pieces.append((text[pos:], []))
         return pieces
 
+    def _strip_guided_framing(self, text: str, *, flush: bool = False) -> str:
+        """Strip framing special tokens outside JSON strings.
+
+        Only used for guided-JSON content (see __init__): markers inside a
+        JSON string value are data, markers outside it are framing. A
+        trailing partial marker is held back until the next delta decides
+        whether it completes, unless *flush* ends the stream.
+        """
+        markers = [
+            marker
+            for marker in getattr(self.tokenizer, "all_special_tokens", []) or []
+            if isinstance(marker, str) and marker
+        ]
+        if not markers:
+            return text
+        markers.sort(key=len, reverse=True)
+        text = self._guided_framing_pending + text
+        self._guided_framing_pending = ""
+        out: list[str] = []
+        i = 0
+        while i < len(text):
+            if self._guided_framing_in_string:
+                char = text[i]
+                out.append(char)
+                if self._guided_framing_escaped:
+                    self._guided_framing_escaped = False
+                elif char == "\\":
+                    self._guided_framing_escaped = True
+                elif char == '"':
+                    self._guided_framing_in_string = False
+                i += 1
+                continue
+            matched = next(
+                (marker for marker in markers if text.startswith(marker, i)), None
+            )
+            if matched is not None:
+                i += len(matched)
+                continue
+            if (
+                not flush
+                and len(text) - i < len(markers[0])
+                and any(marker.startswith(text[i:]) for marker in markers)
+            ):
+                # Possible marker split across deltas; wait for the rest.
+                self._guided_framing_pending = text[i:]
+                break
+            char = text[i]
+            out.append(char)
+            if char == '"':
+                self._guided_framing_in_string = True
+            i += 1
+        return "".join(out)
+
     def _process_text(
         self,
         delta_text: str,
@@ -2255,6 +2320,10 @@ class SglangStreamingPostProcessor:
         *markers* are the delimiters whose token id *delta_text* carries.
         """
         if self._fast_plain_text:
+            if self._strip_guided_framing_markers:
+                delta_text = self._strip_guided_framing(
+                    delta_text, flush=finish_reason is not None
+                )
             if delta_text:
                 return {
                     "index": 0,

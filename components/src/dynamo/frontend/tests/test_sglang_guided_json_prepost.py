@@ -8,13 +8,14 @@ When a request asks for guided JSON as the answer content (``json_object`` /
 tool-call and reasoning parsers because there is nothing left to parse: the
 model's answer is already structured JSON. The Inkling framing markers around
 that JSON (``<|message_model|>`` ... ``<|end_message|>``) are special tokens,
-so they must be skipped at decode time, or the raw framing leaks into the API
-response and the client receives invalid JSON. See ai-dynamo/dynamo#18951.
+so they must be stripped, or the raw framing leaks into the API response and
+the client receives invalid JSON. See ai-dynamo/dynamo#18951. A special token
+inside a JSON string value is data, though, and must survive: the same token
+id spells both, so stripping is by JSON string position, not by token id.
 
 These tests use a synthetic tokenizer that models HF ``decode`` semantics
 faithfully for this purpose: ids that spell special tokens are dropped when
-``skip_special_tokens=True``, while ordinary tokens -- including a literal
-marker spelling inside a JSON string value -- are kept.
+``skip_special_tokens=True``, while ordinary tokens are kept.
 """
 
 import json
@@ -57,6 +58,12 @@ class _SyntheticTokenizer:
         7: ' b"}',
     }
     _special_ids = {0, 1, 3, 4}
+    all_special_tokens = [
+        "<|message_model|>",
+        "<|content_text|>",
+        "<|end_message|>",
+        "<|content_model_end_sampling|>",
+    ]
 
     def decode(self, token_ids, skip_special_tokens=True):
         return "".join(
@@ -117,7 +124,8 @@ class TestGuidedJsonFraming:
         )
         assert post.reasoning_parser is None
         assert post._fast_plain_text is True
-        assert post._skip_special_tokens is True
+        # Decoding keeps markers visible; framing is stripped by position.
+        assert post._skip_special_tokens is False
 
         content = _stream_content(post, FRAMED_IDS, batch_size=len(FRAMED_IDS))
         assert content == '{"value":123}'
@@ -144,6 +152,19 @@ class TestGuidedJsonFraming:
             guided_json_is_content=True,
         )
         content = _stream_content(post, FRAMED_LITERAL_IDS, batch_size=3)
+        assert content == '{"text": "a <|end_message|> b"}'
+        assert json.loads(content) == {"text": "a <|end_message|> b"}
+
+    def test_special_token_inside_json_string_survives(self):
+        # Id 3 is the special token itself, here inside a JSON string value:
+        # it is data, while the same id framing the JSON is stripped.
+        post = SglangStreamingPostProcessor(
+            tokenizer=_SyntheticTokenizer(),
+            tool_call_parser=None,
+            reasoning_parser=_reasoning_parser(),
+            guided_json_is_content=True,
+        )
+        content = _stream_content(post, [0, 1, 5, 3, 7, 3, 4], batch_size=2)
         assert content == '{"text": "a <|end_message|> b"}'
         assert json.loads(content) == {"text": "a <|end_message|> b"}
 
