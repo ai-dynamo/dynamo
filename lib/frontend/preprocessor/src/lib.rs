@@ -13384,6 +13384,15 @@ mod tests {
 
     #[tokio::test]
     async fn kimi_disabled_reasoning_keeps_tool_scores_out_of_visible_text() {
+        check_kimi_visible_scores(true).await;
+    }
+
+    #[tokio::test]
+    async fn kimi_disabled_reasoning_keeps_stripped_eos_hidden_after_call() {
+        check_kimi_visible_scores(false).await;
+    }
+
+    async fn check_kimi_visible_scores(with_answer: bool) {
         use axum::response::IntoResponse;
         use dynamo_frontend_protocols::openai::{
             GuidedToolConstraint,
@@ -13400,10 +13409,14 @@ mod tests {
             "<|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|>",
             "<|open|>argument key=\"city\" type=\"string\"<|sep|>Pa",
         );
-        let suffix = concat!(
-            "is<|close|>argument<|sep|><|close|>call<|sep|>",
-            "<|close|>tools<|sep|><|open|>response<|sep|>",
-        );
+        let suffix = if with_answer {
+            concat!(
+                "is<|close|>argument<|sep|><|close|>call<|sep|>",
+                "<|close|>tools<|sep|><|open|>response<|sep|>",
+            )
+        } else {
+            "is<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>"
+        };
         let scored = |reasoning: Option<&str>, content: Option<&str>, tokens: &[&str]| {
             let mut chunk = reasoning_usage_chunk(reasoning, content, tokens.len());
             let entries: Vec<_> = tokens
@@ -13421,18 +13434,23 @@ mod tests {
                 Some(serde_json::from_value(json!({"content": entries})).unwrap());
             chunk
         };
-        let closing = format!("{suffix}answer");
-        let mut tail = scored(None, Some(&closing), &[suffix, "answer"]);
+        let mut input = vec![
+            reasoning_usage_chunk(None, Some(prefix), 1),
+            scored(Some("thought"), None, &["thought"]),
+            scored(None, Some("r"), &["r"]),
+            scored(Some(" again"), None, &[" again"]),
+        ];
+        let mut tail = if with_answer {
+            scored(None, Some(&format!("{suffix}answer")), &[suffix, "answer"])
+        } else {
+            input.push(scored(None, Some(suffix), &[suffix]));
+            scored(None, None, &["<eos>"])
+        };
         tail.data.as_mut().unwrap().inner.choices[0].finish_reason = Some(FinishReason::Stop);
+        input.push(tail);
+        input.push(reasoning_usage_trailer(6, None));
         let raw = unified_parser::apply_stream_with_kimi_native_tool_call_streaming(
-            stream::iter([
-                reasoning_usage_chunk(None, Some(prefix), 1),
-                scored(Some("thought"), None, &["thought"]),
-                scored(None, Some("r"), &["r"]),
-                scored(Some(" again"), None, &[" again"]),
-                tail,
-                reasoning_usage_trailer(6, None),
-            ]),
+            stream::iter(input),
             None,
             GuidedToolConstraint::None,
             dynamo_parsers_v2::UnifiedParserStartingState::Response,
@@ -13498,10 +13516,17 @@ mod tests {
         let scores = chat.inner.choices[0].logprobs.as_ref().unwrap();
         assert_eq!(
             tokens(&json!(scores.content)),
-            ["thought", "r", " again", suffix, "answer"]
+            [
+                "thought",
+                "r",
+                " again",
+                suffix,
+                if with_answer { "answer" } else { "<eos>" }
+            ]
         );
         let unary = serde_json::to_value(chat_completion_to_response(chat, &params, None).unwrap())
             .unwrap();
+        let mut projections = Vec::new();
         for response in [&completed["response"], &unary] {
             let message = response["output"]
                 .as_array()
@@ -13510,9 +13535,21 @@ mod tests {
                 .find(|item| item["type"] == "message")
                 .unwrap();
             let text = &message["content"][0];
-            assert_eq!(text["text"], "thought againanswer");
-            assert_eq!(tokens(&text["logprobs"]), ["thought", " again", "answer"]);
+            assert_eq!(
+                text["text"],
+                if with_answer {
+                    "thought againanswer"
+                } else {
+                    "thought again"
+                }
+            );
+            projections.push(tokens(&text["logprobs"]));
         }
+        let mut expected = vec!["thought", " again"];
+        if with_answer {
+            expected.push("answer");
+        }
+        assert_eq!(projections, [expected.clone(), expected]);
     }
 
     #[tokio::test]

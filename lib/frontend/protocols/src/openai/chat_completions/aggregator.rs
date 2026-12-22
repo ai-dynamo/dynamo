@@ -564,7 +564,8 @@ impl DeltaAggregator {
                                     push_score_event(&mut aggregator.response_events, count, hidden);
                                 }
                             }
-                            aggregator.last_scores_hidden = false;
+                            // Replay predates the call. A trailing score-only EOS
+                            // still belongs to the most recent live output.
                         } else if has_text || hidden {
                             aggregator.last_scores_hidden = hidden;
                             let count = std::mem::take(&mut aggregator.unclassified_scores) + own;

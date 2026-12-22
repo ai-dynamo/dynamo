@@ -295,6 +295,7 @@ impl ResponseStreamConverter {
             self.resolve_unclassified_logprobs(true);
             return;
         }
+        let replay = replay_scores.is_some();
         let own = choice
             .logprobs
             .as_ref()
@@ -306,7 +307,13 @@ impl ResponseStreamConverter {
             .map(chat_logprobs_to_output_text)
             .unwrap_or_default();
         if has_text {
-            self.resolve_unclassified_logprobs(false);
+            if replay {
+                // The buffered thought predates the call. Keep the call's
+                // classification for a later score-only EOS.
+                self.unclassified_logprobs.clear();
+            } else {
+                self.resolve_unclassified_logprobs(false);
+            }
             self.pending_logprobs.extend(own);
         } else if end_boundary {
             let unclassified = std::mem::take(&mut self.unclassified_logprobs);

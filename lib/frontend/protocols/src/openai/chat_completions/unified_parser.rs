@@ -55,7 +55,7 @@ use dynamo_protocols::types::{
 use futures::{Stream, StreamExt};
 use uuid::Uuid;
 
-use crate::annotations::ReasoningDelivery;
+use crate::annotations::{ANNOTATION_LLM_METRICS, ReasoningDelivery};
 use crate::openai::GuidedToolConstraint;
 use dynamo_model_card_types::parser_family::{
     BEAM_UNIFIED_FAMILY, DEEPSEEK_V41_UNIFIED_FAMILY, GLM47_UNIFIED_FAMILY, KIMI_K3_UNIFIED_FAMILY,
@@ -4720,6 +4720,18 @@ where
             if response.is_error() {
                 yield response;
                 return;
+            }
+            // Promote legacy Kimi metrics before splitting progress from replay.
+            // The reserved event and comment must never follow the replay to SSE.
+            if family == KIMI_K3_UNIFIED_FAMILY
+                && response.event.as_deref() == Some(ANNOTATION_LLM_METRICS)
+            {
+                let legacy = crate::annotations::LLMMetricAnnotation::from_annotation(&response).ok().flatten();
+                if let Some(data) = response.data.as_mut() {
+                    data.llm_metrics = data.llm_metrics.take().or(legacy);
+                    response.event = None;
+                    response.comment = None;
+                }
             }
             let Some(chat) = response.data.as_mut() else {
                 // Non-data annotations (errors, comments) pass through untouched.
