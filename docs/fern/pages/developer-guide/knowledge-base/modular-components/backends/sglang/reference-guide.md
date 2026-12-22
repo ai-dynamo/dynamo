@@ -163,14 +163,17 @@ SGLang workers expose operational endpoints via Dynamo's system server:
 
 The `/engine/control/weights_checker` route is available on Python SGLang text and multimodal workers (aggregated, prefill, and decode), embedding workers, and rerank workers when their tokenizer manager supports weight checks. Standalone multimodal encoders do not expose it.
 
-Set `DYN_SYSTEM_PORT=8081` when starting the worker. The system server is disabled by default.
+Set `DYN_SYSTEM_PORT=8081` and configure `DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN` from a secret when starting the worker. The token enables only the checksum route. An unset, empty, or malformed token leaves the built-in route disabled. Health probes and metrics remain available when the system listener is enabled.
 
-Send a POST request to each worker's system port after loading weights and before serving traffic. Keep weights resident and avoid concurrent updates. For example, compare a local checkpoint load with a ModelExpress load:
+If you already configure `--engine-route control/weights_checker=check_weights:tm`, remove that alias before enabling the built-in route. Update your client to send the bearer token and read the named response fields. Leave the token unset to keep the legacy alias and its existing response format.
+
+Send a POST request to each worker's system port after loading weights and before serving traffic. Keep weights resident and avoid concurrent updates. To compare a local checkpoint load with a ModelExpress load, set `WEIGHT_CHECKSUM_TOKEN` in your shell to the worker token and run:
 
 ```bash
 WORKER_URL=http://localhost:8081
-curl --fail-with-body -sS "$WORKER_URL/engine/control/weights_checker" \
-  -H 'Content-Type: application/json' -d '{"action":"raw_checksum"}'
+printf 'Authorization: Bearer %s\n' "$WEIGHT_CHECKSUM_TOKEN" |
+  curl --fail-with-body -sS "$WORKER_URL/engine/control/weights_checker" \
+    -H @- -H 'Content-Type: application/json' -d '{"action":"raw_checksum"}'
 ```
 
 - `checksum` (default) uses SGLang's comparison rules, which can dequantize weights before hashing.

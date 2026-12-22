@@ -173,13 +173,15 @@ class DistributedRuntime:
         self,
         name: str,
         callback: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]],
+        *,
+        bearer_token: Optional[str] = None,
     ) -> None:
         """Register `/engine/{name}/...` on an enabled system server.
 
         The async callback receives `method`, the relative `path`, and JSON
         `body` (None for an empty body), and returns `status` and JSON `body`.
-        Registration fails if the name is already registered. No authentication
-        is added; callers must restrict access to the system listener.
+        Registration fails if the name is already registered. When set,
+        bearer_token requires a matching Authorization header for this route.
         """
         ...
 

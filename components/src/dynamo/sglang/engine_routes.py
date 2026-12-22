@@ -9,6 +9,8 @@ import asyncio
 import concurrent.futures
 import dataclasses
 import inspect
+import logging
+import os
 import re
 import threading
 import types
@@ -31,19 +33,33 @@ _ROUTE_SEGMENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 EngineRouteTarget: TypeAlias = Literal["engine", "tm"]
 _TARGETS: frozenset[EngineRouteTarget] = frozenset({"engine", "tm"})
 WEIGHTS_CHECKER_ROUTE = "control/weights_checker"
+_WEIGHT_CHECKSUM_TOKEN_ENV = "DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN"
+logger = logging.getLogger(__name__)
 
 
 def register_weights_checker_route(
     runtime: Any, manager: Any, request_type: type
-) -> None:
-    if runtime.system_status_server_url() is None:
-        return
+) -> bool:
+    token = os.environ.get(_WEIGHT_CHECKSUM_TOKEN_ENV)
+    if not token or runtime.system_status_server_url() is None:
+        return False
     # Non-leader nodes and tokenizer routers may not own a checker.
     if not callable(getattr(manager, "check_weights", None)):
-        return
-    runtime.register_engine_http_handler(
-        WEIGHTS_CHECKER_ROUTE, partial(weights_checker, manager, request_type)
-    )
+        return False
+    try:
+        runtime.register_engine_http_handler(
+            WEIGHTS_CHECKER_ROUTE,
+            partial(weights_checker, manager, request_type),
+            bearer_token=token,
+        )
+    except Exception:
+        # Registration is optional and exception details may include the credential.
+        logger.warning(
+            "SGLang weight checksum route disabled. Check %s and the route configuration.",
+            _WEIGHT_CHECKSUM_TOKEN_ENV,
+        )
+        return False
+    return True
 
 
 async def weights_checker(manager: Any, request_type: type, request: dict) -> dict:

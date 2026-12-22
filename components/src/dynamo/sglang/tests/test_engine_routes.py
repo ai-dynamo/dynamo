@@ -43,7 +43,8 @@ class CheckRequest(msgspec.Struct, kw_only=True):
 
 
 @pytest.mark.asyncio
-async def test_weights_checker_preserves_rank_reports():
+async def test_weights_checker_preserves_rank_reports(monkeypatch):
+    monkeypatch.setenv("DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN", "operator-token")
     ranks = [
         {
             "parallelism_info": [{"tp_rank": i}],
@@ -55,9 +56,11 @@ async def test_weights_checker_preserves_rank_reports():
     manager = AsyncMock()
     manager.check_weights.return_value = (True, "OK", ranks, "engine")
     runtime = Mock()
-    register_weights_checker_route(runtime, manager, CheckRequest)
-    path, handler = runtime.register_engine_http_handler.call_args.args
+    assert register_weights_checker_route(runtime, manager, CheckRequest)
+    call = runtime.register_engine_http_handler.call_args
+    path, handler = call.args
     assert path == "control/weights_checker"
+    assert call.kwargs == {"bearer_token": "operator-token"}
     response = await handler({"method": "POST", "path": "", "body": {}})
     manager.check_weights.assert_awaited_once_with(CheckRequest(), None)
     assert response == {
@@ -101,13 +104,23 @@ async def test_weights_checker_rejects_incomplete_reports(ranks, checksum):
 
 
 @pytest.mark.parametrize(
-    "listener, manager",
-    [(None, Mock()), ("system-listener", None), ("system-listener", SimpleNamespace())],
+    "token, listener, manager",
+    [
+        (None, "system-listener", Mock()),
+        ("operator-token", None, Mock()),
+        ("operator-token", "system-listener", None),
+        ("operator-token", "system-listener", SimpleNamespace()),
+    ],
 )
-def test_weights_checker_skips_unavailable_workers(listener, manager):
+def test_weights_checker_skips_unavailable_workers(
+    monkeypatch, token, listener, manager
+):
+    monkeypatch.delenv("DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN", raising=False)
+    if token is not None:
+        monkeypatch.setenv("DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN", token)
     runtime = Mock()
     runtime.system_status_server_url.return_value = listener
-    register_weights_checker_route(runtime, manager, CheckRequest)
+    assert not register_weights_checker_route(runtime, manager, CheckRequest)
     runtime.register_engine_http_handler.assert_not_called()
 
 

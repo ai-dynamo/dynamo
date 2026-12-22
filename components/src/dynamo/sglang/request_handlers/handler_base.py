@@ -984,7 +984,7 @@ class BaseWorkerHandler(
             built_in_routes[
                 "control/is_scaling_elastic_ep"
             ] = self.is_scaling_elastic_ep
-        reserved_routes = {*built_in_routes, MODEL_TAINT_ROUTE, WEIGHTS_CHECKER_ROUTE}
+        reserved_routes = {*built_in_routes, MODEL_TAINT_ROUTE}
         for path, _ in configured_routes:
             if path in reserved_routes:
                 raise ValueError(
@@ -1004,10 +1004,19 @@ class BaseWorkerHandler(
             ],
         )
 
-        register_model_taint_route(runtime, self.generate_endpoint)
-        register_weights_checker_route(
+        checksum_enabled = register_weights_checker_route(
             runtime, self.engine.tokenizer_manager, CheckWeightsReqInput
         )
+        if checksum_enabled and WEIGHTS_CHECKER_ROUTE in configured_paths:
+            runtime.unregister_engine_http_handler(WEIGHTS_CHECKER_ROUTE)
+            raise ValueError(
+                f"Configured SGLang engine route /engine/{WEIGHTS_CHECKER_ROUTE} "
+                "collides with the authenticated checksum route. Remove the alias "
+                "to use the built-in route, or unset DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN "
+                "to keep the alias."
+            )
+
+        register_model_taint_route(runtime, self.generate_endpoint)
         for path, handler in built_in_routes.items():
             runtime.register_engine_route(path, handler)
         for path, route_handler in [*default_native_routes, *configured_routes]:

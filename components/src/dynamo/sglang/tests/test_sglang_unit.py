@@ -548,7 +548,7 @@ def _cpu_engine_when_no_accelerator(monkeypatch):
 
 @pytest.mark.parametrize(
     "reserved_path",
-    ["control/start_profile", "update/model_taints", "control/weights_checker"],
+    ["control/start_profile", "update/model_taints"],
 )
 def test_configured_engine_route_cannot_replace_built_in_route(reserved_path):
     handler = object.__new__(DecodeWorkerHandler)
@@ -603,7 +603,60 @@ def test_engine_generate_capability_registration_gate(
     )
 
 
+@pytest.mark.parametrize(
+    ("token", "listener", "conflict"),
+    [
+        (None, "system-listener", False),
+        ("operator-token", None, False),
+        ("operator-token\n", "system-listener", False),
+        ("operator-token", "system-listener", True),
+    ],
+)
+def test_configured_checksum_alias_only_conflicts_with_enabled_builtin(
+    monkeypatch, token, listener, conflict
+):
+    monkeypatch.delenv("DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN", raising=False)
+    if token is not None:
+        monkeypatch.setenv("DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN", token)
+    handler = object.__new__(DecodeWorkerHandler)
+    handler.engine = SimpleNamespace(
+        tokenizer_manager=SimpleNamespace(
+            check_weights=lambda: None,
+            pause_generation=lambda: None,
+            continue_generation=lambda: None,
+            release_memory_occupation=lambda: None,
+            resume_memory_occupation=lambda: None,
+        )
+    )
+    handler.generate_endpoint = object()
+    handler.config = SimpleNamespace(
+        dynamo_args=SimpleNamespace(
+            engine_routes=["control/weights_checker=check_weights:tm"]
+        )
+    )
+    runtime = Mock()
+    runtime.system_status_server_url.return_value = listener
+    if token == "operator-token\n":
+        runtime.register_engine_http_handler.side_effect = ValueError("invalid token")
+
+    if conflict:
+        with pytest.raises(
+            ValueError, match="collides with the authenticated checksum"
+        ):
+            handler.register_engine_routes(runtime)
+        runtime.unregister_engine_http_handler.assert_called_once_with(
+            "control/weights_checker"
+        )
+        runtime.register_engine_route.assert_not_called()
+    else:
+        handler.register_engine_routes(runtime)
+        assert "control/weights_checker" in {
+            call.args[0] for call in runtime.register_engine_route.call_args_list
+        }
+
+
 def test_builtin_engine_routes_include_model_taint_update(monkeypatch):
+    monkeypatch.setenv("DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN", "operator-token")
     handler = object.__new__(DecodeWorkerHandler)
     handler.engine = SimpleNamespace(
         tokenizer_manager=SimpleNamespace(
@@ -627,7 +680,9 @@ def test_builtin_engine_routes_include_model_taint_update(monkeypatch):
         def register_engine_route(self, path, route_handler):
             registered_routes.append((path, route_handler))
 
-        register_engine_http_handler = register_engine_route
+        def register_engine_http_handler(self, path, route_handler, *, bearer_token):
+            assert bearer_token == "operator-token"
+            self.register_engine_route(path, route_handler)
 
     runtime = Runtime()
     monkeypatch.setattr(
@@ -3412,7 +3467,7 @@ def warmup_startup(monkeypatch):
         runtime = SimpleNamespace(
             endpoint=lambda name: endpoint,
             system_status_server_url=lambda: "system-listener",
-            register_engine_http_handler=lambda path, handler: events.append(
+            register_engine_http_handler=lambda path, handler, **kwargs: events.append(
                 ("route", path, handler)
             ),
         )
@@ -3463,7 +3518,10 @@ def warmup_startup(monkeypatch):
 )
 @pytest.mark.timeout(5)
 @pytest.mark.asyncio
-async def test_direct_workers_register_weights_checker(warmup_startup, mode, worker):
+async def test_direct_workers_register_weights_checker(
+    warmup_startup, monkeypatch, mode, worker
+):
+    monkeypatch.setenv("DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN", "operator-token")
     events, start = warmup_startup
     engine = await start(mode, multimodal=worker is None, worker=worker)
     routes = [event for event in events if event[0] == "route"]
