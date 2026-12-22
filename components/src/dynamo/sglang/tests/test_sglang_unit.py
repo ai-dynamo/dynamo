@@ -4037,4 +4037,3 @@ async def test_unload_lora_keeps_the_lock_a_queued_load_waits_on():
     assert results[-1]["status"] == "success"
     assert handler._get_lora_lock("tenant-a") is queued_lock
     queued_lock.release()
-

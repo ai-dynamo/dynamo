@@ -233,9 +233,7 @@ class LoraMixin:
                     }
                     return
 
-                logger.info(
-                    f"Downloading LoRA adapter: {lora_name} from {lora_uri}"
-                )
+                logger.info(f"Downloading LoRA adapter: {lora_name} from {lora_uri}")
                 download_result = await lora_manager.download_lora(lora_uri)
 
                 if download_result["status"] != "success":
@@ -263,10 +261,8 @@ class LoraMixin:
                         lora_name=lora_name,
                         lora_path=lora_path,
                     )
-                    load_result = (
-                        await self.engine.tokenizer_manager.load_lora_adapter(
-                            load_req
-                        )
+                    load_result = await self.engine.tokenizer_manager.load_lora_adapter(
+                        load_req
                     )
                     if not load_result.success:
                         yield {
@@ -308,17 +304,12 @@ class LoraMixin:
                         if self.config.serving_mode == DisaggregationMode.PREFILL:
                             lora_model_type = ModelType.Prefill
                             lora_worker_type = WorkerType.Prefill
-                            lora_needs: list[list[WorkerType]] = [
-                                [WorkerType.Decode]
-                            ]
+                            lora_needs: list[list[WorkerType]] = [[WorkerType.Decode]]
                         else:
                             lora_model_type = parse_endpoint_types(
                                 self.config.dynamo_args.endpoint_types
                             )
-                            if (
-                                self.config.serving_mode
-                                == DisaggregationMode.DECODE
-                            ):
+                            if self.config.serving_mode == DisaggregationMode.DECODE:
                                 lora_worker_type = WorkerType.Decode
                                 lora_needs = [[WorkerType.Prefill]]
                             else:
