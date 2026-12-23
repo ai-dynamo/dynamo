@@ -653,6 +653,19 @@ func observePCSGReadiness(ctx context.Context, reader client.Reader, resourceNam
 		},
 	}
 
+	// The cache must observe the requested scale before readiness or namespace cutover.
+	// Checked before the generation checks so a scale that the cache has not
+	// seen yet reports Updating, as it does for a PodClique.
+	if expectedReplicas != nil && desiredReplicas != *expectedReplicas {
+		logger.V(1).Info("PodCliqueScalingGroup has not observed the requested scale", "resourceName", resourceName, "expectedReplicas", *expectedReplicas, "specReplicas", desiredReplicas)
+		if componentReadiness.revision.generationObserved {
+			componentReadiness.status.ScheduledReplicas = &scheduledReplicas
+		}
+		componentReadiness.revision.desiredReplicas = *expectedReplicas
+		componentReadiness.revision.generationObserved = false
+		return componentReadiness.withResult(false, fmt.Sprintf("desired replicas=%d, PodCliqueScalingGroup spec replicas=%d", *expectedReplicas, desiredReplicas), v1beta1.DGDReadyReasonUpdating), nil
+	}
+
 	if observedGeneration == nil {
 		logger.V(1).Info("PodCliqueScalingGroup observedGeneration is nil", "resourceName", resourceName)
 		return componentReadiness.withResult(false, groveObservedGenerationNilReason, v1beta1.DGDReadyReasonSomeResourcesNotReady), nil
@@ -664,13 +677,6 @@ func observePCSGReadiness(ctx context.Context, reader client.Reader, resourceNam
 	}
 
 	componentReadiness.status.ScheduledReplicas = &scheduledReplicas
-
-	// The cache must observe the requested scale before readiness or namespace cutover.
-	if expectedReplicas != nil && desiredReplicas != *expectedReplicas {
-		componentReadiness.revision.desiredReplicas = *expectedReplicas
-		componentReadiness.revision.generationObserved = false
-		return componentReadiness.withResult(false, fmt.Sprintf("desired replicas=%d, PodCliqueScalingGroup spec replicas=%d", *expectedReplicas, desiredReplicas), v1beta1.DGDReadyReasonUpdating), nil
-	}
 
 	if desiredReplicas == 0 {
 		// No replicas desired, so it's ready.
