@@ -2269,6 +2269,35 @@ class SglangStreamingPostProcessor:
                         token_end = matched if matched > base else base
                     elif matched == base:
                         token_end = base + 1
+                    elif (
+                        pieces is not None
+                        and cluster_start + index + 1 < len(pieces)
+                        and prefixes[index][matched:].isspace()
+                        and pieces[cluster_start + index + 1].strip()
+                        and delta.startswith(
+                            pieces[cluster_start + index + 1].strip(), matched
+                        )
+                    ):
+                        # Tokenizer cleanup deleted this token's
+                        # trailing whitespace before the next token's
+                        # text (a two-space token before a period
+                        # decodes to ``" ."``: one space survives,
+                        # the other is removed). The character at
+                        # *matched* is the next token's, spelled by
+                        # its piece, so this token ends where its
+                        # surviving text does; extending one further
+                        # assigns it the punctuation and a stop on
+                        # that punctuation drops the score for the
+                        # space the response retains. The next piece
+                        # is compared without its own surrounding
+                        # whitespace, which the same cleanup may
+                        # delete before the token after it (``"; "``
+                        # before a contraction). A byte token
+                        # straddling into the next character is not
+                        # this: its divergent suffix is a replacement
+                        # tail, not whitespace, and it keeps the
+                        # merged character below.
+                        token_end = matched
                     else:
                         token_end = matched + 1
                 if (
@@ -2584,13 +2613,32 @@ class SglangStreamingPostProcessor:
                                         cursor + len(delta),
                                         spans_for(cluster_end, cumulative),
                                     )
-                                # Do not break: a larger cluster may
-                                # resynchronize cleanly (the next
-                                # character completing proves where
-                                # this chunk really ended), which
-                                # also refutes a whole-run decoder
-                                # hiding completed characters behind
-                                # the next character's first byte.
+                                if prefer_speculative:
+                                    # Already advancing through a
+                                    # genuine replacement run chunk by
+                                    # chunk, so this first validated
+                                    # candidate is the one returned
+                                    # below regardless of what a larger
+                                    # cluster would prove. Searching the
+                                    # rest of the window anyway cost
+                                    # dozens of prefix decodes and
+                                    # segmentation attempts per
+                                    # character in the interior of a
+                                    # long run, on the synchronous
+                                    # streaming path.
+                                    return (
+                                        speculative_candidate,
+                                        joint_fallback,
+                                        True,
+                                    )
+                                # Otherwise do not break: a larger
+                                # cluster may resynchronize cleanly
+                                # (the next character completing
+                                # proves where this chunk really
+                                # ended), which also refutes a
+                                # whole-run decoder hiding completed
+                                # characters behind the next
+                                # character's first byte.
                 elif delta:
                     # Still forming only while the decode is a core
                     # matching the text plus an incomplete byte

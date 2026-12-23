@@ -1304,3 +1304,90 @@ class TestGuidedJsonFifthReviewRegressions:
         small = min(run(512) for _ in range(3))
         large = run(4096)
         assert large < 14 * small + 0.25, (small, large)
+
+    def test_punctuation_cleanup_deleted_space_keeps_visible_logprob(self):
+        # Tokenizer cleanup removes a space before punctuation and
+        # contractions, so a two-space token followed by a period
+        # decodes to " .": one space survives in the response, the
+        # other is deleted. Assigning the period to the two-space
+        # token's span drops its logprob when a stop on "." leaves
+        # the surviving space in the content.
+        class _CleanupTokenizer:
+            _pieces = {
+                1: "  ",
+                2: ".",
+                3: "   ",
+                4: "hi",
+                5: "do ",
+                6: "n't",
+                7: "word ",
+                8: "'s",
+                9: "( ",
+            }
+            all_special_tokens = []
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                text = "".join(self._pieces[token_id] for token_id in token_ids)
+                for punct in ".,!?;:":
+                    text = text.replace(" " + punct, punct)
+                return (
+                    text.replace(" n't", "n't").replace(" 's", "'s").replace("( ", "(")
+                )
+
+        tokenizer = _CleanupTokenizer()
+        assert tokenizer.decode([1, 2]) == " ."
+        for ids, stop, expected_content, expected_tokens in [
+            ([1, 2], ".", " ", ["  "]),
+            ([3, 2], ".", "  ", ["   "]),
+            ([3, 2], " .", " ", []),
+            ([4, 1, 2], ".", "hi ", ["hi", "  "]),
+            ([5, 6], "n't", "do", ["do "]),
+            ([7, 8], "'s", "word", ["word "]),
+            ([9, 4], "hi", "(", ["("]),
+            ([1, 2], "ZZZ", " .", ["  ", "."]),
+        ]:
+            post = SglangStreamingPostProcessor(
+                tokenizer=tokenizer,
+                tool_call_parser=None,
+                reasoning_parser=None,
+                stop_strings={stop},
+            )
+            content, tokens = _stream_content_and_logprob_tokens(post, [ids])
+            assert content == expected_content, (ids, stop)
+            assert tokens == expected_tokens, (ids, stop)
+
+    def test_genuine_replacement_run_search_stops_at_first_candidate(self):
+        # Advancing through a long genuine replacement-character
+        # run chunk by chunk: once a cluster search has found the
+        # validated candidate it will return, it must not keep
+        # probing the rest of the 32-token window. The long prefix
+        # decodes are therefore bounded by the first cluster's
+        # window, however long the run is, instead of repeating
+        # per character in the interior.
+        def run(count):
+            tokenizer = self._byte_tokenizer()
+            decode = tokenizer.decode
+            long_decodes = 0
+
+            def counting_decode(token_ids, skip_special_tokens=True):
+                nonlocal long_decodes
+                if len(token_ids) > 8:
+                    long_decodes += 1
+                return decode(token_ids, skip_special_tokens)
+
+            tokenizer.decode = counting_decode
+            ids = self._byte_ids("\ufffd" * count)
+            post = SglangStreamingPostProcessor(
+                tokenizer=tokenizer,
+                tool_call_parser=None,
+                reasoning_parser=None,
+                stop_strings={"ZZZ"},
+            )
+            content, tokens = _stream_content_and_logprob_tokens(
+                post, [ids], finish_reason="length"
+            )
+            assert content == "\ufffd" * count
+            assert len(tokens) == len(ids)
+            return long_decodes
+
+        assert run(80) <= 40
