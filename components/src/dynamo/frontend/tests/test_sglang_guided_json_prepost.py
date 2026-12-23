@@ -19,6 +19,7 @@ faithfully for this purpose: ids that spell special tokens are dropped when
 """
 
 import json
+import time
 
 import pytest
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
@@ -460,6 +461,49 @@ class TestGuidedJsonSecondReviewRegressions:
         post._pending_logprobs_content = [{"token": chr(0x100 + i)} for i in range(60)]
         post._pending_logprobs_token_ids = [3] * 60
         assert post._trailing_logprobs_count("x" * 20) == 0
+
+    def test_stop_on_second_marker_spelling_keeps_first_logprob(self):
+        # Inside the JSON string both spellings are visible data: token
+        # 6 spells the marker as ordinary text, token 3 is the special
+        # token itself. The stop matches only the second spelling (it
+        # is the one followed by " b"), so the first spelling is sent
+        # and its logprob must be kept. Matching the suppressed text
+        # against token spellings instead prefers the reading that
+        # uses ordinary token 6 for the stop and discards its logprob
+        # even though its text was emitted.
+        post = SglangStreamingPostProcessor(
+            tokenizer=_SyntheticTokenizer(),
+            tool_call_parser=None,
+            reasoning_parser=_reasoning_parser(),
+            guided_json_is_content=True,
+            stop_strings={"<|end_message|> b"},
+        )
+        content, tokens = _stream_content_and_logprob_tokens(post, [[5, 6, 3, 7]])
+        assert content == '{"text": "a <|end_message|>'
+        assert tokens == ['{"text": "a ', "<|end_message|>"]
+
+    def test_stop_spanning_special_token_run_is_linear(self):
+        # A stop string spanning a long run of the same special token
+        # preserved inside a JSON string: deciding which logprobs the
+        # held stop prefix covers must use the tokens' actual spans in
+        # one pass, not a suffix-matching search whose state count
+        # grows with both the run and the held text.
+        run = 6000
+        post = SglangStreamingPostProcessor(
+            tokenizer=_SyntheticTokenizer(),
+            tool_call_parser=None,
+            reasoning_parser=_reasoning_parser(),
+            guided_json_is_content=True,
+            stop_strings={"<|end_message|>" * run + " b"},
+        )
+        start = time.perf_counter()
+        content, tokens = _stream_content_and_logprob_tokens(
+            post, [[5] + [3] * run, [7]]
+        )
+        elapsed = time.perf_counter() - start
+        assert content == '{"text": "a '
+        assert tokens == ['{"text": "a ']
+        assert elapsed < 5.0
 
     def test_framing_scan_is_linear_in_chunk_length(self):
         # Outside a JSON string the scan must not copy the remaining

@@ -1385,6 +1385,21 @@ class SglangStreamingPostProcessor:
         # trimming can tell display-omitted framing special tokens apart
         # from ordinary tokens that spell the same marker.
         self._pending_logprobs_token_ids: list[int] = []
+        # Each pending entry's span in the filtered display text (see
+        # _display_text_len), or None while the token's contribution is
+        # not yet known (held incremental decode, a framing marker
+        # split across deltas, or a decode whose pieces do not align
+        # with the token spellings). Stop trimming uses these actual
+        # spans when they are known: matching the suppressed text
+        # against spellings can pick the wrong occurrence when an
+        # ordinary token and a special token spell the same marker,
+        # and its state count grows quadratically when a stop spans a
+        # run of one special token preserved inside a JSON string.
+        self._pending_logprobs_spans: list[tuple[int, int] | None] = []
+        # Length of filtered display text produced so far, including
+        # text held as a possible stop-string prefix. Spans and stop
+        # boundaries are offsets into this stream.
+        self._display_text_len = 0
         self._has_emitted_role: bool = False
         # Tool call accumulation.  SGLang's streaming parser returns
         # deltas (name in one chunk, argument fragments across subsequent
@@ -1758,11 +1773,121 @@ class SglangStreamingPostProcessor:
                     best = candidate
         return best[1] if best is not None else 0
 
+    def _logprobs_after_offset(self, boundary: int) -> int | None:
+        """Count trailing pending entries whose display span crosses
+        or follows *boundary*, in one pass over the spans.
+
+        An entry ending exactly at *boundary* is kept: its text was
+        emitted, and a display-omitted token at the boundary (initial
+        framing, or framing right after a retained stop) contributed
+        nothing past it. Returns ``None`` when a span is unknown, so
+        the caller falls back to spelling matching.
+        """
+        if len(self._pending_logprobs_spans) != len(self._pending_logprobs_content):
+            return None
+        count = 0
+        for span in reversed(self._pending_logprobs_spans):
+            if span is None:
+                return None
+            if span[1] <= boundary:
+                break
+            count += 1
+        return count
+
+    def _assign_logprob_spans(
+        self,
+        token_ids: list[int],
+        original_text: str,
+        filtered_text: str,
+        source_ends: list[int] | None,
+        pending_len: int,
+        base: int,
+        entry_limit: int,
+        token_count: int,
+    ) -> None:
+        """Record each token's actual span in the filtered display text.
+
+        *token_ids* decoded to *original_text*; framing filtering turned
+        that into *filtered_text*, with *source_ends* mapping filtered
+        lengths back to offsets in the framing input (which prepended
+        *pending_len* held characters to *original_text*). A framing
+        token stripped outside a JSON string gets an empty span at the
+        position where it was removed; the same token inside a string
+        keeps its full span, as does an ordinary token spelling the
+        same marker -- which is exactly what spelling matching cannot
+        tell apart. One pass over the tokens and the source map.
+
+        Spans stay unknown (``None``) when the token spellings do not
+        add up to *original_text*, as with byte-fallback sequences
+        whose pieces merge on decode; trimming then falls back to
+        spelling matching for those entries.
+        """
+        if not self._stop_strings or not self._pending_logprobs_content:
+            return
+        if len(self._pending_logprobs_spans) != len(self._pending_logprobs_content):
+            return
+        piece_lens = []
+        for token_id in token_ids:
+            spelling, skipped = self._token_spelling(token_id)
+            if skipped and self._skip_special_tokens and source_ends is None:
+                piece_lens.append(0)
+            else:
+                piece_lens.append(len(spelling))
+        if sum(piece_lens) != len(original_text):
+            return
+        spans: list[tuple[int, int]] = []
+        unfiltered = pending_len if source_ends is not None else 0
+        filtered = 0
+        for piece_len in piece_lens:
+            start_unfiltered = unfiltered
+            unfiltered += piece_len
+            if source_ends is None:
+                spans.append((base + start_unfiltered, base + unfiltered))
+                continue
+            while (
+                filtered < len(filtered_text)
+                and source_ends[filtered + 1] <= start_unfiltered
+            ):
+                filtered += 1
+            start = filtered
+            while (
+                filtered < len(filtered_text)
+                and source_ends[filtered + 1] <= unfiltered
+            ):
+                filtered += 1
+            spans.append((base + start, base + filtered))
+        # The entries for these tokens are the trailing pending ones;
+        # walk both from the end so entries already released (or a
+        # segment without logprobs) simply stop the assignment.
+        entry_index = len(self._pending_logprobs_content) - 1
+        token_index = token_count - 1
+        assigned = 0
+        while entry_index >= 0 and token_index >= 0 and assigned < entry_limit:
+            if self._pending_logprobs_token_ids[entry_index] != token_ids[token_index]:
+                break
+            if self._pending_logprobs_spans[entry_index] is None:
+                self._pending_logprobs_spans[entry_index] = spans[token_index]
+            entry_index -= 1
+            token_index -= 1
+            assigned += 1
+
+    def _drop_trailing_logprobs(self, count: int) -> None:
+        if count:
+            del self._pending_logprobs_content[-count:]
+            del self._pending_logprobs_token_ids[-count:]
+            del self._pending_logprobs_spans[-count:]
+
     def _take_pending_logprobs(self) -> dict[str, Any] | None:
         if not self._pending_logprobs_content:
             return None
 
-        pending_count = self._trailing_logprobs_count(self._pending_stop_text)
+        if self._pending_stop_text:
+            boundary = self._display_text_len - len(self._pending_stop_text)
+            pending_count = self._logprobs_after_offset(boundary)
+            if pending_count is None:
+                pending_count = self._trailing_logprobs_count(self._pending_stop_text)
+        else:
+            pending_count = 0
         if pending_count:
             content = self._pending_logprobs_content[:-pending_count]
             self._pending_logprobs_content = self._pending_logprobs_content[
@@ -1771,10 +1896,12 @@ class SglangStreamingPostProcessor:
             self._pending_logprobs_token_ids = self._pending_logprobs_token_ids[
                 -pending_count:
             ]
+            self._pending_logprobs_spans = self._pending_logprobs_spans[-pending_count:]
         else:
             content = self._pending_logprobs_content
             self._pending_logprobs_content = []
             self._pending_logprobs_token_ids = []
+            self._pending_logprobs_spans = []
         if not content:
             return None
         return {"content": content, "refusal": None}
@@ -1853,6 +1980,7 @@ class SglangStreamingPostProcessor:
         finish_reason: str | None,
         stop_reason: Any,
         marker: str | None = None,
+        text_start_offset: int | None = None,
     ) -> tuple[str, int | None, list[tuple[int | None, str]]]:
         """Apply request stop strings to *text*.
 
@@ -1864,7 +1992,10 @@ class SglangStreamingPostProcessor:
         its text is held back as a possible stop-string prefix, the whole
         delimiter is held and released together with its identity, so the
         parser gate still flips on it. A delimiter whose text cannot be
-        located is reported with offset ``None``.
+        located is reported with offset ``None``. *text_start_offset* is
+        the offset of the held text plus *text* in the filtered display
+        stream, so a matched stop can trim logprobs by their actual
+        token spans instead of by spelling.
         """
         held_text = self._pending_stop_text
         held_len = len(held_text)
@@ -1888,11 +2019,14 @@ class SglangStreamingPostProcessor:
             retained_end = match_index
             if self._no_stop_trim or matched_stop_string in self._tool_close_literals:
                 retained_end += len(matched_stop_string)
-            suppressed_text = text[retained_end:]
-            suppressed_count = self._trailing_logprobs_count(suppressed_text)
-            if suppressed_count:
-                del self._pending_logprobs_content[-suppressed_count:]
-                del self._pending_logprobs_token_ids[-suppressed_count:]
+            suppressed_count = None
+            if text_start_offset is not None:
+                suppressed_count = self._logprobs_after_offset(
+                    text_start_offset + retained_end
+                )
+            if suppressed_count is None:
+                suppressed_count = self._trailing_logprobs_count(text[retained_end:])
+            self._drop_trailing_logprobs(suppressed_count)
             self._locally_finished = True
             self._local_stop_reason = matched_stop_string
             stop_end = match_index + len(matched_stop_string) - held_len
@@ -2239,15 +2373,22 @@ class SglangStreamingPostProcessor:
         """
         context_ids = self._decode_context_ids
         held_ids = list(self._pending_decode_ids)
+        decode_attempted = (self._recipe_parser is None or self._stop_strings) and (
+            token_ids or finish_reason is not None
+        )
         decoded_text = (
             self._incremental_decode(token_ids, flush=finish_reason is not None)
-            if (self._recipe_parser is None or self._stop_strings)
-            and (token_ids or finish_reason is not None)
+            if decode_attempted
             else ""
         )
+        # Incremental decoding holds an incomplete byte sequence back;
+        # only a completed decode gives the segment's tokens spans in
+        # the display text.
+        decoded_complete = decode_attempted and not self._pending_decode_ids
         # A hidden stop token is generated output: score it, but do not display it.
         stop_logprobs: list[dict[str, Any]] = []
         stop_logprob_ids: list[int] = []
+        new_logprob_entries = 0
         if log_probs is not None:
             scored_ids = (
                 generated_ids if len(log_probs) == len(generated_ids) else token_ids
@@ -2259,6 +2400,8 @@ class SglangStreamingPostProcessor:
                 content = openai_logprobs["content"]
                 self._pending_logprobs_content.extend(content[: len(token_ids)])
                 self._pending_logprobs_token_ids.extend(scored_ids[: len(token_ids)])
+                new_logprob_entries = len(content[: len(token_ids)])
+                self._pending_logprobs_spans.extend([None] * new_logprob_entries)
                 stop_logprobs = content[len(token_ids) :]
                 stop_logprob_ids = scored_ids[len(token_ids) :]
         self._logprob_context_ids = (self._logprob_context_ids + token_ids)[-4:]
@@ -2268,8 +2411,8 @@ class SglangStreamingPostProcessor:
         # in half or finish the response. Filtering here also covers
         # the GLM branch below, which returns before _process_text.
         # The source-offset map retains original offsets for the local
-        # stop boundary (usage) below; logprob trimming matches the
-        # filtered text via _trailing_logprobs_count.
+        # stop boundary (usage) below and gives each token its actual
+        # span in the filtered text for logprob trimming.
         framing_stripped = False
         original_decoded_text = decoded_text
         framing_pending_len = len(self._guided_framing_pending)
@@ -2304,13 +2447,40 @@ class SglangStreamingPostProcessor:
                 ordinary_tail=ordinary_tail,
             )
             framing_stripped = True
+        display_base = self._display_text_len
+        text_start_offset = display_base - len(self._pending_stop_text)
+        if decoded_complete:
+            # A framing marker split across deltas is held in
+            # _guided_framing_pending; its token's span is not decided
+            # until the next delta, so leave this segment's spans
+            # unknown rather than record a truncated one.
+            if not self._guided_framing_pending:
+                self._assign_logprob_spans(
+                    held_ids + token_ids,
+                    original_decoded_text,
+                    decoded_text,
+                    framing_source_ends,
+                    framing_pending_len if framing_stripped else 0,
+                    display_base,
+                    entry_limit=new_logprob_entries + len(held_ids),
+                    token_count=len(held_ids) + new_logprob_entries,
+                )
+            self._display_text_len += len(decoded_text)
         delta_text, stop_end, positions = self._filter_stop_string_delta(
-            decoded_text, finish_reason, stop_reason, marker
+            decoded_text,
+            finish_reason,
+            stop_reason,
+            marker,
+            text_start_offset=text_start_offset,
         )
         if stop_end is None:
             # Queued after stop-string suppression, which matches display text.
+            # A hidden stop token displays nothing: empty span at the end.
             self._pending_logprobs_content.extend(stop_logprobs)
             self._pending_logprobs_token_ids.extend(stop_logprob_ids)
+            self._pending_logprobs_spans.extend(
+                [(self._display_text_len, self._display_text_len)] * len(stop_logprobs)
+            )
         else:
             finish_reason = "stop"
             if framing_source_ends is not None:
