@@ -33,8 +33,9 @@ runner or per-test ResourceQuota.
 Dynamo 1.5.x SGLang embedding workers require an explicit embedding-shaped
 `DYN_HEALTH_CHECK_PAYLOAD` when active health checks are enabled. Their default
 canary uses a generation-shaped payload and fails in the embedding handler.
-The suite applies the documented DGD configuration only to embedding workers
-with runtime version `1.5.x`, using the served model name and `input: "Test"`.
+The same-version control and mixed-version suite apply the documented DGD
+configuration to embedding workers with runtime version `1.5.x`, using the
+served model name and `input: "Test"`.
 It keeps readiness and API checks enabled. Chat workers and other worker
 versions receive no payload override.
 
@@ -42,9 +43,28 @@ See the [SGLang 1.5.x compatibility requirement](https://github.com/ai-dynamo/dy
 
 ## Run
 
-Use Linux amd64 candidate image tags beginning with their runtime version, such
-as `1.5.0-ci-<sha>-...`. The test requires a shared PVC accessible to both
-frontend and worker Pods. Prepare the pinned snapshots in `model-download.yaml`
+### Qualify a published release
+
+Manually dispatch the **Cross-version compatibility** workflow with
+`published_release=v1.8.0`. Leave `frontend_tag`, `worker_tag`, `operator_tag`,
+and `release_line` empty. The workflow selects the published NGC frontend,
+SGLang runtime, and operator images, and installs the platform chart and CRDs
+from the release commit. It derives the `1.8` compatibility window, which
+selects historical components from `1.7.1` and `1.6.2`.
+
+### Qualify ACR candidate images
+
+Leave `published_release` empty and pass all three candidate image tags
+(`frontend_tag`, `worker_tag`, and `operator_tag`). The workflow uses the
+platform chart from its source checkout. Set `release_line` for candidates
+built from an older release line, such as `1.8`.
+
+### Run the matrix locally
+
+Use Linux amd64 candidate image tags beginning with their runtime version, in
+the form `MAJOR.MINOR.PATCH-ci-<sha>-...`. Choose images from the selected
+release line. The test requires a shared PVC accessible to both frontend and
+worker Pods. Prepare the pinned snapshots in `model-download.yaml`
 using a candidate SGLang image, then run:
 
 ```bash
@@ -64,14 +84,16 @@ The default compatibility baseline is `DEFAULT_RELEASE_LINE` in
 `Cargo.toml`. The default `1.9` window tests development images from `main`
 against published 1.8.0 and 1.7.1 components. The CI log records the effective
 window and each frontend and worker image pair.
-To qualify a release, pass candidate image tags from that release branch and
-set the workflow's `release_line` input, or `N2_RELEASE_LINE` for a local run.
-For example, `release_line=1.8` selects the published 1.7.1 and 1.6.2 components.
+Set `N2_RELEASE_LINE` to override the compatibility window for a local run.
+
+### CI preflight and results
+
 Before starting GPU deployments, CI checks that the default
 window is one minor ahead of the latest published stable GitHub release and that
 all four historical image manifests are available. An explicit window checks
-its own image pins and skips the nightly default-window check. After a new
-stable minor ships, add the published image pins to `releases.json` and advance
+its own image pins and skips the nightly default-window check. Published
+release mode also checks the three selected release image manifests. After a
+new stable minor ships, add the published image pins to `releases.json` and advance
 `DEFAULT_RELEASE_LINE` together. The matrix selects predecessors within one major
 version. Crossing a major-version boundary requires explicit release ordering.
 Image tags supply
