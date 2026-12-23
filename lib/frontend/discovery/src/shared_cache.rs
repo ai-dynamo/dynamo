@@ -33,13 +33,16 @@ use dynamo_kv_indexer::host::{
 use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
 use dynamo_router_host::metrics::RoutingOverheadMetrics;
 use dynamo_router_protocol::worker::WorkerId;
-use dynamo_runtime::transports::zmq::sockets::{connect_sub_socket, multipart_message};
+use dynamo_runtime::transports::zmq::sockets::{
+    SubConnectionEvent, connect_heartbeat_sub_socket, multipart_message,
+};
 use dynamo_scheduler::host::SharedKvCache;
 use dynamo_state_sync::runtime_configs::RuntimeConfigWatch;
 use dynamo_worker_selection::host::SharedCacheHits;
 
 const SGLANG_HICACHE_MOONCAKE_RUNTIME_KEY: &str = "sglang_hicache_mooncake";
 const MOONCAKE_EVENT_RECONNECT_DELAY: Duration = Duration::from_secs(1);
+const MOONCAKE_HANDSHAKE_DEADLINE: Duration = Duration::from_secs(30);
 const MAX_MOONCAKE_INDEX_ENTRIES: usize = 1_000_000;
 /// SGLang's default HiCache `prefetch_threshold`, in tokens.
 const SGLANG_DEFAULT_PREFETCH_THRESHOLD: u32 = 256;
@@ -621,7 +624,7 @@ impl HicacheSharedKvCache {
             let mut tenant: Arc<str> = config.tenant_id().into();
             let mut layout = config.key_layout();
             self.clear();
-            let mut socket = match connect_sub_socket(&endpoint, None).await {
+            let (mut socket, mut monitor) = match connect_heartbeat_sub_socket(&endpoint, "") {
                 Ok(socket) => socket,
                 Err(error) => {
                     self.record_subscriber_error();
@@ -632,29 +635,53 @@ impl HicacheSharedKvCache {
                     }
                 }
             };
-            tracing::info!(%endpoint, "Connected to Mooncake KV events");
-
+            // No business-event deadline: a healthy store can be idle indefinitely.
+            let mut connected = false;
+            let handshake = tokio::time::sleep(MOONCAKE_HANDSHAKE_DEADLINE);
+            tokio::pin!(handshake);
             loop {
                 tokio::select! {
-                    _ = cancellation_token.cancelled() => return,
+                    biased;
+                    _ = cancellation_token.cancelled() => break,
+                    _ = &mut handshake, if !connected => {
+                        self.record_subscriber_error();
+                        tracing::warn!(%endpoint, "Mooncake ZMQ handshake timed out");
+                        break;
+                    }
+                    // Discard buffered data from a broken connection before processing more frames.
+                    event = monitor.next_event() => match event {
+                        Ok(SubConnectionEvent::HandshakeSucceeded) => {
+                            connected = true;
+                            tracing::info!(%endpoint, "Connected to Mooncake KV events");
+                        }
+                        Ok(SubConnectionEvent::Disconnected) if !connected => continue,
+                        Ok(SubConnectionEvent::Disconnected) => {
+                            self.record_subscriber_error();
+                            tracing::warn!(%endpoint, "Mooncake ZMQ disconnected; rebuilding subscriber");
+                            break;
+                        }
+                        Err(error) => {
+                            self.record_subscriber_error();
+                            tracing::warn!(%endpoint, %error, "Mooncake ZMQ monitor failed; rebuilding subscriber");
+                            break;
+                        }
+                    },
                     result = self.runtime_configs.changed() => {
                         if result.is_err() {
                             self.clear();
                             return;
                         }
                         let Some((config, next_endpoint)) = self.resolve_mooncake_config_and_endpoint() else {
-                            self.clear();
                             break;
                         };
                         tenant = config.tenant_id().into();
                         layout = config.key_layout();
                         if next_endpoint != endpoint {
-                            self.clear();
                             tracing::info!(%endpoint, %next_endpoint, "Mooncake KV event endpoint changed; reconnecting");
                             break;
                         }
                     }
-                    message = socket.next() => {
+                    message = socket.next(), if connected => {
                         let frames = match message {
                             Some(Ok(frames)) => multipart_message(frames),
                             Some(Err(error)) => {
@@ -681,6 +708,10 @@ impl HicacheSharedKvCache {
                 }
             }
 
+            // PUB/SUB does not replay missed removals. A restarted publisher may reuse a sequence.
+            self.clear();
+            drop(socket);
+            drop(monitor);
             tokio::select! {
                 _ = cancellation_token.cancelled() => return,
                 _ = tokio::time::sleep(MOONCAKE_EVENT_RECONNECT_DELAY) => {}
@@ -1958,6 +1989,94 @@ mod tests {
 
         assert!(cache.present_keys.is_empty());
         assert!(cache.group_states.is_empty());
+    }
+
+    #[tokio::test]
+    async fn subscriber_invalidates_hints_before_a_restarted_publisher_reuses_sequence() {
+        use dynamo_runtime::transports::zmq::sockets::{bind_pub_socket, send_multipart};
+        use tmq::AsZmqSocket;
+        use tokio::time::{interval, timeout};
+
+        let publisher = bind_pub_socket("tcp://127.0.0.1:*").await.unwrap();
+        let endpoint = publisher
+            .lock()
+            .await
+            .get_socket()
+            .get_last_endpoint()
+            .unwrap()
+            .unwrap();
+        let config = SglangHicacheMooncakeConfig {
+            kv_events_endpoint: Some(endpoint.clone()),
+            ..mooncake_config()
+        };
+        let (watch, _sender) = runtime_watch_with_config_and_sender(config.clone());
+        let cache = HicacheSharedKvCache::new(watch);
+        let task = tokio::spawn(
+            cache
+                .clone()
+                .run_subscriber(cache.cancellation_token.clone()),
+        );
+        let hash = logical_page_hashes(&[1, 2, 3, 4], 4, false).pop().unwrap();
+        let events = stored_events(
+            &expand_actual_query_keys(&hash, &config),
+            &sglang_group_id(&hash, &config),
+        );
+        let batch = vec![
+            vec![],
+            7_u64.to_be_bytes().to_vec(),
+            rmp_serde::to_vec(&(0_i64, events, 0_u32)).unwrap(),
+        ];
+
+        let populate = |publisher| {
+            let batch = batch.clone();
+            let cache = cache.clone();
+            async move {
+                // Repeat the same sequence until the PUB socket sees our subscription.
+                let mut tick = interval(Duration::from_millis(10));
+                while hits(&cache).await == 0 {
+                    tick.tick().await;
+                    send_multipart(&publisher, batch.clone()).await.unwrap();
+                }
+            }
+        };
+        timeout(Duration::from_secs(3), populate(publisher.clone()))
+            .await
+            .unwrap();
+        // An established connection has no application-level idle timeout.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::task::yield_now().await;
+        tokio::time::resume();
+        assert_eq!(hits(&cache).await, 1);
+
+        drop(publisher);
+        timeout(Duration::from_secs(2), async {
+            let mut tick = interval(Duration::from_millis(10));
+            while hits(&cache).await != 0 || cache.has_sequence.load(Ordering::Acquire) {
+                tick.tick().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "disconnect left stale hints (keys={}, groups={})",
+                cache.present_keys.len(),
+                cache.group_states.len()
+            )
+        });
+        assert_eq!(hits(&cache).await, 0);
+        assert!(cache.group_states.is_empty());
+
+        let restarted = bind_pub_socket(&endpoint).await.unwrap();
+        timeout(Duration::from_secs(4), populate(restarted.clone()))
+            .await
+            .unwrap();
+        assert_eq!(hits(&cache).await, 1);
+        cache.cancellation_token.cancel();
+        timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
