@@ -136,13 +136,6 @@ Every Dynamo process reads its own environment at startup, so set these on each 
   In vLLM workers, when the `dynamo_nixl_telemetry` plugin selects `prometheus_mp` and this variable is unset, each process uses `nixl-telemetry-<uid>-<port>` in the system temporary directory. Ranks on one node that do not inherit each other's environment, such as Ray actors, still arrive at the same directory. If that path exists but is not a private directory owned by the worker's user, the process uses a new private directory instead and logs a warning: its KV transfers still succeed, but its metrics may not be served.
 </ParamField>
 
-<ParamField path="DYN_RUNTIME_INHIBITED_DURATION_SECS" type="integer" default="5">
-  Seconds that a runtime client keeps a worker out of normal routing after a request-path failure.
-  The worker then receives one probe request and returns to full traffic when the probe's first
-  response item has no error. Set to `0` to disable local inhibition. See
-  [Runtime Configuration](../components/runtime-configuration.mdx#fault-tolerance).
-</ParamField>
-
 ## OpenTelemetry (traces and logs)
 
 <ParamField path="OTEL_EXPORT_ENABLED" type="boolean" default="false">
