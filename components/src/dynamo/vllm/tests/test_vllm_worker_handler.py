@@ -3827,16 +3827,20 @@ class TestRLAdminRouteHardening:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "route",
+        ("route", "engine_rpc"),
         [
-            "update_weights_from_disk",
-            "update_weights_from_distributed",
-            "init_weights_update_group",
-            "destroy_weights_update_group",
+            ("update_weights_from_disk", "not_a_weight_update_method"),
+            ("update_weights_from_distributed", "not_a_weight_update_method"),
+            ("init_weights_update_group", "not_a_weight_update_method"),
+            ("destroy_weights_update_group", "not_a_weight_update_method"),
+            ("update_weights_from_disk", "init_broadcaster"),
+            ("update_weights_from_distributed", "reload_weights"),
+            ("init_weights_update_group", "destroy_broadcaster"),
+            ("destroy_weights_update_group", "init_weight_transfer_engine"),
         ],
     )
     async def test_weight_update_handlers_reject_engine_rpc_outside_their_set(
-        self, route
+        self, route, engine_rpc
     ):
         handler = self._make_rl_handler()
         handler._paused = True
@@ -3844,7 +3848,7 @@ class TestRLAdminRouteHardening:
         response = await getattr(handler, route)(
             {
                 "model_path": "/models/checkpoint-44",
-                "engine_rpc": "not_a_weight_update_method",
+                "engine_rpc": engine_rpc,
             }
         )
 
