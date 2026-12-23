@@ -115,6 +115,8 @@ class DynamoWorkerProcess(ManagedProcess):
         env["ETCD_ENDPOINTS"] = ",".join(etcd_endpoints)
         if lease_ttl_secs is not None:
             env["ETCD_LEASE_TTL"] = str(lease_ttl_secs)
+        else:
+            env.pop("ETCD_LEASE_TTL", None)
         env["DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS"] = '["generate"]'
         env["DYN_SYSTEM_PORT"] = port
 

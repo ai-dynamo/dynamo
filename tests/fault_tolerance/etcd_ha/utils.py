@@ -60,6 +60,9 @@ class DynamoFrontendProcess(BaseDynamoFrontendProcess):
             extra_env=extra_env,
             terminate_all_matching_process_names=False,
         )
+        if lease_ttl_secs is None:
+            # The base class copies os.environ; drop an inherited override.
+            self.env.pop("ETCD_LEASE_TTL", None)
 
 
 class EtcdReplicaServer(ManagedProcess):
