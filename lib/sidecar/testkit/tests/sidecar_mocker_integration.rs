@@ -2085,17 +2085,10 @@ async fn sglang_worker_weight_checksums_use_one_native_check_for_all_ranks() {
     };
     use std::{sync::Arc, time::Duration};
 
-    let mut peers = sglang_fixture::Fixture::start_node(
-        Controller::default(),
-        FixtureConfig::default(),
-        sglang_fixture::NodeConfig::listeners(2),
-    )
-    .await;
-    for peer in &mut peers {
-        peer.serve_http(Controller::default()).await;
-    }
-    let engine = start_http_engine(&peers[0]).await;
-    peers[0].http().require_weight_check_auth();
+    let mut fixture =
+        sglang_fixture::Fixture::start_http(Controller::default(), FixtureConfig::default()).await;
+    let engine = start_http_engine(&fixture).await;
+    fixture.http().require_weight_check_auth();
     let runtime = DistributedRuntime::new(
         Runtime::from_current().unwrap(),
         DistributedConfig {
@@ -2161,7 +2154,7 @@ async fn sglang_worker_weight_checksums_use_one_native_check_for_all_ranks() {
         let reply = request.send().await.unwrap();
         assert_eq!(reply.status(), reqwest::StatusCode::UNAUTHORIZED);
     }
-    assert!(peers[0].http().weight_checks().is_empty());
+    assert!(fixture.http().weight_checks().is_empty());
 
     let check = || client.post(&url).bearer_auth(TOKEN);
     let bad_method = client.get(&url).bearer_auth(TOKEN).send().await.unwrap();
@@ -2183,21 +2176,34 @@ async fn sglang_worker_weight_checksums_use_one_native_check_for_all_ranks() {
     assert_eq!(reply.status(), reqwest::StatusCode::OK);
     let report: serde_json::Value = reply.json().await.unwrap();
     assert_eq!(report["per_engine_checksum"], "engine-digest");
-    assert_eq!(report["ranks"].as_array().unwrap().len(), 2);
-    assert_eq!(report["ranks"][1]["checksums"]["model.w"], "b");
+    assert_eq!(report["ranks"].as_array().unwrap().len(), 1);
+    assert_eq!(report["ranks"][0]["checksums"]["model.w"], "a");
 
-    peers[0].http().set_tp_size(2);
+    fixture.http().set_tp_size(2);
     let sharded = check().json(&requested).send().await.unwrap();
     assert_eq!(sharded.status(), reqwest::StatusCode::BAD_REQUEST);
 
     let checksum = json!({"action":"checksum"});
     let multi_tp = check().json(&checksum).send().await.unwrap();
     assert_eq!(multi_tp.status(), reqwest::StatusCode::OK);
+    let report: serde_json::Value = multi_tp.json().await.unwrap();
+    assert_eq!(report["ranks"].as_array().unwrap().len(), 2);
 
-    peers[0].http().set_pp_size(2);
+    fixture.http().set_pp_size(2);
     let partial = check().json(&checksum).send().await.unwrap();
     assert_eq!(partial.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
     let report: serde_json::Value = partial.json().await.unwrap();
+    assert_eq!(report["success"], false);
+    assert!(report.get("per_engine_checksum").is_none());
+
+    fixture.http().set_pp_size(1);
+    fixture.http().set_duplicate_weight_ranks();
+    let duplicate = check().json(&checksum).send().await.unwrap();
+    assert_eq!(
+        duplicate.status(),
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let report: serde_json::Value = duplicate.json().await.unwrap();
     assert_eq!(report["success"], false);
     assert!(report.get("per_engine_checksum").is_none());
 
@@ -2213,14 +2219,17 @@ async fn sglang_worker_weight_checksums_use_one_native_check_for_all_ranks() {
     assert_eq!(draining.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
     engine.cleanup().await.unwrap();
     assert_eq!(
-        peers[0].http().weight_checks(),
-        vec![requested, checksum.clone(), checksum, draft]
+        fixture.http().weight_checks(),
+        vec![
+            requested,
+            checksum.clone(),
+            checksum.clone(),
+            checksum,
+            draft
+        ]
     );
-    assert!(peers[1].http().weight_checks().is_empty());
 
     runtime.primary_token().cancel();
     bounded("system server shutdown", server).await.unwrap();
-    for peer in &mut peers {
-        peer.shutdown().await;
-    }
+    fixture.shutdown().await;
 }

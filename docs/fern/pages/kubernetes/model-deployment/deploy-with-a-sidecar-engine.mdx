@@ -262,8 +262,10 @@ printf 'Authorization: Bearer %s\n' "$WEIGHT_CHECKSUM_TOKEN" |
 ```
 
 Weight checks support pipeline parallel size one (`PP=1`). The native SGLang
-listener returns weights from pipeline stage zero, and Dynamo rejects reports
-from deployments with multiple pipeline stages. For supported layouts, compare
+listener reports pipeline stage zero and cannot cover multiple independent
+data-parallel replicas in one request. Dynamo rejects multi-replica DP requests
+and reports with missing or duplicate ranks, including repeated records from
+attention-DP listeners. For supported layouts, compare
 `per_engine_checksum` first. If it differs, match entries in `ranks` by
 `parallelism_info` and compare their tensor checksums.
 

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use axum::http::{HeaderValue, StatusCode, header::AUTHORIZATION};
 use dynamo_backend_common::transport::HttpEndpoint;
@@ -36,9 +36,8 @@ pub(crate) fn register(
     client: reqwest::Client,
     endpoint: HttpEndpoint,
     token: &str,
-    shutdown: CancellationToken,
-    engine_cleanup: CancellationToken,
-    engine_lost: CancellationToken,
+    replica_dp: bool,
+    [shutdown, engine_cleanup, engine_lost]: [CancellationToken; 3],
 ) -> anyhow::Result<()> {
     let credentials = NativeCredentials {
         admin: credential("SGLANG_ADMIN_API_KEY")?,
@@ -60,7 +59,7 @@ pub(crate) fn register(
                     _ = shutdown.cancelled() => failure(StatusCode::SERVICE_UNAVAILABLE, "Worker is shutting down"),
                     _ = engine_cleanup.cancelled() => failure(StatusCode::SERVICE_UNAVAILABLE, "SGLang engine has stopped"),
                     _ = engine_lost.cancelled() => failure(StatusCode::SERVICE_UNAVAILABLE, "SGLang engine is unavailable"),
-                    result = tokio::time::timeout(TIMEOUT, check(&client, &endpoint, &credentials, request)) => {
+                    result = tokio::time::timeout(TIMEOUT, check(&client, &endpoint, &credentials, replica_dp, request)) => {
                         result.unwrap_or_else(|_| failure(StatusCode::GATEWAY_TIMEOUT, "SGLang weight check timed out"))
                     }
                 };
@@ -74,6 +73,7 @@ async fn check(
     client: &reqwest::Client,
     endpoint: &HttpEndpoint,
     credentials: &NativeCredentials,
+    replica_dp: bool,
     request: EngineHttpRequest,
 ) -> EngineHttpResponse {
     if !request.path.is_empty() {
@@ -89,6 +89,12 @@ async fn check(
     };
     if let Err(error) = validate(&body) {
         return failure(StatusCode::BAD_REQUEST, error);
+    }
+    if replica_dp {
+        return failure(
+            StatusCode::BAD_REQUEST,
+            "SGLang weight checks do not support multiple data-parallel replicas",
+        );
     }
     if body.get("names").is_some() {
         match single_shard(client, endpoint, credentials.api.as_ref()).await {
@@ -148,37 +154,53 @@ async fn check(
                 .unwrap_or("SGLang weight check failed"),
         );
     }
-    // Native SGLang HTTP listeners report weights from pipeline stage zero.
-    let complete_ranks = result["ranks"].as_array().is_some_and(|ranks| {
-        !ranks.is_empty()
-            && ranks.iter().all(|rank| {
-                rank["per_gpu_checksum"]
-                    .as_str()
-                    .is_some_and(|digest| !digest.is_empty())
-                    && rank["checksums"].is_object()
-                    && rank["parallelism_info"].as_array().is_some_and(|layout| {
-                        !layout.is_empty()
-                            && layout.iter().all(|role| {
-                                role["pp_size"].as_u64() == Some(1)
-                                    && role["pp_rank"].as_u64() == Some(0)
-                            })
-                    })
-            })
-    });
-    if !complete_ranks
+    if !result["ranks"]
+        .as_array()
+        .is_some_and(|ranks| complete_report(ranks))
         || result["per_engine_checksum"]
             .as_str()
             .is_none_or(str::is_empty)
     {
         return failure(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "Incomplete SGLang weight checksum report; weight checks require PP=1",
+            "Incomplete or duplicate SGLang weight checksum report; weight checks require PP=1",
         );
     }
     EngineHttpResponse {
         status: StatusCode::OK.as_u16(),
         body: result,
     }
+}
+
+// Each native record describes one WORLD rank. Its target and draft
+// roles must agree on rank and size, and the records must cover that world once.
+fn complete_report(ranks: &[Value]) -> bool {
+    let size = ranks.len() as u64;
+    let mut seen_ranks = HashSet::new();
+    !ranks.is_empty()
+        && ranks.iter().all(|record| {
+            record["per_gpu_checksum"]
+                .as_str()
+                .is_some_and(|digest| !digest.is_empty())
+                && record["checksums"].is_object()
+                && record["parallelism_info"].as_array().is_some_and(|roles| {
+                    let Some(rank) = roles.first().and_then(|role| role["rank"].as_u64()) else {
+                        return false;
+                    };
+                    let mut seen_roles = HashSet::new();
+                    rank < size
+                        && seen_ranks.insert(rank)
+                        && roles.iter().all(|role| {
+                            role["role"]
+                                .as_str()
+                                .is_some_and(|name| !name.is_empty() && seen_roles.insert(name))
+                                && role["rank"].as_u64() == Some(rank)
+                                && role["size"].as_u64() == Some(size)
+                                && role["pp_size"].as_u64() == Some(1)
+                                && role["pp_rank"].as_u64() == Some(0)
+                        })
+                })
+        })
 }
 
 fn validate(body: &Value) -> Result<(), &'static str> {
@@ -234,5 +256,37 @@ fn failure(status: StatusCode, message: impl Into<String>) -> EngineHttpResponse
     EngineHttpResponse {
         status: status.as_u16(),
         body: json!({"success": false, "message": message.into()}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dynamo_backend_common::transport::GrpcEndpoint;
+
+    #[tokio::test]
+    async fn replica_dp_rejects_checks_before_contacting_the_engine() {
+        let grpc = GrpcEndpoint::parse("127.0.0.1:30001", "test").unwrap();
+        let endpoint = HttpEndpoint::from_grpc(&grpc, 1).unwrap();
+        let response = check(
+            &reqwest::Client::new(),
+            &endpoint,
+            &NativeCredentials {
+                admin: None,
+                api: None,
+            },
+            true,
+            EngineHttpRequest {
+                method: "POST".into(),
+                path: String::new(),
+                body: json!({"action":"raw_checksum","names":["model.w"]}),
+            },
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::BAD_REQUEST.as_u16());
+        assert_eq!(
+            response.body["message"],
+            "SGLang weight checks do not support multiple data-parallel replicas"
+        );
     }
 }

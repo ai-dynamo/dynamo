@@ -262,6 +262,7 @@ impl NativeHttp {
         &self,
         routes: &dynamo_runtime::engine_routes::EngineRouteRegistry,
         token: &str,
+        replica_dp: bool,
         shutdown: CancellationToken,
         engine_cleanup: CancellationToken,
         engine_lost: CancellationToken,
@@ -277,9 +278,8 @@ impl NativeHttp {
             client,
             self.endpoint.clone(),
             token,
-            shutdown,
-            engine_cleanup,
-            engine_lost,
+            replica_dp,
+            [shutdown, engine_cleanup, engine_lost],
         )
     }
 

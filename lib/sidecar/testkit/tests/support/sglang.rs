@@ -979,6 +979,7 @@ pub mod http {
         tp_size: AtomicU32,
         pp_size: AtomicU32,
         require_auth: AtomicBool,
+        duplicate_ranks: AtomicBool,
     }
 
     pub struct Peer {
@@ -1025,6 +1026,7 @@ pub mod http {
                 tp_size: AtomicU32::new(1),
                 pp_size: AtomicU32::new(1),
                 require_auth: AtomicBool::new(false),
+                duplicate_ranks: AtomicBool::new(false),
             });
             let server_options = weight_check_options.clone();
             let server = TestServer::start(move |listener, _shutdown| async move {
@@ -1069,6 +1071,12 @@ pub mod http {
             self.weight_check_options
                 .pp_size
                 .store(pp_size, Ordering::Relaxed);
+        }
+
+        pub fn set_duplicate_weight_ranks(&self) {
+            self.weight_check_options
+                .duplicate_ranks
+                .store(true, Ordering::Relaxed);
         }
 
         pub fn require_weight_check_auth(&self) {
@@ -1207,10 +1215,19 @@ pub mod http {
                         "success": true,
                         "message": "OK",
                         "per_engine_checksum": "engine-digest",
-                        "ranks": [
-                            {"per_gpu_checksum":"gpu0","checksums":{"model.w":"a"},"parallelism_info":[{"role":"target","tp_rank":0,"tp_size":tp_size,"pp_rank":0,"pp_size":pp_size,"dp_rank":0}]},
-                            {"per_gpu_checksum":"gpu1","checksums":{"model.w":"b"},"parallelism_info":[{"role":"target","tp_rank":tp_size - 1,"tp_size":tp_size,"pp_rank":0,"pp_size":pp_size,"dp_rank":u32::from(tp_size == 1)}]}
-                        ],
+                        "ranks": (0..tp_size * if options.duplicate_ranks.load(Ordering::Relaxed) { 2 } else { 1 })
+                            .map(|index| {
+                                let rank = index % tp_size;
+                                json!({
+                                    "per_gpu_checksum": format!("gpu{rank}"),
+                                    "checksums": {"model.w": if rank == 0 { "a" } else { "b" }},
+                                    "parallelism_info": [{
+                                        "role": "target", "tp_rank": rank, "tp_size": tp_size,
+                                        "pp_rank": 0, "pp_size": pp_size, "dp_rank": 0, "dp_size": 1,
+                                        "rank": rank, "size": tp_size
+                                    }]
+                                })
+                            }).collect::<Vec<_>>(),
                     }),
                 )
             };
