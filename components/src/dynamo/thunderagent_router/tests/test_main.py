@@ -220,6 +220,47 @@ async def test_the_upstream_arrival_stamp_reaches_the_kv_router(agent_context):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "agent_context", [{"session_id": "p1"}, None], ids=["program", "passthrough"]
+)
+async def test_every_request_field_reaches_the_kv_router(agent_context):
+    """Fields the router does not inspect, such as multimodal data and KV hints, are
+    forwarded as sent, with the defaults and the legacy dp_rank rewrite applied."""
+    handler = make_handler()
+    handler._scheduler = FakeScheduler(replica_hint=None)  # type: ignore[assignment]
+    handler._kv_router = FakeKvRouter()  # type: ignore[assignment]
+
+    def request_fields() -> dict[str, Any]:
+        # Called once for the request and once for the expectation, so the two
+        # share no nested objects.
+        fields: dict[str, Any] = {
+            "token_ids": [1, 2, 3],
+            "multi_modal_data": {"image_url": [{"Url": "http://example.test/a.png"}]},
+            "mm_routing_info": {"routing_token_ids": [9, 9, 9]},
+            "prompt_embeds": "ZW1iZWRz",
+            "kv_hint": {"source": "prefill"},
+            "dp_rank": 2,
+        }
+        if agent_context is not None:
+            fields["agent_context"] = dict(agent_context)
+        return fields
+
+    async for _ in handler.generate(request_fields()):
+        pass
+
+    assert handler._kv_router.sent == {
+        **request_fields(),
+        "model": "unknown",
+        "stop_conditions": {},
+        "sampling_options": {},
+        "output_options": {},
+        "eos_token_ids": [],
+        "annotations": [],
+        "routing": {"dp_rank": 2},
+    }
+
+
+@pytest.mark.asyncio
 async def test_an_unplaced_program_back_fills_the_replica_from_the_first_chunk():
     handler = make_handler()
     scheduler = FakeScheduler(replica_hint=None, admission_epoch=4)

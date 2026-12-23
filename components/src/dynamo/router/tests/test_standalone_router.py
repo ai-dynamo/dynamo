@@ -20,11 +20,8 @@ def stub_module(name: str, **attributes: object) -> types.ModuleType:
     return module
 
 
-def load_token_ids_module():
-    module_path = Path(__file__).parents[2] / "common" / "utils" / "token_ids.py"
-    spec = importlib.util.spec_from_file_location(
-        "dynamo.common.utils.token_ids", module_path
-    )
+def load_module_from_file(name: str, module_path: Path) -> types.ModuleType:
+    spec = importlib.util.spec_from_file_location(name, module_path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -38,7 +35,10 @@ def load_standalone_router_handler():
         "dynamo": stub_module("dynamo"),
         "dynamo.common": stub_module("dynamo.common"),
         "dynamo.common.utils": stub_module("dynamo.common.utils"),
-        "dynamo.common.utils.token_ids": load_token_ids_module(),
+        "dynamo.common.utils.token_ids": load_module_from_file(
+            "dynamo.common.utils.token_ids",
+            Path(__file__).parents[2] / "common" / "utils" / "token_ids.py",
+        ),
         "dynamo.llm": stub_module(
             "dynamo.llm",
             AisPerfConfig=placeholder_type,
@@ -52,6 +52,10 @@ def load_standalone_router_handler():
             build_ais_perf_config=lambda config: config,
             build_kv_router_config=lambda config: config,
             parse_args=lambda argv=None: argv,
+        ),
+        "dynamo.router.request_envelope": load_module_from_file(
+            "dynamo.router.request_envelope",
+            Path(__file__).parents[1] / "request_envelope.py",
         ),
         "dynamo.runtime": stub_module(
             "dynamo.runtime",
