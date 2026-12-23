@@ -1990,7 +1990,12 @@ class SglangStreamingPostProcessor:
             if cached is None:
                 spelling = self.tokenizer.decode([token_id], skip_special_tokens=False)
                 if token_id in self._all_special_ids:
-                    skipped = bool(spelling)
+                    # Declared special even when the standalone
+                    # spelling is empty: a raw-space token spells
+                    # "" alone under a SentencePiece-style decoder
+                    # but still contributes its space in context,
+                    # and that space is framing outside a string.
+                    skipped = True
                 else:
                     skipped = bool(spelling) and not self.tokenizer.decode(
                         [token_id], skip_special_tokens=True
@@ -2003,6 +2008,34 @@ class SglangStreamingPostProcessor:
         """Spelling of *token_id* if the tokenizer skips it, else None."""
         spelling, skipped = self._token_spelling(token_id)
         return spelling if skipped else None
+
+    def _has_contextual_contribution(self, token_id: int, spelling: str) -> bool:
+        """Whether *token_id* contributes more than its spelling in context.
+
+        A distinctive marker (``<|im_end|>``) normally strips by
+        spelling, with no offset proof needed. But a
+        SentencePiece-style token can contribute `` <|im_end|>``
+        after existing text while spelling ``<|im_end|>`` alone;
+        stripping only the spelling then leaves its contextual
+        space behind, where a ``stop=" "`` can match it. Decoding
+        the token twice distinguishes the cases -- the second
+        copy sits after existing text -- and the answer is probed
+        once per tokenizer and id, like the spelling itself, so
+        ordinary framing tokens never pay for offset ranges.
+        """
+        key = (token_id, "framing")
+        with self._skipped_token_spellings_lock:
+            if key in self._contextual_prefixes:
+                return bool(self._contextual_prefixes[key])
+            try:
+                doubled = self.tokenizer.decode(
+                    [token_id, token_id], skip_special_tokens=False
+                )
+            except Exception:
+                doubled = None
+            contextual = doubled != spelling + spelling
+            self._contextual_prefixes[key] = contextual
+            return contextual
 
     def _contextual_leading_prefix(self, token_id: int, piece: str) -> str | None:
         """Extra leading space *token_id* contributes after existing text.
@@ -4898,15 +4931,19 @@ class SglangStreamingPostProcessor:
             # actually in the segment; the same spelling generated
             # by ordinary tokens in a segment without one is never
             # stripped.
-            marker_offsets: frozenset[tuple[int, str]] = frozenset()
+            marker_offsets: frozenset[tuple[int, int, str]] = frozenset()
             # Registered or not: an unlisted skipped token with an
             # ordinary spelling is identified by the same offset
             # check, where spelling alone could not be trusted.
             gated_spellings = {
                 spelling
                 for token_id in held_ids + token_ids
-                if (spelling := self._skipped_token_spelling(token_id))
-                and self._needs_verified_marker_offset(spelling)
+                if (spelling := self._skipped_token_spelling(token_id)) is not None
+                and (
+                    not spelling
+                    or self._needs_verified_marker_offset(spelling)
+                    or self._has_contextual_contribution(token_id, spelling)
+                )
             }
             if gated_spellings and decoded_complete:
                 marker_offsets = self._framing_marker_offsets(
@@ -5371,30 +5408,67 @@ class SglangStreamingPostProcessor:
         return cls._is_ordinary_spelling(spelling) or '"' in spelling
 
     @staticmethod
-    def _locate_spelling_in_context(piece: str, spelling: str) -> int | None:
-        """Offset of *spelling* inside a verified contextual piece.
+    def _piece_is_framing_marker(piece: str, spelling: str) -> bool:
+        """Whether a verified token piece is *spelling* plus whitespace.
 
         A SentencePiece-style decoder strips a leading space
         standalone, so a special token spelling ``1`` alone
         contributes `` 1`` after existing text and its verified
-        range covers both characters. The spelling is located
-        within that range when the only extra characters are
-        contextual JSON whitespace around it; anything else is
-        not proven to be this token's marker, and non-JSON
-        whitespace left behind would itself invalidate the JSON.
+        range covers both characters. The whole piece is the
+        token's contribution -- skipping the id would remove all
+        of it -- so the contextual whitespace goes with the
+        marker: leaving it behind let a ``stop=" "`` match
+        whitespace the client was never meant to see and cut a
+        complete object to an empty completion. A spelling that
+        itself begins or ends with whitespace (``]] ``) matches
+        its piece exactly before any trimming is considered;
+        trimming first compared ``]]`` against ``]] `` and let
+        the marker leak as invalid JSON.
         """
         if not spelling:
-            return None
-        if piece == " " + spelling:
-            # The hidden leading space, including when the
-            # spelling itself begins or ends with whitespace.
-            return 1
-        leading = len(piece) - len(piece.lstrip(" \t\r\n"))
-        trailing = len(piece) - len(piece.rstrip(" \t\r\n"))
-        core_end = len(piece) - trailing if trailing else len(piece)
-        if leading < core_end and piece[leading:core_end] == spelling:
-            return leading
-        return None
+            # Declared special whose standalone spelling the
+            # decoder strips entirely (a raw-space token): its
+            # contextual contribution is whitespace alone.
+            return bool(piece) and piece.isspace()
+        if piece == spelling:
+            return True
+        located = piece.find(spelling)
+        return (
+            located >= 0
+            and (not piece[:located] or piece[:located].isspace())
+            and (
+                not piece[located + len(spelling) :]
+                or piece[located + len(spelling) :].isspace()
+            )
+        )
+
+    @classmethod
+    def _range_is_framing_marker(
+        cls, text: str, start: int, end: int, spelling: str
+    ) -> bool:
+        """Whether ``text[start:end]`` is a framing marker piece.
+
+        The range is checked in place, without slicing it out:
+        a long run of special ids inside a string can share one
+        range covering most of the batch, and copying that range
+        per id to test it was quadratic in the batch length.
+        Contextual whitespace beyond a generous bound is not
+        proven framing either, which also bounds the scan.
+        """
+        extra = end - start - len(spelling)
+        if extra < 0 or extra > 1024:
+            return False
+        if extra == 0:
+            return text.startswith(spelling, start)
+        located = text.find(spelling, start, end)
+        return (
+            located >= 0
+            and (located == start or text[start:located].isspace())
+            and (
+                located + len(spelling) == end
+                or text[located + len(spelling) : end].isspace()
+            )
+        )
 
     def _framing_marker_offsets(
         self,
@@ -5403,42 +5477,49 @@ class SglangStreamingPostProcessor:
         context_ids: list[int],
         pending_len: int,
         spellings: set[str],
-    ) -> frozenset[tuple[int, str]]:
-        """Offsets in the framing input where gated markers were generated.
+    ) -> frozenset[tuple[int, int, str]]:
+        """Spans in the framing input where gated markers were generated.
 
+        Each entry is ``(start, end, spelling)``: the whole
+        verified contribution of the marker token, contextual
+        whitespace included (see :meth:`_piece_is_framing_marker`).
         *text* is this segment's decode of *token_ids* after
         *context_ids*; *pending_len* held framing characters are
-        prepended to it in the filter input, so offsets include
-        them. A token whose exact, unshared range spells the marker
-        proves its offset directly. A range shared with neighbours
-        proves nothing about which token owned which characters --
-        punctuation cleanup over a long string value gives the whole
-        batch one joint span, and the special token after the object
-        then has no offset and leaks as invalid JSON -- so shared
-        ranges are resolved by prefix decoding: the decode up to
-        the token must be a prefix of *text* and the token must add
-        exactly its spelling there. Slices between successive
-        unresolved tokens partition the segment, so validating them
-        in order is linear; a slice the bounded decode context
-        distorts falls back to a full prefix decode, capped like
-        the other cluster searches so a pathological tokenizer
-        cannot make this quadratic. An offset that cannot be proven
-        is left unset rather than guessed from the spelling's
-        position in the text.
+        prepended to it in the filter input, so spans include
+        them. A token whose exact, unshared range is the marker
+        proves its span directly; the shared check comes first,
+        because slicing a range shared by a long run of special
+        ids copied most of the batch once per id. A range shared
+        with neighbours proves nothing about which token owned
+        which characters -- punctuation cleanup over a long
+        string value gives the whole batch one joint span, and
+        the special token after the object then has no span and
+        leaks as invalid JSON -- so shared ranges are resolved
+        by prefix decoding: the decode up to the token must be a
+        prefix of *text* and the token must add its marker piece
+        there. Slices between successive unresolved tokens
+        partition the segment, so validating them in order is
+        linear; a slice the bounded decode context distorts falls
+        back to a full prefix decode, capped like the other
+        cluster searches so a pathological tokenizer cannot make
+        this quadratic. A span that cannot be proven is left
+        unset rather than guessed from the spelling's position
+        in the text.
         """
         ranges = self._token_text_ranges(token_ids, text, None, context_ids)
         range_counts: dict[tuple[int, int], int] = {}
         for token_range in ranges:
             range_counts[token_range] = range_counts.get(token_range, 0) + 1
-        offsets: set[tuple[int, str]] = set()
+        offsets: set[tuple[int, int, str]] = set()
         unresolved: list[tuple[int, str]] = []
         for index, (token_id, (start, end)) in enumerate(zip(token_ids, ranges)):
             spelling = self._skipped_token_spelling(token_id)
             if spelling not in spellings:
                 continue
-            located = self._locate_spelling_in_context(text[start:end], spelling)
-            if located is not None and range_counts[(start, end)] == 1:
-                offsets.add((pending_len + start + located, spelling))
+            if range_counts[(start, end)] == 1 and self._range_is_framing_marker(
+                text, start, end, spelling
+            ):
+                offsets.add((pending_len + start, pending_len + end, spelling))
             else:
                 unresolved.append((index, spelling))
         if not unresolved:
@@ -5470,18 +5551,45 @@ class SglangStreamingPostProcessor:
                 else None
             )
             located = (
-                self._locate_spelling_in_context(appended, spelling)
+                self._piece_is_framing_marker(appended, spelling)
                 if appended is not None
-                else None
+                else False
             )
+            if (
+                index == 0
+                and not context_ids
+                and cursor == 0
+                and delta == ""
+                and appended
+                and located
+            ):
+                # A decoder that inserts the marker's contextual
+                # whitespace only in a sequence decode leaves it
+                # before the standalone spelling at stream start,
+                # where no earlier token could have produced it.
+                # The inserted whitespace merges with any the
+                # spelling itself starts with, so the whole
+                # leading run goes with the marker.
+                leading = 0
+                while leading < min(len(text), 1024) and text[leading].isspace():
+                    leading += 1
+                rest = appended.lstrip()
+                if leading and text.startswith(rest, leading):
+                    offsets.add(
+                        (pending_len, pending_len + leading + len(rest), spelling)
+                    )
+                    cursor = leading + len(rest)
+                    last = index + 1
+                    continue
             if (
                 delta is not None
                 and appended is not None
-                and located is not None
+                and located
                 and text.startswith(delta, cursor)
                 and text.startswith(appended, cursor + len(delta))
             ):
-                offsets.add((pending_len + cursor + len(delta) + located, spelling))
+                strip_start = pending_len + cursor + len(delta)
+                offsets.add((strip_start, strip_start + len(appended), spelling))
                 cursor += len(delta) + len(appended)
                 last = index + 1
                 continue
@@ -5512,17 +5620,23 @@ class SglangStreamingPostProcessor:
                 else None
             )
             located = (
-                self._locate_spelling_in_context(appended, spelling)
+                self._piece_is_framing_marker(appended, spelling)
                 if appended is not None
-                else None
+                else False
             )
             if (
                 before is not None
                 and through_text is not None
-                and located is not None
+                and located
                 and text.startswith(through_text)
             ):
-                offsets.add((pending_len + len(before) + located, spelling))
+                offsets.add(
+                    (
+                        pending_len + len(before),
+                        pending_len + len(through_text),
+                        spelling,
+                    )
+                )
                 cursor = len(through_text)
                 last = index + 1
             else:
@@ -5535,7 +5649,7 @@ class SglangStreamingPostProcessor:
         *,
         flush: bool = False,
         ordinary_tail: str = "",
-        marker_offsets: frozenset[tuple[int, str]] = frozenset(),
+        marker_offsets: frozenset[tuple[int, int, str]] = frozenset(),
     ) -> tuple[str, list[int]]:
         """Strip framing special tokens outside JSON strings.
 
@@ -5580,11 +5694,17 @@ class SglangStreamingPostProcessor:
         markers = (
             registered
             | self._guided_framing_discovered_markers
-            | {spelling for _, spelling in marker_offsets}
+            | {spelling for _, _, spelling in marker_offsets if spelling}
         )
         gated_markers = {
             marker for marker in markers if self._needs_verified_marker_offset(marker)
         }
+        # Proven marker spans strip whole, contextual whitespace
+        # included, at exactly the offset their token generated.
+        offset_strips: dict[int, int] = {}
+        for strip_start, strip_end, _ in marker_offsets:
+            if strip_end > offset_strips.get(strip_start, strip_start):
+                offset_strips[strip_start] = strip_end
         # No early return when the marker set is still empty: an early
         # chunk can open a JSON string before the first unlisted
         # special token is learned, and the quote/escape state must be
@@ -5622,13 +5742,16 @@ class SglangStreamingPostProcessor:
                     self._guided_framing_in_string = False
                 i += 1
                 continue
+            strip_end = offset_strips.get(i)
+            if strip_end is not None and strip_end > i:
+                i = strip_end
+                continue
             candidates = markers_by_first.get(text[i], ())
             matched = next(
                 (
                     marker
                     for marker in candidates
-                    if text.startswith(marker, i)
-                    and (marker not in gated_markers or (i, marker) in marker_offsets)
+                    if marker not in gated_markers and text.startswith(marker, i)
                 ),
                 None,
             )

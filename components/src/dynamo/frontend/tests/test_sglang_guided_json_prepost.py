@@ -2376,8 +2376,9 @@ class TestGuidedJsonSeventhReviewRegressions:
         # covers both characters; requiring the range to spell the
         # marker exactly (or a prefix decode to append exactly "1")
         # rejected the offset and emitted "{} 1" as invalid JSON.
-        # The spelling is located within the verified range instead,
-        # leaving only the contextual whitespace.
+        # The spelling is located within the verified range instead;
+        # the contextual whitespace is the token's own contribution
+        # and goes with it, as skipping the id would remove both.
         for spelling in ("1", "true", "[gMASK]"):
 
             class _ContextualMarkerTokenizer:
@@ -2425,8 +2426,8 @@ class TestGuidedJsonSeventhReviewRegressions:
                 _ContextualMarkerTokenizer().decode([2], skip_special_tokens=False)
                 == spelling
             )
-            assert run([[1, 2]]) == "{} ", spelling
-            assert run([[1], [2]]) == "{} ", spelling
+            assert run([[1, 2]]) == "{}", spelling
+            assert run([[1], [2]]) == "{}", spelling
             assert run([[2, 1]]) == "{}", spelling
             # Ordinary occurrences and in-string data survive.
             assert run([[3]]) == "{} " + spelling, spelling
@@ -2434,7 +2435,7 @@ class TestGuidedJsonSeventhReviewRegressions:
             # Learned from skip behavior when unlisted, same result.
             tokenizer = _ContextualMarkerTokenizer()
             tokenizer.all_special_tokens = []
-            assert run([[1, 2]], tokenizer) == "{} ", spelling
+            assert run([[1, 2]], tokenizer) == "{}", spelling
 
         # Contextual whitespace around a quoted marker (findings
         # one and two combined) and after a cleanup joint span,
@@ -2485,10 +2486,10 @@ class TestGuidedJsonSeventhReviewRegressions:
                     parts.append(choice["delta"].get("content") or "")
             return "".join(parts)
 
-        assert run_quoted([[13, 12]]) == '{"v":"<tag>"} '
+        assert run_quoted([[13, 12]]) == '{"v":"<tag>"}'
         pairs = [1, 2] * 20
         base = '{"v":"' + " ." * 20 + '"}'
-        assert run_quoted([[10] + pairs + [11, 12]]) == base + " "
+        assert run_quoted([[10] + pairs + [11, 12]]) == base
         assert run_quoted([[10] + pairs + [12, 11]]) == (
             '{"v":"' + " ." * 20 + ' "<tag>""}'
         )
@@ -2669,3 +2670,347 @@ class TestGuidedJsonSeventhReviewRegressions:
                     )
             assert "".join(parts) == expected_content, stop
             assert tokens == expected_tokens, stop
+
+
+class TestGuidedJsonEighthReviewRegressions:
+    """Whitespace spellings, contextual whitespace stops, shared ranges."""
+
+    def test_whitespace_edged_marker_spelling_strips(self):
+        # A skipped id spelled "]] " decodes verbatim after "{}".
+        # Locating the spelling by trimming the verified piece
+        # first compared "]]" against the unchanged spelling
+        # "]] ", so the exact range and both prefix fallbacks
+        # missed and the client received invalid JSON. An exact
+        # piece matches before contextual whitespace is considered,
+        # for every whitespace-edged or all-whitespace spelling.
+        for spelling in (
+            "]] ",
+            " ]]",
+            " ] ] ",
+            "\t]]\n",
+            " ",
+            "  ",
+            "1 ",
+            " 1",
+            '"<tag>" ',
+            "[gMASK] ",
+        ):
+
+            class _WhitespaceMarkerTokenizer:
+                _pieces = {
+                    1: "{}",
+                    2: spelling,  # special token
+                    3: "{}" + spelling,  # ordinary occurrence
+                    4: '{"v":"',
+                    5: '"}',
+                    6: spelling + "{}",  # ordinary, leading
+                }
+                _special_ids = {2}
+                all_special_tokens = [spelling]
+                all_special_ids = [2]
+
+                def decode(self, token_ids, skip_special_tokens=True):
+                    return "".join(
+                        self._pieces[token_id]
+                        for token_id in token_ids
+                        if not skip_special_tokens or token_id not in self._special_ids
+                    )
+
+            def run(batches, tokenizer=None, **kwargs):
+                post = SglangStreamingPostProcessor(
+                    tokenizer=tokenizer or _WhitespaceMarkerTokenizer(),
+                    tool_call_parser=None,
+                    reasoning_parser=_reasoning_parser(),
+                    guided_json_is_content=True,
+                    **kwargs,
+                )
+                parts = []
+                for index, batch in enumerate(batches):
+                    choice = post.process_output(
+                        {
+                            "token_ids": batch,
+                            "finish_reason": (
+                                "stop" if index == len(batches) - 1 else None
+                            ),
+                        }
+                    )
+                    for item in choice if isinstance(choice, list) else [choice]:
+                        if item:
+                            parts.append(item["delta"].get("content") or "")
+                return "".join(parts)
+
+            assert run([[1, 2]]) == "{}", spelling
+            assert run([[2, 1]]) == "{}", spelling
+            assert run([[1], [2]]) == "{}", spelling
+            assert run([[2], [1]]) == "{}", spelling
+            # Ordinary occurrences and in-string data survive.
+            assert run([[3]]) == "{}" + spelling, spelling
+            assert run([[6]]) == spelling + "{}", spelling
+            assert run([[4, 2, 5]]) == '{"v":"' + spelling + '"}', spelling
+            # Learned from skip behavior when unlisted, and learning
+            # it must not make a later ordinary occurrence framing.
+            tokenizer = _WhitespaceMarkerTokenizer()
+            tokenizer.all_special_tokens = []
+            assert run([[1, 2]], tokenizer) == "{}", spelling
+            tokenizer = _WhitespaceMarkerTokenizer()
+            tokenizer.all_special_tokens = []
+            assert run([[2], [3]], tokenizer) == "{}" + spelling, spelling
+            if spelling == "[gMASK] ":
+                for stream in (True, False):
+                    assert run([[2, 1]], native_glm_stream=stream) == "{}", stream
+
+        # A declared special whose standalone spelling the decoder
+        # strips entirely (a raw-space token spelling "" alone)
+        # still contributes its space in context; that space is
+        # framing outside a string and data inside one, while an
+        # ordinary space token keeps both readings.
+        class _EmptySpellingTokenizer:
+            _pieces = {1: "{}", 2: " ", 3: " ", 4: "x", 5: '{"v":"', 6: '"}'}
+            _special_ids = {2}
+            all_special_tokens = []
+            all_special_ids = [2]
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                text = "".join(
+                    self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+                return text[1:] if text.startswith(" ") else text
+
+        def run_empty(batches, **kwargs):
+            post = SglangStreamingPostProcessor(
+                tokenizer=_EmptySpellingTokenizer(),
+                tool_call_parser=None,
+                reasoning_parser=_reasoning_parser(),
+                guided_json_is_content=True,
+                **kwargs,
+            )
+            parts = []
+            for index, batch in enumerate(batches):
+                choice = post.process_output(
+                    {
+                        "token_ids": batch,
+                        "finish_reason": "stop" if index == len(batches) - 1 else None,
+                    }
+                )
+                if choice:
+                    parts.append(choice["delta"].get("content") or "")
+            return "".join(parts)
+
+        assert run_empty([[1, 2]]) == "{}"
+        assert run_empty([[2, 1]], prompt_token_ids=[4], stop_strings={" "}) == "{}"
+        assert run_empty([[5, 2, 6]]) == '{"v":" "}'
+        assert run_empty([[1, 3]]) == "{} "
+        assert run_empty([[3, 1]], prompt_token_ids=[4], stop_strings={" "}) == ""
+
+    def test_contextual_marker_whitespace_does_not_trigger_stop(self):
+        # With an ordinary prompt suffix, the leading special "1"
+        # contributes " 1" before "{}". Stripping only the spelling
+        # left its contextual space for stop matching, so
+        # stop=" " returned an empty stopped completion even
+        # though the complete object was generated. The verified
+        # piece is the token's whole contribution and strips
+        # whole, as skipping the id would remove both characters.
+        class _ContextualStopTokenizer:
+            _pieces = {1: "{}", 2: " 1", 3: " ", 4: "x", 5: '{"v":"', 6: '"}'}
+            _special_ids = {2}
+            all_special_tokens = ["1"]
+            all_special_ids = [2]
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                text = "".join(
+                    self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+                return text[1:] if text.startswith(" ") else text
+
+        def run(batches, scored=False, **kwargs):
+            post = SglangStreamingPostProcessor(
+                tokenizer=_ContextualStopTokenizer(),
+                tool_call_parser=None,
+                reasoning_parser=_reasoning_parser(),
+                guided_json_is_content=True,
+                **kwargs,
+            )
+            parts = []
+            tokens = []
+            for index, batch in enumerate(batches):
+                payload = {
+                    "token_ids": batch,
+                    "finish_reason": "stop" if index == len(batches) - 1 else None,
+                }
+                if scored:
+                    payload["log_probs"] = [-0.1] * len(batch)
+                choice = post.process_output(payload)
+                if choice:
+                    parts.append(choice["delta"].get("content") or "")
+                    logprobs = choice.get("logprobs") or {}
+                    tokens.extend(
+                        entry["token"] for entry in logprobs.get("content") or []
+                    )
+            return "".join(parts), tokens, post.post_stop_token_count()
+
+        for stop in (" ", " {", " {}"):
+            content, _, post_stop = run(
+                [[2, 1]], prompt_token_ids=[4], stop_strings={stop}
+            )
+            assert content == "{}", stop
+            assert post_stop == 0, stop
+        # Trailing and split-batch forms, and a following object
+        # the leftover space used to cut off.
+        assert run([[1, 2]], stop_strings={" "})[0] == "{}"
+        assert run([[1, 2, 1]], stop_strings={" "})[0] == "{}{}"
+        assert run([[2], [1]], prompt_token_ids=[4], stop_strings={" "})[0] == "{}"
+        # Scores follow the retained object, not the framing space.
+        content, tokens, _ = run(
+            [[2, 1]], prompt_token_ids=[4], stop_strings={" "}, scored=True
+        )
+        assert content == "{}"
+        assert tokens == ["1", "{}"]
+
+        # A distinctive marker needs no offset proof by spelling,
+        # but its contextual whitespace is still the token's own:
+        # " <|im_end|>" after the object strips whole, while an
+        # ordinary occurrence leaves its space behind.
+        class _DistinctiveContextualTokenizer:
+            _pieces = {1: "{}", 2: " <|im_end|>", 3: "{} <|im_end|>", 4: "x"}
+            _special_ids = {2}
+            all_special_tokens = ["<|im_end|>"]
+            all_special_ids = [2]
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                text = "".join(
+                    self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+                return text[1:] if text.startswith(" ") else text
+
+        def run_distinctive(batches, **kwargs):
+            post = SglangStreamingPostProcessor(
+                tokenizer=_DistinctiveContextualTokenizer(),
+                tool_call_parser=None,
+                reasoning_parser=_reasoning_parser(),
+                guided_json_is_content=True,
+                **kwargs,
+            )
+            parts = []
+            for index, batch in enumerate(batches):
+                choice = post.process_output(
+                    {
+                        "token_ids": batch,
+                        "finish_reason": "stop" if index == len(batches) - 1 else None,
+                    }
+                )
+                if choice:
+                    parts.append(choice["delta"].get("content") or "")
+            return "".join(parts)
+
+        assert run_distinctive([[1, 2]], stop_strings={" "}) == "{}"
+        assert (
+            run_distinctive([[2, 1]], prompt_token_ids=[4], stop_strings={" "}) == "{}"
+        )
+        assert run_distinctive([[3]]) == "{} "
+
+        # An ordinary space still triggers the stop, and inside a
+        # string the special token's space is data that can too.
+        assert run([[3, 1]], prompt_token_ids=[4], stop_strings={" "})[0] == ""
+        assert run([[5, 2, 6]], stop_strings={" "})[0] == '{"v":"'
+
+        # A decoder that inserts the contextual whitespace only in
+        # a sequence decode, at stream start with no prompt.
+        class _SequenceWhitespaceTokenizer:
+            _pieces = {1: "{}", 2: " 1", 3: " "}
+            _special_ids = {2}
+            all_special_tokens = ["1"]
+            all_special_ids = [2]
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                text = "".join(
+                    self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+                if len(token_ids) == 1 and text.startswith(" "):
+                    return text[1:]
+                return text
+
+        post = SglangStreamingPostProcessor(
+            tokenizer=_SequenceWhitespaceTokenizer(),
+            tool_call_parser=None,
+            reasoning_parser=_reasoning_parser(),
+            guided_json_is_content=True,
+            stop_strings={" "},
+        )
+        choice = post.process_output({"token_ids": [2, 1], "finish_reason": "stop"})
+        assert choice["delta"].get("content") == "{}"
+        # But an ordinary leading space in the same decoder is
+        # preserved and still stops.
+        post = SglangStreamingPostProcessor(
+            tokenizer=_SequenceWhitespaceTokenizer(),
+            tool_call_parser=None,
+            reasoning_parser=_reasoning_parser(),
+            guided_json_is_content=True,
+            stop_strings={" "},
+        )
+        choice = post.process_output({"token_ids": [3, 2, 1], "finish_reason": "stop"})
+        assert not choice["delta"].get("content")
+
+    def test_shared_range_marker_offsets_do_not_copy_the_range(self):
+        # Twenty cleanup pairs followed by a long run of special
+        # "1" ids inside the string: the pairs defeat the anchors,
+        # so every special shares the range from after the opening
+        # quote to the batch end. Slicing that range out per id
+        # before checking whether it was shared copied most of
+        # the batch once per special, quadratic even with stops
+        # and logprobs disabled. The shared check comes first and
+        # the range is tested in place.
+        class _CleanupRunTokenizer:
+            _pieces = {1: b"  ", 2: b".", 10: b'{"v":"', 11: b'"}', 12: b"1"}
+            _special_ids = {12}
+            all_special_tokens = ["1"]
+            all_special_ids = [12]
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                raw = b"".join(
+                    self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+                text = raw.decode("utf-8")
+                for punct in ".,!?;:":
+                    text = text.replace(" " + punct, punct)
+                return text
+
+        class _CountingStr(str):
+            copied = 0
+
+            def __getitem__(self, key):
+                result = super().__getitem__(key)
+                if isinstance(key, slice):
+                    _CountingStr.copied += len(result)
+                return result
+
+        tokenizer = _CleanupRunTokenizer()
+        post = SglangStreamingPostProcessor(
+            tokenizer=tokenizer,
+            tool_call_parser=None,
+            reasoning_parser=_reasoning_parser(),
+            guided_json_is_content=True,
+        )
+        run_length = 2_000
+        token_ids = [10] + [1, 2] * 20 + [12] * run_length + [11]
+        text = _CountingStr(tokenizer.decode(token_ids, skip_special_tokens=False))
+        _CountingStr.copied = 0
+        offsets = post._framing_marker_offsets(token_ids, text, [], 0, {"1"})
+        assert len(offsets) == run_length
+        # No slice of the shared range: copied characters stay
+        # within a small multiple of the text, not its square.
+        assert _CountingStr.copied <= 4 * len(text), _CountingStr.copied
+        # End to end the run inside the string is data, unchanged.
+        choice = post.process_output({"token_ids": token_ids, "finish_reason": "stop"})
+        assert choice["delta"].get("content") == (
+            '{"v":"' + " ." * 20 + "1" * run_length + '"}'
+        )
