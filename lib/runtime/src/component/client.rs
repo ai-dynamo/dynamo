@@ -98,8 +98,9 @@ enum Inhibition {
     Until(Instant),
     /// The deadline passed: routable until one request claims the probe.
     HalfOpen,
-    /// The probe is in flight: not routable until it succeeds or is released.
-    Probing,
+    /// The probe with this claim id is in flight: not routable until it succeeds or ends,
+    /// or this deadline passes and a silent probe no longer holds the instance back.
+    Probing(u64, Instant),
 }
 
 #[derive(Clone, Debug)]
@@ -151,7 +152,7 @@ impl RoutingInstances {
         routable_ids.retain(|id| {
             !matches!(
                 inhibitions.get(id),
-                Some(Inhibition::Until(_) | Inhibition::Probing)
+                Some(Inhibition::Until(_) | Inhibition::Probing(..))
             )
         });
         if routable_ids.is_empty() {
@@ -159,7 +160,7 @@ impl RoutingInstances {
                 discovered_ids
                     .iter()
                     .copied()
-                    .filter(|id| inhibitions.get(id) == Some(&Inhibition::Probing)),
+                    .filter(|id| matches!(inhibitions.get(id), Some(Inhibition::Probing(..)))),
             );
         }
         routable_ids.sort_unstable();
@@ -167,8 +168,8 @@ impl RoutingInstances {
         let next_inhibition_expiry = inhibitions
             .values()
             .filter_map(|inhibition| match inhibition {
-                Inhibition::Until(deadline) => Some(*deadline),
-                _ => None,
+                Inhibition::Until(deadline) | Inhibition::Probing(_, deadline) => Some(*deadline),
+                Inhibition::HalfOpen => None,
             })
             .min();
         let mut overloaded_ids = monitor_overloaded_ids.clone();
@@ -217,6 +218,14 @@ impl RoutingInstances {
         }
     }
 
+    /// A discovered instance whose probe is in flight; a pinned request may still reach it.
+    pub(crate) fn is_probing(&self, instance_id: u64) -> bool {
+        matches!(
+            self.inhibitions.get(&instance_id),
+            Some(Inhibition::Probing(..))
+        ) && self.discovered_ids.binary_search(&instance_id).is_ok()
+    }
+
     pub(crate) fn is_overloaded(&self, instance_id: u64) -> bool {
         self.overloaded_ids.contains(&instance_id)
     }
@@ -250,16 +259,18 @@ impl RoutingInstances {
         let mut request_overload_deadlines = self.request_overload_deadlines.clone();
         request_overload_deadlines
             .retain(|id, _| !old_discovered_ids.contains(id) || new_discovered_ids.contains(id));
-        // Discovery restores no instance before its own inhibition ends.
+        // Discovery restores no instance before its own inhibition ends, even one that
+        // leaves and registers again; other inhibitions end when the instance leaves.
         let mut inhibitions = self.inhibitions.clone();
-        inhibitions
-            .retain(|id, _| !old_discovered_ids.contains(id) || new_discovered_ids.contains(id));
         let now = Instant::now();
-        for inhibition in inhibitions.values_mut() {
-            if matches!(inhibition, Inhibition::Until(deadline) if *deadline <= now) {
+        inhibitions.retain(|id, inhibition| {
+            if matches!(inhibition,
+                Inhibition::Until(deadline) | Inhibition::Probing(_, deadline) if *deadline <= now)
+            {
                 *inhibition = Inhibition::HalfOpen;
             }
-        }
+            new_discovered_ids.contains(id) || matches!(inhibition, Inhibition::Until(_))
+        });
 
         let availability_initialized = self.availability_initialized || !discovered_ids.is_empty();
         Self::from_parts(
@@ -438,11 +449,11 @@ impl RoutingInstancesState {
         }
         drop(current);
 
-        self.reconcile_expired_request_overloads(now);
+        self.reconcile_expired_routing_deadlines(now);
         self.snapshot.load()
     }
 
-    fn reconcile_expired_request_overloads(&self, now: Instant) {
+    fn reconcile_expired_routing_deadlines(&self, now: Instant) {
         let _guard = self.update_lock.lock().unwrap();
         let current = self.snapshot.load();
         let mut next = RoutingInstances::clone(&current);
@@ -507,7 +518,10 @@ impl RoutingInstancesState {
         // watcher with the same set. A failed probe is not routable but still re-inhibits.
         let current = self.snapshot.load();
         if !current.routable_id_set.contains(&instance_id)
-            && current.inhibitions.get(&instance_id) != Some(&Inhibition::Probing)
+            && !matches!(
+                current.inhibitions.get(&instance_id),
+                Some(Inhibition::Probing(..))
+            )
         {
             return;
         }
@@ -630,12 +644,14 @@ impl ProbeClaim {
 pub(crate) struct InstanceProbe {
     routing_instances: Arc<RoutingInstancesState>,
     instance_id: u64,
+    /// The `Probing` state this probe created; it acts only while that state is current.
+    claimed: Inhibition,
 }
 
 impl InstanceProbe {
     pub(crate) fn succeeded(self) {
         self.routing_instances
-            .transition_inhibition(self.instance_id, Inhibition::Probing, None);
+            .transition_inhibition(self.instance_id, self.claimed, None);
     }
 }
 
@@ -644,7 +660,7 @@ impl Drop for InstanceProbe {
         // A no-op after success or after a failure re-inhibited the instance.
         self.routing_instances.transition_inhibition(
             self.instance_id,
-            Inhibition::Probing,
+            self.claimed,
             Some(Inhibition::HalfOpen),
         );
     }
@@ -992,13 +1008,18 @@ impl Client {
         match snapshot.inhibitions.get(&instance_id) {
             None => return ProbeClaim::NotInhibited,
             Some(Inhibition::HalfOpen) => {}
-            Some(Inhibition::Until(_) | Inhibition::Probing) => return ProbeClaim::Busy,
+            Some(Inhibition::Until(_) | Inhibition::Probing(..)) => return ProbeClaim::Busy,
         }
         drop(snapshot);
+        static NEXT_CLAIM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let claimed = Inhibition::Probing(
+            NEXT_CLAIM.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            Instant::now() + self.reconcile_interval,
+        );
         if !self.routing_instances.transition_inhibition(
             instance_id,
             Inhibition::HalfOpen,
-            Some(Inhibition::Probing),
+            Some(claimed),
         ) {
             return ProbeClaim::Busy;
         }
@@ -1010,6 +1031,7 @@ impl Client {
         ProbeClaim::Claimed(InstanceProbe {
             routing_instances: self.routing_instances.clone(),
             instance_id,
+            claimed,
         })
     }
 
@@ -1919,7 +1941,7 @@ mod tests {
 
         client
             .routing_instances
-            .reconcile_expired_request_overloads(now + Duration::from_millis(1500));
+            .reconcile_expired_routing_deadlines(now + Duration::from_millis(1500));
 
         assert_eq!(
             client.overloaded_instance_ids(),

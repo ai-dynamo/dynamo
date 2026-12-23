@@ -436,7 +436,9 @@ where
         instance_id: u64,
         input: ManyIn<T>,
         mut reservation: Option<OccupancyReservation>,
+        probe: Option<InstanceProbe>,
     ) -> anyhow::Result<ManyOut<U>> {
+        let selected_id = instance_id;
         let route_start = Instant::now();
         let request_id = input.context().id().to_string();
         let route_trace_context = get_route_trace_context(&input);
@@ -483,7 +485,10 @@ where
             .observe(route_start.elapsed().as_secs_f64());
 
         let _nvtx_transport = dynamo_nvtx_request_range!(transport_kind, &request_id);
-        let probe = self.client.begin_probe(instance_id).into_probe();
+        // A transport fallback to another worker does not probe the selected one.
+        let probe = probe
+            .filter(|_| instance_id == selected_id)
+            .or_else(|| self.client.begin_probe(instance_id).into_probe());
         let setup = self
             .addressed
             .generate_bidirectional(instance, address, input);
@@ -567,9 +572,8 @@ where
             load = selected.load,
             "Selected worker"
         );
-        self.bidirectional_dispatch(selected.instance_id, input, selected.reservation)
+        self.bidirectional_dispatch(selected.instance_id, input, selected.reservation, probe)
             .await
-            .map(|stream| track_probe(stream, probe))
     }
 }
 
@@ -585,7 +589,7 @@ mod tests {
     use super::*;
     use crate::{
         DistributedRuntime, Runtime,
-        component::Client,
+        component::{Client, ProbeClaim},
         distributed::DistributedConfig,
         error::{ErrorType, match_error_chain},
         pipeline::{
@@ -887,7 +891,7 @@ mod tests {
         let input: ManyIn<u64> =
             Context::new(RequestStream::new(Box::pin(tokio_stream::iter(vec![1u64]))));
         let session = router
-            .bidirectional_dispatch(stale_id, input, Some(reservation))
+            .bidirectional_dispatch(stale_id, input, Some(reservation), None)
             .await
             .unwrap();
 
@@ -1402,7 +1406,6 @@ mod tests {
     }
 
     impl FlakyPair {
-        /// Inhibit the broken worker, then wait until it is routable again.
         async fn inhibit_and_wait_for_return(&self) -> std::time::Duration {
             let down_at = tokio::time::Instant::now();
             self.client.report_instance_down(BROKEN);
@@ -1478,8 +1481,7 @@ mod tests {
         pair.rt.shutdown();
     }
 
-    /// A failed probe inhibits the worker again for the full duration.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn failed_probe_inhibits_again_for_the_full_duration() {
         let pair = flaky_pair("probe_failure").await;
         pair.inhibit_and_wait_for_return().await;
@@ -1505,7 +1507,6 @@ mod tests {
         pair.rt.shutdown();
     }
 
-    /// Requests dispatched at the same time send at most one probe to the half-open worker.
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
     async fn concurrent_burst_sends_at_most_one_probe() {
         let pair = flaky_pair("half_open_concurrent_burst").await;
@@ -1530,7 +1531,6 @@ mod tests {
         pair.rt.shutdown();
     }
 
-    /// A lone worker keeps taking requests while its probe is in flight.
     #[tokio::test]
     async fn lone_probing_worker_still_takes_requests() {
         let pair = flaky_workers("half_open_lone_worker", &[BROKEN]).await;
@@ -1538,6 +1538,54 @@ mod tests {
         let streams = pair.burst(3).await;
         assert!(streams.iter().all(|stream| stream.is_ok()));
         assert_eq!(pair.dispatch.hits(BROKEN), 3);
+        pair.rt.shutdown();
+    }
+
+    /// A probe from before a re-inhibit must not release the claim of the newer probe.
+    #[tokio::test(start_paused = true)]
+    async fn stale_probe_does_not_release_a_newer_claim() {
+        let pair = flaky_pair("stale_probe_claim").await;
+        pair.inhibit_and_wait_for_return().await;
+        let ProbeClaim::Claimed(first) = pair.client.begin_probe(BROKEN) else {
+            panic!("the half-open worker should be claimable");
+        };
+        assert!(
+            pair.router.ensure_routable(BROKEN).is_ok(),
+            "pinned requests still reach it"
+        );
+
+        pair.inhibit_and_wait_for_return().await;
+        let ProbeClaim::Claimed(second) = pair.client.begin_probe(BROKEN) else {
+            panic!("the half-open worker should be claimable again");
+        };
+        drop(first);
+        assert!(matches!(pair.client.begin_probe(BROKEN), ProbeClaim::Busy));
+        assert!(!pair.client.instance_ids_free().contains(&BROKEN));
+        drop(second);
+        assert!(pair.client.instance_ids_free().contains(&BROKEN));
+        pair.rt.shutdown();
+    }
+
+    /// A probe stream that never yields stops holding the worker back after the inhibit
+    /// duration; the next request probes it, and the old stream's drop changes nothing.
+    #[tokio::test(start_paused = true)]
+    async fn silent_probe_expires_after_the_inhibit_duration() {
+        let pair = flaky_pair("silent_probe_expiry").await;
+        pair.inhibit_and_wait_for_return().await;
+        let silent = pair.burst(2).await;
+        assert_eq!(pair.dispatch.hits(BROKEN), 1);
+        assert!(!pair.client.instance_ids_free().contains(&BROKEN));
+
+        tokio::time::sleep(INHIBIT).await;
+        let _next = pair.burst(2).await;
+        assert_eq!(
+            pair.dispatch.hits(BROKEN),
+            2,
+            "a fresh probe after the deadline"
+        );
+        drop(silent);
+        assert!(matches!(pair.client.begin_probe(BROKEN), ProbeClaim::Busy));
+        assert!(!pair.client.instance_ids_free().contains(&BROKEN));
         pair.rt.shutdown();
     }
 }

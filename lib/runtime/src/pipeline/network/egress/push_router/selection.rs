@@ -68,8 +68,8 @@ where
             })
     }
 
-    /// [`Self::select_by`], claiming the probe of a half-open pick. A busy pick selects once
-    /// more; a second busy pick (the only instance left) is sent without a probe.
+    /// [`Self::select_by`], claiming the probe of a half-open pick. A busy pick selects again,
+    /// up to the candidate count; a pick still busy after that is sent without a probe.
     pub(super) fn select_claiming(
         &self,
         mode: RouterMode,
@@ -77,8 +77,11 @@ where
     ) -> anyhow::Result<(SelectedInstance, Option<InstanceProbe>)> {
         let mut selected = self.select_by(mode, request)?;
         let mut claim = self.client.begin_probe(selected.instance_id);
-        if matches!(claim, ProbeClaim::Busy) {
-            // Advances round-robin twice and drops the first pick's reservation; harmless.
+        for _ in 1..selected.candidate_count {
+            if !matches!(claim, ProbeClaim::Busy) {
+                break;
+            }
+            // Each retry advances round-robin and drops the previous reservation; harmless.
             selected = self.select_by(mode, request)?;
             claim = self.client.begin_probe(selected.instance_id);
         }
@@ -218,11 +221,9 @@ where
 
     /// Reject an exact target that local fault detection has removed from routing.
     pub fn ensure_routable(&self, instance_id: u64) -> anyhow::Result<()> {
-        if self
-            .client
-            .routing_instances()
-            .routable_ids()
-            .contains(&instance_id)
+        let routing_instances = self.client.routing_instances();
+        if routing_instances.routable_ids().contains(&instance_id)
+            || routing_instances.is_probing(instance_id)
         {
             return Ok(());
         }

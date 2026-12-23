@@ -20,9 +20,9 @@ use crate::{
     protocols::maybe_error::MaybeError,
 };
 
-/// Resolve the probe of a half-open worker: its first successful item restores the worker.
-/// An inhibiting error has already inhibited it again. Otherwise dropping the stream
-/// leaves it half-open for the next request to probe.
+/// Resolve the probe of a half-open worker at its first item: a successful item restores
+/// the worker. An error item, EOF or a dropped stream leaves it half-open for the next
+/// request, unless an inhibiting error has already inhibited it again.
 pub(super) fn track_probe<U: Data + MaybeError>(
     stream: ManyOut<U>,
     probe: Option<InstanceProbe>,
@@ -31,16 +31,18 @@ pub(super) fn track_probe<U: Data + MaybeError>(
         return stream;
     };
     let engine_ctx = stream.context();
-    let mut probe = Some(probe);
-    let stream = stream.map(move |res| {
-        if probe.is_some()
-            && res.err().is_none()
-            && let Some(probe) = probe.take()
-        {
-            probe.succeeded();
+    let stream = async_stream::stream! {
+        let mut stream = stream;
+        let mut probe = Some(probe);
+        while let Some(res) = stream.next().await {
+            if let Some(probe) = probe.take()
+                && res.err().is_none()
+            {
+                probe.succeeded();
+            }
+            yield res;
         }
-        res
-    });
+    };
     ResponseStream::new(Box::pin(stream), engine_ctx)
 }
 
