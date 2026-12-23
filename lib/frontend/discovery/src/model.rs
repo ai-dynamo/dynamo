@@ -76,6 +76,11 @@ pub struct ModelReadiness {
     pub namespaces: std::collections::BTreeMap<String, NamespaceReadiness>,
 }
 
+struct NamespaceEvaluation {
+    topology: ReadinessEval,
+    serving_ready: bool,
+}
+
 /// A generate engine and the routing metadata advertised by the same WorkerSet.
 #[derive(Clone)]
 pub struct GenerateEngineSelection {
@@ -172,6 +177,34 @@ pub enum SystemOneSelectionError {
 }
 
 type WorkerSetMap = HashMap<String, Arc<WorkerSet>>;
+
+/// The WorkerSet membership used for engine registration and readiness checks.
+pub struct WorkerSetReadiness<'a> {
+    model: &'a Model,
+    worker_sets: arc_swap::Guard<Arc<WorkerSetMap>>,
+}
+
+impl WorkerSetReadiness<'_> {
+    /// Check engine registration before evaluating worker availability.
+    pub fn has_registered_engine(&self, matches: fn(&WorkerSet) -> bool) -> bool {
+        self.worker_sets.values().any(|ws| matches(ws))
+    }
+
+    /// Whether a live set in a complete topology matches the serving policy.
+    pub fn is_ready(&self, matches: impl Fn(&WorkerSet) -> bool) -> bool {
+        Model::has_ready_worker_set_in(&self.worker_sets, matches, WorkerSet::live_worker_count)
+    }
+
+    /// Describe readiness for the serving policy in this membership snapshot.
+    pub fn describe(
+        &self,
+        matches: impl Fn(&WorkerSet) -> bool,
+        unservable_reason: &str,
+    ) -> ModelReadiness {
+        self.model
+            .readiness_from_snapshot(&self.worker_sets, matches, unservable_reason)
+    }
+}
 
 /// A named model backed by one or more WorkerSets.
 pub struct Model {
@@ -487,11 +520,11 @@ impl Model {
         namespaces
     }
 
-    fn sample_live_workers<'a>(wsets: &[&'a WorkerSet]) -> Vec<(&'a WorkerSet, usize)> {
-        wsets
-            .iter()
-            .map(|&ws| (ws, ws.live_worker_count()))
-            .collect()
+    fn sample_workers<'a>(
+        wsets: &[&'a WorkerSet],
+        count_workers: impl Fn(&WorkerSet) -> usize,
+    ) -> Vec<(&'a WorkerSet, usize)> {
+        wsets.iter().map(|&ws| (ws, count_workers(ws))).collect()
     }
 
     fn evaluate_namespace<'a>(
@@ -515,19 +548,17 @@ impl Model {
         evaluate_readiness(&units)
     }
 
-    fn has_matching_worker(
+    fn evaluate_namespace_readiness(
         workers: &[(&WorkerSet, usize)],
         matches: &impl Fn(&WorkerSet) -> bool,
-    ) -> bool {
-        workers.iter().any(|&(ws, count)| count > 0 && matches(ws))
-    }
-
-    fn namespace_has_ready_worker(
-        workers: &[(&WorkerSet, usize)],
-        matches: &impl Fn(&WorkerSet) -> bool,
-    ) -> bool {
-        Self::evaluate_namespace(workers.iter().copied()).ready
-            && Self::has_matching_worker(workers, matches)
+    ) -> NamespaceEvaluation {
+        let topology = Self::evaluate_namespace(workers.iter().copied());
+        let serving_ready =
+            topology.ready && workers.iter().any(|&(ws, count)| count > 0 && matches(ws));
+        NamespaceEvaluation {
+            topology,
+            serving_ready,
+        }
     }
 
     /// Whether the committed sets in this namespace form a live topology.
@@ -549,7 +580,8 @@ impl Model {
         Self::worker_sets_by_namespace(&worker_sets)
             .into_iter()
             .find(|(_, wsets)| {
-                Self::namespace_has_ready_worker(&Self::sample_live_workers(wsets), &|_| true)
+                let workers = Self::sample_workers(wsets, WorkerSet::live_worker_count);
+                Self::evaluate_namespace_readiness(&workers, &|_| true).serving_ready
             })
             .map(|(ns, _)| ns.to_string())
     }
@@ -557,6 +589,11 @@ impl Model {
     /// Whether any namespace has a complete live topology.
     pub fn has_ready_workers(&self) -> bool {
         self.has_ready_worker_set(|_| true)
+    }
+
+    /// Whether the discovery counts form a complete topology for request selection.
+    pub fn has_request_ready_workers(&self) -> bool {
+        Self::has_ready_worker_set_in(&self.worker_sets.load(), |_| true, WorkerSet::worker_count)
     }
 
     /// Describe topology readiness independently of the inference transport.
@@ -570,19 +607,16 @@ impl Model {
         matches: impl Fn(&WorkerSet) -> bool,
         unservable_reason: &str,
     ) -> ModelReadiness {
-        self.readiness_from_snapshot(&self.worker_sets.load(), matches, unservable_reason)
+        self.worker_set_readiness()
+            .describe(matches, unservable_reason)
     }
 
-    /// Choose the preferred engine on registration, otherwise use the fallback.
-    pub fn readiness_prefer(
-        &self,
-        preferred: fn(&WorkerSet) -> bool,
-        fallback: fn(&WorkerSet) -> bool,
-        unservable_reason: &str,
-    ) -> ModelReadiness {
-        let worker_sets = self.worker_sets.load();
-        let matches = Self::preferred_engine(&worker_sets, preferred, fallback);
-        self.readiness_from_snapshot(&worker_sets, matches, unservable_reason)
+    /// Pin membership across engine registration and readiness checks.
+    pub fn worker_set_readiness(&self) -> WorkerSetReadiness<'_> {
+        WorkerSetReadiness {
+            model: self,
+            worker_sets: self.worker_sets.load(),
+        }
     }
 
     fn readiness_from_snapshot(
@@ -595,10 +629,13 @@ impl Model {
         let mut has_ready_topology = false;
         let mut ready = false;
         for (ns, wsets) in Self::worker_sets_by_namespace(worker_sets) {
-            let workers = Self::sample_live_workers(&wsets);
-            let eval = Self::evaluate_namespace(workers.iter().copied());
+            let workers = Self::sample_workers(&wsets, WorkerSet::live_worker_count);
+            let NamespaceEvaluation {
+                topology: eval,
+                serving_ready,
+            } = Self::evaluate_namespace_readiness(&workers, &matches);
             has_ready_topology |= eval.ready;
-            ready |= eval.ready && Self::has_matching_worker(&workers, &matches);
+            ready |= serving_ready;
 
             let mut worker_types = BTreeMap::<_, WorkerTypeReadiness>::new();
             for (ws, count) in workers {
@@ -684,64 +721,30 @@ impl Model {
 
     /// Whether a live set in a complete topology matches the serving policy.
     pub fn has_ready_worker_set(&self, matches: impl Fn(&WorkerSet) -> bool) -> bool {
-        Self::has_ready_worker_set_in(&self.worker_sets.load(), matches)
-    }
-
-    /// Use the preferred policy if that engine is registered, even if it is unready.
-    pub fn has_ready_worker_set_prefer(
-        &self,
-        preferred: fn(&WorkerSet) -> bool,
-        fallback: fn(&WorkerSet) -> bool,
-    ) -> bool {
-        let worker_sets = self.worker_sets.load();
-        let matches = Self::preferred_engine(&worker_sets, preferred, fallback);
-        Self::has_ready_worker_set_in(&worker_sets, matches)
-    }
-
-    /// Check readiness of a registered engine, distinguishing missing from unready.
-    pub fn has_ready_worker_set_if_registered(
-        &self,
-        matches: fn(&WorkerSet) -> bool,
-    ) -> Option<bool> {
-        let worker_sets = self.worker_sets.load();
-        Self::has_registered_engine(&worker_sets, matches)
-            .then(|| Self::has_ready_worker_set_in(&worker_sets, matches))
-    }
-
-    fn has_registered_engine(worker_sets: &WorkerSetMap, matches: fn(&WorkerSet) -> bool) -> bool {
-        worker_sets.values().any(|ws| matches(ws))
-    }
-
-    fn preferred_engine(
-        worker_sets: &WorkerSetMap,
-        preferred: fn(&WorkerSet) -> bool,
-        fallback: fn(&WorkerSet) -> bool,
-    ) -> fn(&WorkerSet) -> bool {
-        if Self::has_registered_engine(worker_sets, preferred) {
-            preferred
-        } else {
-            fallback
-        }
+        self.worker_set_readiness().is_ready(matches)
     }
 
     fn has_ready_worker_set_in(
         worker_sets: &WorkerSetMap,
         matches: impl Fn(&WorkerSet) -> bool,
+        count_workers: impl Fn(&WorkerSet) -> usize + Copy,
     ) -> bool {
         match worker_sets.len() {
             0 => false,
             1 => worker_sets.values().next().is_some_and(|ws| {
-                Self::namespace_has_ready_worker(&[(ws, ws.live_worker_count())], &matches)
+                Self::evaluate_namespace_readiness(&[(ws, count_workers(ws))], &matches)
+                    .serving_ready
             }),
             _ => Self::worker_sets_by_namespace(worker_sets)
                 .values()
                 .any(|wsets| {
-                    Self::namespace_has_ready_worker(&Self::sample_live_workers(wsets), &matches)
+                    let workers = Self::sample_workers(wsets, count_workers);
+                    Self::evaluate_namespace_readiness(&workers, &matches).serving_ready
                 }),
         }
     }
 
-    /// Whether this model should be visible in /v1/models.
+    /// Whether this model has workers visible in the catalog.
     pub fn is_displayable(&self) -> bool {
         let worker_sets = self.worker_sets.load();
         let any_set_has_engine = worker_sets
@@ -2575,6 +2578,7 @@ mod tests {
         assert_eq!(prefill.worker_count(), 1);
         let unavailable = model.readiness(WorkerSet::has_chat_engine, "no chat engine");
         assert!(!unavailable.ready && !model.has_ready_worker_set(WorkerSet::has_chat_engine));
+        assert!(model.has_request_ready_workers());
         let namespace = &unavailable.namespaces["pd"];
         assert!(!namespace.ready);
         assert_eq!(namespace.worker_types["prefill"].workers, 0);
