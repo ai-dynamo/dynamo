@@ -399,7 +399,7 @@ impl Drop for RoutingLoadContext {
 mod tests {
     use super::*;
     use dynamo_model_card::router_config::LoadThresholdConfig;
-    use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
+    use dynamo_runtime::{DistributedRuntime, Runtime};
 
     fn snapshot(worker_id: u64, active_decode_blocks: u64) -> SchedulerLoadSnapshot {
         SchedulerLoadSnapshot {
@@ -464,7 +464,7 @@ mod tests {
     async fn routed_busy_thresholds_stay_live_and_hand_booked_load_to_the_queue() {
         let runtime = Runtime::from_current().unwrap();
         let distributed =
-            DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+            DistributedRuntime::new(runtime.clone(), crate::test_process_local_config())
                 .await
                 .unwrap();
         let endpoint = distributed
@@ -518,7 +518,7 @@ mod tests {
     async fn encode_context_retains_client_with_sequence_load_monitoring_disabled() {
         let runtime = Runtime::from_current().unwrap();
         let distributed =
-            DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+            DistributedRuntime::new(runtime.clone(), crate::test_process_local_config())
                 .await
                 .unwrap();
         let endpoint = distributed

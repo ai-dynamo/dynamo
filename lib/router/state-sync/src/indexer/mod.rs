@@ -335,7 +335,7 @@ mod tests {
     use dynamo_kv_hashing::routing::compute_seq_hash_for_block;
     use dynamo_kv_indexer::host::KvIndexerInterface;
     use dynamo_router_protocol::worker::WorkerWithDpRank;
-    use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
+    use dynamo_runtime::{DistributedRuntime, Runtime};
 
     /// With `router_predicted_ttl_secs` set, a routing decision must predict
     /// the routed hybrid worker's checkpoint on the index the frontend builds
@@ -344,7 +344,7 @@ mod tests {
     #[tokio::test]
     async fn built_indexer_predicts_the_checkpoint_of_a_routed_hybrid_worker() {
         let runtime = Runtime::from_current().unwrap();
-        let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local())
+        let drt = DistributedRuntime::new(runtime, crate::test_process_local_config())
             .await
             .unwrap();
         for router_event_threads in [1, 2] {

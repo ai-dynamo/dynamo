@@ -404,7 +404,7 @@ mod tests {
     use std::{collections::HashSet, time::Duration};
 
     use dynamo_runtime::{
-        DistributedRuntime, Runtime, discovery::EventTransportKind, distributed::DistributedConfig,
+        DistributedRuntime, Runtime, discovery::EventTransportKind,
         transports::event_plane::EventPublisher,
     };
 
@@ -684,7 +684,7 @@ mod tests {
             async {
                 let runtime = Runtime::from_current().expect("create runtime handle");
                 let distributed =
-                    DistributedRuntime::new(runtime, DistributedConfig::process_local())
+                    DistributedRuntime::new(runtime, crate::test_process_local_config())
                         .await
                         .expect("create distributed runtime");
                 let endpoint = distributed

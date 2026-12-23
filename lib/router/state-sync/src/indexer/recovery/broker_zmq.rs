@@ -627,7 +627,7 @@ mod tests {
     async fn test_metrics() -> Arc<KvZmqIngressMetrics> {
         let drt = DistributedRuntime::new(
             Runtime::from_current().unwrap(),
-            dynamo_runtime::distributed::DistributedConfig::process_local(),
+            crate::test_process_local_config(),
         )
         .await
         .unwrap();

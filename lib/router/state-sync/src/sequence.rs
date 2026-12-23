@@ -1124,11 +1124,9 @@ mod tests {
     #[serial_test::serial]
     async fn worker_completion_ingress_runs_without_router_replica_sync() -> Result<()> {
         let runtime = dynamo_runtime::Runtime::from_current()?;
-        let distributed = dynamo_runtime::DistributedRuntime::new(
-            runtime,
-            dynamo_runtime::distributed::DistributedConfig::process_local(),
-        )
-        .await?;
+        let distributed =
+            dynamo_runtime::DistributedRuntime::new(runtime, crate::test_process_local_config())
+                .await?;
         let endpoint = distributed
             .namespace(format!(
                 "worker-completion-ingress-{}",
@@ -1170,11 +1168,9 @@ mod tests {
     #[serial_test::serial]
     async fn replica_ingress_skips_own_outbound_publisher() -> Result<()> {
         let runtime = dynamo_runtime::Runtime::from_current()?;
-        let distributed = dynamo_runtime::DistributedRuntime::new(
-            runtime,
-            dynamo_runtime::distributed::DistributedConfig::process_local(),
-        )
-        .await?;
+        let distributed =
+            dynamo_runtime::DistributedRuntime::new(runtime, crate::test_process_local_config())
+                .await?;
         let endpoint = distributed
             .namespace(format!("replica-ingress-self-{}", uuid::Uuid::new_v4()))?
             .component("workers")?
@@ -1231,11 +1227,9 @@ mod tests {
     #[serial_test::serial]
     async fn active_sequence_replica_sync_isolated_by_endpoint() -> Result<()> {
         let runtime = dynamo_runtime::Runtime::from_current()?;
-        let distributed = dynamo_runtime::DistributedRuntime::new(
-            runtime,
-            dynamo_runtime::distributed::DistributedConfig::process_local(),
-        )
-        .await?;
+        let distributed =
+            dynamo_runtime::DistributedRuntime::new(runtime, crate::test_process_local_config())
+                .await?;
         let component = distributed
             .namespace(format!(
                 "active-sequence-endpoint-isolation-{}",
@@ -1310,7 +1304,7 @@ mod tests {
                 let runtime = dynamo_runtime::Runtime::from_current()?;
                 let distributed = dynamo_runtime::DistributedRuntime::new(
                     runtime,
-                    dynamo_runtime::distributed::DistributedConfig::process_local(),
+                    crate::test_process_local_config(),
                 )
                 .await?;
                 let endpoint = distributed
@@ -1486,7 +1480,7 @@ mod tests {
                 let runtime = dynamo_runtime::Runtime::from_current()?;
                 let distributed = dynamo_runtime::DistributedRuntime::new(
                     runtime,
-                    dynamo_runtime::distributed::DistributedConfig::process_local(),
+                    crate::test_process_local_config(),
                 )
                 .await?;
                 let endpoint = distributed

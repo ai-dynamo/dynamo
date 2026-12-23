@@ -647,7 +647,7 @@ mod tests {
     use std::time::Duration;
 
     use dynamo_runtime::discovery::{DiscoveryQuery, EventChannelQuery};
-    use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
+    use dynamo_runtime::{DistributedRuntime, Runtime};
     use serde::Serialize;
     use serial_test::serial;
 
@@ -682,7 +682,7 @@ mod tests {
             ],
             async {
                 let runtime = Runtime::from_current().unwrap();
-                let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local())
+                let drt = DistributedRuntime::new(runtime, crate::test_process_local_config())
                     .await
                     .unwrap();
                 let endpoint = drt
@@ -762,7 +762,7 @@ mod tests {
             ],
             async {
                 let runtime = Runtime::from_current().unwrap();
-                let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local())
+                let drt = DistributedRuntime::new(runtime, crate::test_process_local_config())
                     .await
                     .unwrap();
                 let endpoint = drt
