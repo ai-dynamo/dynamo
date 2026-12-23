@@ -1065,3 +1065,115 @@ class TestGuidedJsonFifthReviewRegressions:
             assert tokens == (
                 ["<|message_model|>", '{"text": "'] + ["", "", "", "🙂"] * 8
             ), native_glm_stream
+
+    def test_replacement_token_before_byte_character_drops_its_bytes(self):
+        # A genuine replacement character in one token (or two in
+        # one token) before a byte-fallback character: whole-run
+        # replacement hides it when the next character starts, and
+        # the first byte of the stopped character must not span
+        # empty at the boundary and keep its score. The double
+        # token straddling a stop likewise drops whole.
+        def make_tokenizer(whole_run, strip_space=False):
+            base = (
+                self._whole_run_byte_tokenizer()
+                if whole_run
+                else self._byte_tokenizer()
+            )
+            base._pieces = {
+                **base._pieces,
+                7: "\ufffd".encode(),
+                8: "\ufffd\ufffd".encode(),
+                9: b"\xef\xbf",
+                10: b"\xbd",
+                11: " \U0001f642".encode(),
+                12: b" \xc3",
+                13: b"\xa9",
+            }
+            if strip_space:
+                decode = base.decode
+
+                def stripping_decode(token_ids, skip_special_tokens=True):
+                    text = decode(token_ids, skip_special_tokens)
+                    return text[1:] if text.startswith(" ") else text
+
+                base.decode = stripping_decode
+            return base
+
+        for whole_run in (True, False):
+            post = SglangStreamingPostProcessor(
+                tokenizer=make_tokenizer(whole_run),
+                tool_call_parser=None,
+                reasoning_parser=None,
+                stop_strings={"\U0001f642"},
+            )
+            ids = self._byte_ids("a") + [7] + self._byte_ids("\U0001f642")
+            content, tokens = _stream_content_and_logprob_tokens(post, [ids])
+            assert content == "a\ufffd", whole_run
+            assert len(tokens) == 2, (whole_run, tokens)
+
+            post = SglangStreamingPostProcessor(
+                tokenizer=make_tokenizer(whole_run),
+                tool_call_parser=None,
+                reasoning_parser=None,
+                stop_strings={"\U0001f642"},
+            )
+            content, tokens = _stream_content_and_logprob_tokens(
+                post, [[8] + self._byte_ids("\U0001f642")]
+            )
+            assert content == "\ufffd\ufffd", whole_run
+            assert len(tokens) == 1, (whole_run, tokens)
+
+            post = SglangStreamingPostProcessor(
+                tokenizer=make_tokenizer(whole_run),
+                tool_call_parser=None,
+                reasoning_parser=None,
+                stop_strings={"\ufffdX"},
+            )
+            content, tokens = _stream_content_and_logprob_tokens(
+                post, [[7, 8] + self._byte_ids("X")]
+            )
+            assert content == "\ufffd\ufffd", whole_run
+            assert len(tokens) == 1, (whole_run, tokens)
+
+        # A long run of single-token replacement characters before
+        # a stopped byte character keeps exactly the run's scores.
+        post = SglangStreamingPostProcessor(
+            tokenizer=make_tokenizer(True),
+            tool_call_parser=None,
+            reasoning_parser=None,
+            stop_strings={"\U0001f642"},
+        )
+        content, tokens = _stream_content_and_logprob_tokens(
+            post, [[7] * 12 + self._byte_ids("\U0001f642")]
+        )
+        assert content == "\ufffd" * 12
+        assert len(tokens) == 12, tokens
+
+        # A replacement character split across ordinary tokens
+        # after a double token: its first half spells two
+        # replacement characters standalone, yet both halves form
+        # the stopped character and drop.
+        post = SglangStreamingPostProcessor(
+            tokenizer=make_tokenizer(False),
+            tool_call_parser=None,
+            reasoning_parser=None,
+            stop_strings={"\ufffdX"},
+        )
+        content, tokens = _stream_content_and_logprob_tokens(
+            post, [[8, 9, 10] + self._byte_ids("X")]
+        )
+        assert content == "\ufffd\ufffd"
+        assert len(tokens) == 1, tokens
+
+        # A space-plus-half-character token after a stripped-space
+        # emoji token carries the visible space and forms the
+        # stopped character, so it drops with the stop.
+        post = SglangStreamingPostProcessor(
+            tokenizer=make_tokenizer(True, strip_space=True),
+            tool_call_parser=None,
+            reasoning_parser=None,
+            stop_strings={"\u00e9"},
+        )
+        content, tokens = _stream_content_and_logprob_tokens(post, [[11, 12, 13]])
+        assert content == "\U0001f642 "
+        assert tokens == ["\U0001f642"]

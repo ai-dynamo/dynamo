@@ -2001,6 +2001,7 @@ class SglangStreamingPostProcessor:
         context_ids: list[int],
         cache: dict[Any, Any] | None = None,
         context_free_fallback: bool = False,
+        pieces: list[str] | None = None,
     ) -> tuple[list[int], str] | None:
         """Cumulative decoded lengths for a mismatched cluster, or ``None``.
 
@@ -2106,9 +2107,16 @@ class SglangStreamingPostProcessor:
 
         def intermediate_ok(index: int, base: int, end: int) -> bool:
             """Whether prefix *index* is still inside ``(base, end]``."""
-            if common[index] < base:
-                # Already behind the last completed boundary: that
+            if common[index] < base and not (
+                core_lengths[index] < lengths[index]
+                and lengths[index] - core_lengths[index] <= 3
+                and core_lengths[index] < end
+            ):
+                # Already behind the last completed boundary with
+                # no incomplete byte tail to explain it: that
                 # boundary was not completed, or text was deleted.
+                # A replacement tail may sit behind the boundary
+                # (whole-run decoding hid the completed text).
                 return False
             if lengths[index] == base:
                 return True
@@ -2129,6 +2137,16 @@ class SglangStreamingPostProcessor:
                 # ``a�`` after ASCII), not ``🙂�``. An incomplete
                 # UTF-8 tail is at most three bytes, which bounds
                 # how much text that replacement can hide.
+                return True
+            if (
+                common[index] >= end
+                and lengths[index] - end <= 3
+                and not prefixes[index][end:].strip("\ufffd")
+            ):
+                # Completed text plus a replacement overshoot: a
+                # split replacement character spells two of them
+                # standalone, so its prefix passes the boundary it
+                # completes with the next token.
                 return True
             # Text merging into the completed prefix: it diverges
             # from delta before *end* (a base character awaiting a
@@ -2153,7 +2171,28 @@ class SglangStreamingPostProcessor:
             """
             ends: list[int] = []
             for index in range(start, stop):
-                if end == base:
+                if (
+                    index == stop - 1
+                    and common[index] == lengths[index]
+                    and lengths[index] >= end
+                ):
+                    # The group's last token decoded verbatim to
+                    # this point: a token spelling two genuine
+                    # replacement characters ends after both, not
+                    # after the first character it is forming.
+                    token_end = lengths[index]
+                elif (
+                    common[index] == lengths[index]
+                    and lengths[index] > base
+                    and pieces is not None
+                    and pieces[cluster_start + index] == delta[base : lengths[index]]
+                ):
+                    # The token spells exactly the completed text
+                    # since the boundary (two genuine replacement
+                    # characters in one token), even though later
+                    # tokens in the group form the next character.
+                    token_end = lengths[index]
+                elif end == base:
                     token_end = base
                 elif lengths[index] == 0:
                     # The prefix decode added nothing over the
@@ -2167,13 +2206,41 @@ class SglangStreamingPostProcessor:
                 elif (
                     core_lengths[index] < lengths[index]
                     and core_lengths[index] < end
-                    and common[index] >= core_lengths[index]
+                    and (
+                        common[index] >= core_lengths[index]
+                        or (
+                            core_lengths[index]
+                            and delta.find(prefixes[index][: core_lengths[index]], base)
+                            >= 0
+                        )
+                    )
                 ):
                     # The character being formed ends one past the
                     # completed core, or at the group's first
                     # character when whole-run replacement hid the
                     # completed text before it (core behind base).
-                    token_end = min(end, max(core_lengths[index] + 1, base + 1))
+                    # A displaced core (``foo`` after hidden ``��``)
+                    # sits later in delta than its prefix length.
+                    core = prefixes[index][: core_lengths[index]]
+                    offset = delta.find(core, base) if core else -1
+                    if offset >= 0 and common[index] < core_lengths[index]:
+                        token_end = offset + core_lengths[index] + 1
+                    elif (
+                        not core
+                        and not common[index]
+                        and base < end
+                        and delta[base] != "\ufffd"
+                        and index < stop - 1
+                    ):
+                        # The prefix is only a replacement tail, yet
+                        # the group's first character is real text
+                        # a later token cannot spell (a stripped
+                        # space before a split character): this
+                        # token carries that character and forms
+                        # the next one.
+                        token_end = end
+                    else:
+                        token_end = min(end, max(core_lengths[index] + 1, base + 1))
                 else:
                     matched = min(common[index], end)
                     if matched >= end:
@@ -2184,6 +2251,20 @@ class SglangStreamingPostProcessor:
                         token_end = base + 1
                     else:
                         token_end = matched + 1
+                if (
+                    index == stop - 1
+                    and index > start
+                    and lengths[index] == lengths[index - 1] == end
+                    and core_lengths[index] < lengths[index]
+                    and pieces is not None
+                    and "\ufffd" in pieces[cluster_start + index]
+                ):
+                    # No text growth over the previous token and a
+                    # byte spelling: this token is forming the next
+                    # character, which whole-run replacement hid
+                    # behind the completed one, so it ends after
+                    # that character, not at this boundary.
+                    token_end = max(token_end, end + 1)
                 ends.append(max(token_end, ends[-1] if ends else base))
             return tuple(ends)
 
@@ -2203,6 +2284,47 @@ class SglangStreamingPostProcessor:
                     continue
                 stop, end = states[next_index]
                 if stop <= start or end < base:
+                    continue
+                if pieces is not None and any(
+                    common[index] == lengths[index] >= end
+                    and (
+                        lengths[index] > end or 0 < lengths[index + 1] < lengths[index]
+                    )
+                    and any(
+                        "\ufffd" in piece
+                        for piece in pieces[
+                            cluster_start + index + 1 : cluster_start + stop
+                        ]
+                    )
+                    for index in range(start, stop - 1)
+                ):
+                    # A token already decoded verbatim to the
+                    # group's end, so byte tokens after it are
+                    # forming the next character (whole-run
+                    # replacement hid it behind the completed
+                    # text); segment at the verbatim token instead
+                    # of spanning those bytes at this boundary.
+                    continue
+                if (
+                    end == base
+                    and pieces is not None
+                    and lengths[stop - 1] == base
+                    and (
+                        stop == start + 1 or lengths[stop - 1] >= lengths[stop - 2] > 0
+                    )
+                    and all(
+                        "\ufffd" in piece
+                        for piece in pieces[
+                            cluster_start + start : cluster_start + stop
+                        ]
+                    )
+                ):
+                    # A single byte token whose prefix decode sits
+                    # on the last boundary is forming the next
+                    # character (whole-run replacement hid it), not
+                    # completing the previous one; segmenting here
+                    # spans it empty at the boundary and keeps its
+                    # score when a stop suppresses that character.
                     continue
                 if end == base and stop != start + 1:
                     # A longer group returning to the same boundary
@@ -2316,6 +2438,7 @@ class SglangStreamingPostProcessor:
                             context_ids,
                             cache,
                             byte_cluster,
+                            pieces,
                         )
                         if cluster_decode is not None:
                             cumulative, cluster_delta = cluster_decode
@@ -2358,7 +2481,17 @@ class SglangStreamingPostProcessor:
                         previous
                         and len(previous) >= len(delta)
                         and (len(previous) > len(delta) or len(delta) == 1)
+                        and cluster_end - index <= 4 * len(delta)
+                        and not any(
+                            len(piece) > 1 and piece == previous
+                            for piece in pieces[index:cluster_end]
+                        )
                     ):
+                        # The token-count bound and the verbatim-piece
+                        # check reject a whole-run decoder replacing
+                        # already-completed replacement characters
+                        # when the next character starts: that shrink
+                        # is not a genuine character completing.
                         cluster_decode = self._cluster_cumulative(
                             token_ids,
                             index,
@@ -2366,6 +2499,7 @@ class SglangStreamingPostProcessor:
                             context_ids,
                             cache,
                             byte_cluster,
+                            pieces,
                         )
                         if cluster_decode is not None:
                             cumulative, cluster_delta = cluster_decode
@@ -2384,7 +2518,14 @@ class SglangStreamingPostProcessor:
                     # text before the run (often empty); that still
                     # prefixes the remaining text.
                     core = delta.rstrip("\ufffd")
-                    if len(delta) - len(core) > 3 or not remaining.startswith(core):
+                    if len(delta) - len(core) > 3 or not (
+                        remaining.startswith(core)
+                        or remaining.lstrip("\ufffd").startswith(core)
+                    ):
+                        # The lstrip reading is whole-run replacement
+                        # hiding completed replacement characters
+                        # before the core (``��foo`` + one byte
+                        # decodes ``foo�``).
                         completed_scan = False
                 # An empty delta is still forming; keep scanning.
             if cluster_end == len(token_ids):
@@ -2418,7 +2559,13 @@ class SglangStreamingPostProcessor:
             if joint_fallback is None:
                 joint_fallback = (cluster_end, candidates[0])
             cluster_decode = self._cluster_cumulative(
-                token_ids, index, cluster_end, context_ids, cache, byte_cluster
+                token_ids,
+                index,
+                cluster_end,
+                context_ids,
+                cache,
+                byte_cluster,
+                pieces,
             )
             if cluster_decode is None:
                 continue
@@ -2522,7 +2669,13 @@ class SglangStreamingPostProcessor:
                     if not previous or len(previous) < len(delta):
                         continue
                 cluster_decode = self._cluster_cumulative(
-                    token_ids, index, cluster_end, context_ids, cache, byte_cluster
+                    token_ids,
+                    index,
+                    cluster_end,
+                    context_ids,
+                    cache,
+                    byte_cluster,
+                    pieces,
                 )
                 if cluster_decode is None:
                     continue
@@ -2825,6 +2978,7 @@ class SglangStreamingPostProcessor:
                     context_ids,
                     cache,
                     byte_cluster,
+                    pieces,
                 )
                 if cluster_decode is None:
                     continue
