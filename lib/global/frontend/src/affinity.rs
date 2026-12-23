@@ -193,7 +193,6 @@ impl AffinityArgs {
                 Arc::new(RedisAffinityStore::new(url, config.timeout)?)
             }
         };
-        // Remote stores share the same read-through cache and conflict handling.
         let store = if self.store != Store::Memory && self.cache_ttl_ms > 0 {
             let cache = Arc::new(CachedAffinityStore::with_stats(
                 store,

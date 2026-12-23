@@ -7,10 +7,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use dynamo_global_common::PoolId;
+use dynamo_global_redis::Connection;
 use dynamo_global_router::affinity::{
     AffinityBinding, AffinityError, AffinityKey, AffinityStore, Expected, WriteOutcome,
 };
-use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use redis::{Client, RedisError, Script};
 use serde::{Deserialize, Serialize};
 
@@ -36,7 +36,7 @@ return 1
 
 /// Affinity operations against one Redis primary endpoint.
 pub struct RedisAffinityStore {
-    connection: ConnectionManager,
+    connection: Connection,
     compare_exchange: Script,
 }
 
@@ -52,16 +52,8 @@ impl RedisAffinityStore {
             let _ = rustls::crypto::ring::default_provider().install_default();
         }
         let client = Client::open(url).map_err(|_| invalid_url())?;
-        let connection = client
-            .get_connection_manager_lazy(
-                ConnectionManagerConfig::new()
-                    .set_connection_timeout(Some(timeout))
-                    .set_response_timeout(Some(timeout))
-                    .set_number_of_retries(0),
-            )
-            .map_err(backend)?;
         Ok(Self {
-            connection,
+            connection: Connection::new(client, timeout),
             compare_exchange: Script::new(COMPARE_EXCHANGE),
         })
     }
@@ -125,11 +117,13 @@ impl AffinityStore for RedisAffinityStore {
         &self,
         affinity_key: &AffinityKey,
     ) -> Result<Option<AffinityBinding>, AffinityError> {
-        let payload: Option<Vec<u8>> = redis::cmd("GET")
+        let (generation, mut connection) = self.connection.get().await.map_err(backend)?;
+        let result = redis::cmd("GET")
             .arg(key(affinity_key))
-            .query_async(&mut self.connection.clone())
-            .await
-            .map_err(|error| {
+            .query_async(&mut connection)
+            .await;
+        let payload: Option<Vec<u8>> =
+            self.connection.check(generation, result).map_err(|error| {
                 if error.code() == Some("WRONGTYPE") {
                     AffinityError::InvalidRecord("unexpected Redis key type".into())
                 } else {
@@ -158,16 +152,17 @@ impl AffinityStore for RedisAffinityStore {
             expires_at: binding.expires_at,
         })
         .map_err(|_| AffinityError::InvalidRecord("cannot encode Redis affinity binding".into()))?;
-        let applied: bool = self
+        let (generation, mut connection) = self.connection.get().await.map_err(backend)?;
+        let result = self
             .compare_exchange
             .key(key(affinity_key))
             .arg(condition)
             .arg(revision)
             .arg(payload)
             .arg(binding.expires_at.saturating_add(RETENTION_SECS))
-            .invoke_async(&mut self.connection.clone())
-            .await
-            .map_err(backend)?;
+            .invoke_async(&mut connection)
+            .await;
+        let applied: bool = self.connection.check(generation, result).map_err(backend)?;
         Ok(if applied {
             WriteOutcome::Applied
         } else {
@@ -178,9 +173,48 @@ impl AffinityStore for RedisAffinityStore {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    use dynamo_global_redis::testing::{Plan, StandIn};
+
     use super::*;
+
+    #[tokio::test]
+    async fn recovers_after_a_rejected_setup_and_keeps_the_connection_on_command_errors() {
+        let server = StandIn::start(Plan {
+            refuse_auth: 1,
+            refuse_select: 2,
+            ..Plan::default()
+        })
+        .await;
+        let store = RedisAffinityStore::new(&server.url, Duration::from_secs(2)).unwrap();
+        let affinity_key = AffinityKey {
+            scope: "scope".into(),
+            tenant: "tenant".into(),
+            policy: "headroom-v1".into(),
+            model: "model".into(),
+            session: "session".into(),
+        };
+        let read = || async { store.read(&affinity_key).await.map_err(|e| e.to_string()) };
+
+        // One store recovers from a refused AUTH, then from a refused SELECT.
+        let refused = read().await.unwrap_err();
+        assert!(refused.contains("WRONGPASS"), "{refused}");
+        let refused = read().await.unwrap_err();
+        assert!(refused.contains("refused to switch database"), "{refused}");
+        assert_eq!(read().await, Ok(None));
+        assert_eq!(server.accepted(), 3);
+
+        // A command error keeps the connection.
+        server.fail_next.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            store.read(&affinity_key).await,
+            Err(AffinityError::InvalidRecord(_))
+        ));
+        assert_eq!(read().await, Ok(None));
+        assert_eq!(server.accepted(), 3);
+    }
 
     #[tokio::test]
     #[ignore = "requires a local Redis server (GLOBAL_ROUTER_TEST_REDIS_URL)"]
@@ -247,7 +281,7 @@ mod tests {
         );
 
         let redis_key = key(&affinity_key);
-        let mut connection = second.connection.clone();
+        let (_, mut connection) = second.connection.get().await.unwrap();
         let ttl: u64 = redis::cmd("TTL")
             .arg(&redis_key)
             .query_async(&mut connection)

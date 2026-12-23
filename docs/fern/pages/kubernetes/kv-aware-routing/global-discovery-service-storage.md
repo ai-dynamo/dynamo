@@ -17,7 +17,7 @@ verify the service. For every flag and endpoint, see
 
 | | `memory` (default) | `dynamodb` | `redis` |
 | --- | --- | --- | --- |
-| Replicas | One. Each replica keeps only the registrations it receives. | Any number use the same table. | Any number use the same Redis database and namespace. |
+| Replicas | One. Each replica keeps only the registrations it receives. | Any number. Every replica uses the same table. | Any number. Every replica uses the same Redis database and namespace. |
 | Discovery service restart | State is lost. | State survives. | Live leases remain in Redis. |
 | `complete` in `GET /pools` | `false` for one lease after start. | `false` for one lease after start. | `false` for one lease after start. |
 | Regions | One. | One, or several through a DynamoDB Global Table. | Service replicas connect to one Redis primary endpoint. |
@@ -44,7 +44,9 @@ For router self-registration, add `--router-discovery=registrations` in registra
 Check `GET /healthz` for HTTP 200 and `GET /pools` for the expected live pools after Pool Relays
 renew their leases. With router self-registration, check `GET /routers` for the expected replicas.
 
-## Create the table
+The rest of this page applies to the DynamoDB store only.
+
+## Create the DynamoDB table
 
 The table has a string partition key `pk` and a string sort key `sk`, on-demand billing, and a TTL
 attribute named `expires_at`. Create it once per account and region:

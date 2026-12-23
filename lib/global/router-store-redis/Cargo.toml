@@ -15,11 +15,13 @@ async-trait = { workspace = true }
 blake3 = { workspace = true }
 dynamo-global-common = { workspace = true }
 dynamo-global-router = { workspace = true }
+dynamo-global-redis = { workspace = true }
 redis = { workspace = true }
 rustls = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+dynamo-global-redis = { workspace = true, features = ["testing"] }
 tokio = { workspace = true }
 uuid = { workspace = true }
