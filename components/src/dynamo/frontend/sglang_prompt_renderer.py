@@ -602,7 +602,12 @@ def _render_deepseek_prompt(
             "Install an SGLang build that includes the DeepSeek-V4 integration."
         ) from exc
 
-    encoding_messages = copy.deepcopy(messages)
+    try:
+        encoding_messages = copy.deepcopy(messages)
+    except RecursionError as exc:
+        raise PreprocessError(
+            "message history exceeds the nesting limit for DeepSeek preprocessing"
+        ) from exc
     for msg in encoding_messages:
         content = msg.get("content")
         if content is None:

@@ -3948,6 +3948,36 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
         with pytest.raises(PreprocessError, match="nesting limit"):
             _normalize_assistant_tool_call_arguments(messages)
 
+    def test_deepseek_v4_encoding_rejects_overdeep_decoded_history(self, monkeypatch):
+        monkeypatch.setattr(sglang_prompt_renderer_module, "recipe_renderer", None)
+        fake_encoder = types.ModuleType("sglang.srt.entrypoints.openai.encoding_dsv4")
+        fake_encoder.encode_messages = lambda *args, **kwargs: ([1], {})
+        monkeypatch.setitem(
+            sys.modules, "sglang.srt.entrypoints.openai.encoding_dsv4", fake_encoder
+        )
+
+        messages = [
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "function": {
+                            "name": "f",
+                            "arguments": "[" * 700 + "1" + "]" * 700,
+                        }
+                    }
+                ],
+            }
+        ]
+        _normalize_assistant_tool_call_arguments(messages)
+        with pytest.raises(PreprocessError, match="nesting limit"):
+            sglang_prompt_renderer_module._render_deepseek_prompt(
+                {"model": "test-model"},
+                messages=messages,
+                tokenizer=None,
+                template_tools=None,
+            )
+
     def test_tool_choice_none_strips_tools_from_template(self, tokenizer):
         """When exclude flag is on and tool_choice=none, tools are excluded from template."""
         tool_request = {
