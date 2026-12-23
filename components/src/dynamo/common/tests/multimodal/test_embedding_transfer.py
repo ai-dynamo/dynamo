@@ -88,6 +88,7 @@ async def correctness(sender, receiver, tensors=None):
     requests = await asyncio.gather(*sender_tasks)
     for idx, request in enumerate(requests):
         tensor_id, received_tensor = await receiver.receive_embeddings(request[0])
+        assert received_tensor.dtype == tensors[idx].dtype
         assert torch.equal(received_tensor, tensors[idx])
         receiver.release_tensor(tensor_id)
         await request[1]
