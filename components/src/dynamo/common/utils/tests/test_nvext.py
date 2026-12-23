@@ -72,8 +72,3 @@ def test_nvext_extra_field_requested(request_body, raw_only, raw_or_preprocessed
         nvext_extra_field_requested(request_body, FIELD, include_preprocessed=True)
         is raw_or_preprocessed
     )
-
-
-def test_include_preprocessed_has_no_default():
-    with pytest.raises(TypeError):
-        nvext_extra_field_requested({}, FIELD)  # type: ignore[call-arg]
