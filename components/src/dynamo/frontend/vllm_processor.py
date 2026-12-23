@@ -1841,7 +1841,7 @@ class EngineFactory:
             runtime_config
         )
 
-        block_size = self.config.kv_cache_block_size or 16
+        block_size = self.config.kv_cache_block_size or 64
 
         gen = VllmProcessor(
             tokenizer,

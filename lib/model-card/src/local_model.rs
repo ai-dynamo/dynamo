@@ -32,8 +32,11 @@ use runtime_config::{ModelRuntimeConfig, TokenizerBackend};
 /// is invisible, for example in a text chat.
 const DEFAULT_NAME: &str = "dynamo";
 
-/// Engines don't usually provide a default, so we do.
-const DEFAULT_KV_CACHE_BLOCK_SIZE: u32 = 16;
+/// Fallback when a caller omits `--kv-cache-block-size` / `kv_cache_block_size`.
+/// Matches vLLM's default since 0.34.0 (and Dynamo's mocker normalization).
+/// Discovered workers still win via their MDC; keep this aligned so frontend
+/// fallbacks and `register_model` without an explicit size hash correctly.
+const DEFAULT_KV_CACHE_BLOCK_SIZE: u32 = 64;
 
 /// We can't have it default to 0, so pick something
 /// 'pub' because the bindings use it for consistency.

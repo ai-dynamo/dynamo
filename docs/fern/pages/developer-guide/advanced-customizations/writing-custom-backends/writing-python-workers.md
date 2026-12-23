@@ -78,7 +78,7 @@ The `model_type` can be:
 `register_model` can also take the following kwargs:
 - `model_name`: The name to call the model. Your incoming HTTP requests model name must match this. Defaults to the hugging face repo name or the folder name.
 - `context_length`: Max model length in tokens. Defaults to the model's set max. Only set this if you need to reduce KV cache allocation to fit into VRAM.
-- `kv_cache_block_size`: Size of a KV block for the engine, in tokens. Defaults to 16.
+- `kv_cache_block_size`: Size of a KV block for the engine, in tokens. Defaults to 64 (aligned with vLLM since 0.34.0).
 - `runtime_config`: Optional engine capabilities and runtime limits published to the frontend.
 - `user_data`: Optional dictionary containing custom metadata for worker behavior (e.g., LoRA configuration). Defaults to None.
 

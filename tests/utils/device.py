@@ -29,8 +29,11 @@ def detect_target_device() -> str:
 
 
 def get_default_vllm_block_size() -> int:
-    """Return a runtime-compatible default vLLM block size for tests."""
-    return 64 if detect_target_device() == "xpu" else 16
+    """Return a runtime-compatible default vLLM block size for tests.
+
+    vLLM has defaulted to 64 since 0.34.0 (CUDA, XPU, and CPU).
+    """
+    return 64
 
 
 def build_nixl_kv_transfer_config(role: str) -> dict[str, Any]:
