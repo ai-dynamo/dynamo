@@ -122,7 +122,7 @@ fn readiness_requires_public_generate_only_for_a_matching_format() {
                 };
                 workers.set_generate_engine(engine);
                 workers.set_systemone_preprocessor(preprocessor);
-                assert!(workers.has_ready_decision_engine());
+                assert!(workers.has_decision_engine() && workers.live_worker_count() > 0);
                 assert!(
                     state
                         .manager()

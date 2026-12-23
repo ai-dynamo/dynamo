@@ -669,10 +669,6 @@ impl WorkerSet {
         self.decision_profile.as_ref()
     }
 
-    pub fn has_ready_decision_engine(&self) -> bool {
-        self.has_decision_engine() && self.live_worker_count() > 0
-    }
-
     pub fn has_decision_engine(&self) -> bool {
         match self.decision_profile() {
             Some((DecisionExecution::WorkerCanonicalV1, _)) => self.has_canonical_decision_engine(),

@@ -108,7 +108,8 @@ pub struct CommittedCatalog {
 }
 
 impl CommittedCatalog {
-    pub(crate) fn canonical_name<'a>(&'a self, name: &'a str) -> &'a str {
+    /// Return the primary name for an alias in this catalog generation.
+    pub fn canonical_name<'a>(&'a self, name: &'a str) -> &'a str {
         self.aliases.get(name).map_or(name, String::as_str)
     }
 
@@ -139,7 +140,20 @@ impl CommittedCatalog {
         self.models.get(name).map(Arc::as_ref)
     }
 
+    /// Every registered request name and its exact model, including aliases.
+    pub fn request_models(&self) -> impl Iterator<Item = (&str, &Model)> {
+        self.models
+            .iter()
+            .map(|(name, model)| (name.as_str(), model.as_ref()))
+    }
+
+    /// Deployment cards in the same catalog generation as the model entries.
+    pub fn model_cards(&self) -> impl Iterator<Item = &ModelDeploymentCard> {
+        self.cards.values().map(Arc::as_ref)
+    }
+
     /// Whether any model in this catalog generation matches the predicate.
+    /// Aliases may route to a different subset of worker sets than the primary.
     pub fn has_model_matching(&self, matches: impl Fn(&Model) -> bool) -> bool {
         self.models.values().any(|model| matches(model))
     }
@@ -364,7 +378,8 @@ impl ModelManager {
         self.catalog.load_full()
     }
 
-    /// Committed primary models with their aliases, sorted by name.
+    /// Committed primary models with their aliases and transport-independent worker topology,
+    /// sorted by name.
     pub fn committed_model_views(&self) -> Vec<ModelLoadView> {
         let catalog = self.catalog.load();
         let mut aliases_by_primary = HashMap::<&str, Vec<String>>::new();
@@ -1037,10 +1052,9 @@ impl ModelManager {
             .is_some_and(|m| m.is_ready_to_serve())
     }
 
-    /// Snapshot the serving readiness of every registered primary model name.
+    /// Snapshot transport-independent serving readiness for every registered primary model.
     ///
-    /// Each value is derived from [`Model::is_ready_to_serve`], the same
-    /// selection gate used by request routing and KServe model readiness.
+    /// Each value reflects catalog topology and the attached engines.
     /// Results are sorted by model name so scrape output is deterministic.
     ///
     /// An alias is registered in `models` under its own name so that routing can

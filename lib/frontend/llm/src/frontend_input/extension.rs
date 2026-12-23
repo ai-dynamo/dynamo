@@ -49,10 +49,13 @@ impl FrontendExtensionContext {
         self.cancel_token.is_cancelled()
     }
 
+    /// Whether any catalog model has a live engine in a complete topology.
+    /// This is transport-independent readiness.
     pub fn has_any_ready_model(&self) -> bool {
         self.catalog.has_any_ready_model()
     }
 
+    /// Transport-independent readiness of a named catalog model.
     pub fn is_model_ready_to_serve(&self, model: &str) -> bool {
         self.catalog.is_model_ready_to_serve(model)
     }

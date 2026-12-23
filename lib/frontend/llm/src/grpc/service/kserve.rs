@@ -436,6 +436,7 @@ impl KserveServiceConfigBuilder {
             .enable_embeddings_endpoints(false)
             .enable_responses_endpoints(false)
             .enable_anthropic_endpoints(false)
+            .kserve_model_readiness(config.request_template.clone())
             .build()?;
 
         // Share the HTTP service's model manager, metrics, and lifecycle observer with gRPC state
@@ -514,38 +515,55 @@ fn apply_request_template(
     }
 }
 
-fn is_named_kserve_model_ready(model: &Model) -> bool {
-    // A named request selects tensor by registration before checking worker readiness.
-    if model.has_tensor_engine() {
-        model.has_ready_worker_set(WorkerSet::has_tensor_engine)
-    } else {
-        model.has_ready_worker_set(WorkerSet::has_completions_engine)
+pub(crate) fn is_named_kserve_model_ready(model: &Model) -> bool {
+    model.has_ready_worker_set_prefer(
+        WorkerSet::has_tensor_engine,
+        WorkerSet::has_completions_engine,
+    )
+}
+
+/// Return the actual model reached by this request name if its dispatch path is ready.
+pub(crate) fn kserve_ready_model_name<'a>(
+    catalog: &CommittedCatalog,
+    name: &'a str,
+    template: Option<&'a RequestTemplate>,
+) -> Option<&'a str> {
+    let model = catalog.get_model_exact(name);
+    if !name.is_empty() {
+        return model
+            .is_some_and(is_named_kserve_model_ready)
+            .then_some(name);
     }
+    // A tensor registration for the empty name takes precedence over the template,
+    // even when its tensor workers are unavailable.
+    if let Some(ready) = model
+        .and_then(|model| model.has_ready_worker_set_if_registered(WorkerSet::has_tensor_engine))
+    {
+        return ready.then_some(name);
+    }
+    let target = resolve_request_model(name, template);
+    catalog
+        .get_model_exact(target)
+        .is_some_and(|model| model.has_ready_worker_set(WorkerSet::has_completions_engine))
+        .then_some(target)
+}
+
+pub(crate) fn is_kserve_model_ready(
+    catalog: &CommittedCatalog,
+    name: &str,
+    template: Option<&RequestTemplate>,
+) -> bool {
+    kserve_ready_model_name(catalog, name, template).is_some()
 }
 
 pub(crate) fn has_kserve_ready_model(
     catalog: &CommittedCatalog,
     template: Option<&RequestTemplate>,
 ) -> bool {
-    if catalog.has_model_matching(is_named_kserve_model_ready) {
-        return true;
-    }
-
-    let Some(template) = template else {
-        return false;
-    };
-    // Empty-name requests check tensor registration before applying the template.
-    // The resolved name then goes straight to completions.
-    if catalog
-        .get_model_exact("")
-        .is_some_and(|model| model.has_tensor_engine())
-    {
-        return false;
-    }
-
     catalog
-        .get_model_exact(resolve_request_model("", Some(template)))
-        .is_some_and(|model| model.has_ready_worker_set(WorkerSet::has_completions_engine))
+        .request_models()
+        .any(|(name, model)| !name.is_empty() && is_named_kserve_model_ready(model))
+        || is_kserve_model_ready(catalog, "", template)
 }
 
 /// A `ModelInferRequest` resolved to the concrete inference flavor it targets.
@@ -1147,12 +1165,11 @@ impl GrpcInferenceService for KserveTransport {
         // A draining frontend admits no inference, so no model on it is ready.
         Ok(Response::new(inference::ModelReadyResponse {
             ready: self.lifecycle.is_ready()
-                && self
-                    .state
-                    .manager()
-                    .catalog_snapshot()
-                    .get_model_exact(request_model_name)
-                    .is_some_and(is_named_kserve_model_ready),
+                && is_kserve_model_ready(
+                    &self.state.manager().catalog_snapshot(),
+                    request_model_name,
+                    self.request_template.as_ref(),
+                ),
         }))
     }
 }
@@ -1242,10 +1259,7 @@ mod readiness_gate_tests {
         let mut card = ModelDeploymentCard::default();
         card.worker_type = Some(worker_type);
         card.needs = needs;
-        // Watch receiver keeps its last value after the sender drops → count 1.
-        let (_tx, rx) = tokio::sync::watch::channel(vec![1u64]);
         let mut ws = WorkerSet::new(namespace.to_string(), mdcsum.to_string(), card);
-        ws.set_instance_watcher(rx);
         ws.set_completions_engine(Arc::new(
             dynamo_discovery::engines::StreamingEngineAdapter::new(
                 dynamo_discovery::engines::make_echo_engine(),
@@ -1471,6 +1485,20 @@ mod unary_tensor_metrics_tests {
         // A probe starts when only the template can reach completions.
         let before = manager.catalog_snapshot();
         assert!(!has_kserve_ready_model(&before, None));
+
+        // A completions-only alias remains routable while the primary name dispatches to tensor.
+        let completions_workers = manager
+            .get_model("mixed")
+            .unwrap()
+            .get_worker_set("__local_completions_mixed")
+            .unwrap();
+        assert!(manager.register_alias("mixed-completions", "mixed"));
+        assert!(manager.add_worker_set_arc(
+            "mixed-completions",
+            "completions",
+            completions_workers
+        ));
+        assert!(has_kserve_ready_model(&manager.catalog_snapshot(), None));
 
         manager
             .add_completions_model("replacement", "replacement-card", completions)
