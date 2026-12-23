@@ -24,10 +24,8 @@ from tests.utils.port_utils import allocate_contiguous_ports, deallocate_ports
 
 logger = logging.getLogger(__name__)
 
-# Non-HA shutdown budget: 10s (the pre-#15266 default) leaves engine teardown time
-# inside the 30s exit wait. The startup keepalive-detection warning is harmless there:
-# stopping the only etcd node fails it at once. HA failover tests leave the TTL unset
-# and run with the runtime default, which leaves the lease room for reconnects.
+# Non-HA shutdown tests: 10s leaves teardown time inside the 30s exit wait; its keepalive
+# warning is harmless there. HA failover tests keep the runtime default for reconnects.
 ETCD_LEASE_TTL_SECS = 10
 
 
