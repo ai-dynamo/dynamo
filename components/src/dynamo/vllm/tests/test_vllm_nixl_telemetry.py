@@ -193,6 +193,26 @@ def test_nixl_with_shared_port_exporter_switches(monkeypatch, installed):
     assert os.environ["NIXL_TELEMETRY_EXPORTER"] == "prometheus_mp"
 
 
+@pytest.mark.parametrize(
+    "installed, switched", [("1.5.0", True), ("1.5.2", True), ("1.4.1", False)]
+)
+def test_nixl_rocm_without_meta_package(monkeypatch, installed, switched):
+    def lookup(name):
+        if name == "nixl":
+            raise PackageNotFoundError("nixl")
+        assert name == "nixl-rocm", name
+        return installed
+
+    monkeypatch.setattr(nixl_telemetry, "version", lookup)
+    _set_prometheus(monkeypatch)
+
+    assert allow_nixl_telemetry_capture() is switched
+
+    expected = "prometheus_mp" if switched else "prometheus"
+    assert os.environ["NIXL_TELEMETRY_EXPORTER"] == expected
+    assert ("NIXL_TELEMETRY_MULTIPROC_DIR" in os.environ) is switched
+
+
 @pytest.mark.parametrize("planted", ["world-writable", "symlink"])
 def test_unsafe_shared_directory_falls_back_to_private_one(
     monkeypatch, tmp_path, caplog, planted

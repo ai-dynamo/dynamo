@@ -131,15 +131,21 @@ def _share_prometheus_port() -> bool:
 
 
 def _nixl_ships_prometheus_mp() -> bool:
-    """Whether the NIXL package vLLM imports is 1.5.0 or later."""
-    try:
-        installed = version("nixl")
-    except PackageNotFoundError:
-        return False
-    match = re.match(r"(\d+)\.(\d+)", installed)
-    return match is not None and (
-        (int(match[1]), int(match[2])) >= _MIN_PROMETHEUS_MP_NIXL
-    )
+    """Whether the installed NIXL distribution is 1.5.0 or later.
+
+    CUDA images install the ``nixl`` meta-package; ROCm images install only the
+    ``nixl-rocm`` distribution, without the meta-package.
+    """
+    for package in ("nixl", "nixl-rocm"):
+        try:
+            installed = version(package)
+        except PackageNotFoundError:
+            continue
+        match = re.match(r"(\d+)\.(\d+)", installed)
+        return match is not None and (
+            (int(match[1]), int(match[2])) >= _MIN_PROMETHEUS_MP_NIXL
+        )
+    return False
 
 
 def _buckets_fit_prometheus_mp(port: int) -> bool:

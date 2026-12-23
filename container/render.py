@@ -236,7 +236,6 @@ def validate_args(args):
                     f"XPU builds require --platform linux/amd64, "
                     f"got '{args.platform}'"
                 )
-            # ROCm is only supported on amd64 (AMD Instinct accelerators)
             if args.device == "rocm" and args.platform != "amd64":
                 raise ValueError(
                     f"ROCm builds require --platform linux/amd64, "
