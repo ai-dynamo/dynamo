@@ -175,6 +175,18 @@ pub(crate) fn invalid_argument_error(message: impl Into<String>) -> anyhow::Erro
         .into()
 }
 
+/// Build a client-facing validation error. Only use when the message carries
+/// no request content beyond a field path and an expected shape.
+pub(crate) fn invalid_argument_error_public(message: impl Into<String>) -> anyhow::Error {
+    let message = message.into();
+    DynamoError::builder()
+        .error_type(ErrorType::InvalidArgument)
+        .message(message.clone())
+        .public_message(message)
+        .build()
+        .into()
+}
+
 /// fancy-regex's backtracking limits, as its `Display` text (a returned error)
 /// and its `Debug` text (tiktoken-rs unwraps the error, so it reaches us in a
 /// panic message). Inputs such as a very long run of one character hit them.
@@ -4112,7 +4124,7 @@ impl OpenAIPreprocessor {
             match request.typed_messages() {
                 Some(messages) => {
                     crate::prompt::validate_object_only_tool_call_arguments_typed(messages)
-                        .map_err(|error| invalid_argument_error(format!("{error:#}")))?
+                        .map_err(|error| invalid_argument_error_public(format!("{error:#}")))?
                 }
                 None => {
                     let messages_json =
@@ -4120,7 +4132,7 @@ impl OpenAIPreprocessor {
                             invalid_argument_error(format!("Failed to serialize messages: {error}"))
                         })?;
                     crate::prompt::validate_object_only_tool_call_arguments(&messages_json)
-                        .map_err(|error| invalid_argument_error(format!("{error:#}")))?;
+                        .map_err(|error| invalid_argument_error_public(format!("{error:#}")))?;
                 }
             }
         }
@@ -18063,6 +18075,15 @@ mod tests {
                             ClientErrorAction::Respond { status, .. } if status.as_u16() == 400
                         ),
                         "arguments {arguments:?}: {error:#}"
+                    );
+                    let public = dynamo_error::http::public_message_for(
+                        canonical,
+                        dynamo_error::http::Protocol::OpenAi,
+                    )
+                    .expect("client-facing message");
+                    assert!(
+                        public.contains("messages[1].tool_calls[0].function.arguments"),
+                        "arguments {arguments:?}: {public}"
                     );
                 }
             }

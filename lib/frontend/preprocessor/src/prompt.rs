@@ -119,7 +119,8 @@ pub(super) fn escape_tool_output_nuls(messages: &mut serde_json::Value) -> Resul
 
 /// Object-only renderers (`glm47` or `tool_call_arguments_format: json_object`)
 /// cannot render non-object arguments. Reject them before the renderer's
-/// normalization substitutes `{}` for arrays or scalars.
+/// normalization substitutes `{}` for arrays or scalars. Errors name the
+/// offending field path so clients can locate a bad call in long histories.
 ///
 /// The borrowed variant walks typed messages and parses only the argument
 /// strings, so request hot paths don't materialize the full chat history.
@@ -127,15 +128,18 @@ pub(crate) fn validate_object_only_tool_call_arguments_typed(
     messages: &[dynamo_protocols::types::ChatCompletionRequestMessage],
 ) -> Result<()> {
     use dynamo_protocols::types::ChatCompletionRequestMessage;
-    for message in messages {
+    for (message_index, message) in messages.iter().enumerate() {
         let ChatCompletionRequestMessage::Assistant(assistant) = message else {
             continue;
         };
         let Some(tool_calls) = &assistant.tool_calls else {
             continue;
         };
-        for tool_call in tool_calls {
-            validate_object_only_tool_call_argument_str(&tool_call.function.arguments)?;
+        for (tool_call_index, tool_call) in tool_calls.iter().enumerate() {
+            let field = format!(
+                "`messages[{message_index}].tool_calls[{tool_call_index}].function.arguments`"
+            );
+            validate_object_only_tool_call_argument_str(&field, &tool_call.function.arguments)?;
         }
     }
     Ok(())
@@ -148,35 +152,31 @@ pub(crate) fn validate_object_only_tool_call_arguments(
     let Some(messages) = messages_json.as_array() else {
         return Ok(());
     };
-    for message in messages {
+    for (message_index, message) in messages.iter().enumerate() {
         let Some(tool_calls) = message.get("tool_calls").and_then(|v| v.as_array()) else {
             continue;
         };
-        for tc in tool_calls {
+        for (tool_call_index, tc) in tool_calls.iter().enumerate() {
             let Some(args_str) = tc.pointer("/function/arguments").and_then(|v| v.as_str()) else {
                 continue;
             };
-            validate_object_only_tool_call_argument_str(args_str)?;
+            let field = format!(
+                "`messages[{message_index}].tool_calls[{tool_call_index}].function.arguments`"
+            );
+            validate_object_only_tool_call_argument_str(&field, args_str)?;
         }
     }
     Ok(())
 }
 
-fn validate_object_only_tool_call_argument_str(args_str: &str) -> Result<()> {
+fn validate_object_only_tool_call_argument_str(field: &str, args_str: &str) -> Result<()> {
     if args_str.trim().is_empty() {
         return Ok(());
     }
-    let parsed: serde_json::Value = serde_json::from_str(args_str).map_err(|error| {
-        anyhow::anyhow!(
-            "tool_call arguments are not valid JSON (len={}): {error}",
-            args_str.len()
-        )
-    })?;
+    let parsed: serde_json::Value = serde_json::from_str(args_str)
+        .map_err(|error| anyhow::anyhow!("{field} must be a valid JSON object string: {error}"))?;
     if !parsed.is_object() {
-        anyhow::bail!(
-            "tool_call arguments must be a JSON object string (len={})",
-            args_str.len()
-        );
+        anyhow::bail!("{field} must be a valid JSON object string");
     }
     Ok(())
 }
@@ -490,9 +490,13 @@ mod tests {
             "null",
             "not-valid-json{",
         ] {
+            let error = super::validate_object_only_tool_call_arguments(&messages(args))
+                .expect_err("expected rejection");
             assert!(
-                super::validate_object_only_tool_call_arguments(&messages(args)).is_err(),
-                "expected rejection for {args:?}"
+                error
+                    .to_string()
+                    .contains("messages[0].tool_calls[0].function.arguments"),
+                "expected field path for {args:?}: {error}"
             );
         }
     }
@@ -528,6 +532,15 @@ mod tests {
             let typed = request.typed_messages().unwrap();
             let result = super::validate_object_only_tool_call_arguments_typed(typed);
             assert_eq!(result.is_ok(), expect_ok, "args {args:?}: {result:?}");
+            if !expect_ok {
+                let error = result.unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("messages[1].tool_calls[0].function.arguments"),
+                    "expected field path for {args:?}: {error}"
+                );
+            }
         }
     }
 
