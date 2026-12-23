@@ -108,15 +108,9 @@ pub struct CommittedCatalog {
 }
 
 impl CommittedCatalog {
-    pub(crate) fn canonical_name<'a>(&'a self, name: &'a str) -> &'a str {
+    /// Return the primary name for an alias in this catalog generation.
+    pub fn canonical_name<'a>(&'a self, name: &'a str) -> &'a str {
         self.aliases.get(name).map_or(name, String::as_str)
-    }
-
-    /// Whether this exact request name has a registered tensor engine.
-    pub fn has_tensor_model(&self, name: &str) -> bool {
-        self.models
-            .get(name)
-            .is_some_and(|model| model.has_tensor_engine())
     }
 
     /// Evaluate transport-specific readiness per request name and report it per primary model.
@@ -173,7 +167,30 @@ impl CommittedCatalog {
     }
 
     pub(crate) fn get_model(&self, name: &str) -> Option<&Model> {
-        self.models.get(self.canonical_name(name)).map(Arc::as_ref)
+        self.get_model_exact(self.canonical_name(name))
+    }
+
+    /// Look up the registered name without canonicalizing aliases.
+    pub fn get_model_exact(&self, name: &str) -> Option<&Model> {
+        self.models.get(name).map(Arc::as_ref)
+    }
+
+    /// Every registered request name and its exact model, including aliases.
+    pub fn request_models(&self) -> impl Iterator<Item = (&str, &Model)> {
+        self.models
+            .iter()
+            .map(|(name, model)| (name.as_str(), model.as_ref()))
+    }
+
+    /// Deployment cards in the same catalog generation as the model entries.
+    pub fn model_cards(&self) -> impl Iterator<Item = &ModelDeploymentCard> {
+        self.cards.values().map(Arc::as_ref)
+    }
+
+    /// Whether any model in this catalog generation matches the predicate.
+    /// Aliases may route to a different subset of worker sets than the primary.
+    pub fn has_model_matching(&self, matches: impl Fn(&Model) -> bool) -> bool {
+        self.models.values().any(|model| matches(model))
     }
 }
 
@@ -391,12 +408,13 @@ impl ModelManager {
         self.catalog.load().models.get(model_name).cloned()
     }
 
-    /// Pin one catalog generation across runtime-LoRA resolution and engine selection.
+    /// Pin one catalog generation across related model lookups.
     pub fn catalog_snapshot(&self) -> Arc<CommittedCatalog> {
         self.catalog.load_full()
     }
 
-    /// Committed primary models with their aliases, sorted by name.
+    /// Committed primary models with their aliases and transport-independent worker topology,
+    /// sorted by name.
     pub fn committed_model_views(&self) -> Vec<ModelLoadView> {
         let catalog = self.catalog.load();
         let mut aliases_by_primary = HashMap::<&str, Vec<String>>::new();
@@ -1069,9 +1087,9 @@ impl ModelManager {
             .is_some_and(|m| m.is_ready_to_serve())
     }
 
-    /// Snapshot the serving readiness of every registered primary model name.
+    /// Snapshot transport-independent serving readiness for every registered primary model.
     ///
-    /// Each value is derived from [`Model::is_ready_to_serve`].
+    /// Each value reflects catalog topology and the attached engines.
     /// Results are sorted by model name so scrape output is deterministic.
     ///
     /// An alias is registered in `models` under its own name so that routing can
@@ -4760,6 +4778,7 @@ mod tests {
         manager: Arc<ModelManager>,
         card: ModelDeploymentCard,
         endpoint: Endpoint,
+        live_workers: &tokio::sync::watch::Receiver<Vec<u64>>,
     ) -> (
         WorkerSet,
         Option<Arc<dynamo_router_host::PrefillRouter>>,
@@ -4771,13 +4790,14 @@ mod tests {
             card.mdcsum().to_string(),
             card.clone(),
         );
+        worker_set.set_instance_watcher(live_workers.clone());
         worker_set.set_topology_target(
             dynamo_router_host::worker_set_target::CommittedWorkerSetTarget {
                 group: endpoint.id().to_string(),
                 endpoint,
                 generation: 1,
                 card: Arc::new(card),
-                admitted_ids: tokio::sync::watch::channel(Vec::new()).1,
+                admitted_ids: live_workers.clone(),
                 excludes_images: false,
             },
         );
@@ -4836,8 +4856,13 @@ mod tests {
         let mut serving = representative.clone();
         EncoderPolicy::EncoderRequired.project(&mut serving);
         assert_eq!(serving.mdcsum(), checksum);
-        let (prefill, _, _) =
-            topology_worker_set(manager.clone(), serving, component.endpoint("prefill"));
+        let (_workers, live_workers) = tokio::sync::watch::channel(vec![1]);
+        let (prefill, _, _) = topology_worker_set(
+            manager.clone(),
+            serving,
+            component.endpoint("prefill"),
+            &live_workers,
+        );
         manager
             .commit_discovery_group(
                 "prefill",
@@ -4848,8 +4873,12 @@ mod tests {
             )
             .unwrap();
         let card = topology_card(WorkerType::Decode);
-        let (decode, _, encoder) =
-            topology_worker_set(manager.clone(), card.clone(), component.endpoint("decode"));
+        let (decode, _, encoder) = topology_worker_set(
+            manager.clone(),
+            card.clone(),
+            component.endpoint("decode"),
+            &live_workers,
+        );
         manager
             .commit_discovery_group(
                 "decode",
@@ -4922,6 +4951,7 @@ mod tests {
             [WorkerType::Decode, WorkerType::Prefill, WorkerType::Encode],
         ];
 
+        let (_workers, live_workers) = tokio::sync::watch::channel(vec![1]);
         for (index, order) in orders.into_iter().enumerate() {
             let manager = Arc::new(ModelManager::new());
             let namespace = format!("epd-order-{index}");
@@ -4943,8 +4973,12 @@ mod tests {
                     WorkerType::Decode => decode_endpoint.clone(),
                     WorkerType::Aggregated => unreachable!(),
                 };
-                let (worker_set, prefill, encoder) =
-                    topology_worker_set(manager.clone(), topology_card(role), endpoint);
+                let (worker_set, prefill, encoder) = topology_worker_set(
+                    manager.clone(),
+                    topology_card(role),
+                    endpoint,
+                    &live_workers,
+                );
                 prefill_router = prefill.or(prefill_router);
                 encoder_router = encoder.or(encoder_router);
                 let card = worker_set.card().clone();
@@ -5009,6 +5043,7 @@ mod tests {
                     manager.clone(),
                     duplicate_card,
                     duplicate_endpoint.clone(),
+                    &live_workers,
                 );
                 let duplicate_card = duplicate.card().clone();
                 manager
@@ -5124,11 +5159,7 @@ mod tests {
         card.needs = vec![vec![
             dynamo_router_protocol::worker_type::WorkerType::Prefill,
         ]];
-        // Watch receiver keeps its last value after the sender drops, so
-        // worker_count stays 1 without holding the sender.
-        let (_tx, rx) = tokio::sync::watch::channel(vec![1u64]);
         let mut ws = WorkerSet::new(namespace.to_string(), mdcsum.to_string(), card);
-        ws.set_instance_watcher(rx);
         ws.chat_engine = Some(make_chat_engine());
         ws
     }
