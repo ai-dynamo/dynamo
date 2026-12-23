@@ -568,6 +568,22 @@ async def test_wait_for_capacity_release_counts_pods_of_a_deleted_deployment():
     assert await cm.wait_for_capacity_release(pools, 0, timeout_s=0)
 
 
+@pytest.mark.asyncio
+async def test_wait_for_capacity_release_waits_for_pods_of_unknown_gpu_shape():
+    """A DGD deleted before its first read blocks release until its Pods exit."""
+    cm = KubernetesCapacityManager("default", capacity_release_poll_interval_s=0)
+    gone = _install_connector(cm, "default/gone", None, "gone")
+    gone.kube_api.get_graph_deployment.side_effect = DynamoGraphDeploymentNotFoundError(
+        "gone", "default"
+    )
+    gone.kube_api.list_pods_for_graph.return_value = [_pod(terminating=True)]
+    pools = cm.observe(require_complete=True)
+    assert not await cm.wait_for_capacity_release(pools, 100, timeout_s=0)
+
+    gone.kube_api.list_pods_for_graph.return_value = []
+    assert await cm.wait_for_capacity_release(pools, 0, timeout_s=0)
+
+
 def _released_capacity_manager():
     cm = KubernetesCapacityManager("default", capacity_release_poll_interval_s=0)
     connector = _install_connector(

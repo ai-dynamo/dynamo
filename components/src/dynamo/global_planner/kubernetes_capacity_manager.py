@@ -445,7 +445,7 @@ class KubernetesCapacityManager(CapacityManager):
         until it reaches phase ``Succeeded`` or ``Failed``. A replica of a
         multinode component has one Pod per node.
         """
-        total = self._deleted_held_gpus(pools)
+        total = self._deleted_held_gpus()
         for participant_id, participant_pools in pools.items():
             gpu_pools = [
                 spec for spec in participant_pools.values() if spec.gpu_per_replica > 0
@@ -476,19 +476,24 @@ class KubernetesCapacityManager(CapacityManager):
                 )
         return total
 
-    def _deleted_held_gpus(self, pools: PoolSnapshot) -> int:
+    def _deleted_held_gpus(self) -> int:
         """Count the GPUs held by Pods that outlive their deleted deployment.
 
-        ``pools`` leaves deleted deployments out, so their Pods are priced with
-        the last GPU shape read before the deletion.
+        Pods are priced with the last GPU shape read before the deletion. If
+        there was no such read, live Pods raise, so the release wait goes on
+        until they exit instead of counting them as zero.
         """
         total = 0
-        for participant_id, gpu_shapes in list(self._last_gpu_shapes.items()):
-            if participant_id in pools or not gpu_shapes:
+        for participant_id in list(self._missing):
+            connector = self.connectors[participant_id]
+            live_pods = self._live_pods(participant_id, connector)
+            if not live_pods or not any(live_pods.values()):
                 continue
-            live_pods = self._live_pods(participant_id, self.connectors[participant_id])
-            if live_pods is None:
-                continue
+            gpu_shapes = self._last_gpu_shapes.get(participant_id)
+            if gpu_shapes is None:
+                raise DynamoGraphDeploymentNotFoundError(
+                    connector.parent_dgd_name, participant_id.split("/", 1)[0]
+                )
             for component_name, (gpus_per_replica, node_count) in gpu_shapes.items():
                 live_replicas = -(-live_pods.get(component_name, 0) // node_count)
                 total += live_replicas * gpus_per_replica
