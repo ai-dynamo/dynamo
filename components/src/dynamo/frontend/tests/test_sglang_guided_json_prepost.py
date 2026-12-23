@@ -619,3 +619,184 @@ class TestGuidedJsonThirdReviewRegressions:
         assert content == '{"text": "a '
         assert tokens == ['{"text": "a ']
         assert elapsed < 5.0
+
+
+class TestGuidedJsonFourthReviewRegressions:
+    """Contextual span ends, framing-held scores, and cluster decode cost."""
+
+    def _space_strip_tokenizer(self, pieces):
+        # SentencePiece-style decode: one leading space is stripped from
+        # the start of the decoded sequence, so a token whose raw piece
+        # starts with spaces spells one fewer space standalone than it
+        # contributes after existing text.
+        class _SpaceStripTokenizer:
+            all_special_tokens = []
+
+            def __init__(self):
+                self.multi_decodes = 0
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                if len(token_ids) > 1:
+                    self.multi_decodes += 1
+                text = "".join(pieces[token_id] for token_id in token_ids)
+                return text[1:] if text.startswith(" ") else text
+
+        return _SpaceStripTokenizer()
+
+    def test_double_space_token_span_uses_contextual_end(self):
+        # Token 1 is a double-space token: standalone it spells one
+        # space, but after the prompt it contributes both spaces of
+        # "  X". A stop on " X" suppresses its second space, so its
+        # logprob must be dropped with the X token's; ending its span
+        # after the first space (the standalone spelling) keeps it.
+        tokenizer = self._space_strip_tokenizer({9: "ctx", 1: "  ", 2: "X"})
+        assert tokenizer.decode([1]) == " "
+        for stop, expected_content, expected_tokens in [
+            (" X", " ", []),
+            ("X", "  ", [" "]),
+            ("  X", "", []),
+        ]:
+            post = SglangStreamingPostProcessor(
+                tokenizer=tokenizer,
+                tool_call_parser=None,
+                reasoning_parser=None,
+                stop_strings={stop},
+                prompt_token_ids=[9],
+            )
+            content, tokens = _stream_content_and_logprob_tokens(post, [[1, 2]])
+            assert content == expected_content, stop
+            assert tokens == expected_tokens, stop
+
+        # Same shift with text after the extra space: token 1 spells
+        # " foo" standalone but contributes "  foo" in context, and a
+        # stop starting at its second space suppresses part of it.
+        tokenizer = self._space_strip_tokenizer({9: "ctx", 1: "  foo", 2: "bar"})
+        assert tokenizer.decode([1]) == " foo"
+        post = SglangStreamingPostProcessor(
+            tokenizer=tokenizer,
+            tool_call_parser=None,
+            reasoning_parser=None,
+            stop_strings={" foobar"},
+            prompt_token_ids=[9],
+        )
+        content, tokens = _stream_content_and_logprob_tokens(post, [[1, 2]])
+        assert content == " "
+        assert tokens == []
+
+    def test_framing_held_bracket_logprob_held_until_stop_resolves(self):
+        # The tokenizer advertises a framing marker starting with
+        # "]", so the framing filter holds an ordinary closing
+        # bracket at the end of a guided-JSON batch. The stop matcher
+        # has not seen that bracket yet: sending its logprob with the
+        # earlier content would score text a stop completed by the
+        # next batch (stop="],") then suppresses.
+        class _BracketMarkerTokenizer:
+            _pieces = {1: "[1", 2: "]", 3: ",", 4: "2]", 99: "<eos>"}
+            all_special_tokens = ["]<|end_message|>"]
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                return "".join(self._pieces[token_id] for token_id in token_ids)
+
+        def make_post():
+            return SglangStreamingPostProcessor(
+                tokenizer=_BracketMarkerTokenizer(),
+                tool_call_parser=None,
+                reasoning_parser=_reasoning_parser(),
+                guided_json_is_content=True,
+                stop_strings={"],"},
+            )
+
+        post = make_post()
+        first = post.process_output(
+            {"token_ids": [1, 2], "log_probs": [-0.1, -0.2], "finish_reason": None}
+        )
+        assert first["delta"].get("content") == "[1"
+        assert [e["token"] for e in first["logprobs"]["content"]] == ["[1"]
+        content, tokens = _stream_content_and_logprob_tokens(post, [[3]])
+        assert content == ""
+        assert tokens == []
+
+        # A hidden stop score queued after the held bracket carries
+        # an empty span at the display end; it must be held and
+        # dropped with the bracket, not released once the comma
+        # completes the stop.
+        post = SglangStreamingPostProcessor(
+            tokenizer=_BracketMarkerTokenizer(),
+            tool_call_parser=None,
+            reasoning_parser=_reasoning_parser(),
+            guided_json_is_content=True,
+            stop_strings={"],"},
+            eos_token_ids=[99],
+        )
+        first = post.process_output(
+            {
+                "token_ids": [1, 2, 99],
+                "log_probs": [-0.1, -0.2, -0.3],
+                "finish_reason": None,
+                "stop_terminated": True,
+                "stop_reason": 99,
+            }
+        )
+        assert first["delta"].get("content") == "[1"
+        assert [e["token"] for e in first["logprobs"]["content"]] == ["[1"]
+        content, tokens = _stream_content_and_logprob_tokens(post, [[3]])
+        assert content == ""
+        assert tokens == []
+
+        # When the held bracket resolves as ordinary content instead,
+        # its held logprob is released with the following text.
+        post = make_post()
+        first = post.process_output(
+            {"token_ids": [1, 2], "log_probs": [-0.1, -0.2], "finish_reason": None}
+        )
+        assert [e["token"] for e in first["logprobs"]["content"]] == ["[1"]
+        content, tokens = _stream_content_and_logprob_tokens(post, [[4]])
+        assert content == "]2]"
+        assert tokens == ["]", "2]"]
+
+    def test_space_prefixed_batch_cluster_decodes_are_bounded(self):
+        # Twenty "▁foo" tokens after existing text: standalone each
+        # spells "foo", in context each contributes " foo", so no
+        # anchor built from standalone spellings occurs in the
+        # decoded text for most cluster endpoints. Those endpoints
+        # must be skipped without decoding, and the one viable
+        # endpoint must not re-decode every prefix per attempt --
+        # an ordinary stop that never matches cannot cost ~200
+        # tokenizer calls for a 20-token batch.
+        tokenizer = self._space_strip_tokenizer({9: "ctx", 1: " foo"})
+        post = SglangStreamingPostProcessor(
+            tokenizer=tokenizer,
+            tool_call_parser=None,
+            reasoning_parser=None,
+            stop_strings={"STOP"},
+        )
+        content, tokens = _stream_content_and_logprob_tokens(post, [[9]])
+        assert (content, tokens) == ("ctx", ["ctx"])
+        tokenizer.multi_decodes = 0
+        content, tokens = _stream_content_and_logprob_tokens(post, [[1] * 20])
+        assert content == " foo" * 20
+        assert tokens == ["foo"] * 20
+        # One incremental decode plus one contextual prefix decode
+        # per token, with slack; the rejected-endpoint scan used to
+        # decode every prefix for every endpoint (~210 calls).
+        assert tokenizer.multi_decodes <= 30
+
+    def test_single_space_token_span_uses_contextual_end(self):
+        # Token 2 is a single-space token: standalone it spells ""
+        # (its only space is stripped), but after "foo" it
+        # contributes the first of the three trailing spaces. The
+        # next token's standalone spelling is one space, which
+        # matches at the cursor, so an empty span for token 2 would
+        # keep its logprob when the stop suppresses its space.
+        tokenizer = self._space_strip_tokenizer({9: "ctx", 1: "foo", 2: " ", 3: "  "})
+        assert tokenizer.decode([2]) == ""
+        post = SglangStreamingPostProcessor(
+            tokenizer=tokenizer,
+            tool_call_parser=None,
+            reasoning_parser=None,
+            stop_strings={"  "},
+            prompt_token_ids=[9],
+        )
+        content, tokens = _stream_content_and_logprob_tokens(post, [[1, 2, 3]])
+        assert content == "foo"
+        assert tokens == ["foo"]

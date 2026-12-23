@@ -1232,8 +1232,11 @@ class SglangStreamingPostProcessor:
     # tokenizer's lifetime. Keying weakly on the tokenizer itself (not
     # id(tokenizer)) means the entry dies with it -- no leak, and no
     # stale hit if a later tokenizer reuses the id. Each entry is
-    # [spellings, lock, all_special_ids]; the lock makes first-time
-    # classification of an id happen once even under concurrent streams.
+    # [spellings, lock, all_special_ids, contextual_prefixes]; the lock
+    # makes first-time classification of an id happen once even under
+    # concurrent streams. contextual_prefixes records, per id, whether
+    # the token contributes an extra leading space after existing text
+    # that its standalone spelling hides (see _contextual_leading_prefix).
     _skipped_spelling_caches: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
     _skipped_spelling_caches_lock = threading.Lock()
 
@@ -1322,14 +1325,15 @@ class SglangStreamingPostProcessor:
                         )
                     except Exception:
                         all_special_ids = frozenset()
-                    cache_entry = [{}, threading.Lock(), all_special_ids]
+                    cache_entry = [{}, threading.Lock(), all_special_ids, {}]
                     self._skipped_spelling_caches[tokenizer] = cache_entry
         except TypeError:
-            cache_entry = [{}, threading.Lock(), frozenset()]
+            cache_entry = [{}, threading.Lock(), frozenset(), {}]
         (
             self._skipped_token_spellings,
             self._skipped_token_spellings_lock,
             self._all_special_ids,
+            self._contextual_prefixes,
         ) = cache_entry
         if recipe_parser is not None:
             self._skip_special_tokens = False
@@ -1701,6 +1705,83 @@ class SglangStreamingPostProcessor:
         spelling, skipped = self._token_spelling(token_id)
         return spelling if skipped else None
 
+    def _contextual_leading_prefix(self, token_id: int, piece: str) -> str | None:
+        """Extra leading space *token_id* contributes after existing text.
+
+        A decoder that strips one leading space from the start of the
+        decoded sequence (SentencePiece-style) hides that space in the
+        standalone spelling: a double-space token spells ``" "`` alone
+        but contributes both spaces after a prompt, and a ``▁foo``
+        token spells ``"foo"`` alone but contributes ``" foo"``.
+        Accepting the standalone spelling as the token's exact span
+        then ends the span one character early, keeping a logprob
+        whose second space a stop string suppressed.
+
+        Decoding the token twice distinguishes the cases: the second
+        copy sits after existing text, so it spells ``piece`` when
+        there is no hidden space and ``" " + piece`` when there is.
+        The answer is a property of the tokenizer and token id, so it
+        is probed once and shared across requests like the spelling
+        classification. ``None`` means the probe was ambiguous (the
+        copies interact some other way); callers then verify the
+        token's contextual end directly instead of trusting either
+        spelling.
+        """
+        # Keyed by decode mode as well as id: the probe decodes with
+        # this request's skip_special_tokens setting, and a spelling
+        # that is only partly skipped can classify differently
+        # under the other setting.
+        key = (token_id, self._skip_special_tokens)
+        with self._skipped_token_spellings_lock:
+            if key in self._contextual_prefixes:
+                return self._contextual_prefixes[key]
+            try:
+                doubled = self._decode_ids([token_id, token_id])
+            except Exception:
+                doubled = None
+            if doubled == piece + piece:
+                prefix: str | None = ""
+            elif doubled == piece + " " + piece:
+                prefix = " "
+            else:
+                prefix = None
+            self._contextual_prefixes[key] = prefix
+            return prefix
+
+    def _prefix_delta(
+        self,
+        token_ids: list[int],
+        start: int,
+        count: int,
+        context_ids: list[int],
+        cache: dict[Any, Any],
+    ) -> str | None:
+        """Text ``token_ids[start:start + count]`` adds after its context.
+
+        The context is the bounded decode context plus the tokens
+        before *start*, truncated like the cluster decode context.
+        ``None`` when the decoded text does not extend the context
+        text, so no delta can be attributed to these tokens.
+        Results are cached per (start, count) in *cache*, which the
+        caller scopes to one span assignment: cluster attempts that
+        share a start reuse each other's prefix decodes instead of
+        re-decoding every prefix for every candidate endpoint.
+        """
+        key = (start, count)
+        if key in cache:
+            return cache[key]
+        context = (context_ids + token_ids[:start])[-8:]
+        context_key = ("context", tuple(context))
+        if context_key not in cache:
+            cache[context_key] = self._decode_ids(context)
+        context_text = cache[context_key]
+        decoded = self._decode_ids(context + token_ids[start : start + count])
+        delta = (
+            decoded[len(context_text) :] if decoded.startswith(context_text) else None
+        )
+        cache[key] = delta
+        return delta
+
     def _trailing_logprobs_count(
         self, text: str, start: int = 0, end: int | None = None
     ) -> int:
@@ -1814,6 +1895,21 @@ class SglangStreamingPostProcessor:
         spans = self._pending_logprobs_spans
         if len(spans) != len(self._pending_logprobs_content):
             return self._trailing_logprobs_count(suppressed_text)
+        # Span ends are not quite monotonic in entry order: a score
+        # held by the framing filter carries an anticipatory end
+        # past the display text, while a hidden stop score queued
+        # after it carries an empty span at the display end. The
+        # trailing scan below would stop at that empty span and
+        # never reach the held entry before it, releasing both
+        # after a stop suppresses the held text. Entries are in
+        # stream order, so everything from the first entry whose
+        # span crosses the boundary onward follows it, whatever
+        # the later spans say.
+        crossing_count = 0
+        for index, span in enumerate(spans):
+            if span is not None and span[1] > boundary:
+                crossing_count = len(spans) - index
+                break
         count = 0
         index = len(spans) - 1
         while index >= 0:
@@ -1855,13 +1951,17 @@ class SglangStreamingPostProcessor:
                 # Part of the group's text is not displayed yet (held
                 # byte sequence or possible split marker), so it all
                 # follows the boundary.
-                return count + group_size
+                return max(count + group_size, crossing_count)
             if group_size * max(1, region_text_len) > 262144:
-                return count + group_size
-            return count + self._trailing_logprobs_count(
-                suppressed_text[:region_text_len], group_start, group_end + 1
+                return max(count + group_size, crossing_count)
+            return max(
+                count
+                + self._trailing_logprobs_count(
+                    suppressed_text[:region_text_len], group_start, group_end + 1
+                ),
+                crossing_count,
             )
-        return count
+        return max(count, crossing_count)
 
     def _cluster_cumulative(
         self,
@@ -1869,6 +1969,7 @@ class SglangStreamingPostProcessor:
         cluster_start: int,
         cluster_end: int,
         context_ids: list[int],
+        cache: dict[Any, Any] | None = None,
     ) -> tuple[list[int], str] | None:
         """Cumulative decoded lengths for a mismatched cluster, or ``None``.
 
@@ -1879,26 +1980,237 @@ class SglangStreamingPostProcessor:
         actually reached. The work is capped -- at most 32 tokens,
         an 8 KiB decoded delta, and a bounded decode context -- so a
         pathological tokenizer cannot make span assignment quadratic.
-        Computed once per cluster size; anchor candidates then
-        validate against the delta cheaply.
+        Prefix decodes are shared through *cache* across candidate
+        endpoints with the same start, so trying every endpoint of a
+        cluster costs one decode per prefix, not one per
+        (endpoint, prefix) pair.
         """
         if cluster_end - cluster_start > 32:
             return None
-        context = (context_ids + token_ids[:cluster_start])[-8:]
-        context_text = self._decode_ids(context)
+        if cache is None:
+            cache = {}
         cumulative: list[int] = []
         delta = ""
         for count in range(1, cluster_end - cluster_start + 1):
-            decoded = self._decode_ids(
-                context + token_ids[cluster_start : cluster_start + count]
+            prefix = self._prefix_delta(
+                token_ids, cluster_start, count, context_ids, cache
             )
-            if not decoded.startswith(context_text):
+            if prefix is None:
                 return None
-            delta = decoded[len(context_text) :]
+            delta = prefix
             if len(delta) > 8192 or (cumulative and len(delta) < cumulative[-1]):
                 return None
             cumulative.append(len(delta))
         return cumulative, delta
+
+    def _find_cluster(
+        self,
+        token_ids: list[int],
+        pieces: list[str],
+        index: int,
+        cursor: int,
+        original_text: str,
+        context_ids: list[int],
+        cache: dict[Any, Any],
+    ) -> tuple[tuple[int, int, list[tuple[int, int]]] | None, tuple[int, int] | None,]:
+        """Resynchronization search for a mismatched cluster.
+
+        Returns ``(chosen, joint_fallback)``: *chosen* is
+        ``(cluster_end, region_end, spans)`` for the first endpoint
+        whose contextual prefix decodes account for the region
+        before an anchor occurrence, and *joint_fallback* is the
+        first ``(cluster_end, region_end)`` with any anchor at all,
+        for the caller to span jointly when nothing validates.
+
+        An endpoint whose anchor does not occur in the decoded text
+        cannot resynchronize, so it is skipped without decoding:
+        a batch of ``▁foo`` tokens after existing text builds
+        anchors from standalone spellings (``foofoo...``) that never
+        occur in ``" foo foo..."``, and decoding every prefix for
+        each such rejected endpoint made an ordinary stop string
+        that never matches cost ~200 tokenizer calls for 20 tokens.
+        """
+        chosen: tuple[int, int, list[tuple[int, int]]] | None = None
+        joint_fallback: tuple[int, int] | None = None
+        max_cluster_end = min(len(token_ids), index + 32)
+        for cluster_end in range(index + 1, max_cluster_end + 1):
+            if cluster_end == len(token_ids):
+                candidates = [len(original_text)]
+            else:
+                anchor = ""
+                for anchor_piece in pieces[cluster_end : cluster_end + 8]:
+                    anchor += anchor_piece
+                    if len(anchor) >= 16:
+                        break
+                if not anchor:
+                    continue
+                candidates = []
+                search_from = cursor
+                search_limit = min(len(original_text), cursor + 8192)
+                while len(candidates) < 128:
+                    found = original_text.find(anchor, search_from, search_limit)
+                    if found < 0:
+                        break
+                    candidates.append(found)
+                    search_from = found + 1
+            if not candidates:
+                continue
+            if joint_fallback is None:
+                joint_fallback = (cluster_end, candidates[0])
+            cluster_decode = self._cluster_cumulative(
+                token_ids, index, cluster_end, context_ids, cache
+            )
+            if cluster_decode is None:
+                continue
+            cumulative, delta = cluster_decode
+            # The cluster's own decode must account for the region
+            # text. An empty delta means the cluster contributed
+            # nothing and the region belongs to the following tokens
+            # (an anchor piece matching after a stripped leading
+            # space is not a resync point). A delta shorter than the
+            # region leaves a gap (the next token's leading space)
+            # for the following tokens to claim.
+            if not delta:
+                if cursor in candidates:
+                    chosen = (
+                        cluster_end,
+                        cursor,
+                        [(cursor, cursor)] * (cluster_end - index),
+                    )
+                continue
+            if original_text[cursor : cursor + len(delta)] != delta:
+                continue
+            for region_end in candidates:
+                if region_end - cursor < len(delta):
+                    continue
+                spans = []
+                span_start = cursor
+                for end_offset in cumulative:
+                    spans.append((span_start, cursor + end_offset))
+                    span_start = cursor + end_offset
+                # Resume scanning where the delta ended, not at the
+                # anchor, so the gap is claimed by the following
+                # tokens.
+                chosen = (cluster_end, cursor + len(delta), spans)
+                break
+            if chosen is not None:
+                break
+        return chosen, joint_fallback
+
+    def _exact_piece_end(
+        self,
+        token_ids: list[int],
+        index: int,
+        piece: str,
+        cursor: int,
+        original_text: str,
+        context_ids: list[int],
+        cache: dict[Any, Any],
+    ) -> int | None:
+        """End offset if *piece*'s contextual span is exact, else ``None``.
+
+        A standalone spelling that matches at the cursor is not
+        always the token's whole contribution: a double-space token
+        spells one space standalone (the decoder strips one leading
+        space) yet contributes both spaces after existing text, so
+        the prefix match ends its span after the first space and a
+        stop on ``" X"`` keeps its logprob even though the token
+        contributed the suppressed second space. Whitespace-leading
+        spellings, and spellings that match only with a leading
+        space the standalone form hides (``▁foo``), are therefore
+        verified against the token's contextual form before the
+        match is accepted as an exact span. Byte-fallback and
+        combining spellings, whose contextual contribution can merge
+        with neighbouring text, are verified by decoding the token
+        in context directly.
+        """
+        matches = original_text.startswith(piece, cursor)
+        spaced = original_text.startswith(" " + piece, cursor)
+        first = ord(piece[0])
+        suspicious = (
+            piece[0].isspace()
+            or piece[-1].isspace()
+            or "\ufffd" in piece
+            or first == 0x200D
+            or 0x0300 <= first <= 0x036F
+            or 0x1AB0 <= first <= 0x1AFF
+            or 0x1DC0 <= first <= 0x1DFF
+            or 0x20D0 <= first <= 0x20FF
+            or 0xFE00 <= first <= 0xFE2F
+        )
+        if matches and not suspicious:
+            return cursor + len(piece)
+        if not matches and not spaced:
+            return None
+        if piece[0].isspace() or spaced:
+            prefix = self._contextual_leading_prefix(token_ids[index], piece)
+            if prefix is not None:
+                if prefix and (context_ids or index):
+                    # After existing text the token contributes the
+                    # space its standalone spelling hides; at the
+                    # very start of the sequence the decoder strips
+                    # it, and the standalone spelling is exact.
+                    return cursor + len(piece) + 1 if spaced else None
+                return cursor + len(piece) if matches else None
+        delta = self._prefix_delta(token_ids, index, 1, context_ids, cache)
+        if delta is not None and original_text.startswith(delta, cursor):
+            if (context_ids or index) and delta in (piece, " " + piece):
+                # The probe was ambiguous, but the contextual form
+                # is now verified; remember it so later occurrences
+                # of this token do not each pay for a context decode.
+                with self._skipped_token_spellings_lock:
+                    self._contextual_prefixes[
+                        (token_ids[index], self._skip_special_tokens)
+                    ] = ("" if delta == piece else " ")
+            return cursor + len(delta)
+        return None
+
+    def _empty_piece_end(
+        self,
+        token_ids: list[int],
+        index: int,
+        pieces: list[str],
+        cursor: int,
+        original_text: str,
+        context_ids: list[int],
+        cache: dict[Any, Any],
+    ) -> int | None:
+        """End offset for an empty standalone spelling, else ``None``.
+
+        An empty spelling is not always an empty contribution: a
+        single-space token spells ``""`` standalone (the decoder
+        strips its only space) but contributes that space after
+        existing text. Giving it an empty span when the next piece
+        happens to match at the cursor -- the next token also starts
+        with a space -- keeps its logprob when a stop suppresses
+        the space it contributed. Verify the contextual form like
+        any other whitespace spelling before accepting the empty
+        span; ``None`` sends the token through cluster decoding.
+        """
+        if cursor == len(original_text):
+            return cursor
+        if original_text[cursor] == " " and (context_ids or index):
+            prefix = self._contextual_leading_prefix(token_ids[index], "")
+            if prefix == " ":
+                return cursor + 1
+            if prefix is None:
+                delta = self._prefix_delta(token_ids, index, 1, context_ids, cache)
+                if delta and original_text.startswith(delta, cursor):
+                    if delta == " ":
+                        with self._skipped_token_spellings_lock:
+                            self._contextual_prefixes[
+                                (token_ids[index], self._skip_special_tokens)
+                            ] = " "
+                    return cursor + len(delta)
+                if delta != "":
+                    return None
+        if (
+            index + 1 < len(pieces)
+            and pieces[index + 1]
+            and original_text.startswith(pieces[index + 1], cursor)
+        ):
+            return cursor
+        return None
 
     def _token_text_ranges(
         self,
@@ -1916,10 +2228,14 @@ class SglangStreamingPostProcessor:
         inferred from those lengths keep a logprob whose text the
         stop suppressed.
 
-        Tokens whose piece matches at the cursor keep exact ranges.
-        Where a piece does not match, the mismatched tokens form a
-        cluster that resynchronizes at the next token whose piece
-        matches again; the cluster's spans come from prefix decoding
+        Tokens whose piece matches at the cursor keep exact ranges,
+        once spellings that can hide part of their contextual
+        contribution (a stripped leading space, a byte-fallback
+        replacement character) have been verified in context; see
+        _exact_piece_end. Where a piece does not match, the
+        mismatched tokens form a cluster that resynchronizes at the
+        next token whose piece matches again; the cluster's spans
+        come from prefix decoding
         in context, or jointly from its region when that does not
         validate, so a boundary inside the region trims or holds the
         whole cluster rather than guessing which token owned the
@@ -1936,100 +2252,74 @@ class SglangStreamingPostProcessor:
             display_omitted.append(omitted)
             pieces.append("" if omitted else spelling)
         ranges: list[tuple[int, int]] = []
+        cache: dict[Any, Any] = {}
         index = 0
         cursor = 0
+        # Cluster searches that already failed at a given position,
+        # and a cap on backtracking searches, so a tokenizer whose
+        # clusters never validate cannot make this loop quadratic.
+        backtracked: set[tuple[int, int]] = set()
+        backtracks = 0
         while index < len(token_ids):
             piece = pieces[index]
-            if piece and original_text.startswith(piece, cursor):
-                ranges.append((cursor, cursor + len(piece)))
-                cursor += len(piece)
-                index += 1
-                continue
             if display_omitted[index]:
                 # Skipped by display decoding: empty span at the
                 # cursor, wherever the next token's text begins.
                 ranges.append((cursor, cursor))
                 index += 1
                 continue
-            if not piece and (
-                cursor == len(original_text)
-                or (
-                    index + 1 < len(pieces)
-                    and pieces[index + 1]
-                    and original_text.startswith(pieces[index + 1], cursor)
+            if piece:
+                exact_end = self._exact_piece_end(
+                    token_ids, index, piece, cursor, original_text, context_ids, cache
                 )
-            ):
-                ranges.append((cursor, cursor))
+            else:
+                exact_end = self._empty_piece_end(
+                    token_ids, index, pieces, cursor, original_text, context_ids, cache
+                )
+            if exact_end is not None:
+                ranges.append((cursor, exact_end))
+                cursor = exact_end
                 index += 1
                 continue
-            # Mismatched cluster starting at *index* / *cursor*. Search
-            # for a resynchronization point: a following token whose
-            # piece (with a few successors, as an anchor) occurs in
-            # the decoded text, with the cluster's prefix decodes
-            # accounting for the region before it.
-            chosen: tuple[int, int, list[tuple[int, int]]] | None = None
-            joint_fallback: tuple[int, int] | None = None
-            max_cluster_end = min(len(token_ids), index + 32)
-            for cluster_end in range(index + 1, max_cluster_end + 1):
-                if cluster_end == len(token_ids):
-                    candidates = [len(original_text)]
-                else:
-                    anchor = ""
-                    for anchor_piece in pieces[cluster_end : cluster_end + 8]:
-                        anchor += anchor_piece
-                        if len(anchor) >= 16:
-                            break
-                    if not anchor:
+            # Mismatched cluster starting at *index* / *cursor*.
+            chosen, joint_fallback = self._find_cluster(
+                token_ids, pieces, index, cursor, original_text, context_ids, cache
+            )
+            if chosen is None and (index, cursor) not in backtracked:
+                # The cluster does not account for the text at the
+                # cursor, which can mean the previous token's span
+                # ended early -- its contextual contribution extends
+                # into this region even though its standalone
+                # spelling matched before it. Re-derive the last few
+                # tokens as part of the cluster; only a validated
+                # resynchronization replaces their ranges, so an
+                # exact token before a genuinely inexact cluster
+                # keeps its span.
+                backtracked.add((index, cursor))
+                for start in range(index - 1, max(-1, index - 5), -1):
+                    if backtracks >= 8:
+                        break
+                    backtracks += 1
+                    attempt, _ = self._find_cluster(
+                        token_ids,
+                        pieces,
+                        start,
+                        ranges[start][0],
+                        original_text,
+                        context_ids,
+                        cache,
+                    )
+                    if attempt is None:
                         continue
-                    candidates = []
-                    search_from = cursor
-                    search_limit = min(len(original_text), cursor + 8192)
-                    while len(candidates) < 128:
-                        found = original_text.find(anchor, search_from, search_limit)
-                        if found < 0:
-                            break
-                        candidates.append(found)
-                        search_from = found + 1
-                if joint_fallback is None and candidates:
-                    joint_fallback = (cluster_end, candidates[0])
-                cluster_decode = self._cluster_cumulative(
-                    token_ids, index, cluster_end, context_ids
-                )
-                if cluster_decode is None:
-                    continue
-                cumulative, delta = cluster_decode
-                # The cluster's own decode must account for the
-                # region text. An empty delta means the cluster
-                # contributed nothing and the region belongs to the
-                # following tokens (an anchor piece matching after a
-                # stripped leading space is not a resync point). A
-                # delta shorter than the region leaves a gap (the
-                # next token's leading space) for the following
-                # tokens to claim.
-                if not delta:
-                    if cursor in candidates:
-                        chosen = (
-                            cluster_end,
-                            cursor,
-                            [(cursor, cursor)] * (cluster_end - index),
-                        )
-                    continue
-                if original_text[cursor : cursor + len(delta)] != delta:
-                    continue
-                for region_end in candidates:
-                    if region_end - cursor < len(delta):
+                    cluster_end, region_end, cluster_spans = attempt
+                    if (
+                        cluster_end == index
+                        and region_end == cursor
+                        and (cluster_spans == ranges[start:index])
+                    ):
                         continue
-                    spans = []
-                    span_start = cursor
-                    for end_offset in cumulative:
-                        spans.append((span_start, cursor + end_offset))
-                        span_start = cursor + end_offset
-                    # Resume scanning where the delta ended, not at
-                    # the anchor, so the gap is claimed by the
-                    # following tokens.
-                    chosen = (cluster_end, cursor + len(delta), spans)
-                    break
-                if chosen is not None:
+                    del ranges[start:]
+                    chosen = attempt
                     break
             if chosen is None:
                 if joint_fallback is not None:
@@ -2045,6 +2335,49 @@ class SglangStreamingPostProcessor:
             ranges.extend(cluster_spans)
             cursor = region_end
             index = cluster_end
+        if cursor < len(original_text) and ranges:
+            # Every token is assigned but text remains: some token
+            # contributed more than its assigned span (a spelling
+            # truncated in a way the exact-match checks cannot see,
+            # absorbed by repeated text). Re-derive the trailing
+            # tokens from their contextual prefix decodes, expanding
+            # backwards until they account for the remaining text
+            # exactly; one decode per candidate start bounds the
+            # search, and only the successful start pays for its
+            # prefix decodes, which the cache already holds.
+            for start in range(len(token_ids) - 1, max(-1, len(token_ids) - 33), -1):
+                if display_omitted[start]:
+                    continue
+                start_cursor = ranges[start][0]
+                delta = self._prefix_delta(
+                    token_ids, start, len(token_ids) - start, context_ids, cache
+                )
+                if delta is None or delta != original_text[start_cursor:]:
+                    continue
+                cluster_decode = self._cluster_cumulative(
+                    token_ids, start, len(token_ids), context_ids, cache
+                )
+                if cluster_decode is None:
+                    continue
+                cumulative, _ = cluster_decode
+                spans = []
+                span_start = start_cursor
+                for end_offset in cumulative:
+                    spans.append((span_start, start_cursor + end_offset))
+                    span_start = start_cursor + end_offset
+                ranges[start:] = spans
+                cursor = len(original_text)
+                break
+            if cursor < len(original_text):
+                # Nothing validates: the remaining text belongs to
+                # some assigned token, so extend the last
+                # non-omitted span over it rather than leaving it
+                # unowned, which would keep a logprob whose text a
+                # stop in the remainder suppressed.
+                for start in range(len(token_ids) - 1, -1, -1):
+                    if not display_omitted[start]:
+                        ranges[start] = (ranges[start][0], len(original_text))
+                        break
         return ranges
 
     def _resolve_framing_pending_spans(
@@ -2189,23 +2522,73 @@ class SglangStreamingPostProcessor:
             token_index -= 1
             assigned += 1
 
+    def _prune_framing_pending_entries(self) -> None:
+        """Forget deferred framing entries no longer pending."""
+        if self._framing_pending_span_entries:
+            remaining = {id(entry) for entry in self._pending_logprobs_content}
+            self._framing_pending_span_entries = [
+                item
+                for item in self._framing_pending_span_entries
+                if id(item[0]) in remaining
+            ]
+
     def _drop_trailing_logprobs(self, count: int) -> None:
         if count:
             del self._pending_logprobs_content[-count:]
             del self._pending_logprobs_token_ids[-count:]
             del self._pending_logprobs_spans[-count:]
+            self._prune_framing_pending_entries()
 
     def _take_pending_logprobs(self) -> dict[str, Any] | None:
         if not self._pending_logprobs_content:
             return None
 
+        pending_count = 0
         if self._pending_stop_text:
             boundary = self._display_text_len - len(self._pending_stop_text)
             pending_count = self._logprobs_after_offset(
                 boundary, self._pending_stop_text
             )
-        else:
-            pending_count = 0
+        # Text held by the framing filter as a possible split marker
+        # has not passed through stop matching yet, so the stop
+        # matcher cannot hold its scores back: a tokenizer that
+        # advertises a framing marker starting with "]" holds an
+        # ordinary closing bracket at the end of a guided-JSON
+        # batch, and with stop="]," the bracket's logprob would be
+        # sent with the earlier content, only for the next batch's
+        # comma to complete the stop and suppress the bracket after
+        # its score was sent. Keep every entry from the first
+        # unresolved framing score onward pending -- including any
+        # score queued after it, such as a hidden stop token, whose
+        # empty span at the display end would otherwise look
+        # releasable -- until the framing filter passes the held
+        # text through stop matching and the span resolves.
+        unresolved_start: int | None = None
+        if self._framing_pending_span_entries:
+            index_by_id = {
+                id(entry): index
+                for index, entry in enumerate(self._pending_logprobs_content)
+            }
+            for entry, _, _ in self._framing_pending_span_entries:
+                index = index_by_id.get(id(entry))
+                if index is not None and (
+                    unresolved_start is None or index < unresolved_start
+                ):
+                    unresolved_start = index
+        for index, span in enumerate(
+            self._pending_logprobs_spans[: len(self._pending_logprobs_content)]
+        ):
+            if span is not None and span[1] > self._display_text_len:
+                # Anticipatory end past the filtered display text:
+                # the same unresolved framing hold, seen from the
+                # span side.
+                if unresolved_start is None or index < unresolved_start:
+                    unresolved_start = index
+                break
+        if unresolved_start is not None:
+            pending_count = max(
+                pending_count, len(self._pending_logprobs_content) - unresolved_start
+            )
         if pending_count:
             content = self._pending_logprobs_content[:-pending_count]
             self._pending_logprobs_content = self._pending_logprobs_content[
@@ -2220,6 +2603,7 @@ class SglangStreamingPostProcessor:
             self._pending_logprobs_content = []
             self._pending_logprobs_token_ids = []
             self._pending_logprobs_spans = []
+        self._prune_framing_pending_entries()
         if not content:
             return None
         return {"content": content, "refusal": None}
