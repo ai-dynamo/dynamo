@@ -24,8 +24,10 @@ from tests.utils.port_utils import allocate_contiguous_ports, deallocate_ports
 
 logger = logging.getLogger(__name__)
 
-# 10s (the pre-#15266 default) leaves engine teardown time inside the 30s exit wait.
-# The startup keepalive-detection warning is harmless: stopping etcd fails it at once.
+# Non-HA shutdown budget: 10s (the pre-#15266 default) leaves engine teardown time
+# inside the 30s exit wait. The startup keepalive-detection warning is harmless there:
+# stopping the only etcd node fails it at once. HA failover tests leave the TTL unset
+# and run with the runtime default, which leaves the lease room for reconnects.
 ETCD_LEASE_TTL_SECS = 10
 
 
@@ -36,12 +38,14 @@ class DynamoFrontendProcess(BaseDynamoFrontendProcess):
         self,
         request,
         etcd_endpoints: list[str],
+        lease_ttl_secs: Optional[int] = None,
     ):
         extra_env = {
             "DYN_LOG": "debug",
             "ETCD_ENDPOINTS": ",".join(etcd_endpoints),
-            "ETCD_LEASE_TTL": str(ETCD_LEASE_TTL_SECS),
         }
+        if lease_ttl_secs is not None:
+            extra_env["ETCD_LEASE_TTL"] = str(lease_ttl_secs)
         # terminate_all_matching_process_names=False is required here: the frontend
         # is launched as `python -m dynamo.frontend`, so its _command_name is the
         # generic "python". With True, ManagedProcess.__enter__ would SIGTERM/SIGKILL
