@@ -65,6 +65,10 @@ on:
         default: false
         type: boolean
 
+concurrency:
+  group: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/pull-request/') && format('fern-docs-{0}', github.ref_name) || format('fern-docs-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/pull-request/') }}
+
 permissions:
   contents: write
   pull-requests: write
@@ -111,7 +115,7 @@ jobs:
     # on main a documented-symbol change must republish the generated API
     # reference pages or the live site shows the previous code.
     if: |
-      always() &&
+      always() && !cancelled() &&
       github.ref_type != 'tag' &&
       (
         needs.changed-files.outputs.docs == 'true' ||
@@ -515,6 +519,10 @@ jobs:
             exit 1
           fi
 
+          # docs_versions.py (below) needs PyYAML; setup-python's interpreter
+          # does not bundle it.
+          python3 -m pip install --quiet pyyaml
+
           for vfile in docs-checkout/fern/versions/v*.yml; do
             [ -e "$vfile" ] || continue
             # Only rewrite files that already carry shared entries. Versions cut
@@ -533,6 +541,11 @@ jobs:
                         + [.[] | select([.. | select(has("path")) | .path]
                                         | (length > 0 and all_c(test("/pages-dev/reference/general/"))) | not)])' "$vfile"
               echo "Synced shared Reference nav into $vfile"
+              # The shared entry is a hidden Compatibility page, because dev
+              # shows Compatibility under Deployment. Releases cut before that
+              # restructure only link to /reference/compatibility, so unhide it
+              # there; restructured releases keep the duplicate hidden.
+              python3 source-checkout/docs/fern/scripts/docs_versions.py fix-compatibility-visibility "$vfile"
             else
               echo "Skipped (no shared Reference entries): $vfile"
             fi
@@ -591,6 +604,11 @@ jobs:
           # The refactored source uses standalone top-level versioning rather than
           # a product switcher. Restore the release history in that native shape.
           yq -i '.versions = load("/tmp/preserved_versions.yml")' docs.yml
+
+          # Keep Latest, dev, then releases by descending semver. A maintenance
+          # tag cut after a newer release (v1.6.2 after v1.7.0) otherwise stays
+          # out of order in the version dropdown.
+          python3 ../../source-checkout/docs/fern/scripts/docs_versions.py sort-versions docs.yml
 
           # Fern resolves a versioned site's bare URL through the default
           # version's first page instead of the top-level landing-page. Legacy
@@ -801,7 +819,10 @@ jobs:
           ref: ${{ github.sha }}
           path: workflow-checkout
           fetch-depth: 1
-          sparse-checkout: docs/fern/scripts/relink_shared_reference.py
+          sparse-checkout: |
+            docs/fern/scripts/relink_shared_reference.py
+            docs/fern/scripts/docs_versions.py
+            docs/fern/scripts/resolve_translation_links.py
           sparse-checkout-cone-mode: false
 
       - name: Checkout docs-website branch
@@ -1108,31 +1129,13 @@ jobs:
 
           echo "Updating $DOCS_FILE to include $TAG..."
 
-          if yq ".versions[] | select(.display-name == \"$TAG\")" "$DOCS_FILE" | grep -q .; then
-            echo "Version $TAG already in docs.yml, skipping update"
-            exit 0
-          fi
-
-          # Find the dev entry and insert the release immediately after it,
-          # preserving Latest at index 0.
-          DEV_IDX=$(yq '.versions | to_entries | map(select(.value.display-name == "dev")) | .[0].key' "$DOCS_FILE")
-          if [ "$DEV_IDX" = "null" ]; then
-            echo "::error::dev version not found in $DOCS_FILE"
-            exit 1
-          fi
-          INSERT_IDX=$((DEV_IDX + 1))
-
-          TAG="$TAG" INSERT_IDX="$INSERT_IDX" yq -i '
-            .versions |= (
-              .[:env(INSERT_IDX)] +
-              [{"display-name": env(TAG), "path": ("./versions/" + env(TAG) + ".yml"), "slug": env(TAG), "availability": "stable"}] +
-              .[env(INSERT_IDX):]
-            )
-          ' "$DOCS_FILE"
-
-          # Point the Latest entry at the new release.
-          yq -i ".versions[0].path = \"./versions/$TAG.yml\"" "$DOCS_FILE"
-          yq -i ".versions[0].display-name = \"Latest ($TAG)\"" "$DOCS_FILE"
+          # Insert the release in semver order (idempotent on a replayed tag)
+          # and advance Latest only when $TAG is not older than it, so a
+          # maintenance tag such as v1.7.2 never downgrades Latest (v1.8.0).
+          # workflow-checkout, not the tag's source-checkout: tags cut before
+          # this helper existed do not carry it.
+          python3 -m pip install --quiet pyyaml
+          python3 workflow-checkout/docs/fern/scripts/docs_versions.py insert-release "$DOCS_FILE" "$TAG"
 
           echo "Updated versions:"
           yq '.versions' "$DOCS_FILE"

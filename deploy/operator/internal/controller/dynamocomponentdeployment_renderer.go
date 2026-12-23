@@ -171,6 +171,9 @@ func (r *dcdWorkloadRenderer) renderMultinodePodTemplateSpecsForDGDComponent(
 
 		// Legacy normalization already merged graph env and removed absent policy settings.
 		environmentOptions := dynamo.GenerateBasePodSpecOptions{}
+		if backendFramework == dynamo.BackendFrameworkTRTLLM && component.GetNumberOfNodes() > 1 && dynamo.GetComponentDynamoSidecar(component) == nil && dgd.UID != "" && compatibility.TRTLLMPerDGDMPISSHKey.Enabled(dgd.Annotations) {
+			environmentOptions.MPISSHSecretName = dynamo.MPISSHSecretName(dgd.UID)
+		}
 		if compatibility.OrderedEnvironmentVariables.Enabled(dgd.Annotations) {
 			environmentOptions.GeneralEnvironment = dgd.Spec.Env
 		}
@@ -389,7 +392,15 @@ func (r *dcdWorkloadRenderer) generatePodTemplateSpec(
 			podTemplate.Labels[commonconsts.KubeLabelDynamoWorkerHash] = workerHash
 		}
 	}
-	return r.generateComponentPodTemplateSpec(
+	// Graph children select an owned key only for generated TRT-LLM MPI volumes.
+	environmentOptions := dynamo.GenerateBasePodSpecOptions{
+		GeneralEnvironment: dcd.Spec.Env,
+		KVTransferPolicy:   dynamo.DCDKVTransferPolicyEnvironment(dcd, component),
+	}
+	if uid, managed := managedDGDUIDForDCD(dcd); managed && backendFramework == dynamo.BackendFrameworkTRTLLM && component.GetNumberOfNodes() > 1 && dynamo.GetComponentDynamoSidecar(component) == nil && compatibility.TRTLLMPerDGDMPISSHKey.Enabled(dynamo.GetPodTemplateAnnotations(component)) {
+		environmentOptions.MPISSHSecretName = dynamo.MPISSHSecretName(uid)
+	}
+	template, err := r.generateComponentPodTemplateSpec(
 		ctx,
 		componentForRendering,
 		podLabels,
@@ -404,9 +415,13 @@ func (r *dcdWorkloadRenderer) generatePodTemplateSpec(
 		role,
 		checkpointInfo,
 		containerGPUs,
-		dynamo.GenerateBasePodSpecOptions{GeneralEnvironment: dcd.Spec.Env,
-			KVTransferPolicy: dynamo.DCDKVTransferPolicyEnvironment(dcd, component)},
+		environmentOptions,
 	)
+	if err != nil {
+		return nil, err
+	}
+
+	return template, nil
 }
 
 func (r *dcdWorkloadRenderer) generateComponentPodTemplateSpec(
