@@ -1391,3 +1391,77 @@ class TestGuidedJsonFifthReviewRegressions:
             return long_decodes
 
         assert run(80) <= 40
+
+    def test_framing_held_ids_wait_for_stop_resolution(self):
+        # A marker beginning with "]]" holds two ordinary brackets
+        # in framing lookahead. Their IDs are not final yet: a stop
+        # on the first bracket, found only when a later batch
+        # releases them, drops the second. Reporting both IDs (and
+        # counting both in usage) before that resolution leaves a
+        # post-stop token in completion_token_ids and usage.
+        class _DoubleBracketTokenizer:
+            _pieces = {1: "[1", 2: "]", 3: "x", 4: "a"}
+            all_special_tokens = ["]]ab<|end_message|>"]
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                return "".join(self._pieces[token_id] for token_id in token_ids)
+
+        def make_post(stop):
+            return SglangStreamingPostProcessor(
+                tokenizer=_DoubleBracketTokenizer(),
+                tool_call_parser=None,
+                reasoning_parser=_reasoning_parser(),
+                guided_json_is_content=True,
+                stop_strings={stop},
+            )
+
+        post = make_post("]")
+        first = post.process_output({"token_ids": [2, 2], "finish_reason": None})
+        assert first is None
+        assert post.undecoded_token_count == 2
+        second = post.process_output({"token_ids": [3], "finish_reason": None})
+        assert post.locally_finished
+        assert (second["delta"].get("content") or "") == ""
+        # Second bracket and the x both follow the stop; only the
+        # first bracket, which completes it, is reported.
+        assert post.post_stop_token_count() == 2
+
+        # Text before the held brackets streams, but the bracket
+        # IDs still wait.
+        post = make_post("]")
+        first = post.process_output({"token_ids": [1, 2, 2], "finish_reason": None})
+        assert first["delta"].get("content") == "[1"
+        assert post.undecoded_token_count == 2
+        post.process_output({"token_ids": [3], "finish_reason": None})
+        assert post.post_stop_token_count() == 2
+
+        # The held text can also grow before it resolves: "]]a"
+        # is still a marker prefix, so all three IDs wait, and a
+        # stop on the first bracket drops the other two plus the
+        # releasing token.
+        post = make_post("]")
+        post.process_output({"token_ids": [2, 2], "finish_reason": None})
+        assert post.undecoded_token_count == 2
+        post.process_output({"token_ids": [4], "finish_reason": None})
+        assert post.undecoded_token_count == 3
+        post.process_output({"token_ids": [3], "finish_reason": None})
+        assert post.locally_finished
+        assert post.post_stop_token_count() == 3
+
+        # Released as content with no stop match, every held ID
+        # becomes reportable and nothing is dropped.
+        post = make_post("]z")
+        post.process_output({"token_ids": [2, 2], "finish_reason": None})
+        assert post.undecoded_token_count == 2
+        second = post.process_output({"token_ids": [3], "finish_reason": None})
+        assert second["delta"].get("content") == "]]x"
+        assert post.undecoded_token_count == 0
+        assert post.post_stop_token_count() == 0
+
+        # A terminal flush releases the brackets the same way.
+        post = make_post("]")
+        post.process_output({"token_ids": [2, 2], "finish_reason": None})
+        assert post.undecoded_token_count == 2
+        post.process_output({"token_ids": [], "finish_reason": "length"})
+        assert post.locally_finished
+        assert post.post_stop_token_count() == 1

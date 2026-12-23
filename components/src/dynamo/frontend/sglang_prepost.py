@@ -1307,6 +1307,20 @@ class SglangStreamingPostProcessor:
         self._guided_framing_in_string = False
         self._guided_framing_escaped = False
         self._guided_framing_pending = ""
+        # IDs whose text the framing filter is holding, with their
+        # ranges relative to the held text (a range may start before
+        # it when one token straddles the hold), the decode context
+        # before the first of them, and the source text from that
+        # token's range start. A stop found when the held text is
+        # released can drop IDs after the stop-completing one, so
+        # these IDs are not reportable until the hold resolves --
+        # the same reason incremental-decode IDs wait (see
+        # undecoded_token_count). Only tracked with stop strings:
+        # without them nothing can drop a held ID.
+        self._guided_framing_pending_ids: list[int] = []
+        self._guided_framing_pending_ranges: list[tuple[int, int]] = []
+        self._guided_framing_pending_context_ids: list[int] = []
+        self._guided_framing_pending_source_text = ""
         # Spellings of tokens the tokenizer actually skips, discovered
         # from the token ids themselves: all_special_tokens is not
         # always complete (e.g. Qwen3.6 skips <tts_pad> without
@@ -3500,12 +3514,17 @@ class SglangStreamingPostProcessor:
 
     @property
     def undecoded_token_count(self) -> int:
-        """Count the latest generated IDs whose text is not decoded yet.
+        """Count the latest generated IDs whose text is not resolved yet.
 
-        A stop string found in that text can still drop them, so they are not
-        final. Zero for a request without stop strings.
+        IDs held by incremental decoding and IDs whose text the
+        guided-framing filter is holding as a possible split marker
+        both wait: a stop string found when that text is released
+        can still drop the IDs after the stop-completing one, so
+        they are not final. Zero for a request without stop strings.
         """
-        return len(self._pending_decode_ids) if self._stop_strings else 0
+        if not self._stop_strings:
+            return 0
+        return len(self._pending_decode_ids) + len(self._guided_framing_pending_ids)
 
     def _matched_stop_string(self, stop_reason: Any) -> str | None:
         if isinstance(stop_reason, str):
@@ -3541,6 +3560,76 @@ class SglangStreamingPostProcessor:
         )
         first = min(matches, default=None)
         return (first[0], first[3]) if first is not None else None
+
+    def _update_framing_pending_ids(
+        self,
+        context_ids: list[int],
+        held_ids: list[int],
+        token_ids: list[int],
+        original_text: str,
+        pending_len: int,
+        source_ends: list[int],
+    ) -> None:
+        """Recompute which IDs the framing hold still owns.
+
+        Called after a framing strip that began with *pending_len*
+        held characters or ended holding text. Candidates are the
+        previously held IDs plus this segment's; a candidate stays
+        held while its text range overlaps the new held suffix (an
+        empty range at the suffix start may own part of it, so it
+        stays whole). Ranges are recomputed only on segments that
+        touch the hold, so ordinary guided batches pay nothing.
+        """
+        if not self._stop_strings:
+            return
+        previous_ids = self._guided_framing_pending_ids
+        if not previous_ids and not self._guided_framing_pending:
+            return
+        current_ids = held_ids + token_ids
+        ranges = self._token_text_ranges(
+            current_ids, original_text, source_ends, context_ids
+        )
+        candidates = list(zip(previous_ids, self._guided_framing_pending_ranges)) + [
+            (token_id, (pending_len + start, pending_len + end))
+            for token_id, (start, end) in zip(current_ids, ranges)
+        ]
+        input_len = pending_len + len(original_text)
+        pending_start = input_len - len(self._guided_framing_pending)
+        remaining = (
+            [
+                (index, token_id, start, end)
+                for index, (token_id, (start, end)) in enumerate(candidates)
+                if end > pending_start or (start == end and end >= pending_start)
+            ]
+            if self._guided_framing_pending
+            else []
+        )
+        if not remaining:
+            self._guided_framing_pending_ids = []
+            self._guided_framing_pending_ranges = []
+            self._guided_framing_pending_context_ids = []
+            self._guided_framing_pending_source_text = ""
+            return
+        first_index, _, first_start, _ = remaining[0]
+        if previous_ids:
+            base_context = self._guided_framing_pending_context_ids
+            source_text = self._guided_framing_pending_source_text + original_text
+            source_origin = self._guided_framing_pending_ranges[0][0]
+        else:
+            base_context = context_ids
+            source_text = original_text
+            source_origin = pending_len
+        self._guided_framing_pending_context_ids = base_context + [
+            token_id for token_id, _ in candidates[:first_index]
+        ]
+        self._guided_framing_pending_ids = [token_id for _, token_id, _, _ in remaining]
+        self._guided_framing_pending_ranges = [
+            (start - pending_start, end - pending_start)
+            for _, _, start, end in remaining
+        ]
+        self._guided_framing_pending_source_text = source_text[
+            first_start - source_origin :
+        ]
 
     def _filter_stop_string_delta(
         self,
@@ -3983,6 +4072,17 @@ class SglangStreamingPostProcessor:
         framing_stripped = False
         original_decoded_text = decoded_text
         framing_pending_len = len(self._guided_framing_pending)
+        # Snapshot the framing hold before this segment resolves it:
+        # a stop found in the released text drops IDs from the
+        # hold, so the stop boundary below must span them.
+        framing_held_ids = list(self._guided_framing_pending_ids)
+        framing_held_context_ids = list(self._guided_framing_pending_context_ids)
+        framing_held_source_text = self._guided_framing_pending_source_text
+        framing_held_source_origin = (
+            self._guided_framing_pending_ranges[0][0]
+            if self._guided_framing_pending_ranges
+            else 0
+        )
         framing_source_ends: list[int] | None = None
         if (
             self._strip_guided_framing_markers
@@ -4033,6 +4133,15 @@ class SglangStreamingPostProcessor:
                 len(decoded_text),
                 new_pending_start,
             )
+            if decoded_complete:
+                self._update_framing_pending_ids(
+                    context_ids,
+                    held_ids,
+                    token_ids,
+                    original_decoded_text,
+                    framing_pending_len,
+                    framing_source_ends,
+                )
         if decoded_complete:
             self._assign_logprob_spans(
                 held_ids + token_ids,
@@ -4066,7 +4175,20 @@ class SglangStreamingPostProcessor:
             )
         else:
             finish_reason = "stop"
-            if framing_source_ends is not None:
+            boundary_context_ids = context_ids
+            boundary_ids = held_ids + token_ids + trailing_ids
+            if framing_source_ends is not None and framing_held_ids:
+                # The stop sits in text released from the framing
+                # hold (or after it): the boundary spans the held
+                # IDs, whose text precedes this segment's decode.
+                filtered_end = max(0, min(stop_end, len(decoded_text)))
+                source_end = framing_source_ends[filtered_end]
+                boundary_text = (framing_held_source_text + original_decoded_text)[
+                    : source_end - framing_held_source_origin
+                ]
+                boundary_context_ids = framing_held_context_ids
+                boundary_ids = framing_held_ids + boundary_ids
+            elif framing_source_ends is not None:
                 filtered_end = max(0, min(stop_end, len(decoded_text)))
                 unfiltered_end = max(
                     0,
@@ -4079,8 +4201,8 @@ class SglangStreamingPostProcessor:
             else:
                 boundary_text = decoded_text[:stop_end]
             self._local_stop_boundary = (
-                context_ids,
-                held_ids + token_ids + trailing_ids,
+                boundary_context_ids,
+                boundary_ids,
                 boundary_text,
                 hidden_count,
             )
