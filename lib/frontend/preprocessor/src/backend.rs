@@ -1578,8 +1578,9 @@ impl Decoder {
         flushed
     }
 
-    /// Snapshots stop-filter text, the inline-reasoning exemption phase, and incremental
-    /// token IDs without consuming either.
+    /// Snapshots stop-filter text, the inline-reasoning exemption phase (only when an
+    /// exemption is configured; the phase records whether it is still active, which the
+    /// retry cannot rederive), and incremental token IDs without consuming either.
     ///
     /// A streaming caller can attach this to a chunk so [`Self::new_with_checkpoint`] can
     /// reconstruct the decoder if the attempt is abandoned and retried elsewhere. Returns
@@ -1590,12 +1591,16 @@ impl Decoder {
             || !self.pending_token_ids.is_empty()
             || self.stop_exempt_until.is_some())
         .then(|| {
-            DecoderCheckpoint::with_reasoning_phase(
-                jailed_text,
-                self.pending_token_ids.clone(),
-                self.in_reasoning,
-                self.reasoning_tail.clone(),
-            )
+            if self.stop_exempt_until.is_some() {
+                DecoderCheckpoint::with_reasoning_phase(
+                    jailed_text,
+                    self.pending_token_ids.clone(),
+                    self.in_reasoning,
+                    self.reasoning_tail.clone(),
+                )
+            } else {
+                DecoderCheckpoint::new(jailed_text, self.pending_token_ids.clone())
+            }
         })
     }
 
@@ -3485,6 +3490,34 @@ mod tests {
         assert!(
             step.stop_trigger.is_some(),
             "stop fires in reasoning after a quoted closer example (known parser divergence)"
+        );
+    }
+
+    #[test]
+    fn test_checkpoint_omits_phase_when_exemption_inactive() {
+        let tokenizer: Arc<dyn traits::Tokenizer> = Arc::new(JailingTokenizer);
+        let mut decoder = Decoder::new(
+            dynamo_tokenizers::DecodeStream::new(tokenizer, &[], false),
+            StopConditions {
+                stop: Some(vec!["STOP".to_string()]),
+                ..Default::default()
+            },
+            false,
+            false,
+            false,
+            None,
+            None,
+        );
+        decoder
+            .process_decoded_text(Some("abcST".to_string()))
+            .unwrap();
+        let checkpoint = decoder
+            .checkpoint()
+            .expect("jailed text requires a checkpoint");
+        let (_, _, phase, _) = checkpoint.into_parts();
+        assert_eq!(
+            phase, None,
+            "an inactive exemption carries a derivable phase"
         );
     }
 
