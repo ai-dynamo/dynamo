@@ -91,14 +91,31 @@ fn configs_synced_with_membership(
     configs: &HashMap<WorkerId, ModelRuntimeConfig>,
     membership: &KvSourceMembershipView,
 ) -> bool {
-    membership.endpoint_resolution
-        == resolve_kv_state_endpoint(&membership.serving_endpoint, configs.values())
-        && configs.iter().all(|(worker_id, config)| {
-            config.kv_event_publishing_enabled == Some(false)
-                || membership
-                    .kv_event_publishing_enabled
-                    .contains_key(worker_id)
-        })
+    let mut has_publishing = false;
+    for (worker_id, config) in configs {
+        if config.kv_event_publishing_enabled == Some(false) {
+            continue;
+        }
+        has_publishing = true;
+        if !membership
+            .kv_event_publishing_enabled
+            .contains_key(worker_id)
+        {
+            return false;
+        }
+    }
+    if !has_publishing {
+        return true;
+    }
+    let publishing_resolution = resolve_kv_state_endpoint(
+        &membership.serving_endpoint,
+        configs
+            .values()
+            .filter(|config| config.kv_event_publishing_enabled != Some(false)),
+    );
+    membership.endpoint_resolution == publishing_resolution
+        || membership.endpoint_resolution
+            == resolve_kv_state_endpoint(&membership.serving_endpoint, configs.values())
 }
 
 impl State {
@@ -824,5 +841,111 @@ mod tests {
             .await
             .expect("gate should settle once membership endpoint resolution catches up")
             .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disabled_publisher_with_custom_endpoint_does_not_block_startup() {
+        let custom_endpoint = EndpointId {
+            namespace: "test".into(),
+            component: "kv".into(),
+            name: "state".into(),
+        };
+
+        // Case 1: Only a non-publishing worker exists and it advertises a custom
+        // kv_state_endpoint while membership still lags with an empty view.
+        let gate = StartupRecovery::default();
+        let (_mem_tx, mem_rx) = watch::channel(view(0));
+        let (_cfg_tx, cfg_rx) = watch::channel(HashMap::from([(
+            0_u64,
+            ModelRuntimeConfig {
+                kv_event_publishing_enabled: Some(false),
+                kv_state_endpoint: Some(custom_endpoint.clone()),
+                ..Default::default()
+            },
+        )]));
+        let cancel = CancellationToken::new();
+        reconcile(&gate, &mem_rx);
+
+        let started = Instant::now();
+        gate.wait_with_runtime_configs(mem_rx, Some(cfg_rx), &cancel)
+            .await
+            .unwrap();
+        assert!(started.elapsed() < MAX_WAIT);
+
+        // Case 2: A publishing worker is synced on the serving endpoint while a lagging
+        // non-publishing worker introduces a conflicting custom kv_state_endpoint.
+        let gate = StartupRecovery::default();
+        let mut synced_publisher = view(1);
+        synced_publisher
+            .kv_event_publishing_enabled
+            .insert(0, Some(true));
+        let (_mem_tx, mem_rx) = watch::channel(synced_publisher);
+        let (_cfg_tx, cfg_rx) = watch::channel(HashMap::from([
+            (
+                0_u64,
+                ModelRuntimeConfig {
+                    kv_event_publishing_enabled: Some(true),
+                    ..Default::default()
+                },
+            ),
+            (
+                1_u64,
+                ModelRuntimeConfig {
+                    kv_event_publishing_enabled: Some(false),
+                    kv_state_endpoint: Some(custom_endpoint.clone()),
+                    ..Default::default()
+                },
+            ),
+        ]));
+        reconcile(&gate, &mem_rx);
+        register(&gate, 0, 0).finish();
+
+        let started = Instant::now();
+        gate.wait_with_runtime_configs(mem_rx, Some(cfg_rx), &cancel)
+            .await
+            .unwrap();
+        assert!(started.elapsed() < MAX_WAIT);
+
+        // Case 3: Once membership catches up to the same mixed config and resolves to
+        // Ambiguous, startup still settles promptly without stalling for MAX_WAIT.
+        let gate = StartupRecovery::default();
+        let mut ambiguous = view(2);
+        let endpoints = vec![custom_endpoint.clone(), ambiguous.serving_endpoint.clone()];
+        ambiguous.endpoint_resolution = KvStateEndpointResolution::Ambiguous {
+            endpoints: endpoints.clone(),
+        };
+        ambiguous.kv_event_publishing_enabled.insert(0, Some(true));
+        ambiguous.kv_event_publishing_enabled.insert(1, Some(false));
+        for status in ambiguous.sources.values_mut() {
+            *status =
+                KvSourceStatus::Ambiguous(crate::membership::KvSourceAmbiguity::EndpointMapping {
+                    endpoints: endpoints.clone(),
+                });
+        }
+        let (_mem_tx, mem_rx) = watch::channel(ambiguous);
+        let (_cfg_tx, cfg_rx) = watch::channel(HashMap::from([
+            (
+                0_u64,
+                ModelRuntimeConfig {
+                    kv_event_publishing_enabled: Some(true),
+                    ..Default::default()
+                },
+            ),
+            (
+                1_u64,
+                ModelRuntimeConfig {
+                    kv_event_publishing_enabled: Some(false),
+                    kv_state_endpoint: Some(custom_endpoint),
+                    ..Default::default()
+                },
+            ),
+        ]));
+        reconcile(&gate, &mem_rx);
+
+        let started = Instant::now();
+        gate.wait_with_runtime_configs(mem_rx, Some(cfg_rx), &cancel)
+            .await
+            .unwrap();
+        assert!(started.elapsed() < MAX_WAIT);
     }
 }

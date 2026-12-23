@@ -415,7 +415,7 @@ pub(crate) async fn start_subscriber(
     let cancel = cancellation_token.child_token();
     let cancellation_guard = cancel.clone().drop_guard();
     let startup_recovery = wait_for_recovery.then(StartupRecovery::default);
-    let state_router = start_state_agent_router(
+    let (membership_watch, state_completion) = start_state_agent_router(
         endpoint.component().clone(),
         indexer.clone(),
         membership_watch.clone(),
@@ -423,23 +423,8 @@ pub(crate) async fn start_subscriber(
         cancel.child_token(),
         startup_recovery.clone(),
     )
-    .await;
-    let (membership_watch, state_completion) = match state_router {
-        Ok(state_router) => state_router.into_parts(),
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                "State-agent source watcher failed to start; continuing with legacy KV events"
-            );
-            let (completion_tx, completion_rx) = oneshot::channel();
-            let task_cancel = cancel.child_token();
-            runtime.spawn(async move {
-                task_cancel.cancelled().await;
-                let _ = completion_tx.send(());
-            });
-            (membership_watch, completion_rx)
-        }
-    };
+    .await
+    .into_parts();
     let client = WorkerQueryClient::spawn(
         endpoint.component().clone(),
         IndexerRecoveryTarget::new(indexer.clone()),

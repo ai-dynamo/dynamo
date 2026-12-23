@@ -26,8 +26,8 @@ use dynamo_router_protocol::worker::WorkerWithDpRank;
 use dynamo_runtime::{
     component::Component,
     discovery::{
-        DiscoveryEvent, DiscoveryInstance, DiscoveryInstanceId, DiscoveryQuery, DiscoveryStream,
-        EventScope, EventSourceInstanceId, EventSourceQuery,
+        Discovery, DiscoveryEvent, DiscoveryInstance, DiscoveryInstanceId, DiscoveryQuery,
+        DiscoveryStream, EventScope, EventSourceInstanceId, EventSourceQuery,
     },
     protocols::EndpointId,
     traits::DistributedRuntimeProvider,
@@ -617,8 +617,10 @@ fn update_recognized_on_membership(
     recognized_tx.send_replace(recognized);
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn open_state_agent_scope(
     component: &Component,
+    discovery: &Arc<dyn Discovery>,
     indexer: &Indexer,
     membership: &KvSourceMembershipWatch,
     endpoint: EndpointId,
@@ -626,7 +628,6 @@ async fn open_state_agent_scope(
     fence: &SharedFence,
     scope_cancel: CancellationToken,
 ) -> Result<StateAgentScope> {
-    let discovery = component.drt().discovery();
     let source_stream = discovery
         .list_and_watch(
             DiscoveryQuery::EventSources(EventSourceQuery::endpoint_topic(
@@ -640,6 +641,7 @@ async fn open_state_agent_scope(
     let (fenced_tx, fenced_rx) = mpsc::unbounded_channel();
     let fence_task = match start_observation_fence(
         component.clone(),
+        discovery.clone(),
         indexer.clone(),
         membership.clone(),
         endpoint.clone(),
@@ -672,7 +674,29 @@ pub(crate) async fn start_state_agent_router(
     expected_block_size: u32,
     cancellation_token: CancellationToken,
     startup_recovery: Option<StartupRecovery>,
-) -> Result<KvStateRouterHandle> {
+) -> KvStateRouterHandle {
+    let discovery = component.drt().discovery();
+    start_state_agent_router_with_discovery(
+        component,
+        discovery,
+        indexer,
+        membership,
+        expected_block_size,
+        cancellation_token,
+        startup_recovery,
+    )
+    .await
+}
+
+async fn start_state_agent_router_with_discovery(
+    component: Component,
+    discovery: Arc<dyn Discovery>,
+    indexer: Indexer,
+    membership: KvSourceMembershipWatch,
+    expected_block_size: u32,
+    cancellation_token: CancellationToken,
+    startup_recovery: Option<StartupRecovery>,
+) -> KvStateRouterHandle {
     let (recognized_tx, recognized_rx) =
         watch::channel(source_mode_suppressed_workers(&membership.borrow()));
     let legacy_membership = filtered_legacy_membership(
@@ -686,39 +710,51 @@ pub(crate) async fn start_state_agent_router(
         ..Default::default()
     }));
     let initial_endpoint = membership.borrow().resolved_kv_state_endpoint().cloned();
-    let initial_scope = match initial_endpoint {
-        Some(endpoint) => Some(
-            open_state_agent_scope(
-                &component,
-                &indexer,
-                &membership,
-                endpoint,
-                &recognized_tx,
-                &fence,
-                cancellation_token.child_token(),
-            )
-            .await?,
-        ),
-        None => None,
+    let (initial_scope, retry_initial_endpoint) = match initial_endpoint {
+        Some(endpoint) => match open_state_agent_scope(
+            &component,
+            &discovery,
+            &indexer,
+            &membership,
+            endpoint.clone(),
+            &recognized_tx,
+            &fence,
+            cancellation_token.child_token(),
+        )
+        .await
+        {
+            Ok(scope) => (Some(scope), None),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    %endpoint,
+                    "Failed to open initial V2 KV state watches; retrying in background"
+                );
+                (None, Some(endpoint))
+            }
+        },
+        None => (None, None),
     };
     component.drt().runtime().secondary().spawn(async move {
         run_state_agent_supervisor(
             indexer,
             membership,
             component,
+            discovery,
             expected_block_size,
             recognized_tx,
             fence,
             initial_scope,
+            retry_initial_endpoint,
             cancellation_token,
         )
         .await;
         let _ = completion_tx.send(());
     });
-    Ok(KvStateRouterHandle {
+    KvStateRouterHandle {
         legacy_membership,
         completion: completion_rx,
-    })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -726,10 +762,12 @@ async fn run_state_agent_supervisor(
     indexer: Indexer,
     mut membership: KvSourceMembershipWatch,
     component: Component,
+    discovery: Arc<dyn Discovery>,
     expected_block_size: u32,
     recognized_tx: watch::Sender<HashSet<WorkerWithDpRank>>,
     fence: SharedFence,
     mut initial_scope: Option<StateAgentScope>,
+    mut retry_initial_endpoint: Option<EndpointId>,
     cancel: CancellationToken,
 ) {
     let mut retry_delay = RECONCILE_RETRY_INITIAL_BACKOFF;
@@ -740,6 +778,7 @@ async fn run_state_agent_supervisor(
         let current_view = membership.borrow_and_update().clone();
         update_recognized_on_membership(&current_view, &recognized_tx);
         let Some(endpoint) = current_view.resolved_kv_state_endpoint().cloned() else {
+            retry_initial_endpoint = None;
             if let Some(scope) = initial_scope.take() {
                 scope.shutdown().await;
             }
@@ -756,6 +795,14 @@ async fn run_state_agent_supervisor(
             continue;
         };
 
+        if retry_initial_endpoint.take().as_ref() == Some(&endpoint) {
+            if !wait_for_retry(retry_delay, &mut membership, &cancel).await {
+                break;
+            }
+            retry_delay = (retry_delay * 2).min(RECONCILE_RETRY_MAX_BACKOFF);
+            continue;
+        }
+
         let scope = match initial_scope.take() {
             Some(scope) if scope.endpoint == endpoint => scope,
             stale => {
@@ -765,6 +812,7 @@ async fn run_state_agent_supervisor(
                 }
                 match open_state_agent_scope(
                     &component,
+                    &discovery,
                     &indexer,
                     &membership,
                     endpoint.clone(),
@@ -809,12 +857,14 @@ async fn run_state_agent_supervisor(
             indexer.clone(),
             &mut membership,
             component.clone(),
+            discovery.clone(),
             endpoint,
             expected_block_size,
             source_stream,
             recognized_tx.clone(),
             fence.clone(),
             fenced_rx,
+            None,
             scope_cancel.clone(),
         )
         .await;
@@ -838,6 +888,7 @@ async fn run_state_agent_supervisor(
 #[allow(clippy::too_many_arguments)]
 async fn start_observation_fence(
     component: Component,
+    discovery: Arc<dyn Discovery>,
     indexer: Indexer,
     mut membership: KvSourceMembershipWatch,
     endpoint: EndpointId,
@@ -846,7 +897,6 @@ async fn start_observation_fence(
     fenced_tx: mpsc::UnboundedSender<Affected>,
     cancel: CancellationToken,
 ) -> Result<tokio::task::JoinHandle<()>> {
-    let discovery = component.drt().discovery();
     let mut sources = discovery
         .list_and_watch(
             DiscoveryQuery::EventSources(EventSourceQuery::endpoint_topic(
@@ -976,12 +1026,14 @@ async fn run_state_agent_router(
     indexer: Indexer,
     membership: &mut KvSourceMembershipWatch,
     component: Component,
+    discovery: Arc<dyn Discovery>,
     endpoint: EndpointId,
     expected_block_size: u32,
     mut source_stream: DiscoveryStream,
     recognized_tx: watch::Sender<HashSet<WorkerWithDpRank>>,
     fence: SharedFence,
     mut fenced_rx: mpsc::UnboundedReceiver<Affected>,
+    mut ingest_task: Option<tokio::task::JoinHandle<()>>,
     cancel: CancellationToken,
 ) -> StateAgentScopeExit {
     let initial_view = membership.borrow().clone();
@@ -989,7 +1041,6 @@ async fn run_state_agent_router(
         return StateAgentScopeExit::Rebind;
     }
     let mut attachment_stream: Option<DiscoveryStream> = None;
-    let mut ingest_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut transport: Option<Arc<RuntimeWorkerQueryTransport>> = None;
     let mut sources = HashMap::new();
     let mut attachments = HashMap::new();
@@ -1022,6 +1073,8 @@ async fn run_state_agent_router(
             Retry,
             /// An input V2 routing depends on ended; it stays withdrawn.
             Ended(&'static str),
+            /// The V2 live-ingest JoinHandle has already been awaited to completion.
+            IngestEnded,
             Cancelled,
         }
         let input = tokio::select! {
@@ -1046,7 +1099,7 @@ async fn run_state_agent_router(
                     Some(task) => { let _ = task.await; }
                     None => std::future::pending().await,
                 }
-            } => Input::Ended("V2 KV state event ingest ended"),
+            } => Input::IngestEnded,
             result = recovery_rx.recv() => Input::Recovery(result.map(Box::new)),
             _ = wait_for_retry_deadline(retries.next_deadline()) => Input::Retry,
         };
@@ -1094,6 +1147,19 @@ async fn run_state_agent_router(
             Input::Ended(reason) => {
                 exit = fail_closed_until_cancelled_or_rebind(
                     &endpoint, reason, membership, &fence, &indexer, &cancel,
+                )
+                .await;
+                break;
+            }
+            Input::IngestEnded => {
+                ingest_task = None;
+                exit = fail_closed_until_cancelled_or_rebind(
+                    &endpoint,
+                    "V2 KV state event ingest ended",
+                    membership,
+                    &fence,
+                    &indexer,
+                    &cancel,
                 )
                 .await;
                 break;
@@ -1229,6 +1295,7 @@ async fn run_state_agent_router(
         if !sources.is_empty() && transport.is_none() {
             match start_state_agent_consumers(
                 &component,
+                &discovery,
                 &endpoint,
                 live_ingest.clone(),
                 cancel.child_token(),
@@ -1511,6 +1578,7 @@ fn recovery_retry_is_current(
 
 async fn start_state_agent_consumers(
     component: &Component,
+    discovery: &Arc<dyn Discovery>,
     endpoint: &EndpointId,
     live_ingest: Arc<LiveIngest>,
     cancel: CancellationToken,
@@ -1519,9 +1587,7 @@ async fn start_state_agent_consumers(
     RuntimeWorkerQueryTransport,
     tokio::task::JoinHandle<()>,
 )> {
-    let attachments = component
-        .drt()
-        .discovery()
+    let attachments = discovery
         .list_and_watch(
             DiscoveryQuery::EventSources(EventSourceQuery::endpoint_topic(
                 endpoint.clone(),
@@ -3788,8 +3854,7 @@ mod tests {
             cancel.clone(),
             None,
         )
-        .await
-        .unwrap();
+        .await;
         let (mut legacy_membership, completion) = handle.into_parts();
 
         // Register a V2 source + attachment on the custom KV-state endpoint for worker (17, 3).
@@ -3852,6 +3917,237 @@ mod tests {
         .expect(
             "V2 state-agent router should rebind to custom kv_state_endpoint and recognize worker",
         );
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), completion)
+            .await
+            .expect("state-agent supervisor should exit on cancellation");
+        drt.shutdown();
+    }
+
+    #[tokio::test]
+    async fn run_state_agent_router_rebinds_cleanly_after_ingest_task_ends() {
+        use crate::membership::KvSourceMembershipCoordinator;
+        use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
+        use dynamo_runtime::{
+            DistributedRuntime, Runtime,
+            discovery::EventTransportKind,
+            distributed::{DiscoveryBackend, DistributedConfig, RequestPlaneMode},
+            storage::kv::Selector,
+        };
+
+        let drt = DistributedRuntime::new(
+            Runtime::from_current().unwrap(),
+            DistributedConfig {
+                discovery_backend: DiscoveryBackend::KvStore(Selector::Memory),
+                nats_config: None,
+                request_plane: RequestPlaneMode::Tcp,
+                response_plane: None,
+                event_transport_kind: EventTransportKind::Zmq,
+            },
+        )
+        .await
+        .unwrap();
+        let serving = EndpointId::from("ns.worker.generate");
+        let next_endpoint = EndpointId::from("ns.kv.state");
+        let component = drt.namespace("ns").unwrap().component("router").unwrap();
+        let (cfg_tx, cfg_rx) = watch::channel(HashMap::<u64, ModelRuntimeConfig>::new());
+        let coordinator =
+            KvSourceMembershipCoordinator::start(serving.clone(), cfg_rx, drt.discovery());
+        let mut membership = coordinator.subscribe();
+        let (recognized_tx, _recognized_rx) = watch::channel(HashSet::new());
+        let fence = Arc::new(Mutex::new(ProjectionFence::default()));
+        let (_fenced_tx, fenced_rx) = mpsc::unbounded_channel();
+        let source_stream: DiscoveryStream = Box::pin(futures::stream::pending());
+        let cancel = CancellationToken::new();
+
+        // Spawn an ingest task that ends immediately while discovery stays open.
+        let (ingest_done_tx, ingest_done_rx) = oneshot::channel();
+        let ended_ingest = tokio::spawn(async move {
+            let _ = ingest_done_tx.send(());
+        });
+
+        let router_task = tokio::spawn({
+            let discovery = drt.discovery();
+            let endpoint = serving.clone();
+            let cancel = cancel.clone();
+            async move {
+                run_state_agent_router(
+                    Indexer::None,
+                    &mut membership,
+                    component,
+                    discovery,
+                    endpoint,
+                    4,
+                    source_stream,
+                    recognized_tx,
+                    fence,
+                    fenced_rx,
+                    Some(ended_ingest),
+                    cancel,
+                )
+                .await
+            }
+        });
+
+        ingest_done_rx.await.unwrap();
+        tokio::task::yield_now().await;
+
+        // Change the resolved KV-state endpoint so fail_closed_until_cancelled_or_rebind
+        // exits with Rebind; cleanup must not poll the already-completed ingest JoinHandle.
+        cfg_tx.send_replace(HashMap::from([(
+            17,
+            ModelRuntimeConfig {
+                kv_state_endpoint: Some(next_endpoint),
+                ..Default::default()
+            },
+        )]));
+
+        let exit = tokio::time::timeout(Duration::from_secs(5), router_task)
+            .await
+            .expect("state-agent router should exit on endpoint rebind")
+            .expect("state-agent router must not panic awaiting a completed ingest JoinHandle");
+        assert!(matches!(exit, StateAgentScopeExit::Rebind));
+
+        cancel.cancel();
+        drt.shutdown();
+    }
+
+    #[tokio::test]
+    async fn state_agent_router_retries_after_initial_discovery_open_failure() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::membership::KvSourceMembershipCoordinator;
+        use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
+        use dynamo_runtime::{
+            DistributedRuntime, Runtime,
+            discovery::{DiscoverySpec, EventTransportKind},
+            distributed::{DiscoveryBackend, DistributedConfig, RequestPlaneMode},
+            storage::kv::Selector,
+        };
+
+        struct FailOnceDiscovery {
+            inner: Arc<dyn Discovery>,
+            remaining_failures: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl Discovery for FailOnceDiscovery {
+            fn instance_id(&self) -> u64 {
+                self.inner.instance_id()
+            }
+
+            async fn register_internal(&self, spec: DiscoverySpec) -> Result<DiscoveryInstance> {
+                self.inner.register_internal(spec).await
+            }
+
+            async fn unregister(&self, instance: DiscoveryInstance) -> Result<()> {
+                self.inner.unregister(instance).await
+            }
+
+            async fn list(&self, query: DiscoveryQuery) -> Result<Vec<DiscoveryInstance>> {
+                self.inner.list(query).await
+            }
+
+            async fn list_and_watch(
+                &self,
+                query: DiscoveryQuery,
+                cancel_token: Option<CancellationToken>,
+            ) -> Result<DiscoveryStream> {
+                if self
+                    .remaining_failures
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    anyhow::bail!("transient discovery watch error");
+                }
+                self.inner.list_and_watch(query, cancel_token).await
+            }
+        }
+
+        let drt = DistributedRuntime::new(
+            Runtime::from_current().unwrap(),
+            DistributedConfig {
+                discovery_backend: DiscoveryBackend::KvStore(Selector::Memory),
+                nats_config: None,
+                request_plane: RequestPlaneMode::Tcp,
+                response_plane: None,
+                event_transport_kind: EventTransportKind::Zmq,
+            },
+        )
+        .await
+        .unwrap();
+        let serving = EndpointId::from("ns.worker.generate");
+        let component = drt.namespace("ns").unwrap().component("router").unwrap();
+
+        let selected_owner = owner(4);
+        let worker = WorkerWithDpRank::new(17, 3);
+        let source = source_advertisement(selected_owner);
+        let attachment = attachment_advertisement(selected_owner, 7);
+        let _source_reg = drt
+            .discovery()
+            .register(DiscoverySpec::EventSource {
+                scope: EventScope::Endpoint {
+                    endpoint: serving.clone(),
+                },
+                topic: KV_STATE_SOURCE_TOPIC_V2.to_string(),
+                publisher_id: source.publisher_id,
+                metadata: serde_json::to_value(&source).unwrap(),
+            })
+            .await
+            .unwrap();
+        let _attachment_reg = drt
+            .discovery()
+            .register(DiscoverySpec::EventSource {
+                scope: EventScope::Endpoint {
+                    endpoint: serving.clone(),
+                },
+                topic: KV_STATE_ATTACHMENT_TOPIC_V2.to_string(),
+                publisher_id: attachment_record_id(
+                    attachment.publisher_id,
+                    attachment.attachment_generation,
+                ),
+                metadata: serde_json::to_value(&attachment).unwrap(),
+            })
+            .await
+            .unwrap();
+
+        let (_cfg_tx, cfg_rx) = watch::channel(HashMap::from([(
+            worker.worker_id,
+            ModelRuntimeConfig {
+                data_parallel_start_rank: 3,
+                data_parallel_size: 1,
+                ..Default::default()
+            },
+        )]));
+        let coordinator =
+            KvSourceMembershipCoordinator::start(serving.clone(), cfg_rx, drt.discovery());
+
+        let flaky_discovery: Arc<dyn Discovery> = Arc::new(FailOnceDiscovery {
+            inner: drt.discovery(),
+            remaining_failures: AtomicUsize::new(1),
+        });
+        let cancel = CancellationToken::new();
+        let handle = start_state_agent_router_with_discovery(
+            component,
+            flaky_discovery,
+            Indexer::None,
+            coordinator.subscribe(),
+            4,
+            cancel.clone(),
+            None,
+        )
+        .await;
+        let (mut legacy_membership, completion) = handle.into_parts();
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            legacy_membership
+                .wait_for(|view| view.status(&worker) == Some(&KvSourceStatus::Suppressed))
+                .await
+                .unwrap();
+        })
+        .await
+        .expect("V2 state-agent supervisor should retry and recognize worker after initial watch failure");
 
         cancel.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(5), completion)
