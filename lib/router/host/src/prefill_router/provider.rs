@@ -87,6 +87,23 @@ pub trait PrefillEndpointProvider: Send + Sync {
 #[derive(Default)]
 pub(crate) struct TestEndpointProvider {
     configs: parking_lot::Mutex<std::collections::HashMap<EndpointId, RuntimeConfigWatch>>,
+    kv_transfer_constraints:
+        parking_lot::Mutex<std::collections::HashMap<WorkerId, RoutingConstraints>>,
+}
+
+#[cfg(test)]
+impl TestEndpointProvider {
+    /// Report `constraints` as this worker's KV transfer constraints, which the model manager
+    /// otherwise derives from the worker's topology config.
+    pub(crate) fn set_kv_transfer_constraints(
+        &self,
+        worker: WorkerId,
+        constraints: RoutingConstraints,
+    ) {
+        self.kv_transfer_constraints
+            .lock()
+            .insert(worker, constraints);
+    }
 }
 
 #[cfg(test)]
@@ -119,12 +136,16 @@ impl PrefillEndpointProvider for TestEndpointProvider {
         worker: WorkerId,
     ) -> anyhow::Result<PrefillWorkerInfo> {
         use dynamo_model_card::local_model::runtime_config::DISAGG_PREFILL_CANCEL_ANYTIME_V1;
+        let kv_transfer_constraints = self.kv_transfer_constraints.lock().get(&worker).cloned();
         let configs = self.configs.lock();
         let Some(configs) = configs.get(endpoint) else {
-            return Ok(PrefillWorkerInfo::default());
+            return Ok(PrefillWorkerInfo {
+                kv_transfer_constraints,
+                ..Default::default()
+            });
         };
         let configs = configs.borrow();
-        Ok(configs
+        let mut info = configs
             .get(&worker)
             .map_or_else(PrefillWorkerInfo::default, |config| PrefillWorkerInfo {
                 disaggregated_endpoint: config.disaggregated_endpoint.clone(),
@@ -132,7 +153,9 @@ impl PrefillEndpointProvider for TestEndpointProvider {
                 supports_cancel_anytime: config
                     .supports_runtime_capability(DISAGG_PREFILL_CANCEL_ANYTIME_V1),
                 kv_transfer_constraints: None,
-            }))
+            });
+        info.kv_transfer_constraints = kv_transfer_constraints;
+        Ok(info)
     }
 
     async fn kv_chooser_for_with_policy_and_client(
