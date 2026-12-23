@@ -1,14 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Version selection and example patching for component compatibility tests."""
+"""Deployment example patching for component compatibility tests."""
 
 import json
-import re
-from dataclasses import dataclass
 from pathlib import Path
 
 from tests.deploy.dgd_utils import DeploymentSpec
+from tests.deploy.n2_matrix import VersionPair, runtime_version
 
 MODELS = {
     "chat": ("Qwen/Qwen3-0.6B", "c1899de289a04d12100db370d81485cdf75e47ca"),
@@ -17,47 +16,6 @@ MODELS = {
         "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3",
     ),
 }
-
-DEFAULT_RELEASE_LINE = "1.6"
-
-
-@dataclass(frozen=True)
-class VersionPair:
-    name: str
-    frontend: str
-    worker: str
-
-
-def version_matrix(
-    releases: dict, line: str, frontend: str, worker: str
-) -> list[VersionPair]:
-    major, minor = map(int, line.split("."))
-    if minor < 2:
-        raise ValueError("N-2 requires two preceding minor versions in the same major")
-    required = [f"{major}.{minor - age}" for age in (1, 2)]
-    missing = [release for release in required if release not in releases]
-    if missing:
-        raise ValueError(
-            f"N-2 release catalog for release line {line} is missing: "
-            f"{', '.join(missing)}"
-        )
-    pairs = []
-    for age, release in enumerate(required, start=1):
-        previous = releases[release]
-        pairs.extend(
-            [
-                VersionPair(f"old-frontend-{age}", previous["frontend"], worker),
-                VersionPair(f"old-worker-{age}", frontend, previous["worker"]),
-            ]
-        )
-    return pairs
-
-
-def runtime_version(image: str) -> str:
-    match = re.search(r":(\d+\.\d+\.\d+)(?:[-.@]|$)", image)
-    if match is None:
-        raise ValueError(f"Image tag must start with its runtime version: {image}")
-    return match[1]
 
 
 def compatibility_spec(
