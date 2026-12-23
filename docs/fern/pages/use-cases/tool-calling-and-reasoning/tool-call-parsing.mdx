@@ -426,7 +426,7 @@ The **Upstream name** field shows where the vLLM or SGLang parser name differs f
 
         **Upstream name:** <Badge intent="note" minimal>Dynamo-only</Badge>
 
-        **Notes:** Harmony channel format
+        **Notes:** In native V2 Chat Completions streams, Harmony numbers visible tool calls from zero within each choice. For example, two fragments of the first call and the start of the second call have `tool_calls[].index` values of `0, 0, 1`.
       </Accordion>
     </AccordionGroup>
   </Accordion>
