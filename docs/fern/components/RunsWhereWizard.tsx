@@ -25,6 +25,7 @@
  */
 
 import { ARTIFACTS, CUDA_HISTORY, CURRENT_TAG, RELEASES, type CudaRow } from "./releases.data";
+import { VersionedLink } from "./VersionedLink";
 
 interface BackendOption {
   id: string;
@@ -266,9 +267,9 @@ function WizardDataRow({ row, backendLabel }: { row: WizardRow; backendLabel: st
   return (
     <div className="dynref-ww-row" data-backend={row.backendId} data-cuda={row.major}>
       <span className="dynref-ww-version">
-        <a className="dynref-mono dynref-ww-link" href={row.href}>
+        <VersionedLink className="dynref-mono dynref-ww-link" href={row.href}>
           {row.version}
-        </a>
+        </VersionedLink>
       </span>
       <span>
         {row.toolkits.map((toolkit) => (

@@ -333,6 +333,88 @@ async def test_worker_restart_outside_transfer_defers_planning(controller, capac
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("max_total_gpus", [16, 24], ids=["at_ceiling", "headroom"])
+async def test_graceful_worker_replacement_outside_transfer_defers_planning(
+    policy, capacity, max_total_gpus
+):
+    """A deleted worker overlaps its replacement until its grace period ends."""
+    data = policy.model_dump()
+    data.update(min_total_gpus=8, max_total_gpus=max_total_gpus)
+    controller = ManagedAllocationController(
+        AllocationPolicy.model_validate(data), capacity
+    )
+    await controller.reconcile_once()
+    capacity.snapshots["batch"] = replace(
+        capacity.snapshots["batch"],
+        observed_replicas=3,
+        ready_replicas=1,
+        terminating_replicas=1,
+        settled=False,
+    )
+    controller.submit("interactive", 3, "i1")
+    await controller.reconcile_once()
+    assert controller.phase == "ready" and controller.active is None
+    assert controller.status("batch").allocation.terminating_replicas == 1
+    assert capacity.writes == []
+
+    capacity.settle("batch")
+    await controller.reconcile_once()
+    assert controller.phase == "ready" and controller.active is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("max_total_gpus", [16, 24], ids=["at_ceiling", "headroom"])
+async def test_extra_worker_that_outlives_a_replacement_stops_mutations(
+    policy, capacity, max_total_gpus
+):
+    data = policy.model_dump()
+    data.update(min_total_gpus=8, max_total_gpus=max_total_gpus)
+    controller = ManagedAllocationController(
+        AllocationPolicy.model_validate(data), capacity
+    )
+    await controller.reconcile_once()
+    capacity.snapshots["batch"] = replace(
+        capacity.snapshots["batch"],
+        observed_replicas=3,
+        terminating_replicas=1,
+        settled=False,
+    )
+    await controller.reconcile_once()
+    assert controller.phase == "ready"
+
+    # The old Pod is gone, yet the pool still holds a worker nobody granted.
+    capacity.snapshots["batch"] = replace(
+        capacity.snapshots["batch"], terminating_replicas=0
+    )
+    await controller.reconcile_once()
+    assert controller.phase == "recovery_required"
+    assert capacity.writes == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("donor_settled", [False, True], ids=["ceiling", "expected"])
+async def test_worker_replacement_during_transfer_still_stops_mutations(
+    controller, capacity, donor_settled
+):
+    controller.submit("interactive", 3, "i1")
+    await controller.reconcile_once()
+    assert controller.active is not None and capacity.writes == [("batch", 1)]
+    if donor_settled:
+        # Back under the ceiling, so only the per-pool check can catch it.
+        capacity.settle("batch")
+    capacity.snapshots["interactive"] = replace(
+        capacity.snapshots["interactive"],
+        observed_replicas=3,
+        ready_replicas=1,
+        terminating_replicas=1,
+        settled=False,
+    )
+    await controller.reconcile_once()
+    assert controller.phase == "recovery_required"
+    assert capacity.writes == [("batch", 1)]
+
+
+@pytest.mark.asyncio
 async def test_incomplete_observation_is_not_zero_capacity(controller, capacity):
     del capacity.snapshots["batch"]
     controller.submit("interactive", 3, "i1")
@@ -492,6 +574,7 @@ class Endpoint:
         self.name = name
 
     async def serve_endpoint(self, callback, **kwargs):
+        self.runtime.serve_tasks.append(asyncio.current_task())
         self.runtime.endpoints[self.name] = callback
         if len(self.runtime.endpoints) == self.runtime.endpoint_count:
             self.runtime.registered.set()
@@ -506,6 +589,7 @@ class Runtime:
         self.endpoint_count = endpoint_count
         self.drain_error = None
         self.endpoints = {}
+        self.serve_tasks = []
         self.registered = asyncio.Event()
         self.stopped = asyncio.Event()
         self.shutdowns = 0
@@ -657,3 +741,80 @@ async def test_entrypoint_signal_stop_reports_drain_failure(
             await asyncio.gather(task, return_exceptions=True)
         signal.signal(signal.SIGTERM, original)
     assert runtime.shutdowns == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_managed_entrypoint_stops_controller_when_endpoints_return(
+    policy, capacity, monkeypatch
+):
+    """Runtime shutdown stops the controller before it can scale again."""
+    controller = ManagedAllocationController(
+        policy, capacity, poll_interval_seconds=0.001
+    )
+    runtime, task = start_entrypoint(monkeypatch, policy, capacity, controller)
+    try:
+        await asyncio.wait_for(runtime.registered.wait(), 2)
+        runtime.shutdown()
+        await asyncio.wait_for(task, 2)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert controller.phase == "recovery_required"
+    assert controller.reason.startswith("controller stopped")
+    writes = list(capacity.writes)
+    controller.submit("interactive", 3, "i1")
+    assert capacity.writes == writes
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_managed_entrypoint_cancels_endpoints_when_controller_fails(
+    policy, capacity, monkeypatch
+):
+    """A controller failure reaches the caller and stops every endpoint."""
+    controller = ManagedAllocationController(
+        policy, capacity, poll_interval_seconds=0.001
+    )
+    runtime, task = start_entrypoint(monkeypatch, policy, capacity, controller)
+    try:
+        await asyncio.wait_for(runtime.registered.wait(), 2)
+        capacity.error = RuntimeError("controller bug")
+        with pytest.raises(RuntimeError, match="controller bug"):
+            await asyncio.wait_for(task, 2)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert controller.phase == "recovery_required"
+    assert all(endpoint_task.cancelled() for endpoint_task in runtime.serve_tasks)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("cancel_controller", [False, True])
+async def test_managed_entrypoint_reports_error_when_both_tasks_finish(
+    policy, capacity, monkeypatch, cancel_controller
+):
+    """Controller errors take precedence; cancellation leaves endpoint errors visible."""
+    controller = ManagedAllocationController(
+        policy, capacity, poll_interval_seconds=0.001
+    )
+    runtime, task = start_entrypoint(monkeypatch, policy, capacity, controller)
+
+    async def finish_controller():
+        await runtime.stopped.wait()
+        if cancel_controller:
+            raise asyncio.CancelledError()
+        raise RuntimeError("controller bug")
+
+    monkeypatch.setattr(controller, "run", finish_controller)
+    runtime.drain_error = RuntimeError("endpoint bug")
+    try:
+        await asyncio.wait_for(runtime.registered.wait(), 2)
+        runtime.shutdown()
+        expected = "endpoint bug" if cancel_controller else "controller bug"
+        with pytest.raises(RuntimeError, match=expected):
+            await asyncio.wait_for(task, 2)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

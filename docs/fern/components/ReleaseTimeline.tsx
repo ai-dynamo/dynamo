@@ -21,6 +21,7 @@ import {
   type Release,
   type ReleaseKind,
 } from "./releases.data";
+import { VersionedLink } from "./VersionedLink";
 
 const TL_CSS = `
 .dynref-tl {
@@ -185,6 +186,7 @@ function TimelineEntry({ release, isLast }: { release: Release; isLast: boolean 
     release.kind === "stable"
       ? release.notesSummary ?? release.note ?? release.delta
       : release.delta ?? release.note;
+  const versionHref = release.notesHref ?? release.github;
   return (
     <div className="dynref-tl-item">
       <div className="dynref-tl-rail">
@@ -193,13 +195,13 @@ function TimelineEntry({ release, isLast }: { release: Release; isLast: boolean 
       </div>
       <div className="dynref-tl-body">
         <div className="dynref-tl-head">
-          {release.notesHref || release.github ? (
-            <a
+          {versionHref ? (
+            <VersionedLink
               className="dynref-mono dynref-tl-version"
-              href={release.notesHref ?? release.github}
+              href={versionHref}
             >
               {release.version}
-            </a>
+            </VersionedLink>
           ) : (
             <span className="dynref-mono dynref-tl-version">{release.version}</span>
           )}
