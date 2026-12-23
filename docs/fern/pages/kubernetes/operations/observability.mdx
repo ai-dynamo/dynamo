@@ -553,14 +553,8 @@ multinode worker.
 ### Use Model-Specific Frontend Readiness
 
 For a runtime that supports serving-aware model readiness, set the frontend's readiness probe to
-`/v1/models/<model>/ready`. Replace `org/model-name` below with the exact served model name.
-Model names can contain slashes.
-
-Keep the model ID `<model>/ready` unregistered while using this probe. For example, a ready model
-registered as `org/model-name/ready` returns `200 OK` with its model metadata. That status passes
-the Kubernetes `httpGet` probe even if `org/model-name` is unready.
-
-Apply this override to the frontend component of your DGD:
+`/v1/models/<model>/ready`. Replace `org/model-name` below with the exact served model name; model
+names containing slashes are supported. Apply this override to the frontend component of your DGD:
 
 ```yaml
 spec:

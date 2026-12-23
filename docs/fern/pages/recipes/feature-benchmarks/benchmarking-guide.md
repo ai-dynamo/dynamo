@@ -115,53 +115,13 @@ examples in [examples/backends](https://github.com/ai-dynamo/dynamo/tree/main/ex
 
 #### Step 2: Port-Forward and Run a Single Benchmark
 
-Keep the port-forward running in a separate terminal.
+> **Wait for model readiness.** Before benchmarking, ensure your deployment has fully loaded the model. Check pod logs or hit the health endpoint (`curl http://localhost:8000/health`) — it should return `200 OK` before you proceed.
 
 ```bash
-kubectl port-forward -n <namespace> svc/<frontend-service-name> 8000:8000
-```
+# Port-forward the frontend service
+kubectl port-forward -n <namespace> svc/<frontend-service-name> 8000:8000 > /dev/null 2>&1 &
 
-Wait for the readiness endpoint to return `200 OK` with `"ready": true` for
-the model you pass to `--model`. URL-encode the model name if it contains a slash.
-If you know a model named `<model>/ready` is registered, use the inference check
-below directly.
-The example uses `jq` and makes up to 20 requests with a five-second timeout per
-request.
-
-```bash
-(
-  READINESS_URL='http://localhost:8000/v1/models/<url-encoded-model-name>/ready'
-  for ((attempt = 1; attempt <= 20; attempt++)); do
-    if result=$(curl -fs --max-time 5 -w '\n%{http_code}' "$READINESS_URL") &&
-      [[ "$result" == *$'\n200' ]]; then
-      body=${result%$'\n200'}
-      if jq -es 'length == 1 and .[0].ready == true' <<< "$body" >/dev/null; then
-        echo 'Model is ready.'
-        exit 0
-      fi
-      if jq -e '.object == "model" and (has("ready") | not)' <<< "$body" >/dev/null; then
-        echo 'The URL returned model metadata. Use the inference check below.' >&2
-        exit 1
-      fi
-    fi
-    if ((attempt < 20)); then
-      sleep 10
-    fi
-  done
-  echo 'Timed out waiting for model readiness. Use the inference check below.' >&2
-  exit 1
-)
-```
-
-If a model named `<model>/ready` is registered, the readiness URL selects that
-model. It returns `200 OK` with model metadata and no `ready` field, or
-`503 Service Unavailable` if the selected model is unready. If the model ID
-collides or the poll times out, send a short request to the inference endpoint
-you plan to benchmark. Use the same model name you pass to `--model`.
-
-Once the readiness check or the short inference request succeeds, run AIPerf.
-
-```bash
+# Run a single benchmark
 aiperf profile \
     --model <your-model-name> \
     --url http://localhost:8000 \
@@ -193,8 +153,7 @@ This produces results in `artifacts/` and prints a summary table to the console:
 
 *Actual numbers will vary based on model size, hardware, batch size, and network conditions. Client-side benchmarks include port-forwarding overhead — use [server-side benchmarking](#server-side-benchmarking-in-cluster) for accurate performance measurement.*
 
-If you only need one benchmark run, press Ctrl+C in the port-forward terminal.
-To run the concurrency sweep, leave the port-forward running.
+To stop the port-forward when done: `kill %1` (or `kill <PID>`).
 
 #### Step 3: Concurrency Sweep for Pareto Analysis
 
@@ -222,18 +181,11 @@ done
 
 #### Step 4: [If Comparative] Benchmark a Second Deployment
 
-Press Ctrl+C in the port-forward terminal to stop forwarding to deployment A.
-Tear down deployment A and deploy deployment B with a different configuration.
-In the same port-forward terminal, start forwarding to deployment B:
+Teardown deployment A and deploy deployment B with a different configuration. Kill the previous port-forward (`kill %1`), then repeat:
 
 ```bash
-kubectl port-forward -n <namespace> svc/<frontend-service-b> 8000:8000
-```
+kubectl port-forward -n <namespace> svc/<frontend-service-b> 8000:8000 > /dev/null 2>&1 &
 
-Check deployment B's model readiness as in Step 2, then repeat the sweep in the
-benchmark terminal:
-
-```bash
 for c in 1 2 5 10 50 100; do
     aiperf profile \
         --model "$MODEL" \
@@ -247,8 +199,6 @@ for c in 1 2 5 10 50 100; do
         --artifact-dir "artifacts/deployment-b/c$c"
 done
 ```
-
-Press Ctrl+C in the port-forward terminal when the second sweep finishes.
 
 #### Step 5: Generate Visualizations
 
@@ -375,11 +325,9 @@ Deploy a `DynamoGraphDeployment` using a matching
 [Dynamo Recipe](https://github.com/ai-dynamo/dynamo/tree/main/recipes), the
 [Model Deployment](../../kubernetes/model-deployment/introduction.mdx), or the backend
 examples in [examples/backends](https://github.com/ai-dynamo/dynamo/tree/main/examples/backends).
-Expose the frontend service. Before running the benchmark job, check that
-`GET /v1/models/<model>/ready` returns `200 OK` with `"ready": true` on that
-service for the model you set as `MODEL` below. URL-encode the model name if it contains
-a slash. If a registered `<model>/ready` shadows the readiness endpoint, send a short
-request to the configured inference endpoint with your `MODEL` and check that it succeeds.
+Ensure it has a frontend service exposed and the model is fully loaded before
+running benchmarks — check pod logs or verify the health endpoint returns
+`200 OK`.
 
 #### Step 2: Configure and Run Benchmark Job
 

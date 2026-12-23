@@ -76,22 +76,10 @@ finish.
 
 ## Model-Specific Serving Readiness
 
-`GET /v1/models/<model>/ready` checks that a single worker set has the required
-worker roles, a usable serving engine, and all applicable HTTP inference routes
-enabled. For disaggregated deployments, the worker set must have the required
-prefill and decode roles. The check uses the model catalog without sending
-an inference request or waiting for every worker replica or KV-cache event.
-
-If a model is registered with the ID `foo/ready`, `GET /v1/models/foo/ready`
-selects that exact model. It returns `200 OK` with model metadata and no
-`ready` field when `foo/ready` is ready, or `503 Service Unavailable` when it
-is unready. To check whether `foo` can serve requests in this case, send a
-short inference request using `foo` as the model ID.
-
-For a Kubernetes `httpGet` probe of `<model>`, keep the model ID
-`<model>/ready` unregistered. Kubernetes checks the HTTP status without reading
-the `ready` field, so a `200 OK` metadata response from `foo/ready` passes the
-probe even when `foo` is unready.
+`GET /v1/models/<model>/ready` checks the selected model's declared worker topology,
+usable serving engine, and enabled HTTP inference routes. It does not send a canary inference
+request or wait for every worker replica or KV-cache event to arrive. For disaggregated deployments,
+the required worker roles must be available before the topology is ready.
 
 | HTTP status | Meaning |
 | --- | --- |
