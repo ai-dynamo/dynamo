@@ -81,6 +81,68 @@ pub(super) fn configure_selection(selected: &mut SystemOneExecutionSelection) {
         .insert("vllm_causal_decision_v1".into(), true.into());
 }
 
+#[test]
+#[serial_test::serial]
+fn readiness_requires_public_generate_only_for_a_matching_format() {
+    use super::super::super::service_v2::{
+        HttpService, SGLANG_ENABLE_GENERATE_ENV, VLLM_ENABLE_INFERENCE_V1_GENERATE_ENV,
+    };
+    use dynamo_model_card::{endpoint_type::EndpointType, frontend_config::FrontendApiConfig};
+
+    dynamo_generate_format::test_formats::install();
+    for vllm_generate in [None, Some("1")] {
+        temp_env::with_vars(
+            [
+                (dynamo_generate_format::FORMAT_ENV, None),
+                (SGLANG_ENABLE_GENERATE_ENV, Some("1")),
+                (VLLM_ENABLE_INFERENCE_V1_GENERATE_ENV, vllm_generate),
+            ],
+            || {
+                let mut config = FrontendApiConfig::default();
+                config.set_systemone_enabled(true);
+                let service = HttpService::builder()
+                    .frontend_api_config(config)
+                    .build()
+                    .unwrap();
+                let state = service.state_clone();
+                let mut selected = selection(TestEngine::new(EngineBehavior::Success));
+                configure_selection(&mut selected);
+                let mut workers = dynamo_discovery::WorkerSet::new(
+                    "worker".into(),
+                    "worker".into(),
+                    selected.card,
+                );
+                let dynamo_discovery::DecisionEngine::DynamoFrontend {
+                    engine,
+                    preprocessor,
+                    ..
+                } = selected.engine
+                else {
+                    panic!("expected frontend decision engine");
+                };
+                workers.set_generate_engine(engine);
+                workers.set_systemone_preprocessor(preprocessor);
+                assert!(workers.has_decision_engine() && workers.live_worker_count() > 0);
+                assert!(
+                    state
+                        .manager()
+                        .add_worker_set("test-model", "worker", workers)
+                );
+
+                let model = state.manager().get_model("test-model").unwrap();
+                assert!(state.model_http_routes_ready(&model));
+                service
+                    .enable_model_endpoint(EndpointType::Generate, false)
+                    .unwrap();
+                assert_eq!(
+                    state.model_http_routes_ready(&model),
+                    vllm_generate.is_none()
+                );
+            },
+        );
+    }
+}
+
 #[tokio::test]
 async fn mixed_profiles_route_the_whole_request_before_admission() {
     let service = super::super::super::service_v2::HttpService::builder()

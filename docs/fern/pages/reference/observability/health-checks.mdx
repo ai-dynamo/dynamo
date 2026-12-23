@@ -102,10 +102,6 @@ qualifying namespace has a usable HTTP serving engine and all applicable HTTP
 inference routes enabled. The check uses the model catalog without sending an
 inference request or waiting for every worker replica or KV-cache event.
 
-If a registered model's exact ID matches the full suffix, such as `foo/ready`,
-the request resolves to that model's metadata. Check for `"ready": true` in
-the response to confirm readiness.
-
 | HTTP status | Meaning |
 | --- | --- |
 | `200 OK` | The selected model is ready to serve through its registered HTTP routes |

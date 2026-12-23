@@ -2055,6 +2055,14 @@ pub mod kserve_test {
             .save_model_card("test_tensor_model", tensor_card)
             .unwrap();
 
+        manager
+            .add_chat_completions_model(
+                "chat-only",
+                "chat-card",
+                Arc::new(StreamingEngineAdapter::new(make_echo_engine())),
+            )
+            .unwrap();
+
         // Start services
         let cancel_token = CancellationToken::new();
         let grpc_task = service.spawn(cancel_token.clone()).await;
@@ -2066,6 +2074,47 @@ pub mod kserve_test {
         // Wait for services to be ready
         let mut grpc_client = get_ready_client(grpc_port, 10).await;
         wait_for_http_ready(http_metrics_port, 10).await;
+
+        let base = format!("http://127.0.0.1:{http_metrics_port}/v1/models");
+        let client = reqwest::Client::new();
+        let listing: serde_json::Value = client
+            .get(&base)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ids = listing["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|model| model["id"].as_str().unwrap())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            ids,
+            ["test_model", "test_tensor_model"].into_iter().collect()
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/chat-only"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/test_tensor_model/ready"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
 
         // Test completion model
         grpc_client
@@ -2250,6 +2299,22 @@ pub mod kserve_test {
             )
             .unwrap();
         manager.remove_tensor_model("tensor").unwrap();
+        if with_template {
+            // The configured template redirects empty-name requests away from this engine.
+            // Its target is not registered yet, so this model cannot make the server ready.
+            manager
+                .add_completions_model("", "empty-card", Arc::new(SplitEngine {}))
+                .unwrap();
+        }
+        let chat_ready = client
+            .model_ready(Request::new(ModelReadyRequest {
+                name: "chat-only".into(),
+                version: String::new(),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .ready;
         assert!(
             !client
                 .server_ready(Request::new(ServerReadyRequest {}))
@@ -2272,6 +2337,23 @@ pub mod kserve_test {
         tensor_workers.set_tensor_engine(tensor);
         tensor_workers.set_instance_watcher(watcher);
         manager.add_worker_set("mixed", "tensor-workers", tensor_workers);
+        let mixed_model_ready = || {
+            Request::new(ModelReadyRequest {
+                name: "mixed".into(),
+                version: String::new(),
+            })
+        };
+        let mixed_ready = client
+            .model_ready(mixed_model_ready())
+            .await
+            .unwrap()
+            .into_inner()
+            .ready;
+        assert_eq!(
+            (chat_ready, mixed_ready),
+            (false, false),
+            "KServe ModelReady must reject chat-only models and mixed models with no live tensor worker"
+        );
         assert_eq!(
             client
                 .server_ready(Request::new(ServerReadyRequest {}))
@@ -2290,6 +2372,15 @@ pub mod kserve_test {
             },
         );
 
+        assert_eq!(
+            client
+                .model_ready(ModelReadyRequest::default())
+                .await
+                .unwrap()
+                .into_inner()
+                .ready,
+            with_template,
+        );
         if with_template {
             let response = timeout(
                 Duration::from_secs(5),
@@ -2305,6 +2396,14 @@ pub mod kserve_test {
         }
 
         worker_ids.send(vec![1]).unwrap();
+        assert!(
+            client
+                .model_ready(mixed_model_ready())
+                .await
+                .unwrap()
+                .into_inner()
+                .ready
+        );
         assert!(
             client
                 .server_ready(Request::new(ServerReadyRequest {}))

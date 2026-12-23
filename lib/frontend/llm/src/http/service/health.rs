@@ -20,7 +20,7 @@ pub fn health_check_router(
     );
     (
         docs,
-        router.with_state(Arc::new(move || state.has_any_http_ready_model())),
+        router.with_state(Arc::new(move || state.has_any_serving_ready_model())),
     )
 }
 

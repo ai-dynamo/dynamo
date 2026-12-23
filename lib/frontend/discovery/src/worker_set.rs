@@ -486,24 +486,9 @@ impl WorkerSet {
         }
     }
 
-    /// Whether this set has any engine capable of producing output for an
-    /// inference request. Single source of truth for the "is something attached
-    /// that can serve a request?" question — keep the engine-kind list here so
-    /// new modalities don't need to be added in multiple readiness predicates.
+    /// Whether this set has an engine capable of serving an inference request.
     pub fn has_any_serving_engine(&self) -> bool {
-        self.has_chat_engine()
-            || self.has_completions_engine()
-            || self.has_embeddings_engine()
-            || self.has_classify_engine()
-            || self.has_pooling_engine()
-            || self.has_rerank_engine()
-            || self.has_images_engine()
-            || self.has_tensor_engine()
-            || self.has_videos_engine()
-            || self.has_audios_engine()
-            || self.has_transcriptions_engine()
-            || self.has_realtime_engine()
-            || self.has_action_engine()
+        !self.engine_model_types().is_empty()
             || self.has_generate_engine()
             || self.has_canonical_decision_engine()
     }
@@ -593,8 +578,8 @@ impl WorkerSet {
         Some(rx.borrow().iter().copied().collect())
     }
 
-    /// Number of active workers in this set, derived from the Client's discovery watcher.
-    /// Returns 1 for in-process models (no watcher) since they always have one local worker.
+    /// Reported discovery count used for request selection weights and accounting.
+    /// An in-process set has no watcher and counts as one worker.
     pub fn worker_count(&self) -> usize {
         match &self.instance_count_rx {
             Some(rx) => rx.borrow().len(),
@@ -684,10 +669,6 @@ impl WorkerSet {
         self.decision_profile.as_ref()
     }
 
-    pub fn has_ready_decision_engine(&self) -> bool {
-        self.has_decision_engine() && self.decision_worker_count() > 0
-    }
-
     pub fn has_decision_engine(&self) -> bool {
         match self.decision_profile() {
             Some((DecisionExecution::WorkerCanonicalV1, _)) => self.has_canonical_decision_engine(),
@@ -698,7 +679,9 @@ impl WorkerSet {
         }
     }
 
-    pub(crate) fn decision_worker_count(&self) -> usize {
+    /// Live workers still admitted to this set. A stopped set or closed watcher
+    /// can retain its last reported discovery count.
+    pub fn live_worker_count(&self) -> usize {
         if self
             .lifecycle_cancellation
             .as_ref()

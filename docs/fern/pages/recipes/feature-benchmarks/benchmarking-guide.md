@@ -115,28 +115,13 @@ examples in [examples/backends](https://github.com/ai-dynamo/dynamo/tree/main/ex
 
 #### Step 2: Port-Forward and Run a Single Benchmark
 
-Keep the port-forward running in a separate terminal.
+> **Wait for model readiness.** Before benchmarking, ensure your deployment has fully loaded the model. Check pod logs or hit the health endpoint (`curl http://localhost:8000/health`) — it should return `200 OK` before you proceed.
 
 ```bash
-kubectl port-forward -n <namespace> svc/<frontend-service-name> 8000:8000
-```
+# Port-forward the frontend service
+kubectl port-forward -n <namespace> svc/<frontend-service-name> 8000:8000 > /dev/null 2>&1 &
 
-Wait for the readiness endpoint to return `200 OK` with `"ready": true` for
-the model you pass to `--model`. URL-encode the model name if it contains a slash.
-The example uses `jq` to check the response.
-
-```bash
-READINESS=$(curl -fsS 'http://localhost:8000/v1/models/<url-encoded-model-name>/ready') && \
-jq -es 'length == 1 and .[0].ready == true' <<< "$READINESS" >/dev/null
-```
-
-If a model named `<model>/ready` is registered, the readiness URL resolves to that
-model's metadata. In that case, send a short request to the inference endpoint you
-plan to benchmark, using the same model name you pass to `--model`.
-
-Once the readiness check or the short inference request succeeds, run AIPerf.
-
-```bash
+# Run a single benchmark
 aiperf profile \
     --model <your-model-name> \
     --url http://localhost:8000 \
@@ -340,11 +325,9 @@ Deploy a `DynamoGraphDeployment` using a matching
 [Dynamo Recipe](https://github.com/ai-dynamo/dynamo/tree/main/recipes), the
 [Model Deployment](../../kubernetes/model-deployment/introduction.mdx), or the backend
 examples in [examples/backends](https://github.com/ai-dynamo/dynamo/tree/main/examples/backends).
-Expose the frontend service. Before running the benchmark job, check that
-`GET /v1/models/<model>/ready` returns `200 OK` with `"ready": true` on that
-service for the model you set as `MODEL` below. URL-encode the model name if it contains
-a slash. If a registered `<model>/ready` shadows the readiness endpoint, send a short
-request to the configured inference endpoint with your `MODEL` and check that it succeeds.
+Ensure it has a frontend service exposed and the model is fully loaded before
+running benchmarks — check pod logs or verify the health endpoint returns
+`200 OK`.
 
 #### Step 2: Configure and Run Benchmark Job
 
