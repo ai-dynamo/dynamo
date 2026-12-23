@@ -1224,6 +1224,33 @@ class DynamoVllmConfig(ConfigBase):
                 "--transcription-worker cannot be combined with --enable-lora."
             )
 
+    def _validate_pooling_role(self, flag: str) -> None:
+        """Constraints shared by the classify and rerank pooling roles."""
+        if self.disaggregation_mode != DisaggregationMode.AGGREGATED:
+            mode = (
+                self.disaggregation_mode.value
+                if isinstance(self.disaggregation_mode, DisaggregationMode)
+                else self.disaggregation_mode
+            )
+            raise ValueError(
+                f"{flag} is only valid with --disaggregation-mode=agg (got {mode}). "
+                "Pooling models do not have prefill/decode phases."
+            )
+        if self.enable_multimodal:
+            raise ValueError(f"{flag} cannot be combined with multimodal flags.")
+        if self.benchmark_mode is not None:
+            raise ValueError(
+                f"{flag} cannot be combined with --benchmark-mode. "
+                "Benchmark mode injects InstrumentedScheduler, which is a "
+                "generation scheduler and not compatible with pooling engines."
+            )
+        if self.headless:
+            raise ValueError(
+                f"{flag} cannot be combined with --headless. "
+                "Headless mode returns before WorkerFactory.create(), so the "
+                "worker's endpoint would never be registered."
+            )
+
     def _validate_classify_worker_exclusivity(self) -> None:
         """Classify worker is aggregated-only and exclusive of multimodal /
         embedding roles. Mirrors the embedding-worker constraints — both are
@@ -1235,28 +1262,7 @@ class DynamoVllmConfig(ConfigBase):
                 "--classify-worker and --embedding-worker are mutually exclusive; "
                 "a worker registers exactly one pooling model type."
             )
-        if self.disaggregation_mode != DisaggregationMode.AGGREGATED:
-            raise ValueError(
-                "--classify-worker is only valid with --disaggregation-mode=agg "
-                f"(got {self.disaggregation_mode.value if isinstance(self.disaggregation_mode, DisaggregationMode) else self.disaggregation_mode}). "
-                "Pooling models do not have prefill/decode phases."
-            )
-        if self.enable_multimodal:
-            raise ValueError(
-                "--classify-worker cannot be combined with multimodal flags."
-            )
-        if self.benchmark_mode is not None:
-            raise ValueError(
-                "--classify-worker cannot be combined with --benchmark-mode. "
-                "Benchmark mode injects InstrumentedScheduler, which is a "
-                "generation scheduler and not compatible with pooling engines."
-            )
-        if self.headless:
-            raise ValueError(
-                "--classify-worker cannot be combined with --headless. "
-                "Headless mode returns before WorkerFactory.create(), so the "
-                "classify/pooling endpoint would never be registered."
-            )
+        self._validate_pooling_role("--classify-worker")
         if getattr(getattr(self, "engine_args", None), "enable_lora", False):
             raise ValueError(
                 "--classify-worker cannot be combined with --enable-lora. "
@@ -1275,27 +1281,12 @@ class DynamoVllmConfig(ConfigBase):
                 "--rerank-worker cannot be combined with --embedding-worker or "
                 "--classify-worker; a worker registers exactly one pooling role."
             )
-        if self.disaggregation_mode != DisaggregationMode.AGGREGATED:
+        self._validate_pooling_role("--rerank-worker")
+        if self.gms_shadow_mode:
             raise ValueError(
-                "--rerank-worker is only valid with --disaggregation-mode=agg "
-                f"(got {self.disaggregation_mode.value if isinstance(self.disaggregation_mode, DisaggregationMode) else self.disaggregation_mode}). "
-                "Pooling models do not have prefill/decode phases."
-            )
-        if self.enable_multimodal:
-            raise ValueError(
-                "--rerank-worker cannot be combined with multimodal flags."
-            )
-        if self.benchmark_mode is not None:
-            raise ValueError(
-                "--rerank-worker cannot be combined with --benchmark-mode. "
-                "Benchmark mode injects InstrumentedScheduler, which is a "
-                "generation scheduler and not compatible with pooling engines."
-            )
-        if self.headless:
-            raise ValueError(
-                "--rerank-worker cannot be combined with --headless. "
-                "Headless mode returns before WorkerFactory.create(), so the "
-                "rerank endpoint would never be registered."
+                "--rerank-worker cannot be combined with --gms-shadow-mode. "
+                "The rerank worker does not wait for the failover lock, so a "
+                "standby would serve next to the primary."
             )
         engine_args = getattr(self, "engine_args", None)
         if engine_args is not None and engine_args.enable_lora:

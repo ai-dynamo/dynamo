@@ -73,8 +73,6 @@ if [[ -n "${MAX_MODEL_LEN:-}" ]]; then
     MAX_MODEL_LEN_ARGS=(--max-model-len "$MAX_MODEL_LEN")
 fi
 
-# Run a pooling AsyncLLM worker. Prefix caching remains disabled by the
-# pooling-family worker default because pooling requests have no decode phase.
 DYN_SYSTEM_PORT=${DYN_SYSTEM_PORT:-8081} \
     python3 -m dynamo.vllm \
     --rerank-worker \
@@ -84,5 +82,4 @@ DYN_SYSTEM_PORT=${DYN_SYSTEM_PORT:-8081} \
     $GPU_MEM_ARGS \
     "${EXTRA_ARGS[@]}" &
 
-# Exit on the first process failure; the EXIT trap tears down the remainder.
 wait_any_exit

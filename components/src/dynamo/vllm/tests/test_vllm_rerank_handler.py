@@ -58,6 +58,7 @@ def _make_context(stopped: bool = False) -> MagicMock:
 
     context = MagicMock()
     context.id.return_value = "engine-request"
+    context.trace_headers.return_value = None
     context.async_killed_or_stopped.side_effect = _killed_or_stopped
     return context
 
@@ -102,7 +103,7 @@ class TestGenerate:
                 {"score": 0.1, "index": 0, "document": "bread"},
             ]
         ]
-        (vllm_request,) = serving.await_args.args
+        vllm_request, _raw_request = serving.await_args.args
         assert vllm_request.model == "reranker"
         assert vllm_request.query == "What is Dynamo?"
         assert vllm_request.documents == ["bread", "Dynamo serves inference."]
@@ -127,7 +128,7 @@ class TestGenerate:
         )
 
         assert outputs == [[{"score": 0.9, "index": 1}]]
-        (vllm_request,) = serving.await_args.args
+        vllm_request, _raw_request = serving.await_args.args
         assert vllm_request.top_n == 1
         # Without a model on the wire request, the served model name is used.
         assert vllm_request.model == "reranker"
@@ -188,6 +189,34 @@ class TestGenerate:
             await _collect(handler, {"query": "q", "documents": ["a"]}, _make_context())
 
     @pytest.mark.asyncio
+    async def test_too_many_documents_become_invalid_argument(self, monkeypatch):
+        monkeypatch.setenv("VLLM_MAX_COMPLETION_PROMPTS", "2")
+        serving = AsyncMock()
+        handler = _make_handler(serving)
+
+        with pytest.raises(InvalidArgument, match="maximum allowed count of 2"):
+            await _collect(
+                handler, {"query": "q", "documents": ["a", "b", "c"]}, _make_context()
+            )
+        serving.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_forwards_trace_headers(self):
+        headers = {"traceparent": f"00-{'1' * 32}-{'2' * 16}-01"}
+        serving = AsyncMock(return_value=_vllm_response([(0, 0.5)]))
+        context = _make_context()
+        context.trace_headers.return_value = headers
+
+        await _collect(
+            _make_handler(serving), {"query": "q", "documents": ["a"]}, context
+        )
+
+        _request, raw_request = serving.await_args.args
+        assert await ServingScores._get_trace_headers(None, raw_request.headers) == (
+            headers
+        )
+
+    @pytest.mark.asyncio
     async def test_queue_overflow_is_scoped_to_this_worker(self):
         serving = AsyncMock(side_effect=QueueOverflowError())
         handler = _make_handler(serving)
@@ -200,7 +229,7 @@ class TestGenerate:
     async def test_cancelled_request_stops_scoring_without_output(self):
         cancelled = asyncio.Event()
 
-        async def _never_finishes(_request):
+        async def _never_finishes(_request, _raw_request):
             try:
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
@@ -219,7 +248,7 @@ class TestGenerate:
     @pytest.mark.timeout(30)
     @pytest.mark.asyncio
     async def test_shutdown_raises_engine_shutdown(self):
-        async def _never_finishes(_request):
+        async def _never_finishes(_request, _raw_request):
             await asyncio.Event().wait()
 
         shutdown_event = asyncio.Event()

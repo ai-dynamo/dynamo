@@ -388,7 +388,7 @@ With `--benchmark-mode` set and no points file, passing a legacy flag together w
 ## Validation rules
 
 - `--embedding-worker` is only valid with `--disaggregation-mode=agg` (or the default aggregated mode) and cannot be combined with `--enable-multimodal` or `--benchmark-mode`.
-- `--rerank-worker` is only valid with `--disaggregation-mode=agg` (or the default aggregated mode) and cannot be combined with `--embedding-worker`, `--classify-worker`, `--enable-multimodal`, `--transcription-worker`, `--endpoint-types realtime`, `--systemone-serial`, `--benchmark-mode`, `--headless`, or `--enable-lora`. It is also rejected in snapshot mode (`DYN_SNAPSHOT_CONTROL_DIR` is set).
+- `--rerank-worker` is only valid with `--disaggregation-mode=agg` (or the default aggregated mode) and cannot be combined with `--embedding-worker`, `--classify-worker`, `--enable-multimodal`, `--transcription-worker`, `--endpoint-types realtime`, `--systemone-serial`, `--benchmark-mode`, `--headless`, `--gms-shadow-mode`, or `--enable-lora`. It is also rejected in snapshot mode (`DYN_SNAPSHOT_CONTROL_DIR` is set).
 - `--benchmark-mode` cannot be combined with `--data-parallel-size` greater than `1` unless the model is a mixture-of-experts (MoE) model. The attention-DP self-benchmark needs the data-parallel ranks to run as one coordinated group, which vLLM does only for MoE models; the worker rejects this combination at startup, before it loads the model.
 
 ## Related pages

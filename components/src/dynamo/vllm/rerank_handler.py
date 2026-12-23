@@ -13,6 +13,7 @@ rerankers such as Qwen3-Reranker get their score template from
 import asyncio
 import json
 import logging
+from types import SimpleNamespace
 from typing import Any, AsyncIterator, Optional
 
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
@@ -124,19 +125,20 @@ class RerankWorkerHandler:
         """Handle one internal rerank wire request."""
         documents = request["documents"]
         top_n = request.get("top_n")
-        rerank_request = RerankRequest(
-            model=request.get("model") or self.model_name,
-            query=request["query"],
-            documents=documents,
-            # vLLM uses 0 for "return every document".
-            top_n=top_n if top_n is not None else 0,
-            # The caller's documents are attached below, so vLLM need not
-            # serialize them back.
-            return_documents=False,
-            request_id=context.id(),
-        )
-
         try:
+            # Building the request can also reject it, e.g. for more documents
+            # than VLLM_MAX_COMPLETION_PROMPTS.
+            rerank_request = RerankRequest(
+                model=request.get("model") or self.model_name,
+                query=request["query"],
+                documents=documents,
+                # vLLM uses 0 for "return every document".
+                top_n=top_n if top_n is not None else 0,
+                # The caller's documents are attached below, so vLLM need not
+                # serialize them back.
+                return_documents=False,
+                request_id=context.id(),
+            )
             response = await self._score(rerank_request, context)
         except VLLMClientError as error:
             # For example, a query and document longer than the model's limit.
@@ -165,7 +167,9 @@ class RerankWorkerHandler:
         which abort their engine requests. Returns ``None`` when the request
         was cancelled and raises ``EngineShutdown`` on worker shutdown.
         """
-        score_task = asyncio.create_task(self.serving(rerank_request))
+        # vLLM reads only the headers here, to parent its request spans.
+        raw_request = SimpleNamespace(headers=context.trace_headers() or {})
+        score_task = asyncio.create_task(self.serving(rerank_request, raw_request))
         stopped = asyncio.ensure_future(context.async_killed_or_stopped())
         waiters: set[asyncio.Future[Any]] = {score_task, stopped}
         shutdown_task: Optional[asyncio.Task[Any]] = None

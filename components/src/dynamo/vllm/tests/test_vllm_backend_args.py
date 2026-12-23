@@ -587,6 +587,7 @@ class TestRerankWorkerExclusivity:
             ("enable_multimodal", True, "multimodal"),
             ("benchmark_mode", "agg", "benchmark-mode"),
             ("headless", True, "headless"),
+            ("gms_shadow_mode", True, "gms-shadow-mode"),
             ("engine_args", SimpleNamespace(enable_lora=True), "enable-lora"),
         ],
     )
@@ -641,11 +642,13 @@ class TestParseArgsLoraExclusivity:
 
     def test_rerank_worker_with_systemone_serial_is_rejected(self):
         with pytest.raises(ValueError, match="--rerank-worker"):
-            self._parse(["--rerank-worker", "--systemone-serial"])
+            self._parse(
+                ["--rerank-worker", "--no-embedding-worker", "--systemone-serial"]
+            )
 
     def test_rerank_worker_with_enable_lora_is_rejected(self):
         with pytest.raises(ValueError, match="enable-lora"):
-            self._parse(["--rerank-worker", "--enable-lora"])
+            self._parse(["--rerank-worker", "--no-embedding-worker", "--enable-lora"])
 
     def test_enable_lora_alone_is_accepted(self):
         config = self._parse(["--enable-lora"])

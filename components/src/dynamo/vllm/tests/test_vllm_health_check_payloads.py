@@ -73,6 +73,15 @@ def test_env_override_preserves_marker(monkeypatch, make):
     assert make().to_dict().get(HEALTH_CHECK_KEY) is True
 
 
+def test_rerank_env_override_replaces_probe(monkeypatch):
+    override = {"query": "custom query", "documents": ["custom document"]}
+    monkeypatch.setenv("DYN_HEALTH_CHECK_PAYLOAD", json.dumps(override))
+
+    payload = VllmRerankHealthCheckPayload(model_name="reranker").to_dict()
+
+    assert payload == {**override, HEALTH_CHECK_KEY: True}
+
+
 def test_embedding_payload_shape_matches_handler_contract():
     """``VllmEmbeddingHealthCheckPayload`` must produce the
     ``{model, input}`` shape that ``EmbeddingWorkerHandler.generate``
