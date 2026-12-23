@@ -800,3 +800,124 @@ class TestGuidedJsonFourthReviewRegressions:
         content, tokens = _stream_content_and_logprob_tokens(post, [[1, 2, 3]])
         assert content == "foo"
         assert tokens == ["foo"]
+
+
+class TestGuidedJsonFifthReviewRegressions:
+    """Consecutive byte-fallback characters keep separate spans."""
+
+    def _byte_tokenizer(self):
+        # Byte-fallback ids are 100 + byte value. Decoding an
+        # incomplete UTF-8 sequence yields one replacement
+        # character per byte, so the prefix decodes of one emoji
+        # are "�", "��", "���", then shrink to "🙂" when the
+        # last byte completes it.
+        class _ByteTokenizer:
+            _pieces = {
+                0: b"<|message_model|>",
+                3: b"<|end_message|>",
+                5: b'{"text": "',
+                6: b'"}',
+            }
+            _special_ids = {0, 3}
+            all_special_tokens = ["<|message_model|>", "<|end_message|>"]
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                raw = b"".join(
+                    bytes([token_id - 100])
+                    if token_id >= 100
+                    else self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+                out = []
+                index = 0
+                while index < len(raw):
+                    for size in (1, 2, 3, 4):
+                        chunk = raw[index : index + size]
+                        try:
+                            char = chunk.decode("utf-8")
+                        except UnicodeDecodeError:
+                            continue
+                        if len(char) == 1 and char.encode("utf-8") == chunk:
+                            out.append(char)
+                            index += size
+                            break
+                    else:
+                        out.append("\ufffd")
+                        index += 1
+                return "".join(out)
+
+        return _ByteTokenizer()
+
+    @staticmethod
+    def _byte_ids(text):
+        return [100 + byte for byte in text.encode("utf-8")]
+
+    def test_consecutive_byte_fallback_characters_keep_first_logprobs(self):
+        # Both emoji are byte-fallback ids in one scored batch and
+        # the stop covers the second: completing the first emoji
+        # shrinks its decoded prefix from three replacement
+        # characters to one, which must not span both emoji
+        # jointly and drop the first one's logprobs with the stop.
+        ids = self._byte_ids("🙂🙂X")
+        batches = [[ids], [[token_id] for token_id in ids]] + [
+            [ids[:split], ids[split:]] for split in range(1, len(ids))
+        ]
+        for batch in batches:
+            post = SglangStreamingPostProcessor(
+                tokenizer=self._byte_tokenizer(),
+                tool_call_parser=None,
+                reasoning_parser=None,
+                stop_strings={"🙂X"},
+            )
+            content, tokens = _stream_content_and_logprob_tokens(post, batch)
+            assert content == "🙂", batch
+            assert tokens == ["", "", "", "🙂"], batch
+
+        # Mixed widths, including a replacement character spelled
+        # by its own three byte ids: each completed character is
+        # separated, so a stop after it keeps exactly its bytes.
+        ids = self._byte_ids("é€🙂�🙂X")
+        for stop, expected_content, expected_count in [
+            ("�🙂X", "é€🙂", 9),
+            ("🙂X", "é€🙂�", 12),
+        ]:
+            post = SglangStreamingPostProcessor(
+                tokenizer=self._byte_tokenizer(),
+                tool_call_parser=None,
+                reasoning_parser=None,
+                stop_strings={stop},
+            )
+            content, tokens = _stream_content_and_logprob_tokens(post, [ids])
+            assert content == expected_content, stop
+            assert len(tokens) == expected_count, stop
+
+    def test_consecutive_byte_fallback_in_guided_and_glm_output(self):
+        # The same separation inside a guided-JSON string, through
+        # both the plain guided path and the GLM branch.
+        for native_glm_stream in (None, True, False):
+            kwargs = {}
+            if native_glm_stream is not None:
+                kwargs["native_glm_stream"] = native_glm_stream
+            for batches in (
+                [[0, 5] + self._byte_ids("🙂🙂X") + [6, 3]],
+                [[0, 5] + self._byte_ids("🙂"), self._byte_ids("🙂X") + [6, 3]],
+            ):
+                post = SglangStreamingPostProcessor(
+                    tokenizer=self._byte_tokenizer(),
+                    tool_call_parser=None,
+                    reasoning_parser=_reasoning_parser(),
+                    guided_json_is_content=True,
+                    stop_strings={"🙂X"},
+                    **kwargs,
+                )
+                content, tokens = _stream_content_and_logprob_tokens(post, batches)
+                assert content == '{"text": "🙂', native_glm_stream
+                assert tokens == [
+                    "<|message_model|>",
+                    '{"text": "',
+                    "",
+                    "",
+                    "",
+                    "🙂",
+                ], native_glm_stream

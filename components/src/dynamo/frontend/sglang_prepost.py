@@ -1984,24 +1984,193 @@ class SglangStreamingPostProcessor:
         endpoints with the same start, so trying every endpoint of a
         cluster costs one decode per prefix, not one per
         (endpoint, prefix) pair.
+
+        A prefix decode is not always a boundary in the cluster's
+        final text: byte-fallback tokens for one character decode
+        to one replacement character per byte until the last byte
+        completes it, so completing the first of two consecutive
+        emoji shrinks the decoded prefix from three replacement
+        characters to the emoji. Rejecting that shrink spans both
+        characters jointly, and a stop on the second then drops
+        the first character's logprobs with it. The completed
+        prefixes -- prefix decodes that survive verbatim at the
+        start of the full cluster decode -- are the boundaries
+        that separate consecutive fallback characters, and the
+        tokens still inside a character share the end of the
+        completed prefix that finishes it.
+
+        A surviving prefix is not automatically completed, though:
+        the first two bytes of a replacement character itself
+        decode to two replacement characters, which survive
+        verbatim when the cluster text really starts with two of
+        them, yet that boundary is inside the first character.
+        So the boundaries are chosen as a segmentation of the
+        cluster: between two completed boundaries, every
+        intermediate prefix must still be inside the text being
+        formed -- the completed text so far plus a replacement
+        tail, or text that merges into the completed prefix
+        (a base character awaiting its combining mark) -- and
+        never text that has already passed the next boundary or
+        fallen behind the last one. The segmentation with the
+        most boundaries wins, so a character completed inside
+        the cluster is separated whenever the prefixes prove it,
+        and a cluster with no such segmentation still rejects
+        and falls back to a joint span.
         """
         if cluster_end - cluster_start > 32:
             return None
         if cache is None:
             cache = {}
-        cumulative: list[int] = []
-        delta = ""
+        prefixes: list[str] = []
         for count in range(1, cluster_end - cluster_start + 1):
             prefix = self._prefix_delta(
                 token_ids, cluster_start, count, context_ids, cache
             )
-            if prefix is None:
+            if prefix is None or len(prefix) > 8192:
                 return None
-            delta = prefix
-            if len(delta) > 8192 or (cumulative and len(delta) < cumulative[-1]):
-                return None
-            cumulative.append(len(delta))
-        return cumulative, delta
+            prefixes.append(prefix)
+        if not prefixes:
+            return [], ""
+        delta = prefixes[-1]
+
+        # Per-prefix scalars the segmentation checks need, computed
+        # once so a cluster of long pieces does not re-compare the
+        # decoded text for every candidate boundary pair: each
+        # prefix's length, how much of it survives at delta's start
+        # (their common prefix, by binary search), and its length
+        # without a trailing replacement tail.
+        lengths: list[int] = []
+        common: list[int] = []
+        core_lengths: list[int] = []
+        for prefix in prefixes:
+            lengths.append(len(prefix))
+            low, high = 0, min(len(prefix), len(delta))
+            while low < high:
+                mid = (low + high + 1) // 2
+                if prefix[:mid] == delta[:mid]:
+                    low = mid
+                else:
+                    high = mid - 1
+            common.append(low)
+            core_lengths.append(len(prefix.rstrip("\ufffd")))
+
+        # Candidate completed boundaries: (tokens consumed, boundary
+        # in delta) for each prefix that survives at delta's start,
+        # plus the empty start. The full cluster is always one.
+        states = [(0, 0)] + [
+            (index + 1, lengths[index])
+            for index in range(len(prefixes))
+            if common[index] == lengths[index]
+        ]
+
+        def intermediate_ok(index: int, base: int, end: int) -> bool:
+            """Whether prefix *index* is still inside ``(base, end]``."""
+            if common[index] < base:
+                # Already behind the last completed boundary: that
+                # boundary was not completed, or text was deleted.
+                return False
+            if lengths[index] == base:
+                return True
+            if (
+                core_lengths[index] < lengths[index]
+                and base <= core_lengths[index] < end
+                and common[index] >= core_lengths[index]
+            ):
+                # Completed text plus an incomplete byte tail.
+                return True
+            # Text merging into the completed prefix: it diverges
+            # from delta before *end* (a base character awaiting a
+            # combining mark, a stripped space), rather than
+            # already containing the completed text or being a
+            # completed prefix of it in its own right.
+            return common[index] < end and common[index] < lengths[index]
+
+        def transition_ends(
+            start: int, base: int, stop: int, end: int
+        ) -> tuple[int, ...]:
+            """Cumulative end for each token in one segmentation group.
+
+            Most tokens share the group's completed end, but a
+            token that completes a character and also carries the
+            next one (a completion byte plus ``X``) proves an
+            earlier boundary for the byte tokens before it: they
+            end at the character they formed, not at the straddle
+            token's end. A replacement tail likewise ends at the
+            character it is forming, and merged text at the
+            character it merges into.
+            """
+            ends: list[int] = []
+            for index in range(start, stop):
+                if end == base:
+                    token_end = base
+                elif (
+                    core_lengths[index] < lengths[index]
+                    and base <= core_lengths[index] < end
+                    and common[index] >= core_lengths[index]
+                ):
+                    token_end = core_lengths[index] + 1
+                else:
+                    matched = min(common[index], end)
+                    if matched >= end:
+                        token_end = end
+                    elif lengths[index] == matched:
+                        token_end = matched if matched > base else base
+                    elif matched == base:
+                        token_end = base + 1
+                    else:
+                        token_end = matched + 1
+                ends.append(max(token_end, ends[-1] if ends else base))
+            return tuple(ends)
+
+        # Best segmentation from each state to the full cluster:
+        # (boundaries, -sum of cumulative ends, cumulative ends).
+        # Most boundaries separates the most completed characters;
+        # the smallest ends break ties toward the earliest proven
+        # boundary for each token.
+        best: dict[int, tuple[int, int, tuple[int, ...]]] = {}
+        goal = len(states) - 1
+        best[goal] = (0, 0, ())
+        for state_index in range(goal - 1, -1, -1):
+            start, base = states[state_index]
+            chosen: tuple[int, int, tuple[int, ...]] | None = None
+            for next_index in range(state_index + 1, len(states)):
+                if next_index not in best:
+                    continue
+                stop, end = states[next_index]
+                if stop <= start or end < base:
+                    continue
+                if end == base and stop != start + 1:
+                    # A longer group returning to the same boundary
+                    # is only the tail of a byte-fallback character
+                    # whose first byte already claimed that boundary
+                    # (its standalone replacement character matched
+                    # the completed character): every intermediate
+                    # prefix is the boundary text plus a replacement
+                    # tail. Forming and deleting other text rejects.
+                    if any(
+                        common[index] < base or core_lengths[index] > base
+                        for index in range(start, stop - 1)
+                    ):
+                        continue
+                elif any(
+                    not intermediate_ok(index, base, end)
+                    for index in range(start, stop - 1)
+                ):
+                    continue
+                boundaries, neg_sum, ends = best[next_index]
+                group_ends = transition_ends(start, base, stop, end)
+                candidate = (
+                    boundaries + 1,
+                    neg_sum - sum(group_ends),
+                    group_ends + ends,
+                )
+                if chosen is None or candidate[:2] > chosen[:2]:
+                    chosen = candidate
+            if chosen is not None:
+                best[state_index] = chosen
+        if 0 not in best:
+            return None
+        return list(best[0][2]), delta
 
     def _find_cluster(
         self,
