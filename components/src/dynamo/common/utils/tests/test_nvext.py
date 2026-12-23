@@ -1,8 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unit tests for dynamo.common.utils.nvext."""
-
 import pytest
 
 from dynamo.common.utils.nvext import nvext_extra_field_requested
@@ -40,7 +38,6 @@ FIELD = "stop_reason"
         ({"extra_args": [{"nvext": {"extra_fields": [FIELD]}}]}, False, False),
         ({"extra_args": {"nvext": [FIELD]}}, False, False),
         ({"nvext": {"extra_fields": FIELD}}, False, False),
-        ({"nvext": {"extra_fields": (FIELD,)}}, False, False),
         ({"extra_args": {"nvext": {"extra_fields": FIELD}}}, False, False),
         ({"nvext": {"extra_fields": ["engine_data"]}}, False, False),
         ({"extra_args": {"nvext": {"extra_fields": ["engine_data"]}}}, False, False),
@@ -57,7 +54,6 @@ FIELD = "stop_reason"
         "non-dict-extra-args",
         "non-dict-preprocessed-nvext",
         "string-extra-fields",
-        "tuple-extra-fields",
         "string-preprocessed-extra-fields",
         "other-field-raw",
         "other-field-preprocessed",

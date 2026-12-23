@@ -27,7 +27,6 @@ from typing import (
     Dict,
     Final,
     Generic,
-    Iterator,
     NoReturn,
     Optional,
     TypeVar,
@@ -80,7 +79,7 @@ from dynamo.common.utils.input_params import (
     InputParamManager,
     resolve_thinking_token_budget,
 )
-from dynamo.common.utils.nvext import nvext_extra_field_requested
+from dynamo.common.utils.nvext import iter_nvext_sources, nvext_extra_field_requested
 from dynamo.common.utils.structural_tag import (
     publish_vllm_structural_tag_backend,
     publish_vllm_structural_tag_reasoning_policy,
@@ -429,27 +428,6 @@ def _attach_sampling_mask_engine_data(
         engine_data["sampling_mask"] = sampling_mask
 
 
-def _iter_nvext_sources(request: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
-    """Yield each nvext dict on the request, in priority order:
-
-      1. ``request["nvext"]``               — raw OpenAI shape (SGLang / tests).
-      2. ``request["extra_args"]["nvext"]`` — what the Rust preprocessor stashes
-         when building PreprocessedRequest from an OpenAI request
-         (PreprocessedRequest itself has no nvext field).
-
-    Centralizing this lookup keeps ``_is_token_in_request`` and
-    ``_apply_nvext_cache_salt`` consistent so an nvext field is never honored
-    by one helper but silently missed by another.
-    """
-    extra_args = request.get("extra_args")
-    for source in (
-        request.get("nvext"),
-        extra_args.get("nvext") if isinstance(extra_args, dict) else None,
-    ):
-        if isinstance(source, dict):
-            yield source
-
-
 # Must match DYNAMO_CACHE_SALT_PREFIX in lib/router/kv-events/src/zmq_wire/extra_keys.rs.
 _DYNAMO_CACHE_SALT_PREFIX = "dynamo-cache-salt:"
 
@@ -465,7 +443,7 @@ def _apply_nvext_cache_salt(request: Dict[str, Any], prompt: Any) -> None:
     """
     if not isinstance(prompt, dict):
         return
-    for source in _iter_nvext_sources(request):
+    for source in iter_nvext_sources(request, include_preprocessed=True):
         cache_salt = source.get("cache_salt")
         if cache_salt:
             prompt["cache_salt"] = f"{_DYNAMO_CACHE_SALT_PREFIX}{cache_salt}"
@@ -536,7 +514,7 @@ def _flatten_logprobs(
 def _is_token_in_request(request: Dict[str, Any]) -> bool:
     return any(
         source.get("token_data") or source.get("token_in")
-        for source in _iter_nvext_sources(request)
+        for source in iter_nvext_sources(request, include_preprocessed=True)
     )
 
 

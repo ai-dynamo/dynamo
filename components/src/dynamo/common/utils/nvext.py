@@ -1,10 +1,23 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Check which response ``nvext`` fields a request opted into."""
-
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import Any
+
+
+def iter_nvext_sources(
+    request: Mapping[str, Any], *, include_preprocessed: bool
+) -> Iterator[dict[str, Any]]:
+    """Yield ``nvext`` dictionaries, with the raw request before preprocessing."""
+    nvext = request.get("nvext")
+    if isinstance(nvext, dict):
+        yield nvext
+    if include_preprocessed:
+        extra_args = request.get("extra_args")
+        if isinstance(extra_args, dict):
+            nvext = extra_args.get("nvext")
+            if isinstance(nvext, dict):
+                yield nvext
 
 
 def nvext_extra_field_requested(
@@ -17,15 +30,9 @@ def nvext_extra_field_requested(
     also accepts that location. It has no default so each caller states which
     request shapes it accepts.
     """
-    sources = [request.get("nvext")]
-    if include_preprocessed:
-        extra_args = request.get("extra_args")
-        if isinstance(extra_args, dict):
-            sources.append(extra_args.get("nvext"))
-
-    for source in sources:
-        if not isinstance(source, dict):
-            continue
+    for source in iter_nvext_sources(
+        request, include_preprocessed=include_preprocessed
+    ):
         extra_fields = source.get("extra_fields")
         if isinstance(extra_fields, list) and field in extra_fields:
             return True
