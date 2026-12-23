@@ -4735,6 +4735,7 @@ mod tests {
         manager: Arc<ModelManager>,
         card: ModelDeploymentCard,
         endpoint: Endpoint,
+        live_workers: &tokio::sync::watch::Receiver<Vec<u64>>,
     ) -> (
         WorkerSet,
         Option<Arc<dynamo_router_host::PrefillRouter>>,
@@ -4746,13 +4747,14 @@ mod tests {
             card.mdcsum().to_string(),
             card.clone(),
         );
+        worker_set.set_instance_watcher(live_workers.clone());
         worker_set.set_topology_target(
             dynamo_router_host::worker_set_target::CommittedWorkerSetTarget {
                 group: endpoint.id().to_string(),
                 endpoint,
                 generation: 1,
                 card: Arc::new(card),
-                admitted_ids: tokio::sync::watch::channel(Vec::new()).1,
+                admitted_ids: live_workers.clone(),
                 excludes_images: false,
             },
         );
@@ -4811,8 +4813,13 @@ mod tests {
         let mut serving = representative.clone();
         EncoderPolicy::EncoderRequired.project(&mut serving);
         assert_eq!(serving.mdcsum(), checksum);
-        let (prefill, _, _) =
-            topology_worker_set(manager.clone(), serving, component.endpoint("prefill"));
+        let (_workers, live_workers) = tokio::sync::watch::channel(vec![1]);
+        let (prefill, _, _) = topology_worker_set(
+            manager.clone(),
+            serving,
+            component.endpoint("prefill"),
+            &live_workers,
+        );
         manager
             .commit_discovery_group(
                 "prefill",
@@ -4823,8 +4830,12 @@ mod tests {
             )
             .unwrap();
         let card = topology_card(WorkerType::Decode);
-        let (decode, _, encoder) =
-            topology_worker_set(manager.clone(), card.clone(), component.endpoint("decode"));
+        let (decode, _, encoder) = topology_worker_set(
+            manager.clone(),
+            card.clone(),
+            component.endpoint("decode"),
+            &live_workers,
+        );
         manager
             .commit_discovery_group(
                 "decode",
@@ -4897,6 +4908,7 @@ mod tests {
             [WorkerType::Decode, WorkerType::Prefill, WorkerType::Encode],
         ];
 
+        let (_workers, live_workers) = tokio::sync::watch::channel(vec![1]);
         for (index, order) in orders.into_iter().enumerate() {
             let manager = Arc::new(ModelManager::new());
             let namespace = format!("epd-order-{index}");
@@ -4918,8 +4930,12 @@ mod tests {
                     WorkerType::Decode => decode_endpoint.clone(),
                     WorkerType::Aggregated => unreachable!(),
                 };
-                let (worker_set, prefill, encoder) =
-                    topology_worker_set(manager.clone(), topology_card(role), endpoint);
+                let (worker_set, prefill, encoder) = topology_worker_set(
+                    manager.clone(),
+                    topology_card(role),
+                    endpoint,
+                    &live_workers,
+                );
                 prefill_router = prefill.or(prefill_router);
                 encoder_router = encoder.or(encoder_router);
                 let card = worker_set.card().clone();
@@ -4984,6 +5000,7 @@ mod tests {
                     manager.clone(),
                     duplicate_card,
                     duplicate_endpoint.clone(),
+                    &live_workers,
                 );
                 let duplicate_card = duplicate.card().clone();
                 manager
@@ -5099,11 +5116,7 @@ mod tests {
         card.needs = vec![vec![
             dynamo_router_protocol::worker_type::WorkerType::Prefill,
         ]];
-        // Watch receiver keeps its last value after the sender drops, so
-        // worker_count stays 1 without holding the sender.
-        let (_tx, rx) = tokio::sync::watch::channel(vec![1u64]);
         let mut ws = WorkerSet::new(namespace.to_string(), mdcsum.to_string(), card);
-        ws.set_instance_watcher(rx);
         ws.chat_engine = Some(make_chat_engine());
         ws
     }
