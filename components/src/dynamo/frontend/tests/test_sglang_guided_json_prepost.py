@@ -921,3 +921,147 @@ class TestGuidedJsonFifthReviewRegressions:
                     "",
                     "🙂",
                 ], native_glm_stream
+
+    def _whole_run_byte_tokenizer(self):
+        # Whole-run byte fallback: an incomplete trailing sequence
+        # replaces the completed non-ASCII characters of the same
+        # byte run, so the prefix decodes of two emoji are "�",
+        # "��", "���", "🙂", then back to "�" when the second
+        # emoji starts, and only "🙂🙂" once it completes.
+        class _WholeRunTokenizer:
+            _pieces = {
+                0: b"<|message_model|>",
+                3: b"<|end_message|>",
+                5: b'{"text": "',
+                6: b'"}',
+            }
+            _special_ids = {0, 3}
+            all_special_tokens = ["<|message_model|>", "<|end_message|>"]
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                raw = b"".join(
+                    bytes([token_id - 100])
+                    if token_id >= 100
+                    else self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+                for cut in range(len(raw), -1, -1):
+                    try:
+                        head = raw[:cut].decode("utf-8")
+                        break
+                    except UnicodeDecodeError:
+                        continue
+                tail = raw[cut:]
+                if not tail:
+                    return head
+                ascii_head = "".join(char for char in head if ord(char) < 128)
+                return ascii_head + "\ufffd" * len(tail)
+
+        return _WholeRunTokenizer()
+
+    def test_whole_run_byte_fallback_keeps_first_logprobs(self):
+        # Starting the second emoji temporarily replaces the
+        # completed first one in prefix decodes; that must not
+        # group both characters into one span.
+        ids = self._byte_ids("🙂🙂X")
+        batches = [[ids], [[token_id] for token_id in ids]] + [
+            [ids[:split], ids[split:]] for split in range(1, len(ids))
+        ]
+        for batch in batches:
+            post = SglangStreamingPostProcessor(
+                tokenizer=self._whole_run_byte_tokenizer(),
+                tool_call_parser=None,
+                reasoning_parser=None,
+                stop_strings={"🙂X"},
+            )
+            content, tokens = _stream_content_and_logprob_tokens(post, batch)
+            assert content == "🙂", batch
+            assert tokens == ["", "", "", "🙂"], batch
+
+        # ASCII before the run survives the replacement; the
+        # completed emoji after it still separates.
+        ids = self._byte_ids("a🙂🙂X")
+        post = SglangStreamingPostProcessor(
+            tokenizer=self._whole_run_byte_tokenizer(),
+            tool_call_parser=None,
+            reasoning_parser=None,
+            stop_strings={"🙂X"},
+        )
+        content, tokens = _stream_content_and_logprob_tokens(post, [ids])
+        assert content == "a🙂"
+        assert tokens == ["a", "", "", "", "🙂"]
+
+    def test_long_byte_fallback_run_keeps_visible_logprobs(self):
+        # Nine emoji are 36 byte ids: no anchor built from byte
+        # pieces occurs in the completed text inside the 32-token
+        # cluster window, so the search must advance at completed
+        # characters instead of spanning the whole run jointly.
+        # A chunk ending mid-character joins the batches first.
+        for make_tokenizer in (
+            self._byte_tokenizer,
+            self._whole_run_byte_tokenizer,
+        ):
+            ids = self._byte_ids("🙂" * 9 + "X")
+            for batch in ([ids], [ids[:2], ids[2:]], [ids[:18], ids[18:]]):
+                post = SglangStreamingPostProcessor(
+                    tokenizer=make_tokenizer(),
+                    tool_call_parser=None,
+                    reasoning_parser=None,
+                    stop_strings={"🙂X"},
+                )
+                content, tokens = _stream_content_and_logprob_tokens(post, batch)
+                assert content == "🙂" * 8, batch
+                assert tokens == ["", "", "", "🙂"] * 8, batch
+
+        # A longer run of genuine replacement characters, each
+        # spelled by its own byte ids, likewise keeps the visible
+        # characters' scores under either decoder, as does a long
+        # mixed-width run ending in a genuine character.
+        for make_tokenizer in (
+            self._byte_tokenizer,
+            self._whole_run_byte_tokenizer,
+        ):
+            ids = self._byte_ids("�" * 12 + "X")
+            post = SglangStreamingPostProcessor(
+                tokenizer=make_tokenizer(),
+                tool_call_parser=None,
+                reasoning_parser=None,
+                stop_strings={"�X"},
+            )
+            content, tokens = _stream_content_and_logprob_tokens(post, [ids])
+            assert content == "�" * 11
+            assert len(tokens) == 33
+
+            ids = self._byte_ids("é€🙂�" * 6 + "X")
+            post = SglangStreamingPostProcessor(
+                tokenizer=make_tokenizer(),
+                tool_call_parser=None,
+                reasoning_parser=None,
+                stop_strings={"�X"},
+            )
+            content, tokens = _stream_content_and_logprob_tokens(post, [ids])
+            assert content == "é€🙂�" * 5 + "é€🙂"
+            assert len(tokens) == 69
+
+    def test_long_byte_fallback_run_in_guided_and_glm_output(self):
+        ids = self._byte_ids("🙂" * 9 + "X")
+        for native_glm_stream in (None, True, False):
+            kwargs = {}
+            if native_glm_stream is not None:
+                kwargs["native_glm_stream"] = native_glm_stream
+            post = SglangStreamingPostProcessor(
+                tokenizer=self._whole_run_byte_tokenizer(),
+                tool_call_parser=None,
+                reasoning_parser=_reasoning_parser(),
+                guided_json_is_content=True,
+                stop_strings={"🙂X"},
+                **kwargs,
+            )
+            content, tokens = _stream_content_and_logprob_tokens(
+                post, [[0, 5] + ids + [6, 3]]
+            )
+            assert content == '{"text": "' + "🙂" * 8, native_glm_stream
+            assert tokens == (
+                ["<|message_model|>", '{"text": "'] + ["", "", "", "🙂"] * 8
+            ), native_glm_stream

@@ -1755,6 +1755,7 @@ class SglangStreamingPostProcessor:
         count: int,
         context_ids: list[int],
         cache: dict[Any, Any],
+        context_free_fallback: bool = False,
     ) -> str | None:
         """Text ``token_ids[start:start + count]`` adds after its context.
 
@@ -1766,19 +1767,48 @@ class SglangStreamingPostProcessor:
         caller scopes to one span assignment: cluster attempts that
         share a start reuse each other's prefix decodes instead of
         re-decoding every prefix for every candidate endpoint.
+
+        With *context_free_fallback* (byte-fallback clusters), a
+        decode that does not extend the context falls back to
+        decoding the tokens alone: a whole-run byte decoder
+        temporarily replaces already-completed characters in the
+        context when the next character starts, so the contextual
+        decode of ``🙂`` + one byte is ``�``, not ``🙂�``, and no
+        delta extends the context text -- yet the byte tokens
+        alone still decode to the character they form. Callers
+        validate the fallback delta against the actual text, so a
+        context-dependent contribution cannot slip through it.
         """
-        key = (start, count)
+        key = (start, count, context_free_fallback)
         if key in cache:
             return cache[key]
         context = (context_ids + token_ids[:start])[-8:]
         context_key = ("context", tuple(context))
         if context_key not in cache:
-            cache[context_key] = self._decode_ids(context)
-        context_text = cache[context_key]
+            # Truncating to the last few ids can start the context
+            # mid-character; its decode is then replacement
+            # characters that any following byte token appears to
+            # extend, attributing a replacement character to each
+            # byte. Drop leading ids until the context decodes
+            # from a clean boundary (a genuine replacement
+            # character at the start is dropped too -- it cannot
+            # be told apart from a truncated one, and the delta
+            # validation against the actual text covers the loss).
+            while context:
+                context_text = self._decode_ids(context)
+                if not context_text.startswith("\ufffd"):
+                    break
+                context = context[1:]
+            else:
+                context_text = ""
+            cache[context_key] = (context, context_text)
+        context, context_text = cache[context_key]
         decoded = self._decode_ids(context + token_ids[start : start + count])
         delta = (
             decoded[len(context_text) :] if decoded.startswith(context_text) else None
         )
+        if delta is None and context_free_fallback:
+            delta = self._decode_ids(token_ids[start : start + count])
         cache[key] = delta
         return delta
 
@@ -1970,6 +2000,7 @@ class SglangStreamingPostProcessor:
         cluster_end: int,
         context_ids: list[int],
         cache: dict[Any, Any] | None = None,
+        context_free_fallback: bool = False,
     ) -> tuple[list[int], str] | None:
         """Cumulative decoded lengths for a mismatched cluster, or ``None``.
 
@@ -2024,7 +2055,12 @@ class SglangStreamingPostProcessor:
         prefixes: list[str] = []
         for count in range(1, cluster_end - cluster_start + 1):
             prefix = self._prefix_delta(
-                token_ids, cluster_start, count, context_ids, cache
+                token_ids,
+                cluster_start,
+                count,
+                context_ids,
+                cache,
+                context_free_fallback,
             )
             if prefix is None or len(prefix) > 8192:
                 return None
@@ -2057,10 +2093,15 @@ class SglangStreamingPostProcessor:
         # Candidate completed boundaries: (tokens consumed, boundary
         # in delta) for each prefix that survives at delta's start,
         # plus the empty start. The full cluster is always one.
+        # An empty prefix is not a completed boundary: whole-run
+        # replacement can make the first byte decode to nothing
+        # over the context, and segmenting there would span that
+        # byte empty at the boundary before the character it
+        # forms, keeping its score when a stop suppresses it.
         states = [(0, 0)] + [
             (index + 1, lengths[index])
             for index in range(len(prefixes))
-            if common[index] == lengths[index]
+            if lengths[index] and common[index] == lengths[index]
         ]
 
         def intermediate_ok(index: int, base: int, end: int) -> bool:
@@ -2073,10 +2114,21 @@ class SglangStreamingPostProcessor:
                 return True
             if (
                 core_lengths[index] < lengths[index]
-                and base <= core_lengths[index] < end
+                and core_lengths[index] < end
                 and common[index] >= core_lengths[index]
+                and (
+                    base <= core_lengths[index]
+                    or lengths[index] - core_lengths[index] <= 3
+                )
             ):
-                # Completed text plus an incomplete byte tail.
+                # Completed text plus an incomplete byte tail. The
+                # core may sit behind the last completed boundary:
+                # a whole-run byte decoder temporarily replaces
+                # completed characters when the next one starts, so
+                # the prefix of ``🙂`` + one byte is ``�`` (or
+                # ``a�`` after ASCII), not ``🙂�``. An incomplete
+                # UTF-8 tail is at most three bytes, which bounds
+                # how much text that replacement can hide.
                 return True
             # Text merging into the completed prefix: it diverges
             # from delta before *end* (a base character awaiting a
@@ -2103,12 +2155,25 @@ class SglangStreamingPostProcessor:
             for index in range(start, stop):
                 if end == base:
                     token_end = base
+                elif lengths[index] == 0:
+                    # The prefix decode added nothing over the
+                    # context -- whole-run replacement hid the
+                    # completed text this token is forming the next
+                    # character after -- but the token still belongs
+                    # to that character, not to the boundary before
+                    # it. An empty span there would keep its score
+                    # when a stop suppresses the character.
+                    token_end = min(end, base + 1)
                 elif (
                     core_lengths[index] < lengths[index]
-                    and base <= core_lengths[index] < end
+                    and core_lengths[index] < end
                     and common[index] >= core_lengths[index]
                 ):
-                    token_end = core_lengths[index] + 1
+                    # The character being formed ends one past the
+                    # completed core, or at the group's first
+                    # character when whole-run replacement hid the
+                    # completed text before it (core behind base).
+                    token_end = min(end, max(core_lengths[index] + 1, base + 1))
                 else:
                     matched = min(common[index], end)
                     if matched >= end:
@@ -2198,11 +2263,130 @@ class SglangStreamingPostProcessor:
         occur in ``" foo foo..."``, and decoding every prefix for
         each such rejected endpoint made an ordinary stop string
         that never matches cost ~200 tokenizer calls for 20 tokens.
+
+        Byte-fallback clusters get a second resync proof that does
+        not need an anchor: a prefix whose decode is a completed
+        character (no replacement tail) matching the text at the
+        cursor. Anchors built from byte pieces are replacement
+        characters, which never occur in text the bytes completed,
+        so a joined batch of nine byte-fallback emoji had no anchor
+        inside the 32-token window at all and the whole remainder
+        took one joint span, dropping every visible score when a
+        stop landed on the last emoji. Advancing at each completed
+        character keeps the window a per-character bound instead
+        of a per-run one. The scan only runs while prefix decodes
+        are still forming that character (a replacement tail over
+        a core that matches the text), so a cluster that diverges
+        for other reasons stops paying for prefix decodes and the
+        anchor search proceeds as before.
         """
         chosen: tuple[int, int, list[tuple[int, int]]] | None = None
         joint_fallback: tuple[int, int] | None = None
         max_cluster_end = min(len(token_ids), index + 32)
+        byte_cluster = any("\ufffd" in piece for piece in pieces[index:max_cluster_end])
+        completed_scan = byte_cluster
+        remaining = original_text[cursor:]
+
+        def spans_for(cluster_end: int, cumulative: list[int]) -> list[tuple[int, int]]:
+            spans = []
+            span_start = cursor
+            for end_offset in cumulative:
+                spans.append((span_start, cursor + end_offset))
+                span_start = cursor + end_offset
+            return spans
+
         for cluster_end in range(index + 1, max_cluster_end + 1):
+            if completed_scan:
+                delta = self._prefix_delta(
+                    token_ids,
+                    index,
+                    cluster_end - index,
+                    context_ids,
+                    cache,
+                    byte_cluster,
+                )
+                if delta is None or len(delta) > 8192:
+                    completed_scan = False
+                elif delta and not delta.endswith("\ufffd"):
+                    if remaining.startswith(delta):
+                        cluster_decode = self._cluster_cumulative(
+                            token_ids,
+                            index,
+                            cluster_end,
+                            context_ids,
+                            cache,
+                            byte_cluster,
+                        )
+                        if cluster_decode is not None:
+                            cumulative, cluster_delta = cluster_decode
+                            if cluster_delta == delta:
+                                chosen = (
+                                    cluster_end,
+                                    cursor + len(delta),
+                                    spans_for(cluster_end, cumulative),
+                                )
+                                break
+                    else:
+                        completed_scan = False
+                elif (
+                    delta
+                    and remaining.startswith(delta)
+                    and len(delta) < cluster_end - index
+                ):
+                    # A replacement-ending decode shorter than its
+                    # token count that matches the text is a genuine
+                    # replacement character completed inside the
+                    # cluster (its tail shrank into it, or it is the
+                    # whole decode), not an incomplete tail: an
+                    # incomplete character's tail cannot match the
+                    # completed text. Advance here rather than
+                    # scanning the whole window for a clean character
+                    # that may never come in a genuine run.
+                    previous = (
+                        self._prefix_delta(
+                            token_ids,
+                            index,
+                            cluster_end - index - 1,
+                            context_ids,
+                            cache,
+                            byte_cluster,
+                        )
+                        if cluster_end > index + 1
+                        else ""
+                    )
+                    if (
+                        previous
+                        and len(previous) >= len(delta)
+                        and (len(previous) > len(delta) or len(delta) == 1)
+                    ):
+                        cluster_decode = self._cluster_cumulative(
+                            token_ids,
+                            index,
+                            cluster_end,
+                            context_ids,
+                            cache,
+                            byte_cluster,
+                        )
+                        if cluster_decode is not None:
+                            cumulative, cluster_delta = cluster_decode
+                            if cluster_delta == delta:
+                                chosen = (
+                                    cluster_end,
+                                    cursor + len(delta),
+                                    spans_for(cluster_end, cumulative),
+                                )
+                                break
+                elif delta:
+                    # Still forming only while the decode is a core
+                    # matching the text plus an incomplete byte
+                    # tail. A whole-run decoder's tail replaces the
+                    # completed characters, so its core is just the
+                    # text before the run (often empty); that still
+                    # prefixes the remaining text.
+                    core = delta.rstrip("\ufffd")
+                    if len(delta) - len(core) > 3 or not remaining.startswith(core):
+                        completed_scan = False
+                # An empty delta is still forming; keep scanning.
             if cluster_end == len(token_ids):
                 candidates = [len(original_text)]
             else:
@@ -2211,7 +2395,14 @@ class SglangStreamingPostProcessor:
                     anchor += anchor_piece
                     if len(anchor) >= 16:
                         break
-                if not anchor:
+                if not anchor or "\ufffd" in anchor:
+                    # Byte pieces spell replacement characters
+                    # standalone, but jointly they form the completed
+                    # characters, so an anchor containing one does
+                    # not prove resynchronization -- in a genuine
+                    # replacement-character run it occurs overlapping
+                    # the cluster's own text and would end the
+                    # cluster after a single byte.
                     continue
                 candidates = []
                 search_from = cursor
@@ -2227,7 +2418,7 @@ class SglangStreamingPostProcessor:
             if joint_fallback is None:
                 joint_fallback = (cluster_end, candidates[0])
             cluster_decode = self._cluster_cumulative(
-                token_ids, index, cluster_end, context_ids, cache
+                token_ids, index, cluster_end, context_ids, cache, byte_cluster
             )
             if cluster_decode is None:
                 continue
@@ -2252,17 +2443,97 @@ class SglangStreamingPostProcessor:
             for region_end in candidates:
                 if region_end - cursor < len(delta):
                     continue
-                spans = []
-                span_start = cursor
-                for end_offset in cumulative:
-                    spans.append((span_start, cursor + end_offset))
-                    span_start = cursor + end_offset
                 # Resume scanning where the delta ended, not at the
                 # anchor, so the gap is claimed by the following
                 # tokens.
-                chosen = (cluster_end, cursor + len(delta), spans)
+                chosen = (
+                    cluster_end,
+                    cursor + len(delta),
+                    spans_for(cluster_end, cumulative),
+                )
                 break
             if chosen is not None:
+                break
+        if chosen is None and joint_fallback is None and byte_cluster:
+            # No anchor and no clean completed character inside the
+            # window: a long run of genuine replacement characters
+            # (each spelled by its own byte ids) ends every prefix
+            # decode in a replacement tail, so the completed scan
+            # never fires. A prefix decode that matches the text
+            # verbatim still proves those tokens formed exactly
+            # that text -- an incomplete character's tail cannot
+            # match completed text -- so advance by such a chunk
+            # and let the next cluster take the rest of the run.
+            # Prefer the largest chunk ending at a completion: the
+            # prefix before its last token decoded longer than the
+            # chunk (a replacement tail shrinking into the completed
+            # character), which proves the chunk ends on a character
+            # boundary. A verbatim chunk ending mid-character also
+            # matches genuine replacement text -- one byte into the
+            # eleventh genuine character decodes to eleven of them
+            # -- and advancing there strands the remaining bytes.
+            # Without a completion shrink (a character spelled by
+            # combined byte tokens), take the first chunk whose
+            # decode is shorter than its token count.
+            endpoints = list(range(max_cluster_end, index, -1)) + list(
+                range(index + 1, max_cluster_end + 1)
+            )
+            for position, cluster_end in enumerate(endpoints):
+                delta = self._prefix_delta(
+                    token_ids,
+                    index,
+                    cluster_end - index,
+                    context_ids,
+                    cache,
+                    byte_cluster,
+                )
+                if not delta or len(delta) > 8192 or not remaining.startswith(delta):
+                    continue
+                if position < len(endpoints) // 2:
+                    previous = (
+                        self._prefix_delta(
+                            token_ids,
+                            index,
+                            cluster_end - index - 1,
+                            context_ids,
+                            cache,
+                            byte_cluster,
+                        )
+                        if cluster_end > index + 1
+                        else ""
+                    )
+                    if previous is None or not 1 <= len(previous) - len(delta) <= 3:
+                        continue
+                elif len(delta) >= cluster_end - index:
+                    continue
+                else:
+                    previous = (
+                        self._prefix_delta(
+                            token_ids,
+                            index,
+                            cluster_end - index - 1,
+                            context_ids,
+                            cache,
+                            byte_cluster,
+                        )
+                        if cluster_end > index + 1
+                        else ""
+                    )
+                    if not previous or len(previous) < len(delta):
+                        continue
+                cluster_decode = self._cluster_cumulative(
+                    token_ids, index, cluster_end, context_ids, cache, byte_cluster
+                )
+                if cluster_decode is None:
+                    continue
+                cumulative, cluster_delta = cluster_decode
+                if cluster_delta != delta:
+                    continue
+                chosen = (
+                    cluster_end,
+                    cursor + len(delta),
+                    spans_for(cluster_end, cumulative),
+                )
                 break
         return chosen, joint_fallback
 
@@ -2293,6 +2564,18 @@ class SglangStreamingPostProcessor:
         with neighbouring text, are verified by decoding the token
         in context directly.
         """
+        if "\ufffd" in piece and index + 1 < len(token_ids):
+            next_spelling, _ = self._token_spelling(token_ids[index + 1])
+            if "\ufffd" in next_spelling:
+                # A replacement-character spelling matching the text
+                # does not prove this token contributed the whole
+                # character: it may be the first byte of a genuine
+                # replacement character (or of the next character),
+                # with the following byte tokens completing it.
+                # Cluster decoding separates those spans; accepting
+                # the exact match strands the remaining bytes in a
+                # cluster that starts mid-character.
+                return None
         matches = original_text.startswith(piece, cursor)
         spaced = original_text.startswith(" " + piece, cursor)
         first = ord(piece[0])
@@ -2487,6 +2770,12 @@ class SglangStreamingPostProcessor:
                         and (cluster_spans == ranges[start:index])
                     ):
                         continue
+                    if region_end <= cursor and cluster_end > index:
+                        # Re-deriving earlier tokens must account for
+                        # text past the cursor, not consume following
+                        # tokens as empty spans over text already
+                        # assigned.
+                        continue
                     del ranges[start:]
                     chosen = attempt
                     break
@@ -2518,13 +2807,24 @@ class SglangStreamingPostProcessor:
                 if display_omitted[start]:
                     continue
                 start_cursor = ranges[start][0]
+                byte_cluster = any("\ufffd" in piece for piece in pieces[start:])
                 delta = self._prefix_delta(
-                    token_ids, start, len(token_ids) - start, context_ids, cache
+                    token_ids,
+                    start,
+                    len(token_ids) - start,
+                    context_ids,
+                    cache,
+                    byte_cluster,
                 )
                 if delta is None or delta != original_text[start_cursor:]:
                     continue
                 cluster_decode = self._cluster_cumulative(
-                    token_ids, start, len(token_ids), context_ids, cache
+                    token_ids,
+                    start,
+                    len(token_ids),
+                    context_ids,
+                    cache,
+                    byte_cluster,
                 )
                 if cluster_decode is None:
                     continue
