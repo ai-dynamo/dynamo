@@ -392,3 +392,32 @@ fn admit_keeps_canonical_and_recurrent_events_out_of_attention_counts() {
         None
     );
 }
+
+#[test]
+fn tier_scoped_clear_keeps_the_other_tiers_refcounts() {
+    let mut filter = EventDedupFilter::new();
+    for tier in [StorageTier::Device, StorageTier::HostPinned] {
+        filter.track_store(0, tier, &store_data(&[1]));
+        filter.track_store(0, tier, &store_data(&[1]));
+    }
+
+    filter.clear_rank_domain(
+        0,
+        ResidencyDomain::Worker,
+        Some(StorageTier::Device),
+        EventDedupPolicy::RefCounted,
+    );
+
+    // The device counts are gone, so its remove passes through defensively.
+    assert!(
+        filter
+            .filter_remove(0, StorageTier::Device, remove_data(&[1]))
+            .is_some()
+    );
+    // Host memory still holds two references and filters its first remove.
+    assert!(
+        filter
+            .filter_remove(0, StorageTier::HostPinned, remove_data(&[1]))
+            .is_none()
+    );
+}

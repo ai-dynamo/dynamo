@@ -242,6 +242,7 @@ impl<'de> Visitor<'de> for RawKvEventVisitor {
             }
             Some("AllBlocksCleared") => Ok(RawKvEvent::AllBlocksCleared {
                 ownership: ownership.unwrap_or(None),
+                medium: normalize_medium(medium.unwrap_or(None)),
             }),
             Some("Ignored") => Ok(RawKvEvent::Ignored),
             Some(other) => Err(de::Error::unknown_variant(
@@ -369,7 +370,10 @@ impl<'de> Visitor<'de> for RawKvEventVisitor {
             "AllBlocksCleared" => {
                 let ownership: Option<String> = seq.next_element()?.unwrap_or(None);
                 while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(RawKvEvent::AllBlocksCleared { ownership })
+                Ok(RawKvEvent::AllBlocksCleared {
+                    ownership,
+                    medium: None,
+                })
             }
             "Ignored" => {
                 while seq.next_element::<IgnoredAny>()?.is_some() {}

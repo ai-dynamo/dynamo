@@ -524,15 +524,36 @@ impl ZmqEventNormalizer {
                 }
             }
             RawKvEvent::AllBlocksCleared { .. } => {
-                self.full_block_workers.remove(&worker);
-                // A restarted engine warns again if its lookahead still differs.
-                self.lookahead_mismatch_workers.remove(&worker);
+                let clear_tier = raw.clear_tier();
+                // A clear scoped to a lower tier says nothing about the engine's blocks.
+                if clear_tier.is_none_or(StorageTier::is_gpu) {
+                    self.full_block_workers.remove(&worker);
+                    // A restarted engine warns again if its lookahead still differs.
+                    self.lookahead_mismatch_workers.remove(&worker);
+                }
                 // The clear is published untagged and drops the worker's
-                // checkpoints downstream too; the groups start over here.
-                self.recurrent_presence
-                    .retain(|(known_worker, _), _| *known_worker != worker);
-                self.recurrent_copies
-                    .retain(|(known_worker, ..), _| *known_worker != worker);
+                // checkpoints downstream too, in the tiers it names; the
+                // groups start over here in the same tiers.
+                match clear_tier.map(tier_slot) {
+                    None => {
+                        self.recurrent_presence
+                            .retain(|(known_worker, _), _| *known_worker != worker);
+                        self.recurrent_copies
+                            .retain(|(known_worker, ..), _| *known_worker != worker);
+                    }
+                    Some(slot) => {
+                        self.recurrent_presence.retain(|(known_worker, _), tiers| {
+                            if *known_worker == worker {
+                                tiers[slot] = 0;
+                            }
+                            tiers.iter().any(|resident| *resident != 0)
+                        });
+                        self.recurrent_copies
+                            .retain(|(known_worker, _, known_slot, _), _| {
+                                *known_worker != worker || usize::from(*known_slot) != slot
+                            });
+                    }
+                }
             }
             _ => {}
         }
@@ -631,7 +652,10 @@ impl ZmqEventNormalizer {
                 Some(event)
             }
             RawKvEvent::AllBlocksCleared { .. } => {
-                self.engine_mm.clear(worker);
+                match raw.clear_tier() {
+                    Some(tier) => self.engine_mm.clear_tier(worker, tier),
+                    None => self.engine_mm.clear(worker),
+                }
                 convert(raw)
             }
             RawKvEvent::Ignored => None,
@@ -835,10 +859,22 @@ impl ZmqEventNormalizer {
                     }
                 }
             }
-            RawKvEvent::AllBlocksCleared { .. } => {
+            // The map follows one tier: host memory for a cache owner, whose events are
+            // never device ones, and the device otherwise. A clear of another tier
+            // leaves those blocks resident.
+            RawKvEvent::AllBlocksCleared { .. }
+                if raw.clear_tier().is_none_or(|tier| {
+                    tier == if matches!(raw.ownership(), Ok(KvEventOwnership::Kvcr)) {
+                        StorageTier::HostPinned
+                    } else {
+                        StorageTier::Device
+                    }
+                }) =>
+            {
                 self.cache_namespaces
                     .retain(|(known_worker, _), _| *known_worker != worker);
             }
+            RawKvEvent::AllBlocksCleared { .. } => {}
             RawKvEvent::Ignored => {}
         }
         Ok(())

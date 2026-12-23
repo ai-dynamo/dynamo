@@ -61,6 +61,7 @@ mod local_indexer_tests {
             state_source: None,
             session_id: None,
             block_id_mapping: None,
+            clear_tier: None,
             kv_cache_group: None,
             storage_tier: StorageTier::Device,
             residency_domain: WireResidencyDomain::default(),

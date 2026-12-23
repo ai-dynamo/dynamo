@@ -8,6 +8,7 @@ use serde::de::IgnoredAny;
 use dynamo_kv_hashing::multimodal::BlockExtraInfo;
 
 use super::filter::{KvCacheEventMetadata, KvCacheSpecKind};
+use crate::residency::StorageTier;
 
 #[derive(Debug, Serialize)]
 pub struct KvEventBatch {
@@ -173,6 +174,9 @@ pub enum RawKvEvent {
     AllBlocksCleared {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ownership: Option<String>,
+        /// The one medium the clear resets. Map form only; absent, every tier is reset.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        medium: Option<String>,
     },
     Ignored,
 }
@@ -202,6 +206,17 @@ impl RawKvEvent {
         }
     }
 
+    /// The tier a clear is scoped to. A clear with no medium, or with one this consumer does
+    /// not index, resets every tier as it did before clears carried a medium.
+    pub fn clear_tier(&self) -> Option<StorageTier> {
+        match self {
+            Self::AllBlocksCleared { medium, .. } => {
+                medium.as_deref().and_then(StorageTier::from_kv_medium)
+            }
+            _ => None,
+        }
+    }
+
     /// Per-event locality, if present. Absent or `Local` is worker-local;
     /// `Remote` or an unrecognized value is treated as non-local.
     pub fn locality(&self) -> Option<Locality> {
@@ -219,7 +234,7 @@ impl RawKvEvent {
         match self {
             Self::BlockStored { ownership, .. }
             | Self::BlockRemoved { ownership, .. }
-            | Self::AllBlocksCleared { ownership } => ownership.as_deref(),
+            | Self::AllBlocksCleared { ownership, .. } => ownership.as_deref(),
             Self::Ignored => None,
         }
     }

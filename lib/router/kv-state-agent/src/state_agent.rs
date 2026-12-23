@@ -788,6 +788,7 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
             tier: StorageTier::Device,
             residency_domain: domain,
             kv_cache_group: None,
+            clear_tier: None,
         };
         self.apply_and_publish_chunk(vec![PlacementEvent::new(
             placement,
@@ -2040,6 +2041,7 @@ mod tests {
                 tier: StorageTier::HostPinned,
                 residency_domain: domain,
                 kv_cache_group: None,
+                clear_tier: None,
             },
             KvCacheEvent {
                 event_id: 0,
@@ -2356,6 +2358,7 @@ mod tests {
                 raw_store(Some("STORAGE"), Some("kvcr"), 104),
                 RawKvEvent::AllBlocksCleared {
                     ownership: Some("kvcr".to_string()),
+                    medium: None,
                 },
             ],
             worker,

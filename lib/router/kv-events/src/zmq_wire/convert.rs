@@ -97,6 +97,7 @@ pub fn convert_event(
     };
 
     let dp_rank = worker.dp_rank;
+    let clear_tier = raw.clear_tier();
     let event = match raw {
         RawKvEvent::BlockStored {
             block_hashes,
@@ -204,10 +205,12 @@ pub fn convert_event(
         RawKvEvent::Ignored => unreachable!("ignored events return before conversion"),
     };
 
-    Some(PlacementEvent::new(
+    let mut event = PlacementEvent::new(
         Placement::local_worker(worker.worker_id, worker.dp_rank, storage_tier),
         event,
-    ))
+    );
+    event.placement.clear_tier = clear_tier;
+    Some(event)
 }
 
 /// Recurrent events carry checkpoint identities, not token ranges.
@@ -223,6 +226,7 @@ pub(super) fn convert_recurrent_event(
         Some(medium) => StorageTier::from_kv_medium(medium)?,
         None => StorageTier::Device,
     };
+    let clear_tier = raw.clear_tier();
     let (data, session_id) = match raw {
         RawKvEvent::BlockStored {
             block_hashes,
@@ -285,6 +289,7 @@ pub(super) fn convert_recurrent_event(
         },
     );
     event.session_id = session_id;
+    event.placement.clear_tier = clear_tier;
     Some(event)
 }
 

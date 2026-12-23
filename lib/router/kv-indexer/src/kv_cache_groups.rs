@@ -1886,8 +1886,36 @@ impl KvCacheGroupResidency {
 
     pub(crate) fn clear_event(&self, event: &RouterEvent) {
         for owner in cleared_owners(event).into_iter().flatten() {
-            self.clear_checkpoints(owner);
+            match event.clear_tier {
+                Some(tier) => self.clear_checkpoints_in_tier(owner, tier),
+                None => self.clear_checkpoints(owner),
+            }
         }
+    }
+
+    /// Forget the owner's checkpoints in one tier. A checkpoint another tier
+    /// still holds stays, without this tier.
+    pub(crate) fn clear_checkpoints_in_tier(&self, owner: ResidencyOwner, tier: StorageTier) {
+        let Some(state) = self.owner(owner) else {
+            return;
+        };
+        let mut state = state.write();
+        let is_device = tier == StorageTier::Device;
+        if is_device && let Some(worker) = owner.as_worker() {
+            self.checkpoints
+                .forget_predictions(worker, &state.shared.predicted_from);
+        }
+        let bit = tier_bit(tier);
+        let mut updates = Vec::new();
+        state.complete_checkpoints.retain(|&hash, mask| {
+            if *mask & bit == 0 {
+                return true;
+            }
+            *mask &= !bit;
+            updates.push((hash, *mask));
+            *mask != 0
+        });
+        self.publish(owner, &updates, &state, is_device);
     }
 
     /// Forget an owner's checkpoints. The owner stays hybrid: a cache clear
@@ -2568,6 +2596,38 @@ mod tests {
     /// One hash on Device and HostPinned, for two ranks of a worker: each tier
     /// and rank is tracked on its own, a repeated event changes nothing, and
     /// a view taken earlier reads the current state.
+    #[test]
+    fn a_tier_scoped_clear_drops_that_tier_s_checkpoints_only() {
+        let table = KvCacheGroupResidency::new();
+        let worker = WorkerWithDpRank::new(7, 0);
+        let owner = ResidencyOwner::worker(worker);
+        // 11 is held in both tiers, 22 on the device only, 33 in host memory only.
+        for (tier, hash) in [
+            (StorageTier::Device, 11),
+            (StorageTier::HostPinned, 11),
+            (StorageTier::Device, 22),
+            (StorageTier::HostPinned, 33),
+        ] {
+            table.apply(&checkpoint(worker, tier, hash));
+        }
+
+        let mut clear = RouterEvent::new(
+            worker.worker_id,
+            KvCacheEvent {
+                event_id: 2,
+                dp_rank: worker.dp_rank,
+                data: KvCacheEventData::Cleared,
+            },
+        );
+        clear.clear_tier = Some(StorageTier::Device);
+        table.clear_event(&clear);
+
+        assert!(!has_checkpoint(&table, owner, 11, StorageTier::Device));
+        assert!(!has_checkpoint(&table, owner, 22, StorageTier::Device));
+        assert!(has_checkpoint(&table, owner, 11, StorageTier::HostPinned));
+        assert!(has_checkpoint(&table, owner, 33, StorageTier::HostPinned));
+    }
+
     #[test]
     fn tiers_and_dp_ranks_are_tracked_separately_and_repeats_change_nothing() {
         let table = KvCacheGroupResidency::new();
@@ -4080,7 +4140,10 @@ mod tests {
             let raw = match next(400) {
                 0 => {
                     reference.clear();
-                    RawKvEvent::AllBlocksCleared { ownership: None }
+                    RawKvEvent::AllBlocksCleared {
+                        ownership: None,
+                        medium: None,
+                    }
                 }
                 1..=185 => {
                     for &hash in &hashes {

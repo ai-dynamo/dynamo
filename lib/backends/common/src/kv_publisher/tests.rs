@@ -666,7 +666,10 @@ mod test_event_processing {
     #[test]
     fn test_convert_event_all_blocks_cleared() {
         let kv_block_size = 4;
-        let raw_evt = RawKvEvent::AllBlocksCleared { ownership: None };
+        let raw_evt = RawKvEvent::AllBlocksCleared {
+            ownership: None,
+            medium: None,
+        };
         let out = convert_event(
             raw_evt,
             1,

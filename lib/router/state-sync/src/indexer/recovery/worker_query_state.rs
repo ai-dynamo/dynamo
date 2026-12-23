@@ -70,7 +70,8 @@ impl RankState {
     ) -> LiveEventAction {
         let event_id = event.event.event_id;
 
-        if matches!(event.reset_scope(), Ok(Some(ResetScope::All))) {
+        // A clear of one tier leaves the others in place, so it cannot supersede a gap.
+        if event.clear_tier.is_none() && matches!(event.reset_scope(), Ok(Some(ResetScope::All))) {
             if self
                 .last_admitted_id()
                 .is_some_and(|last_admitted_id| event_id <= last_admitted_id)
