@@ -1839,3 +1839,147 @@ class TestGuidedJsonFifthReviewRegressions:
         assert content == "hi, .€ x"
         assert len(tokens) == 8
         assert post.post_stop_token_count() == 4
+
+    def test_replacement_run_stop_not_ruled_out_by_incomplete_next_char(self):
+        # Prefix 52 completes four byte-encoded replacement
+        # characters. Prefix 55 is three bytes into the emoji:
+        # the whole-run decoder hides the four completed
+        # characters and emits three replacement glyphs for the
+        # incomplete sequence, and that shorter text happens to
+        # match the final text's prefix. Treating it as a
+        # verified boundary below the stop ruled prefix 52 out
+        # and kept the emoji's IDs in usage.
+        ids = [1, 2] * 20 + self._byte_ids("\ufffd" * 4 + "🙂abc")
+        post = SglangStreamingPostProcessor(
+            tokenizer=self._cleanup_whole_run_tokenizer(),
+            tool_call_parser=None,
+            reasoning_parser=None,
+            stop_strings={"\ufffd" * 4},
+        )
+        content, tokens = _stream_content_and_logprob_tokens(post, [ids])
+        assert content == " ." * 20
+        assert tokens == ["  ", "."] * 20
+        assert post.post_stop_token_count() == 7
+
+        # The same coincidence at other batch sizes and run
+        # lengths: the completing prefix is the one that first
+        # spells the stop, however the incomplete next character
+        # renders behind it.
+        for pairs, run, stop_len, post_stop in (
+            (17, 2, 2, 11),
+            (21, 5, 3, 13),
+            (25, 3, 3, 7),
+            # A long genuine run: every prefix in it ends with a
+            # replacement character, so the score boundary before
+            # it must still resolve within the joint span.
+            (20, 400, 400, 7),
+        ):
+            ids = [1, 2] * pairs + self._byte_ids("\ufffd" * run + "🙂abc")
+            post = SglangStreamingPostProcessor(
+                tokenizer=self._cleanup_whole_run_tokenizer(),
+                tool_call_parser=None,
+                reasoning_parser=None,
+                stop_strings={"\ufffd" * stop_len},
+            )
+            content, tokens = _stream_content_and_logprob_tokens(post, [ids])
+            assert content == " ." * pairs, (pairs, run, stop_len)
+            assert len(tokens) == 2 * pairs, (pairs, run, stop_len)
+            assert post.post_stop_token_count() == post_stop, (pairs, run, stop_len)
+
+    def test_joint_span_held_by_framing_keeps_scores_before_stop(self):
+        # Twenty cleanup pairs inside a JSON string, then the
+        # closing quote and both brackets, share one joint span.
+        # A marker beginning "]]" holds the brackets in framing
+        # lookahead, so the group was skipped when joint-span
+        # metadata was recorded. The empty terminal flush
+        # releases them and stop="]" then dropped every score in
+        # the group, including scores for text already returned.
+        tokenizer = self._cleanup_whole_run_tokenizer()
+        tokenizer._pieces = {
+            **tokenizer._pieces,
+            10: b'[["',
+            11: b'"',
+            12: b"]",
+        }
+        tokenizer.all_special_tokens = ["]]ab<|end_message|>"]
+        post = SglangStreamingPostProcessor(
+            tokenizer=tokenizer,
+            tool_call_parser=None,
+            reasoning_parser=_reasoning_parser(),
+            guided_json_is_content=True,
+            stop_strings={"]"},
+        )
+        opening = post.process_output({"token_ids": [10], "finish_reason": None})
+        assert opening["delta"].get("content") == '[["'
+        ids = [1, 2] * 20 + [11, 12, 12]
+        first = post.process_output(
+            {
+                "token_ids": ids,
+                "log_probs": [-0.1] * len(ids),
+                "finish_reason": None,
+            }
+        )
+        assert first["delta"].get("content") == " ." * 20 + '"'
+        assert not (first.get("logprobs") or {}).get("content")
+        second = post.process_output(
+            {"token_ids": [], "log_probs": [], "finish_reason": "length"}
+        )
+        assert post.locally_finished
+        assert not (second["delta"].get("content") or "")
+        tokens = [
+            e["token"] for e in (second.get("logprobs") or {}).get("content") or []
+        ]
+        assert tokens == ["  ", "."] * 20 + ['"']
+        assert post.post_stop_token_count() == 1
+
+        # The boundary can also sit inside the held text, the
+        # hold can grow before it releases, and a stop before
+        # the held text settles the group without the hold ever
+        # resolving: in each case the scores for returned text
+        # survive and the suppressed ones drop.
+        def run(stop, batches):
+            tokenizer = self._cleanup_whole_run_tokenizer()
+            tokenizer._pieces = {
+                **tokenizer._pieces,
+                10: b'[["',
+                11: b'"',
+                12: b"]",
+                13: b"x",
+                14: b"a",
+                15: b"ab",
+            }
+            tokenizer.all_special_tokens = ["]]ab<|end_message|>"]
+            post = SglangStreamingPostProcessor(
+                tokenizer=tokenizer,
+                tool_call_parser=None,
+                reasoning_parser=_reasoning_parser(),
+                guided_json_is_content=True,
+                stop_strings={stop},
+            )
+            post.process_output({"token_ids": [10], "finish_reason": None})
+            content, tokens = _stream_content_and_logprob_tokens(
+                post, batches, finish_reason="length"
+            )
+            return post, content, tokens
+
+        pairs_and_quote = ["  ", "."] * 20 + ['"']
+        # Released by the next batch, stop on the second bracket.
+        post, content, tokens = run("]x", [ids, [13]])
+        assert content == " ." * 20 + '"]'
+        assert tokens == pairs_and_quote + ["]"]
+        assert post.post_stop_token_count() == 0
+        # The hold grows to "]]a" before the terminal flush.
+        post, content, tokens = run("]a", [ids, [14], []])
+        assert content == " ." * 20 + '"]'
+        assert tokens == pairs_and_quote + ["]"]
+        assert post.post_stop_token_count() == 0
+        # One bracket at a time into the hold.
+        post, content, tokens = run("]", [[1, 2] * 20 + [11, 12], [12], []])
+        assert content == " ." * 20 + '"'
+        assert tokens == pairs_and_quote
+        assert post.post_stop_token_count() == 1
+        # Stop inside the string, before the held brackets.
+        post, content, tokens = run("a", [[1, 2] * 20 + [15, 11, 12, 12]])
+        assert content == " ." * 20
+        assert tokens == ["  ", "."] * 20
+        assert post.post_stop_token_count() == 3

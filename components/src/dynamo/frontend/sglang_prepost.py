@@ -1440,7 +1440,14 @@ class SglangStreamingPostProcessor:
         # end. Group info is (segment token ids, group start,
         # group size, segment decode context, region text,
         # original range start, framing source map or None,
-        # display base, held framing length).
+        # display base, held framing length, framing-hold state
+        # or None). The hold state carries a group touching the
+        # framing lookahead through the hold: its source map
+        # only covers text filtered before the hold, so resolving
+        # the hold extends it (see _resolve_framing_pending_spans)
+        # instead of leaving the group without metadata and
+        # dropping every score when a stop lands in or after the
+        # held text.
         self._joint_span_entries: dict[int, tuple[tuple[Any, ...], int]] = {}
         # Length of filtered display text produced so far, including
         # text held as a possible stop-string prefix. Spans and stop
@@ -1552,6 +1559,27 @@ class SglangStreamingPostProcessor:
         )
 
     @staticmethod
+    def _is_verified_decode_boundary(text: Any, final_text: str) -> bool:
+        """Whether *text* proves a decode boundary in *final_text*.
+
+        Surviving verbatim at the start of the final text is not
+        enough when the text is empty or ends with a replacement
+        character: an incomplete byte sequence renders as
+        replacement glyphs (or, sliced past a context it hides,
+        as nothing), and those glyphs can coincide with genuine
+        replacement characters in the final text while the prefix
+        is actually inside the next character, after an earlier
+        completion the decoder is temporarily hiding. Such a
+        prefix must not rule out earlier completions; a genuine
+        replacement-ending boundary simply is not used to stop a
+        walk-back, which checks covering directly and stays
+        bounded.
+        """
+        return (
+            bool(text) and not text.endswith("\ufffd") and final_text.startswith(text)
+        )
+
+    @staticmethod
     def _first_covering_prefix(
         text_of: Any,
         covers_text: Any,
@@ -1572,7 +1600,9 @@ class SglangStreamingPostProcessor:
         a dip.
 
         A prefix whose decode survives verbatim at the start of
-        the final text is a verified decode boundary. Before
+        the final text is a verified decode boundary, unless it
+        is empty or ends with a replacement character (see
+        :meth:`_is_verified_decode_boundary`). Before
         ruling out prefixes at or below a probe that does not
         cover, walk back through the unverified stretch behind
         it -- at most 32 prefixes, the cluster bound -- checking
@@ -1587,6 +1617,7 @@ class SglangStreamingPostProcessor:
         """
         if low > high:
             return None
+        is_verified = SglangStreamingPostProcessor._is_verified_decode_boundary
         if not covers_text(text_of(high)):
             # The boundary may have completed before a dip that
             # still hides it at *high*; look back through the
@@ -1601,7 +1632,7 @@ class SglangStreamingPostProcessor:
                 if (
                     text is not None
                     and len(text) < reaching_len
-                    and final_text.startswith(text)
+                    and is_verified(text, final_text)
                 ):
                     break
                 count -= 1
@@ -1624,7 +1655,7 @@ class SglangStreamingPostProcessor:
                 if (
                     text is not None
                     and len(text) < reaching_len
-                    and final_text.startswith(text)
+                    and is_verified(text, final_text)
                 ):
                     break
                 count -= 1
@@ -1646,7 +1677,7 @@ class SglangStreamingPostProcessor:
                 if (
                     text is not None
                     and len(text) < reaching_len
-                    and final_text.startswith(text)
+                    and is_verified(text, final_text)
                 ):
                     break
                 count -= 1
@@ -1664,29 +1695,53 @@ class SglangStreamingPostProcessor:
 
         Same dip problem as :meth:`_first_covering_prefix`: the
         verified boundaries are the prefixes whose decode
-        survives verbatim in the final text, and a probe inside
-        an unverified stretch (a character still forming, a
-        trailing space cleanup will delete) must walk back to
-        the verified boundary behind it before ruling anything
-        out. *high* must itself be verified and reaching.
+        survives verbatim in the final text without ending in a
+        replacement character, and a probe inside an unverified
+        stretch (a character still forming, a trailing space
+        cleanup will delete) must walk back to the verified
+        boundary behind it before ruling anything out. *high*
+        must itself be a reaching bound: verified, or the full
+        final text.
+
+        A replacement-ending prefix that reaches the target is
+        only a candidate bound, not a verified one: it may be
+        an incomplete next character rendering as glyphs that
+        coincide with genuine replacement characters. The
+        search therefore continues behind a candidate instead
+        of stopping at it. That matters for a long genuine
+        replacement run, where every prefix in the run ends
+        with a replacement character and distrusting them all
+        left the bound at the group end; and a false candidate
+        is superseded by the genuine completion behind it,
+        whose decode reaches the same length earlier.
         """
         text = text_of(high)
         if text is None or len(text) < target or not final_text.startswith(text):
             return None
+        is_verified = SglangStreamingPostProcessor._is_verified_decode_boundary
         ruled_out = 0
         while high - ruled_out > 1:
             mid = (ruled_out + high) // 2
             found = None
+            candidate = None
             count = mid
             while count > ruled_out and mid - count < 32:
                 text = text_of(count)
-                if text is not None and final_text.startswith(text):
+                if is_verified(text, final_text):
                     if len(text) >= target:
                         found = count
                     break
+                if (
+                    text is not None
+                    and len(text) >= target
+                    and final_text.startswith(text)
+                ):
+                    candidate = count
                 count -= 1
             if found is not None:
                 high = found
+            elif candidate is not None:
+                high = candidate
             else:
                 ruled_out = mid
         return high
@@ -2137,14 +2192,38 @@ class SglangStreamingPostProcessor:
             source_ends,
             base,
             pending_len,
+            hold_state,
         ) = info
         if source_ends is None:
             target = boundary - base - range_start
         else:
             filtered = boundary - base
-            if filtered < 0 or filtered >= len(source_ends):
+            if filtered < 0:
                 return None
-            target = source_ends[filtered] - pending_len - range_start
+            if filtered < len(source_ends):
+                source_offset = source_ends[filtered]
+            else:
+                # The boundary sits in text that was held by the
+                # framing lookahead when the group was recorded;
+                # resolving the hold extended the source map over
+                # it. Without that extension the boundary cannot
+                # be placed in the region.
+                if hold_state is None:
+                    return None
+                extension = hold_state[1]
+                index = filtered - len(source_ends)
+                if index < len(extension):
+                    source_offset = extension[index]
+                elif hold_state[2] or (
+                    extension
+                    and extension[-1] >= pending_len + range_start + len(region_text)
+                ):
+                    # Past the last mapped position, which already
+                    # reaches the region end: every score is kept.
+                    return group_size
+                else:
+                    return None
+            target = source_offset - pending_len - range_start
         if target <= 0:
             return 0
         if target >= len(region_text):
@@ -2247,8 +2326,13 @@ class SglangStreamingPostProcessor:
                         start_text = text_of(start_token)
                         if (
                             start_text is None
-                            or not region_text.startswith(start_text)
                             or len(start_text) > end_len
+                            or not (
+                                (start_token == 0 and not start_text)
+                                or self._is_verified_decode_boundary(
+                                    start_text, region_text
+                                )
+                            )
                         ):
                             continue
                         offset = len(start_text)
@@ -2279,7 +2363,10 @@ class SglangStreamingPostProcessor:
             if (
                 text is not None
                 and len(text) >= target
-                and region_text.startswith(text)
+                and (
+                    self._is_verified_decode_boundary(text, region_text)
+                    or (count == group_size and region_text.startswith(text))
+                )
             ):
                 verified_high = count
                 break
@@ -2362,15 +2449,8 @@ class SglangStreamingPostProcessor:
                     infos = [
                         self._joint_span_entries.get(id(entry)) for entry in run_entries
                     ]
-                    framing_pending = {
-                        id(entry) for entry, _, _ in self._framing_pending_span_entries
-                    }
-                    if (
-                        all(info is not None for info in infos)
-                        and all(info[0] is infos[0][0] for info in infos if info)
-                        and not any(
-                            id(entry) in framing_pending for entry in run_entries
-                        )
+                    if all(info is not None for info in infos) and all(
+                        info[0] is infos[0][0] for info in infos if info
                     ):
                         assert infos[0] is not None
                         kept = self._joint_span_kept_count(infos[0][0], boundary)
@@ -3711,6 +3791,45 @@ class SglangStreamingPostProcessor:
         """
         if not self._framing_pending_span_entries:
             return
+        # Carry joint-span groups touching the hold through it:
+        # their recorded source map ends where the held text
+        # began, so a boundary inside the released text could
+        # not be placed in the region and trimming dropped the
+        # whole group. Extend each such group's map over this
+        # segment's filtered text, in the group's source
+        # coordinates, capped once it passes the region end
+        # (source offsets increase per filtered character, so
+        # the extension is bounded by the region length). A
+        # group still held after this segment keeps its updated
+        # held start for the next resolution.
+        joint_infos: dict[int, tuple[Any, ...]] = {}
+        for entry, _, _ in self._framing_pending_span_entries:
+            joint = self._joint_span_entries.get(id(entry))
+            if joint is not None and joint[0][9] is not None:
+                joint_infos[id(joint[0][9])] = joint[0]
+        for info in joint_infos.values():
+            hold_state = info[9]
+            pending_start = hold_state[0]
+            if pending_start is None or hold_state[2]:
+                continue
+            extension = hold_state[1]
+            if base != info[7] + len(info[6]) - 1 + len(extension):
+                # Display text intervened that this map does not
+                # cover; boundaries past the extension stay
+                # unresolvable rather than misplaced.
+                hold_state[0] = None
+                continue
+            region_end = info[8] + info[5] + len(info[4])
+            for source_end in source_ends[1:]:
+                extension.append(pending_start + source_end)
+                if extension[-1] > region_end:
+                    hold_state[2] = True
+                    break
+            hold_state[0] = (
+                pending_start + new_pending_start
+                if new_pending_start is not None and not hold_state[2]
+                else None
+            )
         index_by_id = {
             id(entry): index
             for index, entry in enumerate(self._pending_logprobs_content)
@@ -3839,23 +3958,28 @@ class SglangStreamingPostProcessor:
         # one non-empty range -- so a boundary inside the region
         # can resolve which of their scores it suppresses instead
         # of dropping the whole group on the shared span. A group
-        # touching the framing hold is skipped: its span ends are
-        # anticipatory and the held ids are reassigned when the
-        # hold resolves.
+        # touching the framing hold is recorded too, with hold
+        # state its source map can be extended through when the
+        # held text resolves; skipping it left the group with
+        # only the shared span, so a stop in the released text
+        # dropped scores for text already returned.
         group_start = 0
         while group_start < len(ranges):
             group_end = group_start + 1
             while group_end < len(ranges) and ranges[group_end] == ranges[group_start]:
                 group_end += 1
             range_start, range_end = ranges[group_start]
-            if (
-                group_end - group_start >= 2
-                and range_start < range_end
-                and not any(
-                    token_index in deferred
-                    for token_index in range(group_start, group_end)
+            if group_end - group_start >= 2 and range_start < range_end:
+                hold_state = (
+                    [pending_start, [], False]
+                    if pending_start is not None
+                    and source_ends is not None
+                    and any(
+                        token_index in deferred
+                        for token_index in range(group_start, group_end)
+                    )
+                    else None
                 )
-            ):
                 info = (
                     token_ids,
                     group_start,
@@ -3866,6 +3990,7 @@ class SglangStreamingPostProcessor:
                     source_ends,
                     base,
                     pending_len,
+                    hold_state,
                 )
                 for token_index in range(group_start, group_end):
                     entry = assigned_entries.get(token_index)
@@ -3921,9 +4046,15 @@ class SglangStreamingPostProcessor:
         # score queued after it, such as a hidden stop token, whose
         # empty span at the display end would otherwise look
         # releasable -- until the framing filter passes the held
-        # text through stop matching and the span resolves.
+        # text through stop matching and the span resolves. A
+        # local stop already found before the held text settles
+        # it instead: trimming dropped every score the stop
+        # suppresses, and the held text after it will never be
+        # released, so holding the survivors for it would lose
+        # scores for text already returned (a joint group
+        # touching the hold defers every entry in it).
         unresolved_start: int | None = None
-        if self._framing_pending_span_entries:
+        if self._framing_pending_span_entries and not self._locally_finished:
             index_by_id = {
                 id(entry): index
                 for index, entry in enumerate(self._pending_logprobs_content)
@@ -3937,7 +4068,11 @@ class SglangStreamingPostProcessor:
         for index, span in enumerate(
             self._pending_logprobs_spans[: len(self._pending_logprobs_content)]
         ):
-            if span is not None and span[1] > self._display_text_len:
+            if (
+                not self._locally_finished
+                and span is not None
+                and span[1] > self._display_text_len
+            ):
                 # Anticipatory end past the filtered display text:
                 # the same unresolved framing hold, seen from the
                 # span side.
