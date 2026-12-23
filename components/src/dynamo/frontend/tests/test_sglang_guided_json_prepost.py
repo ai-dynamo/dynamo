@@ -1517,3 +1517,86 @@ class TestGuidedJsonFifthReviewRegressions:
         assert content == "]" * 50 + "x"
         assert post.undecoded_token_count == 0
         assert post.post_stop_token_count() == 0
+
+    def test_framing_held_context_does_not_split_utf8(self):
+        # The bounded saved context can start inside a UTF-8
+        # sequence: '[["éaaaaaa"]]' holds both closing brackets
+        # for a marker beginning with "]]", and the eight IDs
+        # before them start on the continuation byte of é.
+        # Re-decoding that invalid run when an empty terminal
+        # frame releases the brackets renders replacement
+        # characters where the original decode had "]", so a
+        # stop on the first bracket counted both held IDs in
+        # usage and completion_token_ids. The saved context must
+        # land on a verified decode boundary, and the kept count
+        # resolves from the held tokens' original ranges.
+        for make_tokenizer in (
+            self._whole_run_byte_tokenizer,
+            self._byte_tokenizer,
+            self._lossy_byte_tokenizer,
+        ):
+            for text in (
+                '[["\u00e9aaaaaa"]]',
+                '[["\U0001f642aaaa"]]',
+                '[["\u00e9aaaaaaaaaa"]]',
+            ):
+                tokenizer = make_tokenizer()
+                tokenizer.all_special_tokens = [
+                    *tokenizer.all_special_tokens,
+                    "]]ab<|end_message|>",
+                ]
+                post = SglangStreamingPostProcessor(
+                    tokenizer=tokenizer,
+                    tool_call_parser=None,
+                    reasoning_parser=_reasoning_parser(),
+                    guided_json_is_content=True,
+                    stop_strings={"]"},
+                )
+                first = post.process_output(
+                    {"token_ids": self._byte_ids(text), "finish_reason": None}
+                )
+                assert first["delta"].get("content") == text[:-2], text
+                assert post.undecoded_token_count == 2, text
+                assert len(post._guided_framing_pending_context_ids) <= 8, text
+                post.process_output({"token_ids": [], "finish_reason": "length"})
+                assert post.locally_finished, text
+                # Only the second bracket follows the stop.
+                assert post.post_stop_token_count() == 1, text
+
+        # Released by a later batch instead of a terminal frame,
+        # and with the hold growing one bracket at a time: the
+        # releasing token follows the stop as well.
+        tokenizer = self._whole_run_byte_tokenizer()
+        tokenizer.all_special_tokens = [
+            *tokenizer.all_special_tokens,
+            "]]ab<|end_message|>",
+        ]
+
+        def make_post():
+            return SglangStreamingPostProcessor(
+                tokenizer=tokenizer,
+                tool_call_parser=None,
+                reasoning_parser=_reasoning_parser(),
+                guided_json_is_content=True,
+                stop_strings={"]"},
+            )
+
+        post = make_post()
+        post.process_output(
+            {"token_ids": self._byte_ids('[["\u00e9aaaaaa"]]'), "finish_reason": None}
+        )
+        assert post.undecoded_token_count == 2
+        post.process_output({"token_ids": self._byte_ids("x"), "finish_reason": None})
+        assert post.locally_finished
+        assert post.post_stop_token_count() == 2
+
+        post = make_post()
+        post.process_output(
+            {"token_ids": self._byte_ids('[["\u00e9aaaaaa"]'), "finish_reason": None}
+        )
+        assert post.undecoded_token_count == 1
+        post.process_output({"token_ids": self._byte_ids("]"), "finish_reason": None})
+        assert post.undecoded_token_count == 2
+        post.process_output({"token_ids": [], "finish_reason": "length"})
+        assert post.locally_finished
+        assert post.post_stop_token_count() == 1

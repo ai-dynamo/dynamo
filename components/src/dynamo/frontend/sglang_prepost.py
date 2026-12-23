@@ -1389,8 +1389,12 @@ class SglangStreamingPostProcessor:
         self._pending_stop_markers: list[tuple[int, str]] = []
         self._locally_finished = False
         self._local_stop_reason: str | None = None
-        # Decode context, decoded IDs, stop text and hidden stop-token count.
-        self._local_stop_boundary: tuple[list[int], list[int], str, int] | None = None
+        # Decode context, decoded IDs, stop text, hidden stop-token
+        # count, and the kept-ID count already resolved from the
+        # tokens' original ranges (None: resolve by re-decoding).
+        self._local_stop_boundary: (
+            tuple[list[int], list[int], str, int, int | None] | None
+        ) = None
 
         # Keep a small, known-complete prompt suffix as decode context. Generated
         # tokens are promoted to context only after they decode without a
@@ -3504,8 +3508,18 @@ class SglangStreamingPostProcessor:
         """
         if self._local_stop_boundary is None:
             return 0
-        context_ids, decoded_ids, stop_text, hidden_count = self._local_stop_boundary
-        kept = self._count_tokens_through(context_ids, decoded_ids, stop_text)
+        (
+            context_ids,
+            decoded_ids,
+            stop_text,
+            hidden_count,
+            resolved_kept,
+        ) = self._local_stop_boundary
+        kept = (
+            resolved_kept
+            if resolved_kept is not None
+            else self._count_tokens_through(context_ids, decoded_ids, stop_text)
+        )
         return len(decoded_ids) - kept + hidden_count
 
     @property
@@ -3627,21 +3641,63 @@ class SglangStreamingPostProcessor:
         # next, or a stream of "]" holding the last two -- recopy
         # a context growing with the response: quadratic copying
         # for a one-character hold.
-        released = [
+        #
+        # The bound must land on a verified decode boundary,
+        # though: eight IDs can start inside a UTF-8 sequence
+        # ('[["éaaaaaa"]]' saved the continuation byte of é), and
+        # re-decoding that invalid run at the terminal release
+        # renders replacement characters where the original decode
+        # had the held brackets, so a stop on the first bracket
+        # counted both. A suffix is a boundary only if decoding it
+        # with the held IDs extends its own decode by exactly the
+        # held source text; prefer eight IDs, then shorter, then
+        # longer (a split sequence can also need its lead byte
+        # back), bounded so the search itself stays constant work
+        # per segment however long the response runs.
+        # Only the last 64 preceding IDs can be searched, so
+        # slice them instead of copying every released ID of a
+        # large batch that happens to end in held text.
+        preceding = (
+            base_context[-(64 - first_index) :] if first_index < 64 else []
+        ) + [
             token_id
-            for token_id, _ in candidates[max(0, first_index - 8) : first_index]
+            for token_id, _ in candidates[max(0, first_index - 64) : first_index]
         ]
-        if len(released) < 8:
-            released = base_context[-(8 - len(released)) :] + released
-        self._guided_framing_pending_context_ids = released
-        self._guided_framing_pending_ids = [token_id for _, token_id, _, _ in remaining]
+        held_ids = [token_id for _, token_id, _, _ in remaining]
+        held_source_text = source_text[first_start - source_origin :]
+        preferred = min(8, len(preceding))
+        lengths = [preferred]
+        lengths.extend(range(preferred - 1, -1, -1))
+        lengths.extend(range(preferred + 1, min(len(preceding), 64) + 1))
+        context = preceding[-preferred:] if preferred else []
+        for length in lengths:
+            candidate = preceding[-length:] if length else []
+            try:
+                candidate_text = self._decode_ids(candidate)
+                extended_text = self._decode_ids(candidate + held_ids)
+            except Exception:
+                continue
+            # The held IDs can also complete a character begun
+            # before the hold (its last bytes carry empty ranges
+            # at the held text), in which case decoding the
+            # context alone renders that character as trailing
+            # replacement characters and the extended decode
+            # replaces them instead of appending after them.
+            if held_source_text and extended_text.endswith(held_source_text):
+                extended_prefix = extended_text[: -len(held_source_text)]
+                if extended_prefix.startswith(candidate_text.rstrip("\ufffd")):
+                    context = candidate
+                    break
+            elif extended_text == candidate_text + held_source_text:
+                context = candidate
+                break
+        self._guided_framing_pending_context_ids = context
+        self._guided_framing_pending_ids = held_ids
         self._guided_framing_pending_ranges = [
             (start - pending_start, end - pending_start)
             for _, _, start, end in remaining
         ]
-        self._guided_framing_pending_source_text = source_text[
-            first_start - source_origin :
-        ]
+        self._guided_framing_pending_source_text = held_source_text
 
     def _filter_stop_string_delta(
         self,
@@ -4092,6 +4148,7 @@ class SglangStreamingPostProcessor:
         # segment recopied the hold even for batches that never
         # touch it.
         framing_held_ids = self._guided_framing_pending_ids
+        framing_held_ranges = self._guided_framing_pending_ranges
         framing_held_context_ids = self._guided_framing_pending_context_ids
         framing_held_source_text = self._guided_framing_pending_source_text
         framing_held_source_origin = (
@@ -4193,34 +4250,109 @@ class SglangStreamingPostProcessor:
             finish_reason = "stop"
             boundary_context_ids = context_ids
             boundary_ids = held_ids + token_ids + trailing_ids
+            resolved_kept: int | None = None
+            range_prefix: list[tuple[int, int]] = []
+            range_offset = 0
+            range_source_end: int | None = None
             if framing_source_ends is not None and framing_held_ids:
                 # The stop sits in text released from the framing
                 # hold (or after it): the boundary spans the held
                 # IDs, whose text precedes this segment's decode.
                 filtered_end = max(0, min(stop_end, len(decoded_text)))
-                source_end = framing_source_ends[filtered_end]
+                range_source_end = framing_source_ends[filtered_end]
                 boundary_text = (framing_held_source_text + original_decoded_text)[
-                    : source_end - framing_held_source_origin
+                    : range_source_end - framing_held_source_origin
                 ]
                 boundary_context_ids = framing_held_context_ids
                 boundary_ids = framing_held_ids + boundary_ids
+                range_prefix = framing_held_ranges
+                range_offset = framing_pending_len
             elif framing_source_ends is not None:
                 filtered_end = max(0, min(stop_end, len(decoded_text)))
+                range_source_end = framing_source_ends[filtered_end]
+                range_offset = framing_pending_len
                 unfiltered_end = max(
                     0,
                     min(
-                        framing_source_ends[filtered_end] - framing_pending_len,
+                        range_source_end - framing_pending_len,
                         len(original_decoded_text),
                     ),
                 )
                 boundary_text = original_decoded_text[:unfiltered_end]
             else:
                 boundary_text = decoded_text[:stop_end]
+                range_source_end = stop_end
+            if decoded_complete and range_source_end is not None:
+                # Resolve the kept count from the tokens' original
+                # ranges instead of re-decoding prefixes: the
+                # framing context is bounded (and can start inside
+                # a UTF-8 sequence), and prefix decodes are not
+                # monotonic under whole-run byte replacement -- a
+                # prefix ending inside a later character shrinks
+                # back to replacement characters, so bisecting
+                # re-decodes for the first prefix covering the
+                # stop text can skip the token that completed
+                # it. Held ranges are in framing-input coordinates
+                # (0 at the held text); this segment's ranges
+                # offset by the held length. The token whose
+                # range covers the stop end completes it and is
+                # kept, with everything before it; trailing IDs
+                # follow the stop. Overlapping anticipatory or
+                # joint cluster spans can make several ranges
+                # cover the stop end; the scan below resolves
+                # which of them completed it.
+                current_ranges = self._token_text_ranges(
+                    held_ids + token_ids,
+                    original_decoded_text,
+                    framing_source_ends,
+                    context_ids,
+                )
+                ranges = range_prefix + [
+                    (range_offset + start, range_offset + end)
+                    for start, end in current_ranges
+                ]
+                covering = [
+                    index
+                    for index, (start, end) in enumerate(ranges)
+                    if start < range_source_end <= end
+                ]
+                if covering:
+                    # A byte character's span can sit on its first
+                    # byte while the bytes completing it carry
+                    # empty spans at the stop end, so the covering
+                    # token is only a lower bound: scan through
+                    # that empty run for the first prefix whose
+                    # decode actually covers the stop text. The
+                    # scan is increasing, so whole-run shrinkage
+                    # of intermediate prefixes cannot skip the
+                    # completing token the way bisecting did.
+                    context_text = self._decode_ids(boundary_context_ids)
+                    count = covering[0] + 1
+                    while count <= len(ranges):
+                        decoded = self._decode_ids(
+                            boundary_context_ids + boundary_ids[:count]
+                        )
+                        if decoded[len(context_text) :].startswith(
+                            boundary_text
+                        ) or decoded.endswith(boundary_text):
+                            resolved_kept = count
+                            break
+                        if count >= len(ranges) or not (
+                            ranges[count] == (range_source_end, range_source_end)
+                            or ranges[count][0] < range_source_end
+                        ):
+                            break
+                        count += 1
+                elif not covering and range_source_end <= 0:
+                    resolved_kept = 0
+                elif not covering and ranges and range_source_end > ranges[-1][1]:
+                    resolved_kept = len(ranges)
             self._local_stop_boundary = (
                 boundary_context_ids,
                 boundary_ids,
                 boundary_text,
                 hidden_count,
+                resolved_kept,
             )
 
         if self._recipe_parser is not None:
