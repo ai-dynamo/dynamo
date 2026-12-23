@@ -98,7 +98,7 @@ def _stream_content(post, token_ids, batch_size):
     return "".join(parts)
 
 
-def _stream_content_and_logprob_tokens(post, batches):
+def _stream_content_and_logprob_tokens(post, batches, finish_reason="stop"):
     """Feed batches with logprobs; return (content, logprob token strings)."""
     parts = []
     tokens = []
@@ -107,7 +107,7 @@ def _stream_content_and_logprob_tokens(post, batches):
             {
                 "token_ids": batch,
                 "log_probs": [-0.1] * len(batch),
-                "finish_reason": "stop" if index == len(batches) - 1 else None,
+                "finish_reason": finish_reason if index == len(batches) - 1 else None,
             }
         )
         if choice:
@@ -1177,3 +1177,130 @@ class TestGuidedJsonFifthReviewRegressions:
         content, tokens = _stream_content_and_logprob_tokens(post, [[11, 12, 13]])
         assert content == "\U0001f642 "
         assert tokens == ["\U0001f642"]
+
+    def test_genuine_replacement_run_before_byte_character_drops_it(self):
+        # Whole-run replacement hides a genuine replacement run
+        # behind the next character's first byte, so the run plus
+        # that byte decodes as a single replacement character.
+        # Advancing there strands the byte with an empty span at
+        # the run's boundary and keeps its score when a stop
+        # suppresses its character; the advance is only proven
+        # once what follows resynchronizes.
+        tokenizer = self._whole_run_byte_tokenizer()
+        tokenizer._pieces = {
+            **tokenizer._pieces,
+            7: "\ufffd".encode(),
+            8: "\ufffd\ufffd".encode(),
+        }
+        for ids, stop, expected in [
+            ([8, 7] + self._byte_ids("\u20ac\u00e9 "), "\u20ac", "\ufffd\ufffd\ufffd"),
+            ([7, 7] + self._byte_ids("\ufffd "), "\ufffd ", "\ufffd\ufffd"),
+        ]:
+            post = SglangStreamingPostProcessor(
+                tokenizer=tokenizer,
+                tool_call_parser=None,
+                reasoning_parser=None,
+                stop_strings={stop},
+            )
+            content, tokens = _stream_content_and_logprob_tokens(post, [ids])
+            assert content == expected, ids
+            assert len(tokens) == 2, (ids, tokens)
+
+    def _lossy_byte_tokenizer(self):
+        # Standard lossy UTF-8: an incomplete sequence renders as a
+        # single replacement character however many bytes it has, so
+        # EF and EF BF both decode to one U+FFFD.
+        class _LossyByteTokenizer:
+            _pieces = {
+                0: b"<|message_model|>",
+                3: b"<|end_message|>",
+                5: b'{"text": "',
+                6: b'"}',
+            }
+            _special_ids = {0, 3}
+            all_special_tokens = ["<|message_model|>", "<|end_message|>"]
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                raw = b"".join(
+                    bytes([token_id - 100])
+                    if token_id >= 100
+                    else self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+                return raw.decode("utf-8", "replace")
+
+        return _LossyByteTokenizer()
+
+    def test_length_limited_incomplete_bytes_keep_their_logprobs(self):
+        # A length-limited response ending mid-character: the
+        # incomplete bytes render as one replacement character and
+        # every requested score is returned when no stop matches.
+        # Spanning the last byte past the end of the text made the
+        # terminal flush withhold its score as unresolved framing.
+        cases = [
+            ([100 + 0xEF, 100 + 0xBF], "\ufffd"),
+            (self._byte_ids("a") + [100 + 0xEF, 100 + 0xBF], "a\ufffd"),
+            ([100 + byte for byte in b"\xf0\x9f\x99"], "\ufffd"),
+            (self._byte_ids("\ufffd"), "\ufffd"),
+            (self._byte_ids("a\ufffd"), "a\ufffd"),
+        ]
+        for ids, expected in cases:
+            for batches in ([ids], [[token_id] for token_id in ids]):
+                post = SglangStreamingPostProcessor(
+                    tokenizer=self._lossy_byte_tokenizer(),
+                    tool_call_parser=None,
+                    reasoning_parser=None,
+                    stop_strings={"ZZZ"},
+                )
+                content, tokens = _stream_content_and_logprob_tokens(
+                    post, batches, finish_reason="length"
+                )
+                assert content == expected, batches
+                assert len(tokens) == len(ids), batches
+
+        # The same tail inside guided JSON, plain and GLM.
+        for native_glm_stream in (None, True, False):
+            kwargs = {}
+            if native_glm_stream is not None:
+                kwargs["native_glm_stream"] = native_glm_stream
+            ids = [0, 5, 100 + 0xEF, 100 + 0xBF, 6, 3]
+            post = SglangStreamingPostProcessor(
+                tokenizer=self._lossy_byte_tokenizer(),
+                tool_call_parser=None,
+                reasoning_parser=_reasoning_parser(),
+                guided_json_is_content=True,
+                stop_strings={"ZZZ"},
+                **kwargs,
+            )
+            content, tokens = _stream_content_and_logprob_tokens(
+                post, [ids], finish_reason="length"
+            )
+            assert content == '{"text": "\ufffd"}', native_glm_stream
+            assert len(tokens) == len(ids), native_glm_stream
+
+    def test_long_scored_byte_run_scales_linearly(self):
+        # Reconstructing a coalesced byte run one character at a
+        # time must not copy the remaining text or the preceding
+        # token list for each character: eight times the run costs
+        # roughly eight times the work, not the square.
+        def run(count):
+            ids = self._byte_ids("\U0001f642" * count)
+            post = SglangStreamingPostProcessor(
+                tokenizer=self._whole_run_byte_tokenizer(),
+                tool_call_parser=None,
+                reasoning_parser=None,
+                stop_strings={"ZZZ"},
+            )
+            start = time.perf_counter()
+            content, tokens = _stream_content_and_logprob_tokens(
+                post, [ids], finish_reason="length"
+            )
+            elapsed = time.perf_counter() - start
+            assert content == "\U0001f642" * count
+            assert len(tokens) == len(ids)
+            return elapsed
+
+        small = min(run(512) for _ in range(3))
+        large = run(4096)
+        assert large < 14 * small + 0.25, (small, large)

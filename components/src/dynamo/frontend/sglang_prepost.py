@@ -1575,7 +1575,17 @@ class SglangStreamingPostProcessor:
 
         content: list[dict[str, Any]] = []
         for index, (token_id, logprob) in enumerate(zip(token_ids, log_probs)):
-            context_token_ids = (self._logprob_context_ids + token_ids[:index])[-4:]
+            # Slice the bounded context directly; copying every
+            # preceding id per token made a long scored batch
+            # quadratic before span assignment even started.
+            if index >= 4:
+                context_token_ids = token_ids[index - 4 : index]
+            elif index:
+                context_token_ids = (
+                    self._logprob_context_ids[index - 4 :] + token_ids[:index]
+                )
+            else:
+                context_token_ids = self._logprob_context_ids[-4:]
             token = self._decode_logprob_token(token_id, None, context_token_ids)
             candidates = top_logprobs[index] if top_logprobs else []
             openai_top_logprobs = []
@@ -1782,7 +1792,17 @@ class SglangStreamingPostProcessor:
         key = (start, count, context_free_fallback)
         if key in cache:
             return cache[key]
-        context = (context_ids + token_ids[:start])[-8:]
+        # Only the last few ids form the context; slice them
+        # directly instead of copying every preceding token id,
+        # which made reconstructing a long scored byte run (one
+        # cluster per character, each probing prefixes) quadratic
+        # in the batch size.
+        if start >= 8:
+            context = token_ids[start - 8 : start]
+        elif start:
+            context = context_ids[start - 8 :] + token_ids[:start]
+        else:
+            context = context_ids[-8:]
         context_key = ("context", tuple(context))
         if context_key not in cache:
             # Truncating to the last few ids can start the context
@@ -2346,6 +2366,22 @@ class SglangStreamingPostProcessor:
                     continue
                 boundaries, neg_sum, ends = best[next_index]
                 group_ends = transition_ends(start, base, stop, end)
+                if any(
+                    end_offset < common[index]
+                    for index, end_offset in zip(
+                        range(start, stop), group_ends, strict=True
+                    )
+                ):
+                    # A token cannot end before text its own prefix
+                    # decode already proves verbatim in the cluster
+                    # text. A genuine replacement run before byte
+                    # tokens can otherwise collapse every later
+                    # token onto the run's boundary with an empty
+                    # span there, keeping scores for characters a
+                    # stop suppressed. Rejecting the segmentation
+                    # lets another one separate the cluster, or the
+                    # caller spans it jointly.
+                    continue
                 candidate = (
                     boundaries + 1,
                     neg_sum - sum(group_ends),
@@ -2368,15 +2404,23 @@ class SglangStreamingPostProcessor:
         original_text: str,
         context_ids: list[int],
         cache: dict[Any, Any],
-    ) -> tuple[tuple[int, int, list[tuple[int, int]]] | None, tuple[int, int] | None,]:
+        prefer_speculative: bool = False,
+    ) -> tuple[
+        tuple[int, int, list[tuple[int, int]]] | None, tuple[int, int] | None, bool
+    ]:
         """Resynchronization search for a mismatched cluster.
 
-        Returns ``(chosen, joint_fallback)``: *chosen* is
-        ``(cluster_end, region_end, spans)`` for the first endpoint
-        whose contextual prefix decodes account for the region
-        before an anchor occurrence, and *joint_fallback* is the
-        first ``(cluster_end, region_end)`` with any anchor at all,
-        for the caller to span jointly when nothing validates.
+        Returns ``(chosen, joint_fallback, speculative)``: *chosen*
+        is ``(cluster_end, region_end, spans)`` for the first
+        endpoint whose contextual prefix decodes account for the
+        region before an anchor occurrence, and *joint_fallback*
+        is the first ``(cluster_end, region_end)`` with any anchor
+        at all, for the caller to span jointly when nothing
+        validates. *speculative* marks a genuine-replacement
+        advance: its chunk decode matches the text, but a
+        whole-run decoder hiding completed characters behind the
+        next character's first byte matches the same way, so the
+        advance is only proven once what follows resynchronizes.
 
         An endpoint whose anchor does not occur in the decoded text
         cannot resynchronize, so it is skipped without decoding:
@@ -2404,10 +2448,40 @@ class SglangStreamingPostProcessor:
         """
         chosen: tuple[int, int, list[tuple[int, int]]] | None = None
         joint_fallback: tuple[int, int] | None = None
+        speculative = False
+        speculative_candidate: tuple[int, int, list[tuple[int, int]]] | None = None
         max_cluster_end = min(len(token_ids), index + 32)
         byte_cluster = any("\ufffd" in piece for piece in pieces[index:max_cluster_end])
         completed_scan = byte_cluster
-        remaining = original_text[cursor:]
+
+        # Match at the cursor offset instead of slicing out the
+        # remaining text: a long scored byte run reconstructs one
+        # cluster per character, so copying the remainder for each
+        # cluster made the streaming path quadratic in the batch.
+        def remaining_startswith(text: str) -> bool:
+            return original_text.startswith(text, cursor)
+
+        def stripped_remaining_startswith(text: str) -> bool:
+            # ``original_text[cursor:].lstrip("\ufffd").startswith``
+            # without the copies. The stripped offset is memoized
+            # in the span-assignment cache (one original text per
+            # assignment), filling every offset it scans past, so
+            # a genuine replacement run is scanned once overall
+            # rather than once per cluster.
+            offsets = cache.setdefault("replacement_stripped_offsets", {})
+            position = cursor
+            while position not in offsets:
+                if (
+                    position >= len(original_text)
+                    or original_text[position] != "\ufffd"
+                ):
+                    offsets[position] = position
+                    break
+                position += 1
+            stripped = offsets[position]
+            for scanned in range(cursor, position):
+                offsets[scanned] = stripped
+            return original_text.startswith(text, stripped)
 
         def spans_for(cluster_end: int, cumulative: list[int]) -> list[tuple[int, int]]:
             spans = []
@@ -2430,7 +2504,7 @@ class SglangStreamingPostProcessor:
                 if delta is None or len(delta) > 8192:
                     completed_scan = False
                 elif delta and not delta.endswith("\ufffd"):
-                    if remaining.startswith(delta):
+                    if remaining_startswith(delta):
                         cluster_decode = self._cluster_cumulative(
                             token_ids,
                             index,
@@ -2453,7 +2527,7 @@ class SglangStreamingPostProcessor:
                         completed_scan = False
                 elif (
                     delta
-                    and remaining.startswith(delta)
+                    and remaining_startswith(delta)
                     and len(delta) < cluster_end - index
                 ):
                     # A replacement-ending decode shorter than its
@@ -2504,12 +2578,19 @@ class SglangStreamingPostProcessor:
                         if cluster_decode is not None:
                             cumulative, cluster_delta = cluster_decode
                             if cluster_delta == delta:
-                                chosen = (
-                                    cluster_end,
-                                    cursor + len(delta),
-                                    spans_for(cluster_end, cumulative),
-                                )
-                                break
+                                if speculative_candidate is None:
+                                    speculative_candidate = (
+                                        cluster_end,
+                                        cursor + len(delta),
+                                        spans_for(cluster_end, cumulative),
+                                    )
+                                # Do not break: a larger cluster may
+                                # resynchronize cleanly (the next
+                                # character completing proves where
+                                # this chunk really ended), which
+                                # also refutes a whole-run decoder
+                                # hiding completed characters behind
+                                # the next character's first byte.
                 elif delta:
                     # Still forming only while the decode is a core
                     # matching the text plus an incomplete byte
@@ -2519,8 +2600,8 @@ class SglangStreamingPostProcessor:
                     # prefixes the remaining text.
                     core = delta.rstrip("\ufffd")
                     if len(delta) - len(core) > 3 or not (
-                        remaining.startswith(core)
-                        or remaining.lstrip("\ufffd").startswith(core)
+                        remaining_startswith(core)
+                        or stripped_remaining_startswith(core)
                     ):
                         # The lstrip reading is whole-run replacement
                         # hiding completed replacement characters
@@ -2601,7 +2682,12 @@ class SglangStreamingPostProcessor:
                 break
             if chosen is not None:
                 break
-        if chosen is None and joint_fallback is None and byte_cluster:
+        if (
+            chosen is None
+            and joint_fallback is None
+            and speculative_candidate is None
+            and byte_cluster
+        ):
             # No anchor and no clean completed character inside the
             # window: a long run of genuine replacement characters
             # (each spelled by its own byte ids) ends every prefix
@@ -2634,7 +2720,18 @@ class SglangStreamingPostProcessor:
                     cache,
                     byte_cluster,
                 )
-                if not delta or len(delta) > 8192 or not remaining.startswith(delta):
+                if not delta or len(delta) > 8192 or not remaining_startswith(delta):
+                    continue
+                if cluster_end - index > 4 * len(delta):
+                    # More tokens than byte-fallback spelling of
+                    # the chunk text can explain: a whole-run
+                    # decoder hiding completed characters behind
+                    # the next character's first byte also matches
+                    # verbatim (``��`` + ``�`` + one byte decodes
+                    # to a single ``�``), and advancing there
+                    # strands that byte with an empty span at the
+                    # run's boundary, keeping its score when a
+                    # stop suppresses its character.
                     continue
                 if position < len(endpoints) // 2:
                     previous = (
@@ -2650,6 +2747,16 @@ class SglangStreamingPostProcessor:
                         else ""
                     )
                     if previous is None or not 1 <= len(previous) - len(delta) <= 3:
+                        continue
+                    if any(
+                        len(piece) > 1 and piece == previous
+                        for piece in pieces[index:cluster_end]
+                    ):
+                        # Same whole-run hiding as the token-count
+                        # bound above, within it: the previous
+                        # decode is one token's verbatim spelling,
+                        # so the shrink is that token's text being
+                        # hidden, not a character completing.
                         continue
                 elif len(delta) >= cluster_end - index:
                     continue
@@ -2667,6 +2774,11 @@ class SglangStreamingPostProcessor:
                         else ""
                     )
                     if not previous or len(previous) < len(delta):
+                        continue
+                    if any(
+                        len(piece) > 1 and piece == previous
+                        for piece in pieces[index:cluster_end]
+                    ):
                         continue
                 cluster_decode = self._cluster_cumulative(
                     token_ids,
@@ -2687,8 +2799,29 @@ class SglangStreamingPostProcessor:
                     cursor + len(delta),
                     spans_for(cluster_end, cumulative),
                 )
+                speculative = True
                 break
-        return chosen, joint_fallback
+        if prefer_speculative and speculative_candidate is not None:
+            # Already advancing through a genuine replacement
+            # run chunk by chunk: a larger validated cluster
+            # spanning the rest of the run segments it by token
+            # rather than by character, so keep advancing.
+            chosen = speculative_candidate
+            speculative = True
+        elif chosen is None and speculative_candidate is not None:
+            if (
+                prefer_speculative
+                or joint_fallback is None
+                or joint_fallback[0] - index > 32
+            ):
+                # No validated resynchronization in the window and
+                # no joint span small enough to prefer: a long
+                # genuine replacement run advances chunk by chunk
+                # this way. A joint span within the window is
+                # safer than a speculative advance it refutes.
+                chosen = speculative_candidate
+                speculative = True
+        return chosen, joint_fallback, speculative
 
     def _exact_piece_end(
         self,
@@ -2865,6 +2998,14 @@ class SglangStreamingPostProcessor:
         # clusters never validate cannot make this loop quadratic.
         backtracked: set[tuple[int, int]] = set()
         backtracks = 0
+        # A speculative genuine-replacement advance (see
+        # _find_cluster) and where it started, until what follows
+        # resynchronizes and proves it. If the next cluster cannot
+        # validate, the advance was a whole-run decoder hiding
+        # completed characters behind the next character's first
+        # byte, and both spans merge into one joint span instead
+        # of stranding that byte empty at the run's boundary.
+        speculative_start: tuple[int, int] | None = None
         while index < len(token_ids):
             piece = pieces[index]
             if display_omitted[index]:
@@ -2885,10 +3026,19 @@ class SglangStreamingPostProcessor:
                 ranges.append((cursor, exact_end))
                 cursor = exact_end
                 index += 1
+                if piece.strip("\ufffd"):
+                    speculative_start = None
                 continue
             # Mismatched cluster starting at *index* / *cursor*.
-            chosen, joint_fallback = self._find_cluster(
-                token_ids, pieces, index, cursor, original_text, context_ids, cache
+            chosen, joint_fallback, speculative = self._find_cluster(
+                token_ids,
+                pieces,
+                index,
+                cursor,
+                original_text,
+                context_ids,
+                cache,
+                prefer_speculative=speculative_start is not None,
             )
             if chosen is None and (index, cursor) not in backtracked:
                 # The cluster does not account for the text at the
@@ -2905,7 +3055,7 @@ class SglangStreamingPostProcessor:
                     if backtracks >= 8:
                         break
                     backtracks += 1
-                    attempt, _ = self._find_cluster(
+                    attempt, _, attempt_speculative = self._find_cluster(
                         token_ids,
                         pieces,
                         start,
@@ -2929,20 +3079,48 @@ class SglangStreamingPostProcessor:
                         # tokens as empty spans over text already
                         # assigned.
                         continue
+                    if cluster_end <= index and region_end <= cursor:
+                        # No progress past the failed cluster: this
+                        # is the same speculative advance that led
+                        # here, not a resynchronization.
+                        continue
+                    start_cursor = ranges[start][0]
                     del ranges[start:]
                     chosen = attempt
+                    speculative = attempt_speculative
+                    index, cursor = start, start_cursor
                     break
             if chosen is None:
                 if joint_fallback is not None:
                     cluster_end, region_end = joint_fallback
                 else:
                     cluster_end, region_end = len(token_ids), len(original_text)
-                chosen = (
-                    cluster_end,
-                    region_end,
-                    [(cursor, region_end)] * (cluster_end - index),
-                )
+                if speculative_start is not None and speculative_start[0] < index:
+                    # The speculative advance before this cluster
+                    # was not proven: span it jointly with this
+                    # cluster so no byte of the character it hid
+                    # keeps an empty span at the run's boundary.
+                    start, start_cursor = speculative_start
+                    del ranges[start:]
+                    chosen = (
+                        cluster_end,
+                        region_end,
+                        [(start_cursor, region_end)] * (cluster_end - start),
+                    )
+                    index, cursor = start, start_cursor
+                else:
+                    chosen = (
+                        cluster_end,
+                        region_end,
+                        [(cursor, region_end)] * (cluster_end - index),
+                    )
+                speculative = False
             cluster_end, region_end, cluster_spans = chosen
+            if speculative:
+                if speculative_start is None:
+                    speculative_start = (index, cursor)
+            elif cluster_end > index:
+                speculative_start = None
             ranges.extend(cluster_spans)
             cursor = region_end
             index = cluster_end
@@ -2969,7 +3147,11 @@ class SglangStreamingPostProcessor:
                     cache,
                     byte_cluster,
                 )
-                if delta is None or delta != original_text[start_cursor:]:
+                if (
+                    delta is None
+                    or len(delta) != len(original_text) - start_cursor
+                    or not original_text.startswith(delta, start_cursor)
+                ):
                     continue
                 cluster_decode = self._cluster_cumulative(
                     token_ids,
@@ -3001,7 +3183,20 @@ class SglangStreamingPostProcessor:
                     if not display_omitted[start]:
                         ranges[start] = (ranges[start][0], len(original_text))
                         break
-        return ranges
+        # Cluster segmentation can end a token one character past
+        # its cluster's decoded text when whole-run replacement
+        # hides the next character it is forming. That anticipatory
+        # end is only meaningful while that character exists in
+        # this text: at the end of a length-limited response the
+        # incomplete bytes render as a single replacement
+        # character (EF and EF BF both decode to one U+FFFD under
+        # a lossy decoder), and a span past the text made the
+        # terminal flush withhold the last byte's score as
+        # unresolved framing even though no stop matched. Ranges
+        # are offsets into this text, so clamp them to it; held
+        # framing text is deferred separately in _assign_logprob_spans.
+        text_len = len(original_text)
+        return [(min(start, text_len), min(end, text_len)) for start, end in ranges]
 
     def _resolve_framing_pending_spans(
         self,
