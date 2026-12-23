@@ -1427,6 +1427,21 @@ class SglangStreamingPostProcessor:
         # as content or stripped as framing -- before that segment's
         # stop matching runs.
         self._framing_pending_span_entries: list[tuple[dict[str, Any], int, int]] = []
+        # Entries sharing one joint fallback span (a cluster that
+        # never resynchronized, so every token in it carries the
+        # whole region as its span), keyed by entry identity:
+        # (shared group info, token position in the group). The
+        # span alone cannot say which of the group's scores a
+        # boundary inside the region suppresses, so the group is
+        # remembered and the score boundary resolved within it
+        # when trimming or holding (see _logprobs_after_offset);
+        # treating the shared span as crossing dropped every
+        # score in a large cleanup batch whose stop sat at the
+        # end. Group info is (segment token ids, group start,
+        # group size, segment decode context, region text,
+        # original range start, framing source map or None,
+        # display base, held framing length).
+        self._joint_span_entries: dict[int, tuple[tuple[Any, ...], int]] = {}
         # Length of filtered display text produced so far, including
         # text held as a possible stop-string prefix. Spans and stop
         # boundaries are offsets into this stream.
@@ -1536,6 +1551,146 @@ class SglangStreamingPostProcessor:
             skip_special_tokens=self._skip_special_tokens,
         )
 
+    @staticmethod
+    def _first_covering_prefix(
+        text_of: Any,
+        covers_text: Any,
+        final_text: str,
+        reaching_len: int,
+        low: int,
+        high: int,
+    ) -> int | None:
+        """First prefix count in ``[low, high]`` whose decode covers.
+
+        Covering is not monotonic in the prefix count: a whole-run
+        byte decoder temporarily hides completed characters when
+        the next character starts, punctuation cleanup deletes a
+        trailing space, and a combining mark shrinks the text, so
+        a prefix can cover the boundary, the next few not, and a
+        later one cover again. Bisecting on covering alone rules
+        out the completing prefix whenever a probe lands in such
+        a dip.
+
+        A prefix whose decode survives verbatim at the start of
+        the final text is a verified decode boundary. Before
+        ruling out prefixes at or below a probe that does not
+        cover, walk back through the unverified stretch behind
+        it -- at most 32 prefixes, the cluster bound -- checking
+        each for covering, until a verified boundary settles the
+        question: one that has not reached the boundary length
+        proves the text had not got there yet, and one that has
+        reached it covers (or, in held-framing coordinates where
+        reaching does not imply covering, the walk continues
+        behind it). An unverified stretch longer than the bound
+        is ruled out as before; the search stays logarithmic in
+        probes plus the dip widths it actually crosses.
+        """
+        if low > high:
+            return None
+        if not covers_text(text_of(high)):
+            # The boundary may have completed before a dip that
+            # still hides it at *high*; look back through the
+            # unverified stretch for the completing prefix.
+            found = None
+            count = high - 1
+            while count >= low and high - count <= 32:
+                text = text_of(count)
+                if covers_text(text):
+                    found = count
+                    break
+                if (
+                    text is not None
+                    and len(text) < reaching_len
+                    and final_text.startswith(text)
+                ):
+                    break
+                count -= 1
+            if found is None:
+                return None
+            high = found
+        ruled_out = low - 1
+        while high - ruled_out > 1:
+            mid = (ruled_out + high) // 2
+            if covers_text(text_of(mid)):
+                high = mid
+                continue
+            found = None
+            count = mid
+            while count > ruled_out and mid - count < 32:
+                text = text_of(count)
+                if covers_text(text):
+                    found = count
+                    break
+                if (
+                    text is not None
+                    and len(text) < reaching_len
+                    and final_text.startswith(text)
+                ):
+                    break
+                count -= 1
+            if found is not None:
+                high = found
+            else:
+                ruled_out = mid
+        # A dip immediately before the answer can hide an earlier
+        # completing prefix the probes never landed on; walk back
+        # through the unverified stretch behind it the same way.
+        while high > low:
+            found = None
+            count = high - 1
+            while count >= low and high - count <= 32:
+                text = text_of(count)
+                if covers_text(text):
+                    found = count
+                    break
+                if (
+                    text is not None
+                    and len(text) < reaching_len
+                    and final_text.startswith(text)
+                ):
+                    break
+                count -= 1
+            if found is None:
+                break
+            high = found
+        return high
+
+    @staticmethod
+    def _first_verified_reaching_prefix(
+        text_of: Any, final_text: str, target: int, high: int
+    ) -> int | None:
+        """First prefix whose decode is a verified boundary reaching
+        *target* characters of *final_text*.
+
+        Same dip problem as :meth:`_first_covering_prefix`: the
+        verified boundaries are the prefixes whose decode
+        survives verbatim in the final text, and a probe inside
+        an unverified stretch (a character still forming, a
+        trailing space cleanup will delete) must walk back to
+        the verified boundary behind it before ruling anything
+        out. *high* must itself be verified and reaching.
+        """
+        text = text_of(high)
+        if text is None or len(text) < target or not final_text.startswith(text):
+            return None
+        ruled_out = 0
+        while high - ruled_out > 1:
+            mid = (ruled_out + high) // 2
+            found = None
+            count = mid
+            while count > ruled_out and mid - count < 32:
+                text = text_of(count)
+                if text is not None and final_text.startswith(text):
+                    if len(text) >= target:
+                        found = count
+                    break
+                count -= 1
+            if found is not None:
+                high = found
+            else:
+                ruled_out = mid
+        return high
+
     def _with_initial_role(self, delta: dict[str, Any]) -> dict[str, Any]:
         if not self._has_emitted_role:
             delta["role"] = "assistant"
@@ -1568,19 +1723,31 @@ class SglangStreamingPostProcessor:
     ) -> int:
         """Count leading ``token_ids`` whose incremental decode covers ``text``.
 
-        Once a decoded prefix covers ``text``, every longer one does, so bisect
-        instead of decoding every prefix.
+        Covering is not monotonic -- a whole-run byte decoder
+        hides completed characters while the next one forms, so
+        the prefix completing ``text`` can stop covering it for
+        a few tokens -- so the search goes through verified
+        decode boundaries instead of bisecting on covering alone
+        (see :meth:`_first_covering_prefix`).
         """
         context_text = self._decode_ids(context_ids)
-        low, high = 0, len(token_ids)
-        while low < high:
-            count = (low + high) // 2
-            decoded = self._decode_ids(context_ids + token_ids[:count])
-            if decoded[len(context_text) :].startswith(text):
-                high = count
-            else:
-                low = count + 1
-        return low
+        cache: dict[int, str] = {}
+
+        def generated(count: int) -> str:
+            if count not in cache:
+                decoded = self._decode_ids(context_ids + token_ids[:count])
+                cache[count] = decoded[len(context_text) :]
+            return cache[count]
+
+        found = self._first_covering_prefix(
+            generated,
+            lambda decoded: decoded.startswith(text),
+            generated(len(token_ids)),
+            len(text),
+            0,
+            len(token_ids),
+        )
+        return len(token_ids) if found is None else found
 
     def _build_openai_logprobs(
         self,
@@ -1935,6 +2102,196 @@ class SglangStreamingPostProcessor:
                     best = candidate
         return best[1] if best is not None else 0
 
+    def _joint_span_kept_count(
+        self, info: tuple[Any, ...], boundary: int
+    ) -> int | None:
+        """Tokens of a joint-span group whose text ends at or before
+        *boundary*, or ``None`` when that cannot be proven.
+
+        The group's shared span preserves the uncertainty -- the
+        cluster never resynchronized, so no token owns a proven
+        subrange -- but a boundary inside the region does not
+        have to drop or hold the whole group. Segmenting chunks
+        of at most 32 tokens back from the group end -- each
+        chunk's contextual decode validated against the region
+        text ending at the chunk's proven offset -- gives each
+        token's end relative to the region, walking back while
+        every end in a chunk is past the boundary; tokens before
+        the chunk containing the boundary end at or before its
+        start, hence before the boundary. If chunking back does
+        not validate, the first verified decode boundary
+        reaching the boundary (a prefix decode surviving
+        verbatim in the region text, found without ruling out
+        earlier prefixes across a dip) bounds the tokens in
+        question from the other side. Anything that still does
+        not validate returns ``None`` and the caller keeps the
+        conservative count.
+        """
+        (
+            token_ids,
+            group_start,
+            group_size,
+            context_ids,
+            region_text,
+            range_start,
+            source_ends,
+            base,
+            pending_len,
+        ) = info
+        if source_ends is None:
+            target = boundary - base - range_start
+        else:
+            filtered = boundary - base
+            if filtered < 0 or filtered >= len(source_ends):
+                return None
+            target = source_ends[filtered] - pending_len - range_start
+        if target <= 0:
+            return 0
+        if target >= len(region_text):
+            return group_size
+        cache: dict[Any, Any] = {}
+
+        def contextual(count: int) -> str | None:
+            if not count:
+                return ""
+            return self._prefix_delta(
+                token_ids, group_start, count, context_ids, cache, True
+            )
+
+        def accounts_for_region(delta: str | None) -> bool:
+            # The group's decode may overshoot the region by text
+            # the following tokens delete or hide (a trailing
+            # space cleanup removes before the next period), or
+            # fall short of it by a character they complete.
+            return delta is not None and (
+                delta.startswith(region_text) or region_text.startswith(delta)
+            )
+
+        standalone = False
+        if not accounts_for_region(contextual(group_size)):
+            # The bounded decode context rewrites the region's
+            # start (cleanup merging it into the context tail);
+            # the group alone may still decode to the region.
+            if not accounts_for_region(
+                self._decode_ids(token_ids[group_start : group_start + group_size])
+            ):
+                return None
+            standalone = True
+        text_cache: dict[int, str | None] = {}
+
+        def text_of(count: int) -> str | None:
+            if count not in text_cache:
+                text_cache[count] = (
+                    self._decode_ids(token_ids[group_start : group_start + count])
+                    if standalone
+                    else contextual(count)
+                )
+            return text_cache[count]
+
+        pieces = []
+        for token_id in token_ids:
+            spelling, skipped = self._token_spelling(token_id)
+            omitted = skipped and self._skip_special_tokens and source_ends is None
+            pieces.append("" if omitted else spelling)
+        if standalone:
+            cluster_ids = token_ids[group_start : group_start + group_size]
+            cluster_pieces = pieces[group_start : group_start + group_size]
+            cluster_context: list[int] = []
+            cluster_cache: dict[Any, Any] = {}
+            cluster_offset = 0
+        else:
+            cluster_ids = token_ids
+            cluster_pieces = pieces
+            cluster_context = context_ids
+            cluster_cache = cache
+            cluster_offset = group_start
+
+        def segment_chunk(end_token: int, end_len: int) -> int | None:
+            """Kept count, segmenting chunks back from *end_token*.
+
+            The chunk ending at a verified boundary (the group
+            end, or a chunk start whose offset the previous chunk
+            proved) is segmented in context and its delta must
+            match the region text ending there; that fixes each
+            token's end relative to the region. While every end
+            in the chunk is past the boundary, the boundary lies
+            in an earlier chunk. A chunk starting inside a byte
+            character or a cleanup merge may not validate, so
+            shorter chunks starting a few tokens earlier are
+            tried before giving up.
+            """
+            while True:
+                for size in (32, 29, 30, 31):
+                    start_token = max(0, end_token - size)
+                    cluster = self._cluster_cumulative(
+                        cluster_ids,
+                        cluster_offset + start_token,
+                        cluster_offset + end_token,
+                        cluster_context,
+                        cluster_cache,
+                        True,
+                        cluster_pieces,
+                    )
+                    if cluster is None:
+                        continue
+                    cumulative, delta = cluster
+                    offset = end_len - len(delta)
+                    if not delta or offset < 0 or region_text[offset:end_len] != delta:
+                        # The chunk's last token may contribute
+                        # text the following tokens delete or hide
+                        # (a trailing space cleanup removes before
+                        # the next period), so its delta overshoots
+                        # the region end. Align the chunk by a
+                        # verified decode boundary at its start
+                        # instead, and cap ends at the region end.
+                        start_text = text_of(start_token)
+                        if (
+                            start_text is None
+                            or not region_text.startswith(start_text)
+                            or len(start_text) > end_len
+                        ):
+                            continue
+                        offset = len(start_text)
+                        if delta[: end_len - offset] != region_text[offset:end_len]:
+                            continue
+                    kept = sum(
+                        min(end_len, offset + end) <= target for end in cumulative
+                    )
+                    if kept or start_token == 0:
+                        return start_token + kept
+                    end_token = start_token
+                    end_len = offset
+                    break
+                else:
+                    return None
+
+        kept = segment_chunk(group_size, len(region_text))
+        if kept is not None:
+            return kept
+        # Chunking back from the group end did not validate
+        # (a character or merge spanning every chunk start, say).
+        # The first verified decode boundary reaching the target
+        # bounds the tokens in question from the other side;
+        # segment back from there instead.
+        verified_high = None
+        for count in range(group_size, max(0, group_size - 32), -1):
+            text = text_of(count)
+            if (
+                text is not None
+                and len(text) >= target
+                and region_text.startswith(text)
+            ):
+                verified_high = count
+                break
+        if verified_high is None:
+            return None
+        verified_end = self._first_verified_reaching_prefix(
+            text_of, region_text, target, verified_high
+        )
+        if verified_end is None:
+            return None
+        return segment_chunk(verified_end, len(text_of(verified_end) or ""))
+
     def _logprobs_after_offset(self, boundary: int, suppressed_text: str = "") -> int:
         """Count trailing pending entries whose display span crosses
         or follows *boundary*.
@@ -1974,10 +2331,54 @@ class SglangStreamingPostProcessor:
         # span crosses the boundary onward follows it, whatever
         # the later spans say.
         crossing_count = 0
+        crossing_index: int | None = None
         for index, span in enumerate(spans):
             if span is not None and span[1] > boundary:
                 crossing_count = len(spans) - index
+                crossing_index = index
                 break
+        if crossing_index is not None:
+            span = spans[crossing_index]
+            assert span is not None
+            if span[0] < boundary < span[1]:
+                # The first crossing entry may carry a joint
+                # fallback span shared by its whole cluster: the
+                # shared span crossing the boundary does not mean
+                # every score in the group follows it. Resolve
+                # the score boundary within the group; entries
+                # before it end at or before the boundary (the
+                # group is the first crossing), and entries after
+                # it follow the boundary in stream order.
+                run_start = crossing_index
+                while run_start > 0 and spans[run_start - 1] == span:
+                    run_start -= 1
+                run_end = crossing_index
+                while run_end + 1 < len(spans) and spans[run_end + 1] == span:
+                    run_end += 1
+                if run_end > run_start:
+                    run_entries = self._pending_logprobs_content[
+                        run_start : run_end + 1
+                    ]
+                    infos = [
+                        self._joint_span_entries.get(id(entry)) for entry in run_entries
+                    ]
+                    framing_pending = {
+                        id(entry) for entry, _, _ in self._framing_pending_span_entries
+                    }
+                    if (
+                        all(info is not None for info in infos)
+                        and all(info[0] is infos[0][0] for info in infos if info)
+                        and not any(
+                            id(entry) in framing_pending for entry in run_entries
+                        )
+                    ):
+                        assert infos[0] is not None
+                        kept = self._joint_span_kept_count(infos[0][0], boundary)
+                        if kept is not None:
+                            dropped = sum(
+                                info[1] >= kept for info in infos if info is not None
+                            )
+                            return dropped + (len(spans) - run_end - 1)
         count = 0
         index = len(spans) - 1
         while index >= 0:
@@ -2262,7 +2663,12 @@ class SglangStreamingPostProcessor:
                     core = prefixes[index][: core_lengths[index]]
                     offset = delta.find(core, base) if core else -1
                     if offset >= 0 and common[index] < core_lengths[index]:
-                        token_end = offset + core_lengths[index] + 1
+                        # The core can also occur again later in
+                        # repeated text (cleanup pairs around a
+                        # hidden byte character); the token still
+                        # ends inside its own group, never past
+                        # the group's completed boundary.
+                        token_end = min(end, offset + core_lengths[index] + 1)
                     elif (
                         not core
                         and not common[index]
@@ -2318,6 +2724,20 @@ class SglangStreamingPostProcessor:
                         token_end = matched
                     else:
                         token_end = matched + 1
+                if (
+                    pieces is not None
+                    and "\ufffd" in pieces[cluster_start + index]
+                    and token_end <= base < end
+                ):
+                    # A byte token whose prefix decode sits on
+                    # the group's base -- whole-run replacement
+                    # hid the completed text before it, so its
+                    # core matched nothing in the cluster text --
+                    # is forming the character at the base, not
+                    # ending empty there. An empty span at the
+                    # boundary would keep its score when a stop
+                    # suppresses that character.
+                    token_end = base + 1
                 if (
                     index == stop - 1
                     and index > start
@@ -2415,6 +2835,8 @@ class SglangStreamingPostProcessor:
                 group_ends = transition_ends(start, base, stop, end)
                 if any(
                     end_offset < common[index]
+                    or end_offset < base
+                    or end_offset > end + (1 if index == stop - 1 else 0)
                     for index, end_offset in zip(
                         range(start, stop), group_ends, strict=True
                     )
@@ -2425,9 +2847,15 @@ class SglangStreamingPostProcessor:
                     # tokens can otherwise collapse every later
                     # token onto the run's boundary with an empty
                     # span there, keeping scores for characters a
-                    # stop suppressed. Rejecting the segmentation
-                    # lets another one separate the cluster, or the
-                    # caller spans it jointly.
+                    # stop suppressed. Ends also stay inside the
+                    # group (the last token may end one past it,
+                    # forming the next character): an end behind
+                    # the base makes spans run backwards across
+                    # groups, and the first crossing span then
+                    # drops scores whose text was retained.
+                    # Rejecting the segmentation lets another one
+                    # separate the cluster, or the caller spans it
+                    # jointly.
                     continue
                 candidate = (
                     boundaries + 1,
@@ -3388,9 +3816,11 @@ class SglangStreamingPostProcessor:
         entry_index = len(self._pending_logprobs_content) - 1
         token_index = token_count - 1
         assigned = 0
+        assigned_entries: dict[int, dict[str, Any]] = {}
         while entry_index >= 0 and token_index >= 0 and assigned < entry_limit:
             if self._pending_logprobs_token_ids[entry_index] != token_ids[token_index]:
                 break
+            assigned_entries[token_index] = self._pending_logprobs_content[entry_index]
             if self._pending_logprobs_spans[entry_index] is None:
                 self._pending_logprobs_spans[entry_index] = spans[token_index]
                 if token_index in deferred:
@@ -3405,16 +3835,61 @@ class SglangStreamingPostProcessor:
             entry_index -= 1
             token_index -= 1
             assigned += 1
+        # Remember joint fallback groups -- runs of tokens sharing
+        # one non-empty range -- so a boundary inside the region
+        # can resolve which of their scores it suppresses instead
+        # of dropping the whole group on the shared span. A group
+        # touching the framing hold is skipped: its span ends are
+        # anticipatory and the held ids are reassigned when the
+        # hold resolves.
+        group_start = 0
+        while group_start < len(ranges):
+            group_end = group_start + 1
+            while group_end < len(ranges) and ranges[group_end] == ranges[group_start]:
+                group_end += 1
+            range_start, range_end = ranges[group_start]
+            if (
+                group_end - group_start >= 2
+                and range_start < range_end
+                and not any(
+                    token_index in deferred
+                    for token_index in range(group_start, group_end)
+                )
+            ):
+                info = (
+                    token_ids,
+                    group_start,
+                    group_end - group_start,
+                    list(context_ids[-8:]),
+                    original_text[range_start:range_end],
+                    range_start,
+                    source_ends,
+                    base,
+                    pending_len,
+                )
+                for token_index in range(group_start, group_end):
+                    entry = assigned_entries.get(token_index)
+                    if entry is not None:
+                        self._joint_span_entries[id(entry)] = (
+                            info,
+                            token_index - group_start,
+                        )
+            group_start = group_end
 
     def _prune_framing_pending_entries(self) -> None:
-        """Forget deferred framing entries no longer pending."""
-        if self._framing_pending_span_entries:
+        """Forget deferred framing and joint-span entries no longer pending."""
+        if self._framing_pending_span_entries or self._joint_span_entries:
             remaining = {id(entry) for entry in self._pending_logprobs_content}
             self._framing_pending_span_entries = [
                 item
                 for item in self._framing_pending_span_entries
                 if id(item[0]) in remaining
             ]
+            self._joint_span_entries = {
+                entry_id: info
+                for entry_id, info in self._joint_span_entries.items()
+                if entry_id in remaining
+            }
 
     def _drop_trailing_logprobs(self, count: int) -> None:
         if count:
@@ -4343,16 +4818,21 @@ class SglangStreamingPostProcessor:
                     context_text = self._decode_ids(boundary_context_ids)
                     held_boundary = bool(range_prefix)
 
-                    def generated(count: int) -> str:
-                        decoded = self._decode_ids(
-                            boundary_context_ids + boundary_ids[:count]
-                        )
-                        if held_boundary:
-                            return decoded
-                        return decoded[len(context_text) :]
+                    generated_cache: dict[int, str] = {}
 
-                    def covers(count: int) -> bool:
-                        text = generated(count)
+                    def generated(count: int) -> str:
+                        if count not in generated_cache:
+                            decoded = self._decode_ids(
+                                boundary_context_ids + boundary_ids[:count]
+                            )
+                            generated_cache[count] = (
+                                decoded
+                                if held_boundary
+                                else decoded[len(context_text) :]
+                            )
+                        return generated_cache[count]
+
+                    def covers_text(text: str) -> bool:
                         if held_boundary:
                             # The completing token can straddle the
                             # stop end, so the boundary may sit at
@@ -4363,55 +4843,37 @@ class SglangStreamingPostProcessor:
                             ].startswith(boundary_text)
                         return text.startswith(boundary_text)
 
-                    def reaches(count: int) -> bool:
-                        # The prefix reaches the boundary text up
-                        # to its last character: cleanup deleting
-                        # a trailing space and whole-run
-                        # replacement hiding the last character
-                        # both leave that much standing, and the
-                        # completing prefix itself always
-                        # qualifies.
-                        text = generated(count)
-                        if len(text) < len(boundary_text):
-                            return False
-                        window = (
-                            text[-len(boundary_text) :]
-                            if held_boundary and boundary_text
-                            else text[: len(boundary_text)]
-                        )
-                        common = 0
-                        for char, boundary_char in zip(window, boundary_text):
-                            if char != boundary_char:
-                                break
-                            common += 1
-                        return common >= len(boundary_text) - 1
+                    def covers(count: int) -> bool:
+                        return covers_text(generated(count))
 
                     def bounded_search(low: int, high: int) -> int | None:
-                        # Bisect to the first prefix reaching the
-                        # boundary, then scan increasing for the
-                        # exact completing token. Any count this
-                        # returns covers the boundary, so it never
-                        # undercounts; the bounded fallback covers
-                        # a long run of tokens that add no text
-                        # before the completing one.
-                        end = high
-                        while low < high:
-                            mid = (low + high) // 2
-                            if reaches(mid):
-                                high = mid
-                            else:
-                                low = mid + 1
-                        for count in range(low, min(end, low + 32) + 1):
-                            if covers(count):
-                                return count
-                        high = end
-                        while low < high:
-                            mid = (low + high) // 2
-                            if covers(mid):
-                                high = mid
-                            else:
-                                low = mid + 1
-                        return low if covers(low) else None
+                        # Covering is not monotonic over a joint
+                        # span: cleanup removes every standalone
+                        # anchor in the cluster window, and a
+                        # whole-run byte decoder then hides the
+                        # completed stop characters while the next
+                        # character forms, so the prefix after the
+                        # completing one neither covers nor reaches
+                        # the boundary and bisecting on either
+                        # predicate skips the completing token,
+                        # counting the next character's IDs toward
+                        # usage. The verified-boundary search
+                        # walks back through that dip before
+                        # ruling earlier prefixes out, and stays
+                        # logarithmic in prefix decodes (cached
+                        # across both searches) instead of decoding
+                        # every growing prefix of the joint batch.
+                        reaching_len = len(boundary_text) + (
+                            len(context_text) if held_boundary else 0
+                        )
+                        return self._first_covering_prefix(
+                            generated,
+                            covers_text,
+                            generated(high),
+                            reaching_len,
+                            low,
+                            high,
+                        )
 
                     scan_low = covering[0] + 1
                     scan_high = scan_low

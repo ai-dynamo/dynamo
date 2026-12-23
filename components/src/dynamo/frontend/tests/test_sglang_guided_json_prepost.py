@@ -1648,9 +1648,13 @@ class TestGuidedJsonFifthReviewRegressions:
         # anchor matches inside the cluster search window, so the
         # batch gets one joint span; resolving a stop at the end
         # by scanning every growing prefix decoded each prefix in
-        # turn -- quadratic copying in the synchronous flush,
-        # even with logprobs disabled. The bounded search keeps
-        # tokenizer calls logarithmic in the batch size.
+        # turn -- quadratic copying in the synchronous flush.
+        # With logprobs enabled the shared span must not drop
+        # every score either: only the "hi" score follows the
+        # boundary, and resolving that within the joint span
+        # keeps multi-token tokenizer calls logarithmic in the
+        # batch size (single-token calls are the per-token
+        # logprob spellings).
         class _CleanupTokenizer:
             _pieces = {1: "  ", 2: ".", 4: "hi"}
             all_special_tokens = []
@@ -1669,7 +1673,7 @@ class TestGuidedJsonFifthReviewRegressions:
 
             def counting_decode(token_ids, skip_special_tokens=True):
                 nonlocal calls, decoded_ids
-                calls += 1
+                calls += len(token_ids) > 1
                 decoded_ids += len(token_ids)
                 return decode(token_ids, skip_special_tokens)
 
@@ -1680,10 +1684,16 @@ class TestGuidedJsonFifthReviewRegressions:
                 reasoning_parser=None,
                 stop_strings={"hi"},
             )
+            token_ids = [1, 2] * pairs + [4]
             choice = post.process_output(
-                {"token_ids": [1, 2] * pairs + [4], "finish_reason": None}
+                {
+                    "token_ids": token_ids,
+                    "log_probs": [-0.1] * len(token_ids),
+                    "finish_reason": None,
+                }
             )
             assert choice["delta"].get("content") == " ." * pairs
+            assert len(choice["logprobs"]["content"]) == 2 * pairs
             assert post.locally_finished
             assert post.post_stop_token_count() == 0
             return calls, decoded_ids
@@ -1692,3 +1702,140 @@ class TestGuidedJsonFifthReviewRegressions:
         large_calls, large_ids = run(400)
         assert large_calls <= small_calls + 8, (small_calls, large_calls)
         assert large_ids <= 20 * 801, large_ids
+
+    def _cleanup_whole_run_tokenizer(self):
+        # Punctuation cleanup plus whole-run byte fallback: ids
+        # 1/2 are a two-space and a period token, 3 is "hi", 9 is
+        # "ab", and byte-fallback ids are 100 + byte value. An
+        # incomplete trailing sequence replaces the completed
+        # non-ASCII characters of the same byte run.
+        class _CleanupWholeRunTokenizer:
+            _pieces = {1: b"  ", 2: b".", 3: b"hi", 9: b"ab"}
+            all_special_tokens = []
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                raw = b"".join(
+                    bytes([token_id - 100])
+                    if token_id >= 100
+                    else self._pieces[token_id]
+                    for token_id in token_ids
+                )
+                for cut in range(len(raw), -1, -1):
+                    try:
+                        head = raw[:cut].decode("utf-8")
+                        break
+                    except UnicodeDecodeError:
+                        continue
+                tail = raw[cut:]
+                if tail:
+                    ascii_head = "".join(char for char in head if ord(char) < 128)
+                    text = ascii_head + "\ufffd" * len(tail)
+                else:
+                    text = head
+                for punct in ".,!?;:":
+                    text = text.replace(" " + punct, punct)
+                return text
+
+        return _CleanupWholeRunTokenizer()
+
+    def test_joint_cleanup_span_stop_survives_byte_dip(self):
+        # Cleanup removes every standalone anchor in the cluster
+        # window, so twenty " ." pairs, three emoji and three
+        # ASCII tokens share one joint span. Prefix 48 completes
+        # the stop; prefix 49 starts the third emoji and the
+        # whole-run decoder temporarily hides the first two, so
+        # bisecting on covering or reaching ruled prefix 48 out
+        # and counted the third emoji's IDs toward usage. The
+        # retained pairs keep their scores, resolved within the
+        # shared span.
+        ids = [1, 2] * 20 + self._byte_ids("🙂🙂🙂abc")
+        post = SglangStreamingPostProcessor(
+            tokenizer=self._cleanup_whole_run_tokenizer(),
+            tool_call_parser=None,
+            reasoning_parser=None,
+            stop_strings={"🙂🙂"},
+        )
+        content, tokens = _stream_content_and_logprob_tokens(post, [ids])
+        assert content == " ." * 20
+        assert tokens == ["  ", "."] * 20
+        assert post.post_stop_token_count() == 7
+
+    def test_joint_span_score_boundary_inside_region(self):
+        # The score boundary can sit inside a joint span whose
+        # last token contributes text the following token deletes
+        # (a trailing space cleanup removes), and inside the
+        # region a pending stop suffix holds back: neither drops
+        # or holds the whole group.
+        ids = [1, 2] * 9 + [9] + [1, 2] * 7 + [3]
+        post = SglangStreamingPostProcessor(
+            tokenizer=self._cleanup_whole_run_tokenizer(),
+            tool_call_parser=None,
+            reasoning_parser=None,
+            stop_strings={"b . ."},
+        )
+        content, tokens = _stream_content_and_logprob_tokens(post, [ids])
+        assert content == " ." * 9 + "a"
+        assert len(tokens) == 18
+
+        post = SglangStreamingPostProcessor(
+            tokenizer=self._cleanup_whole_run_tokenizer(),
+            tool_call_parser=None,
+            reasoning_parser=None,
+            stop_strings={".hi"},
+        )
+        choice = post.process_output(
+            {
+                "token_ids": [1, 2] * 20,
+                "log_probs": [-0.1] * 40,
+                "finish_reason": None,
+            }
+        )
+        assert choice["delta"].get("content") == (" ." * 20)[:-1]
+        assert len(choice["logprobs"]["content"]) == 39
+        choice = post.process_output(
+            {"token_ids": [3], "log_probs": [-0.1], "finish_reason": None}
+        )
+        assert post.locally_finished
+        assert not (choice.get("logprobs") or {}).get("content")
+
+    def test_mixed_cleanup_byte_cluster_keeps_retained_scores(self):
+        # A cluster mixing cleanup pairs with whole-run byte
+        # characters: a displaced core matching repeated text
+        # later in the cluster assigned ends past the group and
+        # spans ran backwards across groups, so the first
+        # crossing span dropped retained scores; and the first
+        # byte of a stopped character could end empty at the
+        # boundary, keeping its score.
+        ids = (
+            self._byte_ids("€")
+            + [5, 5, 1, 2, 6]
+            + self._byte_ids("é🙂")
+            + [5]
+            + self._byte_ids("€€")
+            + [1, 2, 1, 2, 6, 5]
+            + self._byte_ids("🙂🙂")
+        )
+        # Ids 5/6 spell "," and " x" in this tokenizer.
+        tokenizer = self._cleanup_whole_run_tokenizer()
+        tokenizer._pieces = {**tokenizer._pieces, 5: b",", 6: b" x"}
+        post = SglangStreamingPostProcessor(
+            tokenizer=tokenizer,
+            tool_call_parser=None,
+            reasoning_parser=None,
+            stop_strings={"🙂🙂"},
+        )
+        content, tokens = _stream_content_and_logprob_tokens(post, [ids])
+        assert content == "€,, . xé🙂,€€ . . x,"
+        assert len(tokens) == 27
+
+        ids = [3, 5, 1, 2] + self._byte_ids("€") + [6] + self._byte_ids("é🙂")
+        post = SglangStreamingPostProcessor(
+            tokenizer=tokenizer,
+            tool_call_parser=None,
+            reasoning_parser=None,
+            stop_strings={"é"},
+        )
+        content, tokens = _stream_content_and_logprob_tokens(post, [ids])
+        assert content == "hi, .€ x"
+        assert len(tokens) == 8
+        assert post.post_stop_token_count() == 4
