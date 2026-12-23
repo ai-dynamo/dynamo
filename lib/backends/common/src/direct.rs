@@ -949,6 +949,7 @@ mod tests {
     use dynamo_runtime::Runtime;
     use dynamo_runtime::discovery::DiscoveryQuery;
     use dynamo_runtime::distributed::DistributedConfig;
+    use dynamo_runtime::pipeline::network::ResponsePlaneMode;
     use futures::stream::BoxStream;
     use futures::{FutureExt, StreamExt};
     use tokio::sync::Notify;
@@ -1180,7 +1181,10 @@ mod tests {
     async fn kv_event_sources_are_not_asked_for_with_kv_routing_off() {
         let drt = DistributedRuntime::new(
             Runtime::from_current().unwrap(),
-            DistributedConfig::process_local(),
+            DistributedConfig {
+                response_plane: Some(ResponsePlaneMode::Tcp),
+                ..DistributedConfig::process_local()
+            },
         )
         .await
         .unwrap();
@@ -1504,7 +1508,10 @@ mod tests {
     async fn a_remote_engines_loopback_kv_publisher_is_subscribed_to_at_its_host() {
         let drt = DistributedRuntime::new(
             Runtime::from_current().unwrap(),
-            DistributedConfig::process_local(),
+            DistributedConfig {
+                response_plane: Some(ResponsePlaneMode::Tcp),
+                ..DistributedConfig::process_local()
+            },
         )
         .await
         .unwrap();
