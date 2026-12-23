@@ -265,12 +265,21 @@ fn http_client_error(error: reqwest::Error) -> DynamoError {
 }
 
 fn build_native_http_client(
+    endpoint: &HttpEndpoint,
     connect_timeout: Duration,
     authenticated: bool,
 ) -> Result<reqwest::Client, DynamoError> {
     let mut builder =
         http_client_builder(connect_timeout).redirect(reqwest::redirect::Policy::none());
-    if authenticated {
+    let loopback = match endpoint.with_path("/").host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(name)) => {
+            name.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+        }
+        None => false,
+    };
+    if authenticated || loopback {
         builder = builder.no_proxy();
     }
     builder.build().map_err(http_client_error)
@@ -331,7 +340,7 @@ impl NativeHttp {
         })?;
         let api_key = credential("SGLANG_API_KEY")
             .map_err(|error| client::invalid_argument(error.to_string()))?;
-        let client = build_native_http_client(connect_timeout, api_key.is_some())?;
+        let client = build_native_http_client(&endpoint, connect_timeout, api_key.is_some())?;
         Ok(Some(Self {
             client,
             api_key,
@@ -758,7 +767,8 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        NativeHttp, NativeRequest, authentication_error, build_http_client, request, response_error,
+        NativeHttp, NativeRequest, authentication_error, build_native_http_client, request,
+        response_error,
     };
     use crate::client::{AbortRpc, client_from_channel};
     use crate::discovery::{EngineInfo, engine_info, parse_discovery};
@@ -802,10 +812,11 @@ mod tests {
     /// Native HTTP on `port`; aborting through it fails without a gRPC server.
     fn native_http(port: u16) -> NativeHttp {
         let grpc = GrpcEndpoint::parse("127.0.0.1:30001", "test").unwrap();
+        let endpoint = HttpEndpoint::from_grpc(&grpc, port).unwrap();
         NativeHttp {
-            client: build_http_client(Duration::from_secs(1)).unwrap(),
+            client: build_native_http_client(&endpoint, Duration::from_secs(1), false).unwrap(),
             api_key: None,
-            endpoint: HttpEndpoint::from_grpc(&grpc, port).unwrap(),
+            endpoint,
             abort: AbortRpc::unreachable(),
             max_event_bytes: MAX_EVENT_BYTES,
             abort_timeout: Duration::from_secs(1),

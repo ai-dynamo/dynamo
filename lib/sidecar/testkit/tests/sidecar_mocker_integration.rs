@@ -1449,21 +1449,7 @@ async fn sglang_native_http_unready_degrades_to_grpc() {
 
 async fn start_http_engine(fixture: &sglang_fixture::Fixture) -> dynamo_sglang::SglangEngine {
     let engine = fixture.engine().await;
-    let no_proxy = std::env::var("NO_PROXY")
-        .or_else(|_| std::env::var("no_proxy"))
-        .map_or_else(
-            |_| "127.0.0.1".to_string(),
-            |value| format!("127.0.0.1,{value}"),
-        );
-    let config = temp_env::async_with_vars(
-        [
-            ("NO_PROXY", Some(no_proxy.as_str())),
-            ("no_proxy", Some(no_proxy.as_str())),
-        ],
-        engine.start(0),
-    )
-    .await
-    .unwrap();
+    let config = engine.start(0).await.unwrap();
     assert_eq!(
         config.runtime_data.get("sglang_generate"),
         Some(&json!(true))
