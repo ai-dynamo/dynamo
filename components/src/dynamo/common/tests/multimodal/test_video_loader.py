@@ -1,9 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 import errno
 import logging
 import sys
+import threading
 import weakref
 from unittest.mock import AsyncMock, Mock
 
@@ -192,6 +194,25 @@ async def test_load_video_batch_prioritizes_typed_client_error(client_error):
         )
 
     assert exc_info.value is client_error
+
+
+@pytest.mark.parametrize("error_type", [MemoryError, asyncio.CancelledError])
+def test_failed_batch_releases_sibling_frames(monkeypatch, error_type):
+    loader = VideoLoader()
+    refs = []
+
+    async def load(url, _):
+        if url == "failed":
+            raise error_type()
+        frames = np.zeros((1, 2, 2, 3), dtype=np.uint8)
+        refs.append(weakref.ref(frames))
+        return frames, {}
+
+    monkeypatch.setattr(loader, "load_video", load)
+    # Keep the exception alive while checking the other video's frames.
+    with pytest.raises(error_type) as _caught:
+        asyncio.run(loader.load_video_batch([{"Url": "ok"}, {"Url": "failed"}]))
+    assert refs[0]() is None
 
 
 @pytest.mark.asyncio
@@ -388,6 +409,60 @@ async def test_failed_software_retry_keeps_nvdec_error(
     assert raised.value is error
     assert raised.value.__cause__ is software_error
     media_io.load_bytes.assert_called_once_with(b"video")
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure", "cancel"])
+def test_software_retry_releases_video_input(monkeypatch, outcome):
+    loader = VideoLoader()
+    release = threading.Event()
+    refs = []
+
+    def decode(*args, **kwargs):
+        raise MemoryError("NVDEC")
+
+    async def fetch(*args, **kwargs):
+        # Unlike bytes, a memoryview supports weak references.
+        return memoryview(b"video")
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+
+        def retry(content):
+            refs.append(weakref.ref(content))
+            if outcome == "failure":
+                raise ValueError("software decode failed")
+            if outcome == "cancel":
+                loop.call_soon_threadsafe(started.set)
+                release.wait(timeout=5)
+            return np.zeros((1, 2, 2, 3), dtype=np.uint8), {}
+
+        media_io = _RecordingMediaIO(None)
+        media_io.load_bytes = retry
+        monkeypatch.setattr(loader, "_create_vllm_video_io", lambda _: media_io)
+        batch = loader.load_video_batch([{"Url": "data:video/mp4;base64,dmlkZW8="}])
+        if outcome == "cancel":
+            task = asyncio.create_task(batch)
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=5)
+            finally:
+                release.set()
+        elif outcome == "failure":
+            with pytest.raises(MemoryError, match="NVDEC"):
+                await batch
+        else:
+            assert len(await batch) == 1
+
+    monkeypatch.setattr(video_loader_module, "read_local_media_bytes", fetch)
+    monkeypatch.setattr(video_loader_module, "probe_video_codec", lambda _: "h264")
+    monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda _: True)
+    monkeypatch.setattr(video_loader_module, "decode_video_nvdec", decode)
+    # asyncio.run waits for the executor thread even though the task was cancelled.
+    asyncio.run(run())
+    assert refs[0]() is None
 
 
 @pytest.mark.asyncio

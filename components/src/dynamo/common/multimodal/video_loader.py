@@ -279,11 +279,13 @@ class VideoLoader:
                 codec,
                 cause=str(exc),
             ) from exc
-        if nvdec_resource_error is not None and result[0].size == 0:
-            raise nvdec_resource_error
-        # The saved traceback points back to this frame and its decoded result.
-        del nvdec_resource_error
-        return result
+        else:
+            if nvdec_resource_error is not None and result[0].size == 0:
+                raise nvdec_resource_error
+            return result
+        finally:
+            # The traceback keeps the clip alive even if the retry is cancelled.
+            del nvdec_resource_error
 
     def _extract_nvdec_args(self, media_io: Any) -> dict[str, Any]:
         num_frames = getattr(media_io, "num_frames", self._num_frames)
@@ -462,7 +464,22 @@ class VideoLoader:
                 metadata = item[DECODED_VARIANT_KEY]
                 video_futures.append(self._load_decoded_video(metadata))
 
-        results = await asyncio.gather(*video_futures, return_exceptions=True)
+        outcome = self._collect_video_results(
+            video_mm_items, await asyncio.gather(*video_futures, return_exceptions=True)
+        )
+        if isinstance(outcome, BaseException):
+            # Raise outside the collector to keep decoded results out of the traceback.
+            try:
+                raise outcome
+            finally:
+                del outcome
+        return outcome
+
+    @staticmethod
+    def _collect_video_results(
+        video_mm_items: List[Dict[str, Any]],
+        results: list[tuple[np.ndarray, Dict[str, Any]] | BaseException],
+    ) -> list[tuple[np.ndarray, Dict[str, Any]]] | BaseException:
         loaded_videos: list[tuple[np.ndarray, Dict[str, Any]]] = []
         collective_exceptions: list[str] = []
         status_error: HttpStatusError | None = None
@@ -473,13 +490,14 @@ class VideoLoader:
         for media_item, result in zip(video_mm_items, results):
             if isinstance(result, BaseException):
                 if isinstance(result, asyncio.CancelledError):
-                    raise result
+                    return result
                 source = describe_media_source(
                     media_item.get(URL_VARIANT_KEY, "decoded")
                 )
-                logger.error("Failed to load video from %s: %s", source, result)
+                message = str(result)
+                logger.error("Failed to load video from %s: %s", source, message)
                 collective_exceptions.append(
-                    f"Failed to load video from {source}: {result}\n"
+                    f"Failed to load video from {source}: {message}\n"
                 )
                 if status_error is None and isinstance(result, HttpStatusError):
                     status_error = result
@@ -498,23 +516,23 @@ class VideoLoader:
             loaded_videos.append((np.ascontiguousarray(frames), metadata))
 
         if status_error is not None:
-            raise status_error
+            return status_error
         if url_error is not None:
-            raise url_error
+            return url_error
 
         if decoder_error is not None:
             # Keep the actionable type: the generic aggregate below would erase
             # it, and a missing decoder is deployment configuration handlers
             # must be able to distinguish from a bad request.
-            raise decoder_error
+            return decoder_error
 
         if value_error is not None:
-            raise value_error
+            return value_error
 
         if resource_error is not None:
-            raise resource_error
+            return resource_error
 
         if collective_exceptions:
-            raise Exception("".join(collective_exceptions))
+            return Exception("".join(collective_exceptions))
 
         return loaded_videos
