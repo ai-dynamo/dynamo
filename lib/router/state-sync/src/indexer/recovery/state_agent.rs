@@ -779,10 +779,10 @@ async fn run_state_agent_supervisor(
         update_recognized_on_membership(&current_view, &recognized_tx);
         let Some(endpoint) = current_view.resolved_kv_state_endpoint().cloned() else {
             retry_initial_endpoint = None;
+            fence.lock().await.withdraw_all(&indexer);
             if let Some(scope) = initial_scope.take() {
                 scope.shutdown().await;
             }
-            fence.lock().await.withdraw_all(&indexer);
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break,
@@ -807,8 +807,8 @@ async fn run_state_agent_supervisor(
             Some(scope) if scope.endpoint == endpoint => scope,
             stale => {
                 if let Some(stale_scope) = stale {
-                    stale_scope.shutdown().await;
                     fence.lock().await.withdraw_all(&indexer);
+                    stale_scope.shutdown().await;
                 }
                 match open_state_agent_scope(
                     &component,
@@ -840,8 +840,8 @@ async fn run_state_agent_supervisor(
         // Re-read the membership watch after opening discovery streams so a concurrent
         // endpoint transition does not leave the V2 router bound to a stale scope.
         if membership.borrow().resolved_kv_state_endpoint() != Some(&scope.endpoint) {
-            scope.shutdown().await;
             fence.lock().await.withdraw_all(&indexer);
+            scope.shutdown().await;
             continue;
         }
 
@@ -1038,6 +1038,7 @@ async fn run_state_agent_router(
 ) -> StateAgentScopeExit {
     let initial_view = membership.borrow().clone();
     if initial_view.resolved_kv_state_endpoint() != Some(&endpoint) {
+        fence.lock().await.withdraw_all(&indexer);
         return StateAgentScopeExit::Rebind;
     }
     let mut attachment_stream: Option<DiscoveryStream> = None;
@@ -1381,6 +1382,10 @@ async fn run_state_agent_router(
         }
     }
     cancel.cancel();
+    // Retire the old scope's projection and startup attempts before awaiting
+    // task teardown so a blocked live-ingest join cannot leave a preserved V2
+    // completion visible to the startup gate if a conflict clears during rebind.
+    fence.lock().await.withdraw_all(&indexer);
     recovery_lane.cancel_all().await;
     if let Some(task) = ingest_task {
         let _ = task.await;
@@ -4153,6 +4158,190 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(5), completion)
             .await
             .expect("state-agent supervisor should exit on cancellation");
+        drt.shutdown();
+    }
+
+    #[tokio::test]
+    async fn rebind_retires_startup_attempts_before_slow_ingest_join() {
+        use crate::membership::KvSourceMembershipCoordinator;
+        use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
+        use dynamo_runtime::{
+            DistributedRuntime, Runtime,
+            discovery::EventTransportKind,
+            distributed::{DiscoveryBackend, DistributedConfig, RequestPlaneMode},
+            storage::kv::Selector,
+        };
+
+        let drt = DistributedRuntime::new(
+            Runtime::from_current().unwrap(),
+            DistributedConfig {
+                discovery_backend: DiscoveryBackend::KvStore(Selector::Memory),
+                nats_config: None,
+                request_plane: RequestPlaneMode::Tcp,
+                response_plane: None,
+                event_transport_kind: EventTransportKind::Zmq,
+            },
+        )
+        .await
+        .unwrap();
+        let serving = EndpointId::from("ns.worker.generate");
+        let conflicting_endpoint = EndpointId::from("ns.kv.conflict");
+        let component = drt.namespace("ns").unwrap().component("router").unwrap();
+        let worker = WorkerWithDpRank::new(17, 0);
+        let v2_config = ModelRuntimeConfig {
+            kv_event_publishing_enabled: Some(true),
+            kv_event_source_mode: Some("state_agent_v2".to_string()),
+            ..Default::default()
+        };
+        let (cfg_tx, cfg_rx) =
+            watch::channel(HashMap::from([(worker.worker_id, v2_config.clone())]));
+        let coordinator =
+            KvSourceMembershipCoordinator::start(serving.clone(), cfg_rx, drt.discovery());
+        let mut membership = coordinator.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            membership
+                .wait_for(|view| {
+                    view.resolved_kv_state_endpoint() == Some(&serving)
+                        && view.sources.contains_key(&worker)
+                })
+                .await
+                .unwrap();
+        })
+        .await
+        .expect("initial membership should resolve on serving endpoint");
+
+        let gate = StartupRecovery::default();
+        let owner = owner(1);
+        let source = Source {
+            versioned: true,
+            publisher_id: 7,
+            attachment_generation: Some(1),
+        };
+        gate.expect(worker, Some(super::super::startup::Expected::Versioned));
+        gate.register(worker, source, Some(owner)).unwrap().finish();
+        gate.reconciled(watch::Receiver::clone(&membership));
+
+        let (recognized_tx, _recognized_rx) = watch::channel(HashSet::from([worker]));
+        let fence = Arc::new(Mutex::new(ProjectionFence {
+            startup_recovery: Some(gate.clone()),
+            ..Default::default()
+        }));
+        let (_fenced_tx, fenced_rx) = mpsc::unbounded_channel();
+        let (entered_loop_tx, entered_loop_rx) = oneshot::channel();
+        let mut entered_loop_tx = Some(entered_loop_tx);
+        let source_stream: DiscoveryStream = Box::pin(futures::stream::poll_fn(move |_| {
+            if let Some(tx) = entered_loop_tx.take() {
+                let _ = tx.send(());
+            }
+            std::task::Poll::Pending
+        }));
+        let scope_cancel = CancellationToken::new();
+
+        // Simulate a live-ingest task blocked on the indexer that ignores scope cancellation
+        // until explicitly released.
+        let (release_ingest_tx, release_ingest_rx) = oneshot::channel::<()>();
+        let blocked_ingest = tokio::spawn(async move {
+            let _ = release_ingest_rx.await;
+        });
+
+        let mut observer_membership = coordinator.subscribe();
+        let router_task = tokio::spawn({
+            let discovery = drt.discovery();
+            let endpoint = serving.clone();
+            let cancel = scope_cancel.clone();
+            async move {
+                run_state_agent_router(
+                    Indexer::None,
+                    &mut membership,
+                    component,
+                    discovery,
+                    endpoint,
+                    4,
+                    source_stream,
+                    recognized_tx,
+                    fence,
+                    fenced_rx,
+                    Some(blocked_ingest),
+                    cancel,
+                )
+                .await
+            }
+        });
+
+        // Wait until run_state_agent_router has entered its main select! loop.
+        tokio::time::timeout(Duration::from_secs(5), entered_loop_rx)
+            .await
+            .expect("V2 router should enter its event loop")
+            .unwrap();
+
+        // Introduce a conflicting endpoint so V2 decides to rebind and enters teardown.
+        cfg_tx.send_replace(HashMap::from([
+            (worker.worker_id, v2_config.clone()),
+            (
+                99,
+                ModelRuntimeConfig {
+                    kv_event_publishing_enabled: Some(true),
+                    kv_state_endpoint: Some(conflicting_endpoint),
+                    ..Default::default()
+                },
+            ),
+        ]));
+        tokio::time::timeout(Duration::from_secs(5), scope_cancel.cancelled())
+            .await
+            .expect("V2 router should cancel scope immediately when deciding to rebind");
+        // Yield so withdraw_all() right after cancel.cancel() runs while blocked_ingest is still pending.
+        tokio::task::yield_now().await;
+        assert!(
+            !router_task.is_finished(),
+            "router task must still be blocked awaiting live ingest"
+        );
+
+        // Clear the conflict while blocked_ingest is still joined and run legacy reconciliation.
+        // Because the old scope's startup attempt was retired before the ingest join, legacy
+        // reconciliation must not re-count the old V2 completion and close the startup gate.
+        gate.expect(worker, None);
+        cfg_tx.send_replace(HashMap::from([(worker.worker_id, v2_config)]));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            observer_membership
+                .wait_for(|view| {
+                    view.resolved_kv_state_endpoint() == Some(&serving)
+                        && view.sources.contains_key(&worker)
+                })
+                .await
+                .unwrap();
+        })
+        .await
+        .expect("membership should resolve back to serving endpoint");
+        let mut reconciled_rx = watch::Receiver::clone(&observer_membership);
+        reconciled_rx.borrow_and_update();
+        gate.expect(worker, Some(super::super::startup::Expected::Versioned));
+        gate.reconciled(reconciled_rx.clone());
+
+        let wait_cancel = CancellationToken::new();
+        let wait = gate.wait(reconciled_rx, &wait_cancel);
+        tokio::pin!(wait);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), &mut wait)
+                .await
+                .is_err(),
+            "startup gate must not settle on the retiring V2 scope's completion while ingest teardown is blocked"
+        );
+
+        // Unblock live ingest; router exits cleanly with Rebind.
+        let _ = release_ingest_tx.send(());
+        let exit = tokio::time::timeout(Duration::from_secs(5), router_task)
+            .await
+            .expect("state-agent router should finish rebind teardown once ingest unblocks")
+            .unwrap();
+        assert!(matches!(exit, StateAgentScopeExit::Rebind));
+
+        // Only a replacement V2 attempt settles the startup gate.
+        gate.register(worker, source, Some(owner)).unwrap().finish();
+        tokio::time::timeout(Duration::from_secs(2), wait)
+            .await
+            .expect("startup gate should settle once replacement V2 recovery finishes")
+            .unwrap();
+
         drt.shutdown();
     }
 }

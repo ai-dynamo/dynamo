@@ -47,6 +47,8 @@ struct State {
     attempts: HashMap<WorkerWithDpRank, (Source, u64, bool)>,
     owners: HashMap<CacheOwnerId, (WorkerWithDpRank, u64)>,
     expected: HashMap<WorkerWithDpRank, Expected>,
+    admitted: Option<HashSet<WorkerId>>,
+    expected_count: usize,
     completed: usize,
     // Cursor for the last membership snapshot fully processed by WorkerQueryClient.
     membership: Option<watch::Receiver<KvSourceMembershipView>>,
@@ -91,9 +93,20 @@ impl Expected {
 fn configs_synced_with_membership(
     configs: &HashMap<WorkerId, ModelRuntimeConfig>,
     membership: &KvSourceMembershipView,
+    admitted: Option<&HashSet<WorkerId>>,
 ) -> bool {
+    if let Some(admitted) = admitted
+        && admitted
+            .iter()
+            .any(|worker_id| !configs.contains_key(worker_id))
+    {
+        return false;
+    }
     let mut has_publishing = false;
     for (worker_id, config) in configs {
+        if admitted.is_some_and(|admitted| !admitted.contains(worker_id)) {
+            continue;
+        }
         if config.kv_event_publishing_enabled == Some(false) {
             continue;
         }
@@ -110,9 +123,11 @@ fn configs_synced_with_membership(
     }
     let publishing_resolution = resolve_kv_state_endpoint(
         &membership.serving_endpoint,
-        configs
-            .values()
-            .filter(|config| config.kv_event_publishing_enabled != Some(false)),
+        configs.iter().filter_map(|(worker_id, config)| {
+            (admitted.is_none_or(|admitted| admitted.contains(worker_id))
+                && config.kv_event_publishing_enabled != Some(false))
+            .then_some(config)
+        }),
     );
     membership.endpoint_resolution == publishing_resolution
         || membership.endpoint_resolution
@@ -120,7 +135,20 @@ fn configs_synced_with_membership(
 }
 
 impl State {
+    fn is_admitted(&self, worker_id: WorkerId) -> bool {
+        self.admitted
+            .as_ref()
+            .is_none_or(|admitted| admitted.contains(&worker_id))
+    }
+
+    fn expected_counted(&self, worker: &WorkerWithDpRank) -> usize {
+        usize::from(self.is_admitted(worker.worker_id) && self.expected.contains_key(worker))
+    }
+
     fn counted(&self, worker: &WorkerWithDpRank) -> usize {
+        if !self.is_admitted(worker.worker_id) {
+            return 0;
+        }
         let Some((source, _, true)) = self.attempts.get(worker) else {
             return 0;
         };
@@ -134,7 +162,25 @@ impl State {
         )
     }
 
-    fn invalidate(&mut self, owner: &CacheOwnerId) {
+    fn set_admitted(&mut self, admitted: HashSet<WorkerId>) -> bool {
+        if self.closed || self.admitted.as_ref() == Some(&admitted) {
+            return false;
+        }
+        self.admitted = Some(admitted);
+        self.expected_count = self
+            .expected
+            .keys()
+            .filter(|worker| self.is_admitted(worker.worker_id))
+            .count();
+        self.completed = self
+            .expected
+            .keys()
+            .map(|worker| self.counted(worker))
+            .sum();
+        true
+    }
+
+    fn invalidate(&mut self, owner: &CacheOwnerId) -> bool {
         if let Some((worker, id)) = self.owners.remove(owner)
             && self
                 .attempts
@@ -143,7 +189,9 @@ impl State {
         {
             self.completed -= self.counted(&worker);
             self.attempts.remove(&worker);
+            return self.is_admitted(worker.worker_id);
         }
+        false
     }
 }
 
@@ -155,11 +203,22 @@ pub(super) struct Attempt {
 }
 
 impl StartupRecovery {
+    pub(super) fn with_admitted(admitted: Option<HashSet<WorkerId>>) -> Self {
+        Self(Arc::new(Inner {
+            state: Mutex::new(State {
+                admitted,
+                ..State::default()
+            }),
+            changed: Notify::new(),
+        }))
+    }
+
     pub(super) fn expect(&self, worker: WorkerWithDpRank, expected: Option<Expected>) {
         let mut state = self.0.state.lock();
         if state.closed {
             return;
         }
+        state.expected_count -= state.expected_counted(&worker);
         state.completed -= state.counted(&worker);
         match expected {
             Some(value) => {
@@ -179,6 +238,7 @@ impl StartupRecovery {
                 }
             }
         }
+        state.expected_count += state.expected_counted(&worker);
         state.completed += state.counted(&worker);
     }
 
@@ -208,13 +268,14 @@ impl StartupRecovery {
         if state.closed {
             return None;
         }
+        let mut notify = false;
         if let Some(owner) = &owner
             && state
                 .owners
                 .get(owner)
                 .is_some_and(|(previous, _)| *previous != worker)
         {
-            state.invalidate(owner);
+            notify |= state.invalidate(owner);
         }
         let id = match state.attempts.get(&worker) {
             Some((current, id, _)) if *current == source => *id,
@@ -223,12 +284,16 @@ impl StartupRecovery {
                 state.next_attempt_id += 1;
                 let id = state.next_attempt_id;
                 state.attempts.insert(worker, (source, id, false));
-                self.0.changed.notify_one();
+                notify |= state.is_admitted(worker.worker_id);
                 id
             }
         };
         if let Some(owner) = owner {
             state.owners.insert(owner, (worker, id));
+        }
+        drop(state);
+        if notify {
+            self.0.changed.notify_one();
         }
         Some(Attempt {
             gate: self.clone(),
@@ -242,20 +307,24 @@ impl StartupRecovery {
         if state.closed {
             return;
         }
+        let mut notify = false;
         match owners {
             Some(owners) => {
                 for owner in owners {
-                    state.invalidate(owner);
+                    notify |= state.invalidate(owner);
                 }
             }
             None => {
                 let owners: Vec<_> = state.owners.keys().copied().collect();
                 for owner in owners {
-                    state.invalidate(&owner);
+                    notify |= state.invalidate(&owner);
                 }
             }
         }
-        self.0.changed.notify_one();
+        drop(state);
+        if notify {
+            self.0.changed.notify_one();
+        }
     }
 
     #[cfg(test)]
@@ -264,7 +333,7 @@ impl StartupRecovery {
         membership: watch::Receiver<KvSourceMembershipView>,
         cancel: &CancellationToken,
     ) -> anyhow::Result<()> {
-        self.wait_with_runtime_configs(membership, None, cancel)
+        self.wait_with_runtime_configs(membership, None, None, cancel)
             .await
     }
 
@@ -272,10 +341,12 @@ impl StartupRecovery {
         &self,
         mut membership: watch::Receiver<KvSourceMembershipView>,
         mut runtime_configs: Option<crate::runtime_configs::RuntimeConfigWatch>,
+        mut admitted_workers: Option<watch::Receiver<Vec<WorkerId>>>,
         cancel: &CancellationToken,
     ) -> anyhow::Result<()> {
         let deadline = Instant::now() + MAX_WAIT;
         let mut stable_since = None;
+        let mut admitted_dirty = admitted_workers.is_some();
         let mut configs_dirty = true;
         let mut configs_synced = runtime_configs.is_none();
         let mut log = tokio::time::interval(Duration::from_secs(5));
@@ -288,18 +359,34 @@ impl StartupRecovery {
                 !cancel.is_cancelled(),
                 "cancelled while waiting for initial KV recovery"
             );
+            if admitted_dirty {
+                if let Some(admitted_rx) = admitted_workers.as_mut() {
+                    let admitted: HashSet<WorkerId> =
+                        admitted_rx.borrow_and_update().iter().copied().collect();
+                    if self.0.state.lock().set_admitted(admitted) {
+                        stable_since = None;
+                    }
+                }
+                admitted_dirty = false;
+                configs_dirty = true;
+            }
             if configs_dirty {
                 membership.borrow_and_update();
                 configs_synced = runtime_configs.as_mut().is_none_or(|configs| {
                     let current_configs = configs.borrow_and_update();
                     let current_membership = membership.borrow();
-                    configs_synced_with_membership(&current_configs, &current_membership)
+                    let state = self.0.state.lock();
+                    configs_synced_with_membership(
+                        &current_configs,
+                        &current_membership,
+                        state.admitted.as_ref(),
+                    )
                 });
                 configs_dirty = false;
             }
             let (expected, completed, enough) = {
                 let mut state = self.0.state.lock();
-                let expected = state.expected.len();
+                let expected = state.expected_count;
                 let completed = state.completed;
                 let current = state
                     .membership
@@ -320,11 +407,21 @@ impl StartupRecovery {
                     let runtime_configs_changed = runtime_configs
                         .as_ref()
                         .is_some_and(|rx| matches!(rx.has_changed(), Ok(true)));
+                    let admitted_workers_changed = match admitted_workers.as_ref() {
+                        Some(rx) => rx.has_changed().map_err(|_| {
+                            anyhow::anyhow!("admitted workers watch closed during initial recovery")
+                        })?,
+                        None => false,
+                    };
                     if (membership.has_changed().map_err(|_| {
                         anyhow::anyhow!("KV membership watch closed during initial recovery")
-                    })? || runtime_configs_changed)
+                    })? || runtime_configs_changed
+                        || admitted_workers_changed)
                         && now < deadline
                     {
+                        if admitted_workers_changed {
+                            admitted_dirty = true;
+                        }
                         configs_dirty = true;
                         stable_since = None;
                         continue;
@@ -360,6 +457,15 @@ impl StartupRecovery {
                     stable_since = None;
                 }
                 result = async {
+                    match admitted_workers.as_mut() {
+                        Some(admitted) => admitted.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    result.map_err(|_| anyhow::anyhow!("admitted workers watch closed during initial recovery"))?;
+                    admitted_dirty = true;
+                }
+                result = async {
                     match runtime_configs.as_mut() {
                         Some(configs) => configs.changed().await,
                         None => std::future::pending().await,
@@ -369,15 +475,8 @@ impl StartupRecovery {
                         runtime_configs = None;
                         configs_synced = true;
                         configs_dirty = false;
-                    } else if let Some(configs) = runtime_configs.as_mut() {
-                        let current_configs = configs.borrow_and_update();
-                        let current_membership = membership.borrow();
-                        configs_synced =
-                            configs_synced_with_membership(&current_configs, &current_membership);
-                        configs_dirty = false;
-                        if !configs_synced {
-                            stable_since = None;
-                        }
+                    } else {
+                        configs_dirty = true;
                     }
                 }
                 _ = changed => { stable_since = None; }
@@ -394,18 +493,18 @@ impl StartupRecovery {
 impl Attempt {
     pub fn finish(&self) {
         let mut state = self.gate.0.state.lock();
-        let changed = if let Some((_, id, completed)) = state.attempts.get_mut(&self.worker)
+        let notify = if let Some((_, id, completed)) = state.attempts.get_mut(&self.worker)
             && *id == self.id
             && !*completed
         {
             *completed = true;
             state.completed += state.counted(&self.worker);
-            true
+            state.is_admitted(self.worker.worker_id)
         } else {
             false
         };
         drop(state);
-        if changed {
+        if notify {
             self.gate.0.changed.notify_one();
         }
     }
@@ -419,8 +518,11 @@ impl Attempt {
         {
             state.completed -= state.counted(&self.worker);
             state.attempts.remove(&self.worker);
+            let notify = state.is_admitted(self.worker.worker_id);
             drop(state);
-            self.gate.0.changed.notify_one();
+            if notify {
+                self.gate.0.changed.notify_one();
+            }
         }
     }
 }
@@ -677,7 +779,7 @@ mod tests {
         let cancel = CancellationToken::new();
         reconcile(&gate, &mem_rx);
 
-        let wait = gate.wait_with_runtime_configs(mem_rx.clone(), Some(cfg_rx), &cancel);
+        let wait = gate.wait_with_runtime_configs(mem_rx.clone(), Some(cfg_rx), None, &cancel);
         tokio::pin!(wait);
 
         // Membership view is empty while runtime_configs already has workers 0 and 1:
@@ -747,7 +849,7 @@ mod tests {
         reconcile(&gate, &mem_rx);
 
         let started = Instant::now();
-        gate.wait_with_runtime_configs(mem_rx, Some(cfg_rx), &cancel)
+        gate.wait_with_runtime_configs(mem_rx, Some(cfg_rx), None, &cancel)
             .await
             .unwrap();
         assert_eq!(started.elapsed(), MAX_WAIT);
@@ -807,7 +909,7 @@ mod tests {
         reconcile(&gate, &mem_rx);
 
         let started = Instant::now();
-        gate.wait_with_runtime_configs(mem_rx, Some(cfg_rx), &cancel)
+        gate.wait_with_runtime_configs(mem_rx, Some(cfg_rx), None, &cancel)
             .await
             .unwrap();
         assert!(started.elapsed() < MAX_WAIT);
@@ -835,7 +937,7 @@ mod tests {
         reconcile(&gate, &mem_rx);
         register(&gate, 0, 0).finish();
 
-        let wait = gate.wait_with_runtime_configs(mem_rx.clone(), Some(cfg_rx), &cancel);
+        let wait = gate.wait_with_runtime_configs(mem_rx.clone(), Some(cfg_rx), None, &cancel);
         tokio::pin!(wait);
         assert!(
             tokio::time::timeout(SETTLE * 3, &mut wait).await.is_err(),
@@ -877,7 +979,7 @@ mod tests {
         reconcile(&gate, &mem_rx);
 
         let started = Instant::now();
-        gate.wait_with_runtime_configs(mem_rx, Some(cfg_rx), &cancel)
+        gate.wait_with_runtime_configs(mem_rx, Some(cfg_rx), None, &cancel)
             .await
             .unwrap();
         assert!(started.elapsed() < MAX_WAIT);
@@ -911,7 +1013,7 @@ mod tests {
         register(&gate, 0, 0).finish();
 
         let started = Instant::now();
-        gate.wait_with_runtime_configs(mem_rx, Some(cfg_rx), &cancel)
+        gate.wait_with_runtime_configs(mem_rx, Some(cfg_rx), None, &cancel)
             .await
             .unwrap();
         assert!(started.elapsed() < MAX_WAIT);
@@ -953,7 +1055,7 @@ mod tests {
         reconcile(&gate, &mem_rx);
 
         let started = Instant::now();
-        gate.wait_with_runtime_configs(mem_rx, Some(cfg_rx), &cancel)
+        gate.wait_with_runtime_configs(mem_rx, Some(cfg_rx), None, &cancel)
             .await
             .unwrap();
         assert!(started.elapsed() < MAX_WAIT);
@@ -1021,7 +1123,7 @@ mod tests {
         reconcile(&gate, &mem_rx);
 
         let started = Instant::now();
-        gate.wait_with_runtime_configs(mem_rx, Some(cfg_rx), &cancel)
+        gate.wait_with_runtime_configs(mem_rx, Some(cfg_rx), None, &cancel)
             .await
             .unwrap();
         assert!(started.elapsed() < MAX_WAIT);
@@ -1192,5 +1294,213 @@ mod tests {
             0,
             "legacy attempts must be cleared when expectation drops to None"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn admitted_worker_with_delayed_runtime_config_waits_within_recovery_budget() {
+        // Case 1: An admitted worker remains live while its runtime config is delayed past 30s
+        // (here 45s) and both runtime_configs and membership initially omit it. The recovery gate
+        // must keep waiting inside its single 570s budget and settle once the config, membership,
+        // and recovery attempt arrive.
+        let gate = StartupRecovery::default();
+        let (mem_tx, mem_rx) = watch::channel(view(0));
+        let (cfg_tx, cfg_rx) = watch::channel(HashMap::new());
+        let (_admitted_tx, admitted_rx) = watch::channel(vec![0_u64]);
+        let cancel = CancellationToken::new();
+        reconcile(&gate, &mem_rx);
+
+        let wait = gate.wait_with_runtime_configs(
+            mem_rx.clone(),
+            Some(cfg_rx),
+            Some(admitted_rx),
+            &cancel,
+        );
+        tokio::pin!(wait);
+
+        assert!(
+            tokio::time::timeout(Duration::from_secs(45), &mut wait)
+                .await
+                .is_err(),
+            "must stay pending past 30s while admitted worker 0 still lacks a runtime config"
+        );
+
+        cfg_tx.send_replace(HashMap::from([(0_u64, ModelRuntimeConfig::default())]));
+        assert!(
+            tokio::time::timeout(SETTLE * 3, &mut wait).await.is_err(),
+            "must still wait for membership coordinator to reflect admitted worker 0"
+        );
+
+        let mut with_worker_0 = view(1);
+        with_worker_0
+            .kv_event_publishing_enabled
+            .insert(0, Some(true));
+        mem_tx.send_replace(with_worker_0);
+        reconcile(&gate, &mem_rx);
+        assert!(
+            tokio::time::timeout(SETTLE * 3, &mut wait).await.is_err(),
+            "must wait for admitted worker 0's recovery attempt before settling"
+        );
+
+        register(&gate, 0, 0).finish();
+        tokio::time::timeout(SETTLE * 3, wait)
+            .await
+            .expect("must settle once delayed admitted worker finishes recovery")
+            .unwrap();
+
+        // Case 2: If an admitted worker's runtime config never arrives, the gate times out at
+        // exactly MAX_WAIT (570s), not 30s + 570s.
+        let gate = StartupRecovery::default();
+        let (_mem_tx, mem_rx) = watch::channel(view(0));
+        let (_cfg_tx, cfg_rx) = watch::channel(HashMap::new());
+        let (_admitted_tx, admitted_rx) = watch::channel(vec![0_u64]);
+        reconcile(&gate, &mem_rx);
+
+        let started = Instant::now();
+        gate.wait_with_runtime_configs(mem_rx, Some(cfg_rx), Some(admitted_rx), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(started.elapsed(), MAX_WAIT);
+
+        // Case 3: If an admitted worker with a missing config departs during warmup, the gate
+        // settles immediately for the remaining admitted workers.
+        let gate = StartupRecovery::default();
+        let mut only_worker_0 = view(1);
+        only_worker_0
+            .kv_event_publishing_enabled
+            .insert(0, Some(true));
+        let (_mem_tx, mem_rx) = watch::channel(only_worker_0);
+        let (_cfg_tx, cfg_rx) =
+            watch::channel(HashMap::from([(0_u64, ModelRuntimeConfig::default())]));
+        let (admitted_tx, admitted_rx) = watch::channel(vec![0_u64, 1_u64]);
+        reconcile(&gate, &mem_rx);
+        register(&gate, 0, 0).finish();
+
+        let wait = gate.wait_with_runtime_configs(
+            mem_rx.clone(),
+            Some(cfg_rx),
+            Some(admitted_rx),
+            &cancel,
+        );
+        tokio::pin!(wait);
+        assert!(
+            tokio::time::timeout(SETTLE * 3, &mut wait).await.is_err(),
+            "must wait while admitted worker 1 lacks a runtime config"
+        );
+
+        admitted_tx.send_replace(vec![0_u64]);
+        tokio::time::timeout(SETTLE * 3, wait)
+            .await
+            .expect("must settle promptly once worker 1 leaves the admitted set")
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejected_cohort_worker_does_not_block_startup_and_admitted_updates_apply_during_warmup()
+     {
+        let endpoint = EndpointId {
+            namespace: "test".into(),
+            component: "worker".into(),
+            name: "generate".into(),
+        };
+        let custom_endpoint = EndpointId {
+            namespace: "test".into(),
+            component: "kv".into(),
+            name: "rejected".into(),
+        };
+        let admitted_worker = WorkerWithDpRank::new(0, 0);
+        let rejected_worker = WorkerWithDpRank::new(1, 0);
+        let joining_worker = WorkerWithDpRank::new(2, 0);
+
+        // Endpoint-wide membership has admitted worker 0 (recoverable), rejected worker 1
+        // (Missing with recovery_expected = true), and worker 2 (not yet admitted, recoverable).
+        let mut membership = view(1);
+        membership.kv_event_publishing_enabled.insert(0, Some(true));
+        membership.kv_event_publishing_enabled.insert(1, Some(true));
+        membership.kv_event_publishing_enabled.insert(2, Some(true));
+        membership
+            .sources
+            .insert(rejected_worker, KvSourceStatus::Missing);
+        membership.recovery_expected.insert(rejected_worker, true);
+        membership.sources.insert(
+            joining_worker,
+            KvSourceStatus::ActiveRecoverable(KvEventSource {
+                kv_state_endpoint: endpoint.clone(),
+                worker: joining_worker,
+                publisher_id: 2,
+                recovery_target: None,
+            }),
+        );
+
+        // Case 1: Only worker 0 is admitted. Rejected worker 1 (missing publisher, recovery_expected)
+        // and unadmitted worker 2 must not hold the startup gate open after worker 0 finishes.
+        let gate = StartupRecovery::with_admitted(Some(HashSet::from([0_u64])));
+        let (_mem_tx, mem_rx) = watch::channel(membership.clone());
+        let (_cfg_tx, cfg_rx) = watch::channel(HashMap::from([
+            (0_u64, ModelRuntimeConfig::default()),
+            (
+                1_u64,
+                ModelRuntimeConfig {
+                    kv_state_endpoint: Some(custom_endpoint),
+                    ..Default::default()
+                },
+            ),
+            (2_u64, ModelRuntimeConfig::default()),
+        ]));
+        let (_admitted_tx, admitted_rx) = watch::channel(vec![0_u64]);
+        let cancel = CancellationToken::new();
+        reconcile(&gate, &mem_rx);
+
+        // Registering/completing rejected worker 1 must not count or hold up admitted worker 0.
+        assert_eq!(gate.0.state.lock().expected_count, 1);
+        register(&gate, 0, 0).finish();
+        assert_eq!(gate.0.state.lock().completed, 1);
+
+        let started = Instant::now();
+        gate.wait_with_runtime_configs(mem_rx, Some(cfg_rx), Some(admitted_rx), &cancel)
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() < MAX_WAIT,
+            "rejected cohort worker with missing publisher must not block startup for 570s"
+        );
+
+        // Case 2: Updating admitted_workers during warmup adds newly admitted worker 2 to the
+        // obligation set even when membership itself does not change, and removing an admitted
+        // worker drops its obligation.
+        let gate = StartupRecovery::with_admitted(Some(HashSet::from([0_u64])));
+        let (_mem_tx, mem_rx) = watch::channel(membership);
+        let (_cfg_tx, cfg_rx) = watch::channel(HashMap::from([
+            (0_u64, ModelRuntimeConfig::default()),
+            (1_u64, ModelRuntimeConfig::default()),
+            (2_u64, ModelRuntimeConfig::default()),
+        ]));
+        let (admitted_tx, admitted_rx) = watch::channel(vec![0_u64]);
+        reconcile(&gate, &mem_rx);
+        register(&gate, admitted_worker.worker_id, 0).finish();
+
+        let wait = gate.wait_with_runtime_configs(
+            mem_rx.clone(),
+            Some(cfg_rx),
+            Some(admitted_rx),
+            &cancel,
+        );
+        tokio::pin!(wait);
+        assert!(futures::poll!(&mut wait).is_pending());
+
+        // Mid-warmup: worker 2 is admitted while its recovery attempt has not finished yet.
+        admitted_tx.send_replace(vec![0_u64, 2_u64]);
+        assert!(
+            tokio::time::timeout(SETTLE * 3, &mut wait).await.is_err(),
+            "newly admitted worker 2 must block warmup until its recovery completes"
+        );
+        assert_eq!(gate.0.state.lock().expected_count, 2);
+        assert_eq!(gate.0.state.lock().completed, 1);
+
+        // Worker 2 completes recovery -> gate settles even though rejected worker 1 is still Missing.
+        register(&gate, joining_worker.worker_id, 2).finish();
+        tokio::time::timeout(SETTLE * 3, wait)
+            .await
+            .expect("must settle once all admitted workers complete while rejected worker remains Missing")
+            .unwrap();
     }
 }

@@ -1099,15 +1099,23 @@ impl KvRouter {
         let cancellation_token = parent_token.child_token();
         let cancellation_guard = cancellation_token.clone().drop_guard();
         let min_initial_workers = min_initial_workers_from_env()?;
+        let recovery_waits_for_admitted_configs = !has_direct_kv_events
+            && index_inputs.reads_kv_index()
+            && kv_event_source_requirement.should_subscribe()
+            && kv_router_config.wait_for_recovery;
         let wait_for_initial_workers = || async {
             if min_initial_workers > 0 && !kv_router_config.skip_initial_worker_wait {
                 if min_initial_workers_satisfied {
-                    wait_for_present_worker_configs(
-                        &client,
-                        &workers_with_configs,
-                        &cancellation_token,
-                    )
-                    .await?;
+                    // When local KV recovery runs, StartupRecovery tracks admitted workers
+                    // with missing runtime configs inside its single 570-second recovery budget.
+                    if !recovery_waits_for_admitted_configs {
+                        wait_for_present_worker_configs(
+                            &client,
+                            &workers_with_configs,
+                            &cancellation_token,
+                        )
+                        .await?;
+                    }
                 } else {
                     let mut startup_watch = workers_with_configs.clone();
                     let _ = startup_watch
@@ -1176,6 +1184,7 @@ impl KvRouter {
                 kv_event_source_requirement,
                 kv_source_membership,
                 runtime_configs: Some(workers_with_configs.clone()),
+                admitted_workers: Some(client.instance_avail_watcher()),
                 cancellation_token: cancellation_token.clone(),
                 session_prefix_index: session_prefix_index.clone(),
                 remote_indexer_selectors: plugins::mode_selectors(),

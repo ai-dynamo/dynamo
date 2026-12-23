@@ -1934,6 +1934,45 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn startup_scopes_expectations_to_admitted_workers_across_incompatible_cohorts() {
+        let endpoint = EndpointId::from("test.router.kv");
+        let admitted_source = source(&endpoint, 100);
+        let admitted_worker = admitted_source.worker;
+        let rejected_worker = WorkerWithDpRank::new(99, 0);
+        let mut view = membership_view(
+            &endpoint,
+            &endpoint,
+            [
+                (
+                    admitted_worker,
+                    KvSourceStatus::ActiveRecoverable(admitted_source),
+                ),
+                (rejected_worker, KvSourceStatus::Missing),
+            ],
+        );
+        view.recovery_expected.insert(rejected_worker, true);
+        let (_tx, rx) = watch::channel(view);
+        let (_admitted_tx, admitted_rx) = watch::channel(vec![admitted_worker.worker_id]);
+        let gate = StartupRecovery::with_admitted(Some(HashSet::from([admitted_worker.worker_id])));
+        let mut client = WorkerQueryClient::new_target_for_test(
+            RecordingTarget::default(),
+            rx.clone(),
+            Arc::new(MockTransport::default()),
+        );
+        Arc::get_mut(&mut client).unwrap().startup_recovery = Some(gate.clone());
+        client.sync_membership().await;
+        let cancel = CancellationToken::new();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            gate.wait_with_runtime_configs(rx, None, Some(admitted_rx), &cancel),
+        )
+        .await
+        .expect("rejected worker with missing publisher must not block admitted cohort startup")
+        .unwrap();
+        client.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn live_clear_settles_startup_while_first_rpc_is_in_flight() {
         let endpoint = EndpointId::from("test.router.kv");
         let source = source(&endpoint, 100);

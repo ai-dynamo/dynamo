@@ -27,6 +27,7 @@ use crate::{
     membership::{KvSourceMembershipView, KvSourceMembershipWatch, KvSourceStatus},
     metrics::RouterWorkerStatusMetrics,
 };
+use dynamo_router_protocol::worker::WorkerId;
 use dynamo_router_protocol::worker_type::WorkerType;
 
 const STARTUP_FLUSH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -401,6 +402,7 @@ pub(crate) async fn start_subscriber(
     indexer: &Indexer,
     membership_watch: KvSourceMembershipWatch,
     runtime_configs: Option<crate::runtime_configs::RuntimeConfigWatch>,
+    admitted_workers: Option<watch::Receiver<Vec<WorkerId>>>,
     block_size: u32,
     model: String,
     worker_role: Option<WorkerType>,
@@ -414,7 +416,13 @@ pub(crate) async fn start_subscriber(
     let direct_zmq = uses_direct_zmq(transport_kind);
     let cancel = cancellation_token.child_token();
     let cancellation_guard = cancel.clone().drop_guard();
-    let startup_recovery = wait_for_recovery.then(StartupRecovery::default);
+    let startup_recovery = wait_for_recovery.then(|| {
+        StartupRecovery::with_admitted(
+            admitted_workers
+                .as_ref()
+                .map(|rx| rx.borrow().iter().copied().collect()),
+        )
+    });
     let (membership_watch, state_completion) = start_state_agent_router(
         endpoint.component().clone(),
         indexer.clone(),
@@ -444,7 +452,7 @@ pub(crate) async fn start_subscriber(
     let warmup = startup_recovery.map(|gate| (gate, watch::Receiver::clone(&membership_watch)));
     let wait_for_warmup = async {
         if let Some((gate, membership)) = warmup {
-            gate.wait_with_runtime_configs(membership, runtime_configs, &cancel)
+            gate.wait_with_runtime_configs(membership, runtime_configs, admitted_workers, &cancel)
                 .await?;
             tokio::select! {
                 biased;

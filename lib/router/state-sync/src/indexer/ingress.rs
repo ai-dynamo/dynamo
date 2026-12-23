@@ -13,10 +13,12 @@ use dynamo_kv_indexer::host::SessionPrefixIndexer;
 use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_kv_router::plugins::worker_selection::WorkerInputs;
 use dynamo_router_protocol::identity::RoutingPartitionId;
+use dynamo_router_protocol::worker::WorkerId;
 use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_runtime::component::Endpoint;
 use dynamo_runtime::pipeline::ModeSelectors;
 use dynamo_scheduler::host::{IndexRegistry, KvEventIngress};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -37,6 +39,9 @@ pub struct RuntimeIngressArgs<'a> {
     pub kv_event_source_requirement: KvEventSourceRequirement,
     pub kv_source_membership: Option<KvSourceMembershipWatch>,
     pub runtime_configs: Option<crate::runtime_configs::RuntimeConfigWatch>,
+    /// Router-client-scoped admitted workers used to scope startup recovery obligations
+    /// and track admitted workers whose runtime configs have not yet arrived.
+    pub admitted_workers: Option<watch::Receiver<Vec<WorkerId>>>,
     pub cancellation_token: CancellationToken,
     pub session_prefix_index: Option<Arc<SessionPrefixIndexer>>,
     /// Router-mode selectors for the remote indexer's request-plane routers.
@@ -62,6 +67,7 @@ impl RuntimeIngress {
             kv_event_source_requirement,
             kv_source_membership,
             runtime_configs,
+            admitted_workers,
             cancellation_token,
             session_prefix_index,
             remote_indexer_selectors,
@@ -95,6 +101,7 @@ impl RuntimeIngress {
                     &indexer,
                     membership_watch,
                     runtime_configs,
+                    admitted_workers,
                     block_size,
                     model_name.unwrap_or("unknown").to_string(),
                     worker_role,
