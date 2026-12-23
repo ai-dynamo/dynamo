@@ -36,6 +36,7 @@ impl WorkerFilter for ContractPolicy {
         let _: Option<&SessionContext> = request.info().session_context();
         let _: Option<u32> = request.info().expected_output_tokens();
         let _: WorkerWithDpRank = candidate.worker();
+        let _: Option<u64> = candidate.info().max_num_seqs();
         let cache = candidate.cache().expect("requested cache inputs");
         Ok(cache.device_overlap_blocks() + cache.host_overlap_blocks() >= 0.0)
     }
@@ -93,13 +94,25 @@ impl RequestClassifier for ContractClassifier {
         let _: f64 = info.priority_jump();
         let _: u32 = info.strict_priority();
         let _: Option<&[u64]> = request.sequence_hashes();
-        let _: &RequestProgress = request.progress();
+        let progress: &RequestProgress = request.progress();
+        let _: Option<&[u32]> = progress.prompt_tokens();
+        let _: Vec<u32> = progress.output_tokens();
+        let _: Option<&[u32]> = progress.mm_routing_tokens();
+        let _: &[u64] = progress.mm_block_hashes(0);
+        let _: Option<(Option<usize>, usize)> = progress.mm_token_counts();
         let _: Option<tokio::time::Instant> = request.due_at();
         Ok(request)
     }
 
     fn required_request_inputs(&self) -> RequestInputs {
-        RequestInputs::OUTPUT_HASHES
+        let inputs = RequestInputs::NONE
+            | RequestInputs::PROMPT_TOKENS
+            | RequestInputs::OUTPUT_TOKENS
+            | RequestInputs::MM_ROUTING_INFO;
+        assert!(inputs.contains(RequestInputs::PROMPT_TOKENS));
+        assert!(inputs.contains(RequestInputs::OUTPUT_TOKENS));
+        assert!(inputs.contains(RequestInputs::MM_ROUTING_INFO));
+        RequestInputs::NONE
     }
 
     fn dispatch_gate(&self) -> Option<Arc<dyn DispatchGate>> {
@@ -107,10 +120,12 @@ impl RequestClassifier for ContractClassifier {
         impl DispatchGate for Open {
             fn prepare(
                 &self,
+                is_lane_head: &dyn Fn(LaneKey, &str) -> bool,
                 can_dispatch: &mut dyn FnMut(LaneKey, &str, Option<WorkerWithDpRank>) -> bool,
             ) {
                 for (lane, request) in [("tenant-a", "r1"), ("tenant-b", "r2")] {
-                    if can_dispatch(LaneKey::new(lane), request, None) {
+                    let lane = LaneKey::new(lane);
+                    if is_lane_head(lane, request) && can_dispatch(lane, request, None) {
                         break;
                     }
                 }
@@ -130,13 +145,6 @@ impl RequestClassifier for ContractClassifier {
         }
         Some(Arc::new(Open))
     }
-}
-
-fn _assert_request_inputs_reexported(progress: &RequestProgress) {
-    let inputs: RequestInputs = RequestInputs::NONE | RequestInputs::OUTPUT_HASHES;
-    assert!(inputs.contains(RequestInputs::OUTPUT_HASHES));
-    let _: Option<&[u64]> = progress.prompt_sequence_hashes();
-    let _: Vec<u64> = progress.output_sequence_hashes();
 }
 
 fn contract_provider(

@@ -33,14 +33,14 @@ ChatCompletionFactory = Callable[
 #: Prefill cumulative user-text updates alongside committed chat history, and
 #: return the engine request holding that prefix once updates end. Cancellation
 #: must complete engine cleanup before returning. Takes the same tool options as
-#: ``ChatCompletionFactory`` so both render one prefix. The last argument reports
-#: a commit; after it, feed nothing: the answer sends what the held request lacks.
+#: ``ChatCompletionFactory`` so both render one prefix. The last argument is set on
+#: commit; then feed nothing and return promptly: the answer sends the rest.
 TextPrefillFactory = Callable[
     [
         list[dict[str, Any]],
         AsyncGenerator[str, None],
         dict[str, Any],
-        Callable[[], bool],
+        "TextPrefillCommit",
     ],
     Coroutine[Any, Any, "HeldTextRequest | None"],
 ]
@@ -50,6 +50,30 @@ logger = logging.getLogger(__name__)
 _HELD_REQUEST: contextvars.ContextVar[HeldTextRequest | None] = contextvars.ContextVar(
     "realtime_held_text_request", default=None
 )
+
+
+class TextPrefillCommit:
+    """Commit flag for one text prefill; setting it also cancels the prefill's render.
+
+    A commit makes the in-flight render obsolete. Cancelling it inside ``set()``
+    rather than from the prefill task stops it before its next step queues more
+    work on vLLM's renderer pool; a pool job that already started still runs.
+    """
+
+    def __init__(self) -> None:
+        self._set = False
+        self.render: asyncio.Future[Any] | None = None
+
+    def is_set(self) -> bool:
+        return self._set
+
+    def __call__(self) -> bool:
+        return self.is_set()
+
+    def set(self) -> None:
+        self._set = True
+        if self.render is not None:
+            self.render.cancel()
 
 
 def validate_vllm_parsers(
@@ -481,7 +505,7 @@ def build_realtime_text_factories(
         messages: list[dict[str, Any]],
         updates: AsyncGenerator[str, None],
         tool_options: dict[str, Any],
-        committed: Callable[[], bool],
+        committed: TextPrefillCommit,
     ) -> HeldTextRequest | None:
         held: HeldTextRequest | None = None
         try:
@@ -489,18 +513,33 @@ def build_realtime_text_factories(
                 text = text[: text.rfind(" ") + 1].rstrip()
                 if not text:
                     continue
-                token_ids, request = await render_tokens(
-                    [*messages, {"role": "user", "content": text}],
-                    tool_options,
+                render = asyncio.ensure_future(
+                    render_tokens(
+                        [*messages, {"role": "user", "content": text}],
+                        tool_options,
+                    )
                 )
+                # A commit cancels this render so the handoff does not wait for it;
+                # the callback only retrieves a late error, never the result.
+                render.add_done_callback(
+                    lambda task: task.cancelled() or task.exception()
+                )
+                committed.render = render
+                try:
+                    # Not ``await render``: a render cancelled by commit would raise
+                    # into the CancelledError branch below and close ``held``.
+                    await asyncio.wait((render,))
+                finally:
+                    render.cancel()
                 # Once committed, the answer sends the rest; feeding now adds an engine
                 # step it waits on. Recheck after every await before feed().
-                if committed():
+                if committed.is_set():
                     break
+                token_ids, request = render.result()
                 if held is not None and not held.extends(token_ids):
                     await held.close()
                     held = None
-                    if committed():
+                    if committed.is_set():
                         break
                 if held is None:
                     # EngineCore's decoder needs a bool here; resolve the nullable

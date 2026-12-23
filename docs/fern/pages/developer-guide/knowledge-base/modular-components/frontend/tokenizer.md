@@ -11,7 +11,7 @@ The Dynamo Frontend supports multiple tokenizer backends for BPE-based `tokenize
 
 #### `default` HuggingFace Tokenizers
 
-The default backend uses the [HuggingFace `tokenizers`](https://github.com/huggingface/tokenizers) library (Rust).
+The default backend uses the [HuggingFace `tokenizers`](https://github.com/huggingface/tokenizers) Rust library at version 1.0.0 for both encoding and decoding.
 It supports features in `tokenizer.json` files (normalizers, pre-tokenizers, post-processors, decoders, added tokens with special-token flags, and byte-fallback).
 
 #### `fastokens` High-Performance Encoder
@@ -30,21 +30,20 @@ Use this backend for supported `tokenizer.json` models when you need Baseten Tok
 
 The Rust frontend selects the tokenizer backend as follows. This diagram does not describe the SGLang chat processor. When both `tokenizer.json` and a TikToken artifact are present, `tokenizer.json` takes precedence. A Mistral checkpoint with `params.json` and a v13 or v15 `tekken.json` uses the native Tekken tokenizer ahead of `tokenizer.json`, and the backend flag does not apply to it; other Tekken versions need a Python chat processor.
 
-![The frontend resolves --tokenizer or DYN_TOKENIZER, then checks which tokenizer artifact the model has. A tiktoken.model or *.tiktoken file uses the TikToken backend, and a Mistral tekken.json (v13 or v15, with params.json) uses the Tekken backend; the backend flag has no effect on either. With no artifact, model load fails. With tokenizer.json, HuggingFace must load, or model load fails. The requested backend then decides: default uses HuggingFace to encode and decode; fastokens encodes with fastokens and decodes with HuggingFace if fastokens loads; basetenkenizer encodes and decodes with Baseten if it loads. If fastokens or Baseten fails to load and fallback is allowed, the default, HuggingFace is used; with --no-tokenizer-fallback, model load fails. Dynamic discovery retries a failed load.](../../../../../assets/img/frontend-tokenizer-selection.svg)
+![The frontend resolves --tokenizer or DYN_TOKENIZER, then checks which tokenizer artifact the model has. A tiktoken.model or *.tiktoken file uses the TikToken backend, and a Mistral tekken.json (v13 or v15, with params.json) uses the Tekken backend; the backend flag has no effect on either. With no artifact, model load fails. With tokenizer.json, the default backend uses HuggingFace for encode and decode. The fastokens backend uses fastokens for encode and HuggingFace for decode. Baseten handles both operations itself. If fastokens or Baseten fails to load and fallback is allowed, the default, HuggingFace is used; with --no-tokenizer-fallback, model load fails. Dynamic discovery retries a failed load.](../../../../../assets/img/frontend-tokenizer-selection.svg)
 
 #### Rust frontend compatibility notes
 
 The following notes describe the Rust frontend tokenizer path, except where another processor is named.
 
-- Works with standard BPE `tokenizer.json` files (Qwen, LLaMA, GPT-family, Mistral, DeepSeek, etc.).
+- The HuggingFace backend ignores saved truncation and padding settings.
 - If `fastokens` or `basetenkenizer` cannot load a particular tokenizer file, the frontend logs a warning and transparently falls back to HuggingFace by default. Use `--no-tokenizer-fallback` to reject incompatible tokenizers during model initialization.
-- Special tokens declared only in a sibling `tokenizer_config.json` are merged into the
-  HuggingFace and Baseten paths, and into Dynamo's L1 prefix-cache boundaries. The FastTokenizer
-  encoder loads `tokenizer.json` alone and cannot receive that merge, so a model that declares a
-  special token only in `tokenizer_config.json` encodes it as ordinary text under `fastokens` and
-  produces different token IDs than the other two backends.
-- Multimodal KV routing is disabled while `fastokens` is active, because image placeholders such as
-  `<|image_pad|>` are frequently declared only in `tokenizer_config.json`. Requests still complete,
+- HuggingFace and Baseten read only the `added_tokens_decoder` entries marked `special: true`
+  in a sibling `tokenizer_config.json`. The fastokens encoder reads all entries.
+  If both files define the same token with the same ID, fastokens keeps the flags from
+  `tokenizer.json`. HuggingFace and Baseten use the flags from `tokenizer_config.json`
+  for entries marked as special there.
+- Dynamo disables multimodal KV routing when `fastokens` is active. Requests still complete,
   and per-image token metrics remain available when the model is supported by the image-token
   counter; routing falls back to text-prefix overlap. See
   [Multimodal KV Routing](../../../../use-cases/image-understanding/vlm-performance-optimization/multimodal-kv-routing.md).
@@ -57,7 +56,7 @@ With `--dyn-chat-processor sglang`, the SGLang chat processor tokenizes prompts 
 
 If fastokens is not installed or cannot load the tokenizer, the processor logs a warning and falls back to HuggingFace by default. With `--no-tokenizer-fallback`, model initialization fails instead.
 
-Unlike the Rust `FastTokenizer` path, the SGLang processor registers special tokens from `tokenizer_config.json` on its fastokens-backed Transformers tokenizer, preserving their token IDs. The Rust fastokens-specific multimodal routing restriction above does not apply to this processor: it forwards media to the backend and does not construct multimodal routing metadata, regardless of tokenizer backend.
+The SGLang processor registers special tokens from `tokenizer_config.json` on its fastokens-backed Transformers tokenizer, preserving their token IDs. The Rust fastokens-specific multimodal routing restriction above does not apply to this processor: it forwards media to the backend and does not construct multimodal routing metadata, regardless of tokenizer backend.
 
 ## Configuration
 
@@ -94,7 +93,6 @@ python -m dynamo.frontend --tokenizer basetenkenizer --no-tokenizer-fallback
 In the Rust frontend tokenizer path, when a non-default backend is selected:
 
 1. The frontend resolves `--tokenizer` / `DYN_TOKENIZER` and passes the selected backend to the Rust runtime.
-2. `ModelDeploymentCard::tokenizer()` loads the HuggingFace tokenizer first for fallback behavior and L1 cache special-token metadata.
-3. Dynamo constructs `FastTokenizer` for `fastokens` or `BasetenTokenizer` for `basetenkenizer` from the same `tokenizer.json` file.
-4. If construction fails because the tokenizer uses unsupported features, Dynamo logs a warning and falls back to HuggingFace. With `--no-tokenizer-fallback`, model initialization fails and reports the backend loading error instead. In dynamic mode, discovery retries the load while the frontend continues running.
-5. When the L1 prefix cache is enabled, Dynamo wraps the selected backend with the same special-token boundary metadata and cache metrics used by the default path.
+2. `ModelDeploymentCard::tokenizer()` loads the selected backend from `tokenizer.json`. The fastokens backend also loads its HuggingFace decoder.
+3. If construction fails because the tokenizer uses unsupported features, Dynamo logs a warning and falls back to HuggingFace. With `--no-tokenizer-fallback`, model initialization fails and reports the backend loading error instead. In dynamic mode, discovery retries the load while the frontend continues running.
+4. The L1 prefix cache uses the special-token boundaries of the backend that loaded successfully.

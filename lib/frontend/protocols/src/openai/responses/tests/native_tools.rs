@@ -3,6 +3,7 @@
 
 use super::super::test_fixtures::{TEMPLATE, formatter, namespace, request};
 use super::super::*;
+use dynamo_model_card_types::parser_family::ConfiguredParsers;
 use dynamo_renderer::OAIPromptFormatter;
 use serde_json::{Value, json};
 
@@ -374,6 +375,7 @@ fn python_adapter_merges_split_tool_results_for_kimi_k3_alias() {
     assert_eq!(history[1]["tool_call_id"], "c1");
     assert_eq!(history[1]["content"], "first\nsecond");
     assert_eq!(python["messages"].as_array().unwrap().len(), 3);
+    assert!(python.get("positional_tool_result_indices").is_none());
 }
 
 #[test]
@@ -388,6 +390,13 @@ fn sparse_positional_tool_history_preserves_rendered_call_index() {
         ]),
     );
     let mut chat: NvCreateChatCompletionRequest = response.try_into().unwrap();
+    let python = chat
+        .python_chat_processor_request_json(ConfiguredParsers {
+            tool_call_parser: Some("kimi_k3"),
+            reasoning_parser: None,
+        })
+        .unwrap();
+    assert_eq!(python["positional_tool_result_indices"], json!([[0, 2]]));
     let indices = PromptToolHistory::Positional.prepare_request(&mut chat);
 
     let renderer = dynamo_renderer::kimi_k3::KimiK3Formatter::new(false);

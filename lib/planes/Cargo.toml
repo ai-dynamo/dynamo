@@ -1,0 +1,55 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "dynamo-planes"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Request, response and event plane protocols and stream lifecycle"
+
+[features]
+tcp-low-latency = []
+
+[dependencies]
+anyhow = { workspace = true }
+arc-swap = { version = "1" }
+async-nats = { workspace = true }
+async-stream = { workspace = true }
+async-trait = { workspace = true }
+bytes = { workspace = true }
+crossbeam-queue = { version = "0.3" }
+dashmap = { workspace = true }
+dynamo-env-names = { workspace = true }
+dynamo-error = { workspace = true }
+dynamo-metrics = { workspace = true }
+dynamo-router-protocol = { workspace = true }
+dynamo-transports.workspace = true
+futures = { workspace = true }
+libc = { workspace = true }
+lru = { version = "0.16" }
+once_cell = { version = "1" }
+parking_lot = { workspace = true }
+prometheus = { workspace = true }
+rmp-serde = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+socket2 = { version = "0.5.8", features = ["all"] }
+thiserror = { workspace = true }
+tmq = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+velo.workspace = true
+
+[dev-dependencies]
+dynamo-transports = { workspace = true, features = ["testing"] }
+rstest = { version = "0.23.0" }
+temp-env = { version = "0.3.6", features = ["async_closure"] }
+tempfile = { workspace = true }

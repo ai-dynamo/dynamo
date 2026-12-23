@@ -696,6 +696,13 @@ pub mod llm {
         pub const DYN_REQUEST_TRACE_ROUTER_SELECTION_TOP_K: &str =
             "DYN_REQUEST_TRACE_ROUTER_SELECTION_TOP_K";
 
+        /// Fraction of eligible requests that emit a `request_payload` record,
+        /// in `[0.0, 1.0]`. The keep decision is a deterministic hash of the
+        /// request ID. Unset or `1.0` keeps every request; invalid values keep
+        /// every request and log a warning. Other record types are not sampled.
+        pub const DYN_REQUEST_TRACE_PAYLOAD_SAMPLE_RATIO: &str =
+            "DYN_REQUEST_TRACE_PAYLOAD_SAMPLE_RATIO";
+
         /// S3 bucket for the S3 request-trace sink. Required when
         /// `DYN_REQUEST_TRACE_SINKS` includes `s3`.
         pub const DYN_REQUEST_TRACE_S3_BUCKET: &str = "DYN_REQUEST_TRACE_S3_BUCKET";
@@ -808,6 +815,13 @@ pub mod request_plane {
     /// binary codecs instead of a sequence. Opt-in; every msgpack worker must run a release
     /// whose readers accept the packed form.
     pub const DYN_TOKEN_IDS_AS_BYTES: &str = "DYN_TOKEN_IDS_AS_BYTES";
+
+    /// Default HTTP body, TCP frame, KServe gRPC and sidecar engine message limit in MiB.
+    pub const DYN_MAX_REQUEST_SIZE_MB: &str = "DYN_MAX_REQUEST_SIZE_MB";
+
+    /// Sidecar engine message limit in bytes, including Triton HTTP bodies.
+    pub const DYN_SIDECAR_GRPC_MAX_MESSAGE_SIZE_BYTES: &str =
+        "DYN_SIDECAR_GRPC_MAX_MESSAGE_SIZE_BYTES";
 
     /// Maximum TCP request-plane message size, in bytes.
     pub const DYN_TCP_MAX_MESSAGE_SIZE: &str = "DYN_TCP_MAX_MESSAGE_SIZE";
@@ -1221,6 +1235,7 @@ mod tests {
             llm::request_trace::DYN_REQUEST_TRACE_TOOL_EVENTS_ZMQ_ENDPOINT,
             llm::request_trace::DYN_REQUEST_TRACE_TOOL_EVENTS_ZMQ_TOPIC,
             llm::request_trace::DYN_REQUEST_TRACE_HTTP_HEADER_CAPTURE_LIST,
+            llm::request_trace::DYN_REQUEST_TRACE_PAYLOAD_SAMPLE_RATIO,
             llm::audit::DYN_AUDIT_OTEL_MAX_PAYLOAD_BYTES,
             // Model
             model::model_express::MODEL_EXPRESS_URL,
@@ -1248,6 +1263,8 @@ mod tests {
             response_plane::DYN_VELO_RESPONSE_BATCH_MS,
             response_plane::DYN_VELO_RESPONSE_HEARTBEAT_MS,
             response_plane::DYN_VELO_RESPONSE_PORT,
+            request_plane::DYN_MAX_REQUEST_SIZE_MB,
+            request_plane::DYN_SIDECAR_GRPC_MAX_MESSAGE_SIZE_BYTES,
             request_plane::DYN_TCP_MAX_MESSAGE_SIZE,
             request_plane::DYN_TCP_SHRINK_MESSAGE_SIZE,
             request_plane::DYN_TCP_RPC_HOST,
