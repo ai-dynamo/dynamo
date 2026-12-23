@@ -75,6 +75,46 @@ struct WorkerRuntimeConfigs {
     per_worker: Option<RuntimeConfigWatch>,
 }
 
+/// Inputs and one-shot state for deciding whether this attempt's grammar suppresses
+/// channel markers (see `exemption_suppressed_by_grammar`). Resolved once on the
+/// first data chunk, when the decode worker's identity is finally available: the
+/// tracker's dispatch-time recording first, then the chunk's forwarded `routing_data`
+/// on split topologies. If neither names a worker, the static card config decides.
+/// The decision is one-shot and not revisited. Waiting for an ID that may never
+/// arrive was judged worse than a bounded static decision.
+struct MarkerSuppression {
+    fallback_config: dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig,
+    worker_configs: Option<RuntimeConfigWatch>,
+    tracker: Option<Arc<RequestTracker>>,
+    bare_json_installed: bool,
+    require_reasoning: bool,
+    resolved: bool,
+}
+
+impl MarkerSuppression {
+    /// One-shot check on the first data chunk; true when markers are suppressed.
+    fn check(&mut self, data: &LLMEngineOutput) -> bool {
+        if self.resolved {
+            return false;
+        }
+        self.resolved = true;
+        if !self.bare_json_installed {
+            return false;
+        }
+        let routing_id = data
+            .routing_data
+            .as_ref()
+            .and_then(|rd| rd.worker_id.as_ref()?.decode_worker_id);
+        let tracker_id = self.tracker.as_ref().and_then(|t| t.decode_worker_id());
+        exemption_suppressed_by_grammar(
+            self.worker_configs.as_ref(),
+            &self.fallback_config,
+            [tracker_id, routing_id],
+            self.require_reasoning,
+        )
+    }
+}
+
 /// Whether the engine still needs telling to stop: every requested choice has
 /// ended, and at least one ended here, which the engine cannot know about. Only
 /// indices below `choices` count, so a finish for a choice the request never
@@ -128,6 +168,7 @@ struct DecoderState<S> {
     /// When `false`, `jailed_text` is left unset on every chunk rather than snapshotting the
     /// decoder's withheld state for a checkpoint nothing can ever consume.
     migration_possible: bool,
+    marker_suppression: Option<MarkerSuppression>,
 }
 
 /// Decodes one vocabulary ID for per-token logprob metadata.
@@ -172,6 +213,8 @@ fn fill_missing_top_logprob_text(
 
 struct DecoderParams {
     prompt_token_ids: Arc<Vec<TokenIdType>>,
+    bare_json_installed: bool,
+    require_reasoning: bool,
     stop_conditions: StopConditions,
     skip_special_tokens: bool,
     include_stop_str_in_output: bool,
@@ -196,6 +239,12 @@ impl DecoderParams {
     fn from_request(request: &PreprocessedRequest) -> Self {
         Self {
             prompt_token_ids: Arc::clone(&request.token_ids),
+            bare_json_installed: request
+                .sampling_options
+                .guided_decoding
+                .as_ref()
+                .is_some_and(|gd| gd.json.is_some() && gd.structural_tag.is_none()),
+            require_reasoning: request.require_reasoning,
             stop_conditions: request.stop_conditions.clone(),
             // Default to true to match upstream framework behavior:
             //   vLLM/sgLang/TRT-LLM: SamplingParams.skip_special_tokens defaults True
@@ -244,33 +293,28 @@ impl Backend {
             }),
         })
     }
+}
 
-    /// Decides whether a bare-JSON grammar suppresses channel markers for this
-    /// attempt's decode worker. Runs after `next.generate` and before decoders are built.
-    fn resolve_stop_exemption_for_worker(
-        &self,
-        params: &mut DecoderParams,
-        bare_json_installed: bool,
-        require_reasoning: bool,
-    ) {
-        let Some(worker_configs) = &self.worker_configs else {
-            return;
-        };
-        if !bare_json_installed || params.stop_conditions.stop_exempt_until.is_none() {
-            return;
-        }
-        // Look up only the selected worker's entry. Unknown entries
-        // fall back to the static config, matching the previous static gate.
-        let worker_config = worker_configs.per_worker.as_ref().and_then(|watch| {
-            let id = params.tracker.as_ref()?.decode_worker_id()?;
-            watch.borrow().get(&id).cloned()
-        });
-        let config = worker_config.as_ref().unwrap_or(&worker_configs.fallback);
-        if crate::OpenAIPreprocessor::json_grammar_is_immediate(config, require_reasoning) {
-            params.stop_conditions.stop_exempt_until = None;
-        }
-    }
+/// Whether a bare-JSON grammar suppresses channel markers for this attempt. Resolved
+/// against the selected decode worker. The tracker's dispatch-time recording first,
+/// then the first chunk's forwarded `routing_data` on split-topology paths, where the
+/// worker ID is not recorded until the router's first data chunk, and falling back
+/// to the static card config when no worker entry is known.
+fn exemption_suppressed_by_grammar(
+    worker_configs: Option<&RuntimeConfigWatch>,
+    fallback_config: &dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig,
+    worker_ids: [Option<u64>; 2],
+    require_reasoning: bool,
+) -> bool {
+    let worker_config = worker_ids
+        .into_iter()
+        .flatten()
+        .find_map(|id| worker_configs.and_then(|watch| watch.borrow().get(&id).cloned()));
+    let config = worker_config.as_ref().unwrap_or(fallback_config);
+    crate::OpenAIPreprocessor::json_grammar_is_immediate(config, require_reasoning)
+}
 
+impl Backend {
     pub fn from_mdc(mdc: &ModelDeploymentCard) -> Arc<Self> {
         match mdc.tokenizer() {
             Ok(tokenizer) => Self::from_tokenizer(tokenizer),
@@ -314,6 +358,17 @@ impl Backend {
             pending_flush: Vec::new(),
             stream_ended: false,
             migration_possible: params.migration_possible,
+            marker_suppression: self
+                .worker_configs
+                .as_ref()
+                .map(|configs| MarkerSuppression {
+                    fallback_config: configs.fallback.clone(),
+                    worker_configs: configs.per_worker.clone(),
+                    tracker: params.tracker.clone(),
+                    bare_json_installed: params.bare_json_installed,
+                    require_reasoning: params.require_reasoning,
+                    resolved: false,
+                }),
         })
     }
 }
@@ -334,19 +389,8 @@ impl
     ) -> Result<ManyOut<Annotated<BackendOutput>>> {
         let mut decoder_params = DecoderParams::from_request(&request);
         decoder_params.nvtx_key = dynamo_runtime::nvtx::request_key(request.id());
-        let bare_json_installed = request
-            .sampling_options
-            .guided_decoding
-            .as_ref()
-            .is_some_and(|gd| gd.json.is_some() && gd.structural_tag.is_none());
-        let require_reasoning = request.require_reasoning;
 
         let next_stream = next.generate(request).await?;
-        self.resolve_stop_exemption_for_worker(
-            &mut decoder_params,
-            bare_json_installed,
-            require_reasoning,
-        );
 
         let context = next_stream.context();
         let state = self.decoder(next_stream, decoder_params)?;
@@ -435,6 +479,18 @@ where
                         self.finished_choices.extend(self.decoders.keys().copied());
                     }
                     return Poll::Ready(Some(output));
+                }
+
+                if let Some(marker_suppression) = &mut self.marker_suppression
+                    && let Some(data) = output.data.as_ref()
+                    && marker_suppression.check(data)
+                {
+                    for decoder in self.decoders.values_mut() {
+                        if decoder.stop_exempt_until.is_some() {
+                            decoder.stop_exempt_until = None;
+                            decoder.in_reasoning = false;
+                        }
+                    }
                 }
 
                 // Top-logprob text is independent of the selected token text. An engine may
@@ -996,65 +1052,64 @@ pub struct SeqResult {
 }
 
 /// How a channel header matches in the decoded tail.
-enum HeaderMatch {
-    /// Header complete: `word_end` is just past the channel word, `end` is just past
-    /// the full header (`<|sep|>` included when present).
-    Complete { word_end: usize, end: usize },
-    /// Channel word matched but `<|sep|>` has not disambiguated the header yet
-    /// (`rest` is empty or a proper prefix of `<|sep|>`): `word_end` is just past the
-    /// word; following bytes stay undecided until a later fragment resolves it.
-    Ambiguous { word_end: usize },
-}
-
 /// Marker separating a channel header from its content.
 const CHANNEL_SEP: &str = "<|sep|>";
 
-/// Byte length of the rolling detection window (`Decoder::reasoning_tail`). Must
-/// exceed the longest channel header (control token + internal whitespace + channel
-/// word + `<|sep|>`) so a split marker always fits whole.
+/// Whitespace tolerated inside a channel header (between the control token and the
+/// channel word, and between the word and `<|sep|>`). The bound keeps the longest
+/// header provably inside the detection window.
+const MAX_CHANNEL_HEADER_WHITESPACE: usize = 16;
+
+/// Longest channel header: control token + whitespace + longest channel word +
+/// whitespace + `<|sep|>`. Must stay below `TAIL_WINDOW_BYTES` (asserted in tests).
+const MAX_CHANNEL_HEADER_BYTES: usize = "<|close|>".len()
+    + MAX_CHANNEL_HEADER_WHITESPACE
+    + "response".len()
+    + MAX_CHANNEL_HEADER_WHITESPACE
+    + CHANNEL_SEP.len();
+
+/// Byte length of the rolling detection window (`Decoder::reasoning_tail`).
 const TAIL_WINDOW_BYTES: usize = 64;
 
-/// Offset in `s` just past any whitespace starting at `from` (`from` on a char
-/// boundary; the result is too).
-fn skip_leading_ws(s: &str, from: usize) -> usize {
-    s.len() - s[from..].trim_start().len()
+const _: () = assert!(
+    MAX_CHANNEL_HEADER_BYTES < TAIL_WINDOW_BYTES,
+    "detection window must hold the longest channel header"
+);
+
+/// Offset in `s` just past whitespace starting at `from`, skipping at most `max`
+/// bytes (`from` on a char boundary; the result is too).
+fn skip_ws_bounded(s: &str, from: usize, max: usize) -> usize {
+    let mut end = from;
+    for c in s[from..].chars() {
+        if !c.is_whitespace() || end - from + c.len_utf8() > max {
+            break;
+        }
+        end += c.len_utf8();
+    }
+    end
 }
 
-/// Scan for a channel header, mirroring the parser's `kimi_channel_marker_position`.
-/// A header is `control` + whitespace + `channel` word + optional-whitespace +
-/// `<|sep|>`, with one rule per header kind:
-/// - `<|open|>response` (`require_sep = true`): `<|sep|>` is mandatory; without it the
-///   match is `Ambiguous` while the tail ends where `<|sep|>` could still complete.
-/// - `<|close|>think` (`require_sep = false`): `<|sep|>` is optional — text right
-///   after the word ends the header there; only a pending `<|sep|>` is `Ambiguous`.
-///
-/// `<|sep|>` is part of the header and never answer text, so it never enters the stop
-/// filter. Returns the first matching control occurrence, if any.
-fn match_channel_header(tail: &str, header: &str, require_sep: bool) -> Option<HeaderMatch> {
+/// Scan for a channel header: `control` + bounded whitespace + channel word + bounded
+/// whitespace + `<|sep|>`. Mirrors the parser's `kimi_channel_marker_position` with
+/// one deliberate deviation: both header kinds require `<|sep|>` (the parser treats
+/// it as optional on `<|close|>` defensively; the K3 encoder always emits it, and
+/// supporting its absence needs state this hot path deliberately avoids).
+/// Returns the offset just past the full header (`<|sep|>` included).
+fn match_channel_header(tail: &str, header: &str) -> Option<usize> {
     let split = header.find('>').map(|index| index + 1)?;
     let (control, channel) = header.split_at(split);
     let mut offset = 0;
     while let Some(found) = tail[offset..].find(control) {
         let after_control = offset + found + control.len();
-        let word_start = skip_leading_ws(tail, after_control);
+        let word_start = skip_ws_bounded(tail, after_control, MAX_CHANNEL_HEADER_WHITESPACE);
         if tail[word_start..].starts_with(channel) {
-            let word_end = word_start + channel.len();
-            let sep_start = skip_leading_ws(tail, word_end);
-            let rest = &tail[sep_start..];
-            if rest.starts_with(CHANNEL_SEP) {
-                return Some(HeaderMatch::Complete {
-                    word_end,
-                    end: sep_start + CHANNEL_SEP.len(),
-                });
-            }
-            if CHANNEL_SEP.starts_with(rest) {
-                return Some(HeaderMatch::Ambiguous { word_end });
-            }
-            if !require_sep {
-                return Some(HeaderMatch::Complete {
-                    word_end,
-                    end: word_end,
-                });
+            let sep_start = skip_ws_bounded(
+                tail,
+                word_start + channel.len(),
+                MAX_CHANNEL_HEADER_WHITESPACE,
+            );
+            if tail[sep_start..].starts_with(CHANNEL_SEP) {
+                return Some(sep_start + CHANNEL_SEP.len());
             }
         }
         offset = after_control;
@@ -1062,26 +1117,12 @@ fn match_channel_header(tail: &str, header: &str, require_sep: bool) -> Option<H
     None
 }
 
-fn match_headers<'a>(tail: &'a str, closer: &str) -> impl Iterator<Item = HeaderMatch> + 'a {
-    let closer_match = if closer.is_empty() {
-        None
-    } else {
-        match_channel_header(tail, closer, false)
-    };
-    let opener_match = match_channel_header(tail, "<|open|>response", true);
-    closer_match.into_iter().chain(opener_match)
-}
-
-/// Result of advancing the exemption phase on one decoded fragment.
-enum ReasoningExit {
-    /// No channel header: release the fragment verbatim.
-    Active,
-    /// A channel word matched but `<|sep|>` may still arrive: `released_now` was
-    /// released; bytes after the word are held in `reasoning_tail` until resolution.
-    Undecided { released_now: String },
-    /// The exemption ended: `header` is released verbatim; `answer` goes through the
-    /// stop filter (undecided bytes join `answer` when `<|sep|>` turns out absent).
-    Ended { header: String, answer: String },
+fn match_headers<'a>(tail: &'a str, closer: &'a str) -> impl Iterator<Item = usize> + 'a {
+    (!closer.is_empty())
+        .then(|| match_channel_header(tail, closer))
+        .flatten()
+        .into_iter()
+        .chain(match_channel_header(tail, "<|open|>response"))
 }
 
 impl Decoder {
@@ -1384,72 +1425,38 @@ impl Decoder {
     }
 
     /// Advances the exemption phase from decoded channel markers, evaluating no stops.
-    fn track_reasoning_exit(&mut self, decoded_text: &Option<String>) -> ReasoningExit {
+    /// Returns `None` while still exempt; otherwise returns `(header, answer)` where
+    /// `header` is this fragment's share of the channel header (release verbatim for
+    /// the parser) and `answer` is the remaining answer text to pass through the stop
+    /// filter. A fragment with no decoded text (`None`) leaves the phase untouched.
+    fn track_reasoning_exit(&mut self, decoded_text: &Option<String>) -> Option<(String, String)> {
         if !self.in_reasoning || self.stop_exempt_until.is_none() {
-            return ReasoningExit::Active;
+            return None;
         }
-        let closer = self.stop_exempt_until.as_deref().unwrap_or("");
-        let Some(token_text) = decoded_text.as_ref() else {
-            // Stream end with a pending separator: release the held bytes verbatim.
-            let word_end = match_headers(&self.reasoning_tail, closer)
-                .filter_map(|m| match m {
-                    HeaderMatch::Ambiguous { word_end } => Some(word_end),
-                    HeaderMatch::Complete { .. } => None,
-                })
-                .min();
-            if let Some(word_end) = word_end {
-                let held = self
-                    .reasoning_tail
-                    .get(word_end..)
-                    .unwrap_or("")
-                    .to_string();
-                self.reasoning_tail.clear();
-                return ReasoningExit::Undecided { released_now: held };
-            }
-            return ReasoningExit::Active;
-        };
+        let token_text = decoded_text.as_ref()?;
         let fragment_start = self.reasoning_tail.len();
         self.reasoning_tail.push_str(token_text);
-        let mut complete: Option<(usize, usize)> = None;
-        let mut ambiguous: Option<usize> = None;
-        for matched in match_headers(&self.reasoning_tail, closer) {
-            match matched {
-                HeaderMatch::Complete { word_end, end } => {
-                    if complete.is_none_or(|(_, best_end)| end < best_end) {
-                        complete = Some((word_end, end));
-                    }
-                }
-                HeaderMatch::Ambiguous { word_end } => {
-                    ambiguous = Some(ambiguous.map_or(word_end, |best| best.min(word_end)));
-                }
-            }
-        }
-        if let Some((word_end, end)) = complete {
-            let start = word_end.min(fragment_start);
+        let closer = self.stop_exempt_until.as_deref().unwrap_or("");
+        let header_end = match_headers(&self.reasoning_tail, closer).min();
+        if let Some(end) = header_end {
+            // Everything before this fragment was already released verbatim, so the
+            // header share is at most this fragment's bytes (a marker split across
+            // fragments re-releases nothing).
             let header = self
                 .reasoning_tail
-                .get(start..end)
+                .get(fragment_start..end)
                 .unwrap_or("")
                 .to_string();
             let answer = self.reasoning_tail.get(end..).unwrap_or("").to_string();
             self.in_reasoning = false;
             self.reasoning_tail.clear();
-            return ReasoningExit::Ended { header, answer };
-        }
-        if let Some(word_end) = ambiguous {
-            let released_now = self
-                .reasoning_tail
-                .get(fragment_start..word_end.max(fragment_start))
-                .unwrap_or("")
-                .to_string();
-            Self::maybe_drain_to_max_bytes(&mut self.reasoning_tail, TAIL_WINDOW_BYTES);
-            return ReasoningExit::Undecided { released_now };
+            return Some((header, answer));
         }
         // Decoded text arrives in chunks and a marker may be split across them;
         // keep the detection window so the whole marker sits in the tail once its
         // final piece arrives.
         Self::maybe_drain_to_max_bytes(&mut self.reasoning_tail, TAIL_WINDOW_BYTES);
-        ReasoningExit::Active
+        None
     }
 
     fn process_decoded_text(&mut self, decoded_text: Option<String>) -> Result<StepResult> {
@@ -1459,11 +1466,8 @@ impl Decoder {
         // or the `<|open|>response` content opener (no-think fallback) appears.
         if self.in_reasoning && self.stop_exempt_until.is_some() {
             match self.track_reasoning_exit(&decoded_text) {
-                ReasoningExit::Active => return Ok(StepResult::ok(decoded_text)),
-                ReasoningExit::Undecided { released_now } => {
-                    return Ok(StepResult::ok(Some(released_now)));
-                }
-                ReasoningExit::Ended { header, answer } => {
+                None => return Ok(StepResult::ok(decoded_text)),
+                Some((header, answer)) => {
                     let mut result = self.filter_answer_text(Some(answer))?;
                     if !header.is_empty() {
                         result.released_text = Some(match result.released_text.take() {
@@ -1553,25 +1557,6 @@ impl Decoder {
         } else {
             self.process_decoded_text(tail)?
         };
-        // The early min_tokens path above never ran process_decoded_text, so a pending
-        // <|sep|> never got its withheld bytes released: flush them here. (When the
-        // tail already went through track_reasoning_exit, the tail is empty and this
-        // is a no-op.)
-        if self.in_reasoning && !self.reasoning_tail.is_empty() {
-            let closer = self.stop_exempt_until.as_deref().unwrap_or("");
-            let word_end = match_headers(&self.reasoning_tail, closer)
-                .filter_map(|m| match m {
-                    HeaderMatch::Ambiguous { word_end } => Some(word_end),
-                    HeaderMatch::Complete { .. } => None,
-                })
-                .min();
-            if let Some(word_end) = word_end
-                && let Some(held) = self.reasoning_tail.get(word_end..)
-            {
-                result.released_text.get_or_insert_default().push_str(held);
-            }
-            self.reasoning_tail.clear();
-        }
         if result.stop_trigger.is_none()
             && let Some(jailed) = self.flush_jailed()
         {
@@ -1878,7 +1863,7 @@ mod tests {
                     1 => "<|open|>think<|sep|>",
                     2 => "still reasoning about ",
                     3 => "</block>",
-                    4 => "<|close|>think",
+                    4 => "<|close|>think<|sep|>",
                     5 => "<|open|>response<|sep|>",
                     6 => "the answer ",
                     7 => "<|close|>th",
@@ -2987,6 +2972,8 @@ mod tests {
         let tokenizer = Tokenizer::from(Arc::new(CandidateDecoder) as Arc<dyn traits::Tokenizer>);
         let params = DecoderParams {
             prompt_token_ids: Arc::new(vec![]),
+            bare_json_installed: false,
+            require_reasoning: true,
             stop_conditions: stops,
             skip_special_tokens: false,
             include_stop_str_in_output: false,
@@ -2999,6 +2986,114 @@ mod tests {
             nvtx_key: None,
         };
         Decoder::new_with_checkpoint(tokenizer, &params).expect("checkpoint restores")
+    }
+
+    struct OneShotWorkerIdEngine;
+
+    #[async_trait]
+    impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutput>>, Error>
+        for OneShotWorkerIdEngine
+    {
+        async fn generate(
+            &self,
+            request: SingleIn<PreprocessedRequest>,
+        ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+            let chunks = vec![
+                Annotated::from_data(LLMEngineOutput {
+                    token_ids: vec![1],
+                    index: Some(0),
+                    ..Default::default()
+                }),
+                Annotated::from_data(LLMEngineOutput {
+                    token_ids: vec![2],
+                    index: Some(0),
+                    routing_data: Some(Box::new(
+                        dynamo_frontend_protocols::worker::timing::RoutingData {
+                            worker_id: Some(
+                                dynamo_frontend_protocols::worker::timing::WorkerIdInfo {
+                                    decode_worker_id: Some(2),
+                                    prefill_worker_id: None,
+                                    prefill_dp_rank: None,
+                                    decode_dp_rank: None,
+                                },
+                            ),
+                            ..Default::default()
+                        },
+                    )),
+                    ..Default::default()
+                }),
+            ];
+            Ok(ResponseStream::new(
+                Box::pin(futures::stream::iter(chunks)),
+                request.context(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_marker_suppression_resolves_once_on_first_chunk() {
+        use dynamo_model_card::local_model::runtime_config::{
+            ModelRuntimeConfig, TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
+        };
+
+        let mut immediate_cfg = ModelRuntimeConfig::default();
+        immediate_cfg
+            .set_engine_specific(
+                TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
+                false,
+            )
+            .unwrap();
+        let mut gated_cfg = ModelRuntimeConfig::default();
+        gated_cfg
+            .set_engine_specific(
+                TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
+                true,
+            )
+            .unwrap();
+        let configs = HashMap::from([(2u64, gated_cfg)]);
+        let (_tx, watch) = tokio::sync::watch::channel(configs);
+
+        let tokenizer: Arc<dyn traits::Tokenizer> = Arc::new(JailingTokenizer);
+        let backend = Backend::from_tokenizer_with_worker_configs(
+            Tokenizer::from(tokenizer),
+            immediate_cfg,
+            Some(watch),
+        );
+        let request = PreprocessedRequest::builder()
+            .model("test-model".to_string())
+            .token_ids(vec![])
+            .stop_conditions(StopConditions {
+                stop: Some(vec!["STOP".to_string()]),
+                stop_exempt_until: Some("<|close|>think".to_string()),
+                ..Default::default()
+            })
+            .sampling_options(SamplingOptions {
+                guided_decoding: Some(dynamo_frontend_protocols::worker::GuidedDecodingOptions {
+                    json: Some(serde_json::json!({})),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .output_options(OutputOptions::default())
+            .require_reasoning(true)
+            .build()
+            .expect("valid preprocessed request");
+        let engine: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>> =
+            Arc::new(OneShotWorkerIdEngine);
+
+        let stream = Operator::generate(backend.as_ref(), SingleIn::new(request), engine)
+            .await
+            .expect("backend generation succeeds");
+        let outputs: Vec<_> = stream.collect().await;
+
+        assert!(
+            outputs.iter().any(|o| {
+                o.data
+                    .as_ref()
+                    .is_some_and(|d| d.finish_reason == Some(FinishReason::Stop))
+            }),
+            "the static-card decision on the first chunk must stand even though a later chunk names a gated worker: {outputs:?}"
+        );
     }
 
     #[test]
@@ -3025,7 +3120,9 @@ mod tests {
             .unwrap();
         let mut retry = migrate(&attempt, stops);
         // The closer split across the boundary completes from the restored tail.
-        let step = retry.process_decoded_text(Some("ink".to_string())).unwrap();
+        let step = retry
+            .process_decoded_text(Some("ink<|sep|>".to_string()))
+            .unwrap();
         assert!(step.stop_trigger.is_none());
         // The exemption then ends: stop strings in the answer channel match as usual.
         let step = retry
@@ -3091,56 +3188,46 @@ mod tests {
             )
             .unwrap();
 
-        // Representative card advertises immediate JSON; worker 1 is immediate, worker 2 is gated.
+        // Representative card advertises immediate JSON; worker 1 is immediate,
+        // worker 2 is gated.
         let configs = HashMap::from([(1u64, immediate_cfg.clone()), (2u64, gated_cfg.clone())]);
         let (_tx, watch) = tokio::sync::watch::channel(configs);
-        let tokenizer: Arc<dyn traits::Tokenizer> = Arc::new(CandidateDecoder);
-        let backend = Backend::from_tokenizer_with_worker_configs(
-            Tokenizer::from(tokenizer),
-            immediate_cfg,
-            Some(watch),
-        );
 
-        for (label, selected_worker, bare_json_installed, expect_exempt) in [
+        for (label, tracker_id, routing_id, expect_exempt) in [
             (
-                "selected worker is gated, card is immediate",
+                "tracker worker is gated, card is immediate",
                 Some(2u64),
-                true,
+                None,
                 true,
             ),
-            ("selected worker is immediate", Some(1u64), true, false),
+            ("tracker worker is immediate", Some(1u64), None, false),
             (
-                "unknown worker falls back to card",
+                "unknown tracker worker falls back to card",
                 Some(99u64),
-                true,
+                None,
                 false,
             ),
-            ("no bare JSON installed", Some(1u64), false, true),
+            (
+                "split topology: routing_data worker is gated",
+                None,
+                Some(2u64),
+                true,
+            ),
+            (
+                "split topology: routing_data worker is immediate",
+                None,
+                Some(1u64),
+                false,
+            ),
+            ("no worker known anywhere", None, None, false),
         ] {
-            let tracker = Arc::new(RequestTracker::new());
-            if let Some(id) = selected_worker {
-                tracker.record_worker(id, None, "decode");
-            }
-            let mut params = DecoderParams {
-                prompt_token_ids: Arc::new(vec![]),
-                stop_conditions: StopConditions {
-                    stop: Some(vec!["END".to_string()]),
-                    stop_exempt_until: Some("<|close|>think".to_string()),
-                    ..Default::default()
-                },
-                skip_special_tokens: false,
-                include_stop_str_in_output: false,
-                no_stop_trim: false,
-                retain_model_stop_token_text: false,
-                tracker: Some(tracker),
-                n: 1,
-                jail_seed: None,
-                migration_possible: false,
-                nvtx_key: None,
-            };
-            backend.resolve_stop_exemption_for_worker(&mut params, bare_json_installed, true);
             assert_eq!(
-                params.stop_conditions.stop_exempt_until.is_some(),
+                !exemption_suppressed_by_grammar(
+                    Some(&watch),
+                    &immediate_cfg,
+                    [tracker_id, routing_id],
+                    true,
+                ),
                 expect_exempt,
                 "{label}"
             );
@@ -3233,7 +3320,7 @@ mod tests {
             .process_decoded_text(Some("reasoning done ".to_string()))
             .unwrap();
         let step = decoder
-            .process_decoded_text(Some("<|close|>think answer hi there".to_string()))
+            .process_decoded_text(Some("<|close|>think<|sep|> answer hi there".to_string()))
             .unwrap();
         assert!(matches!(
             step.stop_trigger,
@@ -3241,7 +3328,7 @@ mod tests {
         ));
         assert_eq!(
             step.released_text.as_deref(),
-            Some("<|close|>think answer "),
+            Some("<|close|>think<|sep|> answer "),
             "the earlier reasoning chunk was already released verbatim"
         );
     }
@@ -3303,7 +3390,7 @@ mod tests {
             .unwrap();
         assert!(step.stop_trigger.is_none());
         let step = decoder
-            .process_decoded_text(Some("ink".to_string()))
+            .process_decoded_text(Some("ink <|sep|>".to_string()))
             .unwrap();
         assert!(step.stop_trigger.is_none());
         let step = decoder
@@ -3370,44 +3457,7 @@ mod tests {
     }
 
     #[test]
-    fn test_leading_space_stop_matches_across_closer_boundary() {
-        let tokenizer: Arc<dyn traits::Tokenizer> = Arc::new(CandidateDecoder);
-        let new_decoder = || {
-            Decoder::new(
-                dynamo_tokenizers::DecodeStream::new(tokenizer.clone(), &[], false),
-                StopConditions {
-                    stop: Some(vec![" answer".to_string()]),
-                    stop_exempt_until: Some("<|close|>think".to_string()),
-                    ..Default::default()
-                },
-                false,
-                false,
-                false,
-                None,
-                None,
-            )
-        };
-        let mut decoder = new_decoder();
-        let step = decoder
-            .process_decoded_text(Some("<|close|>think answer x".to_string()))
-            .unwrap();
-        assert!(step.stop_trigger.is_some());
-        assert_eq!(step.released_text.as_deref(), Some("<|close|>think"));
-
-        let mut decoder = new_decoder();
-        let step = decoder
-            .process_decoded_text(Some("<|close|>think ".to_string()))
-            .unwrap();
-        assert!(step.stop_trigger.is_none());
-        let step = decoder
-            .process_decoded_text(Some("answer x".to_string()))
-            .unwrap();
-        assert!(step.stop_trigger.is_some());
-        assert_eq!(step.released_text, None);
-    }
-
-    #[test]
-    fn test_eof_releases_withheld_separator_bytes() {
+    fn test_quoted_closer_example_exits_exemption_early() {
         let tokenizer: Arc<dyn traits::Tokenizer> = Arc::new(CandidateDecoder);
         let mut decoder = Decoder::new(
             dynamo_tokenizers::DecodeStream::new(tokenizer, &[], false),
@@ -3422,18 +3472,92 @@ mod tests {
             None,
             None,
         );
-        let step = decoder
-            .process_decoded_text(Some("reasoning ".to_string()))
+        decoder
+            .process_decoded_text(Some("the format is ".to_string()))
             .unwrap();
-        assert_eq!(step.released_text.as_deref(), Some("reasoning "));
         let step = decoder
-            .process_decoded_text(Some("<|close|>think ".to_string()))
+            .process_decoded_text(Some("\"<|close|>think<|sep|>\"".to_string()))
             .unwrap();
         assert!(step.stop_trigger.is_none());
-        // The trailing space is withheld (pending <|sep|>).
-        assert_eq!(step.released_text.as_deref(), Some("<|close|>think"));
-        let step = decoder.finish().unwrap();
-        assert_eq!(step.released_text.as_deref(), Some(" "));
+        let step = decoder
+            .process_decoded_text(Some(" and then </block> appears".to_string()))
+            .unwrap();
+        assert!(
+            step.stop_trigger.is_some(),
+            "stop fires in reasoning after a quoted closer example (known parser divergence)"
+        );
+    }
+
+    #[test]
+    fn test_none_decoded_text_leaves_pending_header_untouched() {
+        let tokenizer: Arc<dyn traits::Tokenizer> = Arc::new(CandidateDecoder);
+        let mut decoder = Decoder::new(
+            dynamo_tokenizers::DecodeStream::new(tokenizer, &[], false),
+            StopConditions {
+                stop: Some(vec!["</block>".to_string()]),
+                stop_exempt_until: Some("<|close|>think".to_string()),
+                ..Default::default()
+            },
+            false,
+            false,
+            false,
+            None,
+            None,
+        );
+        for _ in 0..2 {
+            let step = decoder.process_decoded_text(None).unwrap();
+            assert!(step.stop_trigger.is_none());
+            assert_eq!(step.released_text, None);
+        }
+        decoder
+            .process_decoded_text(Some("reasoning ".to_string()))
+            .unwrap();
+        for _ in 0..2 {
+            let step = decoder.process_decoded_text(None).unwrap();
+            assert!(step.stop_trigger.is_none());
+            assert_eq!(step.released_text, None);
+        }
+        let step = decoder
+            .process_decoded_text(Some("<|close|>th".to_string()))
+            .unwrap();
+        assert!(step.stop_trigger.is_none());
+        let step = decoder.process_decoded_text(None).unwrap();
+        assert!(step.stop_trigger.is_none());
+        let step = decoder
+            .process_decoded_text(Some("ink<|sep|>answer </block> tail".to_string()))
+            .unwrap();
+        assert!(matches!(
+            step.stop_trigger,
+            Some(StopTrigger::HiddenStopSequenceDetected(_))
+        ));
+    }
+
+    #[test]
+    fn test_header_whitespace_tolerance_bound() {
+        let tokenizer: Arc<dyn traits::Tokenizer> = Arc::new(CandidateDecoder);
+        let mut decoder = Decoder::new(
+            dynamo_tokenizers::DecodeStream::new(tokenizer, &[], false),
+            StopConditions {
+                stop: Some(vec!["</block>".to_string()]),
+                stop_exempt_until: Some("<|close|>think".to_string()),
+                ..Default::default()
+            },
+            false,
+            false,
+            false,
+            None,
+            None,
+        );
+        let header = format!(
+            "<|close|>{}think{}<|sep|>answer </block>",
+            " ".repeat(MAX_CHANNEL_HEADER_WHITESPACE),
+            " ".repeat(MAX_CHANNEL_HEADER_WHITESPACE)
+        );
+        let step = decoder.process_decoded_text(Some(header)).unwrap();
+        assert!(matches!(
+            step.stop_trigger,
+            Some(StopTrigger::HiddenStopSequenceDetected(_))
+        ));
     }
 
     #[test]
