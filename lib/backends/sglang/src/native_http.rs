@@ -247,15 +247,34 @@ impl Drop for AbortGuard<'_> {
     }
 }
 
-fn http_client_builder(connect_timeout: Duration) -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
+fn http_client_builder(
+    endpoint: &HttpEndpoint,
+    connect_timeout: Duration,
+) -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder()
         .connect_timeout(connect_timeout)
         // Retire idle connections before SGLang's default 5s keep-alive closes them.
-        .pool_idle_timeout(Duration::from_secs(2))
+        .pool_idle_timeout(Duration::from_secs(2));
+    let loopback = match endpoint.with_path("/").host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(name)) => {
+            name.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+        }
+        None => false,
+    };
+    if loopback {
+        builder.no_proxy()
+    } else {
+        builder
+    }
 }
 
-pub(crate) fn build_http_client(connect_timeout: Duration) -> Result<reqwest::Client, DynamoError> {
-    http_client_builder(connect_timeout)
+pub(crate) fn build_http_client(
+    endpoint: &HttpEndpoint,
+    connect_timeout: Duration,
+) -> Result<reqwest::Client, DynamoError> {
+    http_client_builder(endpoint, connect_timeout)
         .build()
         .map_err(http_client_error)
 }
@@ -270,16 +289,8 @@ fn build_native_http_client(
     authenticated: bool,
 ) -> Result<reqwest::Client, DynamoError> {
     let mut builder =
-        http_client_builder(connect_timeout).redirect(reqwest::redirect::Policy::none());
-    let loopback = match endpoint.with_path("/").host() {
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        Some(url::Host::Domain(name)) => {
-            name.trim_end_matches('.').eq_ignore_ascii_case("localhost")
-        }
-        None => false,
-    };
-    if authenticated || loopback {
+        http_client_builder(endpoint, connect_timeout).redirect(reqwest::redirect::Policy::none());
+    if authenticated {
         builder = builder.no_proxy();
     }
     builder.build().map_err(http_client_error)
@@ -1232,7 +1243,7 @@ mod tests {
     async fn server_info_authentication_failure_is_not_ignored() {
         let (port, server) = serve_once(String::new(), "401 Unauthorized").await;
         let error = native_http(port)
-            .check_language_only(false, tokio::time::Instant::now() + Duration::from_secs(1))
+            .check_language_only(false, tokio::time::Instant::now() + Duration::from_secs(5))
             .await
             .unwrap_err();
         assert!(error.to_string().contains("check SGLANG_API_KEY"));

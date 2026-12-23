@@ -415,13 +415,14 @@ impl Encoder {
                 "an encode worker reaches SGLang's encoder over HTTP at --grpc-endpoint host:port",
             ));
         }
+        let http_endpoint = HttpEndpoint::parse(endpoint.as_str(), "--grpc-endpoint")?;
         // The encoder's HTTP server closes idle connections as the Rust server's does.
-        let http = native_http::build_http_client(connect_timeout)?;
+        let http = native_http::build_http_client(&http_endpoint, connect_timeout)?;
         Ok(Self {
             model_path,
             served_model_name,
             advertised: advertised_url(advertised.unwrap_or(endpoint.as_str()))?,
-            endpoint: HttpEndpoint::parse(endpoint.as_str(), "--grpc-endpoint")?,
+            endpoint: http_endpoint,
             http,
             inflight: Inflight::default(),
             finished: Arc::default(),
