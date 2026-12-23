@@ -24,6 +24,26 @@ const SGLANG_SCHEDULER_LABELS: &[&str] = &[
     "pp_rank",
     "moe_ep_rank",
 ];
+/// Queues that SGLang always reports and the mocker does not model. They stay at 0, as on a server
+/// without grammar or disaggregated requests.
+const SGLANG_IDLE_QUEUES: &[(&str, &str)] = &[
+    (
+        "sglang:num_grammar_queue_reqs",
+        "The number of requests in the grammar waiting queue.",
+    ),
+    (
+        "sglang:num_prefill_bootstrap_queue_reqs",
+        "The number of requests in the prefill bootstrap queue.",
+    ),
+    (
+        "sglang:num_prefill_inflight_queue_reqs",
+        "The number of requests in the prefill inflight queue.",
+    ),
+    (
+        "sglang:num_decode_prealloc_queue_reqs",
+        "The number of requests in the decode prealloc queue.",
+    ),
+];
 /// SGLang splits every request family except inter-token latency by `is_streaming`.
 const SGLANG_REQUEST_LABELS: &[&str] = &["model_name", "engine_type", "is_streaming"];
 const SGLANG_ITL_LABELS: &[&str] = &["model_name", "engine_type"];
@@ -86,6 +106,8 @@ struct TrtllmCollectors {
 struct SglangCollectors {
     num_running_reqs: IntGaugeVec,
     num_queue_reqs: IntGaugeVec,
+    /// [`SGLANG_IDLE_QUEUES`]
+    idle_queues: Vec<IntGaugeVec>,
     cache_hit_rate: GaugeVec,
     num_requests_total: IntCounterVec,
     prompt_tokens_total: IntCounterVec,
@@ -393,6 +415,10 @@ impl NativeMockerMetrics {
                             engine_values.push(&dp_rank_label);
                         }
                         let values = label_values(&engine_values, &dynamo_values);
+                        for queue in &collectors.idle_queues {
+                            // Creates the series at 0; nothing sets it.
+                            queue.with_label_values(&values);
+                        }
                         let realtime_tokens = |mode| {
                             let mut engine_values = engine_values.clone();
                             engine_values.push(mode);
@@ -648,7 +674,12 @@ impl SglangCollectors {
         let scheduler_labels = label_names(&scheduler_labels);
         let request_labels = label_names(SGLANG_REQUEST_LABELS);
         let itl_labels = label_names(SGLANG_ITL_LABELS);
+        let idle_queues = SGLANG_IDLE_QUEUES
+            .iter()
+            .map(|&(name, help)| IntGaugeVec::new(Opts::new(name, help), &scheduler_labels))
+            .collect::<prometheus::Result<_>>()?;
         Ok(Self {
+            idle_queues,
             num_running_reqs: IntGaugeVec::new(
                 Opts::new("sglang:num_running_reqs", "The number of running requests."),
                 &scheduler_labels,
@@ -728,6 +759,9 @@ impl SglangCollectors {
     fn register(&self, registry: &MetricsRegistry) -> Result<()> {
         registry.add_metric(Box::new(self.num_running_reqs.clone()))?;
         registry.add_metric(Box::new(self.num_queue_reqs.clone()))?;
+        for queue in &self.idle_queues {
+            registry.add_metric(Box::new(queue.clone()))?;
+        }
         registry.add_metric(Box::new(self.cache_hit_rate.clone()))?;
         registry.add_metric(Box::new(self.num_requests_total.clone()))?;
         registry.add_metric(Box::new(self.prompt_tokens_total.clone()))?;
@@ -1130,10 +1164,15 @@ mod tests {
         for name in [
             "sglang:num_running_reqs",
             "sglang:num_queue_reqs",
+            "sglang:num_grammar_queue_reqs",
+            "sglang:num_prefill_bootstrap_queue_reqs",
+            "sglang:num_prefill_inflight_queue_reqs",
+            "sglang:num_decode_prealloc_queue_reqs",
             "sglang:cache_hit_rate",
         ] {
             let family = gather_family(&registry, name);
             assert_eq!(family.get_metric().len(), 1);
+            assert_eq!(gauge_value(&family.get_metric()[0]), 0.0, "{name}");
             assert_eq!(
                 metric_labels(&family.get_metric()[0]),
                 label_set(&[
@@ -1184,6 +1223,7 @@ mod tests {
 
         metrics.update_scheduler_snapshot(&MockerMetrics::from_parts(0, 0, 10, 0, 0, 0, 0, 8));
         assert_values("sglang:cache_hit_rate", [0.0, 0.25]);
+        assert_values("sglang:num_grammar_queue_reqs", [0.0, 0.0]);
     }
 
     #[test]

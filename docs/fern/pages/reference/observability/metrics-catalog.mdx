@@ -833,6 +833,7 @@ With `--engine-type sglang`, the metrics also carry `model_name` and `engine_typ
 |---|---|---|---|---|
 | `sglang:num_running_reqs` | gauge | `tp_rank`, `pp_rank`, `moe_ep_rank`, `dp_rank` | Running requests. | Experimental |
 | `sglang:num_queue_reqs` | gauge | `tp_rank`, `pp_rank`, `moe_ep_rank`, `dp_rank` | Requests in the waiting queue. | Experimental |
+| `sglang:num_grammar_queue_reqs`, `sglang:num_prefill_bootstrap_queue_reqs`, `sglang:num_prefill_inflight_queue_reqs`, `sglang:num_decode_prealloc_queue_reqs` | gauge | `tp_rank`, `pp_rank`, `moe_ep_rank`, `dp_rank` | Always 0. The mocker does not model SGLang's grammar and disaggregation queues, but SGLang reports them on every server. | Experimental |
 | `sglang:cache_hit_rate` | gauge | `tp_rank`, `pp_rank`, `moe_ep_rank`, `dp_rank` | Prefix cache hit rate. | Experimental |
 | `sglang:num_requests_total` | counter | `is_streaming` | Requests processed. | Experimental |
 | `sglang:prompt_tokens_total` | counter | `is_streaming` | Prompt tokens, cache hits included, counted when the request finishes, also when it is aborted after its first output. | Experimental |
