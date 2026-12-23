@@ -1983,3 +1983,120 @@ class TestGuidedJsonFifthReviewRegressions:
         assert content == " ." * 20
         assert tokens == ["  ", "."] * 20
         assert post.post_stop_token_count() == 3
+
+    def test_structural_spelling_marker_needs_its_special_token(self):
+        # A registered special token spelled "]]" cannot be told
+        # apart from two ordinary closing brackets by spelling:
+        # stripping every occurrence deletes the delimiters of
+        # {"v":[[0]]} and returns invalid guided JSON. Only an
+        # occurrence the special id itself generated is framing;
+        # inside a string even that is data.
+        class _StructuralMarkerTokenizer:
+            _pieces = {
+                1: '{"v":[[0',
+                2: "]",
+                3: "}",
+                4: "]]",  # the special token
+                5: '{"v":"]]',
+                6: '"}',
+                7: '{"v":"',
+            }
+            _special_ids = {4}
+            all_special_tokens = ["]]"]
+            all_special_ids = [4]
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                return "".join(
+                    self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+
+        def run(batches):
+            post = SglangStreamingPostProcessor(
+                tokenizer=_StructuralMarkerTokenizer(),
+                tool_call_parser=None,
+                reasoning_parser=_reasoning_parser(),
+                guided_json_is_content=True,
+            )
+            parts = []
+            for index, batch in enumerate(batches):
+                choice = post.process_output(
+                    {
+                        "token_ids": batch,
+                        "finish_reason": (
+                            "stop" if index == len(batches) - 1 else None
+                        ),
+                    }
+                )
+                if choice:
+                    parts.append(choice["delta"].get("content") or "")
+            return "".join(parts)
+
+        # Ordinary brackets close the nested arrays, however they
+        # are batched; a lone bracket is not held back either.
+        assert run([[1, 2, 2, 3]]) == '{"v":[[0]]}'
+        assert run([[1], [2], [2], [3]]) == '{"v":[[0]]}'
+        assert run([[1, 2], [2, 3]]) == '{"v":[[0]]}'
+        # The special token after the JSON value is framing.
+        assert run([[1, 2, 2, 3, 4]]) == '{"v":[[0]]}'
+        assert run([[1, 2, 2, 3], [4]]) == '{"v":[[0]]}'
+        # Inside a string the special token is data, and ordinary
+        # brackets after it still close the value.
+        assert run([[5, 6]]) == '{"v":"]]" }'.replace(" ", "")
+        assert run([[7, 4, 6]]) == '{"v":"]]" }'.replace(" ", "")
+        assert run([[1, 4, 3]]) == '{"v":[[0}'
+        # Unlisted in all_special_tokens, the special token is
+        # still framing at its own offset and nowhere else.
+        tokenizer = _StructuralMarkerTokenizer()
+        tokenizer.all_special_tokens = []
+        post = SglangStreamingPostProcessor(
+            tokenizer=tokenizer,
+            tool_call_parser=None,
+            reasoning_parser=_reasoning_parser(),
+            guided_json_is_content=True,
+        )
+        assert _stream_content(post, [1, 2, 2, 3, 4], batch_size=5) == '{"v":[[0]]}'
+
+    def test_long_replacement_run_stop_search_is_bounded(self):
+        # Twenty cleanup pairs make the batch one joint span, and
+        # every prefix inside a long genuine replacement run ends
+        # with a replacement character. Distrusting all of them
+        # as possible incomplete tails made each search probe
+        # walk back the full cluster window: about 200
+        # growing-prefix decodes for 400 replacement characters,
+        # even with logprobs disabled. An incomplete tail renders
+        # at most three glyphs, so a longer verbatim run is a
+        # genuine boundary and the search stays logarithmic.
+        def run(run_length):
+            tokenizer = self._cleanup_whole_run_tokenizer()
+            decode = tokenizer.decode
+            calls = 0
+            decoded_ids = 0
+
+            def counting_decode(token_ids, skip_special_tokens=True):
+                nonlocal calls, decoded_ids
+                calls += len(token_ids) > 1
+                decoded_ids += len(token_ids)
+                return decode(token_ids, skip_special_tokens)
+
+            tokenizer.decode = counting_decode
+            post = SglangStreamingPostProcessor(
+                tokenizer=tokenizer,
+                tool_call_parser=None,
+                reasoning_parser=None,
+                stop_strings={"hi"},
+            )
+            token_ids = [1, 2] * 20 + self._byte_ids("\ufffd" * run_length) + [3]
+            choice = post.process_output(
+                {"token_ids": token_ids, "finish_reason": None}
+            )
+            assert choice["delta"].get("content") == (" ." * 20 + "\ufffd" * run_length)
+            assert post.locally_finished
+            assert post.post_stop_token_count() == 0
+            return calls, decoded_ids
+
+        small_calls, _ = run(100)
+        large_calls, large_ids = run(400)
+        assert large_calls <= small_calls + 8, (small_calls, large_calls)
+        assert large_ids <= 30 * 1241, large_ids
