@@ -668,7 +668,12 @@ class ThunderAgentScheduler:
                 return 0
             return 2
 
-        paused_programs.sort(key=lambda p: (group_key(p), p.token_total))
+        paused_programs.sort(
+            key=lambda p: (
+                group_key(p),
+                self._program_tokens(p) + self._cfg.buffer_per_program,
+            )
+        )
 
         resume_ceiling = max(
             0.0, self._cfg.pause_threshold - self._cfg.resume_hysteresis
