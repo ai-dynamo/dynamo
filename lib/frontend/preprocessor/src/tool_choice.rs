@@ -3108,6 +3108,39 @@ mod tests {
             None
         );
         assert!(tag(json!([set_flag(true), list(json!(false))]), json!("auto")).is_some());
+        // Nor does it compile an empty `enum`, or `items: false` with a positive
+        // `minItems`, even in an alternative that no value takes.
+        for impossible in [
+            json!({"type": "string", "enum": []}),
+            json!({"type": "array", "items": false, "minItems": 1}),
+        ] {
+            assert_eq!(
+                tag(
+                    json!([
+                        set_flag(true),
+                        list(json!({"anyOf": [impossible, {"type": "string"}]}))
+                    ]),
+                    json!("auto")
+                ),
+                None
+            );
+        }
+        let empty_list = tool(
+            "search",
+            true,
+            json!({"values": {"type": "array", "items": false, "minItems": 0}}),
+        );
+        assert!(tag(json!([set_flag(true), empty_list]), json!("auto")).is_some());
+        assert!(
+            tag(
+                json!([
+                    set_flag(true),
+                    list(json!({"type": "string", "enum": ["a"]}))
+                ]),
+                json!("auto")
+            )
+            .is_some()
+        );
         // A tool the client opted out of is not enforced, so its schema does
         // not stop the other tools from keeping theirs.
         let opted_out = tool(

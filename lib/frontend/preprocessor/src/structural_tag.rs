@@ -572,9 +572,10 @@ fn build_without_refused_tools(
 
 /// Whether the grammar backend is known to compile `schema` once it is in a
 /// tag: only these keywords, whole-number bounds within 2^53 (XGrammar refuses a
-/// fractional or out-of-range bound on an integer), no empty range, and a `false`
-/// schema only as the whole of `additionalProperties` or `items` (XGrammar
-/// refuses one anywhere else). A recovered tag carries schemas that the
+/// fractional or out-of-range bound on an integer), no empty range or `enum`, and
+/// a `false` schema only as the whole of `additionalProperties` or of `items`
+/// with no positive `minItems` (XGrammar refuses one anywhere else, even in an
+/// `anyOf` alternative no value takes). A recovered tag carries schemas that the
 /// request-wide fallback never sent, so anything else keeps that fallback.
 fn schema_known_to_compile(schema: &serde_json::Value) -> bool {
     const MAX_BOUND: f64 = 9_007_199_254_740_991.0;
@@ -605,14 +606,19 @@ fn schema_known_to_compile(schema: &serde_json::Value) -> bool {
             size("maxItems").map(|n| n as f64),
         )
         && map.iter().all(|(key, value)| match key.as_str() {
-            "description" | "title" | "default" | "examples" | "enum" | "const" | "type"
-            | "required" => true,
+            "description" | "title" | "default" | "examples" | "const" | "type" | "required" => {
+                true
+            }
+            "enum" => value.as_array().is_some_and(|values| !values.is_empty()),
             "properties" => value
                 .as_object()
                 .is_some_and(|properties| properties.values().all(schema_known_to_compile)),
-            "additionalProperties" | "items" => {
-                value.is_boolean() || schema_known_to_compile(value)
-            }
+            "additionalProperties" => value.is_boolean() || schema_known_to_compile(value),
+            "items" => match value.as_bool() {
+                Some(true) => true,
+                Some(false) => size("minItems").unwrap_or(0) == 0,
+                None => schema_known_to_compile(value),
+            },
             "anyOf" => value
                 .as_array()
                 .is_some_and(|schemas| schemas.iter().all(schema_known_to_compile)),
