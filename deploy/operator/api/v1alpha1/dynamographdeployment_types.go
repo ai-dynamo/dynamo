@@ -188,10 +188,11 @@ const (
 
 // DynamoGraphDeploymentStatus defines the observed state of DynamoGraphDeployment.
 type DynamoGraphDeploymentStatus struct {
-	// ObservedGeneration is the most recent generation that the controller
-	// reconciled successfully. If reconciling a newer generation fails, it keeps
-	// its previous value: State is failed and the Ready condition's
-	// observedGeneration records the failed generation.
+	// ObservedGeneration is the most recent generation for which the controller
+	// finished a reconcile pass, even if the workloads came back failed or
+	// pending. It keeps its previous value only when reconciling a newer
+	// generation errors out: then State is failed and the Ready condition's
+	// observedGeneration records that generation.
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 	// State is a high-level textual status of the graph deployment lifecycle.
