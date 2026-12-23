@@ -2190,6 +2190,77 @@ pub mod kserve_test {
         let _ = tokio::join!(grpc_task, http_task);
     }
 
+    #[tokio::test]
+    async fn companion_http_empty_name_readiness_follows_kserve_dispatch() {
+        let (listener, port) = bind_random_port().await;
+        let service = KserveService::builder()
+            .http_metrics_port(port)
+            .with_request_template(Some(RequestTemplate {
+                model: "template-model".into(),
+                temperature: 0.0,
+                max_completion_tokens: 32,
+            }))
+            .build()
+            .unwrap();
+        let manager = service.model_manager();
+        manager
+            .add_completions_model("", "empty-card", Arc::new(SplitEngine {}))
+            .unwrap();
+
+        let cancel = CancellationToken::new();
+        let _shutdown = cancel.clone().drop_guard();
+        let http = service
+            .http_service()
+            .spawn_with_listener(cancel.clone(), listener)
+            .await;
+        wait_for_http_ready(port, 10).await;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .no_proxy()
+            .build()
+            .unwrap();
+        // The wildcard handler strips one leading slash before splitting the readiness suffix.
+        let url = format!("http://127.0.0.1:{port}/v1/models///ready");
+        let probe = || async {
+            let response = client.get(&url).send().await.unwrap();
+            let status = response.status();
+            let body = response.json::<serde_json::Value>().await.unwrap();
+            assert_eq!(body["model"], "");
+            (status, body["ready"].as_bool().unwrap())
+        };
+
+        assert_eq!(
+            probe().await,
+            (reqwest::StatusCode::SERVICE_UNAVAILABLE, false)
+        );
+        manager
+            .add_completions_model("template-model", "template-card", Arc::new(SplitEngine {}))
+            .unwrap();
+        assert_eq!(probe().await, (reqwest::StatusCode::OK, true));
+
+        let (available, watcher) = tokio::sync::watch::channel(Vec::new());
+        let mut card = ModelDeploymentCard::with_name_only("");
+        card.worker_type = Some(WorkerType::Aggregated);
+        let mut tensor_workers =
+            WorkerSet::new("tensor-workers".into(), "tensor-card".into(), card);
+        tensor_workers.set_tensor_engine(Arc::new(TensorEngine {}));
+        tensor_workers.set_instance_watcher(watcher);
+        assert!(manager.add_worker_set("", "tensor-workers", tensor_workers));
+        assert_eq!(
+            probe().await,
+            (reqwest::StatusCode::SERVICE_UNAVAILABLE, false)
+        );
+        available.send(vec![1]).unwrap();
+        assert_eq!(probe().await, (reqwest::StatusCode::OK, true));
+
+        cancel.cancel();
+        timeout(Duration::from_secs(5), http)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
     #[rstest]
     #[case::without_template(false)]
     #[case::with_template(true)]

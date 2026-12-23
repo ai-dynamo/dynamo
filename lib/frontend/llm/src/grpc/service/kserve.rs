@@ -14,7 +14,9 @@ use dynamo_metrics::request::Metrics;
 
 use anyhow::Result;
 use derive_builder::Builder;
-use dynamo_discovery::{CommittedCatalog, Model, ModelManager, WorkerSet};
+use dynamo_discovery::{
+    CommittedCatalog, Model, ModelManager, ModelReadiness, WorkerSet, WorkerSetReadiness,
+};
 use dynamo_frontend_protocols::tensor::NvCreateTensorRequest;
 use dynamo_model_card::request_template::{RequestTemplate, resolve_request_model};
 use dynamo_model_card::tensor_model::TensorModelConfig;
@@ -530,11 +532,62 @@ fn apply_request_template(
     }
 }
 
+struct KserveReadinessTarget<'a> {
+    workers: WorkerSetReadiness<'a>,
+    uses_tensor: bool,
+}
+
+impl<'a> KserveReadinessTarget<'a> {
+    fn named(model: &'a Model) -> Self {
+        let workers = model.worker_set_readiness();
+        let uses_tensor = workers.has_registered_engine(WorkerSet::has_tensor_engine);
+        Self {
+            workers,
+            uses_tensor,
+        }
+    }
+
+    fn engine(&self) -> fn(&WorkerSet) -> bool {
+        if self.uses_tensor {
+            WorkerSet::has_tensor_engine
+        } else {
+            WorkerSet::has_completions_engine
+        }
+    }
+
+    fn is_ready(&self) -> bool {
+        self.workers.is_ready(self.engine())
+    }
+}
+
+fn kserve_readiness_target<'catalog, 'name>(
+    catalog: &'catalog CommittedCatalog,
+    name: &'name str,
+    template: Option<&'name RequestTemplate>,
+) -> Option<(&'name str, KserveReadinessTarget<'catalog>)> {
+    let exact = catalog
+        .get_model_exact(name)
+        .map(KserveReadinessTarget::named);
+    let target = resolve_request_model(name, template);
+    // An empty-name tensor registration takes precedence over the template even
+    // when all of its tensor workers are unavailable.
+    if target == name || exact.as_ref().is_some_and(|route| route.uses_tensor) {
+        return exact.map(|route| (name, route));
+    }
+
+    // Template redirection dispatches directly to completions.
+    let workers = catalog.get_model_exact(target)?.worker_set_readiness();
+    Some((
+        target,
+        KserveReadinessTarget {
+            workers,
+            uses_tensor: false,
+        },
+    ))
+}
+
 pub(crate) fn is_named_kserve_model_ready(model: &Model) -> bool {
-    model.has_ready_worker_set_prefer(
-        WorkerSet::has_tensor_engine,
-        WorkerSet::has_completions_engine,
-    )
+    KserveReadinessTarget::named(model).is_ready()
 }
 
 /// Return the actual model reached by this request name if its dispatch path is ready.
@@ -543,24 +596,24 @@ pub(crate) fn kserve_ready_model_name<'a>(
     name: &'a str,
     template: Option<&'a RequestTemplate>,
 ) -> Option<&'a str> {
-    let model = catalog.get_model_exact(name);
-    if !name.is_empty() {
-        return model
-            .is_some_and(is_named_kserve_model_ready)
-            .then_some(name);
+    let (target, route) = kserve_readiness_target(catalog, name, template)?;
+    route.is_ready().then_some(target)
+}
+
+pub(crate) fn kserve_model_readiness(
+    catalog: &CommittedCatalog,
+    model: &Model,
+    template: Option<&RequestTemplate>,
+) -> ModelReadiness {
+    const REASON: &str = "model KServe inference routes are not ready";
+    let Some((target, route)) = kserve_readiness_target(catalog, model.name(), template) else {
+        return model.readiness(|_| false, REASON);
+    };
+    let mut readiness = route.workers.describe(route.engine(), REASON);
+    if target != model.name() {
+        readiness.model = model.name().to_owned();
     }
-    // A tensor registration for the empty name takes precedence over the template,
-    // even when its tensor workers are unavailable.
-    if let Some(ready) = model
-        .and_then(|model| model.has_ready_worker_set_if_registered(WorkerSet::has_tensor_engine))
-    {
-        return ready.then_some(name);
-    }
-    let target = resolve_request_model(name, template);
-    catalog
-        .get_model_exact(target)
-        .is_some_and(|model| model.has_ready_worker_set(WorkerSet::has_completions_engine))
-        .then_some(target)
+    readiness
 }
 
 pub(crate) fn is_kserve_model_ready(

@@ -13,7 +13,7 @@ mod model;
 pub use model::Model;
 pub use model::{
     ChatEngineSelection, DecisionEngine, GenerateEngineSelection, ModelReadiness,
-    SystemOneExecutionSelection, SystemOneSelectionError,
+    SystemOneExecutionSelection, SystemOneSelectionError, WorkerSetReadiness,
 };
 
 mod model_manager;

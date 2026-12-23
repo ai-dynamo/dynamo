@@ -6242,6 +6242,7 @@ pub(crate) fn model_not_ready_message(model_name: &str) -> String {
 /// for this specific model has a complete set of workers — every worker's
 /// `needs` DNF is satisfied by the worker types currently present in that
 /// namespace.
+/// Uses the same discovery counts as ordinary engine selection.
 ///
 /// Returns `503 Service Unavailable` with a structured body when the model
 /// isn't ready to serve. Models absent from the committed catalog, including
@@ -6256,7 +6257,7 @@ pub(crate) fn check_model_serving_ready(
         // canonical 404. The readiness gate has nothing to say.
         return Ok(());
     };
-    if model.has_ready_workers() {
+    if model.has_request_ready_workers() {
         return Ok(());
     }
     Err(ErrorMessage::service_unavailable_with_body(

@@ -24,7 +24,9 @@ use crate::frontend_input::{
     default_admin_host, default_admin_port, default_rl_port, log_http_response, rl_routes,
     spawn_admin_listener, spawn_rl_listener, system_trace_layer,
 };
-use crate::grpc::service::kserve::{is_kserve_model_ready, is_named_kserve_model_ready};
+use crate::grpc::service::kserve::{
+    is_kserve_model_ready, is_named_kserve_model_ready, kserve_model_readiness,
+};
 use anyhow::Result;
 use derive_builder::Builder;
 use dynamo_discovery::{CommittedCatalog, Model, ModelManager, ModelReadiness, WorkerSet};
@@ -37,7 +39,7 @@ use dynamo_metrics::request::Metrics;
 use dynamo_model_card::endpoint_type::EndpointType;
 use dynamo_model_card::model_type::ModelType;
 use dynamo_model_card::reasoning_field::ReasoningField;
-use dynamo_model_card::request_template::{RequestTemplate, resolve_request_model};
+use dynamo_model_card::request_template::RequestTemplate;
 use dynamo_runtime::DistributedRuntime;
 use dynamo_runtime::config::env_is_truthy;
 use dynamo_runtime::config::environment_names::llm as env_llm;
@@ -850,26 +852,10 @@ impl State {
         model: &Model,
     ) -> ModelReadiness {
         const HTTP_REASON: &str = "model HTTP inference routes are not ready";
-        const KSERVE_REASON: &str = "model KServe inference routes are not ready";
         let mut readiness = match &self.model_readiness_policy {
-            ModelReadinessPolicy::Kserve(template)
-                if model.name().is_empty() && !model.has_tensor_engine() =>
-            {
-                let target = resolve_request_model("", template.as_ref());
-                if let Some(target) = catalog.get_model_exact(target) {
-                    let mut readiness =
-                        target.readiness(WorkerSet::has_completions_engine, KSERVE_REASON);
-                    readiness.model = model.name().to_owned();
-                    readiness
-                } else {
-                    model.readiness(|_| false, KSERVE_REASON)
-                }
+            ModelReadinessPolicy::Kserve(template) => {
+                kserve_model_readiness(catalog, model, template.as_ref())
             }
-            ModelReadinessPolicy::Kserve(_) => model.readiness_prefer(
-                WorkerSet::has_tensor_engine,
-                WorkerSet::has_completions_engine,
-                KSERVE_REASON,
-            ),
             ModelReadinessPolicy::Http => {
                 let has_engine = Cell::new(false);
                 let mut readiness = model.readiness(
