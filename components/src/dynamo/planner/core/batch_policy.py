@@ -456,10 +456,18 @@ def plan_batch_schedule(
 def _replicas_for_demand(
     online_rps: float, batch_rps: float, rps_per_replica: float
 ) -> int:
-    replicas = math.ceil((online_rps + batch_rps) / rps_per_replica)
-    # Division can round just above an integer. Check the smaller fleet
-    # against the same headroom calculation used to plan batch capacity.
-    if replicas > 0 and (replicas - 1) * rps_per_replica - online_rps >= batch_rps:
+    total_rps = online_rps + batch_rps
+    replicas = math.ceil(total_rps / rps_per_replica)
+    if replicas <= 1:
+        return replicas
+
+    # Subtracting online traffic can round headroom below an exact fit.
+    # Compare totals, but never discard a batch when online traffic alone
+    # consumes the smaller fleet's entire capacity.
+    capacity = (replicas - 1) * rps_per_replica
+    if batch_rps > 0 and capacity <= online_rps:
+        return replicas
+    if math.isclose(total_rps, capacity, rel_tol=1e-15):
         return replicas - 1
     return replicas
 

@@ -241,31 +241,38 @@ def test_deadline_required_rps_scales_the_absolute_replica_floor():
 
 
 @pytest.mark.parametrize(
-    "ready, remaining_requests, batch_cap, required_floor, expected_floor",
+    "ready, per_replica, online, remaining, batch_cap, required_floor, expected_floor",
     [
-        (3, 108, None, 3, 3),
-        (3, 109, None, 4, 4),
-        (3, 109, 10.8, 4, 3),
-        (4, 109, 10.8, 4, 3),
+        (3, 5.4, 5.4, 108, None, 3, 3),
+        (3, 5.4, 5.4, 109, None, 4, 4),
+        (3, 5.4, 5.4, 109, 10.8, 4, 3),
+        (4, 5.4, 5.4, 109, 10.8, 4, 3),
+        (3, 2.3, 1.0, 59, None, 3, 3),
+        (3, 2.3, 1.0, 60, None, 4, 4),
+        (3, 2.3, 1.0, 60, 5.9, 4, 3),
+        (3, 2.3, 1.0000000001, 59, None, 4, 4),
+        (1, 1.0, 1.0, 1, 5e-16, 2, 2),
     ],
 )
 def test_deadline_floors_at_batch_capacity(
-    ready, remaining_requests, batch_cap, required_floor, expected_floor
+    ready, per_replica, online, remaining, batch_cap, required_floor, expected_floor
 ):
     plan = _plan(
         _tick_input(
             ready_replicas=ready,
             expected_replicas=ready,
-            online_offered_rps=5.4,
+            online_offered_rps=online,
             jobs=[
                 _job(
                     "job-a",
-                    remaining_requests=remaining_requests,
+                    remaining_requests=remaining,
                     deadline_offset_s=10.0,
                 )
             ],
         ),
-        _config(safe_rps_per_ready_replica=5.4, max_batch_admission_rps=batch_cap),
+        _config(
+            safe_rps_per_ready_replica=per_replica, max_batch_admission_rps=batch_cap
+        ),
     )
 
     assert plan.diagnostics.required_replica_floor == required_floor
