@@ -556,6 +556,14 @@ Recorded only with `--shared-cache-type hicache`. These carry a `router_id` labe
 | `dynamo_component_router_shared_cache_hit_rate` | histogram | — | Fraction of request blocks found in the shared KV cache. | |
 | `dynamo_component_router_shared_cache_beyond_blocks` | histogram | — | Shared-cache blocks the selected worker can load past its local (device, host, and disk) prefix: the unbroken run, or zero below the engine's minimum load. | |
 | `dynamo_router_shared_cache_errors_total` | counter | — | Failed shared-cache queries and subscriber errors. Frontend only; carries only `router_id`, like the [routing overhead](#per-request-routing-overhead) metrics. | |
+| `dynamo_router_shared_cache_connected` | gauge | — | Active Mooncake subscriptions that completed the ZMTP handshake. | Experimental |
+| `dynamo_router_shared_cache_reconnects_total` | counter | — | Successful handshakes after the first for each subscriber, including endpoint changes. | Experimental |
+| `dynamo_router_shared_cache_events_received_total` | counter | — | Decoded Mooncake events before filtering. Malformed frames count as shared-cache errors. | Experimental |
+| `dynamo_router_shared_cache_events_filtered_total` | counter | `reason` | Events ignored for one reason each, either `duplicate` (repeated batch sequence), `wrong_tenant`, `missing_key`, or `unknown_type`. | Experimental |
+| `dynamo_router_shared_cache_index_entries` | gauge | — | Total object keys, linker page keys, and group records counted against the active indexes' capacity limits. One logical page can occupy several entries. | Experimental |
+| `dynamo_router_shared_cache_last_event_timestamp_seconds` | gauge | — | Unix time in seconds when the frontend last decoded a nonempty event batch, or 0 before the first event. | Experimental |
+
+A connected publisher can remain idle indefinitely. Check the connection count before interpreting a stale event timestamp. On disconnect, the subscriber discards its routing hints and resets its sequence cursor. It rebuilds the index from new events after reconnecting. ZeroMQ PUB/SUB does not replay missed events.
 
 ### Active Sequence Synchronization
 

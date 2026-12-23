@@ -11,6 +11,9 @@
 //!    SGLang uses for the configured TP/PP/MLA layout.
 //! 4. Tracks those object keys from the Mooncake master's KV event stream.
 
+mod metrics;
+pub use metrics::register_shared_cache_metrics;
+
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -443,13 +446,18 @@ impl HicacheSharedKvCache {
         layout: MooncakeKeyLayout,
         sequence: u64,
         events: Vec<MooncakeObjectEvent>,
-    ) {
+    ) -> metrics::BatchStats {
+        let mut stats = metrics::BatchStats {
+            received: events.len(),
+            ..Default::default()
+        };
         // SGLang's ZmqEventPublisher increments this sequence once per published batch, so a
         // non-consecutive value means one or more whole batches were missed.
         let has_previous = self.has_sequence.swap(true, Ordering::AcqRel);
         let previous = self.last_sequence.swap(sequence, Ordering::AcqRel);
         if has_previous && sequence == previous {
-            return;
+            stats.duplicate = stats.received;
+            return stats;
         }
         if has_previous && sequence != previous.wrapping_add(1) {
             self.clear_entries();
@@ -465,6 +473,7 @@ impl HicacheSharedKvCache {
         for event in events {
             // Legacy publishers omit the tenant for default-tenant objects.
             if tenant_or_default(&event.tenant_id) != tenant.as_ref() {
+                stats.wrong_tenant += 1;
                 continue;
             }
             if event.event_type == "cleared" {
@@ -473,7 +482,12 @@ impl HicacheSharedKvCache {
                 self.clear_entries();
                 continue;
             }
+            if !matches!(event.event_type.as_str(), "stored" | "removed") {
+                stats.unknown_type += 1;
+                continue;
+            }
             let Some(object_key) = event.object_key else {
+                stats.missing_key += 1;
                 continue;
             };
             let page = mooncake_page(&object_key);
@@ -560,7 +574,8 @@ impl HicacheSharedKvCache {
             );
         }
 
-        self.clear_if_index_too_large(MAX_MOONCAKE_INDEX_ENTRIES);
+        stats.entries = Some(self.clear_if_index_too_large(MAX_MOONCAKE_INDEX_ENTRIES));
+        stats
     }
 
     /// Drops every object the cache knows about, including the session frontiers it
@@ -580,13 +595,14 @@ impl HicacheSharedKvCache {
         self.has_sequence.store(false, Ordering::Release);
     }
 
-    fn clear_if_index_too_large(&self, max_entries: usize) {
+    fn clear_if_index_too_large(&self, max_entries: usize) -> usize {
         let present_entries = self
             .present_keys
             .len()
             .saturating_add(self.present_pages.len());
         let group_states = self.group_states.len();
-        if present_entries.saturating_add(group_states) > max_entries {
+        let entries = present_entries.saturating_add(group_states);
+        if entries > max_entries {
             self.clear();
             tracing::warn!(
                 present_entries,
@@ -594,7 +610,9 @@ impl HicacheSharedKvCache {
                 max_entries,
                 "Mooncake KV event index exceeded its size limit; cleared shared-cache state"
             );
+            return 0;
         }
+        entries
     }
 
     fn record_subscriber_error(&self) {
@@ -604,6 +622,7 @@ impl HicacheSharedKvCache {
     }
 
     async fn run_subscriber(mut self, cancellation_token: CancellationToken) {
+        let mut subscription = metrics::Subscription::default();
         loop {
             let (config, endpoint) = loop {
                 if let Some(resolved) = self.resolve_mooncake_config_and_endpoint() {
@@ -636,14 +655,13 @@ impl HicacheSharedKvCache {
                 }
             };
             // No business-event deadline: a healthy store can be idle indefinitely.
-            let mut connected = false;
             let handshake = tokio::time::sleep(MOONCAKE_HANDSHAKE_DEADLINE);
             tokio::pin!(handshake);
             loop {
                 tokio::select! {
                     biased;
                     _ = cancellation_token.cancelled() => break,
-                    _ = &mut handshake, if !connected => {
+                    _ = &mut handshake, if !subscription.connected => {
                         self.record_subscriber_error();
                         tracing::warn!(%endpoint, "Mooncake ZMQ handshake timed out");
                         break;
@@ -651,10 +669,10 @@ impl HicacheSharedKvCache {
                     // Discard buffered data from a broken connection before processing more frames.
                     event = monitor.next_event() => match event {
                         Ok(SubConnectionEvent::HandshakeSucceeded) => {
-                            connected = true;
+                            subscription.handshake();
                             tracing::info!(%endpoint, "Connected to Mooncake KV events");
                         }
-                        Ok(SubConnectionEvent::Disconnected) if !connected => continue,
+                        Ok(SubConnectionEvent::Disconnected) if !subscription.connected => continue,
                         Ok(SubConnectionEvent::Disconnected) => {
                             self.record_subscriber_error();
                             tracing::warn!(%endpoint, "Mooncake ZMQ disconnected; rebuilding subscriber");
@@ -674,6 +692,7 @@ impl HicacheSharedKvCache {
                         let Some((config, next_endpoint)) = self.resolve_mooncake_config_and_endpoint() else {
                             break;
                         };
+                        subscription.set_entries(self.present_keys.len() + self.present_pages.len() + self.group_states.len());
                         tenant = config.tenant_id().into();
                         layout = config.key_layout();
                         if next_endpoint != endpoint {
@@ -681,7 +700,7 @@ impl HicacheSharedKvCache {
                             break;
                         }
                     }
-                    message = socket.next(), if connected => {
+                    message = socket.next(), if subscription.connected => {
                         let frames = match message {
                             Some(Ok(frames)) => multipart_message(frames),
                             Some(Err(error)) => {
@@ -697,7 +716,7 @@ impl HicacheSharedKvCache {
                         };
                         match parse_mooncake_event_frames(&frames) {
                             Ok((sequence, events)) => {
-                                self.apply_batch(&tenant, layout, sequence, events)
+                                subscription.observe(self.apply_batch(&tenant, layout, sequence, events));
                             }
                             Err(error) => {
                                 self.record_subscriber_error();
@@ -709,6 +728,7 @@ impl HicacheSharedKvCache {
             }
 
             // PUB/SUB does not replay missed removals. A restarted publisher may reuse a sequence.
+            subscription.disconnect();
             self.clear();
             drop(socket);
             drop(monitor);

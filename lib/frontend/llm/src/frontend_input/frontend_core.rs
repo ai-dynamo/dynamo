@@ -16,6 +16,7 @@ use axum::body::Body;
 use axum::http::Response;
 use dynamo_discovery::ModelManager;
 use dynamo_discovery::lora::register_lora_allocation_metrics;
+use dynamo_discovery::shared_cache::register_shared_cache_metrics;
 use dynamo_http_server::lifecycle::{InflightPermit, ServiceObserver};
 use dynamo_http_server::server::{build_tls_acceptor, listen_socket_addr};
 use dynamo_metrics::frontend_perf::ensure_frontend_perf_metrics_registered_prometheus;
@@ -253,7 +254,7 @@ impl FrontendCore {
         let router_overhead = config
             .router_id
             .map(|router_id| RoutingOverheadMetrics::register(&registry, router_id));
-        let optional: [(&str, Result<(), String>); 7] = [
+        let optional: [(&str, Result<(), String>); 8] = [
             // Updated by KvScheduler on enqueue, update and free.
             (
                 "router queue",
@@ -262,6 +263,13 @@ impl FrontendCore {
             (
                 "routing overhead",
                 router_overhead.unwrap_or(Ok(())).map_err(|e| e.to_string()),
+            ),
+            (
+                "shared cache subscriber",
+                config
+                    .router_id
+                    .map_or(Ok(()), |id| register_shared_cache_metrics(&registry, id))
+                    .map_err(|e| e.to_string()),
             ),
             (
                 "request plane",
