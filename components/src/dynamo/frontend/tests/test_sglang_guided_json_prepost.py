@@ -2364,3 +2364,308 @@ class TestGuidedJsonSixthReviewRegressions:
         ]
         assert tokens == ["  ", "."] * pairs + ['"']
         assert post.post_stop_token_count() == 1
+
+
+class TestGuidedJsonSeventhReviewRegressions:
+    """Contextual marker whitespace, quoted markers, mixed scoring."""
+
+    def test_marker_spelling_located_within_contextual_whitespace(self):
+        # SentencePiece-style decode strips one leading space from a
+        # standalone sequence, so the special token below spells "1"
+        # alone but contributes " 1" after "{}". Its verified range
+        # covers both characters; requiring the range to spell the
+        # marker exactly (or a prefix decode to append exactly "1")
+        # rejected the offset and emitted "{} 1" as invalid JSON.
+        # The spelling is located within the verified range instead,
+        # leaving only the contextual whitespace.
+        for spelling in ("1", "true", "[gMASK]"):
+
+            class _ContextualMarkerTokenizer:
+                _pieces = {
+                    1: "{}",
+                    2: " " + spelling,  # special token
+                    3: "{} " + spelling,  # ordinary occurrence
+                    4: '{"v":"',
+                    5: '"}',
+                }
+                _special_ids = {2}
+                all_special_tokens = [spelling]
+                all_special_ids = [2]
+
+                def decode(self, token_ids, skip_special_tokens=True):
+                    text = "".join(
+                        self._pieces[token_id]
+                        for token_id in token_ids
+                        if not skip_special_tokens or token_id not in self._special_ids
+                    )
+                    return text[1:] if text.startswith(" ") else text
+
+            def run(batches, tokenizer=None):
+                post = SglangStreamingPostProcessor(
+                    tokenizer=tokenizer or _ContextualMarkerTokenizer(),
+                    tool_call_parser=None,
+                    reasoning_parser=_reasoning_parser(),
+                    guided_json_is_content=True,
+                )
+                parts = []
+                for index, batch in enumerate(batches):
+                    choice = post.process_output(
+                        {
+                            "token_ids": batch,
+                            "finish_reason": (
+                                "stop" if index == len(batches) - 1 else None
+                            ),
+                        }
+                    )
+                    if choice:
+                        parts.append(choice["delta"].get("content") or "")
+                return "".join(parts)
+
+            assert (
+                _ContextualMarkerTokenizer().decode([2], skip_special_tokens=False)
+                == spelling
+            )
+            assert run([[1, 2]]) == "{} ", spelling
+            assert run([[1], [2]]) == "{} ", spelling
+            assert run([[2, 1]]) == "{}", spelling
+            # Ordinary occurrences and in-string data survive.
+            assert run([[3]]) == "{} " + spelling, spelling
+            assert run([[4, 2, 5]]) == '{"v":" ' + spelling + '"}', spelling
+            # Learned from skip behavior when unlisted, same result.
+            tokenizer = _ContextualMarkerTokenizer()
+            tokenizer.all_special_tokens = []
+            assert run([[1, 2]], tokenizer) == "{} ", spelling
+
+        # Contextual whitespace around a quoted marker (findings
+        # one and two combined) and after a cleanup joint span,
+        # where the offset is proven by prefix decoding rather
+        # than an exact range.
+        class _ContextualQuotedTokenizer:
+            _pieces = {
+                1: b"  ",
+                2: b".",
+                10: b'{"v":"',
+                11: b'"}',
+                12: b' "<tag>"',  # special, contextual leading space
+                13: b'{"v":"<tag>"}',
+            }
+            _special_ids = {12}
+            all_special_tokens = ['"<tag>"']
+            all_special_ids = [12]
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                raw = b"".join(
+                    self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+                text = raw.decode("utf-8")
+                for punct in ".,!?;:":
+                    text = text.replace(" " + punct, punct)
+                return text[1:] if text.startswith(" ") else text
+
+        def run_quoted(batches):
+            post = SglangStreamingPostProcessor(
+                tokenizer=_ContextualQuotedTokenizer(),
+                tool_call_parser=None,
+                reasoning_parser=_reasoning_parser(),
+                guided_json_is_content=True,
+            )
+            parts = []
+            for index, batch in enumerate(batches):
+                choice = post.process_output(
+                    {
+                        "token_ids": batch,
+                        "finish_reason": (
+                            "stop" if index == len(batches) - 1 else None
+                        ),
+                    }
+                )
+                if choice:
+                    parts.append(choice["delta"].get("content") or "")
+            return "".join(parts)
+
+        assert run_quoted([[13, 12]]) == '{"v":"<tag>"} '
+        pairs = [1, 2] * 20
+        base = '{"v":"' + " ." * 20 + '"}'
+        assert run_quoted([[10] + pairs + [11, 12]]) == base + " "
+        assert run_quoted([[10] + pairs + [12, 11]]) == (
+            '{"v":"' + " ." * 20 + ' "<tag>""}'
+        )
+
+    def test_quoted_marker_spelling_needs_its_special_token(self):
+        # A registered marker spelled '"<tag>"', quotes included, can
+        # be produced by ordinary ids as a JSON string value. The
+        # "<" exempted it from the offset check and the scanner
+        # tested the full match at the opening quote, before
+        # entering the string, stripping the value to {"v":}. A
+        # marker containing a quote can cross into a string, so it
+        # needs a verified special-token offset like an ordinary
+        # spelling.
+        for spelling in ('"<tag>"', '"a|b"', '<tag>"'):
+
+            class _QuotedMarkerTokenizer:
+                _pieces = {
+                    1: '{"v":' + spelling + "}",  # ordinary value
+                    2: spelling,  # special token
+                    3: '{"v":1}',
+                    4: '{"v":"',
+                    5: '"}',
+                }
+                _special_ids = {2}
+                all_special_tokens = [spelling]
+                all_special_ids = [2]
+
+                def decode(self, token_ids, skip_special_tokens=True):
+                    return "".join(
+                        self._pieces[token_id]
+                        for token_id in token_ids
+                        if not skip_special_tokens or token_id not in self._special_ids
+                    )
+
+            def run(batches, tokenizer=None):
+                post = SglangStreamingPostProcessor(
+                    tokenizer=tokenizer or _QuotedMarkerTokenizer(),
+                    tool_call_parser=None,
+                    reasoning_parser=_reasoning_parser(),
+                    guided_json_is_content=True,
+                )
+                parts = []
+                for index, batch in enumerate(batches):
+                    choice = post.process_output(
+                        {
+                            "token_ids": batch,
+                            "finish_reason": (
+                                "stop" if index == len(batches) - 1 else None
+                            ),
+                        }
+                    )
+                    if choice:
+                        parts.append(choice["delta"].get("content") or "")
+                return "".join(parts)
+
+            assert run([[1]]) == '{"v":' + spelling + "}", spelling
+            assert run([[3, 2]]) == '{"v":1}', spelling
+            assert run([[2, 3]]) == '{"v":1}', spelling
+            assert run([[3], [2]]) == '{"v":1}', spelling
+            # Inside a string the special token is data.
+            assert run([[4, 2, 5]]) == '{"v":"' + spelling + '"}', spelling
+            # Unlisted: learned from skip behavior, and learning it
+            # must not make a later ordinary value framing.
+            tokenizer = _QuotedMarkerTokenizer()
+            tokenizer.all_special_tokens = []
+            assert run([[3, 2]], tokenizer) == '{"v":1}', spelling
+            tokenizer = _QuotedMarkerTokenizer()
+            tokenizer.all_special_tokens = []
+            assert run([[2], [1]], tokenizer) == '{"v":' + spelling + "}", spelling
+
+    def test_mixed_scored_unscored_frames_keep_first_scores(self):
+        # One frame per flush: "A" plus the first byte of "é" with
+        # scores, then the final byte plus "A" and the first byte of
+        # a second "é" without scores, then the final byte and "Z"
+        # without scores. The decoder releases "AéAéZ" together and
+        # the reverse entry match associated the first occurrence's
+        # scores with the repeated ids of the second, so a stop on
+        # "AéZ" removed both scores for the retained "Aé". Each
+        # score's generated-token position is recorded when queued.
+        tokenizer = TestGuidedJsonFifthReviewRegressions()._byte_tokenizer()
+        a_id = 100 + ord("A")
+        z_id = 100 + ord("Z")
+        first_byte, second_byte = (100 + byte for byte in "é".encode())
+
+        def run(frames, stop):
+            post = SglangStreamingPostProcessor(
+                tokenizer=tokenizer,
+                tool_call_parser=None,
+                reasoning_parser=None,
+                stop_strings={stop},
+            )
+            parts = []
+            tokens = []
+            for index, (batch, scored) in enumerate(frames):
+                payload = {
+                    "token_ids": batch,
+                    "finish_reason": "stop" if index == len(frames) - 1 else None,
+                }
+                if scored:
+                    payload["log_probs"] = [-0.1] * len(batch)
+                choice = post.process_output(payload)
+                if choice:
+                    parts.append(choice["delta"].get("content") or "")
+                    logprobs = choice.get("logprobs") or {}
+                    tokens.extend(
+                        entry["token"] for entry in logprobs.get("content") or []
+                    )
+            return "".join(parts), tokens
+
+        frames = [
+            ([a_id, first_byte], True),
+            ([second_byte, a_id, first_byte], False),
+            ([second_byte, z_id], False),
+        ]
+        content, tokens = run(frames, "AéZ")
+        assert content == "Aé"
+        assert tokens == ["A", ""]
+        # Without the stop both scored tokens are still reported
+        # once, for the first occurrence.
+        content, tokens = run(frames, "STOP")
+        assert content == "AéAéZ"
+        assert tokens == ["A", ""]
+        # Scoring every frame also keeps the score of the token
+        # completing the retained "é".
+        content, tokens = run([(batch, True) for batch, _ in frames], "AéZ")
+        assert content == "Aé"
+        assert tokens == ["A", "", "é"]
+        # Scoring only a later frame keeps exactly that frame's
+        # retained scores, not the repeated ids' first occurrence.
+        batches = [batch for batch, _ in frames]
+        content, tokens = run(list(zip(batches, [False, True, False])), "AéZ")
+        assert (content, tokens) == ("Aé", ["é"])
+        content, tokens = run(list(zip(batches, [False, False, True])), "AéZ")
+        assert (content, tokens) == ("Aé", [])
+
+        # A hidden stop id between the held scored frame and the
+        # release leaves a gap in generated positions; deriving
+        # held positions by subtraction misassigned the spans and
+        # kept scores for suppressed text.
+        eos_id = 100 + ord("X")
+        for stop, expected_content, expected_tokens in [
+            ("Aé", "", []),
+            ("AéZ", "Aé", ["A", "", "X"]),
+        ]:
+            post = SglangStreamingPostProcessor(
+                tokenizer=tokenizer,
+                tool_call_parser=None,
+                reasoning_parser=None,
+                stop_strings={stop},
+                eos_token_ids=[eos_id],
+            )
+            parts = []
+            tokens = []
+            frames = [
+                {
+                    "token_ids": [a_id, first_byte, eos_id],
+                    "log_probs": [-0.1, -0.2, -0.3],
+                    "finish_reason": None,
+                    "stop_terminated": True,
+                    "stop_reason": eos_id,
+                },
+                {
+                    "token_ids": [second_byte, a_id, first_byte],
+                    "finish_reason": None,
+                },
+                {
+                    "token_ids": [second_byte, z_id],
+                    "finish_reason": "stop",
+                },
+            ]
+            for payload in frames:
+                choice = post.process_output(payload)
+                if choice:
+                    parts.append(choice["delta"].get("content") or "")
+                    logprobs = choice.get("logprobs") or {}
+                    tokens.extend(
+                        entry["token"] for entry in logprobs.get("content") or []
+                    )
+            assert "".join(parts) == expected_content, stop
+            assert tokens == expected_tokens, stop

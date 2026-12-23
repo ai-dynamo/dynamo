@@ -1402,12 +1402,25 @@ class SglangStreamingPostProcessor:
         # incomplete byte-fallback sequence.
         self._decode_context_ids = list((prompt_token_ids or [])[-5:])
         self._pending_decode_ids: list[int] = []
+        # Generated-token positions parallel to _pending_decode_ids:
+        # a hidden stop id between held and current tokens leaves a
+        # gap, so held positions cannot be derived by subtraction.
+        self._pending_decode_positions: list[int] = []
         self._logprob_context_ids: list[int] = []
         self._pending_logprobs_content: list[dict[str, Any]] = []
         # Token ids parallel to _pending_logprobs_content, so stop-string
         # trimming can tell display-omitted framing special tokens apart
         # from ordinary tokens that spell the same marker.
         self._pending_logprobs_token_ids: list[int] = []
+        # Generated-token position of each pending entry, recorded
+        # when the score is queued. Matching entries back to a
+        # segment by token id from the end associates a scored
+        # token held by incremental decoding with a later unscored
+        # repeat of the same id when the decode finally releases:
+        # mixed scored/unscored frames around a byte-fallback
+        # character lost the first occurrence's scores that way.
+        self._pending_logprobs_positions: list[int] = []
+        self._generated_token_count = 0
         # Each pending entry's span in the filtered display text (see
         # _display_text_len), or None while the token's contribution is
         # not yet known (held incremental decode, a framing marker
@@ -1782,10 +1795,16 @@ class SglangStreamingPostProcessor:
         return delta
 
     def _incremental_decode(
-        self, new_token_ids: list[int], *, flush: bool = False
+        self,
+        new_token_ids: list[int],
+        new_token_positions: list[int] | None = None,
+        *,
+        flush: bool = False,
     ) -> str:
         """Decode generated tokens without splitting a byte-fallback sequence."""
         self._pending_decode_ids.extend(new_token_ids)
+        if new_token_positions is not None:
+            self._pending_decode_positions.extend(new_token_positions)
         if not self._pending_decode_ids:
             return ""
 
@@ -1800,6 +1819,7 @@ class SglangStreamingPostProcessor:
 
         self._decode_context_ids = self._pending_decode_ids
         self._pending_decode_ids = []
+        self._pending_decode_positions = []
         return delta_text
 
     def _count_tokens_through(
@@ -3895,8 +3915,7 @@ class SglangStreamingPostProcessor:
         source_ends: list[int] | None,
         pending_len: int,
         base: int,
-        entry_limit: int,
-        token_count: int,
+        token_positions: list[int],
         context_ids: list[int],
         framing_pending_len: int = 0,
     ) -> None:
@@ -3923,6 +3942,8 @@ class SglangStreamingPostProcessor:
         if not self._stop_strings or not self._pending_logprobs_content:
             return
         if len(self._pending_logprobs_spans) != len(self._pending_logprobs_content):
+            return
+        if len(self._pending_logprobs_positions) != len(self._pending_logprobs_content):
             return
         ranges = self._token_text_ranges(
             token_ids, original_text, source_ends, context_ids
@@ -3958,33 +3979,58 @@ class SglangStreamingPostProcessor:
                     input_end - pending_start,
                 )
             spans.append(span)
-        # The entries for these tokens are the trailing pending ones;
-        # walk both from the end so entries already released (or a
-        # segment without logprobs) simply stop the assignment.
-        entry_index = len(self._pending_logprobs_content) - 1
-        token_index = token_count - 1
-        assigned = 0
+        # Entries carry the generated-token position recorded when
+        # they were queued, so a scored token held by incremental
+        # decoding keeps its own span even when later unscored
+        # frames repeat its id before the decode releases. Matching
+        # by id from the end gave the first occurrence's scores the
+        # second occurrence's span in mixed scored/unscored frames.
+        # Token positions may have gaps where hidden stop ids
+        # intervened, so they are passed explicitly rather than
+        # derived from the segment start.
         assigned_entries: dict[int, dict[str, Any]] = {}
-        while entry_index >= 0 and token_index >= 0 and assigned < entry_limit:
-            if self._pending_logprobs_token_ids[entry_index] != token_ids[token_index]:
-                break
-            assigned_entries[token_index] = self._pending_logprobs_content[entry_index]
-            if self._pending_logprobs_spans[entry_index] is None:
-                self._pending_logprobs_spans[entry_index] = spans[token_index]
-                if token_index in deferred:
-                    # A deferred entry is only ever recorded together
-                    # with setting the span, so an unset span proves
-                    # this entry has none yet and appending cannot
-                    # duplicate it. Rebuilding the list to deduplicate
-                    # anyway made a scored batch whose joint span
-                    # overlaps the framing hold -- every score
-                    # deferred -- quadratic in a synchronous flush.
-                    entry = self._pending_logprobs_content[entry_index]
-                    start, end = deferred[token_index]
-                    self._framing_pending_span_entries.append((entry, start, end))
-            entry_index -= 1
-            token_index -= 1
-            assigned += 1
+        if token_positions:
+            index_by_position = {
+                position: index for index, position in enumerate(token_positions)
+            }
+            # Positions are queued in generated order, so the
+            # entries for this segment are one contiguous slice;
+            # scanning every pending entry per segment would be
+            # quadratic when scores are held across many frames.
+            first_entry = bisect_right(
+                self._pending_logprobs_positions, token_positions[0] - 1
+            )
+            for entry_index in range(
+                first_entry, len(self._pending_logprobs_positions)
+            ):
+                position = self._pending_logprobs_positions[entry_index]
+                if position > token_positions[-1]:
+                    break
+                token_index = index_by_position.get(position)
+                if token_index is None:
+                    continue
+                if (
+                    self._pending_logprobs_token_ids[entry_index]
+                    != token_ids[token_index]
+                ):
+                    continue
+                assigned_entries[token_index] = self._pending_logprobs_content[
+                    entry_index
+                ]
+                if self._pending_logprobs_spans[entry_index] is None:
+                    self._pending_logprobs_spans[entry_index] = spans[token_index]
+                    if token_index in deferred:
+                        # A deferred entry is only ever recorded
+                        # together with setting the span, so an unset
+                        # span proves this entry has none yet and
+                        # appending cannot duplicate it. Rebuilding
+                        # the list to deduplicate anyway made a
+                        # scored batch whose joint span overlaps the
+                        # framing hold -- every score deferred --
+                        # quadratic in a synchronous flush.
+                        entry = self._pending_logprobs_content[entry_index]
+                        start, end = deferred[token_index]
+                        self._framing_pending_span_entries.append((entry, start, end))
         # Remember joint fallback groups -- runs of tokens sharing
         # one non-empty range -- so a boundary inside the region
         # can resolve which of their scores it suppresses instead
@@ -4052,6 +4098,7 @@ class SglangStreamingPostProcessor:
             del self._pending_logprobs_content[-count:]
             del self._pending_logprobs_token_ids[-count:]
             del self._pending_logprobs_spans[-count:]
+            del self._pending_logprobs_positions[-count:]
             self._prune_framing_pending_entries()
 
     def _take_pending_logprobs(self) -> dict[str, Any] | None:
@@ -4123,11 +4170,15 @@ class SglangStreamingPostProcessor:
                 -pending_count:
             ]
             self._pending_logprobs_spans = self._pending_logprobs_spans[-pending_count:]
+            self._pending_logprobs_positions = self._pending_logprobs_positions[
+                -pending_count:
+            ]
         else:
             content = self._pending_logprobs_content
             self._pending_logprobs_content = []
             self._pending_logprobs_token_ids = []
             self._pending_logprobs_spans = []
+            self._pending_logprobs_positions = []
         self._prune_framing_pending_entries()
         if not content:
             return None
@@ -4738,11 +4789,25 @@ class SglangStreamingPostProcessor:
         """
         context_ids = self._decode_context_ids
         held_ids = list(self._pending_decode_ids)
+        held_positions = list(self._pending_decode_positions)
+        segment_position = self._generated_token_count
+        token_positions = list(
+            range(segment_position, segment_position + len(token_ids))
+        )
+        # Hidden stop ids in generated_ids are generated tokens
+        # too; reserving their positions keeps a queued stop
+        # score from colliding with the next segment's first
+        # token position.
+        self._generated_token_count += len(token_ids) + max(
+            0, len(generated_ids) - len(token_ids)
+        )
         decode_attempted = (self._recipe_parser is None or self._stop_strings) and (
             token_ids or finish_reason is not None
         )
         decoded_text = (
-            self._incremental_decode(token_ids, flush=finish_reason is not None)
+            self._incremental_decode(
+                token_ids, token_positions, flush=finish_reason is not None
+            )
             if decode_attempted
             else ""
         )
@@ -4767,6 +4832,9 @@ class SglangStreamingPostProcessor:
                 self._pending_logprobs_token_ids.extend(scored_ids[: len(token_ids)])
                 new_logprob_entries = len(content[: len(token_ids)])
                 self._pending_logprobs_spans.extend([None] * new_logprob_entries)
+                self._pending_logprobs_positions.extend(
+                    range(segment_position, segment_position + new_logprob_entries)
+                )
                 stop_logprobs = content[len(token_ids) :]
                 stop_logprob_ids = scored_ids[len(token_ids) :]
         self._logprob_context_ids = (self._logprob_context_ids + token_ids)[-4:]
@@ -4823,7 +4891,7 @@ class SglangStreamingPostProcessor:
                 spelling, skipped = self._token_spelling(token_ids[-1])
                 if not skipped:
                     ordinary_tail = spelling
-            # An ordinary-spelling marker (see
+            # A marker needing a verified offset (see
             # _strip_guided_framing_mapped) is framing only where
             # its special token generated it. That is rare, so
             # token ranges are computed only when such a token is
@@ -4838,7 +4906,7 @@ class SglangStreamingPostProcessor:
                 spelling
                 for token_id in held_ids + token_ids
                 if (spelling := self._skipped_token_spelling(token_id))
-                and self._is_ordinary_spelling(spelling)
+                and self._needs_verified_marker_offset(spelling)
             }
             if gated_spellings and decoded_complete:
                 marker_offsets = self._framing_marker_offsets(
@@ -4891,8 +4959,7 @@ class SglangStreamingPostProcessor:
                 framing_source_ends,
                 framing_pending_len if framing_stripped else 0,
                 display_base,
-                entry_limit=new_logprob_entries + len(held_ids),
-                token_count=len(held_ids) + new_logprob_entries,
+                token_positions=held_positions + token_positions,
                 context_ids=context_ids,
                 framing_pending_len=(
                     len(self._guided_framing_pending) if framing_stripped else 0
@@ -4913,6 +4980,12 @@ class SglangStreamingPostProcessor:
             self._pending_logprobs_token_ids.extend(stop_logprob_ids)
             self._pending_logprobs_spans.extend(
                 [(self._display_text_len, self._display_text_len)] * len(stop_logprobs)
+            )
+            self._pending_logprobs_positions.extend(
+                range(
+                    segment_position + len(token_ids),
+                    segment_position + len(token_ids) + len(stop_logprobs),
+                )
             )
         else:
             finish_reason = "stop"
@@ -5283,6 +5356,46 @@ class SglangStreamingPostProcessor:
         """
         return bool(spelling) and not any(char in "<>|" for char in spelling)
 
+    @classmethod
+    def _needs_verified_marker_offset(cls, spelling: str) -> bool:
+        """Whether stripping this marker needs its generating offset.
+
+        Ordinary spellings can collide with ordinary text (see
+        :meth:`_is_ordinary_spelling`). A spelling containing a
+        quote can also cross into a JSON string even when another
+        character looks distinctive: a registered ``"<tag>"`` is
+        exactly an ordinary string value, and testing the full
+        match at the opening quote stripped that value before the
+        scanner ever entered the string.
+        """
+        return cls._is_ordinary_spelling(spelling) or '"' in spelling
+
+    @staticmethod
+    def _locate_spelling_in_context(piece: str, spelling: str) -> int | None:
+        """Offset of *spelling* inside a verified contextual piece.
+
+        A SentencePiece-style decoder strips a leading space
+        standalone, so a special token spelling ``1`` alone
+        contributes `` 1`` after existing text and its verified
+        range covers both characters. The spelling is located
+        within that range when the only extra characters are
+        contextual JSON whitespace around it; anything else is
+        not proven to be this token's marker, and non-JSON
+        whitespace left behind would itself invalidate the JSON.
+        """
+        if not spelling:
+            return None
+        if piece == " " + spelling:
+            # The hidden leading space, including when the
+            # spelling itself begins or ends with whitespace.
+            return 1
+        leading = len(piece) - len(piece.lstrip(" \t\r\n"))
+        trailing = len(piece) - len(piece.rstrip(" \t\r\n"))
+        core_end = len(piece) - trailing if trailing else len(piece)
+        if leading < core_end and piece[leading:core_end] == spelling:
+            return leading
+        return None
+
     def _framing_marker_offsets(
         self,
         token_ids: list[int],
@@ -5323,12 +5436,9 @@ class SglangStreamingPostProcessor:
             spelling = self._skipped_token_spelling(token_id)
             if spelling not in spellings:
                 continue
-            if (
-                end - start == len(spelling)
-                and text[start:end] == spelling
-                and range_counts[(start, end)] == 1
-            ):
-                offsets.add((pending_len + start, spelling))
+            located = self._locate_spelling_in_context(text[start:end], spelling)
+            if located is not None and range_counts[(start, end)] == 1:
+                offsets.add((pending_len + start + located, spelling))
             else:
                 unresolved.append((index, spelling))
         if not unresolved:
@@ -5352,14 +5462,27 @@ class SglangStreamingPostProcessor:
             through = self._prefix_delta(
                 token_ids, last, index + 1 - last, context_ids, cache, True
             )
+            appended = (
+                through[len(delta) :]
+                if delta is not None
+                and through is not None
+                and through.startswith(delta)
+                else None
+            )
+            located = (
+                self._locate_spelling_in_context(appended, spelling)
+                if appended is not None
+                else None
+            )
             if (
                 delta is not None
-                and through == delta + spelling
+                and appended is not None
+                and located is not None
                 and text.startswith(delta, cursor)
-                and text.startswith(spelling, cursor + len(delta))
+                and text.startswith(appended, cursor + len(delta))
             ):
-                offsets.add((pending_len + cursor + len(delta), spelling))
-                cursor += len(delta) + len(spelling)
+                offsets.add((pending_len + cursor + len(delta) + located, spelling))
+                cursor += len(delta) + len(appended)
                 last = index + 1
                 continue
             # The bounded context distorted the slice (cleanup or a
@@ -5381,12 +5504,25 @@ class SglangStreamingPostProcessor:
                 if through_text.startswith(context_text)
                 else None
             )
+            appended = (
+                through_text[len(before) :]
+                if before is not None
+                and through_text is not None
+                and through_text.startswith(before)
+                else None
+            )
+            located = (
+                self._locate_spelling_in_context(appended, spelling)
+                if appended is not None
+                else None
+            )
             if (
                 before is not None
-                and through_text == before + spelling
+                and through_text is not None
+                and located is not None
                 and text.startswith(through_text)
             ):
-                offsets.add((pending_len + len(before), spelling))
+                offsets.add((pending_len + len(before) + located, spelling))
                 cursor = len(through_text)
                 last = index + 1
             else:
@@ -5436,8 +5572,9 @@ class SglangStreamingPostProcessor:
         # including any held text prepended below). A marker using
         # a character guided JSON cannot contain outside a string
         # ("<|im_end|>") cannot collide there, so it still strips
-        # by spelling, including when it was learned from the ids
-        # rather than registered. A structural-only marker also
+        # by spelling -- unless it also contains a quote, which
+        # lets it cross into a string value where those characters
+        # are ordinary data ('"<tag>"'). A structural-only marker also
         # never holds a partial tail back, since a lone ordinary
         # bracket is JSON, not half a marker.
         markers = (
@@ -5446,7 +5583,7 @@ class SglangStreamingPostProcessor:
             | {spelling for _, spelling in marker_offsets}
         )
         gated_markers = {
-            marker for marker in markers if self._is_ordinary_spelling(marker)
+            marker for marker in markers if self._needs_verified_marker_offset(marker)
         }
         # No early return when the marker set is still empty: an early
         # chunk can open a JSON string before the first unlisted
