@@ -11,13 +11,14 @@ import time
 import uuid
 from abc import ABC, abstractmethod
 from queue import Queue
-from typing import Any, Awaitable, List, Optional
+from typing import Any, Awaitable, Callable, List, Optional
 
 import msgspec
 import torch
 from pydantic import BaseModel
 from safetensors import torch as safetensors_torch
 
+from dynamo.common.multimodal.local_staging import prepare_local_copy
 from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.common.utils.runtime import run_async
 
@@ -143,7 +144,10 @@ class LocalEmbeddingSender(AbstractEmbeddingSender):
         self.embedding_counter = 0
 
     def save_embeddings_to_file(
-        self, embedding_key: str, embeddings: torch.Tensor
+        self,
+        embedding_key: str,
+        embeddings: torch.Tensor,
+        prepared: Optional[Callable[[], torch.Tensor]] = None,
     ) -> str:
         """
         Save the embeddings to a local file and return the file path.
@@ -151,18 +155,21 @@ class LocalEmbeddingSender(AbstractEmbeddingSender):
         Args:
             embedding_key: A unique key for the embeddings.
             embeddings: A torch.Tensor of the embeddings to save.
+            prepared: Host copy scheduled on the producer stream, when available.
         Returns:
             The file path where the embeddings are saved.
         """
+        ready = prepared if prepared is not None else prepare_local_copy(embeddings)
+        tensors = {"ec_cache": ready()}
         fd, tensor_path = tempfile.mkstemp(
             prefix=f"encoder_cache.{embedding_key}.", suffix=".safetensors"
         )
         os.close(fd)
-        tensors = {"ec_cache": embeddings.cpu()}
-        safetensors_torch.save_file(
-            tensors,
-            tensor_path,
-        )
+        try:
+            safetensors_torch.save_file(tensors, tensor_path)
+        except Exception:
+            os.remove(tensor_path)
+            raise
         return tensor_path
 
     @_nvtx.annotate("mm:local:send_embeddings", color="magenta")
@@ -187,6 +194,7 @@ class LocalEmbeddingSender(AbstractEmbeddingSender):
             self.save_embeddings_to_file,
             embedding_key,
             embeddings,
+            prepare_local_copy(embeddings),
         )
         fut = asyncio.get_event_loop().create_future()
         fut.set_result(None)

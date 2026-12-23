@@ -95,6 +95,13 @@ async def correctness(sender, receiver, tensors=None):
 
 class TestLocalEmbeddingTransfer:
     @pytest.mark.asyncio
+    @pytest.mark.gpu_0
+    async def test_strided_local_save(self):
+        source = torch.arange(128, dtype=torch.bfloat16).reshape(8, 16).T
+        assert not source.is_contiguous()
+        await correctness(LocalEmbeddingSender(), LocalEmbeddingReceiver(), [source])
+
+    @pytest.mark.asyncio
     @pytest.mark.gpu_0  # Echo tensor worker is CPU-only (no GPU required)
     async def test_correctness(self):
         sender = LocalEmbeddingSender()
