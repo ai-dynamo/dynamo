@@ -34,7 +34,6 @@ from dynamo.sglang.request_handlers.llm.decode_handler import (
     _kv_cache_hit_engine_data,
     _model_default_sampling_params,
     _native_payload_is_batched,
-    _nvext_extra_field_requested,
     _openai_stop_sampling_params,
     _ordered_cancellation_request_id,
     _public_native_response_id,
@@ -2334,20 +2333,6 @@ def test_metadata_uploader_rejects_invalid_settings(settings, message):
         MetadataUploader.from_backend_request({"nvext": {"metadata_upload": settings}})
 
 
-def test_nvext_extra_field_requested_supports_raw_and_preprocessed_shapes():
-    assert _nvext_extra_field_requested(
-        {"nvext": {"extra_fields": ["stop_reason"]}}, "stop_reason"
-    )
-    assert _nvext_extra_field_requested(
-        {"extra_args": {"nvext": {"extra_fields": ["stop_reason"]}}},
-        "stop_reason",
-    )
-    assert not _nvext_extra_field_requested(
-        {"extra_args": {"nvext": {"extra_fields": ["engine_data"]}}},
-        "stop_reason",
-    )
-
-
 def test_metadata_upload_requires_enable_rl():
     request = {
         "extra_args": {
@@ -3251,7 +3236,15 @@ async def test_process_text_stream_notifies_for_empty_decoded_token():
 
 
 @pytest.mark.asyncio
-async def test_process_text_stream_stop_reason_uses_response_nvext():
+@pytest.mark.parametrize(
+    "request_body",
+    [
+        {"nvext": {"extra_fields": ["stop_reason"]}},
+        {"extra_args": {"nvext": {"extra_fields": ["stop_reason"]}}},
+    ],
+    ids=["raw", "preprocessed"],
+)
+async def test_process_text_stream_stop_reason_uses_response_nvext(request_body):
     handler = _new_decode_handler()
 
     chunks = await _collect(
@@ -3269,7 +3262,7 @@ async def test_process_text_stream_stop_reason_uses_response_nvext():
                 ]
             ),
             _Context(),
-            request={"nvext": {"extra_fields": ["stop_reason"]}},
+            request=request_body,
         )
     )
 

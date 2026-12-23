@@ -139,7 +139,7 @@ class TestCacheSaltWiring:
 
     def test_cache_salt_from_top_level_nvext(self):
         """cache_salt under the raw request["nvext"] shape is also honored,
-        matching _nvext_extra_field_requested/_is_token_in_request (tzulingk)."""
+        matching _is_token_in_request (tzulingk)."""
         from dynamo.vllm.handlers import _apply_nvext_cache_salt
 
         req = {"token_ids": [1, 2, 3], "nvext": {"cache_salt": "top_level"}}

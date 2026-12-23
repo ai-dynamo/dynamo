@@ -80,6 +80,7 @@ from dynamo.common.utils.input_params import (
     InputParamManager,
     resolve_thinking_token_budget,
 )
+from dynamo.common.utils.nvext import nvext_extra_field_requested
 from dynamo.common.utils.structural_tag import (
     publish_vllm_structural_tag_backend,
     publish_vllm_structural_tag_reasoning_policy,
@@ -436,9 +437,9 @@ def _iter_nvext_sources(request: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
          when building PreprocessedRequest from an OpenAI request
          (PreprocessedRequest itself has no nvext field).
 
-    Centralizing this lookup keeps ``_nvext_extra_field_requested``,
-    ``_is_token_in_request`` and ``_apply_nvext_cache_salt`` consistent so an
-    nvext field is never honored by one helper but silently missed by another.
+    Centralizing this lookup keeps ``_is_token_in_request`` and
+    ``_apply_nvext_cache_salt`` consistent so an nvext field is never honored
+    by one helper but silently missed by another.
     """
     extra_args = request.get("extra_args")
     for source in (
@@ -447,14 +448,6 @@ def _iter_nvext_sources(request: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
     ):
         if isinstance(source, dict):
             yield source
-
-
-def _nvext_extra_field_requested(request: Dict[str, Any], field: str) -> bool:
-    """Return True iff the request opted into the given nvext extra field."""
-    return any(
-        isinstance(source.get("extra_fields"), list) and field in source["extra_fields"]
-        for source in _iter_nvext_sources(request)
-    )
 
 
 # Must match DYNAMO_CACHE_SALT_PREFIX in lib/router/kv-events/src/zmq_wire/extra_keys.rs.
@@ -4241,7 +4234,9 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 # frontend's response builder (delta.rs) gates emission via
                 # `NvExtResponseFieldSelection.engine_data` so this payload
                 # only reaches clients that asked for it.
-                want_engine_data = _nvext_extra_field_requested(request, "engine_data")
+                want_engine_data = nvext_extra_field_requested(
+                    request, "engine_data", include_preprocessed=True
+                )
                 # Fallback when the engine does not report prompt IDs. MITO
                 # image expansion can change these during engine preprocessing.
                 request_prompt_token_ids = (
@@ -4276,7 +4271,9 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                         emit_routed_experts=(
                             artifact_session is None
                             or want_engine_data
-                            or _nvext_extra_field_requested(request, "routed_experts")
+                            or nvext_extra_field_requested(
+                                request, "routed_experts", include_preprocessed=True
+                            )
                         ),
                     ):
                         if artifact_forced_logprobs:
