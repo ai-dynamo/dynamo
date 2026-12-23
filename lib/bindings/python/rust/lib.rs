@@ -92,6 +92,7 @@ mod planner;
 mod prometheus_metrics;
 mod push_egress;
 mod python_payload;
+mod service_lifecycle;
 
 type PythonServerStreamingIngress = Ingress<
     SingleIn<python_payload::PythonPayload>,
@@ -1289,12 +1290,6 @@ impl DistributedRuntime {
     pub(crate) fn inner(&self) -> &rs::DistributedRuntime {
         &self.inner
     }
-}
-
-#[pyclass]
-#[derive(Clone)]
-struct CancellationToken {
-    inner: rs::CancellationToken,
 }
 
 #[pyclass(from_py_object)]
