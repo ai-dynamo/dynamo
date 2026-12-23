@@ -51,9 +51,8 @@ impl ServiceLifecycle {
             .set(token.clone())
             .map_err(|_| format!("Race condition detected in {}.run()", self.name))?;
 
-        // Hold Phase 2 of Runtime::shutdown until the service finishes draining
-        // in-flight requests, so discovery watches and the response plane are not
-        // torn down while streams are still draining.
+        // Hold Phase 2 of Runtime::shutdown until in-flight requests finish draining,
+        // so discovery watches and the response plane stay up for them.
         let guard = runtime.register_graceful_task();
         let serving = serve(token);
         Ok(async move {
