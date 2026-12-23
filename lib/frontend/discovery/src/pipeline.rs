@@ -80,7 +80,7 @@ async fn wait_for_min_initial_workers(
     }
 
     if min_initial_workers == 1 {
-        client.wait_for_instances().await?;
+        client.wait_for_routable_instances().await?;
         return Ok(());
     }
 
@@ -565,15 +565,41 @@ mod tests {
         )
         .await
         .unwrap();
-        let client = distributed
+        let endpoint = distributed
             .namespace("carried-min-workers".to_string())
             .unwrap()
             .component("workers")
             .unwrap()
-            .endpoint("generate")
-            .client()
+            .endpoint("generate");
+        let discovery = distributed.discovery();
+        let survivor_id = discovery.instance_id();
+        let departed_id = survivor_id + 1;
+        discovery
+            .register(dynamo_runtime::discovery::DiscoverySpec::Endpoint {
+                namespace: endpoint.id().namespace,
+                component: endpoint.id().component,
+                endpoint: endpoint.id().name,
+                transport: dynamo_runtime::component::TransportType::Tcp("127.0.0.1:1".to_string()),
+                device_type: None,
+                request_plane_codec: None,
+            })
             .await
             .unwrap();
+        discovery
+            .register(dynamo_runtime::discovery::DiscoverySpec::Model {
+                namespace: endpoint.id().namespace,
+                component: endpoint.id().component,
+                endpoint: endpoint.id().name,
+                card_json: serde_json::to_value(ModelDeploymentCard::with_name_only("test-model"))
+                    .unwrap(),
+                model_suffix: None,
+            })
+            .await
+            .unwrap();
+        let client = endpoint.client().await.unwrap();
+        // Let initial discovery reconciliation publish the registered survivor before
+        // overriding availability for the 2-worker admission check below.
+        client.wait_for_routable_instances().await.unwrap();
         let load_context = RoutingLoadContext::start(
             client.clone(),
             dynamo_state_sync::load::RouterLoadSource::Aggregated,
@@ -586,7 +612,7 @@ mod tests {
         let model_manager = Arc::new(ModelManager::new());
 
         // Only 1 admitted worker is available: pre-recovery check must still wait for 2.
-        client.override_instance_avail(vec![1]);
+        client.override_instance_avail(vec![survivor_id]);
         assert!(
             tokio::time::timeout(
                 Duration::from_millis(50),
@@ -598,7 +624,7 @@ mod tests {
         );
 
         // Once both workers are admitted, the pre-recovery check succeeds.
-        client.override_instance_avail(vec![1, 2]);
+        client.override_instance_avail(vec![survivor_id, departed_id]);
         tokio::time::timeout(
             Duration::from_secs(1),
             wait_for_initial_workers_for_routing(&client, &model_manager, RouterMode::KV, None),
@@ -607,17 +633,49 @@ mod tests {
         .expect("pre-recovery worker wait must complete once 2 workers are admitted")
         .unwrap();
 
-        let kv_chooser = model_manager
-            .kv_chooser_for_with_plugins_and_client(
+        // Simulate one worker departing right before chooser construction so the runtime-config
+        // watch only ever sees the survivor (count = 1 < min_initial_workers = 2).
+        client.override_instance_avail(vec![survivor_id]);
+
+        let chooser_config = dynamo_kv_router::config::KvRouterConfig {
+            skip_initial_worker_wait: false,
+            use_kv_events: false,
+            wait_for_recovery: true,
+            ..Default::default()
+        };
+
+        // Without carrying the satisfied minimum, chooser construction blocks waiting for 2.
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                model_manager.kv_chooser_for_with_plugins_and_client(
+                    load_context.client().clone(),
+                    16,
+                    &dynamo_router_host::plugins::RouterPluginBuilder::default(),
+                    Some(chooser_config.clone()),
+                    None,
+                    None,
+                    "decode",
+                    Some("test-model".to_string()),
+                    0,
+                    load_context.scheduler_load_sender(),
+                    load_context.cancellation_token(),
+                ),
+            )
+            .await
+            .is_err(),
+            "uncarried chooser construction must still wait for 2 workers"
+        );
+
+        // Carrying the satisfied minimum lets chooser construction catch up against the survivor
+        // without bypassing `skip_initial_worker_wait` or stalling for 2.
+        let kv_chooser = tokio::time::timeout(
+            Duration::from_secs(5),
+            model_manager.kv_chooser_for_with_plugins_and_client_with_initial_workers_satisfied(
                 load_context.client().clone(),
                 16,
                 &dynamo_router_host::plugins::RouterPluginBuilder::default(),
-                Some(dynamo_kv_router::config::KvRouterConfig {
-                    skip_initial_worker_wait: true,
-                    use_kv_events: false,
-                    wait_for_recovery: true,
-                    ..Default::default()
-                }),
+                Some(chooser_config),
                 None,
                 None,
                 "decode",
@@ -625,12 +683,12 @@ mod tests {
                 0,
                 load_context.scheduler_load_sender(),
                 load_context.cancellation_token(),
-            )
-            .await
-            .unwrap();
-
-        // Simulate one worker departing during recovery, leaving only the survivor.
-        client.override_instance_avail(vec![1]);
+                true,
+            ),
+        )
+        .await
+        .expect("carried worker-minimum result must let chooser catch up on the survivor")
+        .unwrap();
 
         // Carrying `min_initial_workers_satisfied = true` builds the pipeline immediately
         // without re-waiting or discarding the warmed KV router.

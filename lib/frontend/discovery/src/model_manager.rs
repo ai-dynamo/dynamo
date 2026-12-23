@@ -2388,11 +2388,44 @@ impl ModelManager {
         scheduler_load: dynamo_state_sync::load::SchedulerLoadSender,
         cancellation_token: CancellationToken,
     ) -> anyhow::Result<Arc<KvRouter>> {
+        self.kv_chooser_for_with_plugins_and_client_with_initial_workers_satisfied(
+            client,
+            kv_cache_block_size,
+            plugins,
+            kv_router_config,
+            prefill_load_estimator,
+            worker_role,
+            metric_worker_type,
+            model_name,
+            lookahead_tokens,
+            scheduler_load,
+            cancellation_token,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn kv_chooser_for_with_plugins_and_client_with_initial_workers_satisfied(
+        &self,
+        client: Client,
+        kv_cache_block_size: u32,
+        plugins: &dynamo_router_host::plugins::RouterPluginBuilder,
+        kv_router_config: Option<KvRouterConfig>,
+        prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
+        worker_role: Option<WorkerType>,
+        metric_worker_type: &'static str,
+        model_name: Option<String>,
+        lookahead_tokens: u32,
+        scheduler_load: dynamo_state_sync::load::SchedulerLoadSender,
+        cancellation_token: CancellationToken,
+        min_initial_workers_satisfied: bool,
+    ) -> anyhow::Result<Arc<KvRouter>> {
         if let Some(config) = &kv_router_config {
             plugins.validate_config(config)?;
         }
         let chooser = self
-            .kv_chooser_for_with_policy_and_client(
+            .kv_chooser_for_with_policy_and_client_inner(
                 client,
                 kv_cache_block_size,
                 plugins.selection_policy(),
@@ -2404,6 +2437,7 @@ impl ModelManager {
                 lookahead_tokens,
                 scheduler_load,
                 cancellation_token,
+                min_initial_workers_satisfied,
             )
             .await?;
         plugins.install(&chooser)?;
@@ -2416,6 +2450,38 @@ impl ModelManager {
         client: Client,
         kv_cache_block_size: u32,
         policy: SelectionPolicySource,
+        kv_router_config: Option<KvRouterConfig>,
+        prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
+        worker_role: Option<WorkerType>,
+        metric_worker_type: &'static str,
+        model_name: Option<String>,
+        lookahead_tokens: u32,
+        scheduler_load: dynamo_state_sync::load::SchedulerLoadSender,
+        cancellation_token: CancellationToken,
+    ) -> anyhow::Result<Arc<KvRouter>> {
+        self.kv_chooser_for_with_policy_and_client_inner(
+            client,
+            kv_cache_block_size,
+            policy,
+            kv_router_config,
+            prefill_load_estimator,
+            worker_role,
+            metric_worker_type,
+            model_name,
+            lookahead_tokens,
+            scheduler_load,
+            cancellation_token,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn kv_chooser_for_with_policy_and_client_inner(
+        &self,
+        client: Client,
+        kv_cache_block_size: u32,
+        policy: SelectionPolicySource,
         mut kv_router_config: Option<KvRouterConfig>,
         prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
         worker_role: Option<WorkerType>,
@@ -2424,6 +2490,7 @@ impl ModelManager {
         lookahead_tokens: u32,
         scheduler_load: dynamo_state_sync::load::SchedulerLoadSender,
         cancellation_token: CancellationToken,
+        min_initial_workers_satisfied: bool,
     ) -> anyhow::Result<Arc<KvRouter>> {
         if let Some(config) = &mut kv_router_config {
             config.apply_policy_config().map_err(anyhow::Error::msg)?;
@@ -2503,7 +2570,7 @@ impl ModelManager {
             };
 
         let runtime_model_name = model_name.clone();
-        let chooser = KvRouter::new_with_worker_role_and_scheduler_load(
+        let chooser = KvRouter::new_with_worker_role_and_scheduler_load_and_initial_workers(
             endpoint.clone(),
             client,
             workers_with_configs,
@@ -2526,6 +2593,7 @@ impl ModelManager {
             scheduler_load,
             cancellation_token,
             has_direct_kv_events,
+            min_initial_workers_satisfied,
         )
         .await?;
 

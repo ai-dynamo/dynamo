@@ -167,7 +167,16 @@ impl StartupRecovery {
             }
             None => {
                 state.expected.remove(&worker);
-                state.attempts.remove(&worker);
+                // Keep versioned attempts until the V2 scope/projection fence
+                // retires them; a brief ambiguity seen only by the legacy
+                // membership watch must not erase a still-warm V2 completion.
+                if state
+                    .attempts
+                    .get(&worker)
+                    .is_some_and(|(source, _, _)| !source.versioned)
+                {
+                    state.attempts.remove(&worker);
+                }
             }
         }
         state.completed += state.counted(&worker);
@@ -1029,6 +1038,159 @@ mod tests {
         assert_eq!(
             Expected::from_status(&KvSourceStatus::Suppressed, v2_worker, &resolved),
             Some(Expected::Versioned)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn brief_endpoint_ambiguity_preserves_warm_v2_attempt_until_fence_retires_it() {
+        use dynamo_router_protocol::identity::{
+            CacheSemanticsId, ClusterId, IdentitySource, IndexerDomainId, PoolId, RoutingScopeId,
+            StableDpSlotId,
+        };
+        let custom_endpoint = EndpointId {
+            namespace: "test".into(),
+            component: "kv".into(),
+            name: "state".into(),
+        };
+        let v2_worker = WorkerWithDpRank::new(0, 0);
+        let owner = CacheOwnerId::new(
+            PoolId::new(
+                IndexerDomainId::new(
+                    CacheSemanticsId::new([1; 16], IdentitySource::Explicit),
+                    RoutingScopeId::new([2; 16], IdentitySource::Explicit),
+                ),
+                ClusterId::new(3),
+            ),
+            StableDpSlotId::new([4; 16], IdentitySource::Explicit),
+        );
+
+        let resolved_view = || {
+            let mut m = view(1);
+            m.kv_event_publishing_enabled.insert(0, Some(true));
+            m.kv_event_source_mode
+                .insert(0, Some("state_agent_v2".into()));
+            m.sources.insert(v2_worker, KvSourceStatus::Suppressed);
+            m
+        };
+        let ambiguous_view = || {
+            let mut m = view(2);
+            let endpoints = vec![custom_endpoint.clone(), m.serving_endpoint.clone()];
+            m.endpoint_resolution = KvStateEndpointResolution::Ambiguous {
+                endpoints: endpoints.clone(),
+            };
+            m.kv_event_publishing_enabled.insert(0, Some(true));
+            m.kv_event_source_mode
+                .insert(0, Some("state_agent_v2".into()));
+            m.kv_event_publishing_enabled.insert(1, Some(true));
+            m.sources.insert(v2_worker, KvSourceStatus::Suppressed);
+            m.sources.insert(
+                WorkerWithDpRank::new(1, 0),
+                KvSourceStatus::Ambiguous(crate::membership::KvSourceAmbiguity::EndpointMapping {
+                    endpoints,
+                }),
+            );
+            m
+        };
+
+        // Case 1: Brief ambiguity seen only by legacy reconciliation while V2 binding stays warm.
+        let gate = StartupRecovery::default();
+        let (mem_tx, mem_rx) = watch::channel(resolved_view());
+        let cancel = CancellationToken::new();
+        reconcile(&gate, &mem_rx);
+
+        gate.register(
+            v2_worker,
+            Source {
+                publisher_id: 10,
+                attachment_generation: Some(1),
+                versioned: true,
+            },
+            Some(owner),
+        )
+        .unwrap()
+        .finish();
+
+        // Start waiting; before SETTLE elapses, a conflicting worker briefly joins and leaves.
+        let wait = gate.wait(mem_rx.clone(), &cancel);
+        tokio::pin!(wait);
+        assert!(futures::poll!(&mut wait).is_pending());
+
+        // Legacy membership reconciliation observes Ambiguous and suspends expectation,
+        // while V2 never withdraws the owner because its watch coalesces to the restored endpoint.
+        mem_tx.send_replace(ambiguous_view());
+        reconcile(&gate, &mem_rx);
+        assert_eq!(gate.0.state.lock().expected.len(), 0);
+        assert_eq!(gate.0.state.lock().completed, 0);
+
+        // Conflicting worker leaves; endpoint resolves again without any new V2 attempt.
+        mem_tx.send_replace(resolved_view());
+        reconcile(&gate, &mem_rx);
+        assert_eq!(gate.0.state.lock().expected.len(), 1);
+        assert_eq!(gate.0.state.lock().completed, 1);
+
+        let started = Instant::now();
+        wait.await.unwrap();
+        assert!(started.elapsed() < MAX_WAIT);
+
+        // Case 2: When the V2 scope fence actually observes ambiguity and withdraws all owners,
+        // the V2 attempt is retired and startup must wait for a fresh V2 attempt once resolved.
+        let gate = StartupRecovery::default();
+        let (mem_tx, mem_rx) = watch::channel(resolved_view());
+        reconcile(&gate, &mem_rx);
+        gate.register(
+            v2_worker,
+            Source {
+                publisher_id: 10,
+                attachment_generation: Some(1),
+                versioned: true,
+            },
+            Some(owner),
+        )
+        .unwrap()
+        .finish();
+
+        mem_tx.send_replace(ambiguous_view());
+        reconcile(&gate, &mem_rx);
+        gate.invalidate_owners(None);
+
+        mem_tx.send_replace(resolved_view());
+        reconcile(&gate, &mem_rx);
+        assert_eq!(gate.0.state.lock().expected.len(), 1);
+        assert_eq!(gate.0.state.lock().completed, 0);
+
+        let wait = gate.wait(mem_rx.clone(), &cancel);
+        tokio::pin!(wait);
+        assert!(tokio::time::timeout(SETTLE * 3, &mut wait).await.is_err());
+
+        gate.register(
+            v2_worker,
+            Source {
+                publisher_id: 10,
+                attachment_generation: Some(1),
+                versioned: true,
+            },
+            Some(owner),
+        )
+        .unwrap()
+        .finish();
+        tokio::time::timeout(SETTLE * 3, wait)
+            .await
+            .expect("must settle once replacement V2 attempt completes")
+            .unwrap();
+
+        // Case 3: Legacy (non-versioned) attempts are still cleared when expectation becomes None.
+        let gate = StartupRecovery::default();
+        let legacy_worker = WorkerWithDpRank::new(0, 0);
+        gate.expect(legacy_worker, Some(Expected::Legacy(7)));
+        register(&gate, 0, 7).finish();
+        assert_eq!(gate.0.state.lock().completed, 1);
+
+        gate.expect(legacy_worker, None);
+        gate.expect(legacy_worker, Some(Expected::Legacy(7)));
+        assert_eq!(
+            gate.0.state.lock().completed,
+            0,
+            "legacy attempts must be cleared when expectation drops to None"
         );
     }
 }

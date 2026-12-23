@@ -816,7 +816,7 @@ impl ModelWatcher {
                     };
                     let mut chooser = self
                         .manager
-                        .kv_chooser_for_with_plugins_and_client(
+                        .kv_chooser_for_with_plugins_and_client_with_initial_workers_satisfied(
                             load_ctx.client().clone(),
                             card.kv_cache_block_size,
                             &chooser_plugins,
@@ -828,6 +828,7 @@ impl ModelWatcher {
                             card.runtime_config.hash_lookahead_tokens(),
                             load_ctx.scheduler_load_sender(),
                             load_ctx.cancellation_token(),
+                            min_initial_workers_satisfied,
                         )
                         .await?;
                     Arc::get_mut(&mut chooser)

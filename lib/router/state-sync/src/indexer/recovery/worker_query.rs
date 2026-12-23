@@ -322,7 +322,14 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
             slot.startup_expected = expected;
         }
         if matches!(status, KvSourceStatus::Suppressed) {
+            let deactivated_attempt = slot
+                .active
+                .as_ref()
+                .and_then(|binding| binding.startup_attempt.clone());
             let deactivated = self.deactivate_locked(key, &mut slot).await;
+            if let Some(attempt) = deactivated_attempt {
+                attempt.invalidate();
+            }
             let reset_source = slot.pending_reset.take().or(deactivated);
             if let Some(source_id) = reset_source
                 && let Err(error) = self.reset_rank_or_fence(key, &source_id, &mut slot).await
