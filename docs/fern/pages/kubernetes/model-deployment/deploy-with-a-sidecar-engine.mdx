@@ -240,7 +240,8 @@ both the SGLang engine and the `runtime` container. Use a separate Secret key
 for the operator token. If the engine uses `--admin-api-key`, the runtime value
 must match that key. On v0.5.23, the runtime can omit the native admin key.
 If SGLang 1.0.0 or later also uses `--api-key`, set `SGLANG_API_KEY` on the
-runtime from that key to allow the topology lookup for named tensor checks.
+runtime from the same Secret key. The sidecar uses it for native HTTP generation
+and the `/server_info` startup and topology checks.
 
 Forward the worker Pod's system port (`9090` by default) and leave the command
 running. Repeat for each worker Pod you want to compare.

@@ -9,6 +9,8 @@ use dynamo_runtime::engine_routes::{EngineHttpRequest, EngineHttpResponse, Engin
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use crate::native_http::credential;
+
 const ROUTE: &str = "control/weights_checker";
 const TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -16,19 +18,6 @@ const TIMEOUT: Duration = Duration::from_secs(300);
 struct NativeCredentials {
     admin: Option<HeaderValue>,
     api: Option<HeaderValue>,
-}
-
-fn credential(name: &str) -> anyhow::Result<Option<HeaderValue>> {
-    match std::env::var(name) {
-        Ok(key) if !key.is_empty() => {
-            let mut value = HeaderValue::from_str(&format!("Bearer {key}"))
-                .map_err(|_| anyhow::anyhow!("invalid bearer key in {name}"))?;
-            value.set_sensitive(true);
-            Ok(Some(value))
-        }
-        Ok(_) | Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => anyhow::bail!("invalid bearer key in {name}"),
-    }
 }
 
 pub(crate) fn register(
