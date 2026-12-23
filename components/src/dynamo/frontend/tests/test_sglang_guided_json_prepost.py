@@ -1465,3 +1465,55 @@ class TestGuidedJsonFifthReviewRegressions:
         post.process_output({"token_ids": [], "finish_reason": "length"})
         assert post.locally_finished
         assert post.post_stop_token_count() == 1
+
+    def test_framing_held_context_stays_bounded_across_batches(self):
+        # Successive batches that each end in held text must not
+        # accumulate the released prefix as decode context for the
+        # hold: ",[1]" releases the previous bracket and holds the
+        # next, and a stream of "]" holds the last two while
+        # releasing one per batch. Either way the saved context
+        # grew with the response and was recopied per batch --
+        # quadratic copying for a one-character hold, even with
+        # logprobs disabled and an unmatched stop.
+        class _DoubleBracketTokenizer:
+            _pieces = {1: "[1", 2: "]", 3: "x", 5: ","}
+            all_special_tokens = ["]]ab<|end_message|>"]
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                return "".join(self._pieces[token_id] for token_id in token_ids)
+
+        def make_post():
+            return SglangStreamingPostProcessor(
+                tokenizer=_DoubleBracketTokenizer(),
+                tool_call_parser=None,
+                reasoning_parser=_reasoning_parser(),
+                guided_json_is_content=True,
+                stop_strings={"ZZZ"},
+            )
+
+        post = make_post()
+        content = ""
+        for _ in range(50):
+            delta = post.process_output({"token_ids": [5, 1, 2], "finish_reason": None})
+            content += delta["delta"].get("content") or ""
+            assert len(post._guided_framing_pending_context_ids) <= 8
+            assert post.undecoded_token_count == 1
+        delta = post.process_output({"token_ids": [3], "finish_reason": None})
+        content += delta["delta"].get("content") or ""
+        assert content == ",[1]" * 50 + "x"
+        assert post.undecoded_token_count == 0
+        assert post.post_stop_token_count() == 0
+
+        post = make_post()
+        content = ""
+        for _ in range(50):
+            delta = post.process_output({"token_ids": [2], "finish_reason": None})
+            if delta is not None:
+                content += delta["delta"].get("content") or ""
+            assert len(post._guided_framing_pending_context_ids) <= 8
+        assert post.undecoded_token_count == 2
+        delta = post.process_output({"token_ids": [3], "finish_reason": None})
+        content += delta["delta"].get("content") or ""
+        assert content == "]" * 50 + "x"
+        assert post.undecoded_token_count == 0
+        assert post.post_stop_token_count() == 0

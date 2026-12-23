@@ -3619,9 +3619,21 @@ class SglangStreamingPostProcessor:
             base_context = context_ids
             source_text = original_text
             source_origin = pending_len
-        self._guided_framing_pending_context_ids = base_context + [
-            token_id for token_id, _ in candidates[:first_index]
+        # Only the last few IDs before the hold can affect how its
+        # text decodes (the same bound _prefix_delta uses for its
+        # cluster context). Carrying every ID released since the
+        # hold began made successive batches that each end in held
+        # text -- ",[1]" releasing one bracket and holding the
+        # next, or a stream of "]" holding the last two -- recopy
+        # a context growing with the response: quadratic copying
+        # for a one-character hold.
+        released = [
+            token_id
+            for token_id, _ in candidates[max(0, first_index - 8) : first_index]
         ]
+        if len(released) < 8:
+            released = base_context[-(8 - len(released)) :] + released
+        self._guided_framing_pending_context_ids = released
         self._guided_framing_pending_ids = [token_id for _, token_id, _, _ in remaining]
         self._guided_framing_pending_ranges = [
             (start - pending_start, end - pending_start)
@@ -4074,9 +4086,13 @@ class SglangStreamingPostProcessor:
         framing_pending_len = len(self._guided_framing_pending)
         # Snapshot the framing hold before this segment resolves it:
         # a stop found in the released text drops IDs from the
-        # hold, so the stop boundary below must span them.
-        framing_held_ids = list(self._guided_framing_pending_ids)
-        framing_held_context_ids = list(self._guided_framing_pending_context_ids)
+        # hold, so the stop boundary below must span them. The
+        # lists are replaced, never mutated, when the hold updates,
+        # so referencing them is a snapshot; copying them on every
+        # segment recopied the hold even for batches that never
+        # touch it.
+        framing_held_ids = self._guided_framing_pending_ids
+        framing_held_context_ids = self._guided_framing_pending_context_ids
         framing_held_source_text = self._guided_framing_pending_source_text
         framing_held_source_origin = (
             self._guided_framing_pending_ranges[0][0]
