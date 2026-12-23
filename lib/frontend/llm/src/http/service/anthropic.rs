@@ -1907,20 +1907,12 @@ mod tests {
             return;
         }
 
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", TEST_PATH])
+        let mut command = crate::test_utils::isolated_command(TEST_PATH);
+        command
             .env(CHILD, "1")
-            .env("DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION", "1")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success()
-                && String::from_utf8_lossy(&output.stdout)
-                    .contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+            .env("DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION", "1");
+        let output = command.output().unwrap();
+        crate::test_utils::assert_isolated_success(&output);
     }
 
     #[tokio::test]
