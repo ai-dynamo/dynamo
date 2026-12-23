@@ -73,7 +73,7 @@ under that prefix.
 
 ### Bundled etcd
 
-The bundled etcd runs without authentication or TLS by default. To require TLS and a client certificate from every client, and to protect administration with a `root` password, first create two Secrets in the release namespace.
+The bundled etcd runs without authentication or TLS by default. To require TLS and a client certificate from every client, and to protect administration with a `root` password, first create the release namespace and the Secrets below.
 
 The server certificate must be signed by your CA, list the etcd service names as subject alternative names, and allow both server and client use, because the etcd chart's own scripts also present it as a client certificate. For a release named `dynamo-platform` in namespace `dynamo-system`:
 
@@ -84,11 +84,24 @@ openssl x509 -req -in server.csr -CA ca.pem -CAkey ca-key.pem -CAcreateserial \
   -days 365 -out server.pem \
   -extfile <(printf "subjectAltName=DNS:dynamo-platform-etcd.dynamo-system.svc.cluster.local,DNS:*.dynamo-platform-etcd-headless.dynamo-system.svc.cluster.local,DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth,clientAuth")
 
-chmod 600 server-key.pem
+# Use a separate CA for member-to-member connections.
+openssl req -x509 -newkey rsa:4096 -nodes -days 365 \
+  -keyout peer-ca-key.pem -out peer-ca.pem -subj "/CN=etcd-peer-ca"
+openssl x509 -req -in server.csr -CA peer-ca.pem -CAkey peer-ca-key.pem -CAcreateserial \
+  -days 365 -out peer.pem \
+  -extfile <(printf "subjectAltName=DNS:dynamo-platform-etcd.dynamo-system.svc.cluster.local,DNS:*.dynamo-platform-etcd-headless.dynamo-system.svc.cluster.local,DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth,clientAuth")
+
+chmod 600 server-key.pem peer-ca-key.pem
+
+# Create the namespace on a fresh installation; reuse it if it already exists.
+kubectl create namespace dynamo-system --dry-run=client -o yaml | kubectl apply -f -
 
 kubectl create secret generic dynamo-etcd-server-tls -n dynamo-system \
   --from-file=tls.crt=server.pem --from-file=tls.key=server-key.pem \
   --from-file=ca.crt=ca.pem
+kubectl create secret generic dynamo-etcd-peer-tls -n dynamo-system \
+  --from-file=tls.crt=peer.pem --from-file=tls.key=server-key.pem \
+  --from-file=ca.crt=peer-ca.pem
 kubectl create secret generic dynamo-etcd-root -n dynamo-system \
   --from-literal=root-password="$(openssl rand -base64 24)"
 ```
@@ -121,15 +134,25 @@ etcd:
     peer:
       secureTransport: true
       enableAuthentication: true
-      existingSecret: dynamo-etcd-server-tls
+      existingSecret: dynamo-etcd-peer-tls
       certFilename: tls.crt
       certKeyFilename: tls.key
       caFilename: ca.crt
 ```
 
-`auth.client.enableAuthentication` makes etcd reject clients without a certificate signed by `ca.crt`, and `auth.rbac.create` creates the `root` user and turns on authentication. The `auth.peer` values apply the same certificate and checks to the peer port `2380`, which etcd members use to talk to each other. Keep them even with one replica: the peer port still listens, and client certificates and RBAC on port `2379` do not cover it. The server certificate already lists the headless service names the peer URLs use.
+`auth.client.enableAuthentication` makes etcd reject clients without a certificate
+signed by `ca.pem`, and `auth.rbac.create` creates the `root` user and turns on
+authentication.
 
-Create a `dynamo` user that can use only the `v1/` keys Dynamo stores. etcd maps the common name of a client certificate to the user, so give Dynamo components a client certificate with `CN=dynamo`, signed by the same CA:
+The `auth.peer` values use `dynamo-etcd-peer-tls` and trust only `peer-ca.pem` on
+port `2380`, which etcd members use to talk to each other. Sign only member
+certificates with this CA; Dynamo client certificates use `ca.pem`. Keep both
+CA private keys out of the cluster. Keep peer TLS enabled even with one replica:
+the peer port still listens, and client certificates and RBAC on port `2379`
+do not cover it. The peer certificate lists the headless service names the
+peer URLs use.
+
+Create a `dynamo` user that can use only the `v1/` keys Dynamo stores. etcd maps the common name of a client certificate to the user, so give Dynamo components a client certificate with `CN=dynamo`, signed by the client CA `ca.pem`:
 
 ```bash
 kubectl exec -n dynamo-system dynamo-platform-etcd-0 -- bash -c '
@@ -220,6 +243,8 @@ spec:
           containers:
             - name: main
               image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:<version>
+              command: [python3, -m, dynamo.vllm]
+              args: [--model, Qwen/Qwen3-0.6B]
               envFrom:
                 - secretRef:
                     name: dynamo-etcd-client
@@ -267,9 +292,28 @@ same `envFrom` reference to that container too.
 Once the pods are running, list the keys Dynamo registered, as the etcd `root`
 user:
 
+For bundled etcd, run the read inside the etcd pod with its TLS and root
+credentials:
+
 ```bash
-etcdctl get --prefix v1/ --keys-only
+kubectl exec -n dynamo-system dynamo-platform-etcd-0 -- bash -c '
+  etcdctl --endpoints=https://127.0.0.1:2379 --cacert="$ETCD_TRUSTED_CA_FILE" \
+    --cert="$ETCD_CERT_FILE" --key="$ETCD_KEY_FILE" \
+    --user=root --password="$(cat "$ETCD_ROOT_PASSWORD_FILE")" \
+    get --prefix v1/ --keys-only
+'
 ```
+
+For external etcd, use the endpoint and administrator credentials from your
+setup. Replace the example endpoint and file names with your own:
+
+```bash
+etcdctl --endpoints=https://my-etcd.etcd.svc.cluster.local:2379 \
+  --cacert=ca.pem --cert=admin.pem --key=admin-key.pem --user=root \
+  get --prefix v1/ --keys-only
+```
+
+`--user=root` prompts for the root password.
 
 The output includes keys under `v1/instances/` and `v1/mdc/`. A component
 whose container lacks the `ETCD_AUTH_*` variables keeps logging
