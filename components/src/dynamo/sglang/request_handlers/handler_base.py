@@ -975,7 +975,7 @@ class BaseWorkerHandler(
             "control/update_weights_from_ipc": self.update_weights_from_ipc,
             "control/update_weight_version": self.update_weight_version,
         }
-        if getattr(self.config.dynamo_args, "enable_rl", False):
+        if self.config.dynamo_args.enable_rl:
             built_in_routes.update(weight_update_routes)
         # Register elastic-EP scaling only on workers whose engine can serve it
         # (see _supports_elastic_ep); the rest simply don't expose the route.

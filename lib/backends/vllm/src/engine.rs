@@ -41,6 +41,7 @@ pub struct VllmEngine {
     lora_downloader: OnceCell<LoRADownloader>,
     is_lora_enabled: bool,
     is_hot_swap_requested: bool,
+    enable_rl: bool,
     lifecycle: lora::LoraLifecycle,
     routing_image_token_id: OnceCell<Option<u32>>,
     cancel: CancellationToken,
@@ -130,10 +131,12 @@ impl VllmEngine {
         model: DiscoveredModel,
         mode: DisaggregationMode,
         transport: GrpcTransportConfig,
+        enable_rl: bool,
     ) -> Self {
         Self {
             is_lora_enabled: lora_serving_enabled() && model.supports_lora(),
             is_hot_swap_requested: is_hot_swap_requested(),
+            enable_rl,
             endpoint,
             model,
             mode,
@@ -228,7 +231,7 @@ impl VllmEngine {
             .enable_rl
             .then(|| model.rl_worker_metadata(rl_admin_base_url, rl_world_size))
             .transpose()?;
-        let mut engine = Self::new(endpoint, model.clone(), mode, transport);
+        let mut engine = Self::new(endpoint, model.clone(), mode, transport, worker.enable_rl);
         engine.engine_gates_reasoning =
             model.reports_proto_0_6() && model.reasoning_parser().is_some();
         // TODO: Remove this version check and default to `true` once the sidecar drops vLLM < 0.33.
@@ -287,6 +290,9 @@ impl VllmEngine {
     }
 
     fn rl_updates(&self) -> Vec<String> {
+        if !self.enable_rl {
+            return Vec::new();
+        }
         let Some(capabilities) = self.model.rl_capabilities() else {
             return Vec::new();
         };
@@ -1780,7 +1786,9 @@ mod tests {
                 }
             }
             let model = DiscoveredModel::from_proto(model_info(), server).unwrap();
-            let (engine, _) = VllmEngine::from_discovered(options("aggregated"), model).unwrap();
+            let mut options = options("aggregated");
+            options.worker.enable_rl = true;
+            let (engine, _) = VllmEngine::from_discovered(options, model).unwrap();
             let supported = flags == Some((true, true));
             assert_eq!(
                 engine
@@ -1807,6 +1815,51 @@ mod tests {
                 );
                 assert!(engine.client.get().is_none());
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn weight_updates_require_rl_without_disabling_lora_or_controls() {
+        for enable_rl in [false, true] {
+            let model = DiscoveredModel::from_proto(model_info(), server_info()).unwrap();
+            let mut options = options("aggregated");
+            options.worker.enable_rl = enable_rl;
+            let (engine, config) = VllmEngine::from_discovered(options, model).unwrap();
+            let engine = engine.with_lora_enabled(true);
+            let updates = engine.supported_updates().await.unwrap();
+
+            assert_eq!(config.enable_rl, enable_rl);
+            assert!(updates.contains(&lora::LOAD_LORA.to_string()));
+            assert!(updates.contains(&lora::UNLOAD_LORA.to_string()));
+            assert!(updates.contains(&lora::LIST_LORAS.to_string()));
+            for update in [
+                "update_weight_version",
+                "init_weight_transfer_engine",
+                "start_weight_update",
+                "update_weights",
+                "finish_weight_update",
+                "start_draft_weight_update",
+            ] {
+                assert_eq!(updates.iter().any(|name| name == update), enable_rl);
+                if !enable_rl {
+                    assert_eq!(
+                        engine
+                            .engine_update(update.into(), json!({}))
+                            .await
+                            .unwrap(),
+                        unsupported("update", update)
+                    );
+                }
+            }
+            assert!(
+                engine
+                    .supported_controls()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|name| name == "sleep")
+            );
+            assert!(engine.client.get().is_none());
         }
     }
 

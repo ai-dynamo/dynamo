@@ -562,7 +562,9 @@ def test_configured_engine_route_cannot_replace_built_in_route(reserved_path):
     handler = object.__new__(DecodeWorkerHandler)
     handler.engine = SimpleNamespace(custom_method=lambda: None)
     handler.config = SimpleNamespace(
-        dynamo_args=SimpleNamespace(engine_routes=[f"{reserved_path}=custom_method"])
+        dynamo_args=SimpleNamespace(
+            engine_routes=[f"{reserved_path}=custom_method"], enable_rl=False
+        )
     )
 
     registered_routes = []
@@ -611,13 +613,9 @@ def test_engine_generate_capability_registration_gate(
     )
 
 
-@pytest.mark.parametrize(
-    ("rl_args", "rl_enabled"),
-    [({}, False), ({"enable_rl": False}, False), ({"enable_rl": True}, True)],
-    ids=["no-enable-rl-attribute", "rl-disabled", "rl-enabled"],
-)
+@pytest.mark.parametrize("rl_enabled", [False, True], ids=["rl-disabled", "rl-enabled"])
 def test_builtin_engine_routes_register_weight_updates_only_when_rl_enabled(
-    monkeypatch, rl_args, rl_enabled
+    monkeypatch, rl_enabled
 ):
     handler = object.__new__(DecodeWorkerHandler)
     handler.engine = SimpleNamespace(
@@ -630,7 +628,7 @@ def test_builtin_engine_routes_register_weight_updates_only_when_rl_enabled(
     )
     handler.generate_endpoint = object()
     handler.config = SimpleNamespace(
-        dynamo_args=SimpleNamespace(engine_routes=[], **rl_args)
+        dynamo_args=SimpleNamespace(engine_routes=[], enable_rl=rl_enabled)
     )
 
     registered_routes = []

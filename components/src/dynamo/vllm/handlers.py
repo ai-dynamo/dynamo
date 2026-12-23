@@ -231,7 +231,6 @@ _DESTROY_WEIGHT_UPDATE_GROUP_RPCS: Final = frozenset(
 
 
 def _engine_rpc_error(rpc: Any, allowed: frozenset[str]) -> dict | None:
-    """Return an error response when ``rpc`` is not one of ``allowed``."""
     if isinstance(rpc, str) and rpc in allowed:
         return None
     return {
