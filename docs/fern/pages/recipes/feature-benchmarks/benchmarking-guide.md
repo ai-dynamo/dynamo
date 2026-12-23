@@ -115,12 +115,23 @@ examples in [examples/backends](https://github.com/ai-dynamo/dynamo/tree/main/ex
 
 #### Step 2: Port-Forward and Run a Single Benchmark
 
-> **Wait for model readiness.** Before benchmarking, ensure your deployment has fully loaded the model. Check pod logs or hit the health endpoint (`curl http://localhost:8000/health`) — it should return `200 OK` before you proceed.
-
 ```bash
 # Port-forward the frontend service
 kubectl port-forward -n <namespace> svc/<frontend-service-name> 8000:8000 > /dev/null 2>&1 &
+```
 
+Check the exact model you pass to AIPerf. URL-encode special characters in the model name and replace
+`org/model-name` in the example.
+
+```bash
+curl -i --max-time 5 'http://localhost:8000/v1/models/org/model-name/ready'
+```
+
+Start the benchmark after the probe returns `200 OK` and the JSON body contains `"ready": true`.
+If the readiness endpoint is unavailable or [the model ID conflicts with the probe](../../kubernetes/operations/observability.mdx#use-model-specific-frontend-readiness),
+confirm that a short inference request to the benchmark model succeeds before starting the run.
+
+```bash
 # Run a single benchmark
 aiperf profile \
     --model <your-model-name> \
@@ -325,9 +336,9 @@ Deploy a `DynamoGraphDeployment` using a matching
 [Dynamo Recipe](https://github.com/ai-dynamo/dynamo/tree/main/recipes), the
 [Model Deployment](../../kubernetes/model-deployment/introduction.mdx), or the backend
 examples in [examples/backends](https://github.com/ai-dynamo/dynamo/tree/main/examples/backends).
-Ensure it has a frontend service exposed and the model is fully loaded before
-running benchmarks — check pod logs or verify the health endpoint returns
-`200 OK`.
+Expose the frontend service, then run the [model readiness check](#step-2-port-forward-and-run-a-single-benchmark)
+from inside the cluster. Use the same frontend service URL and model name configured for the
+benchmark job.
 
 #### Step 2: Configure and Run Benchmark Job
 
