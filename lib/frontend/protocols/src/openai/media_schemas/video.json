@@ -167,6 +167,14 @@
             ],
             "format": "double",
             "description": "Inference time in seconds"
+          },
+          "peak_memory_mb": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Peak GPU memory of the job in MiB, when the engine reports it (vLLM-Omni reports the\nprimary rank's caching-allocator high-water mark)"
           }
         }
       },
