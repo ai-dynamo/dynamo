@@ -529,6 +529,56 @@ curl -s http://localhost:8000/v1/videos/sync \
 
 The response returns a video URL or base64 data depending on `response_format` (e.g. `{"object": "video", "status": "completed", "data": [{"url": "file:///tmp/dynamo_media/videos/req-abc123.mp4"}]}`).
 
+## Sidecar for `vllm serve --omni`
+
+To serve an unmodified `vllm serve --omni` server through Dynamo, run the video sidecar
+beside it instead of the in-process worker. The sidecar is a CPU-only Dynamo worker: it
+registers the model, sends each request to the server's `/v1/videos/sync` route, and hands
+the MP4 back to the frontend.
+
+Start the server on an internal port, then the frontend and the sidecar on the same host:
+
+```bash
+vllm serve Wan-AI/Wan2.1-T2V-1.3B-Diffusers --omni --port 8091 &
+
+mkdir -p /dev/shm/dynamo-media
+export DYN_VIDEO_JOBS=1 DYN_VIDEO_STATUS_WAIT_MS=20000 \
+  DYN_VIDEO_JOBS_FILE_ROOT=/dev/shm/dynamo-media
+python -m dynamo.frontend &
+python -m dynamo.vllm.omni_video.sidecar \
+  --engine-url http://127.0.0.1:8091 \
+  --model-path Wan-AI/Wan2.1-T2V-1.3B-Diffusers \
+  --served-model-name Wan-AI/Wan2.1-T2V-1.3B-Diffusers &
+```
+
+The sidecar registers the model once the server's `/health` answers. `DYN_VIDEO_JOBS=1`
+makes `POST /v1/videos` create a [video job](../../../reference/components/frontend-configuration.mdx#video-jobs);
+`/v1/videos/sync` still answers with the finished clip. When the frontend and the sidecar
+share `DYN_VIDEO_JOBS_FILE_ROOT`, the sidecar writes the clip to a file under it and the
+frontend serves that file. Otherwise the clip travels as base64.
+
+Create a job, read its status, and download the clip:
+
+```bash
+ID=$(curl -s http://localhost:8000/v1/videos \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
+    "prompt": "A drone flyover of a mountain landscape",
+    "size": "832x480",
+    "num_frames": 33,
+    "num_inference_steps": 20,
+    "seed": 42
+  }' | jq -r .id)
+curl -s "http://localhost:8000/v1/videos/$ID" | jq .status
+curl -s -o clip.mp4 "http://localhost:8000/v1/videos/$ID/content"
+```
+
+A status read of an unfinished job waits up to `DYN_VIDEO_STATUS_WAIT_MS` and answers as
+soon as the job ends. The sidecar sends the server the fields its own `/v1/videos` route
+takes: `nvext` video fields under the same names, and top-level fields that Dynamo does not
+define, such as `num_frames`, `flow_shift`, or `extra_params`, unchanged.
+
 ## MiniMax-H3
 
 The initial MiniMax-H3 qualification serves text-to-video-and-audio (T2VA) with
