@@ -4109,11 +4109,20 @@ impl OpenAIPreprocessor {
                 .flatten()
         };
         if self.normalize_tool_call_args {
-            let messages_json = serde_json::to_value(request.messages()).map_err(|error| {
-                invalid_argument_error(format!("Failed to serialize messages: {error}"))
-            })?;
-            crate::prompt::validate_object_only_tool_call_arguments(&messages_json)
-                .map_err(|error| invalid_argument_error(format!("{error:#}")))?;
+            match request.typed_messages() {
+                Some(messages) => {
+                    crate::prompt::validate_object_only_tool_call_arguments_typed(messages)
+                        .map_err(|error| invalid_argument_error(format!("{error:#}")))?
+                }
+                None => {
+                    let messages_json =
+                        serde_json::to_value(request.messages()).map_err(|error| {
+                            invalid_argument_error(format!("Failed to serialize messages: {error}"))
+                        })?;
+                    crate::prompt::validate_object_only_tool_call_arguments(&messages_json)
+                        .map_err(|error| invalid_argument_error(format!("{error:#}")))?;
+                }
+            }
         }
         let formatted_prompt = if self.normalize_tool_call_args
             || emulate_continuation
