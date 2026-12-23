@@ -1449,7 +1449,21 @@ async fn sglang_native_http_unready_degrades_to_grpc() {
 
 async fn start_http_engine(fixture: &sglang_fixture::Fixture) -> dynamo_sglang::SglangEngine {
     let engine = fixture.engine().await;
-    let config = engine.start(0).await.unwrap();
+    let no_proxy = std::env::var("NO_PROXY")
+        .or_else(|_| std::env::var("no_proxy"))
+        .map_or_else(
+            |_| "127.0.0.1".to_string(),
+            |value| format!("127.0.0.1,{value}"),
+        );
+    let config = temp_env::async_with_vars(
+        [
+            ("NO_PROXY", Some(no_proxy.as_str())),
+            ("no_proxy", Some(no_proxy.as_str())),
+        ],
+        engine.start(0),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         config.runtime_data.get("sglang_generate"),
         Some(&json!(true))
@@ -2080,22 +2094,7 @@ async fn sglang_worker_weight_checksums_use_one_native_check_for_all_ranks() {
     for peer in &mut peers {
         peer.serve_http(Controller::default()).await;
     }
-    let engine = peers[0].engine().await;
-    let no_proxy = std::env::var("NO_PROXY")
-        .or_else(|_| std::env::var("no_proxy"))
-        .map_or_else(
-            |_| "127.0.0.1".to_string(),
-            |value| format!("127.0.0.1,{value}"),
-        );
-    temp_env::async_with_vars(
-        [
-            ("NO_PROXY", Some(no_proxy.as_str())),
-            ("no_proxy", Some(no_proxy.as_str())),
-        ],
-        engine.start(0),
-    )
-    .await
-    .unwrap();
+    let engine = start_http_engine(&peers[0]).await;
     peers[0].http().require_weight_check_auth();
     let runtime = DistributedRuntime::new(
         Runtime::from_current().unwrap(),
