@@ -56,7 +56,9 @@ def _registered_engine_routes(handler, configured_routes=None):
             registered[path] = route_handler
 
     handler.config = SimpleNamespace(
-        dynamo_args=SimpleNamespace(engine_routes=configured_routes or [])
+        dynamo_args=SimpleNamespace(
+            engine_routes=configured_routes or [], enable_rl=False
+        )
     )
     handler.register_engine_routes(Runtime())
     return registered
