@@ -569,25 +569,23 @@ class PrometheusAPIClient:
         # embedded KV router builds its metrics from the worker Component, so
         # they carry the worker suffix the operator injects. A standalone
         # LocalRouter registers under the base namespace and never receives that
-        # suffix. Try the worker namespace first, then the base one, so both
-        # topologies resolve without changing what the runtime emits.
-        candidates = []
-        if namespace:
-            candidates.append(namespace)
-        if self.dynamo_namespace not in candidates:
-            candidates.append(self.dynamo_namespace)
+        # suffix. Try the worker namespace first, then the base one with any
+        # worker hash, so a router that kept its pre-rollout label resolves too.
+        ns_filters = []
+        if namespace and namespace != self.dynamo_namespace:
+            ns = namespace.replace("-", "_")
+            ns_filters.append(f'{prometheus_names.labels.NAMESPACE}="{ns}"')
+        ns_filters.append(self._router_namespace_filter())
 
         try:
-            for candidate in candidates:
-                ns = candidate.replace("-", "_")
-                ns_filter = f'{prometheus_names.labels.NAMESPACE}="{ns}"'
+            for ns_filter in ns_filters:
                 query = (
                     f"sum(increase({full_metric_name}_sum{{{ns_filter}}}[{interval}])) / "
                     f"sum(increase({full_metric_name}_count{{{ns_filter}}}[{interval}]))"
                 )
                 result = self.prom.custom_query(query=query)
                 if not result:
-                    # No series under this namespace. Try the next candidate.
+                    # No series under this namespace. Try the next filter.
                     continue
                 value = float(result[0]["value"][1])
                 # NaN means the series exist and the window was idle. That is an
