@@ -12,6 +12,8 @@
 
 `src/shared_cache/metrics.rs` reports live handshakes, reconnects, decoded and filtered events, index entries and last event time on the frontend. Compare event rates with the connection count to distinguish an idle publisher from a disconnected one. Keep filter reasons bounded and update counters once per batch. The entry gauge follows the index capacity check across object keys, linker pages and groups.
 
+Compare `dynamo_router_overhead_shared_cache_match_seconds` with the full query histogram in milliseconds to isolate the cost of local index matching. Start the timer after page hashing and stop it before applying the prefetch threshold.
+
 ## Test
 
 ```bash

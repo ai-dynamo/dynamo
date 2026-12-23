@@ -527,6 +527,8 @@ class routing_overhead:
     TOTAL_MS = "overhead_total_ms"
     # Time spent querying the shared KV cache (Mooncake)
     SHARED_CACHE_QUERY_MS = "overhead_shared_cache_query_ms"
+    # Elapsed time matching precomputed page hashes against the local HiCache index.
+    SHARED_CACHE_MATCH_SECONDS = "overhead_shared_cache_match_seconds"
     # Total shared cache failures (query and subscriber failures)
     SHARED_CACHE_ERRORS_TOTAL = "shared_cache_errors_total"
     # Mooncake subscriptions with a completed ZMTP handshake.

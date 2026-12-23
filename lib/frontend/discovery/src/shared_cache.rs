@@ -18,7 +18,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
@@ -806,6 +806,7 @@ impl SharedKvCache for HicacheSharedKvCache {
         }
 
         let tenant: Arc<str> = config.tenant_id().into();
+        let timing = RoutingOverheadMetrics::get().map(|m| (&m.shared_cache_match, Instant::now()));
         let page_hits = page_hashes
             .iter()
             .map(|page_hash| {
@@ -839,6 +840,9 @@ impl SharedKvCache for HicacheSharedKvCache {
             })
             .collect::<Vec<_>>();
 
+        if let Some((histogram, start)) = timing {
+            histogram.observe(start.elapsed().as_secs_f64());
+        }
         let min_load_blocks = config
             .prefetch_threshold
             .map_or(0, |tokens| tokens.div_ceil(config.page_size));
@@ -1048,6 +1052,23 @@ mod tests {
             .await
             .unwrap()
             .total_hits()
+    }
+
+    #[tokio::test]
+    async fn local_match_records_a_sample_on_a_cache_miss() {
+        let registry = prometheus::Registry::new();
+        RoutingOverheadMetrics::register(&registry, 42).unwrap();
+        let histogram = &RoutingOverheadMetrics::get().unwrap().shared_cache_match;
+        assert!(
+            registry
+                .gather()
+                .iter()
+                .any(|f| f.name() == "dynamo_router_overhead_shared_cache_match_seconds")
+        );
+        let cache = HicacheSharedKvCache::new(runtime_watch_with_config(mooncake_config()));
+        let before = histogram.get_sample_count();
+        assert_eq!(hits(&cache).await, 0);
+        assert!(histogram.get_sample_count() > before);
     }
 
     #[test]
