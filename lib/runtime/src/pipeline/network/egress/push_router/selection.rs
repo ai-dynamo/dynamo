@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{PushRouter, RouterMode};
 use crate::{
-    component::{DeviceType, RoutingInstances},
+    component::{DeviceType, InstanceProbe, ProbeClaim, RoutingInstances},
     engine::Data,
     error::{DynamoError, ErrorType},
     pipeline::error::PipelineError,
@@ -66,6 +66,23 @@ where
                     self.client.endpoint.id()
                 )
             })
+    }
+
+    /// [`Self::select_by`], claiming the probe of a half-open pick. A busy pick selects once
+    /// more; a second busy pick (the only instance left) is sent without a probe.
+    pub(super) fn select_claiming(
+        &self,
+        mode: RouterMode,
+        request: Option<&T>,
+    ) -> anyhow::Result<(SelectedInstance, Option<InstanceProbe>)> {
+        let mut selected = self.select_by(mode, request)?;
+        let mut claim = self.client.begin_probe(selected.instance_id);
+        if matches!(claim, ProbeClaim::Busy) {
+            // Advances round-robin twice and drops the first pick's reservation; harmless.
+            selected = self.select_by(mode, request)?;
+            claim = self.client.begin_probe(selected.instance_id);
+        }
+        Ok((selected, claim.into_probe()))
     }
 
     /// Pick a free instance by `mode`. A selector that reads in-flight counts picks under

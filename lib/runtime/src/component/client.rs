@@ -91,10 +91,23 @@ pub struct RoutingInstanceCounts {
     pub free: usize,
 }
 
+/// Local fault inhibition of one instance, set by `report_instance_down`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Inhibition {
+    /// Not routable until this deadline.
+    Until(Instant),
+    /// The deadline passed: routable until one request claims the probe.
+    HalfOpen,
+    /// The probe is in flight: not routable until it succeeds or is released.
+    Probing,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct RoutingInstances {
     discovered_ids: Vec<u64>,
     routable_ids: Vec<u64>,
+    inhibitions: HashMap<u64, Inhibition>,
+    next_inhibition_expiry: Option<Instant>,
     monitor_overloaded_ids: HashSet<u64>,
     request_overload_deadlines: HashMap<u64, Instant>,
     next_request_overload_expiry: Option<Instant>,
@@ -117,23 +130,47 @@ impl RoutingInstances {
         Self::from_parts(
             discovered_ids.clone(),
             discovered_ids,
+            HashMap::new(),
             HashSet::new(),
             HashMap::new(),
             availability_initialized,
         )
     }
 
+    /// Inhibited and probing instances are not routable, unless only probing ones remain.
     fn from_parts(
         mut discovered_ids: Vec<u64>,
         mut routable_ids: Vec<u64>,
+        inhibitions: HashMap<u64, Inhibition>,
         monitor_overloaded_ids: HashSet<u64>,
         request_overload_deadlines: HashMap<u64, Instant>,
         availability_initialized: bool,
     ) -> Self {
         discovered_ids.sort_unstable();
         discovered_ids.dedup();
+        routable_ids.retain(|id| {
+            !matches!(
+                inhibitions.get(id),
+                Some(Inhibition::Until(_) | Inhibition::Probing)
+            )
+        });
+        if routable_ids.is_empty() {
+            routable_ids.extend(
+                discovered_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| inhibitions.get(id) == Some(&Inhibition::Probing)),
+            );
+        }
         routable_ids.sort_unstable();
         routable_ids.dedup();
+        let next_inhibition_expiry = inhibitions
+            .values()
+            .filter_map(|inhibition| match inhibition {
+                Inhibition::Until(deadline) => Some(*deadline),
+                _ => None,
+            })
+            .min();
         let mut overloaded_ids = monitor_overloaded_ids.clone();
         let next_request_overload_expiry = request_overload_deadlines.values().min().copied();
         overloaded_ids.extend(request_overload_deadlines.keys().copied());
@@ -142,6 +179,8 @@ impl RoutingInstances {
         Self {
             discovered_ids,
             routable_ids,
+            inhibitions,
+            next_inhibition_expiry,
             monitor_overloaded_ids,
             request_overload_deadlines,
             next_request_overload_expiry,
@@ -211,32 +250,51 @@ impl RoutingInstances {
         let mut request_overload_deadlines = self.request_overload_deadlines.clone();
         request_overload_deadlines
             .retain(|id, _| !old_discovered_ids.contains(id) || new_discovered_ids.contains(id));
+        // Discovery restores no instance before its own inhibition ends.
+        let mut inhibitions = self.inhibitions.clone();
+        inhibitions
+            .retain(|id, _| !old_discovered_ids.contains(id) || new_discovered_ids.contains(id));
+        let now = Instant::now();
+        for inhibition in inhibitions.values_mut() {
+            if matches!(inhibition, Inhibition::Until(deadline) if *deadline <= now) {
+                *inhibition = Inhibition::HalfOpen;
+            }
+        }
 
         let availability_initialized = self.availability_initialized || !discovered_ids.is_empty();
         Self::from_parts(
             discovered_ids.clone(),
             discovered_ids,
+            inhibitions,
             monitor_overloaded_ids,
             request_overload_deadlines,
             availability_initialized,
         )
     }
 
-    fn report_instance_down(&self, instance_id: u64) -> Self {
-        let routable_ids: Vec<u64> = self
-            .routable_ids
-            .iter()
-            .copied()
-            .filter(|id| *id != instance_id)
-            .collect();
-
+    fn set_inhibition(&self, instance_id: u64, inhibition: Option<Inhibition>) -> Self {
+        let mut inhibitions = self.inhibitions.clone();
+        match inhibition {
+            Some(inhibition) => inhibitions.insert(instance_id, inhibition),
+            None => inhibitions.remove(&instance_id),
+        };
+        let mut routable_ids = self.routable_ids.clone();
+        if self.discovered_ids.binary_search(&instance_id).is_ok() {
+            routable_ids.push(instance_id);
+        }
         Self::from_parts(
             self.discovered_ids.clone(),
             routable_ids,
+            inhibitions,
             self.monitor_overloaded_ids.clone(),
             self.request_overload_deadlines.clone(),
             self.availability_initialized,
         )
+    }
+
+    fn has_expired_inhibition(&self, now: Instant) -> bool {
+        self.next_inhibition_expiry
+            .is_some_and(|deadline| deadline <= now)
     }
 
     #[cfg(any(test, feature = "testing"))]
@@ -246,6 +304,7 @@ impl RoutingInstances {
         Self::from_parts(
             self.discovered_ids.clone(),
             routable_ids,
+            self.inhibitions.clone(),
             self.monitor_overloaded_ids.clone(),
             self.request_overload_deadlines.clone(),
             self.availability_initialized,
@@ -256,6 +315,7 @@ impl RoutingInstances {
         Self::from_parts(
             self.discovered_ids.clone(),
             self.routable_ids.clone(),
+            self.inhibitions.clone(),
             overloaded_ids,
             HashMap::new(),
             self.availability_initialized,
@@ -271,6 +331,7 @@ impl RoutingInstances {
         Self::from_parts(
             self.discovered_ids.clone(),
             self.routable_ids.clone(),
+            self.inhibitions.clone(),
             self.monitor_overloaded_ids.clone(),
             request_overload_deadlines,
             self.availability_initialized,
@@ -288,6 +349,7 @@ impl RoutingInstances {
         Self::from_parts(
             self.discovered_ids.clone(),
             self.routable_ids.clone(),
+            self.inhibitions.clone(),
             self.monitor_overloaded_ids.clone(),
             request_overload_deadlines,
             self.availability_initialized,
@@ -302,6 +364,7 @@ impl RoutingInstances {
         Self::from_parts(
             self.discovered_ids.clone(),
             self.routable_ids.clone(),
+            self.inhibitions.clone(),
             monitor_overloaded_ids,
             request_overload_deadlines,
             self.availability_initialized,
@@ -370,7 +433,7 @@ impl RoutingInstancesState {
     fn snapshot(&self) -> arc_swap::Guard<Arc<RoutingInstances>> {
         let now = Instant::now();
         let current = self.snapshot.load();
-        if !current.has_expired_request_overload(now) {
+        if !current.has_expired_request_overload(now) && !current.has_expired_inhibition(now) {
             return current;
         }
         drop(current);
@@ -382,16 +445,19 @@ impl RoutingInstancesState {
     fn reconcile_expired_request_overloads(&self, now: Instant) {
         let _guard = self.update_lock.lock().unwrap();
         let current = self.snapshot.load();
-        if !current.has_expired_request_overload(now) {
-            return;
+        let mut next = RoutingInstances::clone(&current);
+        if next.has_expired_request_overload(now) {
+            next = next.clear_expired_request_overloads(now);
         }
-
-        let next = Arc::new(
-            current
-                .clear_expired_request_overloads(now)
-                .sharing_unchanged_sets(&current),
-        );
-        self.snapshot.store(next);
+        if next.has_expired_inhibition(now) {
+            // Reconciling opens every inhibition whose deadline has passed.
+            next = next.reconcile_discovered(next.discovered_ids.clone());
+        }
+        let next = Arc::new(next.sharing_unchanged_sets(&current));
+        self.snapshot.store(next.clone());
+        if next.routable_ids != current.routable_ids {
+            self.publish_routable_ids(&next);
+        }
     }
 
     fn update(
@@ -435,14 +501,45 @@ impl RoutingInstancesState {
         self.snapshot().overloaded_ids()
     }
 
-    fn report_instance_down(&self, instance_id: u64) {
+    fn report_instance_down_until(&self, instance_id: u64, deadline: Instant) {
         // Streams that fail together on one instance each report it. Only the first report
         // changes the routable set. The others would rebuild the snapshot and wake every
-        // watcher with the same set.
-        if !self.snapshot.load().routable_id_set.contains(&instance_id) {
+        // watcher with the same set. A failed probe is not routable but still re-inhibits.
+        let current = self.snapshot.load();
+        if !current.routable_id_set.contains(&instance_id)
+            && current.inhibitions.get(&instance_id) != Some(&Inhibition::Probing)
+        {
             return;
         }
-        self.update(|current| current.report_instance_down(instance_id), true);
+        drop(current);
+        self.update(
+            |current| current.set_inhibition(instance_id, Some(Inhibition::Until(deadline))),
+            true,
+        );
+    }
+
+    fn transition_inhibition(
+        &self,
+        instance_id: u64,
+        from: Inhibition,
+        to: Option<Inhibition>,
+    ) -> bool {
+        if self.snapshot().inhibitions.get(&instance_id) != Some(&from) {
+            return false;
+        }
+        let _guard = self.update_lock.lock().unwrap();
+        let current = self.snapshot.load();
+        if current.inhibitions.get(&instance_id) != Some(&from) {
+            return false;
+        }
+        let next = Arc::new(
+            current
+                .set_inhibition(instance_id, to)
+                .sharing_unchanged_sets(&current),
+        );
+        self.snapshot.store(next.clone());
+        self.publish_routable_ids(&next);
+        true
     }
 
     fn set_overloaded_instances(&self, overloaded_instance_ids: &[u64]) -> bool {
@@ -512,6 +609,47 @@ impl RoutingInstancesState {
     }
 }
 
+/// Whether a request may be sent to an instance; see [`Client::begin_probe`].
+pub(crate) enum ProbeClaim {
+    NotInhibited,
+    Claimed(InstanceProbe),
+    /// Inhibited, or another request holds the probe.
+    Busy,
+}
+
+impl ProbeClaim {
+    pub(crate) fn into_probe(self) -> Option<InstanceProbe> {
+        match self {
+            Self::Claimed(probe) => Some(probe),
+            Self::NotInhibited | Self::Busy => None,
+        }
+    }
+}
+
+/// The one request in flight to a half-open instance; see [`Client::begin_probe`].
+pub(crate) struct InstanceProbe {
+    routing_instances: Arc<RoutingInstancesState>,
+    instance_id: u64,
+}
+
+impl InstanceProbe {
+    pub(crate) fn succeeded(self) {
+        self.routing_instances
+            .transition_inhibition(self.instance_id, Inhibition::Probing, None);
+    }
+}
+
+impl Drop for InstanceProbe {
+    fn drop(&mut self) {
+        // A no-op after success or after a failure re-inhibited the instance.
+        self.routing_instances.transition_inhibition(
+            self.instance_id,
+            Inhibition::Probing,
+            Some(Inhibition::HalfOpen),
+        );
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Client {
     // This is me
@@ -527,8 +665,8 @@ pub struct Client {
     device_types: Arc<ArcSwap<DeviceTypes>>,
     // Client clones and standalone watchers jointly own the reconciliation task.
     instance_avail_owner: Arc<tokio::sync::watch::Receiver<Vec<u64>>>,
-    /// Interval for periodic reconciliation of instance_avail with instance_source.
-    /// This ensures instances removed via `report_instance_down` are eventually restored.
+    /// How long `report_instance_down` inhibits an instance before one probe request may
+    /// reach it, and the interval of periodic reconciliation with instance_source.
     /// A zero value disables local worker inhibition.
     reconcile_interval: Duration,
 }
@@ -835,12 +973,44 @@ impl Client {
             return;
         }
 
-        self.routing_instances.report_instance_down(instance_id);
+        self.routing_instances
+            .report_instance_down_until(instance_id, Instant::now() + self.reconcile_interval);
         tracing::debug!(
             instance_id,
             routing_event = "worker_inhibited",
             "inhibiting instance"
         );
+    }
+
+    /// Claim the single probe of a half-open instance. Dropping the probe without
+    /// [`InstanceProbe::succeeded`] or a new failure lets the next request probe it.
+    pub(crate) fn begin_probe(&self, instance_id: u64) -> ProbeClaim {
+        let snapshot = self.routing_instances.snapshot();
+        if snapshot.inhibitions.is_empty() {
+            return ProbeClaim::NotInhibited;
+        }
+        match snapshot.inhibitions.get(&instance_id) {
+            None => return ProbeClaim::NotInhibited,
+            Some(Inhibition::HalfOpen) => {}
+            Some(Inhibition::Until(_) | Inhibition::Probing) => return ProbeClaim::Busy,
+        }
+        drop(snapshot);
+        if !self.routing_instances.transition_inhibition(
+            instance_id,
+            Inhibition::HalfOpen,
+            Some(Inhibition::Probing),
+        ) {
+            return ProbeClaim::Busy;
+        }
+        tracing::debug!(
+            instance_id,
+            routing_event = "worker_probe_started",
+            "sending one probe request to a half-open instance"
+        );
+        ProbeClaim::Claimed(InstanceProbe {
+            routing_instances: self.routing_instances.clone(),
+            instance_id,
+        })
     }
 
     /// Replace the set of overloaded instances reported by the worker monitor.
@@ -958,6 +1128,32 @@ impl Client {
             }
             drop(endpoint_discovery_source);
         });
+    }
+
+    /// A client over a test-controlled instance list, reconciled every `reconcile_interval`.
+    #[cfg(test)]
+    pub(crate) fn for_test_instances(
+        endpoint: Endpoint,
+        instances: Vec<Instance>,
+        reconcile_interval: Duration,
+    ) -> (Self, tokio::sync::watch::Sender<Vec<Instance>>) {
+        let ids = instances.iter().map(Instance::id).collect();
+        let (source_tx, source_rx) = tokio::sync::watch::channel(instances);
+        let source =
+            EndpointDiscoverySource::new(source_rx.clone(), CancellationToken::new().drop_guard());
+        let (routing, available) = RoutingInstancesState::new(ids);
+        let cancel = endpoint.drt().primary_token();
+        let client = Client {
+            endpoint,
+            endpoint_discovery_source: Arc::new(source),
+            instance_source: Arc::new(source_rx),
+            routing_instances: Arc::new(routing),
+            device_types: Arc::default(),
+            instance_avail_owner: Arc::new(available),
+            reconcile_interval,
+        };
+        client.monitor_instance_source_with_cancellation(cancel, false);
+        (client, source_tx)
     }
 
     /// Simulate a complete discovery snapshot for testing.
@@ -1639,18 +1835,18 @@ mod tests {
         assert!(state.set_overloaded_instances(&[1]));
         let before = state.overloaded_ids().unwrap();
 
-        state.report_instance_down(2);
+        state.report_instance_down_until(2, Instant::now() + Duration::from_secs(60));
         assert!(Arc::ptr_eq(&before, &state.overloaded_ids().unwrap()));
     }
 
     #[test]
     fn reporting_an_instance_that_is_already_down_publishes_nothing() {
         let (state, mut available) = RoutingInstancesState::new(vec![1, 2, 3]);
-        state.report_instance_down(2);
+        state.report_instance_down_until(2, Instant::now() + Duration::from_secs(60));
         assert_eq!(*available.borrow_and_update(), vec![1, 3]);
 
         // As when the other streams on that instance fail together with the first.
-        state.report_instance_down(2);
+        state.report_instance_down_until(2, Instant::now() + Duration::from_secs(60));
         assert!(!available.has_changed().unwrap());
     }
 
@@ -1663,7 +1859,7 @@ mod tests {
         state.mark_overloaded_until(2, Instant::now() + Duration::from_secs(60));
         assert!(Arc::ptr_eq(&before, &state.available_ids().unwrap()));
 
-        state.report_instance_down(3);
+        state.report_instance_down_until(3, Instant::now() + Duration::from_secs(60));
         assert_eq!(*state.available_ids().unwrap(), HashSet::from([1, 2]));
     }
 
