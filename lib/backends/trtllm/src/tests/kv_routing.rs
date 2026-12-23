@@ -417,6 +417,7 @@ async fn leader_monitor_rejects_restarted_native_engine() {
 #[tokio::test]
 async fn follower_shutdown_cancels_initial_reconnect() {
     use dynamo_runtime::distributed::DistributedConfig;
+    use dynamo_runtime::pipeline::network::ResponsePlaneMode;
     use dynamo_runtime::{DistributedRuntime, Runtime};
     use tokio_util::sync::CancellationToken;
 
@@ -431,7 +432,10 @@ async fn follower_shutdown_cancels_initial_reconnect() {
     );
     let drt = DistributedRuntime::new(
         Runtime::from_current().unwrap(),
-        DistributedConfig::process_local(),
+        DistributedConfig {
+            response_plane: Some(ResponsePlaneMode::Tcp),
+            ..DistributedConfig::process_local()
+        },
     )
     .await
     .unwrap();

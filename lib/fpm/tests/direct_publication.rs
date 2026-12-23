@@ -10,6 +10,7 @@ use dynamo_mocker::common::protocols::ForwardPassSnapshot;
 use dynamo_runtime::component::{Instance, TransportType};
 use dynamo_runtime::config::environment_names::{event_plane, llm, zmq_broker};
 use dynamo_runtime::distributed::DistributedConfig;
+use dynamo_runtime::pipeline::network::ResponsePlaneMode;
 use dynamo_runtime::transports::event_plane::EventSubscriber;
 use dynamo_runtime::{DistributedRuntime, Runtime};
 use flate2::read::MultiGzDecoder;
@@ -37,7 +38,10 @@ async fn filtered_pass_reaches_full_trace_and_canary() -> Result<()> {
         timeout(Duration::from_secs(10), async {
             let drt = DistributedRuntime::new(
                 Runtime::from_current()?,
-                DistributedConfig::process_local(),
+                DistributedConfig {
+                    response_plane: Some(ResponsePlaneMode::Tcp),
+                    ..DistributedConfig::process_local()
+                },
             )
             .await?;
             let trace_path = tempfile::TempPath::try_from_path(format!(

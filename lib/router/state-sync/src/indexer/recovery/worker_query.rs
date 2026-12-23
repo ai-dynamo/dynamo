@@ -1292,6 +1292,7 @@ mod tests {
             SharedMockRegistry,
         },
         distributed::{DiscoveryBackend, DistributedConfig, RequestPlaneMode},
+        pipeline::network::ResponsePlaneMode,
         protocols::EndpointId,
         storage::kv::Selector,
         transports::event_plane::{EventPublisher, EventScope},
@@ -1632,7 +1633,7 @@ mod tests {
                 )),
                 nats_config: None,
                 request_plane: RequestPlaneMode::Tcp,
-                response_plane: None,
+                response_plane: Some(ResponsePlaneMode::Tcp),
                 event_transport_kind: EventTransportKind::Zmq,
             },
         )

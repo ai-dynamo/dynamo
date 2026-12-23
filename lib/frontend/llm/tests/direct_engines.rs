@@ -36,6 +36,7 @@ use dynamo_runtime::config::environment_names::runtime::DYN_RUNTIME_INHIBITED_DU
 use dynamo_runtime::discovery::DiscoveryQuery;
 use dynamo_runtime::distributed::DistributedConfig;
 use dynamo_runtime::namespace::NamespaceFilter;
+use dynamo_runtime::pipeline::network::ResponsePlaneMode;
 use dynamo_runtime::pipeline::{
     AsyncEngineContextProvider, Context, ManyIn, ManyOut, RequestStream, ResponseStream,
 };
@@ -222,9 +223,15 @@ impl Frontend {
         shutdown_drain: Duration,
     ) -> Self {
         let runtime = Runtime::from_current().unwrap();
-        let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local())
-            .await
-            .unwrap();
+        let drt = DistributedRuntime::new(
+            runtime,
+            DistributedConfig {
+                response_plane: Some(ResponsePlaneMode::Tcp),
+                ..DistributedConfig::process_local()
+            },
+        )
+        .await
+        .unwrap();
         let states: HashMap<&'static str, Arc<EngineState>> = [A, B]
             .into_iter()
             .map(|url| {
