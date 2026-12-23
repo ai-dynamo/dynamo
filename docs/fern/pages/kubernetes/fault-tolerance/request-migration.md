@@ -96,7 +96,7 @@ A rising `max_seq_len_exceeded` counter means your limit may be too low for the 
 
 ## Known Limitations
 
-Migration is skipped for two request types even when `--migration-limit` is greater than 0. Know these before relying on it:
+Migration is limited for two request types even when `--migration-limit` is greater than 0: it's skipped for `n > 1` requests, and it stops for guided-decoding requests once they've generated a token. Know these before relying on it:
 
 ### Multiple Choices (`n > 1`)
 
