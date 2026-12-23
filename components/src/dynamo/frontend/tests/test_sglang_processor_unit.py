@@ -3923,6 +3923,31 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
         # Already-dict values pass through untouched.
         assert tcs[2]["function"]["arguments"] == {"already": "dict"}
 
+    def test_normalize_assistant_tool_call_arguments_rejects_overdeep_json(self):
+        """Nesting beyond the JSON decoder's limit is a client error (400), not a crash.
+
+        RecursionError is not a ValueError/TypeError, so without the conversion
+        it escapes both preprocessing paths as Unknown and surfaces as HTTP 500.
+        The depth far exceeds the C decoder's recursion budget on every supported
+        Python (~1k on 3.10/3.11, ~8k on 3.12).
+        """
+        arguments = "[" * 20_000 + "1" + "]" * 20_000
+        messages = [
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "function": {
+                            "name": "f",
+                            "arguments": arguments,
+                        }
+                    }
+                ],
+            }
+        ]
+        with pytest.raises(PreprocessError, match="nesting limit"):
+            _normalize_assistant_tool_call_arguments(messages)
+
     def test_tool_choice_none_strips_tools_from_template(self, tokenizer):
         """When exclude flag is on and tool_choice=none, tools are excluded from template."""
         tool_request = {

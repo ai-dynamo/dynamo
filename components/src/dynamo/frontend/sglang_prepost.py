@@ -322,7 +322,9 @@ def _normalize_assistant_tool_call_arguments(messages: list[dict[str, Any]]) -> 
     calls render correctly.
 
     Malformed JSON is left untouched so the chat-template error remains
-    visible to the caller instead of being silently corrupted.
+    visible to the caller instead of being silently corrupted.  A nesting
+    depth beyond the decoder's limit is a client error: convert it to
+    PreprocessError so both preprocessing paths answer 400.
     """
     for msg in messages:
         if not isinstance(msg, dict) or msg.get("role") != "assistant":
@@ -341,6 +343,10 @@ def _normalize_assistant_tool_call_arguments(messages: list[dict[str, Any]]) -> 
                 continue
             try:
                 fn["arguments"] = json.loads(args)
+            except RecursionError as exc:
+                raise PreprocessError(
+                    "tool_call arguments exceed the JSON nesting limit"
+                ) from exc
             except (json.JSONDecodeError, ValueError, TypeError):
                 continue
 
