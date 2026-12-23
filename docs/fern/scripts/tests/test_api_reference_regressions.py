@@ -36,6 +36,42 @@ REF_STYLES_COMPONENT = COMPONENTS_DIR / "ReferenceStyles.tsx"
 API_LANDING = FERN_ROOT / "pages" / "reference" / "api" / "README.mdx"
 
 
+@pytest.mark.parametrize(
+    "doc_path",
+    (
+        "dev/observability/grafana_dashboards/DASHBOARD_METRICS.md",
+        "docs/fern/pages/reference/observability/operator-metrics.mdx",
+    ),
+)
+def test_metrics_opt_out_examples_use_served_dgd_version(doc_path: str) -> None:
+    crd = yaml.safe_load(
+        (
+            REPO_ROOT
+            / "deploy/operator/config/crd/bases/nvidia.com_dynamographdeployments.yaml"
+        ).read_text(encoding="utf-8")
+    )["spec"]
+    served_versions = {
+        f"{crd['group']}/{version['name']}"
+        for version in crd["versions"]
+        if version["served"]
+    }
+    blocks = re.findall(
+        r"^```yaml\n(.*?)^```\s*$",
+        (REPO_ROOT / doc_path).read_text(encoding="utf-8"),
+        re.MULTILINE | re.DOTALL,
+    )
+    examples = [yaml.safe_load(block) for block in blocks]
+    deployments = [
+        example for example in examples if example.get("kind") == crd["names"]["kind"]
+    ]
+    assert len(deployments) == 1, f"{doc_path} must include the DGD opt-out example"
+    example = deployments[0]
+    assert example["metadata"]["annotations"]["nvidia.com/enable-metrics"] == "false"
+    assert (
+        example["apiVersion"] in served_versions
+    ), f"{doc_path}: {example['apiVersion']} is not served by the shipped DGD CRD"
+
+
 def _reference_layout() -> list[dict[str, Any]]:
     """Return the ``layout`` list of the Reference tab."""
     nav = yaml.safe_load(INDEX_YML.read_text(encoding="utf-8"))
