@@ -225,7 +225,9 @@ _DISTRIBUTED_WEIGHT_UPDATE_RPCS: Final = frozenset(
 _INIT_WEIGHT_UPDATE_GROUP_RPCS: Final = frozenset(
     {"init_broadcaster", "init_weight_transfer_engine"}
 )
-_DESTROY_WEIGHT_UPDATE_GROUP_RPCS: Final = frozenset({"destroy_broadcaster"})
+_DESTROY_WEIGHT_UPDATE_GROUP_RPCS: Final = frozenset(
+    {"destroy_broadcaster", "shutdown_weight_transfer_engine"}
+)
 
 
 def _engine_rpc_error(rpc: Any, allowed: frozenset[str]) -> dict | None:

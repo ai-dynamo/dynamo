@@ -178,7 +178,7 @@ With an empty `tags` list, release and resume cover the weights, the KV cache, a
 
 - **`--load-format gms`:** the GPU Memory Service keeps them, and resume maps them back.
 - **`--enable-weights-cpu-backup` without GMS:** SGLang keeps a CPU copy and restores it on resume.
-- **Neither:** the weights are discarded. Reload them with an `/engine/control/update_weights_from_*` route after you resume memory and before you continue generation.
+- **Neither:** the weights are discarded. Reload them with an `/engine/control/update_weights_from_*` route after you resume memory and before you continue generation. Those routes are registered only with `--enable-rl`, so start the worker with it if you release memory without GMS or a CPU backup.
 
 Call the routes in this order:
 
