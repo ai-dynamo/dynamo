@@ -491,10 +491,18 @@ async def test_nvdec_frames_released_before_software_retry(monkeypatch):
     refs = []
     live_at_retry = []
 
+    def convert():
+        frame = np.empty((4, 6, 3), dtype=np.uint8)
+        refs.append(weakref.ref(frame))
+        raise TypeError("DLPack")
+
     def decode(content, **kwargs):
         frames = np.empty((2, 4, 6, 3), dtype=np.uint8)
         refs.append(weakref.ref(frames))
-        raise error
+        try:
+            convert()
+        except TypeError:
+            raise error
 
     def retry(content):
         live_at_retry.extend(ref() is not None for ref in refs)
@@ -506,7 +514,7 @@ async def test_nvdec_frames_released_before_software_retry(monkeypatch):
     media_io.load_bytes = retry
     with pytest.raises(MemoryError) as raised:
         await VideoLoader()._decode_video_bytes(b"video", media_io)
-    assert live_at_retry == [False]
+    assert live_at_retry == [False, False]
     assert raised.value is error
 
 

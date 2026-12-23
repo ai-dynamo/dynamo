@@ -183,6 +183,27 @@ def test_frame_resource_error_retries_same_indices(
     wrapper.return_value.__exit__.assert_called_once()
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_failed_software_retry_releases_decoder(fake_nvc, monkeypatch, wrapped):
+    def fail_nvdec(self, indices):
+        raise MemoryError("NVDEC")
+
+    def fail_software(source):
+        if wrapped:
+            raise ValueError("bad input") from MemoryError("software")
+        raise ValueError("bad input")
+
+    monkeypatch.setattr(NvdecVideoDecoder, "_nvdec_frames", fail_nvdec)
+    monkeypatch.setattr(mod, "SGLANG_VIDEO_DECODER_AVAILABLE", True)
+    monkeypatch.setattr(mod, "VideoDecoderWrapper", fail_software)
+    with NvdecVideoDecoder(b"video") as decoder:
+        ref = weakref.ref(decoder)
+        with pytest.raises(MemoryError, match="software" if wrapped else "NVDEC"):
+            decoder.get_frames_as_tensor([1])
+    del decoder
+    assert ref() is None
+
+
 def test_software_retry_releases_recovered_frames(decoder, monkeypatch):
     monkeypatch.setattr(decoder, "_nvdec_frames", MagicMock(side_effect=MemoryError))
     monkeypatch.setattr(mod, "SGLANG_VIDEO_DECODER_AVAILABLE", True)

@@ -48,6 +48,7 @@ from dynamo.common.multimodal.nvdec_decoder import (
 from dynamo.common.multimodal.video_loader import VideoLoader
 from dynamo.common.resource_errors import (
     is_host_resource_error,
+    nvdec_error_for_retry,
     raise_video_resource_error,
 )
 from dynamo.common.utils import nvtx_utils as _nvtx
@@ -110,26 +111,41 @@ class _ModalityBatch:
     url_attr: str
 
 
-@dataclass(frozen=True, repr=False)
+@dataclass(repr=False)
 class _VideoFallback:
     content: bytes
-    error: Exception
+    error: Exception | None
+
+    def take_error(self) -> Exception | None:
+        # A propagated exception's traceback can point back to this input.
+        error, self.error = self.error, None
+        return error
+
+
+def _clear_pending_video_errors(inputs: list[Any]) -> None:
+    # A later clip can fail before SGLang consumes an earlier fallback.
+    for item in inputs:
+        if isinstance(item, _VideoFallback):
+            item.error = None
 
 
 def _software_video_decoder_imports() -> bool:
     """True when SGLang's software video decoder (torchcodec or decord)
     actually imports -- not merely resolves to a spec."""
     resource_error = None
-    for module in ("torchcodec", "decord"):
-        try:
-            importlib.import_module(module)
-            return True
-        except Exception as exc:  # noqa: BLE001 - broken installs count as absent
-            if resource_error is None and is_host_resource_error(exc):
-                resource_error = exc
-    if resource_error is not None:
-        raise resource_error
-    return False
+    try:
+        for module in ("torchcodec", "decord"):
+            try:
+                importlib.import_module(module)
+                return True
+            except Exception as exc:  # noqa: BLE001 - broken installs count as absent
+                if resource_error is None and is_host_resource_error(exc):
+                    resource_error = exc
+        if resource_error is not None:
+            raise resource_error
+        return False
+    finally:
+        del resource_error
 
 
 # SGLang model types whose video preprocessing needs per-frame timestamps from
@@ -183,7 +199,9 @@ def _install_load_video_passthrough(encoder_module: ModuleType) -> None:
                     fallback.content if fallback else video_file, *args, **kwargs
                 )
             except Exception as exc:
-                raise_video_resource_error(exc, fallback.error if fallback else None)
+                raise_video_resource_error(
+                    exc, fallback.take_error() if fallback else None
+                )
                 raise
             # SGLang may defer reading frames until preprocess_video.
             if (
@@ -191,7 +209,7 @@ def _install_load_video_passthrough(encoder_module: ModuleType) -> None:
                 and SGLANG_VIDEO_DECODER_AVAILABLE
                 and isinstance(decoder, VideoDecoderWrapper)
             ):
-                decoder._dynamo_nvdec_error = fallback.error
+                decoder._dynamo_nvdec_error = fallback.take_error()
             return decoder
 
         _load_video_passthrough._dynamo_nvdec_passthrough = True  # type: ignore[attr-defined]
@@ -267,6 +285,9 @@ def _install_nvdec_video_metadata_shim(module: ModuleType) -> None:
         except Exception as exc:
             raise_video_resource_error(exc, getattr(vr, "_dynamo_nvdec_error", None))
             raise
+        finally:
+            if getattr(vr, "_dynamo_nvdec_error", None) is not None:
+                del vr._dynamo_nvdec_error
         if metadata is None and isinstance(video, np.ndarray) and video.ndim >= 1:
             num_frames = int(video.shape[0])
             fps = _NVDEC_SHIM_FPS
@@ -683,9 +704,9 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
                 ) from exc
             logger.warning(
                 "NVDEC decode failed for video URL (%s); falling back to the fetched bytes",
-                exc,
+                str(exc),
             )
-            if is_host_resource_error(exc):
+            if nvdec_error_for_retry(exc) is not None:
                 return _VideoFallback(content, exc)
             return content
 
@@ -754,12 +775,16 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
                 fetched_inputs.append(media_input)
             return fetched_inputs
         encode_inputs: list[Any] = []
-        for media_input in media_inputs:
-            if not isinstance(media_input, str):
-                encode_inputs.append(media_input)
-                continue
-            decoder = await self._maybe_nvdec_decoder(media_input)
-            encode_inputs.append(decoder if decoder is not None else media_input)
+        try:
+            for media_input in media_inputs:
+                if not isinstance(media_input, str):
+                    encode_inputs.append(media_input)
+                    continue
+                decoder = await self._maybe_nvdec_decoder(media_input)
+                encode_inputs.append(decoder if decoder is not None else media_input)
+        except BaseException:
+            _clear_pending_video_errors(encode_inputs)
+            raise
         return encode_inputs
 
     async def _encode_with_cache(
@@ -902,7 +927,11 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
     async def _encode_media(
         self, media_inputs: list[Any], modality: Any
     ) -> tuple[Any, torch.Tensor, dict[str, Any]]:
-        return await mm_encode(self.encoder, media_inputs, modality)
+        try:
+            return await mm_encode(self.encoder, media_inputs, modality)
+        finally:
+            if getattr(modality, "name", modality) == "VIDEO":
+                _clear_pending_video_errors(media_inputs)
 
     def _extract_media_inputs(
         self, request: Dict[str, Any]
