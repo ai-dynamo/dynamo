@@ -3972,13 +3972,15 @@ class SglangStreamingPostProcessor:
             if self._pending_logprobs_spans[entry_index] is None:
                 self._pending_logprobs_spans[entry_index] = spans[token_index]
                 if token_index in deferred:
+                    # A deferred entry is only ever recorded together
+                    # with setting the span, so an unset span proves
+                    # this entry has none yet and appending cannot
+                    # duplicate it. Rebuilding the list to deduplicate
+                    # anyway made a scored batch whose joint span
+                    # overlaps the framing hold -- every score
+                    # deferred -- quadratic in a synchronous flush.
                     entry = self._pending_logprobs_content[entry_index]
                     start, end = deferred[token_index]
-                    self._framing_pending_span_entries = [
-                        item
-                        for item in self._framing_pending_span_entries
-                        if item[0] is not entry
-                    ]
                     self._framing_pending_span_entries.append((entry, start, end))
             entry_index -= 1
             token_index -= 1
@@ -4805,13 +4807,14 @@ class SglangStreamingPostProcessor:
             # any held from the previous one) by the tokenizer's actual
             # skip behavior, so a skipped token missing from
             # all_special_tokens is still stripped outside JSON strings.
-            # A spelling made only of JSON structural characters is not
-            # learned: text-level stripping cannot tell it apart from
-            # the same character spelled by an ordinary token, and
-            # eating a streamed "[" or "{" would corrupt the JSON.
+            # Every spelling is learned, including one ordinary text
+            # could spell ("]]", "1", "true"): those are framing only
+            # at the offset their special token generated (see
+            # _strip_guided_framing_mapped), so learning them cannot
+            # eat the same characters spelled by ordinary tokens.
             for token_id in held_ids + token_ids:
                 spelling = self._skipped_token_spelling(token_id)
-                if spelling and not self._is_structural_spelling(spelling):
+                if spelling:
                     self._guided_framing_discovered_markers.add(spelling)
             # The last token's spelling is already classified above;
             # reuse it instead of decoding the token twice more.
@@ -4820,44 +4823,36 @@ class SglangStreamingPostProcessor:
                 spelling, skipped = self._token_spelling(token_ids[-1])
                 if not skipped:
                     ordinary_tail = spelling
-            # A structural-spelling marker (see
+            # An ordinary-spelling marker (see
             # _strip_guided_framing_mapped) is framing only where
             # its special token generated it. That is rare, so
             # token ranges are computed only when such a token is
-            # actually in the segment; ordinary delimiters in a
-            # segment without one are never stripped or held.
-            structural_offsets: frozenset[tuple[int, str]] = frozenset()
-            # Registered or not: an unlisted skipped token with a
-            # structural spelling is identified by the same offset
+            # actually in the segment; the same spelling generated
+            # by ordinary tokens in a segment without one is never
+            # stripped.
+            marker_offsets: frozenset[tuple[int, str]] = frozenset()
+            # Registered or not: an unlisted skipped token with an
+            # ordinary spelling is identified by the same offset
             # check, where spelling alone could not be trusted.
-            structural_spellings = {
+            gated_spellings = {
                 spelling
                 for token_id in held_ids + token_ids
                 if (spelling := self._skipped_token_spelling(token_id))
-                and self._is_structural_spelling(spelling)
+                and self._is_ordinary_spelling(spelling)
             }
-            if structural_spellings and decoded_complete:
-                ranges = self._token_text_ranges(
+            if gated_spellings and decoded_complete:
+                marker_offsets = self._framing_marker_offsets(
                     held_ids + token_ids,
                     original_decoded_text,
-                    None,
                     context_ids,
+                    framing_pending_len,
+                    gated_spellings,
                 )
-                offsets = set()
-                for token_id, (start, end) in zip(held_ids + token_ids, ranges):
-                    spelling = self._skipped_token_spelling(token_id)
-                    if (
-                        spelling in structural_spellings
-                        and end - start == len(spelling)
-                        and original_decoded_text[start:end] == spelling
-                    ):
-                        offsets.add((framing_pending_len + start, spelling))
-                structural_offsets = frozenset(offsets)
             decoded_text, framing_source_ends = self._strip_guided_framing_mapped(
                 decoded_text,
                 flush=finish_reason is not None,
                 ordinary_tail=ordinary_tail,
-                structural_offsets=structural_offsets,
+                marker_offsets=marker_offsets,
             )
             framing_stripped = True
         display_base = self._display_text_len
@@ -5273,13 +5268,138 @@ class SglangStreamingPostProcessor:
     def _is_structural_spelling(spelling: str) -> bool:
         return bool(spelling) and all(char in ' \t\r\n[]{},:"' for char in spelling)
 
+    @staticmethod
+    def _is_ordinary_spelling(spelling: str) -> bool:
+        """Whether ordinary generated text could spell this marker.
+
+        Guided JSON outside a string cannot contain ``<``, ``>`` or
+        ``|``, so a marker using one of them (``<|im_end|>``,
+        ``<tts_pad>``) cannot collide with ordinary content there
+        and may be stripped by spelling. Every other spelling --
+        structural characters, digits, letters, other punctuation,
+        or a mix such as ``[gMASK]`` or ``1.5`` -- can occur as
+        ordinary text, so it is framing only where its special
+        token actually generated it.
+        """
+        return bool(spelling) and not any(char in "<>|" for char in spelling)
+
+    def _framing_marker_offsets(
+        self,
+        token_ids: list[int],
+        text: str,
+        context_ids: list[int],
+        pending_len: int,
+        spellings: set[str],
+    ) -> frozenset[tuple[int, str]]:
+        """Offsets in the framing input where gated markers were generated.
+
+        *text* is this segment's decode of *token_ids* after
+        *context_ids*; *pending_len* held framing characters are
+        prepended to it in the filter input, so offsets include
+        them. A token whose exact, unshared range spells the marker
+        proves its offset directly. A range shared with neighbours
+        proves nothing about which token owned which characters --
+        punctuation cleanup over a long string value gives the whole
+        batch one joint span, and the special token after the object
+        then has no offset and leaks as invalid JSON -- so shared
+        ranges are resolved by prefix decoding: the decode up to
+        the token must be a prefix of *text* and the token must add
+        exactly its spelling there. Slices between successive
+        unresolved tokens partition the segment, so validating them
+        in order is linear; a slice the bounded decode context
+        distorts falls back to a full prefix decode, capped like
+        the other cluster searches so a pathological tokenizer
+        cannot make this quadratic. An offset that cannot be proven
+        is left unset rather than guessed from the spelling's
+        position in the text.
+        """
+        ranges = self._token_text_ranges(token_ids, text, None, context_ids)
+        range_counts: dict[tuple[int, int], int] = {}
+        for token_range in ranges:
+            range_counts[token_range] = range_counts.get(token_range, 0) + 1
+        offsets: set[tuple[int, str]] = set()
+        unresolved: list[tuple[int, str]] = []
+        for index, (token_id, (start, end)) in enumerate(zip(token_ids, ranges)):
+            spelling = self._skipped_token_spelling(token_id)
+            if spelling not in spellings:
+                continue
+            if (
+                end - start == len(spelling)
+                and text[start:end] == spelling
+                and range_counts[(start, end)] == 1
+            ):
+                offsets.add((pending_len + start, spelling))
+            else:
+                unresolved.append((index, spelling))
+        if not unresolved:
+            return frozenset(offsets)
+        context_text = self._decode_ids(context_ids)
+        cache: dict[Any, Any] = {}
+        cursor = 0
+        last = 0
+        failures = 0
+        full_decodes = 0
+        for index, spelling in unresolved:
+            if failures > 4:
+                break
+            delta = (
+                self._prefix_delta(
+                    token_ids, last, index - last, context_ids, cache, True
+                )
+                if index > last
+                else ""
+            )
+            through = self._prefix_delta(
+                token_ids, last, index + 1 - last, context_ids, cache, True
+            )
+            if (
+                delta is not None
+                and through == delta + spelling
+                and text.startswith(delta, cursor)
+                and text.startswith(spelling, cursor + len(delta))
+            ):
+                offsets.add((pending_len + cursor + len(delta), spelling))
+                cursor += len(delta) + len(spelling)
+                last = index + 1
+                continue
+            # The bounded context distorted the slice (cleanup or a
+            # byte run reaching past it); decode the full prefix.
+            # Full decodes are capped too: one per unresolved token
+            # would be quadratic in a long joint batch, while slice
+            # validation above stays available after the cap.
+            if full_decodes > 4:
+                failures += 1
+                continue
+            full_decodes += 1
+            before = self._decode_ids(context_ids + token_ids[:index])
+            through_text = self._decode_ids(context_ids + token_ids[: index + 1])
+            before = (
+                before[len(context_text) :] if before.startswith(context_text) else None
+            )
+            through_text = (
+                through_text[len(context_text) :]
+                if through_text.startswith(context_text)
+                else None
+            )
+            if (
+                before is not None
+                and through_text == before + spelling
+                and text.startswith(through_text)
+            ):
+                offsets.add((pending_len + len(before), spelling))
+                cursor = len(through_text)
+                last = index + 1
+            else:
+                failures += 1
+        return frozenset(offsets)
+
     def _strip_guided_framing_mapped(
         self,
         text: str,
         *,
         flush: bool = False,
         ordinary_tail: str = "",
-        structural_offsets: frozenset[tuple[int, str]] = frozenset(),
+        marker_offsets: frozenset[tuple[int, str]] = frozenset(),
     ) -> tuple[str, list[int]]:
         """Strip framing special tokens outside JSON strings.
 
@@ -5287,12 +5407,13 @@ class SglangStreamingPostProcessor:
         JSON string value are data, markers outside it are framing. A
         trailing partial marker is held back until the next delta decides
         whether it completes, unless *flush* ends the stream or the
-        partial suffix is a standalone JSON structural character spelled
-        by an ordinary token (*ordinary_tail* is that token's decoded
-        piece): a special token decodes atomically, so a lone ``[`` from
-        an ordinary token starts a JSON array even when a registered
-        special token such as ``[gMASK]`` starts with the same character,
-        and buffering it would delay the first streamed content.
+        partial suffix was spelled by the segment's last ordinary token
+        (*ordinary_tail* is that token's decoded piece) and every marker
+        it could complete is an ordinary spelling: a special token
+        decodes atomically, so a lone ``[`` from an ordinary token starts
+        a JSON array even when a registered special token such as
+        ``[gMASK]`` starts with the same character, and buffering it
+        would delay the first streamed content.
 
         Returns the filtered text and, for each filtered length, the
         offset just past that prefix in the unfiltered input (including
@@ -5305,21 +5426,28 @@ class SglangStreamingPostProcessor:
             for marker in getattr(self.tokenizer, "all_special_tokens", []) or []
             if isinstance(marker, str) and marker
         }
-        # A marker spelled only with JSON structural characters
-        # (a special token spelled "]]", say) cannot be told apart
-        # from the same delimiters spelled by ordinary tokens, and
-        # stripping by spelling deletes valid JSON structure.
-        # Such a marker is framing only at an offset its special
-        # token actually generated (*structural_offsets*, in
-        # coordinates including any held text prepended below);
-        # it also never holds a partial tail back, since a lone
-        # ordinary bracket is JSON, not half a marker.
-        structural_markers = {
-            marker for marker in registered if self._is_structural_spelling(marker)
-        } | {spelling for _, spelling in structural_offsets}
-        markers = (registered - structural_markers) | (
-            self._guided_framing_discovered_markers
+        # A marker ordinary text could spell (a special token
+        # spelled "]]", "1" or "true", say) cannot be told apart
+        # from the same characters spelled by ordinary tokens, and
+        # stripping by spelling silently rewrites valid JSON -- a
+        # registered "1" turned an ordinary 12 into 2. Such a
+        # marker is framing only at an offset its special token
+        # actually generated (*marker_offsets*, in coordinates
+        # including any held text prepended below). A marker using
+        # a character guided JSON cannot contain outside a string
+        # ("<|im_end|>") cannot collide there, so it still strips
+        # by spelling, including when it was learned from the ids
+        # rather than registered. A structural-only marker also
+        # never holds a partial tail back, since a lone ordinary
+        # bracket is JSON, not half a marker.
+        markers = (
+            registered
+            | self._guided_framing_discovered_markers
+            | {spelling for _, spelling in marker_offsets}
         )
+        gated_markers = {
+            marker for marker in markers if self._is_ordinary_spelling(marker)
+        }
         # No early return when the marker set is still empty: an early
         # chunk can open a JSON string before the first unlisted
         # special token is learned, and the quote/escape state must be
@@ -5327,11 +5455,18 @@ class SglangStreamingPostProcessor:
         # as framing from inside the string (and the closing quote is
         # then read as an opener, letting trailing framing through).
         markers_by_first: dict[str, list[str]] = {}
-        for marker in markers | structural_markers:
+        for marker in markers:
             markers_by_first.setdefault(marker[0], []).append(marker)
         for same_first in markers_by_first.values():
             same_first.sort(key=len, reverse=True)
-        max_marker_len = max((len(marker) for marker in markers), default=0)
+        max_marker_len = max(
+            (
+                len(marker)
+                for marker in markers
+                if not self._is_structural_spelling(marker)
+            ),
+            default=0,
+        )
         text = self._guided_framing_pending + text
         self._guided_framing_pending = ""
         out: list[str] = []
@@ -5356,10 +5491,7 @@ class SglangStreamingPostProcessor:
                     marker
                     for marker in candidates
                     if text.startswith(marker, i)
-                    and (
-                        marker not in structural_markers
-                        or (i, marker) in structural_offsets
-                    )
+                    and (marker not in gated_markers or (i, marker) in marker_offsets)
                 ),
                 None,
             )
@@ -5371,13 +5503,18 @@ class SglangStreamingPostProcessor:
                 # deltas; slicing the whole remaining text here made
                 # the scan quadratic in the chunk length.
                 suffix = text[i:]
-                if any(
-                    marker.startswith(suffix)
+                completing = [
+                    marker
                     for marker in candidates
-                    if marker not in structural_markers
-                ) and not (
+                    if not self._is_structural_spelling(marker)
+                    and marker.startswith(suffix)
+                ]
+                if completing and not (
                     ordinary_tail.endswith(suffix)
-                    and all(char in "[{" for char in suffix)
+                    and (
+                        all(char in "[{" for char in suffix)
+                        or all(marker in gated_markers for marker in completing)
+                    )
                 ):
                     # Possible marker split across deltas; wait for the rest.
                     self._guided_framing_pending = suffix

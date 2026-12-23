@@ -2100,3 +2100,267 @@ class TestGuidedJsonFifthReviewRegressions:
         large_calls, large_ids = run(400)
         assert large_calls <= small_calls + 8, (small_calls, large_calls)
         assert large_ids <= 30 * 1241, large_ids
+
+
+class TestGuidedJsonSixthReviewRegressions:
+    """Ordinary spellings, shared-range offsets, and deferral cost."""
+
+    def test_ordinary_spelling_marker_needs_its_special_token(self):
+        # A registered special token spelled "1" was stripped by
+        # spelling wherever it occurred, silently turning an
+        # ordinary 12 into 2. Any spelling ordinary text could
+        # produce -- digits, letters, punctuation, or a mix -- is
+        # framing only where its special token generated it; a
+        # marker using a character guided JSON cannot contain
+        # outside a string ("<|im_end|>") still strips by spelling.
+        for spelling in (
+            "1",
+            "12",
+            "a",
+            "true",
+            "e",
+            "-",
+            ".",
+            "1.5",
+            "x!",
+            "hello",
+            "[gMASK]",
+            "im_end",
+        ):
+
+            class _OrdinaryMarkerTokenizer:
+                _pieces = {
+                    1: '{"v":12}',
+                    2: '{"v":"',
+                    3: '"}',
+                    4: spelling,  # the special token
+                    5: '{"v":12}' + spelling,  # ordinary spelling
+                    6: spelling + '{"v":12}',
+                }
+                _special_ids = {4}
+                all_special_tokens = [spelling]
+                all_special_ids = [4]
+
+                def decode(self, token_ids, skip_special_tokens=True):
+                    return "".join(
+                        self._pieces[token_id]
+                        for token_id in token_ids
+                        if not skip_special_tokens or token_id not in self._special_ids
+                    )
+
+            def run(batches, tokenizer=None, **kwargs):
+                post = SglangStreamingPostProcessor(
+                    tokenizer=tokenizer or _OrdinaryMarkerTokenizer(),
+                    tool_call_parser=None,
+                    reasoning_parser=_reasoning_parser(),
+                    guided_json_is_content=True,
+                    **kwargs,
+                )
+                parts = []
+                for index, batch in enumerate(batches):
+                    choice = post.process_output(
+                        {
+                            "token_ids": batch,
+                            "finish_reason": (
+                                "stop" if index == len(batches) - 1 else None
+                            ),
+                        }
+                    )
+                    for item in choice if isinstance(choice, list) else [choice]:
+                        if item:
+                            parts.append(item["delta"].get("content") or "")
+                return "".join(parts)
+
+            # Ordinary occurrences survive, however batched; the
+            # special token framing the JSON is stripped, and
+            # inside a string it is data.
+            assert run([[5]]) == '{"v":12}' + spelling, spelling
+            assert run([[6]]) == spelling + '{"v":12}', spelling
+            assert run([[1, 4]]) == '{"v":12}', spelling
+            assert run([[4, 1]]) == '{"v":12}', spelling
+            assert run([[1], [4]]) == '{"v":12}', spelling
+            assert run([[2, 4, 3]]) == '{"v":"' + spelling + '"}', spelling
+            # Unlisted in all_special_tokens, the token is learned
+            # from its skip behavior -- and learning it must not
+            # make later ordinary occurrences framing.
+            tokenizer = _OrdinaryMarkerTokenizer()
+            tokenizer.all_special_tokens = []
+            assert run([[1, 4]], tokenizer) == '{"v":12}', spelling
+            tokenizer = _OrdinaryMarkerTokenizer()
+            tokenizer.all_special_tokens = []
+            assert run([[4], [5]], tokenizer) == '{"v":12}' + spelling, spelling
+            # The GLM branch strips framing before its own parsing,
+            # so a genuine "[gMASK]" goes and an ordinary 12 stays.
+            if spelling == "[gMASK]":
+                for stream in (True, False):
+                    assert run([[4, 1]], native_glm_stream=stream) == '{"v":12}', stream
+
+        # A distinctive marker cannot collide with ordinary guided
+        # JSON outside a string, so it still strips by spelling
+        # even when ordinary tokens spelled it.
+        class _DistinctiveMarkerTokenizer:
+            _pieces = {1: '{"v":12}', 4: "<|im_end|>", 5: '{"v":12}<|im_end|>'}
+            _special_ids = {4}
+            all_special_tokens = ["<|im_end|>"]
+            all_special_ids = [4]
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                return "".join(
+                    self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+
+        post = SglangStreamingPostProcessor(
+            tokenizer=_DistinctiveMarkerTokenizer(),
+            tool_call_parser=None,
+            reasoning_parser=_reasoning_parser(),
+            guided_json_is_content=True,
+        )
+        assert _stream_content(post, [5], batch_size=1) == '{"v":12}'
+
+        # An ordinary digit that could start a longer ordinary
+        # spelling marker is not held back: the special token
+        # decodes atomically, so it cannot be half of one.
+        class _NumericMarkerTokenizer:
+            _pieces = {1: '{"v":1', 2: "2}", 3: "12"}
+            _special_ids = {3}
+            all_special_tokens = ["12"]
+            all_special_ids = [3]
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                return "".join(
+                    self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+
+        post = SglangStreamingPostProcessor(
+            tokenizer=_NumericMarkerTokenizer(),
+            tool_call_parser=None,
+            reasoning_parser=_reasoning_parser(),
+            guided_json_is_content=True,
+        )
+        first = post.process_output({"token_ids": [1], "finish_reason": None})
+        assert first["delta"].get("content") == '{"v":1'
+        rest = post.process_output({"token_ids": [2], "finish_reason": "stop"})
+        assert rest["delta"].get("content") == "2}"
+
+    def test_cleanup_joint_span_special_offset_resolved(self):
+        # Twenty two-space/period pairs inside a string value make
+        # the terminal batch one joint span under punctuation
+        # cleanup, so the special token after the object shared a
+        # range covering the rest of the batch. Its length did not
+        # match its spelling, no offset was set, and the filter
+        # emitted "]]" after the object as invalid JSON. The known
+        # special id's offset is resolved by prefix decoding when
+        # the general ranges are shared.
+        class _CleanupSpecialTokenizer:
+            _pieces = {
+                1: b"  ",
+                2: b".",
+                10: b'{"v":"',
+                11: b'"}',
+                12: b"]]",  # special
+                13: b"1",  # special
+                14: b'{"v":12}',
+                15: b"]",
+            }
+            _special_ids = {12, 13}
+            all_special_tokens = ["]]", "1"]
+            all_special_ids = [12, 13]
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                raw = b"".join(
+                    self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+                text = raw.decode("utf-8")
+                for punct in ".,!?;:":
+                    text = text.replace(" " + punct, punct)
+                return text
+
+        def run(batches):
+            post = SglangStreamingPostProcessor(
+                tokenizer=_CleanupSpecialTokenizer(),
+                tool_call_parser=None,
+                reasoning_parser=_reasoning_parser(),
+                guided_json_is_content=True,
+            )
+            parts = []
+            for index, batch in enumerate(batches):
+                choice = post.process_output(
+                    {
+                        "token_ids": batch,
+                        "finish_reason": (
+                            "stop" if index == len(batches) - 1 else None
+                        ),
+                    }
+                )
+                if choice:
+                    parts.append(choice["delta"].get("content") or "")
+            return "".join(parts)
+
+        pairs = [1, 2] * 20
+        base = '{"v":"' + " ." * 20 + '"}'
+        assert run([[10] + pairs + [11, 12]]) == base
+        assert run([[10] + pairs + [11, 13]]) == base
+        assert run([[10] + pairs + [11, 12, 13]]) == base
+        assert run([[10] + pairs, [11, 12]]) == base
+        # Ordinary brackets after the same joint span are content,
+        # a special before ordinary text still strips, and inside
+        # the string the special token is data.
+        assert run([[10] + pairs + [11, 15, 15]]) == base + "]]"
+        assert run([[10] + pairs + [11, 12, 14]]) == base + '{"v":12}'
+        assert run([[10] + pairs + [12, 11]]) == '{"v":"' + " ." * 20 + ']]"}'
+
+    def test_joint_span_framing_deferral_is_linear(self):
+        # The joint-span-held-by-framing batch at scale: every
+        # token shares one span overlapping the two held brackets,
+        # so every score is deferred. Deduplicating each deferred
+        # entry by rebuilding the list made that quadratic in a
+        # synchronous flush; a first-time span cannot already have
+        # a deferred entry, so appending is enough.
+        tokenizer = (
+            TestGuidedJsonFifthReviewRegressions()._cleanup_whole_run_tokenizer()
+        )
+        tokenizer._pieces = {
+            **tokenizer._pieces,
+            10: b'[["',
+            11: b'"',
+            12: b"]",
+        }
+        tokenizer.all_special_tokens = ["]]ab<|end_message|>"]
+        post = SglangStreamingPostProcessor(
+            tokenizer=tokenizer,
+            tool_call_parser=None,
+            reasoning_parser=_reasoning_parser(),
+            guided_json_is_content=True,
+            stop_strings={"]"},
+        )
+        opening = post.process_output({"token_ids": [10], "finish_reason": None})
+        assert opening["delta"].get("content") == '[["'
+        pairs = 16_000
+        ids = [1, 2] * pairs + [11, 12, 12]
+        start = time.perf_counter()
+        first = post.process_output(
+            {
+                "token_ids": ids,
+                "log_probs": [-0.1] * len(ids),
+                "finish_reason": None,
+            }
+        )
+        elapsed = time.perf_counter() - start
+        assert first["delta"].get("content") == " ." * pairs + '"'
+        assert not (first.get("logprobs") or {}).get("content")
+        assert elapsed < 5.0, elapsed
+        second = post.process_output(
+            {"token_ids": [], "log_probs": [], "finish_reason": "length"}
+        )
+        tokens = [
+            entry["token"]
+            for entry in (second.get("logprobs") or {}).get("content") or []
+        ]
+        assert tokens == ["  ", "."] * pairs + ['"']
+        assert post.post_stop_token_count() == 1
