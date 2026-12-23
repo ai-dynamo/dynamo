@@ -151,12 +151,6 @@ impl CommittedCatalog {
     pub fn model_cards(&self) -> impl Iterator<Item = &ModelDeploymentCard> {
         self.cards.values().map(Arc::as_ref)
     }
-
-    /// Whether any model in this catalog generation matches the predicate.
-    /// Aliases may route to a different subset of worker sets than the primary.
-    pub fn has_model_matching(&self, matches: impl Fn(&Model) -> bool) -> bool {
-        self.models.values().any(|model| matches(model))
-    }
 }
 
 pub(crate) struct CommittedDiscoveryGroup {
@@ -1098,12 +1092,8 @@ impl ModelManager {
             .collect()
     }
 
-    /// Display names filtered to models that can actually serve a request right
-    /// now — displayable AND with a complete worker set in at least one
-    /// namespace ([`Model::has_ready_workers`]). This is the gate the HTTP
-    /// listing/default-model paths should apply so a registered-but-incomplete
-    /// deployment (e.g. decode-only with no prefill peer) is neither advertised
-    /// nor chosen as an implicit default.
+    /// Visible catalog names with a complete live topology, independent of transport.
+    /// Used by frontend extensions and audio default selection.
     pub fn serving_ready_display_names(&self) -> HashSet<String> {
         self.catalog
             .load()
