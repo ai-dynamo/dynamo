@@ -9,6 +9,7 @@ import logging
 import re
 import threading
 import weakref
+from bisect import bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, TypeAlias
@@ -1396,6 +1397,14 @@ class SglangStreamingPostProcessor:
         # and its state count grows quadratically when a stop spans a
         # run of one special token preserved inside a JSON string.
         self._pending_logprobs_spans: list[tuple[int, int] | None] = []
+        # Entries whose span end is anticipatory because their text is
+        # held as a possible framing marker split across deltas:
+        # (entry, start, end) with start/end in the coordinates of
+        # the next framing input, which begins with the held text.
+        # The end is corrected when the held text resolves -- emitted
+        # as content or stripped as framing -- before that segment's
+        # stop matching runs.
+        self._framing_pending_span_entries: list[tuple[dict[str, Any], int, int]] = []
         # Length of filtered display text produced so far, including
         # text held as a possible stop-string prefix. Spans and stop
         # boundaries are offsets into this stream.
@@ -1692,8 +1701,10 @@ class SglangStreamingPostProcessor:
         spelling, skipped = self._token_spelling(token_id)
         return spelling if skipped else None
 
-    def _trailing_logprobs_count(self, text: str) -> int:
-        """Count trailing logprob entries covering display *text*.
+    def _trailing_logprobs_count(
+        self, text: str, start: int = 0, end: int | None = None
+    ) -> int:
+        """Count trailing entries in ``[start, end)`` covering *text*.
 
         A framing special token inside the trailing span contributes no
         display text, but the same token inside a JSON string value
@@ -1707,14 +1718,16 @@ class SglangStreamingPostProcessor:
         Dynamic programming over (entry, matched suffix length): the
         state is how much of *text*'s suffix the trailing entries
         processed so far spell, so there are at most ``len(text) + 1``
-        states per entry and the scan is linear in the entries. The
-        previous search kept every distinct decoded candidate string,
-        which grows combinatorially in the number of omitted tokens.
+        states per entry. Callers bound the entry range and text they
+        pass in; running this over the whole pending suffix is what
+        made a stop spanning a long marker run quadratic.
         """
         if not text:
             return 0
         entries = self._pending_logprobs_content
         token_ids = self._pending_logprobs_token_ids
+        if end is None:
+            end = len(entries)
         text_len = len(text)
 
         def omitted(index: int) -> bool:
@@ -1724,7 +1737,7 @@ class SglangStreamingPostProcessor:
         # reach it, for the entries after the current index.
         reachable: dict[int, int] = {0: 0}
         best: tuple[int, int] | None = None  # (omitted included, count)
-        for index in range(len(entries) - 1, -1, -1):
+        for index in range(end - 1, start - 1, -1):
             token = entries[index].get("token")
             is_omitted = omitted(index)
             if not isinstance(token, str):
@@ -1757,12 +1770,12 @@ class SglangStreamingPostProcessor:
             if not reachable:
                 break
             if text_len in reachable:
-                count = len(entries) - index
+                count = end - index
                 # Empty-spelling entries just before the match belong
                 # to the same trailing span.
                 before = index
                 while (
-                    before > 0
+                    before > start
                     and entries[before - 1].get("token") == ""
                     and not omitted(before - 1)
                 ):
@@ -1773,26 +1786,313 @@ class SglangStreamingPostProcessor:
                     best = candidate
         return best[1] if best is not None else 0
 
-    def _logprobs_after_offset(self, boundary: int) -> int | None:
+    def _logprobs_after_offset(self, boundary: int, suppressed_text: str = "") -> int:
         """Count trailing pending entries whose display span crosses
-        or follows *boundary*, in one pass over the spans.
+        or follows *boundary*.
 
         An entry ending exactly at *boundary* is kept: its text was
         emitted, and a display-omitted token at the boundary (initial
         framing, or framing right after a retained stop) contributed
-        nothing past it. Returns ``None`` when a span is unknown, so
-        the caller falls back to spelling matching.
+        nothing past it.
+
+        Entries with a known span are decided by the span alone, in
+        one pass. A contiguous group of unknown spans (held
+        incremental decode, or text held as a possible split framing
+        marker) is bounded by the known spans around it: if the
+        boundary falls before the group, the whole group follows it;
+        if it falls after the group, the group is kept. Only a
+        boundary inside the group's display region needs spelling
+        matching, and then only over that group and the part of
+        *suppressed_text* inside the region -- never over the whole
+        pending suffix, which is how a byte-fallback character
+        completing a stop after a long marker run used to send every
+        entry through the matcher. A group too large for that, or one
+        whose text is not displayed yet, is counted whole: trimming
+        or holding its logprobs is conservative, keeping a suppressed
+        one would be wrong.
         """
-        if len(self._pending_logprobs_spans) != len(self._pending_logprobs_content):
-            return None
+        spans = self._pending_logprobs_spans
+        if len(spans) != len(self._pending_logprobs_content):
+            return self._trailing_logprobs_count(suppressed_text)
         count = 0
-        for span in reversed(self._pending_logprobs_spans):
-            if span is None:
-                return None
-            if span[1] <= boundary:
+        index = len(spans) - 1
+        while index >= 0:
+            span = spans[index]
+            if span is not None:
+                if span[1] <= boundary:
+                    break
+                count += 1
+                index -= 1
+                continue
+            group_end = index
+            while index >= 0 and spans[index] is None:
+                index -= 1
+            group_start = index + 1
+            group_size = group_end - group_start + 1
+            prev_span = spans[index] if index >= 0 else None
+            prev_end = prev_span[1] if prev_span is not None else 0
+            if boundary < prev_end:
+                # The whole group follows the boundary; keep scanning
+                # the known spans before it.
+                count += group_size
+                continue
+            if group_end + 1 < len(spans):
+                next_span = spans[group_end + 1]
+                assert next_span is not None
+                next_start = next_span[0]
+            else:
+                next_start = self._display_text_len + len(self._guided_framing_pending)
+            if boundary >= next_start:
                 break
-            count += 1
+            # The boundary falls inside the group's display region.
+            # Entries before the group end at or before it and are
+            # kept, so only the group itself is in question.
+            region_text_len = next_start - boundary
+            if (
+                group_end == len(spans) - 1
+                and (self._guided_framing_pending or self._pending_decode_ids)
+            ) or region_text_len > len(suppressed_text):
+                # Part of the group's text is not displayed yet (held
+                # byte sequence or possible split marker), so it all
+                # follows the boundary.
+                return count + group_size
+            if group_size * max(1, region_text_len) > 262144:
+                return count + group_size
+            return count + self._trailing_logprobs_count(
+                suppressed_text[:region_text_len], group_start, group_end + 1
+            )
         return count
+
+    def _cluster_cumulative(
+        self,
+        token_ids: list[int],
+        cluster_start: int,
+        cluster_end: int,
+        context_ids: list[int],
+    ) -> tuple[list[int], str] | None:
+        """Cumulative decoded lengths for a mismatched cluster, or ``None``.
+
+        The tokens in ``[cluster_start, cluster_end)`` jointly
+        produced some region of the decoded text (byte fallback,
+        leading-space stripping, normalization). Decoding their
+        prefixes in context recovers the boundary each token
+        actually reached. The work is capped -- at most 32 tokens,
+        an 8 KiB decoded delta, and a bounded decode context -- so a
+        pathological tokenizer cannot make span assignment quadratic.
+        Computed once per cluster size; anchor candidates then
+        validate against the delta cheaply.
+        """
+        if cluster_end - cluster_start > 32:
+            return None
+        context = (context_ids + token_ids[:cluster_start])[-8:]
+        context_text = self._decode_ids(context)
+        cumulative: list[int] = []
+        delta = ""
+        for count in range(1, cluster_end - cluster_start + 1):
+            decoded = self._decode_ids(
+                context + token_ids[cluster_start : cluster_start + count]
+            )
+            if not decoded.startswith(context_text):
+                return None
+            delta = decoded[len(context_text) :]
+            if len(delta) > 8192 or (cumulative and len(delta) < cumulative[-1]):
+                return None
+            cumulative.append(len(delta))
+        return cumulative, delta
+
+    def _token_text_ranges(
+        self,
+        token_ids: list[int],
+        original_text: str,
+        source_ends: list[int] | None,
+        context_ids: list[int],
+    ) -> list[tuple[int, int]]:
+        """Each token's range in *original_text*.
+
+        Standalone spellings are verified against the actual decoded
+        text, not just its length: a tokenizer that strips a leading
+        space standalone and fuses a byte-fallback character can make
+        the lengths add up while every boundary is shifted, and spans
+        inferred from those lengths keep a logprob whose text the
+        stop suppressed.
+
+        Tokens whose piece matches at the cursor keep exact ranges.
+        Where a piece does not match, the mismatched tokens form a
+        cluster that resynchronizes at the next token whose piece
+        matches again; the cluster's spans come from prefix decoding
+        in context, or jointly from its region when that does not
+        validate, so a boundary inside the region trims or holds the
+        whole cluster rather than guessing which token owned the
+        suppressed text. Only the cluster loses exact boundaries:
+        one byte-fallback character at the end of a long run does
+        not discard the whole segment's spans, and clusters on
+        either side of an exact run are handled independently.
+        """
+        pieces = []
+        display_omitted = []
+        for token_id in token_ids:
+            spelling, skipped = self._token_spelling(token_id)
+            omitted = skipped and self._skip_special_tokens and source_ends is None
+            display_omitted.append(omitted)
+            pieces.append("" if omitted else spelling)
+        ranges: list[tuple[int, int]] = []
+        index = 0
+        cursor = 0
+        while index < len(token_ids):
+            piece = pieces[index]
+            if piece and original_text.startswith(piece, cursor):
+                ranges.append((cursor, cursor + len(piece)))
+                cursor += len(piece)
+                index += 1
+                continue
+            if display_omitted[index]:
+                # Skipped by display decoding: empty span at the
+                # cursor, wherever the next token's text begins.
+                ranges.append((cursor, cursor))
+                index += 1
+                continue
+            if not piece and (
+                cursor == len(original_text)
+                or (
+                    index + 1 < len(pieces)
+                    and pieces[index + 1]
+                    and original_text.startswith(pieces[index + 1], cursor)
+                )
+            ):
+                ranges.append((cursor, cursor))
+                index += 1
+                continue
+            # Mismatched cluster starting at *index* / *cursor*. Search
+            # for a resynchronization point: a following token whose
+            # piece (with a few successors, as an anchor) occurs in
+            # the decoded text, with the cluster's prefix decodes
+            # accounting for the region before it.
+            chosen: tuple[int, int, list[tuple[int, int]]] | None = None
+            joint_fallback: tuple[int, int] | None = None
+            max_cluster_end = min(len(token_ids), index + 32)
+            for cluster_end in range(index + 1, max_cluster_end + 1):
+                if cluster_end == len(token_ids):
+                    candidates = [len(original_text)]
+                else:
+                    anchor = ""
+                    for anchor_piece in pieces[cluster_end : cluster_end + 8]:
+                        anchor += anchor_piece
+                        if len(anchor) >= 16:
+                            break
+                    if not anchor:
+                        continue
+                    candidates = []
+                    search_from = cursor
+                    search_limit = min(len(original_text), cursor + 8192)
+                    while len(candidates) < 128:
+                        found = original_text.find(anchor, search_from, search_limit)
+                        if found < 0:
+                            break
+                        candidates.append(found)
+                        search_from = found + 1
+                if joint_fallback is None and candidates:
+                    joint_fallback = (cluster_end, candidates[0])
+                cluster_decode = self._cluster_cumulative(
+                    token_ids, index, cluster_end, context_ids
+                )
+                if cluster_decode is None:
+                    continue
+                cumulative, delta = cluster_decode
+                # The cluster's own decode must account for the
+                # region text. An empty delta means the cluster
+                # contributed nothing and the region belongs to the
+                # following tokens (an anchor piece matching after a
+                # stripped leading space is not a resync point). A
+                # delta shorter than the region leaves a gap (the
+                # next token's leading space) for the following
+                # tokens to claim.
+                if not delta:
+                    if cursor in candidates:
+                        chosen = (
+                            cluster_end,
+                            cursor,
+                            [(cursor, cursor)] * (cluster_end - index),
+                        )
+                    continue
+                if original_text[cursor : cursor + len(delta)] != delta:
+                    continue
+                for region_end in candidates:
+                    if region_end - cursor < len(delta):
+                        continue
+                    spans = []
+                    span_start = cursor
+                    for end_offset in cumulative:
+                        spans.append((span_start, cursor + end_offset))
+                        span_start = cursor + end_offset
+                    # Resume scanning where the delta ended, not at
+                    # the anchor, so the gap is claimed by the
+                    # following tokens.
+                    chosen = (cluster_end, cursor + len(delta), spans)
+                    break
+                if chosen is not None:
+                    break
+            if chosen is None:
+                if joint_fallback is not None:
+                    cluster_end, region_end = joint_fallback
+                else:
+                    cluster_end, region_end = len(token_ids), len(original_text)
+                chosen = (
+                    cluster_end,
+                    region_end,
+                    [(cursor, region_end)] * (cluster_end - index),
+                )
+            cluster_end, region_end, cluster_spans = chosen
+            ranges.extend(cluster_spans)
+            cursor = region_end
+            index = cluster_end
+        return ranges
+
+    def _resolve_framing_pending_spans(
+        self,
+        source_ends: list[int],
+        base: int,
+        filtered_len: int,
+        new_pending_start: int | None,
+    ) -> None:
+        """Correct anticipatory span ends now held framing text has
+        been through the filter again.
+
+        Deferred ranges are in this framing input's coordinates. A
+        range that no longer overlaps the held suffix resolves to
+        where its text landed in the filtered output (the removal
+        point, if it was stripped as framing); a range still held
+        keeps an anticipatory end past the filtered text and is
+        rebased to the next input.
+        """
+        if not self._framing_pending_span_entries:
+            return
+        index_by_id = {
+            id(entry): index
+            for index, entry in enumerate(self._pending_logprobs_content)
+        }
+        still_pending: list[tuple[dict[str, Any], int, int]] = []
+        for entry, start, end in self._framing_pending_span_entries:
+            index = index_by_id.get(id(entry))
+            if index is None:
+                continue
+            span = self._pending_logprobs_spans[index]
+            if span is None:
+                continue
+            if new_pending_start is None or end <= new_pending_start:
+                resolved_end = base + bisect_right(source_ends, end) - 1
+                self._pending_logprobs_spans[index] = (
+                    span[0],
+                    max(span[0], resolved_end),
+                )
+            else:
+                self._pending_logprobs_spans[index] = (
+                    span[0],
+                    base + filtered_len + (end - new_pending_start),
+                )
+                still_pending.append(
+                    (entry, start - new_pending_start, end - new_pending_start)
+                )
+        self._framing_pending_span_entries = still_pending
 
     def _assign_logprob_spans(
         self,
@@ -1804,6 +2104,8 @@ class SglangStreamingPostProcessor:
         base: int,
         entry_limit: int,
         token_count: int,
+        context_ids: list[int],
+        framing_pending_len: int = 0,
     ) -> None:
         """Record each token's actual span in the filtered display text.
 
@@ -1815,47 +2117,54 @@ class SglangStreamingPostProcessor:
         position where it was removed; the same token inside a string
         keeps its full span, as does an ordinary token spelling the
         same marker -- which is exactly what spelling matching cannot
-        tell apart. One pass over the tokens and the source map.
+        tell apart.
 
-        Spans stay unknown (``None``) when the token spellings do not
-        add up to *original_text*, as with byte-fallback sequences
-        whose pieces merge on decode; trimming then falls back to
-        spelling matching for those entries.
+        Text held as a possible framing marker split across deltas
+        (*framing_pending_len* characters at the end of the framing
+        input) is not in *filtered_text* yet. Tokens contributing to
+        it get an anticipatory span end past the filtered text, so a
+        stop or hold decision in this segment counts them as
+        following the boundary, and the end is corrected when the
+        held text resolves (see :meth:`_resolve_framing_pending_spans`).
         """
         if not self._stop_strings or not self._pending_logprobs_content:
             return
         if len(self._pending_logprobs_spans) != len(self._pending_logprobs_content):
             return
-        piece_lens = []
-        for token_id in token_ids:
-            spelling, skipped = self._token_spelling(token_id)
-            if skipped and self._skip_special_tokens and source_ends is None:
-                piece_lens.append(0)
-            else:
-                piece_lens.append(len(spelling))
-        if sum(piece_lens) != len(original_text):
-            return
+        ranges = self._token_text_ranges(
+            token_ids, original_text, source_ends, context_ids
+        )
+        input_len = pending_len + len(original_text)
+        pending_start = input_len - framing_pending_len if framing_pending_len else None
         spans: list[tuple[int, int]] = []
-        unfiltered = pending_len if source_ends is not None else 0
-        filtered = 0
-        for piece_len in piece_lens:
-            start_unfiltered = unfiltered
-            unfiltered += piece_len
+        deferred: dict[int, tuple[int, int]] = {}
+        for token_index, (start, end) in enumerate(ranges):
+            input_start = pending_len + start if source_ends is not None else start
+            input_end = pending_len + end if source_ends is not None else end
             if source_ends is None:
-                spans.append((base + start_unfiltered, base + unfiltered))
-                continue
-            while (
-                filtered < len(filtered_text)
-                and source_ends[filtered + 1] <= start_unfiltered
+                span = (base + start, base + end)
+            else:
+                span = (
+                    base + bisect_right(source_ends, input_start) - 1,
+                    base + bisect_right(source_ends, input_end) - 1,
+                )
+            if (
+                pending_start is not None
+                and input_end >= pending_start
+                and (input_end > pending_start or start == end)
             ):
-                filtered += 1
-            start = filtered
-            while (
-                filtered < len(filtered_text)
-                and source_ends[filtered + 1] <= unfiltered
-            ):
-                filtered += 1
-            spans.append((base + start, base + filtered))
+                # Anticipatory end past the filtered text; an
+                # empty-piece token at the held suffix may own part
+                # of it, so it is deferred whole.
+                overlap = input_len - max(input_start, pending_start)
+                if start == end:
+                    overlap = framing_pending_len
+                span = (span[0], base + len(filtered_text) + overlap)
+                deferred[token_index] = (
+                    input_start - pending_start,
+                    input_end - pending_start,
+                )
+            spans.append(span)
         # The entries for these tokens are the trailing pending ones;
         # walk both from the end so entries already released (or a
         # segment without logprobs) simply stop the assignment.
@@ -1867,6 +2176,15 @@ class SglangStreamingPostProcessor:
                 break
             if self._pending_logprobs_spans[entry_index] is None:
                 self._pending_logprobs_spans[entry_index] = spans[token_index]
+                if token_index in deferred:
+                    entry = self._pending_logprobs_content[entry_index]
+                    start, end = deferred[token_index]
+                    self._framing_pending_span_entries = [
+                        item
+                        for item in self._framing_pending_span_entries
+                        if item[0] is not entry
+                    ]
+                    self._framing_pending_span_entries.append((entry, start, end))
             entry_index -= 1
             token_index -= 1
             assigned += 1
@@ -1883,9 +2201,9 @@ class SglangStreamingPostProcessor:
 
         if self._pending_stop_text:
             boundary = self._display_text_len - len(self._pending_stop_text)
-            pending_count = self._logprobs_after_offset(boundary)
-            if pending_count is None:
-                pending_count = self._trailing_logprobs_count(self._pending_stop_text)
+            pending_count = self._logprobs_after_offset(
+                boundary, self._pending_stop_text
+            )
         else:
             pending_count = 0
         if pending_count:
@@ -2019,12 +2337,11 @@ class SglangStreamingPostProcessor:
             retained_end = match_index
             if self._no_stop_trim or matched_stop_string in self._tool_close_literals:
                 retained_end += len(matched_stop_string)
-            suppressed_count = None
             if text_start_offset is not None:
                 suppressed_count = self._logprobs_after_offset(
-                    text_start_offset + retained_end
+                    text_start_offset + retained_end, text[retained_end:]
                 )
-            if suppressed_count is None:
+            else:
                 suppressed_count = self._trailing_logprobs_count(text[retained_end:])
             self._drop_trailing_logprobs(suppressed_count)
             self._locally_finished = True
@@ -2449,22 +2766,38 @@ class SglangStreamingPostProcessor:
             framing_stripped = True
         display_base = self._display_text_len
         text_start_offset = display_base - len(self._pending_stop_text)
+        if framing_stripped and framing_source_ends is not None:
+            # Held framing text from the previous delta has now
+            # resolved (or been held again); correct the anticipatory
+            # span ends before this segment's stop matching.
+            new_pending_start = (
+                framing_pending_len
+                + len(original_decoded_text)
+                - len(self._guided_framing_pending)
+                if self._guided_framing_pending
+                else None
+            )
+            self._resolve_framing_pending_spans(
+                framing_source_ends,
+                display_base,
+                len(decoded_text),
+                new_pending_start,
+            )
         if decoded_complete:
-            # A framing marker split across deltas is held in
-            # _guided_framing_pending; its token's span is not decided
-            # until the next delta, so leave this segment's spans
-            # unknown rather than record a truncated one.
-            if not self._guided_framing_pending:
-                self._assign_logprob_spans(
-                    held_ids + token_ids,
-                    original_decoded_text,
-                    decoded_text,
-                    framing_source_ends,
-                    framing_pending_len if framing_stripped else 0,
-                    display_base,
-                    entry_limit=new_logprob_entries + len(held_ids),
-                    token_count=len(held_ids) + new_logprob_entries,
-                )
+            self._assign_logprob_spans(
+                held_ids + token_ids,
+                original_decoded_text,
+                decoded_text,
+                framing_source_ends,
+                framing_pending_len if framing_stripped else 0,
+                display_base,
+                entry_limit=new_logprob_entries + len(held_ids),
+                token_count=len(held_ids) + new_logprob_entries,
+                context_ids=context_ids,
+                framing_pending_len=(
+                    len(self._guided_framing_pending) if framing_stripped else 0
+                ),
+            )
             self._display_text_len += len(decoded_text)
         delta_text, stop_end, positions = self._filter_stop_string_delta(
             decoded_text,

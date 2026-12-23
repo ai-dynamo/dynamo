@@ -512,3 +512,110 @@ class TestGuidedJsonSecondReviewRegressions:
         post = self._post()
         text = "a" * 120_000 + "<|end_message|>"
         assert post._strip_guided_framing(text, flush=True) == "a" * 120_000
+
+
+class TestGuidedJsonThirdReviewRegressions:
+    """Byte fallback and shifted piece boundaries must keep spans exact."""
+
+    def test_shifted_piece_boundaries_do_not_keep_suppressed_logprob(self):
+        # Standalone, token 1 spells "foo" (leading space stripped)
+        # and the byte tokens spell one replacement character each:
+        # 3 + 1 + 1 = 5. In context the batch decodes to " fooé",
+        # also length 5, but every boundary is shifted. Spans inferred
+        # from the standalone lengths would end token 1 at offset 3
+        # and keep its logprob for a stop on "oé", even though the
+        # final "o" of its text is suppressed.
+        class _ShiftedTokenizer:
+            all_special_tokens = []
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                raw = b"".join(
+                    {1: b" foo", 2: b"\xc3", 3: b"\xa9", 9: b"ctx"}[token_id]
+                    for token_id in token_ids
+                )
+                text = raw.decode("utf-8", errors="replace")
+                if token_ids and token_ids[0] == 1:
+                    text = text[1:] if text.startswith(" ") else text
+                return text
+
+        for stop, expected_content, expected_tokens in [
+            ("oé", " fo", []),
+            ("é", " foo", ["foo"]),
+        ]:
+            post = SglangStreamingPostProcessor(
+                tokenizer=_ShiftedTokenizer(),
+                tool_call_parser=None,
+                reasoning_parser=_reasoning_parser(),
+                guided_json_is_content=True,
+                stop_strings={stop},
+                prompt_token_ids=[9],
+            )
+            content, tokens = _stream_content_and_logprob_tokens(post, [[1, 2, 3]])
+            assert content == expected_content, stop
+            assert tokens == expected_tokens, stop
+
+    def _byte_fallback_tokenizer(self):
+        class _ByteFallbackTokenizer(_SyntheticTokenizer):
+            _pieces = {
+                **_SyntheticTokenizer._pieces,
+                20: "\ufffd",
+                21: "\ufffd",
+            }
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                out = []
+                index = 0
+                while index < len(token_ids):
+                    if list(token_ids[index : index + 2]) == [20, 21]:
+                        out.append("é")
+                        index += 2
+                        continue
+                    token_id = token_ids[index]
+                    if not skip_special_tokens or token_id not in self._special_ids:
+                        out.append(self._pieces[token_id])
+                    index += 1
+                return "".join(out)
+
+        return _ByteFallbackTokenizer()
+
+    def test_byte_fallback_completing_stop_keeps_first_marker_logprob(self):
+        # The stop is completed by a byte-fallback character after
+        # the second marker spelling. The byte pieces do not align
+        # with the decoded text, but that must not discard the whole
+        # segment's spans and send the suffix through spelling
+        # matching, which prefers ordinary token 6 for the stop and
+        # drops its logprob even though its text was emitted.
+        for batches in ([[5, 6, 3, 20, 21]], [[5, 6, 3, 20], [21]]):
+            post = SglangStreamingPostProcessor(
+                tokenizer=self._byte_fallback_tokenizer(),
+                tool_call_parser=None,
+                reasoning_parser=_reasoning_parser(),
+                guided_json_is_content=True,
+                stop_strings={"<|end_message|>é"},
+            )
+            content, tokens = _stream_content_and_logprob_tokens(post, batches)
+            assert content == '{"text": "a <|end_message|>'
+            assert tokens == ['{"text": "a ', "<|end_message|>"]
+
+    def test_byte_fallback_completing_long_run_stop_is_linear(self):
+        # Same completion after a long run of one special token
+        # inside a string: the run's spans are exact, only the byte
+        # cluster at the end is inexact, so trimming stays one pass
+        # over the spans instead of a suffix-matching search over
+        # every pending entry.
+        run = 6000
+        post = SglangStreamingPostProcessor(
+            tokenizer=self._byte_fallback_tokenizer(),
+            tool_call_parser=None,
+            reasoning_parser=_reasoning_parser(),
+            guided_json_is_content=True,
+            stop_strings={"<|end_message|>" * run + "é"},
+        )
+        start = time.perf_counter()
+        content, tokens = _stream_content_and_logprob_tokens(
+            post, [[5] + [3] * run + [20, 21]]
+        )
+        elapsed = time.perf_counter() - start
+        assert content == '{"text": "a '
+        assert tokens == ['{"text": "a ']
+        assert elapsed < 5.0
