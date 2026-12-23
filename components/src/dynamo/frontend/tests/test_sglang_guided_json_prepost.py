@@ -1600,3 +1600,95 @@ class TestGuidedJsonFifthReviewRegressions:
         post.process_output({"token_ids": [], "finish_reason": "length"})
         assert post.locally_finished
         assert post.post_stop_token_count() == 1
+
+    def test_cleanup_stop_resolves_on_generated_suffix(self):
+        # Punctuation cleanup rewrites the previous batch's tail:
+        # "hi  " plus two period IDs decodes to "hi ." then
+        # "hi ..", so only the second period contributes "." to
+        # the incremental output. A stop on "." completes at the
+        # second period and both IDs stay in completion usage,
+        # even though the first prefix already ends with ".".
+        class _CleanupTokenizer:
+            _pieces = {1: "  ", 2: ".", 4: "hi"}
+            all_special_tokens = []
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                text = "".join(self._pieces[token_id] for token_id in token_ids)
+                for punct in ".,!?;:":
+                    text = text.replace(" " + punct, punct)
+                return text
+
+        post = SglangStreamingPostProcessor(
+            tokenizer=_CleanupTokenizer(),
+            tool_call_parser=None,
+            reasoning_parser=None,
+            stop_strings={"."},
+        )
+        first = post.process_output({"token_ids": [4, 1], "finish_reason": None})
+        assert first["delta"].get("content") == "hi  "
+        post.process_output({"token_ids": [2, 2], "finish_reason": None})
+        assert post.locally_finished
+        assert post.post_stop_token_count() == 0
+
+        # A trailing token after the completing period still drops.
+        post = SglangStreamingPostProcessor(
+            tokenizer=_CleanupTokenizer(),
+            tool_call_parser=None,
+            reasoning_parser=None,
+            stop_strings={"."},
+        )
+        post.process_output({"token_ids": [4, 1], "finish_reason": None})
+        post.process_output({"token_ids": [2, 2, 4], "finish_reason": None})
+        assert post.locally_finished
+        assert post.post_stop_token_count() == 1
+
+    def test_large_cleanup_batch_stop_search_is_bounded(self):
+        # Alternating two-space and period IDs decode to repeated
+        # " ." pairs under punctuation cleanup. No standalone
+        # anchor matches inside the cluster search window, so the
+        # batch gets one joint span; resolving a stop at the end
+        # by scanning every growing prefix decoded each prefix in
+        # turn -- quadratic copying in the synchronous flush,
+        # even with logprobs disabled. The bounded search keeps
+        # tokenizer calls logarithmic in the batch size.
+        class _CleanupTokenizer:
+            _pieces = {1: "  ", 2: ".", 4: "hi"}
+            all_special_tokens = []
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                text = "".join(self._pieces[token_id] for token_id in token_ids)
+                for punct in ".,!?;:":
+                    text = text.replace(" " + punct, punct)
+                return text
+
+        def run(pairs):
+            tokenizer = _CleanupTokenizer()
+            decode = tokenizer.decode
+            calls = 0
+            decoded_ids = 0
+
+            def counting_decode(token_ids, skip_special_tokens=True):
+                nonlocal calls, decoded_ids
+                calls += 1
+                decoded_ids += len(token_ids)
+                return decode(token_ids, skip_special_tokens)
+
+            tokenizer.decode = counting_decode
+            post = SglangStreamingPostProcessor(
+                tokenizer=tokenizer,
+                tool_call_parser=None,
+                reasoning_parser=None,
+                stop_strings={"hi"},
+            )
+            choice = post.process_output(
+                {"token_ids": [1, 2] * pairs + [4], "finish_reason": None}
+            )
+            assert choice["delta"].get("content") == " ." * pairs
+            assert post.locally_finished
+            assert post.post_stop_token_count() == 0
+            return calls, decoded_ids
+
+        small_calls, _ = run(100)
+        large_calls, large_ids = run(400)
+        assert large_calls <= small_calls + 8, (small_calls, large_calls)
+        assert large_ids <= 20 * 801, large_ids

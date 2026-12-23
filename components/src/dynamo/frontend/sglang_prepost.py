@@ -4326,23 +4326,142 @@ class SglangStreamingPostProcessor:
                     # scan is increasing, so whole-run shrinkage
                     # of intermediate prefixes cannot skip the
                     # completing token the way bisecting did.
+                    #
+                    # "Covers" is judged on the generated suffix:
+                    # the incremental decode after the context.
+                    # Punctuation cleanup can rewrite the context
+                    # tail -- a previous batch ending "hi  " plus
+                    # two period IDs decodes to "hi ." then
+                    # "hi ..", so only the second period
+                    # contributes "." to the output and a stop on
+                    # "." completes there, even though the first
+                    # prefix already ends with ".". Only a
+                    # boundary that includes text released from
+                    # the framing hold is in source coordinates,
+                    # where ending with the boundary text is the
+                    # right test.
                     context_text = self._decode_ids(boundary_context_ids)
-                    count = covering[0] + 1
-                    while count <= len(ranges):
+                    held_boundary = bool(range_prefix)
+
+                    def generated(count: int) -> str:
                         decoded = self._decode_ids(
                             boundary_context_ids + boundary_ids[:count]
                         )
-                        if decoded[len(context_text) :].startswith(
-                            boundary_text
-                        ) or decoded.endswith(boundary_text):
-                            resolved_kept = count
-                            break
-                        if count >= len(ranges) or not (
-                            ranges[count] == (range_source_end, range_source_end)
-                            or ranges[count][0] < range_source_end
-                        ):
-                            break
-                        count += 1
+                        if held_boundary:
+                            return decoded
+                        return decoded[len(context_text) :]
+
+                    def covers(count: int) -> bool:
+                        text = generated(count)
+                        if held_boundary:
+                            # The completing token can straddle the
+                            # stop end, so the boundary may sit at
+                            # the start of the generated suffix
+                            # rather than at the end of the decode.
+                            return text.endswith(boundary_text) or text[
+                                len(context_text) :
+                            ].startswith(boundary_text)
+                        return text.startswith(boundary_text)
+
+                    def reaches(count: int) -> bool:
+                        # The prefix reaches the boundary text up
+                        # to its last character: cleanup deleting
+                        # a trailing space and whole-run
+                        # replacement hiding the last character
+                        # both leave that much standing, and the
+                        # completing prefix itself always
+                        # qualifies.
+                        text = generated(count)
+                        if len(text) < len(boundary_text):
+                            return False
+                        window = (
+                            text[-len(boundary_text) :]
+                            if held_boundary and boundary_text
+                            else text[: len(boundary_text)]
+                        )
+                        common = 0
+                        for char, boundary_char in zip(window, boundary_text):
+                            if char != boundary_char:
+                                break
+                            common += 1
+                        return common >= len(boundary_text) - 1
+
+                    def bounded_search(low: int, high: int) -> int | None:
+                        # Bisect to the first prefix reaching the
+                        # boundary, then scan increasing for the
+                        # exact completing token. Any count this
+                        # returns covers the boundary, so it never
+                        # undercounts; the bounded fallback covers
+                        # a long run of tokens that add no text
+                        # before the completing one.
+                        end = high
+                        while low < high:
+                            mid = (low + high) // 2
+                            if reaches(mid):
+                                high = mid
+                            else:
+                                low = mid + 1
+                        for count in range(low, min(end, low + 32) + 1):
+                            if covers(count):
+                                return count
+                        high = end
+                        while low < high:
+                            mid = (low + high) // 2
+                            if covers(mid):
+                                high = mid
+                            else:
+                                low = mid + 1
+                        return low if covers(low) else None
+
+                    scan_low = covering[0] + 1
+                    scan_high = scan_low
+                    while scan_high < len(ranges) and (
+                        ranges[scan_high] == (range_source_end, range_source_end)
+                        or ranges[scan_high][0] < range_source_end
+                    ):
+                        scan_high += 1
+                    if scan_high - scan_low <= 32:
+                        # A confirmed cluster: the increasing scan
+                        # is bounded by the cluster, and shrinkage
+                        # of intermediate prefixes cannot skip the
+                        # completing token.
+                        for count in range(scan_low, scan_high + 1):
+                            if covers(count):
+                                resolved_kept = count
+                                break
+                    else:
+                        # A batch-wide joint fallback span (no
+                        # anchor in the cluster search window, as
+                        # with alternating two-space and period
+                        # IDs under punctuation cleanup) makes the
+                        # increasing scan decode every growing
+                        # prefix -- quadratic copying even with
+                        # logprobs disabled. Use the bounded
+                        # search instead.
+                        resolved_kept = bounded_search(scan_low, scan_high)
+                    if resolved_kept is not None and resolved_kept > 1:
+                        # Repeated joint spans before the covering
+                        # token mean the ranges under-assigned the
+                        # early text (a cleanup cluster that never
+                        # validated), so the covering token is not
+                        # a trustworthy lower bound and the stop
+                        # may have completed earlier. The bounded
+                        # search over the whole prefix can only
+                        # lower the count to a prefix that covers
+                        # the boundary, never below the completing
+                        # token.
+                        joint_before = any(
+                            (
+                                ranges[index] == ranges[index + 1]
+                                and ranges[index][0] < ranges[index][1]
+                            )
+                            or ranges[index][1] <= ranges[index][0]
+                            for index in range(covering[0])
+                        )
+                        if joint_before:
+                            earlier = bounded_search(1, resolved_kept)
+                            if earlier is not None:
+                                resolved_kept = min(resolved_kept, earlier)
                 elif not covering and range_source_end <= 0:
                     resolved_kept = 0
                 elif not covering and ranges and range_source_end > ranges[-1][1]:
