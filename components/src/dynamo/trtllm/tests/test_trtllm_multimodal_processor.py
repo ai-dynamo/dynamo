@@ -604,6 +604,24 @@ async def test_video_resource_error_during_decode(
 
 
 @pytest.mark.asyncio
+async def test_software_retry_releases_recovered_frames(
+    image_video_processor, monkeypatch
+):
+    processor, _ = image_video_processor(None)
+    _route_video(monkeypatch, "nvdec", None)
+    mmp._nvdec_video_data.side_effect = MemoryError
+    mmp.async_load_video.side_effect = lambda *_: _pt_video(_decoded_frames())
+
+    result = await processor.process_openai_request(
+        _request(image=False), embeddings=None, ep_disaggregated_params=None
+    )
+    frame = weakref.ref(result["multi_modal_data"]["video"][0].frames[0])
+    del result
+    assert frame() is None
+    mmp._nvdec_video_data.assert_called_once()
+
+
+@pytest.mark.asyncio
 async def test_nvdec_frames_released_before_software_retry(
     image_video_processor, monkeypatch
 ):

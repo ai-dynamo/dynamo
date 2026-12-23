@@ -780,10 +780,11 @@ class MultimodalRequestProcessor:
                                 )
                         except Exception as exc:  # noqa: BLE001 - fall back
                             nvdec_resource_error = nvdec_error_for_retry(exc)
+                            # Keep the traceback out of buffered log records.
                             logging.warning(
                                 "NVDEC decode failed (%s); using the vendor "
                                 "video decoder",
-                                exc,
+                                str(exc),
                             )
                         if nvdec_video is not None:
                             videos.append(nvdec_video)
@@ -847,6 +848,9 @@ class MultimodalRequestProcessor:
                         f"Failed to load video ({source}): {e}",
                         source,
                     ) from e
+                finally:
+                    # Break the traceback cycle after the temporary file is closed.
+                    del nvdec_resource_error
             if videos:
                 if self._prefers_np_video():
                     # CPU work that grows with the frame count: run it off the

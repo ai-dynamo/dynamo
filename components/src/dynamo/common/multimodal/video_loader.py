@@ -245,10 +245,11 @@ class VideoLoader:
                 )
         except Exception as exc:  # noqa: BLE001 - fall back to software decode
             nvdec_resource_error = nvdec_error_for_retry(exc)
+            # A buffered log record must not retain the exception's traceback.
             logger.warning(
                 "NVDEC decode failed for a %s clip (%s); using software decode",
                 codec,
-                exc,
+                str(exc),
             )
         try:
             result = await asyncio.to_thread(media_io.load_bytes, content)
@@ -280,6 +281,8 @@ class VideoLoader:
             ) from exc
         if nvdec_resource_error is not None and result[0].size == 0:
             raise nvdec_resource_error
+        # The saved traceback points back to this frame and its decoded result.
+        del nvdec_resource_error
         return result
 
     def _extract_nvdec_args(self, media_io: Any) -> dict[str, Any]:

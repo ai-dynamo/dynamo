@@ -183,6 +183,20 @@ def test_frame_resource_error_retries_same_indices(
     wrapper.return_value.__exit__.assert_called_once()
 
 
+def test_software_retry_releases_recovered_frames(decoder, monkeypatch):
+    monkeypatch.setattr(decoder, "_nvdec_frames", MagicMock(side_effect=MemoryError))
+    monkeypatch.setattr(mod, "SGLANG_VIDEO_DECODER_AVAILABLE", True)
+    wrapper = MagicMock()
+    monkeypatch.setattr(mod, "VideoDecoderWrapper", wrapper)
+    software = wrapper.return_value.__enter__.return_value
+    software.get_frames_as_tensor.side_effect = lambda _: torch.zeros((1, 2, 2, 3))
+
+    result = decoder.get_frames_as_tensor([1])
+    frames = weakref.ref(result)
+    del result
+    assert frames() is None
+
+
 def test_frame_io_error_does_not_retry(decoder, monkeypatch):
     error = OSError(errno.EIO, "I/O failed")
     monkeypatch.setattr(mod, "_frame_to_rgb_hwc", MagicMock(side_effect=error))

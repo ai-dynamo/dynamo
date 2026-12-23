@@ -391,6 +391,26 @@ async def test_failed_software_retry_keeps_nvdec_error(
 
 
 @pytest.mark.asyncio
+async def test_software_retry_releases_recovered_frames(monkeypatch):
+    # An executor future can hold the result independently of the loader.
+    async def run_inline(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    decode = Mock(side_effect=MemoryError)
+    monkeypatch.setattr(video_loader_module.asyncio, "to_thread", run_inline)
+    monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda _: True)
+    monkeypatch.setattr(video_loader_module, "decode_video_nvdec", decode)
+    media_io = _RecordingMediaIO(None)
+    media_io.load_bytes = lambda _: (np.zeros((1, 2, 2, 3), dtype=np.uint8), {})
+
+    result = await VideoLoader()._decode_video_bytes(b"video", media_io)
+    frames = weakref.ref(result[0])
+    del result
+    assert frames() is None
+    decode.assert_called_once()
+
+
+@pytest.mark.asyncio
 async def test_nvdec_frames_released_before_software_retry(monkeypatch):
     error = MemoryError("stack")
     refs = []

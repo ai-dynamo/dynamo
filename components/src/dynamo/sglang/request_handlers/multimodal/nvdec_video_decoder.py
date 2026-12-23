@@ -188,6 +188,9 @@ class NvdecVideoDecoder(VideoDecoderWrapper):  # type: ignore[misc,valid-type]
         except Exception as exc:
             raise_video_resource_error(exc, nvdec_error)
             raise
+        finally:
+            # Keep the error through __exit__, then break the traceback cycle.
+            del nvdec_error
 
     def _nvdec_frames(self, indices: list):
         import torch
