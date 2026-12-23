@@ -64,7 +64,6 @@ print_curl_footer <<CURL
     }'
 CURL
 
-# Run ingress.
 python3 -m dynamo.frontend &
 
 # Rerank models have varied native context lengths. Leave the model's own

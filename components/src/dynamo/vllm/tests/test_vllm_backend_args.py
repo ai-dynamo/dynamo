@@ -555,7 +555,6 @@ class TestRerankWorkerExclusivity:
         config = create_config()
         config.rerank_worker = True
         config.disaggregation_mode = DisaggregationMode.AGGREGATED
-        # Must not raise.
         config._validate_rerank_worker_exclusivity()
 
     @pytest.mark.parametrize("role", ["embedding_worker", "classify_worker"])

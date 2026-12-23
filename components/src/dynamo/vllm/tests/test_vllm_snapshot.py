@@ -23,6 +23,18 @@ pytestmark = [
 
 
 @pytest.mark.asyncio
+async def test_prepare_snapshot_rejects_rerank_worker_before_engine_setup(monkeypatch):
+    monkeypatch.setattr(snapshot.SnapshotConfig, "from_env", Mock)
+    setup_vllm_engine = Mock()
+    config = SimpleNamespace(headless=False, rerank_worker=True)
+
+    with pytest.raises(ValueError, match="--rerank-worker is incompatible"):
+        await snapshot.prepare_snapshot_engine(config, setup_vllm_engine)
+
+    setup_vllm_engine.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_prepare_snapshot_preserves_engine_stat_loggers(monkeypatch):
     snapshot_config = Mock()
     snapshot_config.run_lifecycle = AsyncMock(return_value=True)
@@ -41,6 +53,7 @@ async def test_prepare_snapshot_preserves_engine_stat_loggers(monkeypatch):
     config = SimpleNamespace(
         headless=False,
         embedding_worker=False,
+        rerank_worker=False,
         engine_args=SimpleNamespace(enable_sleep_mode=False),
     )
 
