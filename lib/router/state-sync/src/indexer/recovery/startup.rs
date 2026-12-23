@@ -75,10 +75,11 @@ impl Expected {
                 Some(Self::AwaitingDiscovery)
             }
             KvSourceStatus::Suppressed
-                if matches!(
-                    view.kv_event_source_mode(worker.worker_id),
-                    None | Some("framework_v1" | "state_agent_v2")
-                ) =>
+                if view.resolved_kv_state_endpoint().is_some()
+                    && matches!(
+                        view.kv_event_source_mode(worker.worker_id),
+                        None | Some("framework_v1" | "state_agent_v2")
+                    ) =>
             {
                 Some(Self::Versioned)
             }
@@ -947,5 +948,87 @@ mod tests {
             .await
             .unwrap();
         assert!(started.elapsed() < MAX_WAIT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn suppressed_v2_rank_with_ambiguous_endpoint_does_not_block_startup() {
+        let custom_endpoint = EndpointId {
+            namespace: "test".into(),
+            component: "kv".into(),
+            name: "state".into(),
+        };
+        let v2_worker = WorkerWithDpRank::new(0, 0);
+        let disabled_worker = WorkerWithDpRank::new(1, 0);
+
+        let mut ambiguous = view(2);
+        let endpoints = vec![custom_endpoint.clone(), ambiguous.serving_endpoint.clone()];
+        ambiguous.endpoint_resolution = KvStateEndpointResolution::Ambiguous {
+            endpoints: endpoints.clone(),
+        };
+        ambiguous.kv_event_publishing_enabled.insert(0, Some(true));
+        ambiguous
+            .kv_event_source_mode
+            .insert(0, Some("state_agent_v2".into()));
+        ambiguous.kv_event_publishing_enabled.insert(1, Some(false));
+        // Simulates `suppress_recognized()` rewriting the V2 worker's `Ambiguous` status to
+        // `Suppressed` while the endpoint mapping itself remains unresolved.
+        ambiguous
+            .sources
+            .insert(v2_worker, KvSourceStatus::Suppressed);
+        ambiguous.sources.insert(
+            disabled_worker,
+            KvSourceStatus::Ambiguous(crate::membership::KvSourceAmbiguity::EndpointMapping {
+                endpoints,
+            }),
+        );
+
+        assert_eq!(
+            Expected::from_status(&KvSourceStatus::Suppressed, v2_worker, &ambiguous),
+            None,
+            "suppressed V2 rank must not expect recovery while endpoint mapping is unresolved"
+        );
+
+        let gate = StartupRecovery::default();
+        let (_mem_tx, mem_rx) = watch::channel(ambiguous);
+        let (_cfg_tx, cfg_rx) = watch::channel(HashMap::from([
+            (
+                0_u64,
+                ModelRuntimeConfig {
+                    kv_event_publishing_enabled: Some(true),
+                    kv_event_source_mode: Some("state_agent_v2".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                1_u64,
+                ModelRuntimeConfig {
+                    kv_event_publishing_enabled: Some(false),
+                    kv_state_endpoint: Some(custom_endpoint),
+                    ..Default::default()
+                },
+            ),
+        ]));
+        let cancel = CancellationToken::new();
+        reconcile(&gate, &mem_rx);
+
+        let started = Instant::now();
+        gate.wait_with_runtime_configs(mem_rx, Some(cfg_rx), &cancel)
+            .await
+            .unwrap();
+        assert!(started.elapsed() < MAX_WAIT);
+
+        // Once the endpoint mapping resolves, the suppressed V2 rank expects a versioned attempt.
+        let mut resolved = view(1);
+        resolved.kv_event_publishing_enabled.insert(0, Some(true));
+        resolved
+            .kv_event_source_mode
+            .insert(0, Some("state_agent_v2".into()));
+        resolved
+            .sources
+            .insert(v2_worker, KvSourceStatus::Suppressed);
+        assert_eq!(
+            Expected::from_status(&KvSourceStatus::Suppressed, v2_worker, &resolved),
+            Some(Expected::Versioned)
+        );
     }
 }
