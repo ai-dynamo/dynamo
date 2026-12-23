@@ -1139,7 +1139,7 @@ async def test_rerank_worker_registers_rerank(
     runtime.endpoint.return_value = endpoint
 
     engine_client = Mock()
-    vllm_config = Mock(model_config=Mock())
+    vllm_config = Mock(model_config=Mock(), shutdown_timeout=7)
     engine_tuple: EngineSetupResult = (
         engine_client,
         vllm_config,
@@ -1206,6 +1206,39 @@ async def test_rerank_worker_registers_rerank(
     }
     assert shutdown_endpoints == [endpoint]
     handler.cleanup.assert_called_once()
+    engine_client.shutdown.assert_called_once_with(timeout=7.0)
+
+
+@pytest.mark.asyncio
+async def test_rerank_worker_shuts_engine_down_when_handler_setup_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine_client = Mock()
+    vllm_config = Mock(model_config=Mock(), shutdown_timeout=7)
+    monkeypatch.setattr(
+        "dynamo.vllm.worker_factory.RerankWorkerHandler",
+        Mock(from_engine=AsyncMock(side_effect=ValueError("cannot score"))),
+    )
+    monkeypatch.setattr(
+        "dynamo.vllm.worker_factory.StatLoggerFactory",
+        Mock(return_value=Mock()),
+    )
+    factory = WorkerFactory(
+        setup_vllm_engine_fn=Mock(
+            return_value=(engine_client, vllm_config, Mock(), "/tmp/prom", None)
+        ),
+        setup_kv_event_publisher_fn=Mock(),
+        register_vllm_model_fn=AsyncMock(),
+        setup_fpm_relay_fn=Mock(),
+        setup_metrics_collection_fn=Mock(),
+    )
+
+    with pytest.raises(ValueError, match="cannot score"):
+        await factory._create_rerank_worker(
+            Mock(), _make_config(rerank_worker=True), asyncio.Event(), []
+        )
+
+    engine_client.shutdown.assert_called_once_with(timeout=7.0)
 
 
 @pytest.mark.asyncio

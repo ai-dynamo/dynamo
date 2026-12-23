@@ -1297,7 +1297,8 @@ class DynamoVllmConfig(ConfigBase):
                 "Headless mode returns before WorkerFactory.create(), so the "
                 "rerank endpoint would never be registered."
             )
-        if getattr(getattr(self, "engine_args", None), "enable_lora", False):
+        engine_args = getattr(self, "engine_args", None)
+        if engine_args is not None and engine_args.enable_lora:
             raise ValueError(
                 "--rerank-worker cannot be combined with --enable-lora. "
                 "The rerank handler does not resolve LoRA adapters, so an "

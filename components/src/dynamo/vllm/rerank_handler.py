@@ -20,6 +20,7 @@ from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.pooling.scoring.protocol import RerankRequest
 from vllm.entrypoints.pooling.scoring.serving import ServingScores
 from vllm.entrypoints.pooling.utils import enable_scoring_api
+from vllm.exceptions import VLLMClientError
 from vllm.renderers.chat_utils import ChatTemplateConfig, load_chat_template
 
 from dynamo._core import Context
@@ -27,6 +28,11 @@ from dynamo.llm.exceptions import EngineShutdown
 
 from .args import Config
 from .engine_monitor import VllmEngineMonitor
+from .errors import (
+    WORKER_SCOPED_ERRORS,
+    vllm_client_error_to_public_error,
+    worker_scoped_error,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -130,7 +136,13 @@ class RerankWorkerHandler:
             request_id=context.id(),
         )
 
-        response = await self._score(rerank_request, context)
+        try:
+            response = await self._score(rerank_request, context)
+        except VLLMClientError as error:
+            # For example, a query and document longer than the model's limit.
+            raise vllm_client_error_to_public_error(error) from error
+        except WORKER_SCOPED_ERRORS as error:
+            raise worker_scoped_error(error) from error
         if response is None:
             return
 

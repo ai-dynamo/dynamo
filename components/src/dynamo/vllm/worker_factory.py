@@ -2475,12 +2475,16 @@ class WorkerFactory:
             _component_gauges,
         ) = self.setup_vllm_engine(config, factory, fpm_worker_id=fpm_worker_id)
 
-        handler = await RerankWorkerHandler.from_engine(
-            runtime=runtime,
-            engine=engine_client,
-            config=config,
-            shutdown_event=shutdown_event,
-        )
+        try:
+            handler = await RerankWorkerHandler.from_engine(
+                runtime=runtime,
+                engine=engine_client,
+                config=config,
+                shutdown_event=shutdown_event,
+            )
+        except BaseException:
+            engine_client.shutdown(timeout=_engine_shutdown_timeout(vllm_config))
+            raise
 
         rerank_health_check_payload = VllmRerankHealthCheckPayload(
             model_name=config.served_model_name or config.model
@@ -2506,10 +2510,13 @@ class WorkerFactory:
                 ),
             )
         except Exception as e:
-            logger.error(f"Failed to serve rerank worker endpoint: {e}")
+            logger.error("Failed to serve rerank worker endpoint: %s", e)
             raise
         finally:
-            handler.cleanup()
+            try:
+                handler.cleanup()
+            finally:
+                engine_client.shutdown(timeout=_engine_shutdown_timeout(vllm_config))
 
     def _maybe_create_failover_metrics(self, config: Config, generate_endpoint):
         """Create + register per-engine failover metrics (shadow mode only).

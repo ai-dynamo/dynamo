@@ -10,15 +10,17 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import torch
 from vllm.entrypoints.pooling.scoring.serving import ServingScores
+from vllm.exceptions import QueueOverflowError, VLLMValidationError
 from vllm.outputs import PoolingOutput, PoolingRequestOutput
 
 import dynamo.vllm.rerank_handler as mod
-from dynamo.llm.exceptions import EngineShutdown
+from dynamo.llm.exceptions import EngineShutdown, InvalidArgument, WorkerOverloaded
 
 pytestmark = [
     pytest.mark.pre_merge,
     pytest.mark.unit,
     pytest.mark.vllm,
+    pytest.mark.core,
     pytest.mark.gpu_0,
 ]
 
@@ -178,6 +180,23 @@ class TestGenerate:
             await _collect(handler, {"query": "q", "documents": ["a"]}, _make_context())
 
     @pytest.mark.asyncio
+    async def test_client_errors_become_invalid_argument(self):
+        serving = AsyncMock(side_effect=VLLMValidationError("prompt is too long"))
+        handler = _make_handler(serving)
+
+        with pytest.raises(InvalidArgument, match="prompt is too long"):
+            await _collect(handler, {"query": "q", "documents": ["a"]}, _make_context())
+
+    @pytest.mark.asyncio
+    async def test_queue_overflow_is_scoped_to_this_worker(self):
+        serving = AsyncMock(side_effect=QueueOverflowError())
+        handler = _make_handler(serving)
+
+        with pytest.raises(WorkerOverloaded, match="currently busy"):
+            await _collect(handler, {"query": "q", "documents": ["a"]}, _make_context())
+
+    @pytest.mark.timeout(30)
+    @pytest.mark.asyncio
     async def test_cancelled_request_stops_scoring_without_output(self):
         cancelled = asyncio.Event()
 
@@ -197,6 +216,7 @@ class TestGenerate:
         assert outputs == []
         assert cancelled.is_set()
 
+    @pytest.mark.timeout(30)
     @pytest.mark.asyncio
     async def test_shutdown_raises_engine_shutdown(self):
         async def _never_finishes(_request):
