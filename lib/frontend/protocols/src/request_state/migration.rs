@@ -241,7 +241,10 @@ mod tests {
     #[test]
     fn exhausted_error_preserves_wire_decoded_whole_worker_overload() {
         let state = MigrationState::default();
-        state.record_failure(1, Some(roundtrip_pre_stream_overload(ErrorType::WorkerOverloaded)));
+        state.record_failure(
+            1,
+            Some(roundtrip_pre_stream_overload(ErrorType::WorkerOverloaded)),
+        );
         let err = state.exhausted_error().expect("exhausted error");
         assert_eq!(err.error_type(), ErrorType::ResourceExhausted);
     }
@@ -251,7 +254,9 @@ mod tests {
         let state = MigrationState::default();
         state.record_failure(
             1,
-            Some(roundtrip_pre_stream_overload(ErrorType::WorkerRankOverloaded(4))),
+            Some(roundtrip_pre_stream_overload(
+                ErrorType::WorkerRankOverloaded(4),
+            )),
         );
         let err = state.exhausted_error().expect("exhausted error");
         assert_eq!(err.error_type(), ErrorType::ResourceExhausted);
@@ -270,7 +275,10 @@ mod tests {
             ),
         );
         assert_eq!(
-            pool_state.exhausted_error().expect("pool error").error_type(),
+            pool_state
+                .exhausted_error()
+                .expect("pool error")
+                .error_type(),
             ErrorType::Unavailable
         );
 
@@ -285,7 +293,10 @@ mod tests {
             ),
         );
         assert_eq!(
-            conn_state.exhausted_error().expect("conn error").error_type(),
+            conn_state
+                .exhausted_error()
+                .expect("conn error")
+                .error_type(),
             ErrorType::Unavailable
         );
     }
