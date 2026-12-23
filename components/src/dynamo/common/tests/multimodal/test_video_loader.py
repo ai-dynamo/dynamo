@@ -4,6 +4,7 @@
 import errno
 import logging
 import sys
+import weakref
 from unittest.mock import AsyncMock, Mock
 
 import numpy as np
@@ -387,6 +388,31 @@ async def test_failed_software_retry_keeps_nvdec_error(
     assert raised.value is error
     assert raised.value.__cause__ is software_error
     media_io.load_bytes.assert_called_once_with(b"video")
+
+
+@pytest.mark.asyncio
+async def test_nvdec_frames_released_before_software_retry(monkeypatch):
+    error = MemoryError("stack")
+    refs = []
+    live_at_retry = []
+
+    def decode(content, **kwargs):
+        frames = np.empty((2, 4, 6, 3), dtype=np.uint8)
+        refs.append(weakref.ref(frames))
+        raise error
+
+    def retry(content):
+        live_at_retry.extend(ref() is not None for ref in refs)
+        raise ValueError("software failed")
+
+    monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda _: True)
+    monkeypatch.setattr(video_loader_module, "decode_video_nvdec", decode)
+    media_io = _RecordingMediaIO(None)
+    media_io.load_bytes = retry
+    with pytest.raises(MemoryError) as raised:
+        await VideoLoader()._decode_video_bytes(b"video", media_io)
+    assert live_at_retry == [False]
+    assert raised.value is error
 
 
 class _RecordingMediaIO:

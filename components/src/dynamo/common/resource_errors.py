@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import errno
+import traceback
 
 
 def is_host_resource_error(exc: BaseException) -> bool:
@@ -14,6 +15,14 @@ def is_host_resource_error(exc: BaseException) -> bool:
         isinstance(exc, OSError)
         and exc.errno in (errno.EMFILE, errno.ENFILE, errno.ENOMEM)
     )
+
+
+def nvdec_error_for_retry(exc: Exception) -> Exception | None:
+    """Keep the resource error without holding decoded frames during software retry."""
+    if not is_host_resource_error(exc):
+        return None
+    traceback.clear_frames(exc.__traceback__)
+    return exc
 
 
 def raise_video_resource_error(

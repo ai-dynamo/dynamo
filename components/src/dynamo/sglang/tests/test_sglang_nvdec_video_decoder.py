@@ -15,6 +15,7 @@ import errno
 import os
 import runpy
 import sys
+import weakref
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -139,11 +140,27 @@ def test_get_frames_as_tensor_returns_exactly_the_requested_frames(decoder) -> N
 @pytest.mark.parametrize(
     "failure", [None, ImportError(), MemoryError(), ValueError(), "short"]
 )
-def test_frame_resource_error_retries_same_indices(decoder, monkeypatch, failure):
-    hardware_error = OSError(errno.ENOMEM, "NVDEC")
-    monkeypatch.setattr(mod, "_frame_to_rgb_hwc", MagicMock(side_effect=hardware_error))
+@pytest.mark.parametrize("use_errno", [False, True], ids=["MemoryError", "ENOMEM"])
+def test_frame_resource_error_retries_same_indices(
+    decoder, monkeypatch, failure, use_errno
+):
+    hardware_error = (
+        OSError(errno.ENOMEM, "stack") if use_errno else MemoryError("stack")
+    )
+    refs = []
+    live_at_retry = []
+
+    def fail_stack(frames):
+        refs.extend(weakref.ref(frame) for frame in frames)
+        raise hardware_error
+
+    def open_software(source):
+        live_at_retry.extend(ref() is not None for ref in refs)
+        return wrapper.return_value
+
+    monkeypatch.setattr(np, "stack", fail_stack)
     monkeypatch.setattr(mod, "SGLANG_VIDEO_DECODER_AVAILABLE", True)
-    wrapper = MagicMock()
+    wrapper = MagicMock(side_effect=open_software)
     monkeypatch.setattr(mod, "VideoDecoderWrapper", wrapper)
     software = wrapper.return_value.__enter__.return_value
     frames = torch.zeros((2, _HEIGHT, _WIDTH, 3), dtype=torch.uint8)
@@ -160,6 +177,7 @@ def test_frame_resource_error_retries_same_indices(decoder, monkeypatch, failure
         with pytest.raises(type(expected)) as raised:
             decoder.get_frames_as_tensor([1, 17])
         assert raised.value is expected
+    assert live_at_retry == [False, False]
     wrapper.assert_called_once_with(b"fake-mp4-bytes")
     software.get_frames_as_tensor.assert_called_once_with([1, 17])
     wrapper.return_value.__exit__.assert_called_once()

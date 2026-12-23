@@ -44,7 +44,7 @@ from dynamo.common.multimodal.nvdec_decoder import (
     probe_video_codec,
     should_use_nvdec,
 )
-from dynamo.common.resource_errors import is_host_resource_error
+from dynamo.common.resource_errors import is_host_resource_error, nvdec_error_for_retry
 from dynamo.common.utils.runtime import run_async
 
 from dynamo.common.http.media_reference import max_media_bytes  # isort: skip
@@ -244,8 +244,7 @@ class VideoLoader:
                     **self._extract_nvdec_args(media_io),
                 )
         except Exception as exc:  # noqa: BLE001 - fall back to software decode
-            if is_host_resource_error(exc):
-                nvdec_resource_error = exc
+            nvdec_resource_error = nvdec_error_for_retry(exc)
             logger.warning(
                 "NVDEC decode failed for a %s clip (%s); using software decode",
                 codec,

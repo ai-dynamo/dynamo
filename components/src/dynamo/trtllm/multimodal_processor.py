@@ -47,7 +47,7 @@ from dynamo.common.multimodal.image_loader import (
 from dynamo.common.multimodal.media_source import decode_data_uri, describe_media_source
 from dynamo.common.multimodal.nvdec_decoder import probe_video_codec, should_use_nvdec
 from dynamo.common.multimodal.video_loader import VideoLoader
-from dynamo.common.resource_errors import is_host_resource_error
+from dynamo.common.resource_errors import is_host_resource_error, nvdec_error_for_retry
 from dynamo.common.utils.token_ids import token_ids_to_list
 from dynamo.llm.exceptions import InvalidArgument
 from dynamo.runtime.logging import configure_dynamo_logging
@@ -779,8 +779,7 @@ class MultimodalRequestProcessor:
                                     _nvdec_video_data, content, self.num_video_frames
                                 )
                         except Exception as exc:  # noqa: BLE001 - fall back
-                            if is_host_resource_error(exc):
-                                nvdec_resource_error = exc
+                            nvdec_resource_error = nvdec_error_for_retry(exc)
                             logging.warning(
                                 "NVDEC decode failed (%s); using the vendor "
                                 "video decoder",

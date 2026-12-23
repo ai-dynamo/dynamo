@@ -53,6 +53,7 @@ from dynamo.common.multimodal.nvdec_decoder import (
 )
 from dynamo.common.resource_errors import (
     is_host_resource_error,
+    nvdec_error_for_retry,
     raise_video_resource_error,
 )
 
@@ -169,9 +170,11 @@ class NvdecVideoDecoder(VideoDecoderWrapper):  # type: ignore[misc,valid-type]
         try:
             return self._nvdec_frames(indices)
         except (MemoryError, OSError) as exc:
-            if not SGLANG_VIDEO_DECODER_AVAILABLE or not is_host_resource_error(exc):
+            if not SGLANG_VIDEO_DECODER_AVAILABLE:
                 raise
-            nvdec_error = exc
+            nvdec_error = nvdec_error_for_retry(exc)
+            if nvdec_error is None:
+                raise
 
         # NVDEC reads lazily. Retry only the frames SGLang selected for this clip.
         try:

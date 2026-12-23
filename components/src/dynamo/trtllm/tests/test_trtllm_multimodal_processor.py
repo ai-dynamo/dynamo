@@ -13,6 +13,7 @@ import io
 import json
 import threading
 import time
+import weakref
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call
 
@@ -600,6 +601,35 @@ async def test_video_resource_error_during_decode(
     if stage == "nvdec":
         mmp._nvdec_video_data.assert_called_once()
     assert mmp.async_load_video.await_count == (0 if stage == "tempfile" else 1)
+
+
+@pytest.mark.asyncio
+async def test_nvdec_frames_released_before_software_retry(
+    image_video_processor, monkeypatch
+):
+    processor, _ = image_video_processor(None)
+    _route_video(monkeypatch, "nvdec", None)
+    error = MemoryError("stack")
+    refs = []
+    live_at_retry = []
+
+    def decode(content, num_frames):
+        frames = _decoded_frames()
+        refs.append(weakref.ref(frames))
+        raise error
+
+    def retry(path, num_frames):
+        live_at_retry.extend(ref() is not None for ref in refs)
+        raise ValueError("software failed")
+
+    mmp._nvdec_video_data.side_effect = decode
+    mmp.async_load_video.side_effect = retry
+    with pytest.raises(MemoryError) as raised:
+        await processor.process_openai_request(
+            _request(image=False), embeddings=None, ep_disaggregated_params=None
+        )
+    assert live_at_retry == [False]
+    assert raised.value is error
 
 
 def _decoded_frames(n: int = 2, h: int = 4, w: int = 5) -> np.ndarray:
