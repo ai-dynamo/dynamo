@@ -124,6 +124,9 @@ class RerankWorkerHandler:
             documents=documents,
             # vLLM uses 0 for "return every document".
             top_n=top_n if top_n is not None else 0,
+            # The caller's documents are attached below, so vLLM need not
+            # serialize them back.
+            return_documents=False,
             request_id=context.id(),
         )
 

@@ -599,6 +599,14 @@ class TestRerankWorkerExclusivity:
         with pytest.raises(ValueError, match=match):
             config._validate_rerank_worker_exclusivity()
 
+    def test_transcription_worker_rejected(self):
+        config = create_config()
+        config.transcription_worker = True
+        config.rerank_worker = True
+        config.disaggregation_mode = DisaggregationMode.AGGREGATED
+        with pytest.raises(ValueError, match="--rerank-worker"):
+            config._validate_transcription_worker_exclusivity()
+
     def test_no_op_when_rerank_worker_disabled(self):
         config = create_config()
         config.rerank_worker = False
@@ -631,6 +639,10 @@ class TestParseArgsLoraExclusivity:
         --realtime rule is independent of that."""
         with pytest.raises(ValueError, match="enable-lora"):
             self._parse(["--classify-worker", "--enable-lora"])
+
+    def test_rerank_worker_with_systemone_serial_is_rejected(self):
+        with pytest.raises(ValueError, match="--rerank-worker"):
+            self._parse(["--rerank-worker", "--systemone-serial"])
 
     def test_rerank_worker_with_enable_lora_is_rejected(self):
         with pytest.raises(ValueError, match="enable-lora"):

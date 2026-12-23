@@ -105,6 +105,7 @@ class TestGenerate:
         assert vllm_request.query == "What is Dynamo?"
         assert vllm_request.documents == ["bread", "Dynamo serves inference."]
         assert vllm_request.top_n == 0
+        assert vllm_request.return_documents is False
         assert vllm_request.request_id == "engine-request"
 
     @pytest.mark.asyncio
@@ -152,6 +153,7 @@ class TestGenerate:
             documents=documents,
             top_n=2,
             num_prompt_tokens=6,
+            return_documents=False,
         )
         handler = _make_handler(AsyncMock(return_value=vllm_response))
 
