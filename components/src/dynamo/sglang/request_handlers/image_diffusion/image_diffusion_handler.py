@@ -11,7 +11,6 @@ import uuid
 from contextlib import AsyncExitStack
 from typing import Any, AsyncGenerator, Optional
 
-import torch
 from PIL import Image
 
 from dynamo._core import Context
@@ -26,6 +25,7 @@ from dynamo.llm.exceptions import InvalidArgument
 from dynamo.sglang.args import Config
 from dynamo.sglang.media_protocol import SGLangCreateImageRequest
 from dynamo.sglang.publisher import DynamoSglangPublisher
+from dynamo.sglang.request_handlers.diffusion_memory import release_diffusion_cache
 from dynamo.sglang.request_handlers.handler_base import BaseGenerativeHandler
 
 logger = logging.getLogger(__name__)
@@ -70,8 +70,8 @@ class ImageDiffusionWorkerHandler(BaseGenerativeHandler):
     def cleanup(self) -> None:
         """Cleanup generator resources"""
         if self.generator is not None:
-            del self.generator
-        torch.cuda.empty_cache()
+            self.generator = None
+            release_diffusion_cache()
         logger.info("Image diffusion generator cleanup complete")
         super().cleanup()
 
