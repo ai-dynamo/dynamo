@@ -237,9 +237,8 @@ def test_request_cancellation_trtllm_aggregated(
                 )
 
 
-# Two sequential worker starts, each with its own 300s health-check budget, plus
-# ~60s for the cancellation checks and teardown, so a worker that never starts
-# fails on its health check rather than on this marker. Measured ~192s on H100.
+# 2 sequential worker starts at 300s health-check budget each, plus ~60s checks and
+# teardown, so a hung worker fails its health check before this marker fires.
 @pytest.mark.timeout(660)
 def test_request_cancellation_trtllm_decode_cancel(
     request, runtime_services_dynamic_ports, predownload_models
