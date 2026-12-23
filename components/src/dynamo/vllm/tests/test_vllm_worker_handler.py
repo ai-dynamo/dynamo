@@ -21,6 +21,7 @@ import pytest
 import torch
 from vllm.logprobs import Logprob
 from vllm.outputs import CompletionOutput, RequestOutput
+from vllm.sampling_params import SamplingParams
 from vllm.v1.engine.exceptions import EngineDeadError
 
 import dynamo.vllm.handlers as mod
@@ -296,6 +297,38 @@ async def test_clear_kv_blocks_reports_reset_failure():
     handler.engine_client.reset_prefix_cache.assert_awaited_once_with(
         reset_connector=True
     )
+
+
+@pytest.mark.asyncio
+async def test_generate_tokens_preserves_zero_stop_token_id():
+    handler = _make_handler()
+    handler._extract_logprobs = MagicMock(return_value=(None, None))
+
+    async def fake_generate(*args, **kwargs):
+        yield SimpleNamespace(
+            outputs=[
+                SimpleNamespace(
+                    index=0, token_ids=[], finish_reason="stop", stop_reason=0
+                )
+            ],
+            prompt_token_ids=[1],
+            prompt_logprobs=None,
+            num_cached_tokens=None,
+        )
+
+    handler.engine_client = SimpleNamespace(generate=fake_generate)
+    chunks = [
+        chunk
+        async for chunk in handler.generate_tokens(
+            PatchedTokensPrompt(prompt_token_ids=[1]),
+            SamplingParams(max_tokens=1, stop_token_ids=[0]),
+            "req-1",
+        )
+    ]
+
+    assert len(chunks) == 1
+    assert chunks[0]["finish_reason"] == "stop"
+    assert chunks[0]["stop_reason"] == 0
 
 
 class TestReasoningParserForwarding:
