@@ -469,6 +469,7 @@ class VideoLoader:
             and not retained_backend
         ):
             kwargs["video_backend"] = self._video_backend
+        kwargs.pop("uniform_sampling", None)
         return kwargs
 
     def _create_vllm_video_io(

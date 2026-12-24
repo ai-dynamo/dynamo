@@ -742,7 +742,9 @@ def test_forwarded_sampling_policy_overrides_worker_defaults(
     backend = video_loader_module.vllm_video.VIDEO_LOADER_REGISTRY.name2class[expected]
     assert type(media.video_loader) is backend
     assert media.kwargs["hw_decoders"] == 2
-    assert "fps" not in loader.video_io_kwargs({"uniform_sampling": uniform})
+    options = loader.video_io_kwargs({"uniform_sampling": uniform})
+    assert "fps" not in options
+    assert "uniform_sampling" not in options
 
 
 @pytest.mark.timeout(90)  # the subprocess has 60 s
