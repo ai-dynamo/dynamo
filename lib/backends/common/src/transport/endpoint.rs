@@ -77,6 +77,18 @@ impl HttpEndpoint {
         Ok(Self { endpoint })
     }
 
+    /// Whether the host is a loopback IP address or `localhost`.
+    pub fn is_loopback(&self) -> bool {
+        match self.endpoint.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            Some(url::Host::Domain(name)) => {
+                name.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+            }
+            None => false,
+        }
+    }
+
     /// Return this endpoint with `path`, preserving its validated authority.
     pub fn with_path(&self, path: &str) -> url::Url {
         let mut endpoint = self.endpoint.clone();
@@ -297,6 +309,19 @@ mod tests {
             "https://worker.example.com/admin/v1",
         ] {
             assert!(HttpEndpoint::parse(endpoint, "--http-endpoint").is_ok());
+        }
+    }
+
+    #[test]
+    fn identifies_loopback_http_endpoints() {
+        for (url, expected) in [
+            ("http://127.0.0.2:8000", true),
+            ("http://[::1]:8000", true),
+            ("https://LOCALHOST.:8000/triton", true),
+            ("https://triton.example:8000", false),
+        ] {
+            let endpoint = HttpEndpoint::parse(url, "--http-endpoint").unwrap();
+            assert_eq!(endpoint.is_loopback(), expected, "{url}");
         }
     }
 

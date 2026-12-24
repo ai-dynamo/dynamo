@@ -44,12 +44,14 @@ impl HttpClient {
                 "invalid Triton HTTP endpoint `{endpoint}`: {error}"
             ))
         })?;
-        let client = reqwest::Client::builder()
-            .connect_timeout(transport.connect_attempt_timeout)
-            .build()
-            .map_err(|error| {
-                invalid_argument(format!("could not configure Triton HTTP client: {error}"))
-            })?;
+        let mut builder =
+            reqwest::Client::builder().connect_timeout(transport.connect_attempt_timeout);
+        if endpoint.is_loopback() {
+            builder = builder.no_proxy();
+        }
+        let client = builder.build().map_err(|error| {
+            invalid_argument(format!("could not configure Triton HTTP client: {error}"))
+        })?;
         let client = Self {
             client,
             base,
