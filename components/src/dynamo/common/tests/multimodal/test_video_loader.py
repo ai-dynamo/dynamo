@@ -7,8 +7,9 @@ import os
 import subprocess
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import numpy as np
 import pytest
@@ -626,10 +627,15 @@ def test_fixed_count_preserves_configured_hardware_video_decoder(monkeypatch):
 @pytest.mark.parametrize("sampler", ["qwen2_vl", "qwen3_vl"])
 @pytest.mark.parametrize("explicit_decoder", [None, "opencv"])
 @pytest.mark.parametrize("decoded_limit", [100, 1000])
-@pytest.mark.skipif(charge_sampled_frames is None, reason="vLLM lacks frame charging")
 async def test_model_sampling_preserves_configured_hardware_reader(
     monkeypatch, sampler, explicit_decoder, decoded_limit
 ):
+    if decoded_limit < 480:
+        _, video_media_io, _ = video_loader_module._require_vllm_video_media()
+        if charge_sampled_frames is None or (
+            "charging_sampled_frames" not in video_media_io.load_bytes.__code__.co_names
+        ):
+            pytest.skip("vLLM does not charge sampled frames before decoding")
     monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
     getattr_env = vllm_envs.__getattr__
     monkeypatch.setattr(
@@ -667,7 +673,8 @@ async def test_model_sampling_preserves_configured_hardware_reader(
             source, target, **sampling_kwargs
         )
         assert len(indices) == 40
-        charge_sampled_frames(len(indices), 2, 2)
+        if charge_sampled_frames is not None:
+            charge_sampled_frames(len(indices), 2, 2)
         frames = np.zeros((len(indices), 2, 2, 3), dtype=np.uint8)
         allocated.append(frames)
         return frames, source, indices, indices
@@ -1518,18 +1525,22 @@ async def test_nvdec_uses_model_preparation_and_validation(
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
 @pytest.mark.usefixtures("vllm_video")
-async def test_cancelled_decode_keeps_budget_until_thread_finishes(monkeypatch):
+@pytest.mark.parametrize("decode_fails", [False, True])
+async def test_cancelled_decode_keeps_budget_until_thread_finishes(
+    monkeypatch, decode_fails
+):
     loader = VideoLoader(max_decoded_bytes=100)
     media_io = loader._create_vllm_video_io()
     budget = media_io.image_io.decoded_budget
-    started = threading.Event()
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
     finish = threading.Event()
     released = asyncio.Event()
     original_release = budget.release
 
     def release():
         original_release()
-        released.set()
+        loop.call_soon_threadsafe(released.set)
 
     monkeypatch.setattr(budget, "release", release)
     monkeypatch.setattr(video_loader_module, "probe_video_codec", lambda _: "h264")
@@ -1537,14 +1548,18 @@ async def test_cancelled_decode_keeps_budget_until_thread_finishes(monkeypatch):
 
     def decode(content, **kwargs):
         kwargs["charge_decoded_bytes"](60)
-        started.set()
-        finish.wait()
+        loop.call_soon_threadsafe(started.set)
+        assert finish.wait(5)
+        if decode_fails:
+            raise RuntimeError("decode failed after cancellation")
         return np.zeros((1, 4, 5, 3), dtype=np.uint8), {}
 
     monkeypatch.setattr(video_loader_module, "decode_video_nvdec", decode)
+    software = AsyncMock()
+    monkeypatch.setattr(media_io, "load_bytes", software)
     task = asyncio.create_task(loader._decode_video_bytes(b"video", media_io))
     try:
-        assert await asyncio.to_thread(started.wait, 5)
+        await asyncio.wait_for(started.wait(), 5)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -1555,6 +1570,56 @@ async def test_cancelled_decode_keeps_budget_until_thread_finishes(monkeypatch):
         finish.set()
         await asyncio.wait_for(released.wait(), 5)
     assert budget.request.used == 0
+    software.assert_not_called()
+
+
+@pytest.mark.vllm
+@pytest.mark.multimodal
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.usefixtures("vllm_video")
+async def test_cancelled_batch_does_not_start_queued_decode(monkeypatch):
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    queued = asyncio.Event()
+    finish = threading.Event()
+    run_in_executor = loop.run_in_executor
+    loader = VideoLoader(max_decoded_bytes=100)
+    monkeypatch.setattr(
+        video_loader_module, "read_local_media_bytes", AsyncMock(return_value=b"video")
+    )
+    monkeypatch.setattr(video_loader_module, "probe_video_codec", lambda _: "h264")
+    monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda _: True)
+    decode = Mock()
+    monkeypatch.setattr(video_loader_module, "decode_video_nvdec", decode)
+
+    def occupy_executor():
+        loop.call_soon_threadsafe(started.set)
+        assert finish.wait(5)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        blocker = run_in_executor(executor, occupy_executor)
+        await asyncio.wait_for(started.wait(), 2)
+
+        def submit(_executor, function, *args):
+            future = run_in_executor(executor, function, *args)
+            queued.set()
+            return future
+
+        monkeypatch.setattr(loop, "run_in_executor", submit)
+        task = asyncio.create_task(
+            loader.load_video_batch([{"Url": "data:video/mp4;base64,eA=="}])
+        )
+        try:
+            await asyncio.wait_for(queued.wait(), 2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            finish.set()
+            await asyncio.wait_for(blocker, 2)
+            await asyncio.wait_for(run_in_executor(executor, lambda: None), 2)
+    decode.assert_not_called()
 
 
 @pytest.mark.vllm

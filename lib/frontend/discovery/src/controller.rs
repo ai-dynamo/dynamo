@@ -1251,11 +1251,47 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                     .cloned()
                     .unwrap_or_default();
                 let members = self.members(&member_keys);
-                let adapters = self.adapters_for_members(&member_keys);
+                let mut adapters = self.adapters_for_members(&member_keys);
                 group.admission_tx.send_replace(admitted_ids(&members));
                 let commit_result = if committed_members.is_some() {
-                    self.host
-                        .replace_prepared_group(&result.spec, prepared, &members, &adapters)
+                    let adapter_update = match self.host.replace_group(
+                        &result.spec.key,
+                        &members,
+                        &adapters,
+                    ) {
+                        Ok(()) => Ok(()),
+                        Err(error) => {
+                            adapters = group
+                                .committed_adapters
+                                .iter()
+                                .filter(|adapter| {
+                                    self.desired.contains_key(&adapter.key)
+                                        && members.iter().any(|member| {
+                                            member.endpoint_id == adapter.endpoint_id
+                                                && member.mcid.instance_id
+                                                    == adapter.mcid.instance_id
+                                        })
+                                })
+                                .cloned()
+                                .collect();
+                            tracing::warn!(group = %result.spec.key.id(), error = %error,
+                                "Discovery-group adapter update failed; replacing renderer with accepted adapters");
+                            self.host
+                                .replace_group(&result.spec.key, &members, &adapters)
+                        }
+                    };
+                    match adapter_update {
+                        Ok(()) => self.host.replace_prepared_group(
+                            &result.spec,
+                            prepared,
+                            &members,
+                            &adapters,
+                        ),
+                        Err(error) => {
+                            self.host.discard_prepared(prepared);
+                            Err(error)
+                        }
+                    }
                 } else {
                     self.host
                         .commit_group(&result.spec, prepared, &members, &adapters)
@@ -2629,9 +2665,25 @@ mod tests {
         controller.apply_removed(&first.key);
 
         assert_eq!(*admission.borrow(), vec![2]);
+        assert_eq!(
+            host.members(&group_key()),
+            BTreeSet::from([second.key.clone()])
+        );
+        assert_eq!(
+            host.adapters(&group_key()),
+            BTreeSet::from([accepted.key.clone()])
+        );
+        assert_eq!(host.removed_groups.load(Ordering::SeqCst), 0);
+
+        commit_next_build(&mut controller, &host, &mut starts).await;
+        assert!(admission.borrow().is_empty());
         assert_eq!(host.members(&group_key()), BTreeSet::from([second.key]));
         assert_eq!(host.adapters(&group_key()), BTreeSet::from([accepted.key]));
-        assert_eq!(host.removed_groups.load(Ordering::SeqCst), 0);
+        assert_eq!(host.prepared_replacements.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            controller.groups[&group_key()].status,
+            GroupStatus::Ready { .. }
+        ));
     }
 
     #[tokio::test]

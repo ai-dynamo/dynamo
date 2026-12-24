@@ -18,6 +18,7 @@ import functools
 import inspect
 import logging
 import re
+import threading
 from contextvars import ContextVar
 from typing import Any, Awaitable, Callable, Dict, Final, List
 from urllib.parse import urlparse
@@ -88,6 +89,35 @@ class _VideoDecodeBudget:
     def release(self) -> None:
         self.request.release(self.charged)
         self.charged = 0
+
+
+class _VideoDecodeWork:
+    """Keep an active decoder's reservation until its thread exits."""
+
+    def __init__(self, budget: Any) -> None:
+        self._budget = budget
+        self._lock = threading.Lock()
+        self._is_active = False
+        self._is_cancelled = False
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._is_cancelled = True
+            if not self._is_active and isinstance(self._budget, _VideoDecodeBudget):
+                self._budget.release()
+
+    def run(self, decode: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            if self._is_cancelled:
+                raise asyncio.CancelledError
+            self._is_active = True
+        try:
+            return decode(*args, **kwargs)
+        finally:
+            with self._lock:
+                self._is_active = False
+                if self._is_cancelled and isinstance(self._budget, _VideoDecodeBudget):
+                    self._budget.release()
 
 
 # OpenCV's own video backend raises this when VideoCapture opens nothing.
@@ -501,22 +531,13 @@ class VideoLoader:
         or for every clip when ``DYN_DISABLE_NVDEC=1``.
         """
         budget = getattr(getattr(media_io, "image_io", None), "decoded_budget", None)
-        decode_task = asyncio.create_task(
-            self._decode_video_with_budget(
-                content, media_io, source_url, request_sampling, budget
-            )
-        )
+        work = _VideoDecodeWork(budget)
         try:
-            return await asyncio.shield(decode_task)
+            return await self._decode_video_with_budget(
+                content, media_io, source_url, request_sampling, budget, work
+            )
         except asyncio.CancelledError:
-
-            def release_after_decode(task):
-                if isinstance(budget, _VideoDecodeBudget):
-                    budget.release()
-                if not task.cancelled():
-                    task.exception()
-
-            decode_task.add_done_callback(release_after_decode)
+            work.cancel()
             raise
         except DecodedVideoTooLargeError as exc:
             if isinstance(budget, _VideoDecodeBudget):
@@ -536,6 +557,7 @@ class VideoLoader:
         source_url: str,
         request_sampling: bool,
         budget: Any,
+        work: _VideoDecodeWork,
     ) -> tuple[np.ndarray, Dict[str, Any]]:
         codec = probe_video_codec(content)
         if should_use_nvdec(codec):
@@ -553,6 +575,7 @@ class VideoLoader:
             )
             try:
                 frames, metadata = await asyncio.to_thread(
+                    work.run,
                     decode_video_nvdec,
                     content,
                     **self._extract_nvdec_args(media_io, sampler),
@@ -580,7 +603,7 @@ class VideoLoader:
         if software_sampler is not None and software_sampler in _SHORT_CLIP_SAMPLERS:
             media_io.video_loader = _short_clip_video_backend(software_sampler)()
         try:
-            return await asyncio.to_thread(media_io.load_bytes, content)
+            return await asyncio.to_thread(work.run, media_io.load_bytes, content)
         except DecodedVideoTooLargeError:
             raise
         except ImportError as exc:
