@@ -26,6 +26,8 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
     ChatCompletionToolsParam,
 )
+from vllm.parser.engine.adapters import ParserEngineToolAdapter
+from vllm.parser.engine.parser_engine import ParserEngine
 from vllm.reasoning import ReasoningParser
 from vllm.reasoning.glm47_moe_reasoning_parser import Glm47MoeParserReasoningAdapter
 from vllm.renderers import ChatParams
@@ -1467,6 +1469,23 @@ def is_gemma4_parser_pair(
     )
 
 
+def _tool_parser_uses_only_delta(tool_parser: ToolParser | None) -> bool:
+    """Recognize the vLLM adapter and engine that only consume delta inputs."""
+    if not isinstance(tool_parser, ParserEngineToolAdapter):
+        return False
+
+    # The stock adapter forwards history to the engine, whose base method
+    # ignores it. An override at either layer may depend on the history.
+    engine = getattr(tool_parser, "_parser_engine", None)
+    engine_streaming = getattr(engine, "extract_tool_calls_streaming", None)
+    return (
+        getattr(tool_parser.extract_tool_calls_streaming, "__func__", None)
+        is ParserEngineToolAdapter.extract_tool_calls_streaming
+        and getattr(engine_streaming, "__func__", None)
+        is ParserEngine.extract_tool_calls_streaming
+    )
+
+
 class StreamingPostProcessor:
     def __init__(
         self,
@@ -1492,6 +1511,7 @@ class StreamingPostProcessor:
         self.request_for_sampling = request_for_sampling
         self.sampling_params = sampling_params
         self.tool_parser = tool_parser
+        self._tool_parser_uses_only_delta = _tool_parser_uses_only_delta(tool_parser)
         self.stream_response = stream_response
         self.reasoning_is_done = bool(response_reasoning_ended)
         self._uses_dynamo_json_tool_call_fallback = uses_dynamo_json_tool_call_fallback
@@ -1827,7 +1847,9 @@ class StreamingPostProcessor:
         if not self.reasoning_is_done and self.reasoning_parser is not None:
             return True
         return (
-            self._should_parse_tools() and not self._uses_dynamo_json_tool_call_fallback
+            not self._tool_parser_uses_only_delta
+            and self._should_parse_tools()
+            and not self._uses_dynamo_json_tool_call_fallback
         )
 
     def _tool_parser_terminal_markers(self, names: tuple[str, ...]) -> tuple[str, ...]:
@@ -2121,13 +2143,14 @@ class StreamingPostProcessor:
         # call (hunyuan_a13b asserts it). On a multi-token chunk (e.g. MTP),
         # split the whole output with extract_reasoning() at the end instead.
         if (
-            not self.reasoning_is_done
+            not self._buffered_text_split
+            and not self.reasoning_is_done
             and self.reasoning_parser
             and not self.reasoning_parser.engine_based_streaming
             and len(delta_token_ids) > 1
         ):
             self._buffered_text_split = True
-            self.previous_token_ids = TokenIdPrefix()
+            self.previous_token_ids = self.previous_token_ids.cleared()
         split: DeltaMessage | None = DeltaMessage(content=delta_text)
         if (
             not self.reasoning_is_done
@@ -2158,7 +2181,7 @@ class StreamingPostProcessor:
             if reasoning_ended:
                 self.reasoning_is_done = True
             self.previous_token_ids = (
-                TokenIdPrefix()
+                current_token_ids.cleared()
                 if reasoning_ended or output.finish_reason
                 else current_token_ids
             )
@@ -2425,9 +2448,10 @@ class StreamingPostProcessor:
                     post_content_token_ids = list(
                         self.reasoning_parser.extract_content_ids(delta_token_ids)
                     )
-                    current_token_ids = self.previous_token_ids.extend(
-                        post_content_token_ids
-                    )
+                    if not self._tool_parser_uses_only_delta:
+                        current_token_ids = self.previous_token_ids.extend(
+                            post_content_token_ids
+                        )
                     delta_message = self._merge_delta_messages(
                         self._compose_delta_message(saved_reasoning, None),
                         self._extract_tool_calls_streaming(
@@ -2528,7 +2552,7 @@ class StreamingPostProcessor:
         if self._uses_dynamo_json_tool_call_fallback:
             self.previous_text = current_text
             self.previous_token_ids = (
-                TokenIdPrefix()
+                current_token_ids.cleared()
                 if output.finish_reason or not self._needs_streaming_token_ids()
                 else current_token_ids
             )
@@ -2584,7 +2608,7 @@ class StreamingPostProcessor:
 
         self.previous_text = current_text
         self.previous_token_ids = (
-            TokenIdPrefix()
+            current_token_ids.cleared()
             if output.finish_reason or not self._needs_streaming_token_ids()
             else current_token_ids
         )

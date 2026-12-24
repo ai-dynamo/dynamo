@@ -84,6 +84,18 @@ def test_extend_preserves_previous_view_and_membership():
     assert repr(p2) == "[10, 20, 30]"
 
 
+def test_clear_empty_view_with_shared_backing():
+    empty = TokenIdPrefix()
+    assert empty.cleared() is empty
+
+    active = empty.extend([10])
+    cleared = empty.cleared()
+    assert cleared._tokens == []
+    assert cleared._first_index == {}
+    assert cleared._counts == {}
+    assert list(active) == [10]
+
+
 def test_unhashable_and_numeric_membership():
     prefix = TokenIdPrefix([1, 2, 3])
     assert [1] not in prefix

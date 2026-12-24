@@ -7,6 +7,7 @@
 # mypy: ignore-errors
 
 import json
+from collections.abc import Sequence
 
 import pytest
 
@@ -1656,7 +1657,7 @@ def test_qwen3_streaming_buffers_function_marker_after_reasoning_end(
                 "NYC\n"
                 "</parameter>\n"
             ),
-            token_ids=[151667, 151668],
+            token_ids=[151667, 151668, 1001],
             cumulative_logprob=None,
             logprobs=None,
         ),
@@ -1683,7 +1684,11 @@ def test_qwen3_streaming_buffers_function_marker_after_reasoning_end(
         stream_response=True,
     )
 
-    results = _collect_results(proc, outputs)
+    first = proc.process_output(outputs[0])
+    assert proc.previous_token_ids._tokens == []
+    results = ([first] if first is not None else []) + _collect_results(
+        proc, outputs[1:]
+    )
     assert _collect_reasoning(results) == "Need the weather."
     all_content = "".join(r.get("delta", {}).get("content", "") for r in results)
     assert "<function=get_weather>" not in all_content
@@ -2412,13 +2417,15 @@ class TestStreamingTokenIdPrefix:
                 finish_reason="stop",
             ),
         ]
-        for idx, chunk in enumerate(chunks):
+        for chunk in chunks[:3]:
             post.process_output(chunk)
-            if idx >= 2:
-                assert post.previous_token_ids == []
-                assert post.previous_token_ids._tokens == []
-                assert post.previous_token_ids._first_index == {}
-                assert post.previous_token_ids._counts == {}
+        empty_prefix = post.previous_token_ids
+        assert empty_prefix._tokens == []
+        assert empty_prefix._first_index == {}
+        assert empty_prefix._counts == {}
+        for chunk in chunks[3:]:
+            post.process_output(chunk)
+            assert post.previous_token_ids is empty_prefix
 
         assert len(seen_calls) == 3
         prev0, curr0, _ = seen_calls[0]
@@ -2627,8 +2634,19 @@ class TestStreamingTokenIdPrefix:
         assert non_streaming_mtp.previous_token_ids._tokens == []
         assert non_streaming_mtp.previous_token_ids._first_index == {}
         assert non_streaming_mtp.previous_token_ids._counts == {}
+        empty_prefix = non_streaming_mtp.previous_token_ids
+        non_streaming_mtp.process_output(
+            CompletionOutput(
+                index=0,
+                text=" more",
+                token_ids=[73, 74],
+                cumulative_logprob=None,
+                logprobs=None,
+            )
+        )
+        assert non_streaming_mtp.previous_token_ids is empty_prefix
 
-        # 4. Streaming tool request advances during streaming and releases at finish.
+        # 4. Qwen3 streams the tool call without needing accumulated token IDs.
         streaming_tools = StreamingPostProcessor(
             tokenizer=tokenizer,
             request_id="req-streaming-tools",
@@ -2642,26 +2660,119 @@ class TestStreamingTokenIdPrefix:
             chat_template_kwargs={"reasoning_effort": None},
             stream_response=True,
         )
-        streaming_tools.process_output(
-            CompletionOutput(
-                index=0,
-                text="hello ",
-                token_ids=[2001],
-                cumulative_logprob=None,
-                logprobs=None,
-            )
+        empty_prefix = streaming_tools.previous_token_ids
+        results = []
+        for chunk in non_streaming_chunks:
+            result = streaming_tools.process_output(chunk)
+            assert streaming_tools.previous_token_ids is empty_prefix
+            assert empty_prefix._tokens == []
+            if result is not None:
+                results.append(result)
+        tool_calls = _collect_tool_calls(results)
+        assert len(tool_calls) == 1
+        assert tool_calls[0]["function"]["name"] == "get_weather"
+        assert json.loads(tool_calls[0]["function"]["arguments"]) == {"location": "NYC"}
+
+    @pytest.mark.parametrize("override_engine", [False, True])
+    def test_tool_streaming_overrides_still_receive_token_history(
+        self,
+        tokenizer,
+        qwen3_coder_request_for_sampling,
+        sampling_params,
+        monkeypatch,
+        override_engine,
+    ):
+        tool = _make_qwen3_tool_parser(
+            tokenizer, qwen3_coder_request_for_sampling.tools
         )
-        assert list(streaming_tools.previous_token_ids) == [2001]
-        streaming_tools.process_output(
-            CompletionOutput(
-                index=0,
-                text="world",
-                token_ids=[2002],
-                cumulative_logprob=None,
-                logprobs=None,
-                finish_reason="stop",
+        target = tool._parser_engine if override_engine else tool
+        extract = target.extract_tool_calls_streaming
+        seen = []
+
+        def extract_with_history(
+            previous_text,
+            current_text,
+            delta_text,
+            previous_token_ids,
+            current_token_ids,
+            delta_token_ids,
+            request,
+        ):
+            seen.append((list(previous_token_ids), list(current_token_ids)))
+            return extract(
+                previous_text,
+                current_text,
+                delta_text,
+                previous_token_ids,
+                current_token_ids,
+                delta_token_ids,
+                request,
             )
+
+        monkeypatch.setattr(
+            target, "extract_tool_calls_streaming", extract_with_history
         )
-        assert streaming_tools.previous_token_ids._tokens == []
-        assert streaming_tools.previous_token_ids._first_index == {}
-        assert streaming_tools.previous_token_ids._counts == {}
+        post = StreamingPostProcessor(
+            tokenizer=tokenizer,
+            request_for_sampling=qwen3_coder_request_for_sampling,
+            sampling_params=sampling_params,
+            prompt_token_ids=PROMPT_TOKEN_IDS,
+            tool_parser=tool,
+            reasoning_parser_class=None,
+            chat_template_kwargs={},
+        )
+        for i, text in enumerate(("hello ", "world")):
+            post.process_output(
+                CompletionOutput(
+                    index=0,
+                    text=text,
+                    token_ids=[2001 + i],
+                    cumulative_logprob=None,
+                    logprobs=None,
+                    finish_reason="stop" if i else None,
+                )
+            )
+        assert seen == [([], [2001]), ([2001], [2001, 2002])]
+        assert post.previous_token_ids._tokens == []
+
+    def test_qwen3_streaming_tool_parser_reads_only_delta(
+        self, tokenizer, qwen3_coder_request_for_sampling
+    ):
+        class UnreadableHistory(Sequence[int]):
+            def __len__(self):
+                raise AssertionError("The parser read the history length")
+
+            def __getitem__(self, index):
+                raise AssertionError("The parser read a history token")
+
+        tool = _make_qwen3_tool_parser(
+            tokenizer, qwen3_coder_request_for_sampling.tools
+        )
+        history = UnreadableHistory()
+        previous_text = ""
+        results = []
+        chunks = (
+            "<function=get_weather>\n<parameter=location>\nNYC\n</parameter>\n",
+            "</function>",
+        )
+        for i, text in enumerate(chunks):
+            current_text = previous_text + text
+            delta = tool.extract_tool_calls_streaming(
+                previous_text=previous_text,
+                current_text=current_text,
+                delta_text=text,
+                previous_token_ids=history,
+                current_token_ids=history,
+                delta_token_ids=[1001 + i],
+                request=qwen3_coder_request_for_sampling,
+            )
+            if delta is not None:
+                results.append({"delta": delta.model_dump(exclude_none=True)})
+            previous_text = current_text
+        final = tool.finish_streaming()
+        if final is not None:
+            results.append({"delta": final.model_dump(exclude_none=True)})
+        tool_calls = _collect_tool_calls(results)
+        assert len(tool_calls) == 1
+        assert tool_calls[0]["function"]["name"] == "get_weather"
+        assert json.loads(tool_calls[0]["function"]["arguments"]) == {"location": "NYC"}

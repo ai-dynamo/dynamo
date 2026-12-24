@@ -82,6 +82,11 @@ class TokenIdPrefix(Sequence[int]):
         forked.extend(delta)
         return TokenIdPrefix(forked)
 
+    def cleared(self) -> TokenIdPrefix:
+        """Release the backing storage and reuse a view that holds no tokens."""
+        # A zero-length snapshot can still share the backing list after extend().
+        return TokenIdPrefix() if self._tokens else self
+
     def __len__(self) -> int:
         return self._length
 
