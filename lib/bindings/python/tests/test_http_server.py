@@ -19,6 +19,7 @@ import asyncio
 import base64
 import contextlib
 import json
+import os
 import re
 import time
 from http import HTTPStatus
@@ -282,7 +283,6 @@ async def _serve_mock_http(request, runtime: DistributedRuntime, monkeypatch):
         monkeypatch.delenv("DYN_HTTP_PRE_COMMIT_ERROR_PEEK_MS", raising=False)
 
     monkeypatch.delenv("DYN_ENABLE_FRONTEND_ADMIN_API", raising=False)
-    monkeypatch.setenv("DYN_HTTP_SVC_LIVE_PATH", "/live")
 
     host = "127.0.0.1"
     model_name = "test_model"
@@ -296,6 +296,7 @@ async def _serve_mock_http(request, runtime: DistributedRuntime, monkeypatch):
 
     port, serving = service.run_on_ephemeral_port(runtime)
     base_url = f"http://{host}:{port}"
+    live_path = os.environ.get("DYN_HTTP_SVC_LIVE_PATH", "/live")
     server = asyncio.ensure_future(serving)
 
     def raise_if_server_exited():
@@ -310,7 +311,7 @@ async def _serve_mock_http(request, runtime: DistributedRuntime, monkeypatch):
             while True:
                 raise_if_server_exited()
                 try:
-                    async with session.get(f"{base_url}/live") as response:
+                    async with session.get(f"{base_url}{live_path}") as response:
                         if response.status == HTTPStatus.OK:
                             raise_if_server_exited()
                             return
