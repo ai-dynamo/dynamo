@@ -436,8 +436,6 @@ class RouterSearchSpace(BaseModel):
             if not values:
                 raise ValueError(f"{name} must list at least one choice")
             for value in values:
-                if not math.isfinite(value):
-                    raise ValueError(f"{name} must be finite")
                 validate_threshold(name, value)
         if "kv_router" not in self.mode:
             return self
