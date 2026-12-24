@@ -271,6 +271,26 @@ mod tests {
     }
 
     #[test]
+    fn a_tier_scoped_clear_does_not_supersede_gap_recovery() {
+        let mut state = RankState::default();
+        assert!(matches!(
+            state.observe_live_event(store(1), false),
+            LiveEventAction::Apply { event_id: 1, .. }
+        ));
+        state.commit_live_admission(1);
+        let mut clear = store(4);
+        clear.event.data = KvCacheEventData::Cleared;
+        clear.clear_tier = Some(dynamo_kv_events::residency::StorageTier::Device);
+        assert!(matches!(
+            state.observe_live_event(clear, true),
+            LiveEventAction::Recover {
+                start_event_id: Some(2),
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn live_only_source_accepts_first_event_without_recovery() {
         let mut state = RankState::default();
         let action = state.observe_live_event(store(9), false);

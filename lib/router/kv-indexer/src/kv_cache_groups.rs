@@ -2593,15 +2593,11 @@ mod tests {
         assert!(!table.is_active() && !restored.is_active());
     }
 
-    /// One hash on Device and HostPinned, for two ranks of a worker: each tier
-    /// and rank is tracked on its own, a repeated event changes nothing, and
-    /// a view taken earlier reads the current state.
     #[test]
     fn a_tier_scoped_clear_drops_that_tier_s_checkpoints_only() {
         let table = KvCacheGroupResidency::new();
         let worker = WorkerWithDpRank::new(7, 0);
         let owner = ResidencyOwner::worker(worker);
-        // 11 is held in both tiers, 22 on the device only, 33 in host memory only.
         for (tier, hash) in [
             (StorageTier::Device, 11),
             (StorageTier::HostPinned, 11),
@@ -2628,6 +2624,9 @@ mod tests {
         assert!(has_checkpoint(&table, owner, 33, StorageTier::HostPinned));
     }
 
+    /// One hash on Device and HostPinned, for two ranks of a worker: each tier
+    /// and rank is tracked on its own, a repeated event changes nothing, and
+    /// a view taken earlier reads the current state.
     #[test]
     fn tiers_and_dp_ranks_are_tracked_separately_and_repeats_change_nothing() {
         let table = KvCacheGroupResidency::new();

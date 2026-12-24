@@ -593,6 +593,19 @@ mod tests {
         assert!(lanes.table().is_hybrid(other));
     }
 
+    #[tokio::test]
+    async fn a_tier_scoped_clear_leaves_the_owner_s_other_tiers() {
+        let lanes = lanes(2);
+        let worker = WorkerWithDpRank::new(7, 0);
+        consume(&lanes, tagged(event(worker, stored(11))));
+        for (tier, kept) in [(StorageTier::HostPinned, true), (DEVICE, false)] {
+            let mut clear = event(worker, KvCacheEventData::Cleared);
+            clear.clear_tier = Some(tier);
+            pass_on(&lanes, clear).wait().await.unwrap();
+            assert_eq!(has_checkpoint(&lanes, worker, 11), kept, "{tier:?}");
+        }
+    }
+
     /// One call declares a fleet: each lane takes its owners as one task,
     /// and a call that names no owner starts no lane.
     #[tokio::test]

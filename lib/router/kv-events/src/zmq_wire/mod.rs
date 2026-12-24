@@ -94,6 +94,11 @@ pub struct ZmqEventNormalizer {
     warning_count: Arc<AtomicU32>,
     group_metadata: FxHashMap<(DpRank, u32), KvCacheGroupMetadata>,
     cache_namespaces: FxHashMap<(WorkerWithDpRank, u64), CacheNamespaceState>,
+    /// The tiers holding each `cache_namespaces` entry, one bit per `tier_slot`.
+    /// An entry has none when it was restored from a snapshot written before
+    /// this field, or is an ambiguous marker whose recorded tiers all left.
+    #[serde(default, skip_serializing_if = "FxHashMap::is_empty")]
+    cache_namespace_tiers: FxHashMap<(WorkerWithDpRank, u64), u8>,
     /// Exclusion of multimodal values the request side cannot reproduce. See
     /// `mm_labels` and [`Self::with_engine_owned_mm_identity`].
     engine_mm: mm_labels::EngineMmState,
@@ -224,6 +229,7 @@ impl ZmqEventNormalizer {
             warning_count: Arc::new(AtomicU32::new(0)),
             group_metadata: FxHashMap::default(),
             cache_namespaces: FxHashMap::default(),
+            cache_namespace_tiers: FxHashMap::default(),
             engine_mm: mm_labels::EngineMmState::new(false),
             full_block_workers: FxHashSet::default(),
             hash_lookahead_tokens: None,
@@ -243,6 +249,7 @@ impl ZmqEventNormalizer {
             warning_count,
             group_metadata: FxHashMap::default(),
             cache_namespaces: FxHashMap::default(),
+            cache_namespace_tiers: FxHashMap::default(),
             engine_mm: mm_labels::EngineMmState::new(false),
             full_block_workers: FxHashSet::default(),
             hash_lookahead_tokens: None,
@@ -759,14 +766,21 @@ impl ZmqEventNormalizer {
     ) -> Result<(), ZmqEventFilterReason> {
         // vLLM's CPU offload tier republishes device hashes without their salt
         // (#18052). Its stores and evictions refer to a lower-tier copy of the
-        // device block, so they must not demote or drop the device namespace.
-        // Limit the removal skip to Framework: KVCR events also reach this
-        // function through the cache-owner normalizer, and every KVCR event is
-        // HostPinned or lower, so that map never sees a device store. Skipping
-        // a salted KVCR removal would leak the entry until AllBlocksCleared.
-        let host_pinned = storage_tier_of(raw) == Some(StorageTier::HostPinned);
+        // device block, so they must not demote or drop the device namespace:
+        // an entry lives until no tier holds its block. An entry with no
+        // recorded tiers keeps the older rule, under which the map follows
+        // one tier: a Framework host-memory removal is skipped, any other
+        // removal drops the entry, and so does a clear of `followed_tier`.
+        let tier = storage_tier_of(raw);
+        let tier_bit = tier.map_or(0, |tier| 1u8 << tier_slot(tier));
+        let host_pinned = tier == Some(StorageTier::HostPinned);
         let skip_host_pinned_removal =
             host_pinned && matches!(raw.ownership(), Ok(KvEventOwnership::Framework));
+        let followed_tier = if matches!(raw.ownership(), Ok(KvEventOwnership::Kvcr)) {
+            StorageTier::HostPinned
+        } else {
+            StorageTier::Device
+        };
         match raw {
             RawKvEvent::BlockStored {
                 block_hashes,
@@ -824,57 +838,91 @@ impl ZmqEventNormalizer {
                 if let Some(namespace) = namespace {
                     let state = CacheNamespaceState::Namespaced(namespace);
                     for block_hash in block_hashes.iter() {
-                        self.cache_namespaces
-                            .entry((worker, (*block_hash).into_u64()))
-                            .and_modify(|existing| {
-                                if *existing != state {
-                                    *existing = CacheNamespaceState::Ambiguous;
+                        let key = (worker, (*block_hash).into_u64());
+                        match self.cache_namespaces.entry(key) {
+                            Entry::Occupied(mut existing) => {
+                                if *existing.get() != state {
+                                    existing.insert(CacheNamespaceState::Ambiguous);
                                 }
-                            })
-                            .or_insert_with(|| state.clone());
+                                if let Some(tiers) = self.cache_namespace_tiers.get_mut(&key) {
+                                    *tiers |= tier_bit;
+                                }
+                            }
+                            Entry::Vacant(vacant) => {
+                                vacant.insert(state.clone());
+                                self.cache_namespace_tiers.insert(key, tier_bit);
+                            }
+                        }
                     }
-                } else if !host_pinned {
+                } else {
                     // Do not retain every unsalted block. If this hash already
                     // belongs to a namespace, however, fail closed on future
                     // propagation because the external hash is now ambiguous.
+                    // A host-memory copy only adds its tier to the entry.
                     for block_hash in block_hashes.iter() {
-                        if let Some(existing) = self
-                            .cache_namespaces
-                            .get_mut(&(worker, (*block_hash).into_u64()))
-                        {
-                            *existing = CacheNamespaceState::Ambiguous;
+                        let key = (worker, (*block_hash).into_u64());
+                        if let Some(existing) = self.cache_namespaces.get_mut(&key) {
+                            if !host_pinned {
+                                *existing = CacheNamespaceState::Ambiguous;
+                            }
+                            if let Some(tiers) = self.cache_namespace_tiers.get_mut(&key) {
+                                *tiers |= tier_bit;
+                            }
                         }
                     }
                 }
             }
-            RawKvEvent::BlockRemoved { .. } if skip_host_pinned_removal => {}
             RawKvEvent::BlockRemoved { block_hashes, .. } => {
                 for block_hash in block_hashes.iter() {
                     let key = (worker, (*block_hash).into_u64());
-                    if !matches!(
-                        self.cache_namespaces.get(&key),
-                        Some(CacheNamespaceState::Ambiguous)
-                    ) {
+                    let Some(state) = self.cache_namespaces.get(&key) else {
+                        continue;
+                    };
+                    // Two blocks share an ambiguous hash and the removal does
+                    // not say which one left, so the marker waits for a clear.
+                    let ambiguous = matches!(state, CacheNamespaceState::Ambiguous);
+                    match self.cache_namespace_tiers.get_mut(&key) {
+                        Some(tiers) => {
+                            *tiers &= !tier_bit;
+                            if *tiers != 0 {
+                                continue;
+                            }
+                            self.cache_namespace_tiers.remove(&key);
+                        }
+                        None if skip_host_pinned_removal => continue,
+                        None => {}
+                    }
+                    if !ambiguous {
                         self.cache_namespaces.remove(&key);
                     }
                 }
             }
-            // The map follows one tier: host memory for a cache owner, whose events are
-            // never device ones, and the device otherwise. A clear of another tier
-            // leaves those blocks resident.
-            RawKvEvent::AllBlocksCleared { .. }
-                if raw.clear_tier().is_none_or(|tier| {
-                    tier == if matches!(raw.ownership(), Ok(KvEventOwnership::Kvcr)) {
-                        StorageTier::HostPinned
-                    } else {
-                        StorageTier::Device
-                    }
-                }) =>
-            {
-                self.cache_namespaces
-                    .retain(|(known_worker, _), _| *known_worker != worker);
-            }
-            RawKvEvent::AllBlocksCleared { .. } => {}
+            RawKvEvent::AllBlocksCleared { .. } => match raw.clear_tier() {
+                None => {
+                    self.cache_namespaces
+                        .retain(|(known_worker, _), _| *known_worker != worker);
+                    self.cache_namespace_tiers
+                        .retain(|(known_worker, _), _| *known_worker != worker);
+                }
+                // A block another tier still holds keeps its namespace.
+                Some(tier) => {
+                    let cleared = 1u8 << tier_slot(tier);
+                    let held = &mut self.cache_namespace_tiers;
+                    self.cache_namespaces.retain(|key, _| {
+                        key.0 != worker
+                            || match held.entry(*key) {
+                                Entry::Occupied(mut tiers) => {
+                                    *tiers.get_mut() &= !cleared;
+                                    *tiers.get() != 0 || {
+                                        tiers.remove();
+                                        false
+                                    }
+                                }
+                                Entry::Vacant(_) => tier != followed_tier,
+                            }
+                    });
+                }
+            },
             RawKvEvent::Ignored => {}
         }
         Ok(())

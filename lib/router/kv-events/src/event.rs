@@ -368,6 +368,22 @@ mod tests {
     use dynamo_kv_hashing::routing::compute_block_hash;
 
     #[test]
+    fn a_clear_tier_round_trips_on_the_wire() {
+        let mut event = RouterEvent::new(
+            7,
+            KvCacheEvent {
+                event_id: 1,
+                data: KvCacheEventData::Cleared,
+                dp_rank: 0,
+            },
+        );
+        event.clear_tier = Some(StorageTier::HostPinned);
+        let encoded = rmp_serde::to_vec_named(&event).unwrap();
+        let decoded: RouterEvent = rmp_serde::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.clear_tier, Some(StorageTier::HostPinned));
+    }
+
+    #[test]
     fn alias_payload_preserves_named_wire_shape() {
         for mapping in [
             None,
