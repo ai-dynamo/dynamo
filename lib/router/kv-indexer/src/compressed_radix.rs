@@ -6,6 +6,45 @@ use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use crate::edge_index::EdgeIndex;
 use crate::prelude::*;
 
+/// Target capacity when growing a leaf edge: caps slack at 1/4 of the new length
+/// (minimum 1 extra slot so tiny leaves do not reallocate on every single block),
+/// preserving geometric amortized O(1) appends without Vec's 2x doubling bloat.
+#[inline]
+pub(crate) fn leaf_edge_capacity(new_len: usize) -> usize {
+    new_len.saturating_add((new_len / 4).max(1))
+}
+
+/// Reserves capacity for appending `additional` entries to a leaf edge:
+/// large batch jumps (`> 2x old_cap`) reserve exact `new_len`, while incremental
+/// appends grow geometrically by 1.25x to cap leaf slack at <= 25%.
+#[inline]
+pub(crate) fn reserve_leaf_edge<T>(edge: &mut Vec<T>, additional: usize) {
+    let old_len = edge.len();
+    let new_len = old_len + additional;
+    let old_cap = edge.capacity();
+    if new_len > old_cap {
+        let target_cap = if new_len > old_cap.saturating_mul(2) {
+            new_len
+        } else {
+            leaf_edge_capacity(new_len)
+        };
+        edge.reserve_exact(target_cap.saturating_sub(old_len));
+    }
+}
+
+/// Shrinks a retained split prefix via alloc + copy (not `shrink_to_fit`, which
+/// calls `realloc` and does not shrink under mimalloc when `new_size >= old_size / 2`)
+/// whenever excess capacity exceeds 25% of the retained length. The geometric
+/// threshold bounds prefix slack at <= 25% (0% whenever a split drops > 20%)
+/// while keeping repeated near-tail splits strictly amortized O(n).
+#[inline]
+pub(crate) fn shrink_split_prefix<T: Clone>(edge: &mut Vec<T>) {
+    let len = edge.len();
+    if edge.capacity() > len.saturating_add(len / 4) {
+        *edge = edge.to_vec();
+    }
+}
+
 pub(crate) fn append_dump_events(
     events: &mut Vec<RouterEvent>,
     event_id: &mut u64,
@@ -250,6 +289,7 @@ impl NodeState {
         }
         self.promote_to_full(worker);
 
+        reserve_leaf_edge(&mut self.edge, blocks.len());
         self.edge.extend(
             blocks
                 .iter()

@@ -6,19 +6,14 @@
 use rustc_hash::FxHashMap;
 
 use super::worker_set::WorkerSet;
+#[cfg(test)]
+use crate::compressed_radix::leaf_edge_capacity;
+use crate::compressed_radix::{reserve_leaf_edge, shrink_split_prefix};
 use crate::edge_index::EdgeIndex;
 use crate::prelude::*;
 
 pub(super) struct RemoveOutcome {
     pub(super) stale_hashes: Vec<ExternalSequenceBlockHash>,
-}
-
-/// Target capacity when growing a leaf edge: caps slack at 1/4 of the new length
-/// (minimum 1 extra slot so tiny leaves do not reallocate on every single block),
-/// preserving geometric amortized O(1) appends without Vec's 2x doubling bloat.
-#[inline]
-fn leaf_edge_capacity(new_len: usize) -> usize {
-    new_len.saturating_add((new_len / 4).max(1))
 }
 
 /// A node's compressed edge, its position index, and which workers cover how much of it.
@@ -230,19 +225,7 @@ impl CrtcNodeState {
         }
         self.promote_to_full(worker);
 
-        let new_len = old_len + blocks.len();
-        let old_cap = self.edge.capacity();
-        if new_len > old_cap {
-            // Large batch jumps (> 2x old_cap) reserve exact `new_len` (matching
-            // Vec::extend's ExactSizeIterator behavior); incremental appends grow
-            // geometrically by 1.25x to cap leaf slack at <= 25%.
-            let target_cap = if new_len > old_cap.saturating_mul(2) {
-                new_len
-            } else {
-                leaf_edge_capacity(new_len)
-            };
-            self.edge.reserve_exact(target_cap.saturating_sub(old_len));
-        }
+        reserve_leaf_edge(&mut self.edge, blocks.len());
         self.edge.extend(
             blocks
                 .iter()
@@ -262,17 +245,8 @@ impl CrtcNodeState {
             self.edge.len()
         );
 
-        // Split off the suffix (allocated exact-sized) and shrink the retained
-        // prefix via alloc + copy (not `shrink_to_fit`, which calls `realloc`
-        // and does not shrink under mimalloc when new_size >= old_size / 2)
-        // whenever excess capacity exceeds 25% of the retained length. The
-        // geometric threshold bounds prefix slack at <= 25% (0% whenever a
-        // split drops > 20%) while keeping repeated near-tail splits strictly
-        // amortized O(n).
         let suffix_edge = self.edge.split_off(pos);
-        if self.edge.capacity() > pos.saturating_add(pos / 4) {
-            self.edge = self.edge.to_vec();
-        }
+        shrink_split_prefix(&mut self.edge);
         self.edge_index.truncate(&self.edge);
 
         let suffix_full = self.full_edge_workers.clone();
