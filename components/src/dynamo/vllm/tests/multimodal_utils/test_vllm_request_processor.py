@@ -2697,52 +2697,79 @@ def test_qwen_handoff_applies_per_request_pixel_overrides(monkeypatch):
 @pytest.mark.parametrize(
     "engine_kwargs, request_kwargs, expected_grid, expected_tokens",
     [
-        pytest.param({}, None, [[1, 78, 138], [1, 4, 4]], 2691 + 4, id="no_limits"),
+        pytest.param({}, None, [[1, 80, 140], [1, 4, 4]], 2800 + 4, id="no_limits"),
         pytest.param(
             {"max_pixels": 1003520},
             None,
-            [[1, 52, 94], [1, 4, 4]],
-            1222 + 4,
+            [[1, 54, 94], [1, 4, 4]],
+            1269 + 4,
             id="engine_max_pixels",
         ),
         pytest.param(
-            {"size": {"longest_edge": 1003520}},
+            {"size": {"shortest_edge": 3136, "longest_edge": 1003520}},
             None,
-            [[1, 52, 94], [1, 4, 4]],
-            1222 + 4,
-            id="engine_size_edge",
+            [[1, 54, 94], [1, 4, 4]],
+            1269 + 4,
+            id="engine_size",
         ),
         pytest.param(
             {"max_pixels": 12845056, "images_kwargs": {"max_pixels": 1003520}},
             None,
-            [[1, 52, 94], [1, 4, 4]],
-            1222 + 4,
+            [[1, 54, 94], [1, 4, 4]],
+            1269 + 4,
             id="engine_images_kwargs",
+        ),
+        pytest.param(
+            {
+                "min_pixels": 3136,
+                "max_pixels": 1003520,
+                "images_kwargs": {
+                    "size": {"shortest_edge": 3136, "longest_edge": 12845056}
+                },
+            },
+            None,
+            [[1, 54, 94], [1, 4, 4]],
+            1269 + 4,
+            id="engine_pixels_win_over_nested_size",
+        ),
+        pytest.param(
+            {"do_resize": False, "max_pixels": 1003520},
+            None,
+            [[1, 80, 140], [1, 4, 4]],
+            2800 + 4,
+            id="engine_do_resize_off",
+        ),
+        pytest.param(
+            {"max_pixels": 1003520},
+            {"do_resize": False},
+            [[1, 80, 140], [1, 4, 4]],
+            2800 + 4,
+            id="request_do_resize_off",
         ),
         pytest.param(
             {"max_pixels": 1003520},
             {"max_pixels": 12845056},
-            [[1, 78, 138], [1, 4, 4]],
-            2691 + 4,
+            [[1, 80, 140], [1, 4, 4]],
+            2800 + 4,
             id="request_overrides_engine",
         ),
         pytest.param(
-            {"max_pixels": 1003520},
-            {"size": {"longest_edge": 12845056}},
-            [[1, 78, 138], [1, 4, 4]],
-            2691 + 4,
-            id="request_size_edge_overrides_engine",
+            {},
+            {"size": {"shortest_edge": 3136, "longest_edge": 1003520}},
+            [[1, 54, 94], [1, 4, 4]],
+            1269 + 4,
+            id="request_size",
         ),
         pytest.param(
             {"min_pixels": 200704, "max_pixels": 1003520},
             {"max_pixels": 12845056},
-            [[1, 78, 138], [1, 32, 32]],
-            2691 + 256,
+            [[1, 80, 140], [1, 32, 32]],
+            2800 + 256,
             id="engine_min_and_request_max",
         ),
     ],
 )
-def test_qwen_handoff_uses_engine_pixel_limits(
+def test_qwen_handoff_uses_engine_resize_kwargs(
     monkeypatch, engine_kwargs, request_kwargs, expected_grid, expected_tokens
 ):
     """Decode must rebuild the grid prefill used: vLLM resizes each image with
@@ -2768,7 +2795,7 @@ def test_qwen_handoff_uses_engine_pixel_limits(
 
     handoff = processor.build_prefill_handoff(
         multi_modal_data={
-            "image": [Image.new("RGB", (1920, 1080)), Image.new("RGB", (56, 56))]
+            "image": [Image.new("RGB", (1960, 1120)), Image.new("RGB", (56, 56))]
         },
         prompt_token_ids=[1, 2, 3],
         mm_processor_kwargs=request_kwargs,

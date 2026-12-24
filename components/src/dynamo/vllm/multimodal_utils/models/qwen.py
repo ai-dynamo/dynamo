@@ -24,6 +24,7 @@ class QwenGridParams:
     max_pixels: int
     vision_hidden_dim: int
     decode_embedding_dim: int
+    do_resize: bool = True
 
 
 def load_qwen_grid_params(
@@ -92,31 +93,32 @@ def load_qwen_grid_params(
         return None
 
 
-def with_qwen_pixel_limits(
+def with_qwen_resize_kwargs(
     grid_params: QwenGridParams,
-    mm_processor_kwargs: Optional[Dict[str, Any]],
+    *kwargs_levels: Optional[Dict[str, Any]],
 ) -> QwenGridParams:
-    """Return grid_params with the image pixel limits set in the kwargs.
+    """Return grid_params with the resize settings in the processor kwargs.
 
-    vLLM resizes images with these processor kwargs, so decode must use the
-    same values to reconstruct the prefill grid. As in vLLM, a limit can be
-    ``min_pixels``/``max_pixels`` or the equivalent ``size`` edge, and
-    ``images_kwargs`` takes precedence over the top level.
+    vLLM resizes images with these kwargs, so decode must use the same values
+    to reconstruct the prefill grid. Later levels take precedence. Within a
+    level, ``min_pixels``/``max_pixels`` win over the equivalent ``size`` edges,
+    as in the image processor.
     """
-    kwargs = mm_processor_kwargs or {}
-    limits: Dict[str, int] = {}
-    for scope in (kwargs, kwargs.get("images_kwargs") or {}):
-        size = scope.get("size") or {}
+    overrides: Dict[str, Any] = {}
+    for kwargs in filter(None, kwargs_levels):
+        size = kwargs.get("size") or {}
         for name, edge in (
             ("min_pixels", "shortest_edge"),
             ("max_pixels", "longest_edge"),
         ):
-            value = scope.get(name)
+            value = kwargs.get(name)
             if value is None:
                 value = size.get(edge)
             if value is not None:
-                limits[name] = int(value)
-    return replace(grid_params, **limits)
+                overrides[name] = int(value)
+        if kwargs.get("do_resize") is not None:
+            overrides["do_resize"] = kwargs["do_resize"]
+    return replace(grid_params, **overrides)
 
 
 def _compute_qwen_grid_thw(
@@ -154,16 +156,17 @@ def _compute_qwen_grid_thw(
 
     for img in images:
         w, h = img.size  # PIL is (width, height)
-        rh, rw = smart_resize(
-            h,
-            w,
-            factor=params.factor,
-            min_pixels=params.min_pixels,
-            max_pixels=params.max_pixels,
-        )
+        if params.do_resize:
+            h, w = smart_resize(
+                h,
+                w,
+                factor=params.factor,
+                min_pixels=params.min_pixels,
+                max_pixels=params.max_pixels,
+            )
         grid_t = 1  # single image, temporal dim always 1
-        grid_h = rh // params.patch_size
-        grid_w = rw // params.patch_size
+        grid_h = h // params.patch_size
+        grid_w = w // params.patch_size
         grid_thw.append([grid_t, grid_h, grid_w])
         total_tokens += (grid_t * grid_h * grid_w) // merge_sq
 
@@ -198,7 +201,7 @@ def build_qwen_embedding_params(
         grid_params: Cached Qwen VL processor parameters, or None if
             loading failed at init time.
         mm_processor_kwargs: Per-request image processor overrides. The
-            pixel limits must match the prefill processor so decode
+            resize settings must match the prefill processor so decode
             reconstructs the same grid.
 
     Returns:
@@ -221,8 +224,12 @@ def build_qwen_embedding_params(
             embedding_params["embeddings_shape"] = list(image_embeds.shape)
     elif image_data is not None and grid_params is not None:
         # Path 2: PIL images — compute grid_thw from image dimensions
+        request_kwargs = mm_processor_kwargs or {}
         grid_thw, embeddings_shape = _compute_qwen_grid_thw(
-            image_data, with_qwen_pixel_limits(grid_params, mm_processor_kwargs)
+            image_data,
+            with_qwen_resize_kwargs(
+                grid_params, request_kwargs, request_kwargs.get("images_kwargs")
+            ),
         )
         if grid_thw is not None:
             embedding_params["image_grid_thw"] = grid_thw
