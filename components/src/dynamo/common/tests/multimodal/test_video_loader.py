@@ -720,6 +720,31 @@ def test_model_sampling_preserves_other_reader_choices(
     assert "backend" not in kwargs
 
 
+@pytest.mark.vllm
+@pytest.mark.multimodal
+@pytest.mark.usefixtures("vllm_video")
+@pytest.mark.parametrize("uniform", [False, True])
+@pytest.mark.parametrize("local_backend", ["opencv", "pynvvideocodec"])
+def test_forwarded_sampling_policy_overrides_worker_defaults(
+    monkeypatch, uniform, local_backend
+):
+    monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
+    loader = VideoLoader(
+        video_backend="qwen3_vl",
+        video_io_defaults={
+            "video_backend": local_backend,
+            "fps": 1,
+            "hw_decoders": 2,
+        },
+    )
+    media = loader._create_vllm_video_io({"uniform_sampling": uniform})
+    expected = local_backend if uniform else "qwen3_vl"
+    backend = video_loader_module.vllm_video.VIDEO_LOADER_REGISTRY.name2class[expected]
+    assert type(media.video_loader) is backend
+    assert media.kwargs["hw_decoders"] == 2
+    assert "fps" not in loader.video_io_kwargs({"uniform_sampling": uniform})
+
+
 @pytest.mark.timeout(90)  # the subprocess has 60 s
 def test_invalid_num_frames_env_does_not_break_import():
     """``NUM_FRAMES_DEFAULT`` is read at import; a bad value falls back to 32."""

@@ -1085,6 +1085,13 @@ def _prepare_request(
     forwarded_media = deepcopy(request_for_sampling.media_io_kwargs or {})
     forwarded_video = dict(forwarded_media.get("video", {}))
     forwarded_video.update(portable_video_io_defaults(video_kwargs))
+    has_video = any(
+        isinstance(message.get("content"), list)
+        and any(part.get("type") == "video_url" for part in message["content"])
+        for message in messages_for_render
+    )
+    if forwarded_video or has_video:
+        forwarded_video.setdefault("uniform_sampling", False)
     if forwarded_video:
         forwarded_media["video"] = forwarded_video
     # Raw and partial transfers must use the renderer's sampling defaults even

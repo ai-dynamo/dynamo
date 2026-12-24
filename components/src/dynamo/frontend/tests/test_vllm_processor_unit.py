@@ -8400,6 +8400,29 @@ def test_retained_renderer_forwards_sampling_to_replacement(tokenizer, requested
 
 
 @pytest.mark.multimodal
+def test_automatic_renderer_forwards_policy_without_fps(tokenizer):
+    forwarded, _, _, _, _ = _prepare_request(
+        {
+            **TOOL_REQUEST,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "video_url",
+                            "video_url": {"url": "https://example.com/video.mp4"},
+                        }
+                    ],
+                }
+            ],
+        },
+        tokenizer=tokenizer,
+        tool_parser_class=None,
+    )
+    assert forwarded.media_io_kwargs["video"] == {"uniform_sampling": False}
+
+
+@pytest.mark.multimodal
 @pytest.mark.parametrize("configured", [False, True])
 def test_chat_render_applies_startup_decoder_restrictions(monkeypatch, configured):
     tokenizer = SimpleNamespace(

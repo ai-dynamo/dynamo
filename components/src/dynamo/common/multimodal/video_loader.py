@@ -374,6 +374,7 @@ class VideoLoader:
         self._num_frames = (
             num_frames if num_frames is not None else configured_video_num_frames()
         )
+        self._automatic_video_backend = video_backend
         self._video_backend = video_backend if self._num_frames is None else None
         self._model_video_sampler = model_video_sampler
         self._max_decoded_bytes = max_decoded_bytes
@@ -412,15 +413,23 @@ class VideoLoader:
     ) -> Dict[str, Any]:
         """Merge the options used by decoding and the processor cache."""
         _, VideoMediaIO, _ = _require_vllm_video_media()
+        runtime = media_io_kwargs or {}
+        sampling_policy = runtime.get("uniform_sampling")
         defaults = dict(self._video_io_defaults)
+        if isinstance(sampling_policy, bool):
+            for key in portable_video_io_defaults(defaults):
+                defaults.pop(key, None)
         defaults.setdefault("video_backend", vllm_envs.VLLM_VIDEO_LOADER_BACKEND)
         inherited_decoder = False
-        if self._video_backend is not None and not self._video_io_defaults.get(
-            "video_backend"
+        model_backend = (
+            self._automatic_video_backend
+            if sampling_policy is False
+            else self._video_backend
+        )
+        if model_backend is not None and (
+            sampling_policy is False or not self._video_io_defaults.get("video_backend")
         ):
-            model_loader = vllm_video.VIDEO_LOADER_REGISTRY.name2class[
-                self._video_backend
-            ]
+            model_loader = vllm_video.VIDEO_LOADER_REGISTRY.name2class[model_backend]
             configured_decoder = defaults["video_backend"]
             if (
                 "backend" not in defaults
@@ -431,9 +440,8 @@ class VideoLoader:
             ):
                 defaults["backend"] = configured_decoder
                 inherited_decoder = True
-        if self._num_frames is not None:
+        if self._num_frames is not None and not isinstance(sampling_policy, bool):
             defaults["num_frames"] = self._num_frames
-        runtime = media_io_kwargs or {}
         kwargs = VideoMediaIO.merge_kwargs(defaults, runtime)
         requested_backend = runtime.get("video_backend")
         retained_backend = (
@@ -441,9 +449,20 @@ class VideoLoader:
         )
         if inherited_decoder and retained_backend and "backend" not in runtime:
             kwargs.pop("backend", None)
-        if self._model_video_sampler and has_explicit_video_sampling(kwargs):
+        if sampling_policy is True:
+            kwargs["video_backend"] = uniform_video_backend(defaults)
+            if inherited_decoder and "backend" not in runtime:
+                kwargs.pop("backend", None)
+        elif self._model_video_sampler and has_explicit_video_sampling(kwargs):
             if not retained_backend:
                 kwargs["video_backend"] = uniform_video_backend(kwargs)
+        elif (
+            sampling_policy is False
+            and self._model_video_sampler
+            and not retained_backend
+        ):
+            if self._automatic_video_backend is not None:
+                kwargs["video_backend"] = self._automatic_video_backend
         elif (
             self._video_backend is not None
             and not self._video_io_defaults.get("video_backend")
