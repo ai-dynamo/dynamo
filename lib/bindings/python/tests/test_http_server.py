@@ -281,6 +281,9 @@ async def _serve_mock_http(request, runtime: DistributedRuntime, monkeypatch):
     else:
         monkeypatch.delenv("DYN_HTTP_PRE_COMMIT_ERROR_PEEK_MS", raising=False)
 
+    monkeypatch.delenv("DYN_ENABLE_FRONTEND_ADMIN_API", raising=False)
+    monkeypatch.setenv("DYN_HTTP_SVC_LIVE_PATH", "/live")
+
     host = "127.0.0.1"
     model_name = "test_model"
     service = HttpService(

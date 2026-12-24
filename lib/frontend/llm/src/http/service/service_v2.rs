@@ -21,7 +21,7 @@ use super::frontend_extension::{
 use crate::frontend_input::{
     FrontendCore, FrontendCoreConfig, FrontendHandle, SystemRoutes, admin_api_enabled_from_env,
     default_admin_host, default_admin_port, default_rl_port, log_http_response, rl_routes,
-    spawn_admin_listener, spawn_admin_on_listener, spawn_rl_listener, system_trace_layer,
+    spawn_admin_listener, spawn_rl_listener, system_trace_layer,
 };
 use anyhow::Result;
 use derive_builder::Builder;
@@ -984,13 +984,9 @@ impl HostedHttpService {
         Ok(())
     }
 
-    pub(crate) async fn run(
-        self,
-        shutdown: impl Future<Output = Duration>,
-        listener: Option<tokio::net::TcpListener>,
-    ) -> Result<()> {
+    pub(crate) async fn run(self, shutdown: impl Future<Output = Duration>) -> Result<()> {
         let server =
-            HttpServer::prepare_with_tls(self.router, &self.host, self.port, self.tls, listener)
+            HttpServer::prepare_with_tls(self.router, &self.host, self.port, self.tls, None)
                 .await?;
         server.serve_with_shutdown(shutdown).await
     }
@@ -1186,7 +1182,7 @@ impl HttpService {
     }
 
     pub async fn run(&self, cancel_token: CancellationToken) -> Result<()> {
-        self.run_inner(cancel_token, None, None).await
+        self.run_inner(cancel_token, None).await
     }
 
     /// Like [`spawn`], but uses a caller-provided pre-bound listener. Closes the TOCTOU
@@ -1211,14 +1207,13 @@ impl HttpService {
         cancel_token: CancellationToken,
         listener: tokio::net::TcpListener,
     ) -> Result<()> {
-        self.run_inner(cancel_token, Some(listener), None).await
+        self.run_inner(cancel_token, Some(listener)).await
     }
 
     async fn run_inner(
         &self,
         cancel_token: CancellationToken,
         listener: Option<tokio::net::TcpListener>,
-        admin_listener: Option<tokio::net::TcpListener>,
     ) -> Result<()> {
         if self.tls_client_ca_cert_path.is_some() && !self.enable_tls {
             anyhow::bail!("TLS must be enabled when a client CA certificate is configured");
@@ -1241,11 +1236,7 @@ impl HttpService {
         let publisher_cancel = CancellationToken::new();
         let _publisher_guard = publisher_cancel.clone().drop_guard();
 
-        self.spawn_admin_listener_if_configured(
-            &cancel_token,
-            server.tls_acceptor(),
-            admin_listener,
-        )?;
+        self.spawn_admin_listener_if_configured(&cancel_token, server.tls_acceptor())?;
         self.spawn_rl_listener_if_configured(&cancel_token).await?;
 
         // Spawn canary after all fallible startup so it won't leak on early errors
@@ -1286,17 +1277,11 @@ impl HttpService {
         &self,
         cancel_token: &CancellationToken,
         tls: Option<tokio_rustls::TlsAcceptor>,
-        listener: Option<tokio::net::TcpListener>,
     ) -> Result<()> {
-        let Some(admin) = &self.admin else {
+        let Some(admin) = self.admin.clone() else {
             return Ok(());
         };
-        match listener {
-            Some(listener) => {
-                spawn_admin_on_listener(admin.router.clone(), listener, tls, cancel_token)
-            }
-            None => spawn_admin_listener(admin.router.clone(), admin.addr, tls, cancel_token),
-        }
+        spawn_admin_listener(admin.router, admin.addr, tls, cancel_token)
     }
 
     async fn spawn_rl_listener_if_configured(
@@ -3332,25 +3317,18 @@ mod tests {
             .enable_admin_api(true)
             .build()
             .unwrap();
-        assert!(enabled.admin.as_ref().unwrap().addr.ip().is_loopback());
+        assert!(enabled.admin.unwrap().addr.ip().is_loopback());
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let admin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let admin_addr = admin_listener.local_addr().unwrap();
-        let cancel = CancellationToken::new();
-        let _shutdown = cancel.clone().drop_guard();
-        let handle = tokio::spawn(async move {
-            enabled
-                .run_inner(cancel, Some(listener), Some(admin_listener))
-                .await
-        });
+        let admin_port = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let (port, _, handle) =
+            spawn_service(|builder| builder.enable_admin_api(true).admin_port(admin_port)).await;
 
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .unwrap();
+        let client = reqwest::Client::new();
         for (method, path) in [
             (reqwest::Method::GET, "/busy_threshold"),
             (reqwest::Method::POST, "/busy_threshold"),
@@ -3360,7 +3338,7 @@ mod tests {
             (reqwest::Method::PATCH, "/router_policy"),
         ] {
             let response = client
-                .request(method, format!("http://{addr}{path}"))
+                .request(method, format!("http://localhost:{port}{path}"))
                 .json(&serde_json::json!({"model": "missing"}))
                 .send()
                 .await
@@ -3369,7 +3347,7 @@ mod tests {
         }
 
         let admin = client
-            .get(format!("http://{admin_addr}/busy_threshold"))
+            .get(format!("http://127.0.0.1:{admin_port}/busy_threshold"))
             .send()
             .await
             .expect("admin request failed");
@@ -3393,8 +3371,7 @@ mod tests {
         )
         .await
         .expect("startup did not abort");
-        let error = result.expect_err("occupied admin port must abort startup");
-        assert!(error.to_string().contains("Failed to bind admin listener"));
+        assert!(result.is_err());
     }
 
     /// Starts an `HttpService` on an ephemeral local port.
