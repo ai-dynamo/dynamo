@@ -33,7 +33,8 @@ one or more sinks. For the capture and replay workflow, see
 | `DYN_REQUEST_TRACE_S3_FLUSH_INTERVAL_MS` | `10000` | Integer milliseconds | Periodic flush interval for the `s3` sink in milliseconds. |
 | `DYN_REQUEST_TRACE_TOOL_EVENTS_ZMQ_ENDPOINT` | unset | ZMQ bind address | Optional PULL endpoint for harness tool events. Configure it on only one process. |
 | `DYN_REQUEST_TRACE_TOOL_EVENTS_ZMQ_TOPIC` | `agent-tool-events` | ZMQ topic | First-frame topic filter. |
-| `DYN_REQUEST_TRACE_HTTP_HEADER_CAPTURE_LIST` | unset | Header names | Comma- or whitespace-separated allowlist captured only on `request_payload` rows. Values are unredacted. Does not filter `agent_context.agent_headers` on `request_end` rows. |
+| `DYN_REQUEST_TRACE_HTTP_HEADER_CAPTURE_LIST` | unset | Header names or `prefix-*` | Comma- or whitespace-separated allowlist captured only on `request_payload` rows. Values are unredacted. Does not filter `agent_context.agent_headers` on `request_end` rows. |
+| `DYN_REQUEST_TRACE_HTTP_HEADER_DENY_LIST` | unset | Header names or `prefix-*` | Subtracted after the capture list matches. Never captures on its own. |
 | `DYN_REQUEST_TRACE_ROUTER_SELECTION_TOP_K` | `16` | Non-negative integer | Lowest-cost candidates kept per `router_selection` row. `0` keeps every scored candidate. The selected worker is always kept. |
 | `DYN_REQUEST_TRACE_PAYLOAD_SAMPLE_RATIO` | `1.0` | Number in `[0.0, 1.0]` | Fraction of eligible requests that emit a `request_payload` row, whenever `request_payload` capture is enabled (including through `DYN_AUDIT_FORCE_LOGGING`). The keep decision is a deterministic hash of the request ID. Invalid values keep every request and log a warning. Other record types are not sampled. |
 
