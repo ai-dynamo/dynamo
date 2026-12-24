@@ -71,6 +71,7 @@ from dynamo.runtime import Endpoint
 from dynamo.runtime.logging import configure_dynamo_logging
 from dynamo.vllm.kv_connector_protocols import MULTI_CONNECTOR_WRAPPERS
 from dynamo.vllm.kv_hints import kvcr_host_capacity_blocks, publish_kv_hint_capabilities
+from dynamo.vllm.multimodal_utils.request_processor import model_video_io_defaults
 from dynamo.vllm.nixl_telemetry import allow_nixl_telemetry_capture
 from dynamo.vllm.worker_factory import WorkerFactory
 
@@ -1114,10 +1115,11 @@ async def register_vllm_model(
     publish_vllm_structural_tag_backend(runtime_config, vllm_config)
     publish_vllm_qwen_video_processor_contract(runtime_config, vllm_config)
     publish_vllm_nemotron_video_processor_contract(runtime_config, vllm_config)
-    multimodal_config = vllm_config.model_config.multimodal_config
     video_io_defaults = (
-        multimodal_config.media_io_kwargs.get("video", {})
-        if worker_type == WorkerType.Aggregated and multimodal_config is not None
+        model_video_io_defaults(vllm_config.model_config)
+        if worker_type == WorkerType.Aggregated
+        and config.enable_multimodal
+        and vllm_config.model_config.multimodal_config is not None
         else {}
     )
     runtime_config.set_engine_specific(

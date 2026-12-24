@@ -321,6 +321,7 @@ struct DesiredGroup {
     reported_rejections: HashSet<String>,
     admission_tx: watch::Sender<Vec<u64>>,
     retained: Option<RetainedPipeline>,
+    committed_adapters: Vec<DesiredInstance>,
     /// Encoder policy of the current status; a retained pipeline owns its prior policy.
     encoder_policy: EncoderPolicy,
     status: GroupStatus,
@@ -336,6 +337,7 @@ impl DesiredGroup {
             reported_rejections: HashSet::new(),
             admission_tx,
             retained: None,
+            committed_adapters: Vec::new(),
             encoder_policy: EncoderPolicy::default(),
             status: GroupStatus::Idle,
         }
@@ -854,14 +856,37 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
             let adapters = self.adapters_for_members(retained_members);
             match self.host.replace_group(key, &still_serving, &adapters) {
                 Ok(()) => {
+                    group.committed_adapters = adapters;
                     retained.admission_tx.send_replace(new_admitted);
                 }
                 Err(error) => {
-                    retained.admission_tx.send_replace(Vec::new());
-                    self.host.remove_group(key);
-                    retained_commit = None;
-                    tracing::warn!(group = %key.id(), error = %error,
-                        "Retained discovery-group membership replacement failed; withdrawing stale commit");
+                    let safe_adapters = group
+                        .committed_adapters
+                        .iter()
+                        .filter(|adapter| {
+                            self.desired.contains_key(&adapter.key)
+                                && still_serving.iter().any(|member| {
+                                    member.endpoint_id == adapter.endpoint_id
+                                        && member.mcid.instance_id == adapter.mcid.instance_id
+                                })
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    match self.host.replace_group(key, &still_serving, &safe_adapters) {
+                        Ok(()) => {
+                            group.committed_adapters = safe_adapters;
+                            retained.admission_tx.send_replace(new_admitted);
+                            tracing::warn!(group = %key.id(), error = %error,
+                                "Retained discovery-group adapter update failed; keeping accepted adapters");
+                        }
+                        Err(fallback_error) => {
+                            retained.admission_tx.send_replace(Vec::new());
+                            self.host.remove_group(key);
+                            retained_commit = None;
+                            tracing::warn!(group = %key.id(), error = %error, fallback_error = %fallback_error,
+                                "Retained discovery-group membership replacement failed; withdrawing stale commit");
+                        }
+                    }
                 }
             }
         }
@@ -905,6 +930,7 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                 let adapters = self.adapters_for_members(&current_members);
                 match self.host.replace_group(key, &members, &adapters) {
                     Ok(()) => {
+                        group.committed_adapters = adapters;
                         group.admission_tx.send_replace(new_admitted);
                         group.retry_attempt = 0;
                         GroupStatus::Ready {
@@ -1238,7 +1264,10 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                     Ok(()) => {
                         // The replacement has taken over, so retire the sender the
                         // superseded pipeline was watching.
-                        group.retained = None;
+                        if let Some(retained) = group.retained.take() {
+                            retained.admission_tx.send_replace(Vec::new());
+                        }
+                        group.committed_adapters = adapters;
                         group.retry_attempt = 0;
                         group.status = GroupStatus::Ready {
                             mdc_checksum: result.spec.fingerprint,
@@ -1794,6 +1823,12 @@ mod tests {
             {
                 anyhow::bail!("injected replacement conflict");
             }
+            anyhow::ensure!(
+                !adapters
+                    .iter()
+                    .any(|adapter| adapter.card.display_name == "conflicting-alias"),
+                "injected adapter alias conflict"
+            );
             // `ModelManager::replace_discovery_group` requires a committed group ID.
             anyhow::ensure!(
                 self.committed.lock().unwrap().contains_key(&key.id()),
@@ -2519,6 +2554,7 @@ mod tests {
             );
             host.release.add_permits(1);
             finish_build(&mut controller).await;
+            assert!(admissions.borrow().is_empty());
             assert_eq!(host.members(&group_key()), BTreeSet::from([upgraded.key]));
             assert_eq!(host.removed_groups.load(Ordering::SeqCst), 0);
         }
@@ -2558,6 +2594,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retained_adapter_conflict_keeps_only_surviving_workers() {
+        let (host, mut starts) = FakeHost::new();
+        let mut controller = ModelDiscoveryController::new(host.clone());
+        let mut first = instance_with_contract(1, "same", "round_ties_even");
+        first.card.runtime_config.runtime_data.insert(
+            "vllm_video_io_defaults".into(),
+            serde_json::json!({"fps": 1}),
+        );
+        let mut second = instance_with_contract(2, "same", "round_ties_even");
+        second.card.runtime_config.runtime_data.insert(
+            "vllm_video_io_defaults".into(),
+            serde_json::json!({"fps": 1}),
+        );
+        let mut accepted = instance(2, "adapter");
+        accepted.mcid.model_suffix = Some("accepted".into());
+        accepted.key = accepted.mcid.to_path();
+        controller.apply_added(first.clone());
+        controller.apply_added(second.clone());
+        controller.apply_added(accepted.clone());
+        commit_next_build(&mut controller, &host, &mut starts).await;
+        let admission = host.admissions.lock().unwrap()[0].clone();
+
+        second.card.runtime_config.runtime_data.insert(
+            "vllm_video_io_defaults".into(),
+            serde_json::json!({"fps": 2}),
+        );
+        controller.apply_added(second.clone());
+        let mut conflicting = instance(2, "adapter");
+        conflicting.mcid.model_suffix = Some("conflicting".into());
+        conflicting.key = conflicting.mcid.to_path();
+        conflicting.card.display_name = "conflicting-alias".into();
+        controller.apply_added(conflicting);
+        controller.apply_removed(&first.key);
+
+        assert_eq!(*admission.borrow(), vec![2]);
+        assert_eq!(host.members(&group_key()), BTreeSet::from([second.key]));
+        assert_eq!(host.adapters(&group_key()), BTreeSet::from([accepted.key]));
+        assert_eq!(host.removed_groups.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn retained_membership_failure_withdraws_admissions_until_rebuild() {
         let (host, mut starts) = FakeHost::new();
         let mut controller = ModelDiscoveryController::new(host.clone());
@@ -2575,7 +2652,7 @@ mod tests {
             "vllm_video_io_defaults".into(),
             serde_json::json!({"fps": 2}),
         );
-        host.replace_failures.store(1, Ordering::SeqCst);
+        host.replace_failures.store(2, Ordering::SeqCst);
         controller.apply_added(upgraded);
         assert!(admissions.borrow().is_empty());
         assert!(host.members(&group_key()).is_empty());

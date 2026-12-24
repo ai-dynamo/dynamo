@@ -3499,6 +3499,7 @@ def test_maybe_freeze_gc_after_init_runs_once(monkeypatch, enabled):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("frame_limits_supported", [True, False])
 @pytest.mark.parametrize("enable_lora", [True, False])
 @pytest.mark.parametrize("has_multimodal_config", [True, False])
 @pytest.mark.parametrize(
@@ -3534,6 +3535,7 @@ def test_maybe_freeze_gc_after_init_runs_once(monkeypatch, enabled):
 )
 async def test_register_vllm_model_publishes_registration_contracts(
     monkeypatch,
+    frame_limits_supported,
     enable_lora,
     has_multimodal_config,
     configured_video_backend,
@@ -3544,6 +3546,15 @@ async def test_register_vllm_model_publishes_registration_contracts(
     lora_capable,
 ):
     vllm_main = _load_vllm_main()
+    sampling_module = sys.modules[vllm_main.model_video_io_defaults.__module__]
+    monkeypatch.setattr(sampling_module, "_model_video_backend", lambda _: "qwen3_vl")
+    monkeypatch.setattr(
+        sampling_module.MULTIMODAL_REGISTRY,
+        "get_processing_info",
+        lambda _: SimpleNamespace(get_video_frame_limits=lambda: {})
+        if frame_limits_supported
+        else SimpleNamespace(),
+    )
     order: list[str] = []
     monkeypatch.setattr(
         vllm_main, "freeze_gc_heap", lambda: order.append("freeze_gc_heap")
@@ -3562,7 +3573,9 @@ async def test_register_vllm_model_publishes_registration_contracts(
         runtime_data = kwargs["runtime_config"].runtime_data
         expected_video_defaults = (
             portable_video_defaults
-            if worker_type == dynamo_llm.WorkerType.Aggregated and has_multimodal_config
+            if worker_type == dynamo_llm.WorkerType.Aggregated
+            and has_multimodal_config
+            and frame_limits_supported
             else {}
         )
         assert (

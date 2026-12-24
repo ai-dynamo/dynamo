@@ -1079,6 +1079,8 @@ def _prepare_request(
         video_kwargs.pop("video_backend", None)
     if video_kwargs:
         media_io_kwargs["video"] = video_kwargs
+    else:
+        media_io_kwargs.pop("video", None)
     chat_params = ChatParams(
         media_io_kwargs=media_io_kwargs or None,
         chat_template=chat_template,

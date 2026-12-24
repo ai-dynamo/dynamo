@@ -975,13 +975,6 @@ class VllmProcessor:
             logger.debug("[mm-routing] No mm_features — text-only request")
         _nvtx.end_range(rng_routing)
 
-        if not nixl_transferred and (dynamo_preproc.get("multi_modal_data") or {}).get(
-            "video_url"
-        ):
-            mm_routing_info = None
-            extra_args = dynamo_preproc.get("extra_args") or {}
-            extra_args.pop("mm_hashes", None)
-            extra_args.pop("mm_hashes_by_modality", None)
         return mm_routing_info, cleanup_items, nixl_transferred
 
     # Ideally we would map NVCreateChatCompletionRequest into Python so it can be type checked, but
@@ -1232,6 +1225,11 @@ class VllmProcessor:
             if not all_transferred:
                 if mm_data:
                     dynamo_preproc["multi_modal_data"] = mm_data
+                    if mm_data.get("video_url"):
+                        mm_routing_info = None
+                        extra_args = dynamo_preproc.get("extra_args") or {}
+                        extra_args.pop("mm_hashes", None)
+                        extra_args.pop("mm_hashes_by_modality", None)
                     if request_for_sampling.media_io_kwargs is not None:
                         dynamo_preproc[
                             "media_io_kwargs"

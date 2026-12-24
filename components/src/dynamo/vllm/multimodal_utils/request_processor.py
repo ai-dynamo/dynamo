@@ -421,6 +421,29 @@ def _model_video_backend(model_config: Any) -> Optional[str]:
         return None
 
 
+def model_video_io_defaults(
+    model_config: Any, *, enable_model_sampling: bool = True
+) -> dict[str, Any]:
+    """Return startup options the model's worker video loader can honor."""
+    defaults = dict(
+        getattr(
+            getattr(model_config, "multimodal_config", None), "media_io_kwargs", {}
+        ).get("video", {})
+    )
+    if (
+        defaults
+        and enable_model_sampling
+        and _model_video_backend(model_config) is not None
+    ):
+        try:
+            info = MULTIMODAL_REGISTRY.get_processing_info(model_config)
+            if getattr(info, "get_video_frame_limits", None) is None:
+                return {}
+        except (OSError, ValueError) as exc:
+            logger.warning("Could not read video frame limits: %s", exc)
+    return defaults
+
+
 def _advertised_mm_transfer(
     request: dict[str, Any],
 ) -> Optional[tuple[dict[str, Any], str, Any]]:
@@ -484,12 +507,9 @@ class VllmMultimodalRequestProcessor:
             else None
         )
         video_defaults = (
-            dict(
-                getattr(
-                    getattr(model_config, "multimodal_config", None),
-                    "media_io_kwargs",
-                    {},
-                ).get("video", {})
+            model_video_io_defaults(
+                model_config,
+                enable_model_sampling=enable_multimodal and video_loader is None,
             )
             if model_video_sampler
             else {}

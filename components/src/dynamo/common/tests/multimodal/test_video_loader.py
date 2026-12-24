@@ -26,9 +26,13 @@ from dynamo.common.http.media_reference import DYN_MM_MAX_FILE_SIZE_MB  # isort:
 try:
     import vllm.envs as vllm_envs
     from vllm.multimodal.video_decoders import VideoSourceMetadata, VideoTargetMetadata
+except ImportError:
+    VideoSourceMetadata = VideoTargetMetadata = None
+
+try:
     from vllm.multimodal.video_decoders.base import charge_sampled_frames
 except ImportError:
-    VideoSourceMetadata = VideoTargetMetadata = charge_sampled_frames = None
+    charge_sampled_frames = None
 
 pytestmark = [
     pytest.mark.unit,
@@ -622,6 +626,7 @@ def test_fixed_count_preserves_configured_hardware_video_decoder(monkeypatch):
 @pytest.mark.parametrize("sampler", ["qwen2_vl", "qwen3_vl"])
 @pytest.mark.parametrize("explicit_decoder", [None, "opencv"])
 @pytest.mark.parametrize("decoded_limit", [100, 1000])
+@pytest.mark.skipif(charge_sampled_frames is None, reason="vLLM lacks frame charging")
 async def test_model_sampling_preserves_configured_hardware_reader(
     monkeypatch, sampler, explicit_decoder, decoded_limit
 ):

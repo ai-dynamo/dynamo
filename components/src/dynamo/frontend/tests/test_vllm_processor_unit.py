@@ -8313,19 +8313,10 @@ def test_chat_render_null_video_backend_uses_uniform_reader(monkeypatch, backend
 
 @pytest.mark.asyncio
 @pytest.mark.multimodal
-@pytest.mark.parametrize("transferred", [False, True])
+@pytest.mark.parametrize("transfer", ["disabled", "complete", "partial"])
 async def test_raw_video_fallback_clears_exact_routing(
-    vllm_processor_module, monkeypatch, transferred
+    cache_salt_processor, vllm_processor_module, monkeypatch, transfer
 ):
-    processor = vllm_processor_module.VllmProcessor.__new__(
-        vllm_processor_module.VllmProcessor
-    )
-    processor.block_size = 16
-    processor.nixl_mm_enabled = transferred
-    processor.use_shm_transfer = True
-    processor._sender = SimpleNamespace(
-        prepare=AsyncMock(return_value=({"mm_shm": "segment"}, []))
-    )
     routing = {"block_mm_infos": [None]}
     monkeypatch.setattr(
         vllm_processor_module,
@@ -8338,18 +8329,46 @@ async def test_raw_video_fallback_clears_exact_routing(
         data=object(),
         mm_position=SimpleNamespace(offset=0, length=3),
     )
-    preprocessed = {
-        "multi_modal_data": {"video_url": [{"Url": "https://example.com/video.mp4"}]}
-    }
-    info, _, sent = await processor._prepare_mm_routing(
-        SimpleNamespace(prompt_token_ids=[1, 2, 3], mm_features=[feature]), preprocessed
+    features = [feature]
+    if transfer == "partial":
+        features.append(
+            SimpleNamespace(
+                modality="video",
+                mm_hash="b" * 64,
+                data=None,
+                mm_position=SimpleNamespace(offset=0, length=3),
+            )
+        )
+    processor, routed_engine = cache_salt_processor(features)
+    processor.nixl_mm_enabled = transfer != "disabled"
+    processor._sender = SimpleNamespace(
+        prepare=AsyncMock(return_value=({"mm_shm": "segment"}, [])),
+        cleanup=AsyncMock(),
     )
-    assert sent is transferred
-    if transferred:
-        assert info is routing
+    request = {
+        "model": MODEL,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "video_url",
+                        "video_url": {"url": "https://example.com/video.mp4"},
+                    }
+                ],
+            }
+        ],
+        "max_completion_tokens": 1,
+    }
+    assert [chunk async for chunk in processor._generator_inner(request)] == []
+    preprocessed = routed_engine.requests[0]
+    if transfer == "complete":
+        assert preprocessed["mm_routing_info"] is routing
         assert "mm_hashes_by_modality" in preprocessed["extra_args"]
+        assert "multi_modal_data" not in preprocessed
     else:
-        assert info is None
+        assert preprocessed.get("mm_routing_info") is None
+        assert preprocessed["multi_modal_data"]["video_url"]
         assert "mm_hashes" not in preprocessed["extra_args"]
         assert "mm_hashes_by_modality" not in preprocessed["extra_args"]
 
@@ -8422,6 +8441,7 @@ def test_chat_render_applies_startup_decoder_restrictions(monkeypatch, configure
         ),
         ({"fps": 1}, {"fps": 0}, {"fps": 0}),
         ({}, {"max_frames": 64}, {"max_frames": 64}),
+        ({}, {"pool_size": 99}, {}),
         (
             {"pool_size": 2},
             {"max_frames": 64, "pool_size": 99},
@@ -8444,6 +8464,7 @@ def test_chat_render_applies_startup_decoder_restrictions(monkeypatch, configure
         "uniform-sampler-with-zero-fps",
         "automatic-sampler-with-zero-fps",
         "automatic",
+        "rejected-options",
         "startup-pool",
         "startup-backend",
         "requested-backend",
@@ -8470,9 +8491,14 @@ def test_chat_render_keeps_model_sampling_for_video_limits(
         multimodal_config=SimpleNamespace(media_io_kwargs={"video": defaults})
     )
     _, _, _, _, params = _prepare_request(
-        {**TOOL_REQUEST, "media_io_kwargs": {"video": requested}},
+        {
+            **TOOL_REQUEST,
+            "media_io_kwargs": {"video": requested, "image": {"image_mode": "RGB"}},
+        },
         tokenizer=tokenizer,
         tool_parser_class=None,
         model_config=config,
     )
-    assert params.media_io_kwargs["video"] == expected
+    assert params.media_io_kwargs.get("video", {}) == expected
+    assert ("video" in params.media_io_kwargs) is bool(expected)
+    assert params.media_io_kwargs["image"] == {"image_mode": "RGB"}

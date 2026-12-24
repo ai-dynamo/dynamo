@@ -3647,11 +3647,16 @@ def test_legacy_vllm_processing_info_keeps_uniform_video_sampling(monkeypatch):
         vllm_envs, "__getattr__", getattr(getattr_env, "__wrapped__", getattr_env)
     )
     monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", "opencv")
+    model_config = _ModelConfig()
+    model_config.multimodal_config = SimpleNamespace(
+        media_io_kwargs={"video": {"fps": 1}}
+    )
+    assert mod.model_video_io_defaults(model_config) == {}
     processor = mod.VllmMultimodalRequestProcessor(
         model="Qwen/Qwen3-VL-2B-Instruct",
         enable_multimodal=True,
         engine_client=SimpleNamespace(
-            vllm_config=SimpleNamespace(model_config=_ModelConfig())
+            vllm_config=SimpleNamespace(model_config=model_config)
         ),
     )
     loader = processor.video_loader
