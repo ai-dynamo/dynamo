@@ -707,7 +707,7 @@ impl LocalKvIndexer {
                     LowerTierIndexer::new(),
                     1,
                     self.block_size(),
-                    Some(self.metrics.clone()),
+                    Some(Arc::new(self.metrics.for_tier(storage_tier))),
                 ))
             })
             .clone()
@@ -1084,6 +1084,40 @@ mod tests {
             lower_tier_hits(&indexer, StorageTier::Disk, 19, 0, 1000, 31),
             0
         );
+    }
+
+    #[cfg(feature = "export")]
+    #[tokio::test]
+    async fn local_events_count_under_their_tier() {
+        use crate::{METRIC_EVENT_STORED, METRIC_STATUS_OK};
+
+        let metrics = Arc::new(KvIndexerMetrics::new_unregistered());
+        let indexer = LocalKvIndexer::new(CancellationToken::new(), 4, metrics.clone(), 16);
+        let tiers = [
+            (StorageTier::HostPinned, "host_pinned"),
+            (StorageTier::Disk, "disk"),
+            (StorageTier::External, "external"),
+        ];
+        for (event_id, (tier, _)) in (1..).zip(tiers) {
+            indexer
+                .apply_event_with_buffer(lower_tier_store_event(
+                    19, 0, event_id, 1000, 31, 301, tier,
+                ))
+                .await
+                .unwrap();
+        }
+        let _ = indexer.flush().await;
+
+        let stored = |tier| {
+            metrics
+                .kv_cache_events_applied
+                .with_label_values(&[METRIC_EVENT_STORED, METRIC_STATUS_OK, tier])
+                .get()
+        };
+        for (_, label) in tiers {
+            assert_eq!(stored(label), 1, "{label}");
+        }
+        assert_eq!(stored("device"), 0);
     }
 
     #[tokio::test]
