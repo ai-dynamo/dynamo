@@ -60,7 +60,6 @@ from .models.qwen import (
     QwenGridParams,
     build_qwen_embedding_params,
     load_qwen_grid_params,
-    with_qwen_resize_kwargs,
 )
 from .prefill_worker_utils import parse_image_item
 
@@ -768,18 +767,6 @@ class VllmMultimodalRequestProcessor:
         self._qwen_grid_params = load_qwen_grid_params(
             self.model, trust_remote_code=self.trust_remote_code
         )
-        vllm_config = getattr(self.engine_client, "vllm_config", None)
-        if self._qwen_grid_params is not None and vllm_config is not None:
-            mm_config = vllm_config.model_config.multimodal_config
-            if mm_config is not None:
-                # Prefill resizes images with the engine's --mm-processor-kwargs;
-                # per-request kwargs override them in build_prefill_handoff.
-                # vLLM merges images_kwargs over the top level key by key.
-                engine_kwargs = mm_config.merge_mm_processor_kwargs({})
-                self._qwen_grid_params = with_qwen_resize_kwargs(
-                    self._qwen_grid_params,
-                    {**engine_kwargs, **(engine_kwargs.get("images_kwargs") or {})},
-                )
         if self._qwen_grid_params is None and self.embedding_loader is None:
             raise RuntimeError(
                 "Qwen-VL grid parameters could not be loaded and no encode "
@@ -798,10 +785,14 @@ class VllmMultimodalRequestProcessor:
         if not multi_modal_data:
             return None
         if self._model_family is ModelFamily.QWEN_VL:
+            vllm_config = getattr(self.engine_client, "vllm_config", None)
             return build_qwen_embedding_params(
                 multi_modal_data,
                 self._qwen_grid_params,
                 mm_processor_kwargs,
+                None
+                if vllm_config is None
+                else vllm_config.model_config.multimodal_config,
             )
         return {"expanded_prompt_token_ids": prompt_token_ids}
 
