@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    net::{Ipv4Addr, TcpListener},
+    net::Ipv4Addr,
     sync::{Arc, OnceLock},
 };
 
 use anyhow::{Error, Result, anyhow as error};
+use dynamo_http_server::server::bind_listener;
 use pyo3::prelude::*;
+use tokio::net::TcpListener;
 
 use crate::{CancellationToken, DistributedRuntime, engine::*, to_pyerr};
 
@@ -113,8 +115,10 @@ impl HttpService {
         py: Python<'p>,
         runtime: &DistributedRuntime,
     ) -> PyResult<(u16, Bound<'p, PyAny>)> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        listener.set_nonblocking(true)?;
+        let listener = {
+            let _guard = crate::bridge_runtime().enter();
+            bind_listener((Ipv4Addr::LOCALHOST, 0).into())?
+        };
         let port = listener.local_addr()?.port();
         Ok((port, self.run_inner(py, runtime, Some(listener))?))
     }
@@ -186,10 +190,7 @@ impl HttpService {
         crate::future_into_py(py, async move {
             let _guard = guard;
             match listener {
-                Some(listener) => {
-                    let listener = tokio::net::TcpListener::from_std(listener)?;
-                    service.run_with_listener(token, listener).await
-                }
+                Some(listener) => service.run_with_listener(token, listener).await,
                 None => service.run(token).await,
             }
             .map_err(to_pyerr)?;

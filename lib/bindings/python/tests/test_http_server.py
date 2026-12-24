@@ -292,6 +292,7 @@ async def _serve_mock_http(request, runtime: DistributedRuntime, monkeypatch):
     service.enable_endpoint("chat", True)
 
     port, serving = service.run_on_ephemeral_port(runtime)
+    base_url = f"http://{host}:{port}"
     server = asyncio.ensure_future(serving)
 
     def raise_if_server_exited():
@@ -300,22 +301,24 @@ async def _serve_mock_http(request, runtime: DistributedRuntime, monkeypatch):
                 "HTTP server exited during startup"
             ) from server.exception()
 
-    async def wait_until_accepting():
-        while True:
-            raise_if_server_exited()
-            try:
-                _, writer = await asyncio.open_connection(host, port)
-            except OSError:
+    async def wait_until_live():
+        timeout = aiohttp.ClientTimeout(total=1.0)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            while True:
+                raise_if_server_exited()
+                try:
+                    async with session.get(f"{base_url}/live") as response:
+                        if response.status == HTTPStatus.OK:
+                            raise_if_server_exited()
+                            return
+                except (aiohttp.ClientError, asyncio.TimeoutError):
+                    pass
+                raise_if_server_exited()
                 await asyncio.sleep(0.1)
-                continue
-            writer.close()
-            await writer.wait_closed()
-            raise_if_server_exited()
-            return
 
     try:
-        await asyncio.wait_for(wait_until_accepting(), timeout=10.0)
-        yield f"http://{host}:{port}", model_name
+        await asyncio.wait_for(wait_until_live(), timeout=10.0)
+        yield base_url, model_name
     finally:
         service.shutdown()
         server.cancel()
