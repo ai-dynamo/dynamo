@@ -3899,3 +3899,261 @@ class TestGuidedJsonEleventhReviewRegressions:
         elapsed = time.perf_counter() - start
         assert content == "[1,13]"
         assert elapsed < 5.0, elapsed
+
+
+class TestGuidedJsonTwelfthReviewRegressions:
+    """Alignment provenance, held opening quote, marker-index scans."""
+
+    @staticmethod
+    def _run(tokenizer, batches, scored=False, **kwargs):
+        kwargs.setdefault("guided_json_is_content", True)
+        kwargs.setdefault("reasoning_parser", _reasoning_parser())
+        post = SglangStreamingPostProcessor(
+            tokenizer=tokenizer,
+            tool_call_parser=None,
+            **kwargs,
+        )
+        parts = []
+        tokens = []
+        for index, batch in enumerate(batches):
+            payload = {
+                "token_ids": batch,
+                "finish_reason": "stop" if index == len(batches) - 1 else None,
+            }
+            if scored:
+                payload["log_probs"] = [-0.1] * len(batch)
+            choice = post.process_output(payload)
+            for item in choice if isinstance(choice, list) else [choice]:
+                if item:
+                    parts.append(item["delta"].get("content") or "")
+                    logprobs = item.get("logprobs") or {}
+                    tokens.extend(
+                        entry["token"] for entry in logprobs.get("content") or []
+                    )
+        return "".join(parts), tokens, post.post_stop_token_count()
+
+    def test_digit_run_dead_branches_keep_comma(self):
+        # A skipped ``12`` ahead of 512 ordinary ``1`` IDs,
+        # with skipped ``2`` and ``11`` IDs after the bracket:
+        # matching display first consumed the marker's ``1``,
+        # gapped over its ``2``, and entered the digit run one
+        # digit in credit, where skipping pairs through the
+        # ``11`` spelling branches in combinations no path can
+        # complete. The search hit its visited-state cap before
+        # trying the valid gap over ``12`` and the length slice
+        # ate the comma. Branch order follows provenance now --
+        # gap at a verified skipped token's start, match
+        # elsewhere -- and a search that still hits the cap
+        # preserves the located candidate instead of refusing
+        # it. The symmetric case, ordinary text spelling
+        # ``12`` ahead of the run, keeps its digits too.
+        class _DigitRunTokenizer:
+            _pieces = {
+                1: "[1",
+                2: "1 ",
+                3: ",",
+                4: "12",
+                5: "1",
+                6: "]",
+                7: "2",
+                8: "11",
+                9: "12 ",
+                10: " 12",
+                13: "12",
+            }
+            _special_ids = {2, 4, 7, 8, 9, 10}
+            all_special_tokens = ["1 ", "12", "2", "11", "12 ", " 12"]
+            all_special_ids = [2, 4, 7, 8, 9, 10]
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                text = "".join(
+                    self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+                for punct in ".,!?;:":
+                    text = text.replace(" " + punct, punct)
+                return text
+
+        for marker in (4, 9, 10):
+            for count in (512, 1000):
+                content, _, _ = self._run(
+                    _DigitRunTokenizer(),
+                    [[1, 2], [3, marker] + [5] * count + [6, 7, 8]],
+                )
+                assert content == "[1," + "1" * count + "]", (marker, count)
+                content, _, post_stop = self._run(
+                    _DigitRunTokenizer(),
+                    [[1, 2], [3, marker] + [5] * count + [6, 7, 8]],
+                    scored=True,
+                    stop_strings={","},
+                )
+                assert content == "[1", (marker, count)
+                assert post_stop == count + 4, (marker, count)
+        for count in (512, 1000):
+            content, _, _ = self._run(
+                _DigitRunTokenizer(),
+                [[1, 2], [3, 13] + [5] * count + [6, 7, 8]],
+            )
+            assert content == "[1,12" + "1" * count + "]", count
+
+    def test_quoted_space_survives_held_opening_quote(self):
+        # The string value starts ``"<x``, a prefix of the
+        # registered ``"<xyz>"`` marker, spelled across
+        # ordinary tokens. Framing lookahead held the opening
+        # quote across batches, so the filter had not entered
+        # the string when the next frame aligned, and the
+        # rolling decode context held only ``x``: alignment
+        # read the frame as outside the string and advanced
+        # past the surviving space of a skipped two-space
+        # token, dropping it from the value. A gated prefix
+        # spelled by trailing ordinary tokens is not held
+        # now, and the frame's string state accounts for
+        # held text either way.
+        class _HeldQuoteTokenizer:
+            _pieces = {
+                1: '{"v":',
+                2: '"',
+                3: "<",
+                4: "x",
+                5: "  ",
+                6: ",",
+                7: '"}',
+                8: '"<xyz>"',
+                9: 'yz>"',
+                10: "<x",
+                13: '"',
+                14: "}",
+            }
+            _special_ids = {5, 8}
+            all_special_tokens = ["  ", '"<xyz>"']
+            all_special_ids = [5, 8]
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                text = "".join(
+                    self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+                for punct in ".,!?;:":
+                    text = text.replace(" " + punct, punct)
+                return text
+
+        for batches in (
+            [[1, 2, 3], [4], [5, 6, 7]],
+            [[1, 2, 10], [5, 6, 7]],
+            [[1], [2], [3], [4], [5, 6, 7]],
+            [[1, 2, 3, 4], [5, 6, 7]],
+        ):
+            content, _, _ = self._run(_HeldQuoteTokenizer(), batches)
+            assert content == '{"v":"<x ,"}', batches
+        content, _, post_stop = self._run(
+            _HeldQuoteTokenizer(),
+            [[1, 2, 3], [4], [5, 6, 7]],
+            scored=True,
+            stop_strings={","},
+        )
+        assert content == '{"v":"<x '
+        assert post_stop == 1
+        # Completing the marker spelling with ordinary tokens
+        # is string data, and a string closed before the
+        # two-space token drops its space outside the string
+        # like every other batching.
+        content, _, _ = self._run(_HeldQuoteTokenizer(), [[1, 2, 3], [4], [9, 7]])
+        assert content == '{"v":"<xyz>""}'
+        content, _, _ = self._run(
+            _HeldQuoteTokenizer(), [[1, 2, 3], [4, 13], [5, 6, 14]]
+        )
+        assert content == '{"v":"<x",}'
+
+    def test_structural_spelling_does_not_rescan_ordinary_run(self):
+        # An all-space special of length m strips only
+        # through a verified offset and never holds a partial
+        # tail, yet it sat in the marker trie, restarting its
+        # walk at every one of n ordinary spaces between JSON
+        # elements: an O(n * min(n, m)) flush even when the
+        # special id never appeared. Structural-only spellings
+        # join neither index now; the special itself still
+        # strips at its offset, and bracket spellings behave
+        # the same way.
+        for spelling, ordinary in (
+            (" " * 4000, " " * 40000),
+            ("[" * 2000, "[" * 20000),
+            ("]" * 2000, "]" * 20000),
+        ):
+
+            class _StructuralTokenizer:
+                _pieces = {1: "{}", 2: ordinary, 3: spelling}
+                _special_ids = {3}
+                all_special_tokens = [spelling]
+                all_special_ids = [3]
+
+                def decode(self, token_ids, skip_special_tokens=True):
+                    return "".join(
+                        self._pieces[token_id]
+                        for token_id in token_ids
+                        if not skip_special_tokens or token_id not in self._special_ids
+                    )
+
+            start = time.perf_counter()
+            content, _, _ = self._run(_StructuralTokenizer(), [[1], [2, 1]])
+            elapsed = time.perf_counter() - start
+            assert content == "{}" + ordinary + "{}"
+            assert elapsed < 5.0, elapsed
+            content, _, _ = self._run(_StructuralTokenizer(), [[1, 3, 1]])
+            assert content == "{}{}"
+
+    def test_gated_and_long_prefix_markers_do_not_rescan_run(self):
+        # The same rescan through the other indexes: a gated
+        # marker spelled with a long digit run made the
+        # partial-tail check walk a trie from every position
+        # in the tail window, and a non-gated marker with a
+        # long ordinary prefix before its distinctive
+        # character restarted the match walk at every
+        # character of an ordinary run. Tail candidates are
+        # hashed suffixes and long match lengths are checked
+        # by hash, verified exactly, so both flushes are
+        # linear and the markers still strip when present.
+        class _GatedDigitTokenizer:
+            _pieces = {1: "[", 2: "1" * 30000, 3: "]", 4: "1" * 10000}
+            _special_ids = {4}
+            all_special_tokens = ["1" * 10000]
+            all_special_ids = [4]
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                return "".join(
+                    self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+
+        start = time.perf_counter()
+        content, _, _ = self._run(_GatedDigitTokenizer(), [[1], [2], [3]])
+        elapsed = time.perf_counter() - start
+        assert content == "[" + "1" * 30000 + "]"
+        assert elapsed < 5.0, elapsed
+        content, _, _ = self._run(_GatedDigitTokenizer(), [[1, 4, 2, 3]])
+        assert content == "[" + "1" * 30000 + "]"
+
+        marker = "a" * 2000 + "<|x|>"
+
+        class _LongPrefixTokenizer:
+            _pieces = {1: "{}", 2: "a" * 20000, 3: marker}
+            _special_ids = {3}
+            all_special_tokens = [marker]
+            all_special_ids = [3]
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                return "".join(
+                    self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+
+        start = time.perf_counter()
+        content, _, _ = self._run(_LongPrefixTokenizer(), [[1], [2, 1]])
+        elapsed = time.perf_counter() - start
+        assert content == "{}" + "a" * 20000 + "{}"
+        assert elapsed < 5.0, elapsed
+        content, _, _ = self._run(_LongPrefixTokenizer(), [[1, 3, 1]])
+        assert content == "{}{}"
