@@ -72,26 +72,25 @@ impl RoutingChildren {
         }
     }
 
+    /// Inserts a child whose key is not yet present (callers check absence
+    /// under the same exclusive lock before calling `insert`).
     fn insert(&mut self, key: LocalBlockHash, value: Arc<RoutingNode>) {
         match self {
             Self::Empty => {
                 *self = Self::Single(key, value);
             }
-            Self::Single(existing_key, existing_val) => {
-                if *existing_key == key {
-                    *existing_val = value;
-                } else {
-                    let Self::Single(prev_key, prev_val) = std::mem::take(self) else {
-                        unreachable!();
-                    };
-                    *self = Self::Small(vec![(prev_key, prev_val), (key, value)]);
-                }
+            Self::Single(existing_key, _) => {
+                debug_assert_ne!(*existing_key, key, "caller must check key absence first");
+                let Self::Single(prev_key, prev_val) = std::mem::take(self) else {
+                    unreachable!();
+                };
+                *self = Self::Small(vec![(prev_key, prev_val), (key, value)]);
             }
             Self::Small(entries) => {
-                if let Some((_, existing)) = entries.iter_mut().find(|(k, _)| *k == key) {
-                    *existing = value;
-                    return;
-                }
+                debug_assert!(
+                    entries.iter().all(|(k, _)| *k != key),
+                    "caller must check key absence first"
+                );
                 if entries.len() < SMALL_CHILDREN_CAP {
                     entries.push((key, value));
                 } else {
@@ -151,6 +150,9 @@ struct RoutingNode {
     children: RwLock<RoutingChildren>,
     live_workers: RwLock<FxHashSet<WorkerWithDpRank>>,
 }
+
+const _: () = assert!(std::mem::size_of::<RoutingChildren>() <= 32);
+const _: () = assert!(std::mem::size_of::<RoutingNode>() <= 128);
 
 impl RoutingNode {
     fn root() -> Self {
@@ -431,7 +433,10 @@ impl<S: AsyncShardHandle> BranchShardedIndexer<S> {
     }
 
     fn collect_live_workers(node: &RoutingNode) -> FxHashSet<WorkerWithDpRank> {
-        node.live_workers.read().clone()
+        let live = node.live_workers.read();
+        let mut snapshot = FxHashSet::with_capacity_and_hasher(live.len(), FxBuildHasher);
+        snapshot.extend(live.iter().copied());
+        snapshot
     }
 
     fn reconcile_active_workers(
@@ -1856,7 +1861,6 @@ mod tests {
         };
         assert!(matches!(*a.children.read(), RoutingChildren::Single(_, _)));
 
-        // Grow to SMALL_CHILDREN_CAP (8): stays Small
         for sibling in 1..SMALL_CHILDREN_CAP as u64 {
             index
                 .apply_event(store_event(sibling % 4, &[1, 100 + sibling, 200 + sibling]))
@@ -1865,9 +1869,15 @@ mod tests {
         assert_eq!(a.children.read().len(), SMALL_CHILDREN_CAP);
         assert!(matches!(*a.children.read(), RoutingChildren::Small(_)));
 
-        // Exceed SMALL_CHILDREN_CAP (9..12): promotes to Sharded
+        let ninth = SMALL_CHILDREN_CAP as u64;
+        index
+            .apply_event(store_event(ninth % 4, &[1, 100 + ninth, 200 + ninth]))
+            .await;
+        assert_eq!(a.children.read().len(), SMALL_CHILDREN_CAP + 1);
+        assert!(matches!(*a.children.read(), RoutingChildren::Sharded(_)));
+
         let total_siblings = (SMALL_CHILDREN_CAP + 4) as u64;
-        for sibling in SMALL_CHILDREN_CAP as u64..total_siblings {
+        for sibling in (SMALL_CHILDREN_CAP + 1) as u64..total_siblings {
             index
                 .apply_event(store_event(sibling % 4, &[1, 100 + sibling, 200 + sibling]))
                 .await;
@@ -1876,7 +1886,6 @@ mod tests {
         assert_eq!(a.children.read().len(), total_siblings as usize);
         assert!(matches!(*a.children.read(), RoutingChildren::Sharded(_)));
 
-        // Verify exact match and dump/replay across all promoted siblings
         let dumped = index.dump_events().await.unwrap();
         let restored = make_indexer(4, 3);
         for event in dumped {
