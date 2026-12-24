@@ -1235,11 +1235,6 @@ def startup_router_domain(
     if startup_router_json.get("conditional_disagg_enabled"):
         raise ValueError("retune.router does not support conditional disaggregation")
 
-    def validate_router(router: Mapping[str, float]) -> None:
-        config = KvRouterConfig.from_json(json.dumps({**startup_router_json, **router}))
-        for worker_type in worker_types:
-            config.policy_parameters(worker_type)
-
     # The schema keeps prefill_load_model.type at its startup value.
     startup_load_model = json.loads(
         KvRouterConfig.from_json(json.dumps(dict(startup_router_json))).to_json()
@@ -1253,7 +1248,11 @@ def startup_router_domain(
     # the two drifting apart.
     for point in grid_points(domain):
         try:
-            validate_router(point.router)
+            config = KvRouterConfig.from_json(
+                json.dumps({**startup_router_json, **point.router})
+            )
+            for worker_type in worker_types:
+                config.policy_parameters(worker_type)
         except ValueError as error:
             raise ValueError(
                 f"retune.router candidate {point.router} is not a valid "
