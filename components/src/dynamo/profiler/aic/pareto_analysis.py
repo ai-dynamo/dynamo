@@ -464,7 +464,11 @@ def _get_best_configs_under_constraint(
         logger.error("top_n is less than 1")
         return pd.DataFrame()
 
-    if total_gpus is not None and total_gpus > 0 and "num_total_gpus" in pareto_df.columns:
+    if (
+        total_gpus is not None
+        and total_gpus > 0
+        and "num_total_gpus" in pareto_df.columns
+    ):
         pareto_df = pareto_df[pareto_df["num_total_gpus"] <= total_gpus]
         if pareto_df.empty:
             logger.warning(
