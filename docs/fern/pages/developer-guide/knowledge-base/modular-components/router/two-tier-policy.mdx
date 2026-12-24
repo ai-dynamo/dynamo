@@ -15,7 +15,9 @@ For each request, the policy reads each eligible worker's KV overlap, in blocks,
 2. **Cache tier.** Otherwise, if the largest overlap is strictly greater than `cache_threshold` of the request's blocks, it picks the least-loaded worker among those holding that largest overlap.
 3. **Fallback.** Otherwise, it picks the least-loaded worker.
 
-Load overrides cache only when the imbalance is both large in absolute terms and large in proportion. Overlap counts blocks on the GPU plus blocks in host-pinned (CPU offload) memory, weighted by the router-wide `--router-host-cache-hit-weight` (default `0.75`; set `0.0` for GPU-only ranking). Disk blocks, shared-cache hits and blocks a worker could copy from a peer do not count.
+Load overrides cache only when the imbalance is both large in absolute terms and large in proportion. The load tier compares the busiest and the least busy of all eligible workers, not the worker that holds the request's prefix. While one worker stays that far ahead of the least busy one, every request goes to the least-loaded worker, including a request whose prefix is cached on a lightly loaded worker, so a worker that stays slow lowers the cache hit rate of the whole pool until its backlog clears. A larger `balance_abs_threshold` keeps the cache tier in charge for longer; a busy worker that holds a request's prefix then also falls further behind before that request moves.
+
+Overlap counts blocks on the GPU plus blocks in host-pinned (CPU offload) memory, weighted by the router-wide `--router-host-cache-hit-weight` (default `0.75`; set `0.0` for GPU-only ranking). Disk blocks, shared-cache hits and blocks a worker could copy from a peer do not count.
 
 The gates compare raw active-request counts. When choosing the least-loaded worker, Dynamo multiplies the projected count (active requests plus the incoming request) by the preferred-taint multiplier.
 

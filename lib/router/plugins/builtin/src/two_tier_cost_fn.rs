@@ -15,6 +15,9 @@
 //!
 //! Both load gates must hold to take step 1, so load displaces cache affinity only when the
 //! imbalance is both large in absolute terms and disproportionate.
+//! Step 1 reads the busiest and the least busy of all candidates, not the worker step 2 would
+//! select: while one worker stays that far ahead, every request takes step 1, including one
+//! whose prefix is cached on a lightly loaded worker.
 //!
 //! The tiers and their thresholds come from `experimental/sgl-router`'s `cache_aware_zmq`
 //! policy, and the thresholds default to that router's values. Unlike that router, this policy
