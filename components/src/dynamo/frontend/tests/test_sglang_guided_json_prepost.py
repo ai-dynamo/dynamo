@@ -2958,6 +2958,26 @@ class TestGuidedJsonEighthReviewRegressions:
         choice = post.process_output({"token_ids": [3, 2, 1], "finish_reason": "stop"})
         assert not choice["delta"].get("content")
 
+        # The same marker inside a string, split so its leading
+        # space starts the second frame: the skipped decode
+        # locates the closing quote and realigning there dropped
+        # the second " 1" from the value. Inside a string the
+        # piece is data and survives every split.
+        for batches in (
+            [[5, 2], [2, 6]],
+            [[5], [2], [2], [6]],
+            [[5, 2], [2, 2, 6]],
+            [[5, 2, 2, 6]],
+        ):
+            expected = '{"v":"' + " 1" * sum(b.count(2) for b in batches) + '"}'
+            assert run(batches)[0] == expected, batches
+        # An ordinary space after the marker, split across
+        # frames inside the string, is data too: the skipped
+        # decode strips it at its own start and must not
+        # attribute it to the context.
+        assert run([[5], [2], [3, 1], [6]])[0] == '{"v":" 1 {}"}'
+        assert run([[5, 2], [3, 6]])[0] == '{"v":" 1 "}'
+
     def test_shared_range_marker_offsets_do_not_copy_the_range(self):
         # Twenty cleanup pairs followed by a long run of special
         # "1" ids inside the string: the pairs defeat the anchors,
@@ -3039,6 +3059,11 @@ class TestGuidedJsonNinthReviewRegressions:
                     2: spelling,  # special token
                     3: ",2]",
                     4: "[1" + spelling.strip() + ",2]",  # ordinary
+                    5: ",",
+                    6: "2]",
+                    7: '{"v":"',
+                    8: '"}',
+                    9: " ",
                 }
                 _special_ids = {2}
                 all_special_tokens = [spelling]
@@ -3091,6 +3116,27 @@ class TestGuidedJsonNinthReviewRegressions:
             content, tokens = run([[1, 2], [3]], scored=True, stop_strings={","})
             assert content == "[1", spelling
             assert tokens == ["[1", spelling], spelling
+            # Split the second frame into "," and "2]" ids: the
+            # rewritten delta lets stop matching find the comma,
+            # and the accounting must use the same realignment
+            # or it consumes the comma again and keeps "2]" in
+            # completion usage (post-stop count checked in the
+            # tenth-round regressions).
+            content, tokens = run([[1, 2], [5, 6]], scored=True, stop_strings={","})
+            assert content == "[1", spelling
+            assert tokens == ["[1", spelling], spelling
+            # Another framing marker interrupting the next
+            # frame's display text must not make the comma
+            # unfindable: the display aligns around the marker.
+            for batches in ([[1, 2], [5, 2, 6]], [[1, 2], [2, 5, 6]]):
+                assert run(batches)[0] == "[1,2]", (spelling, batches)
+            # Inside a string the marker and the comma are both
+            # data; the space cleanup would delete was already
+            # streamed, and the comma still arrives.
+            assert run([[7, 2], [5, 8]])[0] == ('{"v":"' + spelling + ',"}'), spelling
+            # An ordinary space token before the comma, split
+            # across frames, keeps the comma as well.
+            assert run([[1, 9], [5, 6]])[0] == "[1 ,2]", spelling
             # An ordinary occurrence of the trimmed spelling,
             # with no special token in the segment, is content.
             assert run([[4]])[0] == "[1" + spelling.strip() + ",2]", spelling
@@ -3233,3 +3279,173 @@ class TestGuidedJsonNinthReviewRegressions:
             # Ordinary whitespace and in-string data still stop.
             assert run([[3, 1]], stop_strings={" "})[0] == "", raw
             assert run([[5, 2, 6]], stop_strings={stop})[0] == '{"v":"', raw
+            # An ordinary space beside the marker keeps its own
+            # character: bounding the strip to the special's
+            # verified contribution leaves it for stop matching
+            # instead of assigning the whole leading run to the
+            # special, in either order and split across frames.
+            assert run([[2, 3, 1]])[0] == " {}", raw
+            assert run([[3, 2, 1]])[0] == " {}", raw
+            assert run([[2, 3, 2, 1]])[0] == " {}", raw
+            assert run([[2], [3, 3]])[0] == "  ", raw
+            assert run([[2], [2]])[0] == "", raw
+            if stop == " ":
+                assert run([[2, 3, 1]], stop_strings={stop})[0] == "", raw
+                assert run([[3, 2, 1]], stop_strings={stop})[0] == "", raw
+
+
+class TestGuidedJsonTenthReviewRegressions:
+    """Quoted data loss, stop accounting, ordinary whitespace."""
+
+    @staticmethod
+    def _run(tokenizer, batches, **kwargs):
+        post = SglangStreamingPostProcessor(
+            tokenizer=tokenizer,
+            tool_call_parser=None,
+            reasoning_parser=_reasoning_parser(),
+            guided_json_is_content=True,
+            **kwargs,
+        )
+        parts = []
+        tokens = []
+        for index, batch in enumerate(batches):
+            choice = post.process_output(
+                {
+                    "token_ids": batch,
+                    "log_probs": [-0.1] * len(batch),
+                    "finish_reason": "stop" if index == len(batches) - 1 else None,
+                }
+            )
+            for item in choice if isinstance(choice, list) else [choice]:
+                if item:
+                    parts.append(item["delta"].get("content") or "")
+                    logprobs = item.get("logprobs") or {}
+                    tokens.extend(
+                        entry["token"] for entry in logprobs.get("content") or []
+                    )
+        return "".join(parts), tokens, post.post_stop_token_count()
+
+    def test_stop_accounting_uses_the_realigned_delta(self):
+        # The display delta is realigned around a rewritten
+        # context; counting prefix decodes by slicing the old
+        # context length consumed the stop character again and
+        # kept the following token in completion usage.
+        class _CleanupTokenizer:
+            _pieces = {1: "[1", 2: "1 ", 3: ",", 4: "2]"}
+            _special_ids = {2}
+            all_special_tokens = ["1 "]
+            all_special_ids = [2]
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                text = "".join(
+                    self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+                for punct in ".,!?;:":
+                    text = text.replace(" " + punct, punct)
+                return text
+
+        content, tokens, post_stop = self._run(
+            _CleanupTokenizer(), [[1, 2], [3, 4]], stop_strings={","}
+        )
+        assert content == "[1"
+        assert tokens == ["[1", "1 "]
+        assert post_stop == 1
+
+        # A lone ordinary space decodes to nothing standalone,
+        # so prefix counting credited the next token with
+        # completing a stop on that space and kept the token
+        # after it. The verified piece restores it, beside a
+        # whitespace marker in either order as well.
+        class _WhitespaceTokenizer:
+            _pieces = {1: "{}", 2: "  ", 3: " "}
+            _special_ids = {2}
+            all_special_tokens = [" "]
+            all_special_ids = [2]
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                text = "".join(
+                    self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+                if len(token_ids) == 1 and text[:1].isspace():
+                    return text[1:]
+                return text
+
+        for batches, expected_post_stop in (
+            ([[3, 1]], 1),
+            ([[2, 3, 1]], 1),
+            ([[3, 2, 1]], 2),
+        ):
+            content, _, post_stop = self._run(
+                _WhitespaceTokenizer(), batches, stop_strings={" "}
+            )
+            assert content == "", batches
+            assert post_stop == expected_post_stop, batches
+
+    def test_split_whitespace_frames_neither_duplicate_nor_drop(self):
+        # A lone ordinary space promoted to decode context
+        # alone re-emitted its hidden space in the next delta;
+        # an empty special before it made the realignment drop
+        # it instead. Sequence-inserted markers in a run and
+        # inside a string keep their own boundaries.
+        class _WhitespaceTokenizer:
+            _pieces = {1: "{}", 2: "  ", 3: " ", 5: '{"v":"', 6: '"}'}
+            _special_ids = {2}
+            all_special_tokens = [" "]
+            all_special_ids = [2]
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                text = "".join(
+                    self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+                if len(token_ids) == 1 and text[:1].isspace():
+                    return text[1:]
+                return text
+
+        assert self._run(_WhitespaceTokenizer(), [[1], [3], [3, 1]])[0] == "{}  {}"
+        assert self._run(_WhitespaceTokenizer(), [[5], [3], [6]])[0] == '{"v":" "}'
+        assert self._run(_WhitespaceTokenizer(), [[5], [2], [6]])[0] == '{"v":"  "}'
+
+        class _EmptySpecialTokenizer:
+            _pieces = {1: "{}", 2: " ", 3: " "}
+            _special_ids = {2}
+            all_special_tokens = []
+            all_special_ids = [2]
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                text = "".join(
+                    self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+                return text[1:] if text.startswith(" ") else text
+
+        assert self._run(_EmptySpecialTokenizer(), [[2], [3]])[0] == " "
+        assert self._run(_EmptySpecialTokenizer(), [[2, 3, 1]])[0] == " {}"
+
+        class _SequenceMarkerTokenizer:
+            _pieces = {1: "{}", 2: " 1", 5: '{"v":"', 6: '"}'}
+            _special_ids = {2}
+            all_special_tokens = ["1"]
+            all_special_ids = [2]
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                text = "".join(
+                    self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+                if len(token_ids) == 1 and text.startswith(" "):
+                    return text[1:]
+                return text
+
+        assert self._run(_SequenceMarkerTokenizer(), [[2, 2, 1]])[0] == "{}"
+        assert (
+            self._run(_SequenceMarkerTokenizer(), [[5, 1], [2, 6, 2]])[0]
+            == '{"v":"{} 1"}'
+        )

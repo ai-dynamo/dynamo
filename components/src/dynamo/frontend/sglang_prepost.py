@@ -1812,25 +1812,185 @@ class SglangStreamingPostProcessor:
         decoded_text = self._decode_ids(
             self._decode_context_ids + self._pending_decode_ids
         )
-        delta_text = decoded_text[len(context_text) :]
-        if self._strip_guided_framing_markers and (
-            not decoded_text.startswith(context_text)
-            or (delta_text and delta_text[0].isspace())
-        ):
-            delta_text = self._guided_delta_after_context_rewrite(
-                context_text, decoded_text, delta_text
-            )
+        delta_text = self._adjusted_generated_delta(
+            self._decode_context_ids,
+            self._pending_decode_ids,
+            context_text,
+            decoded_text,
+        )
 
         if not flush and (not delta_text or delta_text.endswith("\ufffd")):
             return ""
 
-        self._decode_context_ids = self._pending_decode_ids
+        # A lone whitespace token's standalone decode can hide
+        # part of its contribution (a singleton space decodes
+        # to nothing, a double-space special to one space), so
+        # promoting it alone to context makes the next delta
+        # re-emit the hidden whitespace. Keep the preceding
+        # context with it, bounded like the other decode
+        # contexts, so the next decode starts from text that
+        # already accounts for the token.
+        if len(self._pending_decode_ids) == 1:
+            piece = self._verified_token_piece(
+                self._pending_decode_ids[0],
+                at_stream_start=not self._decode_context_ids,
+            )
+            if piece is not None and piece != self._decode_ids(
+                self._pending_decode_ids
+            ):
+                self._decode_context_ids = (
+                    self._decode_context_ids + self._pending_decode_ids
+                )[-8:]
+            else:
+                self._decode_context_ids = self._pending_decode_ids
+        else:
+            self._decode_context_ids = self._pending_decode_ids
         self._pending_decode_ids = []
         self._pending_decode_positions = []
         return delta_text
 
+    def _adjusted_generated_delta(
+        self,
+        context_ids: list[int],
+        token_ids: list[int],
+        context_text: str | None = None,
+        decoded_text: str | None = None,
+    ) -> str:
+        """Text *token_ids* add after *context_ids*, context rewrite aside.
+
+        This is the one delta definition every consumer shares:
+        the streamed delta itself, and the prefix decodes stop
+        accounting uses to find which token completed a stop.
+        Slicing the full decode by the context length in the
+        accounting while the stream realigned around a rewritten
+        context counted the token after a stop as completing it,
+        so its score and id survived into completion usage.
+        """
+        if context_text is None:
+            context_text = self._decode_ids(context_ids)
+        if decoded_text is None:
+            decoded_text = self._decode_ids(context_ids + token_ids)
+        delta_text = decoded_text[len(context_text) :]
+        if self._strip_guided_framing_markers and (
+            not decoded_text.startswith(context_text) or delta_text[:1].isspace()
+        ):
+            delta_text = self._guided_delta_after_context_rewrite(
+                context_ids, token_ids, context_text, decoded_text, delta_text
+            )
+        return delta_text
+
+    @staticmethod
+    def _framing_gap_ends(
+        text: str, pos: int, spellings: set[str], next_char: str = ""
+    ) -> set[int]:
+        """Ends of framing pieces starting at *pos* in *text*.
+
+        A gap is whitespace alone, a pending special's spelling
+        (or its cleanup-trimmed form) with whitespace around it,
+        or the whitespace run up to where *next_char* resumes.
+        Only spellings of specials actually in the pending ids
+        are offered, so ordinary text that happens to spell a
+        marker is never skipped as framing.
+        """
+        ends: set[int] = set()
+        ws_end = pos
+        while ws_end < len(text) and text[ws_end].isspace():
+            ws_end += 1
+        if ws_end > pos:
+            ends.add(ws_end)
+            if next_char:
+                for end in range(pos + 1, ws_end):
+                    if text[end] == next_char:
+                        ends.add(end)
+        for spelling in spellings:
+            for variant in {spelling, spelling.strip()} - {""}:
+                for start in range(pos, ws_end + 1):
+                    if not text.startswith(variant, start):
+                        continue
+                    end = start + len(variant)
+                    ends.add(end)
+                    trail = end
+                    while trail < len(text) and text[trail].isspace():
+                        trail += 1
+                    ends.add(trail)
+                    if next_char:
+                        for stop in range(end + 1, trail):
+                            if text[stop] == next_char:
+                                ends.add(stop)
+        return ends
+
+    def _skipped_delta_aligns(
+        self,
+        decoded_text: str,
+        pos: int,
+        skipped_delta: str,
+        spellings: set[str],
+        in_string: bool,
+        escaped: bool,
+    ) -> bool:
+        """Whether *skipped_delta* is the display of ``decoded_text[pos:]``.
+
+        Display characters must appear in order; between them,
+        framing pieces (see :meth:`_framing_gap_ends`) may
+        interrupt -- a marker between a comma and the rest of
+        the object must not make the comma unfindable. A gap
+        inside a JSON string is data, not framing, so it never
+        aligns: that is what keeps a special token's `` 1``
+        inside a string value from being realigned away when
+        the skipped decode, which drops it, is located at the
+        closing quote instead. Trailing text past the display
+        must likewise be framing alone.
+        """
+        # String state after each display character; gaps do
+        # not change it, as the filter strips them whole
+        # without scanning inside.
+        states = [(in_string, escaped)]
+        for char in skipped_delta:
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    in_string = False
+            elif char == '"':
+                in_string = True
+            states.append((in_string, escaped))
+        stack = [(pos, 0)]
+        visited: set[tuple[int, int]] = set()
+        attempts = 0
+        while stack:
+            pos, index = stack.pop()
+            while (
+                index < len(skipped_delta)
+                and pos < len(decoded_text)
+                and decoded_text[pos] == skipped_delta[index]
+            ):
+                pos += 1
+                index += 1
+            if (pos, index) in visited:
+                continue
+            visited.add((pos, index))
+            if index == len(skipped_delta) and pos == len(decoded_text):
+                return True
+            if pos >= len(decoded_text) or states[index][0]:
+                continue
+            attempts += 1
+            if attempts > 64:
+                return False
+            next_char = skipped_delta[index] if index < len(skipped_delta) else ""
+            for end in self._framing_gap_ends(decoded_text, pos, spellings, next_char):
+                if end > pos:
+                    stack.append((end, index))
+        return False
+
     def _guided_delta_after_context_rewrite(
-        self, context_text: str, decoded_text: str, delta_text: str
+        self,
+        context_ids: list[int],
+        pending_ids: list[int],
+        context_text: str,
+        decoded_text: str,
+        delta_text: str,
     ) -> str:
         """Delta when decoding rewrites the framing context's tail.
 
@@ -1846,46 +2006,265 @@ class SglangStreamingPostProcessor:
         two, and the extra space lands in the next delta where a
         ``stop=" "`` can match framing whitespace.
 
-        The display evolution is the decode with specials
-        skipped -- that is what the framing filter produces
-        outside strings -- so when that decode extends its own
-        context verbatim, its delta locates the raw delta: the
-        raw text from that delta's first occurrence at or after
-        the raw common prefix, keeping any trailing framing
-        marker in the raw delta for the filter to strip. Only a
-        context actually containing a skipped special can have
-        its tail rewritten this way; an ordinary context keeps
-        the length slice, whose cleanup semantics (a deleted
-        space consuming the following punctuation) the stop
-        accounting already relies on.
+        The boundary between context and pending text in the
+        full decode is where the context, rewritten only in its
+        whitespace (cleanup deletions, sequence insertions,
+        whitespace expansion), ends and the pending display --
+        the decode with specials skipped, which is what the
+        framing filter produces outside strings -- begins,
+        allowing framing pieces to interrupt that display. The
+        furthest such boundary wins: attributing shared
+        whitespace to the context is what drops its expansion,
+        while the display alignment keeps ordinary whitespace
+        the pending ids actually generated. Realigning across
+        anything else is refused, so a marker inside a JSON
+        string, whose skipped form would locate the display at
+        the closing quote and drop the marker's data, keeps the
+        length slice. An ordinary context tail can be rewritten
+        the same way -- a space token before a comma split
+        across frames -- and in guided JSON the comma is
+        structural text that must not be eaten either; outside
+        guided mode this helper never runs, so the plain-text
+        cleanup semantics stop accounting relies on there are
+        untouched.
         """
-        if not any(
-            self._skipped_token_spelling(token_id) is not None
-            for token_id in self._decode_context_ids
-        ):
+        if not context_ids:
+            # No context, no rewrite: the length slice is the
+            # pending ids' whole contribution, and realigning
+            # it against the skipped decode would drop an
+            # ordinary space the skipped sequence strips at
+            # its own start.
             return delta_text
-        skipped_context = self.tokenizer.decode(
-            self._decode_context_ids, skip_special_tokens=True
-        )
+        skipped_context = self.tokenizer.decode(context_ids, skip_special_tokens=True)
         skipped_decoded = self.tokenizer.decode(
-            self._decode_context_ids + self._pending_decode_ids,
-            skip_special_tokens=True,
+            context_ids + pending_ids, skip_special_tokens=True
         )
-        if not skipped_decoded.startswith(skipped_context):
-            return delta_text
-        skipped_delta = skipped_decoded[len(skipped_context) :]
+        if skipped_decoded.startswith(skipped_context):
+            skipped_delta = skipped_decoded[len(skipped_context) :]
+        else:
+            # Cleanup deleted whitespace at the display
+            # context's tail; the pending display starts where
+            # the two skipped decodes diverge.
+            skipped_common = 0
+            for context_char, decoded_char in zip(skipped_context, skipped_decoded):
+                if context_char != decoded_char:
+                    break
+                skipped_common += 1
+            if skipped_context[skipped_common:].strip():
+                return delta_text
+            skipped_delta = skipped_decoded[skipped_common:]
         common = 0
         for context_char, decoded_char in zip(context_text, decoded_text):
             if context_char != decoded_char:
                 break
             common += 1
-        if not skipped_delta:
-            # The pending ids display nothing (a framing marker,
-            # say); everything past the raw common prefix is
-            # theirs, including a marker cleanup shortened.
-            return decoded_text[common:]
-        located = decoded_text.find(skipped_delta, common)
-        return decoded_text[located:] if located >= 0 else delta_text
+        # Boundaries where the context's non-whitespace skeleton
+        # is complete in the full decode, from the first to the
+        # furthest whitespace it can absorb.
+        target = [char for char in context_text[common:] if not char.isspace()]
+        first_complete: int | None = None
+        furthest: int | None = None
+        matched = 0
+        pos = common
+        while True:
+            if matched == len(target):
+                if first_complete is None:
+                    first_complete = pos
+                furthest = pos
+                if pos >= len(decoded_text) or not decoded_text[pos].isspace():
+                    break
+                pos += 1
+                continue
+            if pos >= len(decoded_text):
+                break
+            char = decoded_text[pos]
+            if char.isspace():
+                pos += 1
+                continue
+            if char != target[matched]:
+                break
+            matched += 1
+            pos += 1
+        spellings = {
+            spelling
+            for token_id in pending_ids
+            if (spelling := self._skipped_token_spelling(token_id)) is not None
+        }
+        in_string = False
+        escaped = False
+        for char in skipped_context:
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    in_string = False
+            elif char == '"':
+                in_string = True
+        if first_complete is not None and furthest is not None:
+            # The whitespace run after the context skeleton is
+            # the context's expansion followed by the pending
+            # tokens' own leading whitespace, in that order.
+            # The skipped decode cannot always tell them apart:
+            # removing the special can leave an ordinary space
+            # at the start of the skipped sequence, where the
+            # decoder strips it, so the display delta lacks a
+            # space the pending ids generated and the furthest
+            # boundary would attribute it to the context. The
+            # pending tokens' verified leading whitespace
+            # locates the boundary inside the run instead.
+            pending_leading = 0
+            for token_id in pending_ids:
+                piece = self._verified_token_piece(token_id, at_stream_start=False)
+                if piece is None:
+                    pending_leading = 0
+                    break
+                leading = len(piece) - len(piece.lstrip())
+                pending_leading += leading
+                if leading < len(piece):
+                    break
+            if pending_leading and pending_leading <= furthest - first_complete:
+                preferred = furthest - pending_leading
+                if self._skipped_delta_aligns(
+                    decoded_text,
+                    preferred,
+                    skipped_delta,
+                    spellings,
+                    in_string,
+                    escaped,
+                ):
+                    return decoded_text[preferred:]
+            candidates = {furthest, first_complete}
+            leading_ws = len(skipped_delta) - len(skipped_delta.lstrip())
+            candidates.add(furthest - leading_ws)
+            if skipped_delta:
+                located = decoded_text.rfind(
+                    skipped_delta, common, furthest + len(skipped_delta)
+                )
+                if located >= 0:
+                    candidates.add(located)
+            ordered = sorted(candidates, reverse=True)
+            if in_string:
+                # Whitespace past the context skeleton inside a
+                # string is pending data, not context expansion:
+                # locating the skipped display at the closing
+                # quote would drop a special token's spaces or
+                # piece from the value. Only the first complete
+                # boundary (and the preferred attribution above)
+                # may realign there, as when cleanup deletes a
+                # space before a comma inside the string.
+                ordered = [first_complete]
+            elif not skipped_delta and decoded_text[furthest:].strip():
+                # Nothing displays, and what follows the furthest
+                # boundary is a marker piece, not whitespace the
+                # context expanded into: attributing its leading
+                # space to the context would drop data when the
+                # marker sits inside a string the context ids
+                # alone no longer show. Keep the whole piece for
+                # the filter, which knows the string state.
+                ordered = [first_complete]
+            for candidate in ordered:
+                if not first_complete <= candidate <= furthest:
+                    continue
+                if self._skipped_delta_aligns(
+                    decoded_text,
+                    candidate,
+                    skipped_delta,
+                    spellings,
+                    in_string,
+                    escaped,
+                ):
+                    return decoded_text[candidate:]
+        if in_string or first_complete is not None:
+            # Candidates existed but none aligned: the slice is
+            # the pending contribution, and locating the
+            # display later would drop data the alignment
+            # refused to skip (a marker inside a string whose
+            # opening quote is in an earlier batch, say).
+            return delta_text
+        # A decoder that transforms a context character itself
+        # (a SentencePiece ``▁`` becoming a space) defeats the
+        # skeleton check; the display may still be located past
+        # text that is framing alone.
+        context_spellings = {
+            spelling
+            for token_id in context_ids
+            if (spelling := self._skipped_token_spelling(token_id)) is not None
+        }
+        if skipped_delta:
+            located = decoded_text.find(skipped_delta, common)
+            if 0 <= located - common <= 2048 and self._gap_only(
+                decoded_text, common, located, context_spellings | spellings
+            ):
+                return decoded_text[located:]
+        else:
+            for candidate in range(common + 1, min(len(decoded_text), common + 2048)):
+                if self._gap_only(
+                    decoded_text, common, candidate, context_spellings
+                ) and self._gap_only(
+                    decoded_text, candidate, len(decoded_text), spellings
+                ):
+                    return decoded_text[candidate:]
+        return delta_text
+
+    def _gap_only(self, text: str, start: int, end: int, spellings: set[str]) -> bool:
+        """Whether ``text[start:end]`` is framing pieces alone."""
+        stack = [start]
+        visited: set[int] = set()
+        while stack:
+            pos = stack.pop()
+            if pos == end:
+                return True
+            if pos in visited or pos > end:
+                continue
+            visited.add(pos)
+            for gap_end in self._framing_gap_ends(text, pos, spellings):
+                if start < gap_end <= end:
+                    stack.append(gap_end)
+        return False
+
+    def _count_generated_delta(
+        self,
+        context_ids: list[int],
+        token_ids: list[int],
+        context_text: str,
+        decoded_text: str,
+    ) -> str:
+        """Prefix delta for stop accounting, stream-start strip aside.
+
+        A lone ordinary space decodes to nothing under a
+        decoder that strips a leading space from a singleton,
+        yet in the full sequence it contributes the space a
+        stop matched; counting prefixes by their isolated
+        decode then credits the next token with completing the
+        stop and keeps the token after it in completion usage.
+        The first token's verified stream-start piece (see
+        :meth:`_verified_token_piece`) restores what the
+        singleton decode hid, and only that: a contextual
+        marker whose stream-start piece has no leading space
+        is not credited with one.
+        """
+        delta_text = self._adjusted_generated_delta(
+            context_ids, token_ids, context_text, decoded_text
+        )
+        if context_ids or not token_ids:
+            return delta_text
+        piece = self._verified_token_piece(token_ids[0], at_stream_start=True)
+        if not piece or delta_text.startswith(piece):
+            return delta_text
+        if not delta_text:
+            return piece if piece.isspace() else delta_text
+        for cut in range(1, len(piece)):
+            # Exact suffix only: a longer delta already carries
+            # the first token's contribution as the sequence
+            # decode transformed it (cleanup turning its two
+            # spaces into one before a period, say), and
+            # crediting the hidden space again would move the
+            # whole prefix off the boundary text.
+            if piece[:cut].isspace() and delta_text == piece[cut:]:
+                return piece[:cut] + delta_text
+        return delta_text
 
     def _count_tokens_through(
         self, context_ids: list[int], token_ids: list[int], text: str
@@ -1905,7 +2284,9 @@ class SglangStreamingPostProcessor:
         def generated(count: int) -> str:
             if count not in cache:
                 decoded = self._decode_ids(context_ids + token_ids[:count])
-                cache[count] = decoded[len(context_text) :]
+                cache[count] = self._count_generated_delta(
+                    context_ids, token_ids[:count], context_text, decoded
+                )
             return cache[count]
 
         found = self._first_covering_prefix(
@@ -2144,6 +2525,60 @@ class SglangStreamingPostProcessor:
                 prefix = None
             self._contextual_prefixes[key] = prefix
             return prefix
+
+    def _verified_token_piece(
+        self, token_id: int, *, at_stream_start: bool
+    ) -> str | None:
+        """The piece *token_id* verifiably contributes, by copy decoding.
+
+        A standalone spelling can hide part of the contribution:
+        a double-space token spells one space alone, a ``▁foo``
+        token spells ``foo``, and a decoder that inserts the
+        contextual space only in a sequence decode spells ``1``
+        for a piece that contributes `` 1`` even at stream
+        start. Decoding two and three copies separates the
+        readings: the third copy's length is the after-text
+        piece, the remainder of the doubled decode is the
+        stream-start piece, and the second copy must match the
+        third or the copies interact some other way and nothing
+        is proven. Probed once per tokenizer and id, like the
+        spelling classification.
+        """
+        key = (token_id, "verified-piece")
+        with self._skipped_token_spellings_lock:
+            cached = self._contextual_prefixes.get(key)
+            if cached is None:
+                try:
+                    doubled = self.tokenizer.decode(
+                        [token_id, token_id], skip_special_tokens=False
+                    )
+                    tripled = self.tokenizer.decode(
+                        [token_id, token_id, token_id],
+                        skip_special_tokens=False,
+                    )
+                except Exception:
+                    doubled = tripled = None
+                pieces: tuple[str | None, str | None] = (None, None)
+                if doubled is not None and tripled is not None:
+                    after_len = len(tripled) - len(doubled)
+                    stream_len = len(doubled) - after_len
+                    if after_len >= 0 and stream_len >= 0:
+                        stream_piece = doubled[:stream_len]
+                        after_piece = tripled[len(doubled) :]
+                        if doubled[stream_len:] == after_piece:
+                            pieces = (stream_piece, after_piece)
+                cached = pieces
+                self._contextual_prefixes[key] = cached
+            return cached[0] if at_stream_start else cached[1]
+
+    def _verified_whitespace_len(
+        self, token_id: int, *, at_stream_start: bool
+    ) -> int | None:
+        """Length of *token_id*'s verified whitespace contribution."""
+        piece = self._verified_token_piece(token_id, at_stream_start=at_stream_start)
+        if piece is None or piece.strip():
+            return None
+        return len(piece)
 
     def _prefix_delta(
         self,
@@ -5171,18 +5606,24 @@ class SglangStreamingPostProcessor:
                     # completing token the way bisecting did.
                     #
                     # "Covers" is judged on the generated suffix:
-                    # the incremental decode after the context.
-                    # Punctuation cleanup can rewrite the context
-                    # tail -- a previous batch ending "hi  " plus
-                    # two period IDs decodes to "hi ." then
-                    # "hi ..", so only the second period
-                    # contributes "." to the output and a stop on
-                    # "." completes there, even though the first
-                    # prefix already ends with ".". Only a
-                    # boundary that includes text released from
-                    # the framing hold is in source coordinates,
-                    # where ending with the boundary text is the
-                    # right test.
+                    # the incremental decode after the context,
+                    # realigned exactly as the streamed delta was
+                    # (see _count_generated_delta). Slicing by
+                    # the old context length here consumed a
+                    # comma cleanup had shifted into the context
+                    # region a second time, so the token after
+                    # the stop was counted as completing it.
+                    # Punctuation cleanup can also rewrite an
+                    # ordinary context tail -- a previous batch
+                    # ending "hi  " plus two period IDs decodes
+                    # to "hi ." then "hi ..", so only the second
+                    # period contributes "." to the output and a
+                    # stop on "." completes there, even though
+                    # the first prefix already ends with ".".
+                    # Only a boundary that includes text released
+                    # from the framing hold is in source
+                    # coordinates, where ending with the boundary
+                    # text is the right test.
                     context_text = self._decode_ids(boundary_context_ids)
                     held_boundary = bool(range_prefix)
 
@@ -5193,10 +5634,14 @@ class SglangStreamingPostProcessor:
                             decoded = self._decode_ids(
                                 boundary_context_ids + boundary_ids[:count]
                             )
+                            delta = self._count_generated_delta(
+                                boundary_context_ids,
+                                boundary_ids[:count],
+                                context_text,
+                                decoded,
+                            )
                             generated_cache[count] = (
-                                decoded
-                                if held_boundary
-                                else decoded[len(context_text) :]
+                                context_text + delta if held_boundary else delta
                             )
                         return generated_cache[count]
 
@@ -5633,6 +6078,23 @@ class SglangStreamingPostProcessor:
             range_counts[token_range] = range_counts.get(token_range, 0) + 1
         offsets: set[tuple[int, int, str]] = set()
         unresolved: list[tuple[int, str]] = []
+        # Verified contributions of the leading whitespace
+        # tokens, prefix-summed once: an exact marker range
+        # after them may need extending over its contextual
+        # whitespace (below), and rescanning the run per
+        # marker would be quadratic in a long whitespace run.
+        leading_ws_prefix = [0]
+        if not context_ids:
+            for prior_index, prior_id in enumerate(token_ids):
+                prior_spelling, _ = self._token_spelling(prior_id)
+                if prior_spelling.strip():
+                    break
+                length = self._verified_whitespace_len(
+                    prior_id, at_stream_start=prior_index == 0
+                )
+                if length is None:
+                    break
+                leading_ws_prefix.append(leading_ws_prefix[-1] + length)
         for index, (token_id, (start, end)) in enumerate(zip(token_ids, ranges)):
             spelling = self._skipped_token_spelling(token_id)
             if spelling not in spellings:
@@ -5651,6 +6113,30 @@ class SglangStreamingPostProcessor:
                 and range_counts[(start, end)] == 1
                 and self._range_is_framing_marker(text, start, end, spelling)
             ):
+                # The exact range can start after the marker's
+                # contextual whitespace when a preceding
+                # whitespace token's contribution was deleted
+                # by the decoder (an ordinary space at stream
+                # start under a leading-strip decoder): the
+                # range then assigns the marker's space to that
+                # token and it leaks, where a stop can match
+                # it. The preceding whitespace tokens' verified
+                # contributions say where the marker piece
+                # actually begins.
+                if (
+                    start
+                    and index < len(leading_ws_prefix)
+                    and text[start - 1].isspace()
+                ):
+                    expected = leading_ws_prefix[index]
+                    piece = self._verified_token_piece(token_id, at_stream_start=False)
+                    if (
+                        expected < start
+                        and piece is not None
+                        and piece.startswith(text[expected:start])
+                        and not text[expected:start].strip()
+                    ):
+                        start = expected
                 offsets.add((pending_len + start, pending_len + end, spelling))
             else:
                 unresolved.append((index, spelling))
@@ -5662,6 +6148,54 @@ class SglangStreamingPostProcessor:
         last = 0
         failures = 0
         full_decodes = 0
+        # Partitions of a leading whitespace run among the
+        # whitespace tokens that generated it, computed once
+        # per run: prefix decodes distort exactly these spans
+        # (a singleton ordinary space decodes to nothing, a
+        # double-space special to one space), so neither the
+        # delta before a whitespace marker nor its appended
+        # piece says where its contribution sits in the run.
+        # The verified contribution of each token in the run
+        # does, when they sum to the run itself; an ordinary
+        # space in the run then keeps its own character for
+        # stop matching instead of being assigned to the
+        # special beside it.
+        run_spans: dict[int, tuple[int, int]] = {}
+        run_failures: set[tuple[int, int]] = set()
+
+        def whitespace_run_span(
+            index: int, start_index: int, start_cursor: int
+        ) -> tuple[int, int] | None:
+            if index in run_spans:
+                return run_spans[index]
+            if (start_index, start_cursor) in run_failures:
+                return None
+            if start_cursor >= len(text) or not text[start_cursor].isspace():
+                return None
+            run_end = start_cursor
+            while run_end < len(text) and text[run_end].isspace():
+                run_end += 1
+            spans: dict[int, tuple[int, int]] = {}
+            pos = start_cursor
+            for token_index in range(start_index, len(token_ids)):
+                token_spelling, _ = self._token_spelling(token_ids[token_index])
+                if token_spelling.strip():
+                    break
+                length = self._verified_whitespace_len(
+                    token_ids[token_index],
+                    at_stream_start=token_index == 0 and not context_ids,
+                )
+                if length is None or pos + length > run_end:
+                    spans = {}
+                    break
+                spans[token_index] = (pos, pos + length)
+                pos += length
+            if pos != run_end or index not in spans:
+                run_failures.add((start_index, start_cursor))
+                return None
+            run_spans.update(spans)
+            return spans[index]
+
         for index, spelling in unresolved:
             if failures > 4:
                 break
@@ -5688,6 +6222,19 @@ class SglangStreamingPostProcessor:
                 else False
             )
             if (
+                not spelling.strip()
+                and (delta is None or not delta.strip())
+                and (appended is None or not appended.strip())
+            ):
+                span = whitespace_run_span(index, last, cursor)
+                if span is not None:
+                    offsets.add(
+                        (pending_len + span[0], pending_len + span[1], spelling)
+                    )
+                    cursor = span[1]
+                    last = index + 1
+                    continue
+            if (
                 index == 0
                 and not context_ids
                 and cursor == 0
@@ -5700,13 +6247,24 @@ class SglangStreamingPostProcessor:
                 # before the standalone spelling at stream start,
                 # where no earlier token could have produced it.
                 # The inserted whitespace merges with any the
-                # spelling itself starts with, so the whole
-                # leading run goes with the marker.
+                # spelling itself starts with, so the leading
+                # run before the spelling goes with the marker.
+                # A whitespace-only spelling has no such anchor:
+                # the run may continue with an ordinary space
+                # the stop matcher must still see, so removal
+                # is bounded to the special's verified
+                # contribution.
                 leading = 0
                 while leading < min(len(text), 1024) and text[leading].isspace():
                     leading += 1
                 rest = appended.lstrip()
-                if leading and text.startswith(rest, leading):
+                if not rest:
+                    verified = self._verified_whitespace_len(
+                        token_ids[index], at_stream_start=True
+                    )
+                    if verified is not None:
+                        leading = min(leading, verified)
+                if text.startswith(rest, leading) and (leading or rest):
                     offsets.add(
                         (pending_len, pending_len + leading + len(rest), spelling)
                     )
@@ -5718,6 +6276,24 @@ class SglangStreamingPostProcessor:
                 if delta is not None and appended is not None and located
                 else None
             )
+            if appended and appended.isspace() and delta is not None:
+                # The appended piece can over- or under-count a
+                # whitespace contribution the context decode
+                # distorted; the verified length bounds the
+                # span so a neighbouring ordinary space is not
+                # stripped with the marker.
+                verified = self._verified_whitespace_len(
+                    token_ids[index],
+                    at_stream_start=index == 0 and not context_ids,
+                )
+                if verified is not None:
+                    start = cursor + len(delta)
+                    segment = text[start : start + verified]
+                    match_len = (
+                        verified
+                        if len(segment) == verified and not segment.strip()
+                        else None
+                    )
             if (
                 delta is not None
                 and match_len is not None
@@ -5726,6 +6302,56 @@ class SglangStreamingPostProcessor:
                 strip_start = pending_len + cursor + len(delta)
                 offsets.add((strip_start, strip_start + match_len, spelling))
                 cursor += len(delta) + match_len
+                last = index + 1
+                continue
+            # The prefix decode can distort the delta before the
+            # marker (a context expansion the slice includes, a
+            # singleton strip it hides) while the partition
+            # cursor and the preceding tokens' spellings still
+            # locate the marker piece in the text. Its verified
+            # piece matching there proves the span; without it
+            # a second sequence-inserted marker, or whitespace
+            # markers after a split first frame, leak.
+            partition_positions: list[int] = []
+            if delta is not None and text.startswith(delta, cursor):
+                partition_positions.append(cursor + len(delta))
+            prior_spellings = "".join(
+                self._verified_token_piece(
+                    token_ids[prior],
+                    at_stream_start=prior == 0 and not context_ids,
+                )
+                or self._token_spelling(token_ids[prior])[0]
+                for prior in range(last, index)
+            )
+            if text.startswith(prior_spellings, cursor):
+                partition_positions.append(cursor + len(prior_spellings))
+            if index == last:
+                partition_positions.append(cursor)
+            verified_piece = self._verified_token_piece(
+                token_ids[index],
+                at_stream_start=index == 0 and not context_ids,
+            )
+            partition_span: tuple[int, int] | None = None
+            for position in dict.fromkeys(partition_positions):
+                for piece in (verified_piece, appended):
+                    if (
+                        piece
+                        and self._piece_is_framing_marker(piece, spelling)
+                        and text.startswith(piece, position)
+                    ):
+                        partition_span = (position, position + len(piece))
+                        break
+                if partition_span is not None:
+                    break
+            if partition_span is not None:
+                offsets.add(
+                    (
+                        pending_len + partition_span[0],
+                        pending_len + partition_span[1],
+                        spelling,
+                    )
+                )
+                cursor = partition_span[1]
                 last = index + 1
                 continue
             # The bounded context distorted the slice (cleanup or a
@@ -5764,6 +6390,18 @@ class SglangStreamingPostProcessor:
                 if before is not None and appended is not None and located
                 else None
             )
+            if appended and appended.isspace() and before is not None:
+                verified = self._verified_whitespace_len(
+                    token_ids[index],
+                    at_stream_start=index == 0 and not context_ids,
+                )
+                if verified is not None:
+                    segment = text[len(before) : len(before) + verified]
+                    match_len = (
+                        verified
+                        if len(segment) == verified and not segment.strip()
+                        else None
+                    )
             if before is not None and match_len is not None and text.startswith(before):
                 offsets.add(
                     (
