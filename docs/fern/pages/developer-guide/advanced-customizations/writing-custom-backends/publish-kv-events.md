@@ -185,25 +185,37 @@ For `AllBlocksCleared`:
 
 ### `KvEventPublisher`
 
+Common constructor parameters:
+
 ```python
 KvEventPublisher(
     endpoint: Endpoint,
-    kv_block_size: int,
+    worker_id: int | None = None,
+    kv_block_size: int = 0,            # Required: 0 raises an error
     dp_rank: int = 0,
     enable_local_indexer: bool = False,
     zmq_endpoint: str | None = None,   # Set for relay mode
     zmq_topic: str | None = None,      # Defaults to "" when zmq_endpoint is set
+    batching_timeout_ms: int | None = None,
+    ...                                # Engine-specific options, described below
 )
 ```
+
+Prefer keyword arguments after `endpoint` to avoid passing the block size as `worker_id`.
 
 | Parameter | Description |
 |-----------|-------------|
 | `endpoint` | The Dynamo endpoint this worker serves; events are published for its component |
+| `worker_id` | Worker ID to publish under (defaults to the endpoint's connection ID) |
 | `kv_block_size` | Number of tokens per block (must be > 0, must match your engine) |
 | `dp_rank` | Data parallel rank (defaults to 0) |
 | `enable_local_indexer` | Enable a worker-local KV indexer for direct overlap queries |
 | `zmq_endpoint` | ZMQ endpoint to subscribe to for relay mode (e.g. `"tcp://127.0.0.1:5557"`) |
 | `zmq_topic` | ZMQ topic filter (defaults to `""` = all topics) |
+| `batching_timeout_ms` | Maximum time in milliseconds to retain compatible events across input lists, capped at 15,000. `None` or `0` flushes at each list boundary; events within a list can still be coalesced. |
+
+The remaining options cover multimodal tokens, recurrent state, lookahead hashing, and a separate
+KV-state endpoint. The [type stub](https://github.com/ai-dynamo/dynamo/blob/main/lib/bindings/python/src/dynamo/_core.pyi) describes each one.
 
 #### `publish_stored()`
 
@@ -215,10 +227,15 @@ publish_stored(
     parent_hash: int | None = None,
     block_mm_infos: list[dict | None] | None = None,
     lora_name: str | None = None,
+    is_eagle: bool | None = None,
+    cache_salt: str | None = None,
+    lookahead_tokens: int | None = None,
 )
 ```
 
-Publish a block-stored event. Event IDs are managed internally. When `lora_name` is provided, the adapter name is mixed into block hash computation so blocks cached under different adapters produce distinct hashes.
+Publish a block-stored event. Event IDs are managed internally. Dynamo incorporates `lora_name` and `cache_salt` into its token hashes to distinguish requests using different adapters or cache namespaces.
+
+If your engine's block hashes also cover tokens after each block, set `lookahead_tokens` to that number and include the extra tokens at the end of `token_ids`. `is_eagle=True` is the legacy equivalent of `lookahead_tokens=1`. An explicit `lookahead_tokens` takes precedence.
 
 #### `publish_removed()`
 
@@ -227,6 +244,29 @@ publish_removed(block_hashes: list[int])
 ```
 
 Publish a block-removed event. Event IDs are managed internally.
+
+#### `publish_batch()`
+
+```python
+publish_batch(events: Sequence[KvStoredEventInput | KvRemovedEventInput])
+```
+
+Publish an ordered list of events as one processor input. Each event dictionary has a `type` of `"stored"` or `"removed"`, plus the parameters of `publish_stored()` or `publish_removed()`:
+
+```python
+kv_publisher.publish_batch([
+    {"type": "removed", "block_hashes": evicted_hashes},
+    {
+        "type": "stored",
+        "token_ids": token_ids,
+        "num_block_tokens": [block_size] * len(block_hashes),
+        "block_hashes": block_hashes,
+        "parent_hash": parent_hash,
+    },
+])
+```
+
+The complete list is deserialized before enqueueing. If an event dictionary lacks a required field or contains an unknown field, the call raises `ValueError` and no events from that list are enqueued.
 
 #### `shutdown()`
 
