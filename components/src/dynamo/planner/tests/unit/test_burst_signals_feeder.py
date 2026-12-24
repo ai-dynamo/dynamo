@@ -96,13 +96,19 @@ def test_one_query_selects_every_series_of_the_namespace():
     feeder.refresh(T0, MODEL)
     assert len(prom.queries) == 1
     query, start, end, step = prom.queries[0]
-    assert step == "5s"
+    assert float(step) == STEP
     assert 'dynamo_namespace="ns"' in query
     for name in burst_signals.SERIES:
         assert name.removeprefix("dynamo_frontend_") in query
     # Backfill, and the newest grid point read is one scrape old.
     assert end == T0 - STEP
     assert start == T0 - STEP - 60.0
+
+
+def test_fractional_scrape_interval_uses_numeric_seconds():
+    prom = FakePrometheus()
+    _feeder(prom, scrape_interval_seconds=2.5).refresh(T0, MODEL)
+    assert prom.queries[0][3] == "2.5"
 
 
 def test_counters_become_rates_from_the_first_tick():
