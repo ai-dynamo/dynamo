@@ -1,7 +1,16 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 import pandas as pd
 import pytest
 
 from dynamo.profiler.aic.pareto_analysis import get_best_configs_for_target_load
+
+pytestmark = [
+    pytest.mark.gpu_0,
+    pytest.mark.pre_merge,
+    pytest.mark.unit,
+]
 
 
 def test_get_best_configs_for_target_load_excludes_oversized_layouts():
