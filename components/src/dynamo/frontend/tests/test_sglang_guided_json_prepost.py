@@ -3014,3 +3014,222 @@ class TestGuidedJsonEighthReviewRegressions:
         assert choice["delta"].get("content") == (
             '{"v":"' + " ." * 20 + "1" * run_length + '"}'
         )
+
+
+class TestGuidedJsonNinthReviewRegressions:
+    """Cleanup-rewritten context, empty specials, whitespace markers."""
+
+    def test_cleanup_rewrite_of_marker_context_keeps_comma(self):
+        # One frame holds "[1" plus a skipped id spelled "1 ";
+        # the next holds ",2]". Cleanup deletes the marker's
+        # trailing space before the comma, inside what the
+        # incremental decode treats as its context, so slicing
+        # the new decode by the old context length ate the comma
+        # and the client received "[12]". The same marker in a
+        # single batch leaked, because cleanup had already
+        # deleted its trailing space from the batch text and
+        # neither the range nor the prefix proof matched the
+        # spelling verbatim. Distinctive whitespace-edged
+        # spellings ("<|end|> ") leaked the same way.
+        for spelling in ("1 ", "1  ", "<|end|> ", " ]] "):
+
+            class _CleanupMarkerTokenizer:
+                _pieces = {
+                    1: "[1",
+                    2: spelling,  # special token
+                    3: ",2]",
+                    4: "[1" + spelling.strip() + ",2]",  # ordinary
+                }
+                _special_ids = {2}
+                all_special_tokens = [spelling]
+                all_special_ids = [2]
+
+                def decode(self, token_ids, skip_special_tokens=True):
+                    text = "".join(
+                        self._pieces[token_id]
+                        for token_id in token_ids
+                        if not skip_special_tokens or token_id not in self._special_ids
+                    )
+                    for punct in ".,!?;:":
+                        text = text.replace(" " + punct, punct)
+                    return text
+
+            def run(batches, scored=False, **kwargs):
+                post = SglangStreamingPostProcessor(
+                    tokenizer=_CleanupMarkerTokenizer(),
+                    tool_call_parser=None,
+                    reasoning_parser=_reasoning_parser(),
+                    guided_json_is_content=True,
+                    **kwargs,
+                )
+                parts = []
+                tokens = []
+                for index, batch in enumerate(batches):
+                    payload = {
+                        "token_ids": batch,
+                        "finish_reason": (
+                            "stop" if index == len(batches) - 1 else None
+                        ),
+                    }
+                    if scored:
+                        payload["log_probs"] = [-0.1] * len(batch)
+                    choice = post.process_output(payload)
+                    for item in choice if isinstance(choice, list) else [choice]:
+                        if item:
+                            parts.append(item["delta"].get("content") or "")
+                            logprobs = item.get("logprobs") or {}
+                            tokens.extend(
+                                entry["token"]
+                                for entry in logprobs.get("content") or []
+                            )
+                return "".join(parts), tokens
+
+            for batches in ([[1, 2, 3]], [[1, 2], [3]], [[1], [2, 3]], [[1], [2], [3]]):
+                assert run(batches)[0] == "[1,2]", (spelling, batches)
+            # The comma the cleanup used to eat is stop-matchable,
+            # and scores follow the retained text.
+            content, tokens = run([[1, 2], [3]], scored=True, stop_strings={","})
+            assert content == "[1", spelling
+            assert tokens == ["[1", spelling], spelling
+            # An ordinary occurrence of the trimmed spelling,
+            # with no special token in the segment, is content.
+            assert run([[4]])[0] == "[1" + spelling.strip() + ",2]", spelling
+            for stream in (True, False):
+                assert (
+                    run([[1, 2], [3]], native_glm_stream=stream)[0] == "[1,2]"
+                ), spelling
+
+    def test_empty_special_does_not_steal_ordinary_space(self):
+        # After an ordinary prompt suffix, a declared special
+        # contributing no text precedes an ordinary token
+        # contributing " {}" (spelling "{}" standalone). The
+        # cluster fallback assigned the space to the empty
+        # special's range and the filter stripped it as framing,
+        # so stop=" " never matched and the client received the
+        # object the stop should have preceded. A whitespace-only
+        # spelling proves its span by prefix decoding, which
+        # shows the space arriving with the ordinary token; a
+        # genuine raw-space special still strips (see the eighth
+        # round's empty-spelling cases).
+        class _EmptySpecialTokenizer:
+            _pieces = {1: "", 2: " {}", 3: "x", 4: "  {}", 5: '{"v":"', 6: '"}'}
+            _special_ids = {1}
+            all_special_tokens = []
+            all_special_ids = [1]
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                text = "".join(
+                    self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+                return text[1:] if text.startswith(" ") else text
+
+        def run(batches, scored=False, **kwargs):
+            post = SglangStreamingPostProcessor(
+                tokenizer=_EmptySpecialTokenizer(),
+                tool_call_parser=None,
+                reasoning_parser=_reasoning_parser(),
+                guided_json_is_content=True,
+                **kwargs,
+            )
+            parts = []
+            tokens = []
+            for index, batch in enumerate(batches):
+                payload = {
+                    "token_ids": batch,
+                    "finish_reason": "stop" if index == len(batches) - 1 else None,
+                }
+                if scored:
+                    payload["log_probs"] = [-0.1] * len(batch)
+                choice = post.process_output(payload)
+                if choice:
+                    parts.append(choice["delta"].get("content") or "")
+                    logprobs = choice.get("logprobs") or {}
+                    tokens.extend(
+                        entry["token"] for entry in logprobs.get("content") or []
+                    )
+            return "".join(parts), tokens
+
+        for batches in ([[1, 2]], [[1], [2]], [[1, 1, 2]]):
+            content, tokens = run(
+                batches, scored=True, prompt_token_ids=[3], stop_strings={" "}
+            )
+            assert content == "", batches
+            assert tokens == [], batches
+            assert run(batches, prompt_token_ids=[3])[0] == " {}", batches
+        # Two ordinary spaces: neither is the special's.
+        assert run([[1, 4]], prompt_token_ids=[3], stop_strings={"  "})[0] == ""
+        assert run([[1, 4]], prompt_token_ids=[3])[0] == "  {}"
+        # Inside a string the ordinary space is data and stops.
+        assert run([[5, 1, 2, 6]], stop_strings={" "})[0] == '{"v":"'
+
+    def test_whitespace_only_marker_at_stream_start_strips_whole(self):
+        # A whitespace-only marker contributing two spaces in a
+        # batch but one in a singleton decode, at stream start:
+        # its exact range covered one space, so one framing
+        # space leaked and stop=" " cut the complete object to
+        # an empty completion. Split across frames the extra
+        # space landed in the next frame's delta instead. The
+        # span is proven by prefix decoding (and, split, by the
+        # display evolution of the context), so the whole
+        # contribution strips; an ordinary space still stops.
+        for raw, spelling, stop in (
+            ("  ", " ", " "),
+            ("   ", "  ", " "),
+            ("\t\t", "\t", "\t"),
+        ):
+
+            class _WhitespaceMarkerTokenizer:
+                _pieces = {1: "{}", 2: raw, 3: " ", 4: "x", 5: '{"v":"', 6: '"}'}
+                _special_ids = {2}
+                all_special_tokens = [spelling]
+                all_special_ids = [2]
+
+                def decode(self, token_ids, skip_special_tokens=True):
+                    text = "".join(
+                        self._pieces[token_id]
+                        for token_id in token_ids
+                        if not skip_special_tokens or token_id not in self._special_ids
+                    )
+                    if len(token_ids) == 1 and text[:1].isspace():
+                        return text[1:]
+                    return text
+
+            def run(batches, scored=False, **kwargs):
+                post = SglangStreamingPostProcessor(
+                    tokenizer=_WhitespaceMarkerTokenizer(),
+                    tool_call_parser=None,
+                    reasoning_parser=_reasoning_parser(),
+                    guided_json_is_content=True,
+                    **kwargs,
+                )
+                parts = []
+                tokens = []
+                for index, batch in enumerate(batches):
+                    payload = {
+                        "token_ids": batch,
+                        "finish_reason": (
+                            "stop" if index == len(batches) - 1 else None
+                        ),
+                    }
+                    if scored:
+                        payload["log_probs"] = [-0.1] * len(batch)
+                    choice = post.process_output(payload)
+                    if choice:
+                        parts.append(choice["delta"].get("content") or "")
+                        logprobs = choice.get("logprobs") or {}
+                        tokens.extend(
+                            entry["token"] for entry in logprobs.get("content") or []
+                        )
+                return "".join(parts), tokens
+
+            for batches in ([[2, 1]], [[2], [1]], [[2, 2, 1]], [[1, 2]]):
+                content, tokens = run(batches, scored=True, stop_strings={stop})
+                assert content == "{}", (raw, batches)
+                if batches == [[2, 1]]:
+                    assert tokens == [spelling, "{}"], (raw, tokens)
+            assert run([[2, 1]], prompt_token_ids=[4], stop_strings={stop})[0] == "{}"
+            # Ordinary whitespace and in-string data still stop.
+            assert run([[3, 1]], stop_strings={" "})[0] == "", raw
+            assert run([[5, 2, 6]], stop_strings={stop})[0] == '{"v":"', raw

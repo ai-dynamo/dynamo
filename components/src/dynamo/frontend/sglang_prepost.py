@@ -1813,6 +1813,13 @@ class SglangStreamingPostProcessor:
             self._decode_context_ids + self._pending_decode_ids
         )
         delta_text = decoded_text[len(context_text) :]
+        if self._strip_guided_framing_markers and (
+            not decoded_text.startswith(context_text)
+            or (delta_text and delta_text[0].isspace())
+        ):
+            delta_text = self._guided_delta_after_context_rewrite(
+                context_text, decoded_text, delta_text
+            )
 
         if not flush and (not delta_text or delta_text.endswith("\ufffd")):
             return ""
@@ -1821,6 +1828,64 @@ class SglangStreamingPostProcessor:
         self._pending_decode_ids = []
         self._pending_decode_positions = []
         return delta_text
+
+    def _guided_delta_after_context_rewrite(
+        self, context_text: str, decoded_text: str, delta_text: str
+    ) -> str:
+        """Delta when decoding rewrites the framing context's tail.
+
+        Length-slicing assumes the context text survives verbatim
+        at the start of the full decode. Punctuation cleanup
+        breaks that when the context ends with a framing marker
+        spelled ``1 ``: the next frame's comma deletes the
+        marker's trailing space inside the context region, so
+        slicing by the old context length eats the comma itself
+        and ``[1,2]`` reaches the client as ``[12]``. A
+        whitespace-only marker split across frames breaks it the
+        other way: alone it decodes to one space, in sequence to
+        two, and the extra space lands in the next delta where a
+        ``stop=" "`` can match framing whitespace.
+
+        The display evolution is the decode with specials
+        skipped -- that is what the framing filter produces
+        outside strings -- so when that decode extends its own
+        context verbatim, its delta locates the raw delta: the
+        raw text from that delta's first occurrence at or after
+        the raw common prefix, keeping any trailing framing
+        marker in the raw delta for the filter to strip. Only a
+        context actually containing a skipped special can have
+        its tail rewritten this way; an ordinary context keeps
+        the length slice, whose cleanup semantics (a deleted
+        space consuming the following punctuation) the stop
+        accounting already relies on.
+        """
+        if not any(
+            self._skipped_token_spelling(token_id) is not None
+            for token_id in self._decode_context_ids
+        ):
+            return delta_text
+        skipped_context = self.tokenizer.decode(
+            self._decode_context_ids, skip_special_tokens=True
+        )
+        skipped_decoded = self.tokenizer.decode(
+            self._decode_context_ids + self._pending_decode_ids,
+            skip_special_tokens=True,
+        )
+        if not skipped_decoded.startswith(skipped_context):
+            return delta_text
+        skipped_delta = skipped_decoded[len(skipped_context) :]
+        common = 0
+        for context_char, decoded_char in zip(context_text, decoded_text):
+            if context_char != decoded_char:
+                break
+            common += 1
+        if not skipped_delta:
+            # The pending ids display nothing (a framing marker,
+            # say); everything past the raw common prefix is
+            # theirs, including a marker cleanup shortened.
+            return decoded_text[common:]
+        located = decoded_text.find(skipped_delta, common)
+        return decoded_text[located:] if located >= 0 else delta_text
 
     def _count_tokens_through(
         self, context_ids: list[int], token_ids: list[int], text: str
@@ -5405,7 +5470,17 @@ class SglangStreamingPostProcessor:
         match at the opening quote stripped that value before the
         scanner ever entered the string.
         """
-        return cls._is_ordinary_spelling(spelling) or '"' in spelling
+        return (
+            cls._is_ordinary_spelling(spelling)
+            or '"' in spelling
+            # A whitespace edge can be deleted by punctuation
+            # cleanup in the actual text (``<|end|> `` before a
+            # comma decodes without its space), so spelling
+            # matching misses the marker and leaks it; the
+            # generating offset proves it instead. An ordinary
+            # occurrence of the trimmed spelling is then safe too.
+            or (bool(spelling.strip()) and spelling != spelling.strip())
+        )
 
     @staticmethod
     def _piece_is_framing_marker(piece: str, spelling: str) -> bool:
@@ -5456,7 +5531,25 @@ class SglangStreamingPostProcessor:
         proven framing either, which also bounds the scan.
         """
         extra = end - start - len(spelling)
-        if extra < 0 or extra > 1024:
+        if extra < 0:
+            # Cleanup can delete a spelling's whitespace edge in
+            # the actual text: a marker spelled ``1 `` before a
+            # comma contributes just ``1`` there, and its verified
+            # range covers only that. The range is the special
+            # token's own, so the trimmed spelling inside it is
+            # framing; a whitespace-only spelling has no trimmed
+            # form and never proves a range this way.
+            trimmed = spelling.strip()
+            if not trimmed or end - start < len(trimmed):
+                return False
+            piece = text[start:end]
+            located = spelling.find(piece)
+            return (
+                located >= 0
+                and not spelling[:located].strip()
+                and not spelling[located + len(piece) :].strip()
+            )
+        if extra > 1024:
             return False
         if extra == 0:
             return text.startswith(spelling, start)
@@ -5469,6 +5562,34 @@ class SglangStreamingPostProcessor:
                 or text[located + len(spelling) : end].isspace()
             )
         )
+
+    @staticmethod
+    def _marker_piece_match_len(text: str, pos: int, appended: str) -> int | None:
+        """Length of *appended* as it appears in *text* at *pos*.
+
+        Punctuation cleanup can delete a marker piece's
+        whitespace edge in the batch text -- a piece spelled
+        ``1  `` before a comma appears as ``1 `` -- so the
+        proven piece does not match verbatim even though the
+        offset is right. Accept the piece with a bounded number
+        of edge whitespace characters deleted, longest first;
+        the deleted characters are not in the text, so the strip
+        span covers only what remains.
+        """
+        if text.startswith(appended, pos):
+            return len(appended)
+        for trim in range(1, 9):
+            if trim >= len(appended):
+                break
+            if appended[-trim:].isspace():
+                candidate = appended[:-trim]
+                if candidate.strip() and text.startswith(candidate, pos):
+                    return len(candidate)
+            if appended[:trim].isspace():
+                candidate = appended[trim:]
+                if candidate.strip() and text.startswith(candidate, pos):
+                    return len(candidate)
+        return None
 
     def _framing_marker_offsets(
         self,
@@ -5516,8 +5637,19 @@ class SglangStreamingPostProcessor:
             spelling = self._skipped_token_spelling(token_id)
             if spelling not in spellings:
                 continue
-            if range_counts[(start, end)] == 1 and self._range_is_framing_marker(
-                text, start, end, spelling
+            # A whitespace-only spelling (empty included) never
+            # proves its span from the range alone: the range can
+            # assign an ordinary token's contextual space to an
+            # empty special that contributed nothing, suppressing
+            # a stop on that space, and a marker contributing two
+            # spaces in sequence can be assigned a one-space range
+            # whose other space then triggers the stop it should
+            # not. Prefix decoding below proves how much
+            # whitespace the special itself contributed.
+            if (
+                spelling.strip()
+                and range_counts[(start, end)] == 1
+                and self._range_is_framing_marker(text, start, end, spelling)
             ):
                 offsets.add((pending_len + start, pending_len + end, spelling))
             else:
@@ -5581,16 +5713,19 @@ class SglangStreamingPostProcessor:
                     cursor = leading + len(rest)
                     last = index + 1
                     continue
+            match_len = (
+                self._marker_piece_match_len(text, cursor + len(delta), appended)
+                if delta is not None and appended is not None and located
+                else None
+            )
             if (
                 delta is not None
-                and appended is not None
-                and located
+                and match_len is not None
                 and text.startswith(delta, cursor)
-                and text.startswith(appended, cursor + len(delta))
             ):
                 strip_start = pending_len + cursor + len(delta)
-                offsets.add((strip_start, strip_start + len(appended), spelling))
-                cursor += len(delta) + len(appended)
+                offsets.add((strip_start, strip_start + match_len, spelling))
+                cursor += len(delta) + match_len
                 last = index + 1
                 continue
             # The bounded context distorted the slice (cleanup or a
@@ -5624,20 +5759,20 @@ class SglangStreamingPostProcessor:
                 if appended is not None
                 else False
             )
-            if (
-                before is not None
-                and through_text is not None
-                and located
-                and text.startswith(through_text)
-            ):
+            match_len = (
+                self._marker_piece_match_len(text, len(before), appended)
+                if before is not None and appended is not None and located
+                else None
+            )
+            if before is not None and match_len is not None and text.startswith(before):
                 offsets.add(
                     (
                         pending_len + len(before),
-                        pending_len + len(through_text),
+                        pending_len + len(before) + match_len,
                         spelling,
                     )
                 )
-                cursor = len(through_text)
+                cursor = len(before) + match_len
                 last = index + 1
             else:
                 failures += 1
