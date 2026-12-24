@@ -984,9 +984,13 @@ impl HostedHttpService {
         Ok(())
     }
 
-    pub(crate) async fn run(self, shutdown: impl Future<Output = Duration>) -> Result<()> {
+    pub(crate) async fn run(
+        self,
+        shutdown: impl Future<Output = Duration>,
+        listener: Option<tokio::net::TcpListener>,
+    ) -> Result<()> {
         let server =
-            HttpServer::prepare_with_tls(self.router, &self.host, self.port, self.tls, None)
+            HttpServer::prepare_with_tls(self.router, &self.host, self.port, self.tls, listener)
                 .await?;
         server.serve_with_shutdown(shutdown).await
     }

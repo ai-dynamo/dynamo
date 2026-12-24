@@ -531,7 +531,6 @@ pub(crate) fn spawn_admin_listener(
     spawn_admin_on_listener(admin_router, listener, tls, cancel_token)
 }
 
-/// Serve the admin router on a listener already owned by the caller.
 pub(crate) fn spawn_admin_on_listener(
     admin_router: Router,
     listener: tokio::net::TcpListener,

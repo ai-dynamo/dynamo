@@ -6,6 +6,7 @@ use dynamo_kv_router::plugins::host::RouterPlugins;
 use dynamo_kv_router::plugins::request_classifier::RequestClassifierFactory;
 use dynamo_model_card::{local_model::LocalModel, model_type::ModelType};
 use dynamo_runtime::DistributedRuntime;
+use tokio::net::TcpListener;
 
 use crate::{
     entrypoint::EngineConfig,
@@ -58,7 +59,7 @@ impl HttpFrontend {
         engine_config: EngineConfig,
     ) -> anyhow::Result<()> {
         run_frontend_input(
-            HttpInput,
+            HttpInput::default(),
             distributed_runtime,
             engine_config,
             self.plugins,
@@ -75,7 +76,10 @@ impl HttpFrontend {
 const ENABLE_ENGINE_APIS: bool = false;
 
 /// The OpenAI compatible HTTP server as a frontend input.
-struct HttpInput;
+#[derive(Default)]
+struct HttpInput {
+    listener: Option<TcpListener>,
+}
 
 #[async_trait]
 impl FrontendInput for HttpInput {
@@ -125,7 +129,9 @@ impl FrontendInput for HttpInput {
         );
 
         let lifecycle = host.lifecycle().clone();
-        http_service.run(lifecycle.wait_for_drain_complete()).await
+        http_service
+            .run(lifecycle.wait_for_drain_complete(), self.listener)
+            .await
     }
 }
 
@@ -294,15 +300,13 @@ mod tests {
         use dynamo_runtime::{Runtime, distributed::DistributedConfig};
         use std::time::Duration;
 
-        let port = {
-            let free = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            free.local_addr().unwrap().port()
-        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
         let model = Box::new(
             LocalModelBuilder::default()
                 .model_name(Some("in-process-model".to_string()))
                 .http_host(Some("127.0.0.1".to_string()))
-                .http_port(port)
+                .http_port(addr.port())
                 .build()
                 .await
                 .unwrap(),
@@ -313,16 +317,21 @@ mod tests {
         )
         .await
         .unwrap();
-        let frontend = tokio::spawn(run(
+        let frontend = tokio::spawn(run_frontend_input(
+            HttpInput {
+                listener: Some(listener),
+            },
             drt.clone(),
             EngineConfig::InProcessText {
                 engine: make_echo_engine(),
                 model,
             },
+            RouterPlugins::default(),
+            Vec::new(),
         ));
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let base = format!("http://127.0.0.1:{port}");
+        let base = format!("http://{addr}");
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 match client.get(format!("{base}/health")).send().await {
