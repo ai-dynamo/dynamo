@@ -17,7 +17,7 @@ use dynamo_runtime::protocols::EndpointId;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::types::experimental::actions::ActionBidirectionalEngine;
+use crate::types::experimental::frames::FrameStreamEngine;
 use crate::types::{
     RealtimeBidirectionalEngine,
     decision::DecisionWorkerStreamingEngine,
@@ -222,7 +222,7 @@ pub struct WorkerSet {
     pub(crate) transcriptions_engine: Option<OpenAITranscriptionsStreamingEngine>,
     pub(crate) tensor_engine: Option<TensorStreamingEngine>,
     pub(crate) realtime_engine: Option<RealtimeBidirectionalEngine>,
-    pub(crate) action_engine: Option<ActionBidirectionalEngine>,
+    pub(crate) action_engine: Option<FrameStreamEngine>,
     pub(crate) generate_engine: Option<GenerateStreamingEngine>,
     pub(crate) canonical_decision_engine: Option<DecisionWorkerStreamingEngine>,
 
@@ -604,7 +604,7 @@ impl WorkerSet {
 
     /// Install an action-policy engine directly, for frontend tests that skip discovery.
     #[cfg(any(test, feature = "testing"))]
-    pub fn set_action_engine(&mut self, engine: ActionBidirectionalEngine) {
+    pub fn set_action_engine(&mut self, engine: FrameStreamEngine) {
         self.action_engine = Some(engine);
     }
 
@@ -822,7 +822,7 @@ impl Drop for WorkerSet {
 mod tests {
     use super::*;
     use crate::types::Annotated;
-    use crate::types::experimental::actions::{ActionFrame, ActionResponse};
+    use crate::types::experimental::frames::{Frame, FrameResponse};
     use crate::types::generic::tensor::{NvCreateTensorRequest, NvCreateTensorResponse};
     use crate::types::openai::audios::{NvAudioSpeechResponse, NvCreateAudioSpeechRequest};
     use crate::types::openai::chat_completions::{
@@ -909,11 +909,8 @@ mod tests {
     struct StubActionEngine;
 
     #[async_trait]
-    impl AsyncEngine<ManyIn<ActionFrame>, ManyOut<ActionResponse>, Error> for StubActionEngine {
-        async fn generate(
-            &self,
-            _frames: ManyIn<ActionFrame>,
-        ) -> Result<ManyOut<ActionResponse>, Error> {
+    impl AsyncEngine<ManyIn<Frame>, ManyOut<FrameResponse>, Error> for StubActionEngine {
+        async fn generate(&self, _frames: ManyIn<Frame>) -> Result<ManyOut<FrameResponse>, Error> {
             unimplemented!("stub for is_prefill_set classification tests only")
         }
     }

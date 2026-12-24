@@ -28,6 +28,8 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionToolsParam,
 )
 from vllm.multimodal.media import VideoMediaIO
+from vllm.parser.engine.adapters import ParserEngineToolAdapter
+from vllm.parser.engine.parser_engine import ParserEngine
 from vllm.reasoning import ReasoningParser
 from vllm.reasoning.glm47_moe_reasoning_parser import Glm47MoeParserReasoningAdapter
 from vllm.renderers import ChatParams
@@ -77,6 +79,7 @@ from .thinking import (
     apply_default_thinking_mode_to_template_kwargs,
     glm_prompt_reasoning_open,
 )
+from .token_id_prefix import TokenIdPrefix
 from .utils import PreprocessError, legacy_guided_decoding
 
 if TYPE_CHECKING:
@@ -1409,6 +1412,67 @@ def _compile_marker_strip_re(strippable: tuple[str, ...]) -> "re.Pattern[str] | 
     return re.compile("|".join(re.escape(m) for m in ordered))
 
 
+class _StructuredJsonDocument:
+    """Finds the end of a structured response's leading JSON document.
+
+    A port of the Rust unified parser's `StructuredJsonDocument::scan`, with the
+    same root and boundary rules; offsets are `str` indices. Unlike Rust, a lone
+    leading `[` is not held: this path only strips, and a special token such as
+    Mistral's `[THINK]` arrives whole in one delta, where it is rejected.
+    """
+
+    __slots__ = ("opener", "started", "depth", "in_string", "escaped")
+
+    def __init__(self) -> None:
+        self.opener: str | None = None
+        self.started = False
+        self.depth = 0
+        self.in_string = False
+        self.escaped = False
+
+    def scan(self, text: str) -> tuple[int, bool]:
+        """Return how many leading characters of `text` belong to the document,
+        and whether the document has ended (closed, cut off by unquoted markup,
+        or never JSON)."""
+        for at, character in enumerate(text):
+            if not self.started:
+                if character in " \r\n\t":
+                    continue
+                if self.opener is None and character in "{[":
+                    self.opener = character
+                    continue
+                if self.opener is None and character == '"':
+                    pass
+                elif (self.opener == "{" and character in '"}') or (
+                    self.opener == "["
+                    and (character in ']{["-tfn' or "0" <= character <= "9")
+                ):
+                    self.depth = 1
+                else:
+                    # Not JSON (`42`, `[THINK]`, `{ <tool_call>`): own nothing.
+                    return 0, True
+                self.started = True
+            if self.in_string:
+                if self.escaped:
+                    self.escaped = False
+                elif character == "\\":
+                    self.escaped = True
+                elif character == '"':
+                    self.in_string = False
+            elif character == "<":
+                # Unquoted markup cannot be JSON; the rest is not the document's.
+                return at, True
+            elif character == '"':
+                self.in_string = True
+            elif character in "{[":
+                self.depth += 1
+            elif character in "}]":
+                self.depth -= 1
+            if self.depth == 0 and not self.in_string:
+                return at + 1, True
+        return len(text), False
+
+
 _GEMMA4_CHANNEL_OPEN = "<|channel>"
 _GEMMA4_CHANNEL_CLOSE = "<channel|>"
 _GEMMA4_THOUGHT_LABEL = "thought\n"
@@ -1441,6 +1505,23 @@ def is_gemma4_parser_pair(
     )
 
 
+def _tool_parser_uses_only_delta(tool_parser: ToolParser | None) -> bool:
+    """Recognize the vLLM adapter and engine that only consume delta inputs."""
+    if not isinstance(tool_parser, ParserEngineToolAdapter):
+        return False
+
+    # The stock adapter forwards history to the engine, whose base method
+    # ignores it. An override at either layer may depend on the history.
+    engine = getattr(tool_parser, "_parser_engine", None)
+    engine_streaming = getattr(engine, "extract_tool_calls_streaming", None)
+    return (
+        getattr(tool_parser.extract_tool_calls_streaming, "__func__", None)
+        is ParserEngineToolAdapter.extract_tool_calls_streaming
+        and getattr(engine_streaming, "__func__", None)
+        is ParserEngine.extract_tool_calls_streaming
+    )
+
+
 class StreamingPostProcessor:
     def __init__(
         self,
@@ -1466,6 +1547,7 @@ class StreamingPostProcessor:
         self.request_for_sampling = request_for_sampling
         self.sampling_params = sampling_params
         self.tool_parser = tool_parser
+        self._tool_parser_uses_only_delta = _tool_parser_uses_only_delta(tool_parser)
         self.stream_response = stream_response
         self.reasoning_is_done = bool(response_reasoning_ended)
         self._uses_dynamo_json_tool_call_fallback = uses_dynamo_json_tool_call_fallback
@@ -1569,9 +1651,22 @@ class StreamingPostProcessor:
             self._marker_strip_re = _compile_marker_strip_re(
                 tuple(m for m in self._control_markers if m not in owned)
             )
+        # A marker inside a string of a structured response's leading JSON document
+        # is literal data; the gate mirrors the Rust parser's `owns_structured_json`.
+        response_format = request_for_sampling.response_format
+        self._structured_json: _StructuredJsonDocument | None = (
+            _StructuredJsonDocument()
+            if self._marker_strip_re is not None
+            and response_format is not None
+            and response_format.type != "text"
+            and not _is_forced_tool_choice(request_for_sampling.tool_choice)
+            and (self.reasoning_parser is None or self.reasoning_is_done)
+            and not uses_dynamo_json_tool_call_fallback
+            else None
+        )
 
         self.previous_text = ""
-        self.previous_token_ids: list[int] = []
+        self._previous_token_ids: TokenIdPrefix = TokenIdPrefix()
         self.in_progress_tool_calls: dict[int, DeltaToolCall] = {}
         # The parser may not constrain the tool name, so enforce a named tool_choice
         # per parser index; only a call's first streaming delta carries its name.
@@ -1602,6 +1697,17 @@ class StreamingPostProcessor:
         self._buffered_content = ""
         # Set when that path falls back to the text split of the whole output.
         self._buffered_text_split = False
+
+    @property
+    def previous_token_ids(self) -> TokenIdPrefix:
+        return self._previous_token_ids
+
+    @previous_token_ids.setter
+    def previous_token_ids(self, value: Sequence[int]) -> None:
+        if isinstance(value, TokenIdPrefix):
+            self._previous_token_ids = value
+        else:
+            self._previous_token_ids = TokenIdPrefix(value)
 
     @property
     def reasoning_token_total(self) -> int:
@@ -1770,6 +1876,18 @@ class StreamingPostProcessor:
             and self.request_for_sampling.tool_choice != "none"
         )
 
+    def _needs_streaming_token_ids(self) -> bool:
+        """Whether any streaming parser can still consume previous_token_ids."""
+        if self._tool_text_buffer is not None:
+            return False
+        if not self.reasoning_is_done and self.reasoning_parser is not None:
+            return True
+        return (
+            not self._tool_parser_uses_only_delta
+            and self._should_parse_tools()
+            and not self._uses_dynamo_json_tool_call_fallback
+        )
+
     def _tool_parser_terminal_markers(self, names: tuple[str, ...]) -> tuple[str, ...]:
         parser_engine = getattr(self.tool_parser, "_parser_engine", None)
         parser_engine_config = getattr(parser_engine, "parser_engine_config", None)
@@ -1925,7 +2043,7 @@ class StreamingPostProcessor:
         current_text: str,
         delta_text: str,
         delta_token_ids: list[int],
-        current_token_ids: list[int],
+        current_token_ids: Sequence[int],
     ) -> DeltaMessage | None:
         if self.tool_parser is None:
             return None
@@ -2025,7 +2143,16 @@ class StreamingPostProcessor:
         # enforced once at the funnel rather than at each producer -- stripping at
         # the producers as well only re-scans text that is about to be scanned.
         if isinstance(delta.get("content"), str):
-            stripped = self._strip_control_markers(delta["content"])
+            content = delta["content"]
+            if self._structured_json is None or not content:
+                stripped = self._strip_control_markers(content)
+            else:
+                owned, ended = self._structured_json.scan(content)
+                if ended:
+                    self._structured_json = None
+                stripped = content[:owned] + (
+                    self._strip_control_markers(content[owned:]) or ""
+                )
             if stripped:
                 delta["content"] = stripped
             else:
@@ -2043,7 +2170,6 @@ class StreamingPostProcessor:
         delta_token_ids = list(output.token_ids or [])
         delta_text = output.text or ""
         current_text = self.previous_text + delta_text
-        current_token_ids = self.previous_token_ids + delta_token_ids
 
         # Split reasoning chunk by chunk, as the streaming path does. The
         # streaming parser ends reasoning on the end token's id; the text-only
@@ -2053,18 +2179,21 @@ class StreamingPostProcessor:
         # call (hunyuan_a13b asserts it). On a multi-token chunk (e.g. MTP),
         # split the whole output with extract_reasoning() at the end instead.
         if (
-            not self.reasoning_is_done
+            not self._buffered_text_split
+            and not self.reasoning_is_done
             and self.reasoning_parser
             and not self.reasoning_parser.engine_based_streaming
             and len(delta_token_ids) > 1
         ):
             self._buffered_text_split = True
+            self.previous_token_ids = self.previous_token_ids.cleared()
         split: DeltaMessage | None = DeltaMessage(content=delta_text)
         if (
             not self.reasoning_is_done
             and self.reasoning_parser
             and not self._buffered_text_split
         ):
+            current_token_ids = self.previous_token_ids.extend(delta_token_ids)
             split = self.reasoning_parser.extract_reasoning_streaming(
                 self.previous_text,
                 current_text,
@@ -2087,12 +2216,16 @@ class StreamingPostProcessor:
                 )
             if reasoning_ended:
                 self.reasoning_is_done = True
+            self.previous_token_ids = (
+                current_token_ids.cleared()
+                if reasoning_ended or output.finish_reason
+                else current_token_ids
+            )
         if split is not None:
             self._buffered_reasoning += split.reasoning or ""
             self._buffered_content += split.content or ""
 
         self.previous_text = current_text
-        self.previous_token_ids = current_token_ids
         if not output.finish_reason:
             return None
 
@@ -2252,6 +2385,7 @@ class StreamingPostProcessor:
             markers = self._tool_start_markers()
             if any(delta_text.startswith(marker) for marker in markers):
                 self._tool_text_buffer = ""
+                self.previous_token_ids = TokenIdPrefix()
             elif any(marker.startswith(delta_text) for marker in markers):
                 if not output.finish_reason:
                     self._pending_tool_opener = delta_text
@@ -2261,7 +2395,11 @@ class StreamingPostProcessor:
                 )
 
         current_text = self.previous_text + delta_text
-        current_token_ids = self.previous_token_ids + delta_token_ids
+        current_token_ids = (
+            self.previous_token_ids.extend(delta_token_ids)
+            if self._needs_streaming_token_ids()
+            else self.previous_token_ids
+        )
 
         delta_message: DeltaMessage | None = DeltaMessage(content=delta_text)
 
@@ -2284,7 +2422,6 @@ class StreamingPostProcessor:
             else:
                 # Still accumulating; emit nothing for this chunk.
                 self.previous_text = current_text
-                self.previous_token_ids = current_token_ids
                 return None
 
         elif not self.reasoning_is_done and self.reasoning_parser:
@@ -2324,9 +2461,9 @@ class StreamingPostProcessor:
                 post_content = (delta_message.content if delta_message else None) or ""
 
                 self.previous_text = ""
-                self.previous_token_ids = []
+                self.previous_token_ids = TokenIdPrefix()
                 current_text = ""
-                current_token_ids = []
+                current_token_ids = self.previous_token_ids
 
                 tool_start_markers = self._tool_start_markers()
                 if self._uses_dynamo_json_tool_call_fallback:
@@ -2344,16 +2481,20 @@ class StreamingPostProcessor:
                     # it with its token IDs. Emitting that text as content here
                     # leaked a partial opener and lost the tool call.
                     current_text = post_content
-                    current_token_ids = self.reasoning_parser.extract_content_ids(
-                        delta_token_ids
+                    post_content_token_ids = list(
+                        self.reasoning_parser.extract_content_ids(delta_token_ids)
                     )
+                    if not self._tool_parser_uses_only_delta:
+                        current_token_ids = self.previous_token_ids.extend(
+                            post_content_token_ids
+                        )
                     delta_message = self._merge_delta_messages(
                         self._compose_delta_message(saved_reasoning, None),
                         self._extract_tool_calls_streaming(
                             current_text=current_text,
                             delta_text=current_text,
                             current_token_ids=current_token_ids,
-                            delta_token_ids=current_token_ids,
+                            delta_token_ids=post_content_token_ids,
                         ),
                     )
                 elif post_content and any(
@@ -2446,7 +2587,11 @@ class StreamingPostProcessor:
 
         if self._uses_dynamo_json_tool_call_fallback:
             self.previous_text = current_text
-            self.previous_token_ids = current_token_ids
+            self.previous_token_ids = (
+                current_token_ids.cleared()
+                if output.finish_reason or not self._needs_streaming_token_ids()
+                else current_token_ids
+            )
             return self._process_dynamo_json_fallback_tool_calls(
                 output,
                 content=delta_message.content if delta_message else None,
@@ -2498,5 +2643,9 @@ class StreamingPostProcessor:
                 choice = self._build_choice(output, {})
 
         self.previous_text = current_text
-        self.previous_token_ids = current_token_ids
+        self.previous_token_ids = (
+            current_token_ids.cleared()
+            if output.finish_reason or not self._needs_streaming_token_ids()
+            else current_token_ids
+        )
         return choice

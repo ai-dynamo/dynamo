@@ -12,6 +12,7 @@ import torch
 
 import dynamo.vllm.handlers as base_handlers
 import dynamo.vllm.pooling_handlers as mod
+from dynamo.llm import exceptions as dynamo_exceptions
 
 pytestmark = [
     pytest.mark.pre_merge,
@@ -424,6 +425,37 @@ class TestPoolingBatchExecution:
 
         assert all(event.is_set() for event in started.values())
         assert cancelled == {0, 2, 3}
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(5)
+    @pytest.mark.parametrize(
+        ("vllm_error", "dynamo_error"),
+        [
+            ("QueueOverflowError", "WorkerOverloaded"),
+            ("MaxQueuedTokensError", "WorkerOverloaded"),
+            ("EngineFaultedError", "WorkerUnavailable"),
+        ],
+    )
+    async def test_busy_and_faulted_errors_are_worker_scoped(
+        self, vllm_error, dynamo_error
+    ):
+        from vllm import exceptions as vllm_exceptions
+
+        handler = _make_handler()
+        error = getattr(vllm_exceptions, vllm_error)()
+
+        async def fake_encode(prompt, pooling_params, request_id):
+            raise error
+            yield
+
+        handler.engine_client.encode = fake_encode
+        with pytest.raises(getattr(dynamo_exceptions, dynamo_error)) as rejected:
+            async for _ in handler.generate(
+                {"input": "a", "model": "test-model"}, _make_context()
+            ):
+                pass
+
+        assert rejected.value.__cause__ is error
 
     @pytest.mark.asyncio
     @pytest.mark.timeout(5)
