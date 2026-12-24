@@ -172,6 +172,14 @@ directly specified unsupported flags, such as `--router-session-affinity-ttl-sec
 evaluating environment lists, variable references, shell scripts, or policy files. The Planner
 also checks live policy parameters, but that does not prove agreement on other router settings.
 
+The thresholds act only while the router reads cache overlap. An authored
+`DYN_ROUTER_LOAD_AWARE=true` or `DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT=0` makes the frontend route on
+load alone and ignore all three, and an authored `DYN_ROUTER_HOST_CACHE_HIT_WEIGHT` changes the
+overlap that `cacheThreshold` is compared with. The operator passes these authored values through,
+and the live policy parameters hold only the three thresholds, so no check reports them: replay
+searches the thresholds with default cache settings, and a value applied to a load-only router has
+no effect.
+
 The operator mounts the claim at `/trace` in the frontend and Planner and owns these frontend
 bindings while enabled:
 
@@ -603,6 +611,7 @@ The Planner exports these on `metric_reporting_prometheus_port`:
 | Workers advertising router settings that differ from the supplied startup configuration | Live policy-parameter comparison is not a full compatibility check; other settings must retain ordinary SDK defaults |
 | Missing or unsupported Planner launch binding | P4/P10 cannot resolve the operator-provided settings; inspecting launch flags cannot replace the binding |
 | Router overrides hidden in environment values, variable references, shell scripts, or image entrypoints | The remaining direct-flag checks do not reconstruct effective runtime configuration |
+| A frontend that authored environment makes load-only (`DYN_ROUTER_LOAD_AWARE`, or an overlap credit of `0`) or that sets `DYN_ROUTER_HOST_CACHE_HIT_WEIGHT` | The live policy parameters are the three thresholds, so the P14 comparison passes; replay assumes default cache settings, and a load-only router ignores applied thresholds |
 | Local-path models or models that AISimulate cannot resolve | The Run Job has no model mount and must resolve the model by its Hugging Face repository ID |
 | Run Jobs without access to Hugging Face | Retune Requests omit `spec.aisim.dataCache`, so every Run downloads the AISimulate operation data |
 | Several frontends without router replica sync | AISimulate simulates one router |
