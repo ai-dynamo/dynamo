@@ -141,7 +141,6 @@ mod tests {
 
     use dynamo_runtime::config::environment_names::zmq_broker as broker_env;
     use dynamo_runtime::distributed::DistributedConfig;
-    use dynamo_runtime::pipeline::network::ResponsePlaneMode;
     use dynamo_runtime::transports::event_plane::EventSubscriber;
     use dynamo_runtime::{DistributedRuntime, Runtime};
     use tokio::time::timeout;
@@ -152,13 +151,6 @@ mod tests {
         RequestTraceToolStatus,
     };
     use dynamo_runtime::transports::zmq::sockets::{connect_push_socket, send_multipart_direct};
-
-    fn test_process_local_config() -> DistributedConfig {
-        DistributedConfig {
-            response_plane: Some(ResponsePlaneMode::Tcp),
-            ..DistributedConfig::process_local()
-        }
-    }
 
     fn reserve_open_port() -> TcpListener {
         TcpListener::bind("127.0.0.1:0").expect("failed to reserve TCP port")
@@ -215,7 +207,8 @@ mod tests {
                 drop(reserved);
 
                 let runtime = Runtime::from_current()?;
-                let drt = DistributedRuntime::new(runtime, test_process_local_config()).await?;
+                let drt =
+                    DistributedRuntime::new(runtime, DistributedConfig::process_local()).await?;
                 let namespace =
                     drt.namespace(format!("agent-tool-relay-{}", uuid::Uuid::new_v4()))?;
                 let component = namespace.component("worker")?;
@@ -272,7 +265,8 @@ mod tests {
                 drop(reserved);
 
                 let runtime = Runtime::from_current()?;
-                let drt = DistributedRuntime::new(runtime, test_process_local_config()).await?;
+                let drt =
+                    DistributedRuntime::new(runtime, DistributedConfig::process_local()).await?;
                 let namespace =
                     drt.namespace(format!("agent-tool-relay-{}", uuid::Uuid::new_v4()))?;
                 let component = namespace.component("worker")?;
@@ -333,7 +327,8 @@ mod tests {
                 let endpoint = endpoint_from_listener(&reserved);
 
                 let runtime = Runtime::from_current()?;
-                let drt = DistributedRuntime::new(runtime, test_process_local_config()).await?;
+                let drt =
+                    DistributedRuntime::new(runtime, DistributedConfig::process_local()).await?;
                 let namespace =
                     drt.namespace(format!("agent-tool-relay-{}", uuid::Uuid::new_v4()))?;
                 let component = namespace.component("worker")?;
@@ -362,7 +357,8 @@ mod tests {
                 drop(reserved);
 
                 let runtime = Runtime::from_current()?;
-                let drt = DistributedRuntime::new(runtime, test_process_local_config()).await?;
+                let drt =
+                    DistributedRuntime::new(runtime, DistributedConfig::process_local()).await?;
                 let namespace =
                     drt.namespace(format!("agent-tool-relay-{}", uuid::Uuid::new_v4()))?;
                 let component = namespace.component("worker")?;

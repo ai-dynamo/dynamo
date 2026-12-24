@@ -730,17 +730,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn disconnected_relay_waits_for_retry_and_can_be_cancelled() -> Result<()> {
         use dynamo_runtime::distributed::DistributedConfig;
-        use dynamo_runtime::pipeline::network::ResponsePlaneMode;
         use dynamo_runtime::{DistributedRuntime, Runtime};
 
-        let drt = DistributedRuntime::new(
-            Runtime::from_current()?,
-            DistributedConfig {
-                response_plane: Some(ResponsePlaneMode::Tcp),
-                ..DistributedConfig::process_local()
-            },
-        )
-        .await?;
+        let drt =
+            DistributedRuntime::new(Runtime::from_current()?, DistributedConfig::process_local())
+                .await?;
         let endpoint = drt
             .namespace("test")?
             .component("worker")?

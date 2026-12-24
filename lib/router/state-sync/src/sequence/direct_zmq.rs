@@ -156,7 +156,10 @@ mod tests {
     use std::time::Duration;
 
     use dynamo_router_protocol::worker::WorkerWithDpRank;
-    use dynamo_runtime::{DistributedRuntime, Runtime, transports::event_plane::EventPublisher};
+    use dynamo_runtime::{
+        DistributedRuntime, Runtime, distributed::DistributedConfig,
+        transports::event_plane::EventPublisher,
+    };
     use dynamo_slot_tracker::host::ActiveSequenceEventData;
 
     use super::*;
@@ -229,7 +232,7 @@ mod tests {
     async fn direct_zmq_batch_ingress_applies_after_publisher_recreation() -> Result<()> {
         let runtime = Runtime::from_current()?;
         let distributed =
-            DistributedRuntime::new(runtime, crate::test_process_local_config()).await?;
+            DistributedRuntime::new(runtime, DistributedConfig::process_local()).await?;
         let endpoint = distributed
             .namespace(format!(
                 "active-sequence-direct-zmq-{}",

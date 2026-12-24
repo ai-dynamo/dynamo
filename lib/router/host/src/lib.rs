@@ -2241,17 +2241,6 @@ impl Drop for KvRouter {
 }
 
 #[cfg(test)]
-fn test_process_local_config() -> dynamo_runtime::distributed::DistributedConfig {
-    use dynamo_runtime::distributed::DistributedConfig;
-    use dynamo_runtime::pipeline::network::ResponsePlaneMode;
-
-    DistributedConfig {
-        response_plane: Some(ResponsePlaneMode::Tcp),
-        ..DistributedConfig::process_local()
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use dynamo_kv_hashing::routing::compute_seq_hash_for_block;
@@ -2262,7 +2251,7 @@ mod tests {
     use std::collections::{HashMap, HashSet};
 
     use async_trait::async_trait;
-    use dynamo_runtime::{DistributedRuntime, Runtime};
+    use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
     use tokio::sync::watch;
 
     use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
@@ -2560,7 +2549,7 @@ mod tests {
 
     async fn make_test_component(name: &str) -> dynamo_runtime::component::Component {
         let runtime = Runtime::from_current().unwrap();
-        let drt = DistributedRuntime::new(runtime, test_process_local_config())
+        let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local())
             .await
             .unwrap();
         let namespace = drt.namespace(format!("test-ns-{name}")).unwrap();

@@ -1851,10 +1851,10 @@ mod tests {
 
     #[tokio::test]
     async fn unchanged_low_metric_reconciles_request_path_overload() {
-        use dynamo_runtime::{DistributedRuntime, Runtime};
+        use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
 
         let rt = Runtime::from_current().unwrap();
-        let drt = DistributedRuntime::new(rt.clone(), crate::test_process_local_config())
+        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
             .await
             .unwrap();
         let client = drt

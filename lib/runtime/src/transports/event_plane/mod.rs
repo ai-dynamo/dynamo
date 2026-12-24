@@ -964,16 +964,7 @@ fn current_timestamp_ms() -> u64 {
 mod tests {
     use super::*;
     use crate::config::environment_names::zmq_broker as broker_env;
-    use crate::distributed::DistributedConfig;
-    use crate::pipeline::network::ResponsePlaneMode;
     use crate::utils::ip_resolver::test_support::StubResolver;
-
-    fn test_process_local_config() -> DistributedConfig {
-        DistributedConfig {
-            response_plane: Some(ResponsePlaneMode::Tcp),
-            ..DistributedConfig::process_local()
-        }
-    }
 
     #[test]
     fn direct_zmq_automatic_host_selection() {
@@ -1114,9 +1105,12 @@ mod tests {
             ],
             async {
                 let runtime = crate::Runtime::from_current().expect("create runtime handle");
-                let drt = DistributedRuntime::new(runtime, test_process_local_config())
-                    .await
-                    .expect("create distributed runtime");
+                let drt = DistributedRuntime::new(
+                    runtime,
+                    crate::distributed::DistributedConfig::process_local(),
+                )
+                .await
+                .expect("create distributed runtime");
                 let component = drt
                     .namespace("event-publisher-host-test")
                     .expect("create namespace")
@@ -1293,9 +1287,12 @@ mod tests {
             ],
             async {
                 let runtime = crate::Runtime::from_current().expect("create runtime handle");
-                let drt = DistributedRuntime::new(runtime, test_process_local_config())
-                    .await
-                    .expect("create distributed runtime");
+                let drt = DistributedRuntime::new(
+                    runtime,
+                    crate::distributed::DistributedConfig::process_local(),
+                )
+                .await
+                .expect("create distributed runtime");
                 let component = drt
                     .namespace("endpoint-event-isolation-test")
                     .expect("create namespace")
@@ -1395,9 +1392,12 @@ mod tests {
             ],
             async {
                 let runtime = crate::Runtime::from_current().expect("create runtime handle");
-                let drt = DistributedRuntime::new(runtime, test_process_local_config())
-                    .await
-                    .expect("create distributed runtime");
+                let drt = DistributedRuntime::new(
+                    runtime,
+                    crate::distributed::DistributedConfig::process_local(),
+                )
+                .await
+                .expect("create distributed runtime");
                 let endpoint = drt
                     .namespace("endpoint-event-fan-in-test")
                     .expect("create namespace")
@@ -1487,9 +1487,12 @@ mod tests {
             ],
             async {
                 let runtime = crate::Runtime::from_current().expect("create runtime handle");
-                let drt = DistributedRuntime::new(runtime, test_process_local_config())
-                    .await
-                    .expect("create distributed runtime");
+                let drt = DistributedRuntime::new(
+                    runtime,
+                    crate::distributed::DistributedConfig::process_local(),
+                )
+                .await
+                .expect("create distributed runtime");
                 let component = drt
                     .namespace("event-publisher-test")
                     .expect("create namespace")
@@ -1677,7 +1680,7 @@ mod tests {
                 let runtime = crate::Runtime::from_current().expect("create runtime handle");
                 let drt = DistributedRuntime::new(
                     runtime,
-                    test_process_local_config(),
+                    crate::distributed::DistributedConfig::process_local(),
                 )
                 .await
                 .expect("create distributed runtime");
@@ -1763,9 +1766,12 @@ mod tests {
             ],
             async {
                 let runtime = crate::Runtime::from_current().expect("create runtime handle");
-                let drt = DistributedRuntime::new(runtime, test_process_local_config())
-                    .await
-                    .expect("create distributed runtime");
+                let drt = DistributedRuntime::new(
+                    runtime,
+                    crate::distributed::DistributedConfig::process_local(),
+                )
+                .await
+                .expect("create distributed runtime");
                 let component = drt
                     .namespace("event-subscriber-shutdown-test")
                     .expect("create namespace")

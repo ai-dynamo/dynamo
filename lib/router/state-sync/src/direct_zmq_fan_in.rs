@@ -798,6 +798,7 @@ mod tests {
 
     use dynamo_runtime::{
         DistributedRuntime, Runtime,
+        distributed::DistributedConfig,
         transports::event_plane::{EventPublisher, EventTransportKind, SharedZmqPublisherSocket},
     };
 
@@ -898,7 +899,7 @@ mod tests {
 
         let runtime = Runtime::from_current()?;
         let distributed =
-            DistributedRuntime::new(runtime, crate::test_process_local_config()).await?;
+            DistributedRuntime::new(runtime, DistributedConfig::process_local()).await?;
         let endpoint = distributed
             .namespace(format!("direct-zmq-fan-in-{}", uuid::Uuid::new_v4()))?
             .component("frontend")?
@@ -964,7 +965,7 @@ mod tests {
 
         let runtime = Runtime::from_current()?;
         let distributed =
-            DistributedRuntime::new(runtime, crate::test_process_local_config()).await?;
+            DistributedRuntime::new(runtime, DistributedConfig::process_local()).await?;
         let endpoint = distributed
             .namespace(format!("direct-zmq-shared-{}", uuid::Uuid::new_v4()))?
             .component("frontend")?
@@ -1035,7 +1036,7 @@ mod tests {
 
         let runtime = Runtime::from_current()?;
         let distributed =
-            DistributedRuntime::new(runtime, crate::test_process_local_config()).await?;
+            DistributedRuntime::new(runtime, DistributedConfig::process_local()).await?;
         let endpoint = distributed
             .namespace(format!("direct-zmq-concurrency-{}", uuid::Uuid::new_v4()))?
             .component("frontend")?

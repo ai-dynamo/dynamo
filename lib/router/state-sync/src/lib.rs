@@ -29,14 +29,3 @@ pub mod metrics;
 pub mod replica_bus;
 pub mod runtime_configs;
 pub mod sequence;
-
-#[cfg(test)]
-fn test_process_local_config() -> dynamo_runtime::distributed::DistributedConfig {
-    use dynamo_runtime::distributed::DistributedConfig;
-    use dynamo_runtime::pipeline::network::ResponsePlaneMode;
-
-    DistributedConfig {
-        response_plane: Some(ResponsePlaneMode::Tcp),
-        ..DistributedConfig::process_local()
-    }
-}

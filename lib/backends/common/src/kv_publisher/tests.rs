@@ -4247,7 +4247,6 @@ mod event_plane_batch_tests {
     use dynamo_kv_hashing::{ExternalSequenceBlockHash, LocalBlockHash};
     use dynamo_runtime::config::environment_names::zmq_broker as broker_env;
     use dynamo_runtime::distributed::DistributedConfig;
-    use dynamo_runtime::pipeline::network::ResponsePlaneMode;
     use dynamo_runtime::transports::event_plane::{
         EventPublisher, EventSubscriber, EventTransportKind, MsgpackCodec,
     };
@@ -4578,15 +4577,9 @@ mod event_plane_batch_tests {
             ],
             async {
                 let runtime = Runtime::from_current().expect("create runtime handle");
-                let drt = DistributedRuntime::new(
-                    runtime,
-                    DistributedConfig {
-                        response_plane: Some(ResponsePlaneMode::Tcp),
-                        ..DistributedConfig::process_local()
-                    },
-                )
-                .await
-                .expect("create distributed runtime");
+                let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local())
+                    .await
+                    .expect("create distributed runtime");
                 let component = drt
                     .namespace("kv-event-batch-codec-test")
                     .expect("create namespace")

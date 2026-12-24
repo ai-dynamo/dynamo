@@ -2741,7 +2741,6 @@ mod tests {
         DistributedRuntime, Runtime,
         discovery::{DiscoveryInstance, DiscoverySpec, EventTransportKind},
         distributed::DistributedConfig,
-        pipeline::network::ResponsePlaneMode,
         transports::event_plane::{EventPublisher, EventScope},
     };
 
@@ -2846,15 +2845,9 @@ mod tests {
 
     async fn test_component(name: &str) -> Component {
         let runtime = Runtime::from_current().unwrap();
-        let drt = DistributedRuntime::new(
-            runtime,
-            DistributedConfig {
-                response_plane: Some(ResponsePlaneMode::Tcp),
-                ..DistributedConfig::process_local()
-            },
-        )
-        .await
-        .unwrap();
+        let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local())
+            .await
+            .unwrap();
         drt.namespace(format!("pool-relay-{name}"))
             .unwrap()
             .component("relay")

@@ -9,7 +9,6 @@ use dynamo_mocker::common::protocols::{ForwardPassSnapshot, FpmPublisher};
 use dynamo_runtime::component::Endpoint;
 use dynamo_runtime::config::environment_names::{event_plane, llm, zmq_broker};
 use dynamo_runtime::distributed::DistributedConfig;
-use dynamo_runtime::pipeline::network::ResponsePlaneMode;
 use dynamo_runtime::transports::event_plane::EventSubscriber;
 use dynamo_runtime::transports::zmq::sockets::{SharedPubSocket, bind_pub_socket, send_multipart};
 use dynamo_runtime::{DistributedRuntime, Runtime};
@@ -146,14 +145,8 @@ async fn next_numbered(
 }
 
 async fn check_publishers(ipc_dir: &Path) -> Result<()> {
-    let drt = DistributedRuntime::new(
-        Runtime::from_current()?,
-        DistributedConfig {
-            response_plane: Some(ResponsePlaneMode::Tcp),
-            ..DistributedConfig::process_local()
-        },
-    )
-    .await?;
+    let drt = DistributedRuntime::new(Runtime::from_current()?, DistributedConfig::process_local())
+        .await?;
     let component = drt.namespace("test")?.component("worker")?;
     let direct = component.endpoint("direct");
     let (publisher, sinks) = FpmDirectPublisher::new(direct.clone(), "worker".into(), 2).await?;
