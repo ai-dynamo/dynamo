@@ -3449,3 +3449,234 @@ class TestGuidedJsonTenthReviewRegressions:
             self._run(_SequenceMarkerTokenizer(), [[5, 1], [2, 6, 2]])[0]
             == '{"v":"{} 1"}'
         )
+
+
+class TestGuidedJsonEleventhReviewRegressions:
+    """Shared-prefix markers, plain-chat context, whitespace runs."""
+
+    @staticmethod
+    def _run(tokenizer, batches, scored=False, **kwargs):
+        kwargs.setdefault("guided_json_is_content", True)
+        kwargs.setdefault("reasoning_parser", _reasoning_parser())
+        post = SglangStreamingPostProcessor(
+            tokenizer=tokenizer,
+            tool_call_parser=None,
+            **kwargs,
+        )
+        parts = []
+        tokens = []
+        for index, batch in enumerate(batches):
+            payload = {
+                "token_ids": batch,
+                "finish_reason": "stop" if index == len(batches) - 1 else None,
+            }
+            if scored:
+                payload["log_probs"] = [-0.1] * len(batch)
+            choice = post.process_output(payload)
+            for item in choice if isinstance(choice, list) else [choice]:
+                if item:
+                    parts.append(item["delta"].get("content") or "")
+                    logprobs = item.get("logprobs") or {}
+                    tokens.extend(
+                        entry["token"] for entry in logprobs.get("content") or []
+                    )
+        return "".join(parts), tokens, post.post_stop_token_count()
+
+    def test_marker_sharing_prefix_with_next_value_keeps_comma(self):
+        # The comma-loss realignment matched display text
+        # greedily, so an interleaved marker spelled "12 "
+        # ahead of the value "13]" had its shared "1" consumed
+        # as display; the gap then started at "2", where no
+        # spelling matches, alignment failed, and the length
+        # slice ate the comma again ("[113]"). Alignment now
+        # branches at every position -- match, or gap over
+        # framing starting there -- so the marker is skipped
+        # whole however much of it the value shares.
+        for context_spelling, marker_spelling, value in (
+            ("1 ", "12 ", "13]"),
+            ("1 ", "13 ", "13]"),
+            ("1 ", "1 ", "13]"),
+            ("x ", "xy ", "xyz]"),
+            ("1 ", "12", "13]"),
+            ("1 ", " 12 ", "13]"),
+            ("<|e|> ", "12 ", "13]"),
+        ):
+
+            class _SharedPrefixTokenizer:
+                _pieces = {
+                    1: "[1",
+                    2: context_spelling,
+                    3: ",",
+                    4: marker_spelling,
+                    5: value,
+                    6: '{"v":"',
+                    7: '"}',
+                }
+                _special_ids = {2, 4}
+                all_special_tokens = [context_spelling, marker_spelling]
+                all_special_ids = [2, 4]
+
+                def decode(self, token_ids, skip_special_tokens=True):
+                    text = "".join(
+                        self._pieces[token_id]
+                        for token_id in token_ids
+                        if not skip_special_tokens or token_id not in self._special_ids
+                    )
+                    for punct in ".,!?;:":
+                        text = text.replace(" " + punct, punct)
+                    return text
+
+            expected = "[1," + value
+            for batches in (
+                [[1, 2], [3, 4, 5]],
+                [[1, 2], [4, 3, 5]],
+                [[1, 2, 3, 4, 5]],
+                [[1], [2], [3], [4], [5]],
+                [[1, 2], [3, 4, 4, 5]],
+            ):
+                content, _, _ = self._run(_SharedPrefixTokenizer(), batches)
+                assert content == expected, (marker_spelling, batches)
+            # The comma stays stop-matchable, and accounting
+            # counts the marker and value after it as post-stop.
+            content, _, post_stop = self._run(
+                _SharedPrefixTokenizer(),
+                [[1, 2], [3, 4, 5]],
+                scored=True,
+                stop_strings={","},
+            )
+            assert content == "[1", marker_spelling
+            assert post_stop == 2, marker_spelling
+            # Inside a string the same marker is data.
+            content, _, _ = self._run(_SharedPrefixTokenizer(), [[6, 4], [7]])
+            assert content == '{"v":"' + marker_spelling + '"}', marker_spelling
+
+        # Legitimate framing pieces in one pending batch are
+        # unbounded: a fixed alignment cap lost the comma
+        # again at 65 interleaved markers, so the gap budget
+        # scales with the pending ids. The same shared-prefix
+        # marker inside a string keeps its comma too, where
+        # alignment may gap over it only to accept the
+        # earliest boundary, whose slice contains it whole.
+        class _ManyMarkersTokenizer:
+            _pieces = {
+                1: "[1",
+                2: "1 ",
+                3: ",",
+                4: "12 ",
+                5: "13]",
+                6: '{"v":"',
+                7: '13]"}',
+            }
+            _special_ids = {2, 4}
+            all_special_tokens = ["1 ", "12 "]
+            all_special_ids = [2, 4]
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                text = "".join(
+                    self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+                for punct in ".,!?;:":
+                    text = text.replace(" " + punct, punct)
+                return text
+
+        for count in (65, 200):
+            content, _, _ = self._run(
+                _ManyMarkersTokenizer(), [[1, 2], [3] + [4] * count + [5]]
+            )
+            assert content == "[1,13]", count
+            content, _, post_stop = self._run(
+                _ManyMarkersTokenizer(),
+                [[1, 2], [3] + [4] * count + [5]],
+                scored=True,
+                stop_strings={","},
+            )
+            assert content == "[1", count
+            assert post_stop == count + 1, count
+        content, _, _ = self._run(_ManyMarkersTokenizer(), [[6, 2], [3, 4, 7]])
+        assert content == '{"v":"1 ,12 13]"}'
+
+    def test_plain_chat_word_piece_does_not_extend_decode_context(self):
+        # Keeping a lone token's preceding context was meant
+        # for whitespace whose standalone decode hides part of
+        # it, but it applied to ordinary word pieces too: " n"
+        # spells "n" alone, so "do n" was retained as context,
+        # the next decode's contraction cleanup rewrote it to
+        # "don't", and the length slice emitted only "t" --
+        # plain chat received "do nt". Retention is
+        # whitespace-only now; the apostrophe survives (the
+        # already-streamed space cannot be retracted), and a
+        # lone ordinary space still neither duplicates nor
+        # drops.
+        class _PlainTokenizer:
+            _pieces = {
+                1: "do",
+                2: " n",
+                3: "'t",
+                4: "can",
+                5: " hello",
+                6: " world",
+                7: "{}",
+                8: " ",
+            }
+            _special_ids = set()
+            all_special_tokens = []
+            all_special_ids = []
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                text = "".join(self._pieces[token_id] for token_id in token_ids)
+                text = text.replace(" n't", "n't")
+                return text[1:] if text.startswith(" ") else text
+
+        plain = {"guided_json_is_content": False, "reasoning_parser": None}
+        assert self._run(_PlainTokenizer(), [[1], [2], [3]], **plain)[0] == "do n't"
+        assert self._run(_PlainTokenizer(), [[4], [2], [3]], **plain)[0] == "can n't"
+        assert self._run(_PlainTokenizer(), [[1, 2, 3]], **plain)[0] == "don't"
+        assert self._run(_PlainTokenizer(), [[5], [6]], **plain)[0] == "hello world"
+        assert self._run(_PlainTokenizer(), [[7], [8], [7]], **plain)[0] == "{} {}"
+        assert self._run(_PlainTokenizer(), [[7], [8], [7]])[0] == "{} {}"
+
+    def test_whitespace_run_gap_check_is_linear(self):
+        # A whitespace-only marker, an ordinary tab, and a
+        # long run of ordinary spaces: every space matched
+        # the marker spelling and rescanned the remaining
+        # run, so one synchronous gap check was quadratic in
+        # the run length (the attempt cap applied only after
+        # the scan returned), and the tab was eaten besides.
+        # Gap ends are bounded by the spellings and the run
+        # end is cached, so the check is linear and the
+        # ordinary whitespace survives whole.
+        class _WhitespaceRunTokenizer:
+            _pieces = {1: "{}", 2: "  ", 3: "\t", 4: " "}
+            _special_ids = {2}
+            all_special_tokens = [" "]
+            all_special_ids = [2]
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                text = "".join(
+                    self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+                if len(token_ids) == 1 and text[:1].isspace():
+                    return text[1:]
+                return text
+
+        for count in (0, 1, 5):
+            content, _, _ = self._run(
+                _WhitespaceRunTokenizer(), [[1], [2, 3] + [4] * count + [1]]
+            )
+            assert content == "{}\t" + " " * count + "{}", count
+            content, _, _ = self._run(
+                _WhitespaceRunTokenizer(), [[1], [2] + [4] * count + [1]]
+            )
+            assert content == "{}" + " " * count + "{}", count
+        count = 20_000
+        start = time.perf_counter()
+        content, _, _ = self._run(
+            _WhitespaceRunTokenizer(), [[1], [2, 3] + [4] * count + [1]]
+        )
+        elapsed = time.perf_counter() - start
+        assert content == "{}\t" + " " * count + "{}"
+        assert elapsed < 5.0, elapsed

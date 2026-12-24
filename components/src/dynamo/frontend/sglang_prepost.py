@@ -1829,14 +1829,21 @@ class SglangStreamingPostProcessor:
         # re-emit the hidden whitespace. Keep the preceding
         # context with it, bounded like the other decode
         # contexts, so the next decode starts from text that
-        # already accounts for the token.
+        # already accounts for the token. Whitespace only: an
+        # ordinary word piece whose standalone decode hides a
+        # leading space (`` n`` spelling ``n``) must not extend
+        # the context either, or the next decode's contraction
+        # cleanup rewrites the retained text (``do n`` becoming
+        # ``don't``) and the length slice eats the apostrophe.
         if len(self._pending_decode_ids) == 1:
             piece = self._verified_token_piece(
                 self._pending_decode_ids[0],
                 at_stream_start=not self._decode_context_ids,
             )
-            if piece is not None and piece != self._decode_ids(
-                self._pending_decode_ids
+            if (
+                piece
+                and not piece.strip()
+                and piece != self._decode_ids(self._pending_decode_ids)
             ):
                 self._decode_context_ids = (
                     self._decode_context_ids + self._pending_decode_ids
@@ -1880,8 +1887,34 @@ class SglangStreamingPostProcessor:
         return delta_text
 
     @staticmethod
+    def _whitespace_run_end(text: str, pos: int, cache: dict[Any, Any] | None) -> int:
+        """End of the whitespace run containing *pos*, cached per run.
+
+        A long ordinary whitespace run is rescanned from every
+        position inside it otherwise -- each space matching a
+        whitespace-only marker spelling restarted the scan, so
+        one gap check was quadratic in the run length. Filling
+        the cache for the whole run makes the total scan linear
+        across every position the alignment visits.
+        """
+        if cache is not None and pos in cache:
+            return cache[pos]
+        end = pos
+        while end < len(text) and text[end].isspace():
+            end += 1
+        if cache is not None:
+            for start in range(pos, end):
+                cache[start] = end
+        return end
+
+    @classmethod
     def _framing_gap_ends(
-        text: str, pos: int, spellings: set[str], next_char: str = ""
+        cls,
+        text: str,
+        pos: int,
+        spellings: set[str],
+        next_char: str = "",
+        cache: dict[Any, Any] | None = None,
     ) -> set[int]:
         """Ends of framing pieces starting at *pos* in *text*.
 
@@ -1891,32 +1924,69 @@ class SglangStreamingPostProcessor:
         Only spellings of specials actually in the pending ids
         are offered, so ordinary text that happens to spell a
         marker is never skipped as framing.
+
+        The ends are bounded by the spellings, never by the
+        whitespace run length: a spelling with non-whitespace
+        can only start at *pos* or where its leading whitespace
+        meets the run's end, a whitespace-only spelling ends
+        where its own length lands or at the run's end, and
+        *next_char* resuming inside a run needs only its first
+        and last positions there -- any partition between them
+        is reachable by matching display whitespace and
+        gapping again. Enumerating every start and resume
+        position in the run made each gap check quadratic.
         """
         ends: set[int] = set()
-        ws_end = pos
-        while ws_end < len(text) and text[ws_end].isspace():
-            ws_end += 1
+        ws_end = cls._whitespace_run_end(text, pos, cache)
+
+        def resume_ends(start: int, run_end: int) -> None:
+            # First/last positions in (start, run_end) where
+            # the display could resume at *next_char*.
+            if not next_char or run_end - start < 2:
+                return
+            key = ("resume", run_end, next_char)
+            positions = cache.get(key) if cache is not None else None
+            if positions is None:
+                # Built for the whole run, whichever position
+                # in it asked first, and bisected per window
+                # so a long run is scanned once in total.
+                run_start = run_end
+                while run_start > 0 and text[run_start - 1].isspace():
+                    run_start -= 1
+                positions = [
+                    end for end in range(run_start, run_end) if text[end] == next_char
+                ]
+                if cache is not None:
+                    cache[key] = positions
+            first = bisect_right(positions, start)
+            if first < len(positions) and positions[first] < run_end:
+                ends.add(positions[first])
+                ends.add(positions[-1])
+
         if ws_end > pos:
             ends.add(ws_end)
-            if next_char:
-                for end in range(pos + 1, ws_end):
-                    if text[end] == next_char:
-                        ends.add(end)
+            resume_ends(pos, ws_end)
         for spelling in spellings:
             for variant in {spelling, spelling.strip()} - {""}:
-                for start in range(pos, ws_end + 1):
-                    if not text.startswith(variant, start):
+                if not variant.strip():
+                    # Whitespace-only: exact length from *pos*,
+                    # or the whole run. Starting it later in
+                    # the run only re-partitions whitespace the
+                    # resume ends already cover.
+                    if text.startswith(variant, pos):
+                        ends.add(pos + len(variant))
+                    if ws_end > pos:
+                        ends.add(ws_end)
+                    continue
+                leading = len(variant) - len(variant.lstrip())
+                for start in {pos, ws_end - leading}:
+                    if start < pos or not text.startswith(variant, start):
                         continue
                     end = start + len(variant)
                     ends.add(end)
-                    trail = end
-                    while trail < len(text) and text[trail].isspace():
-                        trail += 1
+                    trail = cls._whitespace_run_end(text, end, cache)
                     ends.add(trail)
-                    if next_char:
-                        for stop in range(end + 1, trail):
-                            if text[stop] == next_char:
-                                ends.add(stop)
+                    resume_ends(end, trail)
         return ends
 
     def _skipped_delta_aligns(
@@ -1927,6 +1997,9 @@ class SglangStreamingPostProcessor:
         spellings: set[str],
         in_string: bool,
         escaped: bool,
+        *,
+        gap_budget: int = 64,
+        in_string_gaps: bool = False,
     ) -> bool:
         """Whether *skipped_delta* is the display of ``decoded_text[pos:]``.
 
@@ -1935,10 +2008,16 @@ class SglangStreamingPostProcessor:
         interrupt -- a marker between a comma and the rest of
         the object must not make the comma unfindable. A gap
         inside a JSON string is data, not framing, so it never
-        aligns: that is what keeps a special token's `` 1``
-        inside a string value from being realigned away when
-        the skipped decode, which drops it, is located at the
-        closing quote instead. Trailing text past the display
+        aligns by default: that is what keeps a special
+        token's `` 1`` inside a string value from being
+        realigned away when the skipped decode, which drops
+        it, is located at the closing quote instead. The
+        caller may allow in-string gaps when accepting the
+        earliest boundary candidate, whose slice still
+        contains the marker whole for the framing filter to
+        judge by string state; without that, a shared-prefix
+        marker inside a string ate the comma before it the
+        same way as outside. Trailing text past the display
         must likewise be framing alone.
         """
         # String state after each display character; gaps do
@@ -1956,32 +2035,78 @@ class SglangStreamingPostProcessor:
             elif char == '"':
                 in_string = True
             states.append((in_string, escaped))
-        stack = [(pos, 0)]
+        # Matching greedily first is not enough: a marker
+        # spelling can share a prefix with the display text
+        # after it (``12 `` ahead of ``13]``), and consuming
+        # the shared ``1`` as display leaves the gap starting
+        # at ``2``, where no spelling matches, so the comma
+        # before the marker was eaten again. Every position
+        # therefore branches: match the display character, or
+        # gap over framing starting there. The match branch
+        # is explored first, and gap ends are computed only
+        # when a gap branch is actually reached after the
+        # match subtree fails -- computing them eagerly at
+        # every position rescanned a long shared-prefix
+        # spelling at each character of the display it
+        # resembled. Gap landings are budgeted by the caller
+        # (legitimate framing pieces in one pending batch are
+        # unbounded, so a fixed cap lost the comma again at
+        # 65 interleaved markers), visited states are capped
+        # linearly as the work bound, and the whitespace-run
+        # cache keeps each gap check from rescanning a run.
+        by_first_char: dict[str, set[str]] = {}
+        whitespace_spellings: set[str] = set()
+        for spelling in spellings:
+            for variant in {spelling, spelling.strip()} - {""}:
+                by_first_char.setdefault(variant[0], set()).add(spelling)
+                if variant[0].isspace():
+                    whitespace_spellings.add(spelling)
+        cache: dict[Any, Any] = {}
+        # (pos, index, kind): kind 0 match state, 1 gap
+        # evaluation for that state, 2 landing after a gap.
+        # Only gap landings count against the budget, so a
+        # long display that merely resembles a spelling
+        # still aligns by matching.
+        stack = [(pos, 0, 0)]
         visited: set[tuple[int, int]] = set()
+        gap_visited: set[tuple[int, int]] = set()
         attempts = 0
+        work_cap = 8192 + 16 * (len(decoded_text) - pos + len(skipped_delta))
         while stack:
-            pos, index = stack.pop()
-            while (
-                index < len(skipped_delta)
-                and pos < len(decoded_text)
-                and decoded_text[pos] == skipped_delta[index]
-            ):
-                pos += 1
-                index += 1
+            pos, index, kind = stack.pop()
+            if kind == 1:
+                if (pos, index) in gap_visited:
+                    continue
+                gap_visited.add((pos, index))
+                relevant = by_first_char.get(decoded_text[pos], set())
+                if decoded_text[pos].isspace():
+                    relevant = relevant | whitespace_spellings
+                next_char = skipped_delta[index] if index < len(skipped_delta) else ""
+                for end in self._framing_gap_ends(
+                    decoded_text, pos, relevant, next_char, cache
+                ):
+                    if end > pos:
+                        stack.append((end, index, 2))
+                continue
             if (pos, index) in visited:
                 continue
             visited.add((pos, index))
+            if len(visited) > work_cap:
+                return False
+            if kind == 2:
+                attempts += 1
+                if attempts > gap_budget:
+                    return False
             if index == len(skipped_delta) and pos == len(decoded_text):
                 return True
-            if pos >= len(decoded_text) or states[index][0]:
+            if pos >= len(decoded_text):
                 continue
-            attempts += 1
-            if attempts > 64:
-                return False
-            next_char = skipped_delta[index] if index < len(skipped_delta) else ""
-            for end in self._framing_gap_ends(decoded_text, pos, spellings, next_char):
-                if end > pos:
-                    stack.append((end, index))
+            if (in_string_gaps or not states[index][0]) and (
+                decoded_text[pos].isspace() or decoded_text[pos] in by_first_char
+            ):
+                stack.append((pos, index, 1))
+            if index < len(skipped_delta) and decoded_text[pos] == skipped_delta[index]:
+                stack.append((pos + 1, index + 1, 0))
         return False
 
     def _guided_delta_after_context_rewrite(
@@ -2133,6 +2258,7 @@ class SglangStreamingPostProcessor:
                     spellings,
                     in_string,
                     escaped,
+                    gap_budget=64 + len(pending_ids),
                 ):
                     return decoded_text[preferred:]
             candidates = {furthest, first_complete}
@@ -2174,6 +2300,12 @@ class SglangStreamingPostProcessor:
                     spellings,
                     in_string,
                     escaped,
+                    gap_budget=64 + len(pending_ids),
+                    # The earliest boundary's slice contains
+                    # any in-string marker whole, so alignment
+                    # may gap over it there; later candidates
+                    # could jump past string data.
+                    in_string_gaps=candidate == first_complete,
                 ):
                     return decoded_text[candidate:]
         if in_string or first_complete is not None:
@@ -2192,26 +2324,46 @@ class SglangStreamingPostProcessor:
             for token_id in context_ids
             if (spelling := self._skipped_token_spelling(token_id)) is not None
         }
+        gap_cache: dict[Any, Any] = {}
         if skipped_delta:
             located = decoded_text.find(skipped_delta, common)
             if 0 <= located - common <= 2048 and self._gap_only(
-                decoded_text, common, located, context_spellings | spellings
+                decoded_text,
+                common,
+                located,
+                context_spellings | spellings,
+                gap_cache,
             ):
                 return decoded_text[located:]
         else:
             for candidate in range(common + 1, min(len(decoded_text), common + 2048)):
                 if self._gap_only(
-                    decoded_text, common, candidate, context_spellings
+                    decoded_text, common, candidate, context_spellings, gap_cache
                 ) and self._gap_only(
-                    decoded_text, candidate, len(decoded_text), spellings
+                    decoded_text, candidate, len(decoded_text), spellings, gap_cache
                 ):
                     return decoded_text[candidate:]
         return delta_text
 
-    def _gap_only(self, text: str, start: int, end: int, spellings: set[str]) -> bool:
-        """Whether ``text[start:end]`` is framing pieces alone."""
+    def _gap_only(
+        self,
+        text: str,
+        start: int,
+        end: int,
+        spellings: set[str],
+        cache: dict[Any, Any] | None = None,
+    ) -> bool:
+        """Whether ``text[start:end]`` is framing pieces alone.
+
+        *cache* is shared across the fallback candidate loop:
+        a fresh whitespace-run cache per candidate rescanned
+        (and re-filled) the whole run for every candidate,
+        quadratic in the run length times the candidate cap.
+        """
         stack = [start]
         visited: set[int] = set()
+        if cache is None:
+            cache = {}
         while stack:
             pos = stack.pop()
             if pos == end:
@@ -2219,7 +2371,7 @@ class SglangStreamingPostProcessor:
             if pos in visited or pos > end:
                 continue
             visited.add(pos)
-            for gap_end in self._framing_gap_ends(text, pos, spellings):
+            for gap_end in self._framing_gap_ends(text, pos, spellings, cache=cache):
                 if start < gap_end <= end:
                     stack.append(gap_end)
         return False
