@@ -1132,6 +1132,7 @@ async def test_classify_worker_registers_classify_and_pooling(
 async def test_rerank_worker_registers_rerank(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.delenv("DYN_HEALTH_CHECK_PAYLOAD", raising=False)
     endpoint = Mock()
     endpoint.connection_id.return_value = "worker-1"
     endpoint.serve_endpoint = AsyncMock()

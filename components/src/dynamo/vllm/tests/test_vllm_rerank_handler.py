@@ -130,7 +130,6 @@ class TestGenerate:
         assert outputs == [[{"score": 0.9, "index": 1}]]
         vllm_request, _raw_request = serving.await_args.args
         assert vllm_request.top_n == 1
-        # Without a model on the wire request, the served model name is used.
         assert vllm_request.model == "reranker"
 
     @pytest.mark.asyncio
