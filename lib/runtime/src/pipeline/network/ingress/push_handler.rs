@@ -12,14 +12,13 @@ use crate::metrics::work_handler_perf::{
 use crate::pipeline::network::{StreamPrologueError, velo_response};
 use crate::pipeline::{ManyIn, RequestStream};
 use crate::telemetry::{LifecycleStage, LifecycleTrace};
-use crate::{dynamo_nvtx_mark, dynamo_nvtx_range};
+use crate::{dynamo_nvtx_keyed_range, dynamo_nvtx_request_mark, dynamo_nvtx_request_range};
 use futures::StreamExt;
 use prometheus::{Histogram, IntCounter, IntCounterVec, IntGauge};
 use serde::Deserialize;
 use std::sync::Arc;
 use std::time::Instant;
 use tracing::Instrument;
-use tracing::info_span;
 use velo::streaming::ByteItemBuilder;
 
 /// Metrics configuration for profiling work handlers
@@ -349,7 +348,7 @@ where
     /// frame. Captures the per-frame metrics, the publish-failure error
     /// classification (client-side disconnect vs. real failure), and the
     /// health-check notifier policy (notify only on non-error chunks and
-    /// at clean stream end).
+    /// at clean stream end, while the request is live).
     async fn pump_response_stream<U>(
         &self,
         mut stream: ManyOut<U>,
@@ -360,19 +359,21 @@ where
         Adapter: IngressResponseEncoder<U>,
     {
         let context = stream.context();
+        let nvtx_key = crate::nvtx::request_key(context.id());
 
         // TODO: Detect end-of-stream using Server-Sent Events (SSE)
         let mut send_complete_final = true;
         let mut saw_error_response = false;
+        let mut first_chunk_published = false;
         while let Some(resp) = stream.next().await {
             // Everything inside this range is Dynamo-side egress work for one
             // chunk. The gaps *between* consecutive `worker.egress.chunk` ranges
             // are the engine producing the next token — that split is the whole
             // point of the worker annotations. (Frontend-side receive/decode is
             // a separate, currently unannotated cost; do not attribute it here.)
-            let _nvtx_chunk = dynamo_nvtx_range!("worker.egress.chunk");
+            let _nvtx_chunk = dynamo_nvtx_keyed_range!("worker.egress.chunk", nvtx_key);
             tracing::trace!("Sending response: {:?}", resp);
-            let nvtx_encode = dynamo_nvtx_range!("worker.egress.encode");
+            let nvtx_encode = dynamo_nvtx_keyed_range!("worker.egress.encode", nvtx_key);
             // Inline, not a helper: its future would first move each ~1 KB response into itself.
             let frame = match publisher.new_item() {
                 Some(mut item) => self
@@ -405,14 +406,19 @@ where
             saw_error_response |= is_error;
             // Notify before the publish: engine progress counts even if the send fails.
             // Error chunks do not prove health, so they never reset the canary.
-            if !is_error && let Some(notifier) = self.endpoint_health_check_notifier.get() {
+            // Neither do chunks of a stopped or killed request: the backend answers
+            // the cancel with an abort frame even when its engine is stuck.
+            if !is_error
+                && let Some(notifier) = self.endpoint_health_check_notifier.get()
+                && !context.is_stopped()
+            {
                 notifier.notify_one();
             }
             let payload = encoded.bytes;
             if let Some(m) = self.metrics() {
                 m.response_bytes.inc_by(payload.len() as u64);
             }
-            let nvtx_publish = dynamo_nvtx_range!("worker.egress.publish");
+            let nvtx_publish = dynamo_nvtx_keyed_range!("worker.egress.publish", nvtx_key);
             let publish_result = payload.publish(publisher).await;
             drop(nvtx_publish);
             if let Err(send_err) = publish_result {
@@ -448,6 +454,10 @@ where
                         .inc();
                 }
                 break;
+            }
+            if !first_chunk_published {
+                first_chunk_published = true;
+                dynamo_nvtx_request_mark!("worker.egress.first_chunk", context.id());
             }
             if encoded.stop_stream {
                 // Dropping the engine stream after the terminal frame is sent
@@ -514,11 +524,11 @@ where
                     }
                 }
             }
-            // Only notify on stream completion if no error responses were seen
-            if let (false, Some(notifier)) = (
-                saw_error_response,
-                self.endpoint_health_check_notifier.get(),
-            ) {
+            // Only notify on clean completion of a live request with no error responses.
+            if !saw_error_response
+                && let Some(notifier) = self.endpoint_health_check_notifier.get()
+                && !context.is_stopped()
+            {
                 notifier.notify_one();
             }
         }
@@ -592,7 +602,7 @@ struct ParsedRequest<Req> {
 /// open, `segment.generate`, prologue, pump — lives in
 /// [`Ingress::handle_payload_shared`] below.
 #[async_trait]
-trait IngressDispatch: Send + Sync {
+trait IngressDispatch<T> {
     type Request: PipelineIO;
 
     async fn parse_and_build_request(
@@ -603,7 +613,7 @@ trait IngressDispatch: Send + Sync {
 }
 
 #[async_trait]
-impl<T, U, Adapter> IngressDispatch for Ingress<SingleIn<T>, ManyOut<U>, Adapter>
+impl<T, U, Adapter> IngressDispatch<T> for Ingress<SingleIn<T>, ManyOut<U>, Adapter>
 where
     T: Data + for<'de> Deserialize<'de> + std::fmt::Debug,
     U: Data + std::fmt::Debug,
@@ -661,7 +671,7 @@ where
 }
 
 #[async_trait]
-impl<T, U, Adapter> IngressDispatch for Ingress<ManyIn<T>, ManyOut<U>, Adapter>
+impl<T, U, Adapter> IngressDispatch<T> for Ingress<ManyIn<T>, ManyOut<U>, Adapter>
 where
     T: Data + for<'de> Deserialize<'de> + std::fmt::Debug,
     U: Data + std::fmt::Debug,
@@ -805,7 +815,8 @@ where
         mut publisher: P,
     ) -> Result<(), PipelineError>
     where
-        Self: IngressDispatch<Request = Req>,
+        Req: crate::pipeline::RequestInput,
+        Self: IngressDispatch<Req::Item, Request = Req>,
         P: ResponsePublisher,
     {
         let request_context = request.context();
@@ -814,20 +825,22 @@ where
         // Dispatch into the engine. For a Python worker this covers the pyo3
         // bridge crossing that builds the response generator, not token
         // generation itself.
-        let nvtx_generate = dynamo_nvtx_range!("worker.ingress.generate");
+        let nvtx_generate =
+            dynamo_nvtx_request_range!("worker.ingress.generate", request_context.id());
         let stream = async {
             let engine = self
                 .engine
                 .get()
                 .ok_or_else(|| anyhow::anyhow!("Ingress has no engine"))?;
-            async {
-                // Held until the engine returns its stream, so the engine never
-                // sees a second call with this id at once.
-                let _claim = self.in_flight_ids.claim(request_context.id())?;
-                engine.generate(request).await
-            }
-            .instrument(lifecycle.start(LifecycleStage::RequestDispatch))
-            .await
+            // Enter only for the claim, so stream tasks cannot retain dispatch.
+            let request_dispatch = lifecycle.start(LifecycleStage::RequestDispatch);
+            // Held until the engine returns its stream, so the engine never
+            // sees a second call with this id at once.
+            let _claim =
+                request_dispatch.in_scope(|| self.in_flight_ids.claim(request_context.id()))?;
+            let stream = engine.generate(request).await;
+            drop(request_dispatch);
+            stream
         }
         .instrument(worker_operation.clone())
         .await
@@ -865,7 +878,7 @@ where
                     })?;
                 }
                 if prologue_sent {
-                    dynamo_nvtx_mark!("worker.ingress.prologue_sent");
+                    dynamo_nvtx_request_mark!("worker.ingress.prologue_sent", request_context.id());
                 }
                 WORK_HANDLER_TIME_TO_FIRST_RESPONSE_SECONDS
                     .observe(start_time.elapsed().as_secs_f64());
@@ -937,11 +950,15 @@ where
         request_id: Option<String>,
     ) -> Result<(), PipelineError>
     where
-        Self: IngressDispatch<Request = Req>,
+        Req: crate::pipeline::RequestInput,
+        Self: IngressDispatch<Req::Item, Request = Req>,
     {
         // Outer band for one request's entire time inside the worker, from wire
         // arrival to terminal frame. Held across awaits, hence a start/end range.
-        let _nvtx_request = dynamo_nvtx_range!("worker.ingress.request");
+        // Keyed from the transport's `request-id` header, which is known before the body
+        // is parsed; without one these ranges carry no key.
+        let nvtx_key = request_id.as_deref().and_then(crate::nvtx::request_key);
+        let _nvtx_request = dynamo_nvtx_keyed_range!("worker.ingress.request", nvtx_key);
 
         let t2_wallclock_ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -982,7 +999,7 @@ where
         // readers capture the current span and live until the request ends.
         // They must inherit handle_payload, not prolong worker.admission.
         let worker_admission = lifecycle.start(LifecycleStage::WorkerAdmission);
-        let nvtx_parse = dynamo_nvtx_range!("worker.ingress.parse_request");
+        let nvtx_parse = dynamo_nvtx_keyed_range!("worker.ingress.parse_request", nvtx_key);
         let ParsedRequest {
             request,
             response_connection_info,
@@ -1026,7 +1043,8 @@ where
         match advertised_mode {
             ResponsePlaneMode::Tcp => {
                 tracing::trace!("creating tcp response stream");
-                let nvtx_open = dynamo_nvtx_range!("worker.ingress.open_response_stream");
+                let nvtx_open =
+                    dynamo_nvtx_keyed_range!("worker.ingress.open_response_stream", nvtx_key);
                 // The writer can outlive the publisher or fail before ingress returns.
                 // Keep the same metric guard alive until both are done.
                 let writer_guard = if self.track_response_completion.get() == Some(&true) {
@@ -1097,7 +1115,8 @@ where
             }
             ResponsePlaneMode::Quic => {
                 tracing::trace!("creating QUIC response sender");
-                let nvtx_open = dynamo_nvtx_range!("worker.ingress.open_response_stream");
+                let nvtx_open =
+                    dynamo_nvtx_keyed_range!("worker.ingress.open_response_stream", nvtx_key);
                 let response_pool = self.quic_response_client_pool()?;
                 let publisher = response_pool
                     .sender_with_cancellation_metric(
@@ -1140,47 +1159,12 @@ where
 }
 
 #[async_trait]
-impl<T, U, Adapter> PushWorkHandler for Ingress<SingleIn<T>, ManyOut<U>, Adapter>
+impl<Req, U, Adapter> PushWorkHandler for Ingress<Req, ManyOut<U>, Adapter>
 where
-    T: Data + for<'de> Deserialize<'de> + std::fmt::Debug,
+    Req: PipelineIO + Sync + crate::pipeline::RequestInput,
     U: Data + std::fmt::Debug,
-    Adapter: IngressPayloadAdapter<T, U> + Send + Sync + 'static,
-{
-    fn bind_endpoint(&self, endpoint: &crate::component::Endpoint) {
-        self.bind_endpoint_config(endpoint);
-    }
-
-    fn add_metrics(
-        &self,
-        endpoint: &crate::component::Endpoint,
-        metrics_labels: Option<&[(&str, &str)]>,
-    ) -> Result<()> {
-        // Call the inherent `Ingress::add_metrics`, not this trait method.
-        Ingress::add_metrics(self, endpoint, metrics_labels)
-    }
-
-    fn set_endpoint_health_check_notifier(&self, notifier: Arc<tokio::sync::Notify>) -> Result<()> {
-        self.endpoint_health_check_notifier
-            .set(notifier)
-            .map_err(|_| anyhow::anyhow!("Endpoint health check notifier already set"))?;
-        Ok(())
-    }
-
-    async fn handle_payload(
-        &self,
-        payload: Bytes,
-        request_id: Option<String>,
-    ) -> Result<(), PipelineError> {
-        self.handle_payload_shared(payload, request_id).await
-    }
-}
-
-#[async_trait]
-impl<T, U, Adapter> PushWorkHandler for Ingress<ManyIn<T>, ManyOut<U>, Adapter>
-where
-    T: Data + for<'de> Deserialize<'de> + std::fmt::Debug,
-    U: Data + std::fmt::Debug,
-    Adapter: IngressPayloadAdapter<T, U> + Send + Sync + 'static,
+    Adapter: IngressPayloadAdapter<Req::Item, U> + Send + Sync + 'static,
+    Self: IngressDispatch<Req::Item, Request = Req>,
 {
     fn bind_endpoint(&self, endpoint: &crate::component::Endpoint) {
         self.bind_endpoint_config(endpoint);
@@ -1303,6 +1287,10 @@ mod tests {
     struct AdmissionCapture {
         started: Arc<AtomicBool>,
         closed: Arc<AtomicBool>,
+        dispatch_closed: Arc<AtomicBool>,
+        dispatch_entered: Arc<AtomicBool>,
+        // Stands in for a response stream task that outlives generate().
+        stream_span: Arc<std::sync::Mutex<Option<tracing::Span>>>,
     }
 
     impl<S> tracing_subscriber::Layer<S> for AdmissionCapture
@@ -1320,9 +1308,17 @@ mod tests {
             }
         }
 
+        fn on_enter(&self, id: &tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+            if ctx.span(id).unwrap().metadata().name() == "request.dispatch" {
+                self.dispatch_entered.store(true, Ordering::SeqCst);
+            }
+        }
+
         fn on_close(&self, id: tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
-            if ctx.span(&id).unwrap().metadata().name() == "worker.admission" {
-                self.closed.store(true, Ordering::SeqCst);
+            match ctx.span(&id).unwrap().metadata().name() {
+                "worker.admission" => self.closed.store(true, Ordering::SeqCst),
+                "request.dispatch" => self.dispatch_closed.store(true, Ordering::SeqCst),
+                _ => {}
             }
         }
     }
@@ -1343,6 +1339,16 @@ mod tests {
                 self.1,
                 "admission must close before generation, while the TCP reader is still alive"
             );
+            if self.1 {
+                assert_eq!(
+                    tracing::Span::current()
+                        .metadata()
+                        .map(|metadata| metadata.name()),
+                    Some("worker.operation"),
+                    "generation must not retain request.dispatch"
+                );
+            }
+            *self.0.stream_span.lock().unwrap() = Some(tracing::Span::current());
             anyhow::bail!("admission probe finished")
         }
     }
@@ -1389,7 +1395,7 @@ mod tests {
                             let (mut socket, _) = listener.accept().await.unwrap();
                             let _ = tokio::io::copy(&mut socket, &mut tokio::io::sink()).await;
                         });
-                        let engine = Arc::new(AdmissionProbe(capture, inference && rooted));
+                        let engine = Arc::new(AdmissionProbe(capture.clone(), inference && rooted));
                         let ingress = if inference {
                             TestIngress::for_engine_with_lifecycle_role(
                                 engine,
@@ -1438,6 +1444,18 @@ mod tests {
                         .expect("local admission probe timed out")
                         .unwrap_err();
                         assert!(error.to_string().contains("admission probe finished"));
+                        assert!(capture.stream_span.lock().unwrap().is_some());
+                        assert_eq!(
+                            capture.dispatch_entered.load(Ordering::SeqCst),
+                            inference && rooted,
+                            "dispatch must enter before generation initializes its trace context"
+                        );
+                        assert_eq!(
+                            capture.dispatch_closed.load(Ordering::SeqCst),
+                            inference && rooted,
+                            "dispatch must close when generate() returns, while a stream task \
+                             still holds the span current inside it"
+                        );
                         peer.abort();
                         let _ = peer.await;
                     }
@@ -1595,14 +1613,8 @@ mod tests {
         /// Frontend sent `ControlMessage::Stop`; the control reader called
         /// `context.stop()` (see `tcp/client.rs`).
         Stop,
-        /// Frontend sent `ControlMessage::Kill`; the control reader called
-        /// `context.kill()`.
+        /// Frontend sent `ControlMessage::Kill` (or TCP read error killed the context).
         Kill,
-        /// The response-stream reader hit a TCP read error and called
-        /// `context.kill()` (`tcp/client.rs`, "tcp stream read error").
-        /// Indistinguishable from `Kill` at the context level, which is
-        /// exactly why `is_stopped()` alone is too coarse a guard.
-        ConnectionReadError,
         /// The transport died with the client still attached and the context
         /// live — a genuine failure that must stay classified as an error.
         TransportOnly,
@@ -1625,7 +1637,7 @@ mod tests {
         // Capacity covers every content frame, so a send only fails once the
         // receiver is gone — never merely because the channel is full.
         let (tx, mut rx) = tokio::sync::mpsc::channel(content_frames + 8);
-        let publisher = StreamSender { tx, prologue: None };
+        let publisher = StreamSender::for_request(tx);
 
         let ctx = Context::new(serde_json::json!({}));
         let engine_ctx = ctx.context();
@@ -1671,7 +1683,7 @@ mod tests {
         // drops the request, which kills the worker's writer task.
         match teardown {
             Teardown::Stop => engine_ctx.stop(),
-            Teardown::Kill | Teardown::ConnectionReadError => engine_ctx.kill(),
+            Teardown::Kill => engine_ctx.kill(),
             Teardown::TransportOnly => {}
         }
         drop(rx);
@@ -1720,18 +1732,6 @@ mod tests {
         );
     }
 
-    /// The concrete regression: `tcp/client.rs` calls `context.kill()` on a TCP
-    /// read error ("tcp stream read error, closing connection"). That path must
-    /// remain visible in `dynamo_component_errors_total`.
-    #[tokio::test]
-    async fn test_publish_final_after_connection_read_error_is_still_an_error() {
-        let (publish_final, _) = run_teardown_race(3, Teardown::ConnectionReadError).await;
-        assert_eq!(
-            publish_final, 1,
-            "a dropped connection must not be silently reclassified as a benign teardown"
-        );
-    }
-
     /// Guards against suppressing too much: with the context still live, a failed
     /// `complete_final` is a real transport failure and must still be counted.
     #[tokio::test]
@@ -1757,7 +1757,7 @@ mod tests {
 
         let content_frames = 3;
         let (tx, mut rx) = tokio::sync::mpsc::channel(content_frames + 8);
-        let publisher = StreamSender { tx, prologue: None };
+        let publisher = StreamSender::for_request(tx);
 
         let ctx = Context::new(serde_json::json!({}));
         let content: Vec<TestResponse> = (0..content_frames)
@@ -1805,12 +1805,14 @@ mod tests {
         );
     }
 
-    /// Run the pump with a health-check notifier set and a publisher whose
-    /// receiver is already gone, so every `send` fails. This models a client
-    /// that left before the engine produced its first chunk.
+    /// Run the pump with a health-check notifier set, after `teardown` stops or
+    /// kills the request context (`TransportOnly` leaves it live). With
+    /// `receiver_alive` false every `send` fails, as when the client has left.
     /// Returns whether the pump left a notification permit for the canary.
-    async fn pump_with_dead_publisher(
+    async fn pump_resets_canary(
         engine: impl Stream<Item = TestResponse> + Send + 'static,
+        teardown: Teardown,
+        receiver_alive: bool,
     ) -> bool {
         let ingress = TestIngress::new();
         let notifier = Arc::new(tokio::sync::Notify::new());
@@ -1819,12 +1821,18 @@ mod tests {
             .unwrap();
 
         let (tx, rx) = tokio::sync::mpsc::channel(8);
-        drop(rx);
-        let publisher = StreamSender { tx, prologue: None };
+        let _rx = receiver_alive.then_some(rx);
+        let publisher = StreamSender::for_request(tx);
 
         let ctx = Context::new(serde_json::json!({}));
+        let engine_ctx = ctx.context();
+        match teardown {
+            Teardown::Stop => engine_ctx.stop(),
+            Teardown::Kill => engine_ctx.kill(),
+            Teardown::TransportOnly => {}
+        }
         let response_stream: ManyOut<TestResponse> =
-            ResponseStream::new(Box::pin(engine), ctx.context());
+            ResponseStream::new(Box::pin(engine), engine_ctx);
         ingress
             .pump_response_stream(response_stream, &publisher, RequestPlanePayloadCodec::Json)
             .await;
@@ -1841,7 +1849,7 @@ mod tests {
     async fn publish_failure_with_engine_progress_still_resets_canary() {
         let chunk = TestResponse::from_data(serde_json::json!({ "token": 0 }));
         assert!(
-            pump_with_dead_publisher(stream::iter([chunk])).await,
+            pump_resets_canary(stream::iter([chunk]), Teardown::TransportOnly, false).await,
             "a produced non-error chunk must reset the canary even when the publish fails"
         );
     }
@@ -1851,8 +1859,40 @@ mod tests {
     #[tokio::test]
     async fn error_only_output_does_not_reset_canary() {
         assert!(
-            !pump_with_dead_publisher(stream::iter(vec![TestResponse::from_error("boom")])).await,
+            !pump_resets_canary(
+                stream::iter(vec![TestResponse::from_error("boom")]),
+                Teardown::TransportOnly,
+                false,
+            )
+            .await,
             "an error-only chunk must not reset the canary"
+        );
+    }
+
+    /// A client timeout kills the request, and the backend answers
+    /// with a token-less `cancelled` frame even when its engine is frozen.
+    /// Neither that frame (dead receiver: the per-frame site) nor the clean end
+    /// of the cancelled stream (live receiver: the end-of-stream site) may
+    /// reset the canary. The clean end of a live stream, even an empty one,
+    /// still does.
+    #[tokio::test]
+    async fn cancelled_request_does_not_reset_canary() {
+        let cancelled = || {
+            stream::iter([TestResponse::from_data(
+                serde_json::json!({ "token_ids": [], "finish_reason": "cancelled" }),
+            )])
+        };
+        for teardown in [Teardown::Stop, Teardown::Kill] {
+            for receiver_alive in [false, true] {
+                assert!(
+                    !pump_resets_canary(cancelled(), teardown, receiver_alive).await,
+                    "{teardown:?} (receiver_alive={receiver_alive}): a cancelled request must not reset the canary"
+                );
+            }
+        }
+        assert!(
+            pump_resets_canary(stream::empty(), Teardown::TransportOnly, true).await,
+            "the clean end of a live stream must reset the canary"
         );
     }
 }
