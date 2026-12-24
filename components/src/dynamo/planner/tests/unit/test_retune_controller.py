@@ -834,9 +834,9 @@ async def test_a_new_throughput_interval_is_applied_with_its_own_warmup(
         )
 
     sweeps.default = _scored(
-        lambda c, _r: (
-            2.0 if c.planner["throughput_adjustment_interval_seconds"] == 20 else 1.0
-        ),
+        lambda c, _r: 2.0
+        if c.planner["throughput_adjustment_interval_seconds"] == 20
+        else 1.0,
         interval_observations={10: buckets(10), 20: buckets(20)},
         predictor_warmup_errors={} if warmup_error is None else {20: warmup_error},
     )

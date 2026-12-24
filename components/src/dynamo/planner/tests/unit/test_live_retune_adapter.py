@@ -312,7 +312,7 @@ async def test_rebuilt_real_controllers_never_sweep_at_once():
         await engine.shutdown()
 
     assert overlaps == []
-    (_, k0), (_, k1) = order
+    ((_, k0), (_, k1)) = order
     assert [g for g, _ in order] == [0, 1] and k0 == k1
     (decision,) = effects.retune_decisions
     assert decision.window_index == k0

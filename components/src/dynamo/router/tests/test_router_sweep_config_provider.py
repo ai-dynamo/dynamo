@@ -382,11 +382,9 @@ def test_public_router_preserves_external_fpm_path_and_controls(
     controls = {"correction": {"enabled": False}}
     if nested_path is not None:
         controls["fpm_interpolation"] = {
-            "fpm_parquet_path": (
-                fpm_path
-                if nested_path == "matching"
-                else str(tmp_path / "other.parquet")
-            )
+            "fpm_parquet_path": fpm_path
+            if nested_path == "matching"
+            else str(tmp_path / "other.parquet")
         }
     engine = {
         "mode": "disaggregated",

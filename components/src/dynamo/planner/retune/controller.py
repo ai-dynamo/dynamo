@@ -838,11 +838,9 @@ class RetuneController:
             end_s,
             len(candidates),
             replicas,
-            (
-                ""
-                if verified
-                else " (unverified: the window began before this controller)"
-            ),
+            ""
+            if verified
+            else " (unverified: the window began before this controller)",
         )
         return None
 

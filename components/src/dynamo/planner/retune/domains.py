@@ -683,11 +683,9 @@ def _predictor_candidates(
 
 
 def _preset_entries(
-    search: (
-        type[ScalingPolicySearch]
-        | type[LoadSensitivitySearch]
-        | type[LoadPredictorSearch]
-    ),
+    search: type[ScalingPolicySearch]
+    | type[LoadSensitivitySearch]
+    | type[LoadPredictorSearch],
     group: str,
     control: Any,
 ) -> list[str | dict[str, Any]]:
@@ -714,11 +712,9 @@ def _preset_entries(
     try:
         entries = search.model_validate({"preset": control.preset}).preset
         return [
-            (
-                mapping_model.model_validate(entry).model_dump()
-                if isinstance(entry, dict)
-                else entry
-            )
+            mapping_model.model_validate(entry).model_dump()
+            if isinstance(entry, dict)
+            else entry
             for entry in entries
         ]
     except ValidationError as error:
