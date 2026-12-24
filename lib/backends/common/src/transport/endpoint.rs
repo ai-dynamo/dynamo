@@ -79,9 +79,14 @@ impl HttpEndpoint {
 
     /// Whether the host is a loopback IP address or `localhost`.
     pub fn is_loopback(&self) -> bool {
-        match self.endpoint.host() {
+        Self::is_loopback_url(&self.endpoint)
+    }
+
+    /// Whether a parsed URL has a loopback host.
+    pub fn is_loopback_url(url: &url::Url) -> bool {
+        match url.host() {
             Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.to_canonical().is_loopback(),
             Some(url::Host::Domain(name)) => {
                 name.trim_end_matches('.').eq_ignore_ascii_case("localhost")
             }
@@ -317,6 +322,8 @@ mod tests {
         for (url, expected) in [
             ("http://127.0.0.2:8000", true),
             ("http://[::1]:8000", true),
+            ("http://[::ffff:127.0.0.1]:8000", true),
+            ("http://[::ffff:192.0.2.1]:8000", false),
             ("https://LOCALHOST.:8000/triton", true),
             ("https://triton.example:8000", false),
         ] {
