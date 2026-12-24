@@ -3680,3 +3680,222 @@ class TestGuidedJsonEleventhReviewRegressions:
         elapsed = time.perf_counter() - start
         assert content == "{}\t" + " " * count + "{}"
         assert elapsed < 5.0, elapsed
+
+    def test_plain_chat_cleanup_does_not_eat_the_stop(self):
+        # A lone space token is retained with its context
+        # because its standalone decode strips it. Cleanup
+        # then deletes that space before the next frame's
+        # comma, and slicing by the old context length ate
+        # the comma itself: a stop on it never matched and
+        # the tail streamed past the stop. The pending
+        # contribution after the deleted hidden whitespace
+        # is the delta now; whitespace already emitted keeps
+        # the old slice (see the cleanup stop test above).
+        class _PlainCleanupTokenizer:
+            _pieces = {1: "hello", 2: " ", 3: ",", 4: "tail", 5: ".", 6: "!"}
+            _special_ids = set()
+            all_special_tokens = []
+            all_special_ids = []
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                text = "".join(self._pieces[token_id] for token_id in token_ids)
+                for punct in ".,!?;:":
+                    text = text.replace(" " + punct, punct)
+                return text[1:] if text.startswith(" ") else text
+
+        plain = {"guided_json_is_content": False, "reasoning_parser": None}
+        for punct_id, punct in ((3, ","), (5, "."), (6, "!")):
+            content, _, post_stop = self._run(
+                _PlainCleanupTokenizer(),
+                [[1], [2], [punct_id], [4]],
+                stop_strings={punct},
+                **plain,
+            )
+            assert content == "hello ", punct
+            content, _, post_stop = self._run(
+                _PlainCleanupTokenizer(),
+                [[1], [2], [punct_id, 4]],
+                stop_strings={punct},
+                **plain,
+            )
+            assert content == "hello ", punct
+            assert post_stop == 1, punct
+            content, _, _ = self._run(
+                _PlainCleanupTokenizer(), [[1], [2], [punct_id], [4]], **plain
+            )
+            assert content == "hello " + punct + "tail", punct
+            # The space flushed in the same batch as ``hello``
+            # was already emitted; cleanup deleting it before
+            # the punctuation must not eat the stop either.
+            content, _, post_stop = self._run(
+                _PlainCleanupTokenizer(),
+                [[1, 2], [punct_id, 4]],
+                stop_strings={punct},
+                **plain,
+            )
+            assert content == "hello ", punct
+            assert post_stop == 1, punct
+
+    def test_string_state_from_earlier_frame_preserves_space(self):
+        # The string opens in one frame, ``x`` follows, then a
+        # skipped two-space token, a comma and the close.
+        # Cleanup leaves one surviving space in the raw delta;
+        # the rolling decode context holds only ``x``, so
+        # alignment read the frame as outside the string and
+        # advanced past that space, dropping it from the
+        # value. The framing filter's stream state knows the
+        # string is open.
+        class _StringSpaceTokenizer:
+            _pieces = {
+                1: '{"v":"',
+                2: "x",
+                3: "  ",
+                4: ",",
+                5: '"}',
+                6: "y",
+                7: 'x"',
+            }
+            _special_ids = {3}
+            all_special_tokens = ["  "]
+            all_special_ids = [3]
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                text = "".join(
+                    self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+                for punct in ".,!?;:":
+                    text = text.replace(" " + punct, punct)
+                return text
+
+        for batches in (
+            [[1], [2], [3, 4, 5]],
+            [[1, 2], [3, 4, 5]],
+            [[1], [2, 6], [3, 4, 5]],
+            [[1], [2], [3], [4, 5]],
+        ):
+            content, _, _ = self._run(_StringSpaceTokenizer(), batches)
+            # Split before the comma, both spaces already
+            # streamed and cannot be retracted by cleanup.
+            expected = (
+                '{"v":"xy ,"}'
+                if [2, 6] in batches
+                else '{"v":"x  ,"}'
+                if [3] in batches
+                else '{"v":"x ,"}'
+            )
+            assert content == expected, batches
+        # A string closed in the previous frame reads as
+        # opening in the rolling context alone (``x"``); the
+        # stream state says closed, so the surviving space
+        # outside the string drops like every other batching.
+        content, _, _ = self._run(_StringSpaceTokenizer(), [[1], [7], [3, 4, 5]])
+        assert content == '{"v":"x","}'
+        # Stop accounting re-decodes prefixes after the filter
+        # closed the string; judged by the frame's starting
+        # state, the closing token follows the comma stop.
+        content, _, post_stop = self._run(
+            _StringSpaceTokenizer(),
+            [[1], [2], [3, 4, 5]],
+            scored=True,
+            stop_strings={","},
+        )
+        assert content == '{"v":"x '
+        assert post_stop == 1
+
+    def test_ambiguous_markers_dead_landings_keep_comma(self):
+        # Each ``12 `` marker before an ordinary ``13`` also
+        # makes the ``2`` spelling (a separate skipped id at
+        # the batch end) available as a dead gap once the
+        # shared ``1`` is matched as display, with landings
+        # either side of its space. Counting dead landings
+        # against the same budget as the selected alignment
+        # exhausted it at 100 markers and the slice dropped
+        # the comma; selected gaps consume text and dead
+        # branches are bounded by visited states instead.
+        class _AmbiguousTokenizer:
+            _pieces = {
+                1: "[1",
+                2: "1 ",
+                3: ",",
+                4: "12 ",
+                5: "13",
+                6: "]",
+                7: "2",
+            }
+            _special_ids = {2, 4, 7}
+            all_special_tokens = ["1 ", "12 ", "2"]
+            all_special_ids = [2, 4, 7]
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                text = "".join(
+                    self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+                for punct in ".,!?;:":
+                    text = text.replace(" " + punct, punct)
+                return text
+
+        for count in (100, 200):
+            content, _, _ = self._run(
+                _AmbiguousTokenizer(),
+                [[1, 2], [3] + [4, 5] * count + [6, 7]],
+            )
+            assert content == "[1," + "13" * count + "]", count
+            content, _, post_stop = self._run(
+                _AmbiguousTokenizer(),
+                [[1, 2], [3] + [4, 5] * count + [6, 7]],
+                scored=True,
+                stop_strings={","},
+            )
+            assert content == "[1", count
+            assert post_stop == 2 * count + 2, count
+
+    def test_many_distinct_markers_gap_check_is_linear(self):
+        # Distinct markers sharing a first character after a
+        # cleanup-shifted comma: every gap check scanned all
+        # spellings, so aligning across n markers was
+        # quadratic in one synchronous flush. The prefix
+        # index walks only the text present.
+        count = 3000
+        pieces = {1: "[1", 2: "1 ", 3: ",", 4: "13]"}
+        pieces.update({100 + i: f"<|extra_{i}|>" for i in range(count)})
+
+        class _DistinctTokenizer:
+            _pieces = pieces
+            _special_ids = {2} | {100 + i for i in range(count)}
+            all_special_tokens = ["1 "] + [f"<|extra_{i}|>" for i in range(count)]
+            all_special_ids = [2] + [100 + i for i in range(count)]
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                text = "".join(
+                    self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+                for punct in ".,!?;:":
+                    text = text.replace(" " + punct, punct)
+                return text
+
+        start = time.perf_counter()
+        content, _, _ = self._run(
+            _DistinctTokenizer(),
+            [[1, 2], [3] + [100 + i for i in range(count)] + [4]],
+        )
+        elapsed = time.perf_counter() - start
+        assert content == "[1,13]"
+        assert elapsed < 5.0, elapsed
+        # One distinct marker per batch the other way: the
+        # marker index is cached and each spelling joins it
+        # once, instead of rescanning every registered and
+        # discovered marker on every delta.
+        start = time.perf_counter()
+        content, _, _ = self._run(
+            _DistinctTokenizer(),
+            [[1, 2], [3]] + [[100 + i] for i in range(count)] + [[4]],
+        )
+        elapsed = time.perf_counter() - start
+        assert content == "[1,13]"
+        assert elapsed < 5.0, elapsed

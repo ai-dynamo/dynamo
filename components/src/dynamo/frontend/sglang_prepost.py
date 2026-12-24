@@ -1307,6 +1307,8 @@ class SglangStreamingPostProcessor:
         self._guided_framing_in_string = False
         self._guided_framing_escaped = False
         self._guided_framing_pending = ""
+        self._guided_framing_marker_index: list[Any] | None = None
+        self._guided_frame_string_state: tuple[bool, bool, bool] | None = None
         # IDs whose text the framing filter is holding, with their
         # ranges relative to the held text (a range may start before
         # it when one token straddles the hold), the decode context
@@ -1326,6 +1328,12 @@ class SglangStreamingPostProcessor:
         # always complete (e.g. Qwen3.6 skips <tts_pad> without
         # listing it), so the list alone cannot identify framing.
         self._guided_framing_discovered_markers: set[str] = set()
+        # Discovered spellings not yet in the marker trie.
+        # Diffing the whole discovered set against the trie on
+        # every delta made a stream of distinct one-marker
+        # batches quadratic again, so learning queues here and
+        # the filter drains only what is new.
+        self._guided_framing_unindexed_markers: set[str] = set()
         # Shared per-tokenizer cache (see the class attribute); a
         # tokenizer that cannot be weak-referenced or hashed falls back
         # to a private cache for this request.
@@ -1808,6 +1816,16 @@ class SglangStreamingPostProcessor:
         if not self._pending_decode_ids:
             return ""
 
+        # Snapshot the filter's string state at this frame's
+        # start: stop accounting re-decodes prefixes of this
+        # frame after the filter has consumed it (and possibly
+        # closed the string), and must judge them by the state
+        # the frame began in.
+        self._guided_frame_string_state = (
+            self._guided_framing_in_string,
+            self._guided_framing_escaped,
+            not self._guided_framing_pending,
+        )
         context_text = self._decode_ids(self._decode_context_ids)
         decoded_text = self._decode_ids(
             self._decode_context_ids + self._pending_decode_ids
@@ -1884,6 +1902,41 @@ class SglangStreamingPostProcessor:
             delta_text = self._guided_delta_after_context_rewrite(
                 context_ids, token_ids, context_text, decoded_text, delta_text
             )
+        elif not decoded_text.startswith(context_text):
+            # Plain chat rewrites a retained whitespace context
+            # the same way: ``hello`` + a lone space token (kept
+            # with its context, since its standalone decode hides
+            # it) + a comma decodes to ``hello,`` once cleanup
+            # deletes the space before the comma, and slicing by
+            # the old context length ate the comma -- a stop on
+            # it never matched and text past the stop streamed.
+            # When only whitespace at the context's tail was
+            # deleted, what follows the common prefix is the
+            # pending contribution. The guard is the retained
+            # token itself: a whitespace piece whose standalone
+            # decode hides part of it (a lone space stripping
+            # to nothing, two spaces to one). Other rewrites
+            # keep the old slice. ``hi  `` plus two periods
+            # contributes both periods, so a stop on ``.``
+            # completes at the first and the second counts
+            # post-stop, as in a single-batch decode.
+            piece = (
+                self._verified_token_piece(context_ids[-1], at_stream_start=False)
+                if context_ids
+                else None
+            )
+            if (
+                piece
+                and not piece.strip()
+                and piece != self._decode_ids(context_ids[-1:])
+            ):
+                common = 0
+                for context_char, decoded_char in zip(context_text, decoded_text):
+                    if context_char != decoded_char:
+                        break
+                    common += 1
+                if context_text[common:].strip() == "" and common < len(context_text):
+                    delta_text = decoded_text[common:]
         return delta_text
 
     @staticmethod
@@ -1907,12 +1960,58 @@ class SglangStreamingPostProcessor:
                 cache[start] = end
         return end
 
+    @staticmethod
+    def _framing_gap_index(spellings: set[str]) -> dict[str, Any]:
+        """Prefix index over marker spellings for gap checks.
+
+        Checking every spelling at every gap is quadratic when
+        one batch carries many distinct markers sharing a first
+        character (``<|extra_0|>`` .. ``<|extra_n|>``): each of
+        the n gaps rescanned all n spellings. The tries walk
+        only the text actually present, so a gap costs the
+        length of the piece it skips, however many spellings
+        were offered. Variants are the spelling and its
+        cleanup-trimmed form; the stripped trie records how
+        much leading whitespace each variant carries, for a
+        variant whose leading whitespace meets the end of a
+        whitespace run partway through it.
+        """
+        trie: dict[str, Any] = {}
+        stripped_trie: dict[str, Any] = {}
+        whitespace_trie: dict[str, Any] = {}
+        first_chars: set[str] = set()
+        for spelling in spellings:
+            for variant in {spelling, spelling.strip()} - {""}:
+                first_chars.add(variant[0])
+                if not variant.strip():
+                    node = whitespace_trie
+                    for char in variant:
+                        node = node.setdefault(char, {})
+                    node[""] = True
+                    continue
+                node = trie
+                for char in variant:
+                    node = node.setdefault(char, {})
+                node[""] = True
+                stripped = variant.lstrip()
+                leading = len(variant) - len(stripped)
+                node = stripped_trie
+                for char in stripped:
+                    node = node.setdefault(char, {})
+                node.setdefault("", set()).add(leading)
+        return {
+            "trie": trie,
+            "stripped_trie": stripped_trie,
+            "whitespace_trie": whitespace_trie,
+            "first_chars": first_chars,
+        }
+
     @classmethod
     def _framing_gap_ends(
         cls,
         text: str,
         pos: int,
-        spellings: set[str],
+        index: dict[str, Any],
         next_char: str = "",
         cache: dict[Any, Any] | None = None,
     ) -> set[int]:
@@ -1922,8 +2021,9 @@ class SglangStreamingPostProcessor:
         (or its cleanup-trimmed form) with whitespace around it,
         or the whitespace run up to where *next_char* resumes.
         Only spellings of specials actually in the pending ids
-        are offered, so ordinary text that happens to spell a
-        marker is never skipped as framing.
+        are offered (via :meth:`_framing_gap_index`), so
+        ordinary text that happens to spell a marker is never
+        skipped as framing.
 
         The ends are bounded by the spellings, never by the
         whitespace run length: a spelling with non-whitespace
@@ -1934,7 +2034,8 @@ class SglangStreamingPostProcessor:
         and last positions there -- any partition between them
         is reachable by matching display whitespace and
         gapping again. Enumerating every start and resume
-        position in the run made each gap check quadratic.
+        position in the run made each gap check quadratic, as
+        did scanning every spelling at each gap.
         """
         ends: set[int] = set()
         ws_end = cls._whitespace_run_end(text, pos, cache)
@@ -1963,30 +2064,43 @@ class SglangStreamingPostProcessor:
                 ends.add(positions[first])
                 ends.add(positions[-1])
 
+        def matched(end: int) -> None:
+            ends.add(end)
+            trail = cls._whitespace_run_end(text, end, cache)
+            ends.add(trail)
+            resume_ends(end, trail)
+
         if ws_end > pos:
             ends.add(ws_end)
             resume_ends(pos, ws_end)
-        for spelling in spellings:
-            for variant in {spelling, spelling.strip()} - {""}:
-                if not variant.strip():
-                    # Whitespace-only: exact length from *pos*,
-                    # or the whole run. Starting it later in
-                    # the run only re-partitions whitespace the
-                    # resume ends already cover.
-                    if text.startswith(variant, pos):
-                        ends.add(pos + len(variant))
-                    if ws_end > pos:
-                        ends.add(ws_end)
-                    continue
-                leading = len(variant) - len(variant.lstrip())
-                for start in {pos, ws_end - leading}:
-                    if start < pos or not text.startswith(variant, start):
-                        continue
-                    end = start + len(variant)
-                    ends.add(end)
-                    trail = cls._whitespace_run_end(text, end, cache)
-                    ends.add(trail)
-                    resume_ends(end, trail)
+            node = index["whitespace_trie"]
+            cursor = pos
+            while cursor < ws_end and text[cursor] in node:
+                node = node[text[cursor]]
+                cursor += 1
+                if "" in node:
+                    ends.add(cursor)
+        # Variants starting exactly at *pos*.
+        node = index["trie"]
+        cursor = pos
+        while cursor < len(text) and text[cursor] in node:
+            node = node[text[cursor]]
+            cursor += 1
+            if "" in node:
+                matched(cursor)
+        # Variants whose leading whitespace meets the run's
+        # end partway through the run: their stripped form
+        # starts at the run end, and the start they imply
+        # must not precede *pos*.
+        if ws_end > pos:
+            node = index["stripped_trie"]
+            cursor = ws_end
+            while cursor < len(text) and text[cursor] in node:
+                node = node[text[cursor]]
+                cursor += 1
+                for leading in node.get("", ()):
+                    if ws_end - leading >= pos:
+                        matched(cursor)
         return ends
 
     def _skipped_delta_aligns(
@@ -1998,7 +2112,6 @@ class SglangStreamingPostProcessor:
         in_string: bool,
         escaped: bool,
         *,
-        gap_budget: int = 64,
         in_string_gaps: bool = False,
     ) -> bool:
         """Whether *skipped_delta* is the display of ``decoded_text[pos:]``.
@@ -2048,29 +2161,27 @@ class SglangStreamingPostProcessor:
         # match subtree fails -- computing them eagerly at
         # every position rescanned a long shared-prefix
         # spelling at each character of the display it
-        # resembled. Gap landings are budgeted by the caller
-        # (legitimate framing pieces in one pending batch are
-        # unbounded, so a fixed cap lost the comma again at
-        # 65 interleaved markers), visited states are capped
-        # linearly as the work bound, and the whitespace-run
-        # cache keeps each gap check from rescanning a run.
-        by_first_char: dict[str, set[str]] = {}
-        whitespace_spellings: set[str] = set()
-        for spelling in spellings:
-            for variant in {spelling, spelling.strip()} - {""}:
-                by_first_char.setdefault(variant[0], set()).add(spelling)
-                if variant[0].isspace():
-                    whitespace_spellings.add(spelling)
+        # resembled. There is no budget on gap landings: a
+        # landing on the selected alignment consumes text, so
+        # selected gaps are bounded by the text itself, while
+        # dead branches (a shared-prefix marker's ``2`` made
+        # available as a gap by matching its ``1`` first, with
+        # landings either side of its space) are bounded by
+        # the visited-state cap below. Counting every landing
+        # explored against one budget conflated the two and
+        # lost the comma again once ambiguous markers made
+        # dead landings outnumber the selected ones. The
+        # spelling index keeps each gap check from scanning
+        # every spelling, and the whitespace-run cache keeps
+        # it from rescanning a run.
+        gap_index = self._framing_gap_index(spellings)
+        first_chars = gap_index["first_chars"]
         cache: dict[Any, Any] = {}
         # (pos, index, kind): kind 0 match state, 1 gap
         # evaluation for that state, 2 landing after a gap.
-        # Only gap landings count against the budget, so a
-        # long display that merely resembles a spelling
-        # still aligns by matching.
         stack = [(pos, 0, 0)]
         visited: set[tuple[int, int]] = set()
         gap_visited: set[tuple[int, int]] = set()
-        attempts = 0
         work_cap = 8192 + 16 * (len(decoded_text) - pos + len(skipped_delta))
         while stack:
             pos, index, kind = stack.pop()
@@ -2078,12 +2189,9 @@ class SglangStreamingPostProcessor:
                 if (pos, index) in gap_visited:
                     continue
                 gap_visited.add((pos, index))
-                relevant = by_first_char.get(decoded_text[pos], set())
-                if decoded_text[pos].isspace():
-                    relevant = relevant | whitespace_spellings
                 next_char = skipped_delta[index] if index < len(skipped_delta) else ""
                 for end in self._framing_gap_ends(
-                    decoded_text, pos, relevant, next_char, cache
+                    decoded_text, pos, gap_index, next_char, cache
                 ):
                     if end > pos:
                         stack.append((end, index, 2))
@@ -2093,16 +2201,12 @@ class SglangStreamingPostProcessor:
             visited.add((pos, index))
             if len(visited) > work_cap:
                 return False
-            if kind == 2:
-                attempts += 1
-                if attempts > gap_budget:
-                    return False
             if index == len(skipped_delta) and pos == len(decoded_text):
                 return True
             if pos >= len(decoded_text):
                 continue
             if (in_string_gaps or not states[index][0]) and (
-                decoded_text[pos].isspace() or decoded_text[pos] in by_first_char
+                decoded_text[pos].isspace() or decoded_text[pos] in first_chars
             ):
                 stack.append((pos, index, 1))
             if index < len(skipped_delta) and decoded_text[pos] == skipped_delta[index]:
@@ -2227,6 +2331,26 @@ class SglangStreamingPostProcessor:
                     in_string = False
             elif char == '"':
                 in_string = True
+        frame_state = self._guided_frame_string_state
+        if frame_state is not None and frame_state[2]:
+            # The rolling decode context is only the last
+            # batch, so a string opened in an earlier frame is
+            # invisible in it (context ``x`` inside
+            # ``{"v":"x...``), and a string closed there reads
+            # as opening in it (context ``x"``). The framing
+            # filter's state is the stream's state at this
+            # frame's start and it has consumed every earlier
+            # frame when nothing is held; without it, alignment
+            # treated the frame as outside the string and
+            # advanced past a surviving space of a skipped
+            # two-space token, dropping it from the value
+            # before the filter could preserve it.
+            in_string, escaped = frame_state[0], frame_state[1]
+        elif frame_state is not None and frame_state[0] and not in_string:
+            # Held text the filter has not consumed yet: either
+            # source showing an open string wins.
+            in_string = True
+            escaped = frame_state[1]
         if first_complete is not None and furthest is not None:
             # The whitespace run after the context skeleton is
             # the context's expansion followed by the pending
@@ -2258,7 +2382,6 @@ class SglangStreamingPostProcessor:
                     spellings,
                     in_string,
                     escaped,
-                    gap_budget=64 + len(pending_ids),
                 ):
                     return decoded_text[preferred:]
             candidates = {furthest, first_complete}
@@ -2300,7 +2423,6 @@ class SglangStreamingPostProcessor:
                     spellings,
                     in_string,
                     escaped,
-                    gap_budget=64 + len(pending_ids),
                     # The earliest boundary's slice contains
                     # any in-string marker whole, so alignment
                     # may gap over it there; later candidates
@@ -2364,6 +2486,7 @@ class SglangStreamingPostProcessor:
         visited: set[int] = set()
         if cache is None:
             cache = {}
+        gap_index = self._framing_gap_index(spellings)
         while stack:
             pos = stack.pop()
             if pos == end:
@@ -2371,7 +2494,7 @@ class SglangStreamingPostProcessor:
             if pos in visited or pos > end:
                 continue
             visited.add(pos)
-            for gap_end in self._framing_gap_ends(text, pos, spellings, cache=cache):
+            for gap_end in self._framing_gap_ends(text, pos, gap_index, cache=cache):
                 if start < gap_end <= end:
                     stack.append(gap_end)
         return False
@@ -5569,6 +5692,7 @@ class SglangStreamingPostProcessor:
                 spelling = self._skipped_token_spelling(token_id)
                 if spelling:
                     self._guided_framing_discovered_markers.add(spelling)
+                    self._guided_framing_unindexed_markers.add(spelling)
             # The last token's spelling is already classified above;
             # reuse it instead of decoding the token twice more.
             ordinary_tail = ""
@@ -6596,34 +6720,65 @@ class SglangStreamingPostProcessor:
         stop matching on filtered text can retain original offsets for
         usage and logprobs.
         """
-        registered = {
-            marker
-            for marker in getattr(self.tokenizer, "all_special_tokens", []) or []
-            if isinstance(marker, str) and marker
-        }
-        # A marker ordinary text could spell (a special token
-        # spelled "]]", "1" or "true", say) cannot be told apart
-        # from the same characters spelled by ordinary tokens, and
-        # stripping by spelling silently rewrites valid JSON -- a
-        # registered "1" turned an ordinary 12 into 2. Such a
-        # marker is framing only at an offset its special token
-        # actually generated (*marker_offsets*, in coordinates
-        # including any held text prepended below). A marker using
-        # a character guided JSON cannot contain outside a string
-        # ("<|im_end|>") cannot collide there, so it still strips
-        # by spelling -- unless it also contains a quote, which
-        # lets it cross into a string value where those characters
-        # are ordinary data ('"<tag>"'). A structural-only marker also
-        # never holds a partial tail back, since a lone ordinary
-        # bracket is JSON, not half a marker.
-        markers = (
-            registered
-            | self._guided_framing_discovered_markers
-            | {spelling for _, _, spelling in marker_offsets if spelling}
-        )
-        gated_markers = {
-            marker for marker in markers if self._needs_verified_marker_offset(marker)
-        }
+        # The marker index is cached across deltas: rebuilding
+        # it per delta over every registered marker made a
+        # stream of one-marker batches quadratic in the marker
+        # count, and scanning every same-first-character
+        # spelling at each position made one batch of distinct
+        # markers quadratic the other way. The trie walks only
+        # the text present; each node aggregates the
+        # non-structural markers in its subtree (and whether
+        # all of them are gated) for the partial-tail check.
+        offset_spellings = {spelling for _, _, spelling in marker_offsets if spelling}
+        cached = self._guided_framing_marker_index
+        if cached is None:
+            # A marker ordinary text could spell (a special token
+            # spelled "]]", "1" or "true", say) cannot be told apart
+            # from the same characters spelled by ordinary tokens, and
+            # stripping by spelling silently rewrites valid JSON -- a
+            # registered "1" turned an ordinary 12 into 2. Such a
+            # marker is framing only at an offset its special token
+            # actually generated (*marker_offsets*, in coordinates
+            # including any held text prepended below). A marker using
+            # a character guided JSON cannot contain outside a string
+            # ("<|im_end|>") cannot collide there, so it still strips
+            # by spelling -- unless it also contains a quote, which
+            # lets it cross into a string value where those characters
+            # are ordinary data ('"<tag>"'). A structural-only marker also
+            # never holds a partial tail back, since a lone ordinary
+            # bracket is JSON, not half a marker.
+            cached = [set(), {}, 0]
+            self._guided_framing_marker_index = cached
+        markers, marker_trie, max_marker_len = cached
+        # Newly discovered spellings join the trie in place:
+        # rebuilding it whenever one marker is learned made a
+        # stream of distinct one-marker batches quadratic.
+        new_markers = (
+            self._guided_framing_unindexed_markers | offset_spellings
+        ) - markers
+        self._guided_framing_unindexed_markers.clear()
+        if len(markers) == 0 and marker_trie == {}:
+            new_markers |= {
+                marker
+                for marker in getattr(self.tokenizer, "all_special_tokens", []) or []
+                if isinstance(marker, str) and marker
+            }
+        for marker in new_markers:
+            markers.add(marker)
+            gated = self._needs_verified_marker_offset(marker)
+            structural = self._is_structural_spelling(marker)
+            if not structural:
+                max_marker_len = max(max_marker_len, len(marker))
+            node = marker_trie
+            for char in marker:
+                node = node.setdefault(char, {})
+                if not structural:
+                    node["\0count"] = node.get("\0count", 0) + 1
+                    node["\0gated"] = node.get("\0gated", True) and gated
+            if not gated:
+                node[""] = marker
+        if new_markers:
+            cached[2] = max_marker_len
         # Proven marker spans strip whole, contextual whitespace
         # included, at exactly the offset their token generated.
         offset_strips: dict[int, int] = {}
@@ -6636,19 +6791,6 @@ class SglangStreamingPostProcessor:
         # tracked from the first chunk or that token is later stripped
         # as framing from inside the string (and the closing quote is
         # then read as an opener, letting trailing framing through).
-        markers_by_first: dict[str, list[str]] = {}
-        for marker in markers:
-            markers_by_first.setdefault(marker[0], []).append(marker)
-        for same_first in markers_by_first.values():
-            same_first.sort(key=len, reverse=True)
-        max_marker_len = max(
-            (
-                len(marker)
-                for marker in markers
-                if not self._is_structural_spelling(marker)
-            ),
-            default=0,
-        )
         text = self._guided_framing_pending + text
         self._guided_framing_pending = ""
         out: list[str] = []
@@ -6671,34 +6813,39 @@ class SglangStreamingPostProcessor:
             if strip_end is not None and strip_end > i:
                 i = strip_end
                 continue
-            candidates = markers_by_first.get(text[i], ())
-            matched = next(
-                (
-                    marker
-                    for marker in candidates
-                    if marker not in gated_markers and text.startswith(marker, i)
-                ),
-                None,
-            )
+            node = marker_trie.get(text[i])
+            matched = None
+            if node is not None:
+                # Longest non-gated marker starting here, by
+                # walking the text present.
+                cursor = i
+                while True:
+                    cursor += 1
+                    if "" in node:
+                        matched = node[""]
+                    if cursor >= len(text) or text[cursor] not in node:
+                        break
+                    node = node[text[cursor]]
             if matched is not None:
                 i += len(matched)
                 continue
-            if not flush and candidates and len(text) - i < max_marker_len:
+            if not flush and node is not None and len(text) - i < max_marker_len:
                 # Only a bounded tail can be a marker split across
                 # deltas; slicing the whole remaining text here made
-                # the scan quadratic in the chunk length.
+                # the scan quadratic in the chunk length. The walk
+                # above already reached the end of the text (or
+                # left the trie); a split marker means it consumed
+                # the whole tail inside the trie.
                 suffix = text[i:]
-                completing = [
-                    marker
-                    for marker in candidates
-                    if not self._is_structural_spelling(marker)
-                    and marker.startswith(suffix)
-                ]
-                if completing and not (
-                    ordinary_tail.endswith(suffix)
-                    and (
-                        all(char in "[{" for char in suffix)
-                        or all(marker in gated_markers for marker in completing)
+                if (
+                    cursor == len(text)
+                    and node.get("\0count")
+                    and not (
+                        ordinary_tail.endswith(suffix)
+                        and (
+                            all(char in "[{" for char in suffix)
+                            or node.get("\0gated", False)
+                        )
                     )
                 ):
                     # Possible marker split across deltas; wait for the rest.
