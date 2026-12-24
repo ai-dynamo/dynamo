@@ -8,9 +8,10 @@ import logging
 import os
 import re
 import weakref
+from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass
 from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, cast
@@ -40,6 +41,8 @@ from vllm.tool_parsers.structural_tag_registry import (
 )
 from vllm.tool_parsers.utils import get_json_schema_from_tools
 from vllm.utils.async_utils import make_async
+from vllm.v1.engine import EngineCoreRequest
+from vllm.v1.engine.detokenizer import IncrementalDetokenizer
 from vllm.v1.structured_output.backend_xgrammar import (
     has_xgrammar_unsupported_json_features,
 )
@@ -1373,6 +1376,82 @@ def _compile_marker_strip_re(strippable: tuple[str, ...]) -> "re.Pattern[str] | 
     return re.compile("|".join(re.escape(m) for m in ordered))
 
 
+class _TokenTextAligner:
+    """Pair each output token with the text it decodes to.
+
+    With a stop string, vLLM holds back the last characters of the text but not
+    the token ids. Parsers split on ids, so an id that comes before its text
+    makes them split at the wrong place. This holds ids back until their text
+    arrives, and text back until its token is complete.
+    """
+
+    def __init__(
+        self,
+        tokenizer: TokenizerLike,
+        sampling_params: SamplingParams,
+        prompt_token_ids: Sequence[int],
+    ) -> None:
+        # vLLM's own detokenizer without the stop strings, so each token gets
+        # exactly the text it has in the output.
+        self._detokenizer = IncrementalDetokenizer.from_new_request(
+            tokenizer,
+            EngineCoreRequest(
+                request_id="",
+                prompt_token_ids=list(prompt_token_ids),
+                mm_features=None,
+                sampling_params=SamplingParams(
+                    skip_special_tokens=sampling_params.skip_special_tokens,
+                    spaces_between_special_tokens=(
+                        sampling_params.spaces_between_special_tokens
+                    ),
+                ),
+                pooling_params=None,
+                arrival_time=0.0,
+                lora_request=None,
+                cache_salt=None,
+                data_parallel_rank=None,
+            ),
+        )
+        self._held: deque[tuple[int, int]] = deque()  # (token id, text length)
+        self._text = ""
+
+    def align(self, output: Any) -> tuple[Any, list[str]]:
+        """Return a copy of output with only complete tokens, and their texts."""
+        for token_id in output.token_ids or ():
+            self._detokenizer.update([token_id], False)
+            text = self._detokenizer.get_next_output_text(finished=True, delta=True)
+            self._held.append((token_id, len(text)))
+        self._text += output.text or ""
+
+        stop_string_matched = isinstance(getattr(output, "stop_reason", None), str)
+        token_ids: list[int] = []
+        texts: list[str] = []
+        position = 0
+        while self._held:
+            token_id, length = self._held[0]
+            # The last output carries all the text there is.
+            if not output.finish_reason and position + length > len(self._text):
+                break
+            self._held.popleft()
+            # A token of a trimmed stop string has no text in the output.
+            if stop_string_matched and length and position >= len(self._text):
+                continue
+            token_ids.append(token_id)
+            texts.append(self._text[position : position + length])
+            position += length
+        if output.finish_reason:
+            # Never drop text, even if a token decoded differently here.
+            if texts:
+                texts[-1] += self._text[position:]
+            position = len(self._text)
+
+        aligned = copy(output)
+        aligned.token_ids = token_ids
+        aligned.text = self._text[:position]
+        self._text = self._text[position:]
+        return aligned, texts
+
+
 class _StructuredJsonDocument:
     """Finds the end of a structured response's leading JSON document.
 
@@ -1534,6 +1613,15 @@ class StreamingPostProcessor:
             and self.reasoning_parser is None
             and not self._uses_dynamo_json_tool_call_fallback
         )
+        # A parser that is not engine-based reads one token per streaming call,
+        # so it needs the text of each token.
+        self._token_text_aligner = (
+            _TokenTextAligner(tokenizer, sampling_params, prompt_token_ids)
+            if self.reasoning_parser is not None
+            and not self.reasoning_is_done
+            and not self.reasoning_parser.engine_based_streaming
+            else None
+        )
         self._reasoning_parser_streaming_started = False
         self._tool_parser_streaming_started = False
 
@@ -1631,6 +1719,8 @@ class StreamingPostProcessor:
         # this correctly, so we accumulate text here and fall back to the
         # non-streaming extract_tool_calls() once the buffer is complete.
         self._tool_text_buffer: str | None = None
+        # Content the tool parser has read before the end of reasoning.
+        self._tool_parser_text = ""
         self._pending_tool_opener = ""
         self._dynamo_json_fallback_chunks: dict[int, list[str]] = {}
         # Whole output of a fallback request whose reasoning is split at the end.
@@ -1964,12 +2054,15 @@ class StreamingPostProcessor:
         delta_text: str,
         delta_token_ids: list[int],
         current_token_ids: list[int],
+        previous_text: str | None = None,
     ) -> DeltaMessage | None:
         if self.tool_parser is None:
             return None
         self._tool_parser_streaming_started = True
         return self.tool_parser.extract_tool_calls_streaming(
-            previous_text=self.previous_text,
+            previous_text=(
+                self.previous_text if previous_text is None else previous_text
+            ),
             current_text=current_text,
             delta_text=delta_text,
             previous_token_ids=self.previous_token_ids,
@@ -2176,6 +2269,43 @@ class StreamingPostProcessor:
             delta = {}
         return self._build_choice(output, delta)
 
+    def _extract_reasoning_token_by_token(
+        self, parser: Any, token_texts: list[str], delta_token_ids: list[int]
+    ) -> DeltaMessage | None:
+        """Feed a chunk to the reasoning parser one token at a time.
+
+        A parser that is not engine-based is written for one token per
+        streaming call (vLLM's hunyuan_a13b asserts it), but a step can carry
+        several tokens (e.g. MTP), or none when the last tokens are a trimmed
+        stop string. Once reasoning ends, the rest of the chunk is content.
+        """
+        previous_text = self.previous_text
+        previous_token_ids = list(self.previous_token_ids)
+        message: DeltaMessage | None = None
+        for i, (token_id, text) in enumerate(zip(delta_token_ids, token_texts)):
+            current_text = previous_text + text
+            current_token_ids = previous_token_ids + [token_id]
+            message = self._merge_delta_messages(
+                message,
+                parser.extract_reasoning_streaming(
+                    previous_text,
+                    current_text,
+                    text,
+                    previous_token_ids,
+                    current_token_ids,
+                    [token_id],
+                ),
+            )
+            previous_text, previous_token_ids = current_text, current_token_ids
+            if parser.is_reasoning_end_streaming(current_token_ids, [token_id]):
+                rest = "".join(token_texts[i + 1 :])
+                if rest:
+                    message = self._merge_delta_messages(
+                        message, DeltaMessage(content=rest)
+                    )
+                break
+        return message
+
     def _strip_leading_empty_thought(self, output: Any, delta_text: str) -> str | None:
         """Drop a leading empty Gemma 4 thought channel from the fast path.
 
@@ -2241,6 +2371,11 @@ class StreamingPostProcessor:
         """Parse one engine chunk into a response choice, or wait for buffered output."""
         if self.reasoning_parser is not None:
             self._reasoning_token_ids.extend(output.token_ids or [])
+        token_texts: list[str] = []
+        if self._token_text_aligner is not None:
+            output, token_texts = self._token_text_aligner.align(output)
+            if not output.token_ids and not output.finish_reason:
+                return None
         # Fallback JSON skips the reasoning parser unless output may still open
         # with reasoning (GLM prompt state, or a worker that defers the grammar).
         if self._uses_dynamo_json_tool_call_fallback and (
@@ -2336,14 +2471,22 @@ class StreamingPostProcessor:
 
         elif not self.reasoning_is_done and self.reasoning_parser:
             self._reasoning_parser_streaming_started = True
-            delta_message = self.reasoning_parser.extract_reasoning_streaming(
-                self.previous_text,
-                current_text,
-                delta_text,
-                self.previous_token_ids,
-                current_token_ids,
-                delta_token_ids,
-            )
+            if (
+                not self.reasoning_parser.engine_based_streaming
+                and len(delta_token_ids) != 1
+            ):
+                delta_message = self._extract_reasoning_token_by_token(
+                    self.reasoning_parser, token_texts, delta_token_ids
+                )
+            else:
+                delta_message = self.reasoning_parser.extract_reasoning_streaming(
+                    self.previous_text,
+                    current_text,
+                    delta_text,
+                    self.previous_token_ids,
+                    current_token_ids,
+                    delta_token_ids,
+                )
 
             # When reasoning ends in this chunk, reset accumulated state.
             # If there is post-reasoning content (e.g. <tool_call> markup),
@@ -2360,7 +2503,37 @@ class StreamingPostProcessor:
                     current_token_ids, delta_token_ids
                 )
 
-            if reasoning_ended:
+            # The parser returned content (not reasoning) and tools may follow.
+            # The model may have skipped reasoning and gone straight to tool
+            # calls (e.g. Mistral [TOOL_CALLS] without [THINK]...[/THINK]).
+            content_for_tools = (
+                delta_message.content
+                if delta_message
+                and not delta_message.reasoning
+                and self._should_parse_tools()
+                and not self._uses_dynamo_json_tool_call_fallback
+                else None
+            )
+            if content_for_tools and (
+                not reasoning_ended or self._tool_parser_streaming_started
+            ):
+                # Let the tool parser decide. It counts what it sent from the
+                # start of its text, so it reads one text across the end of
+                # reasoning: the content, not the raw output.
+                previous_text = self._tool_parser_text
+                self._tool_parser_text += content_for_tools
+                delta_message = self._extract_tool_calls_streaming(
+                    current_text=self._tool_parser_text,
+                    delta_text=content_for_tools,
+                    current_token_ids=current_token_ids,
+                    delta_token_ids=delta_token_ids,
+                    previous_text=previous_text,
+                )
+                if reasoning_ended:
+                    self._reasoning_parser_streaming_started = False
+                    self.reasoning_is_done = True
+                    current_text = self._tool_parser_text
+            elif reasoning_ended:
                 delta_message = self._merge_delta_messages(
                     delta_message,
                     self._finish_engine_parser(self.reasoning_parser),
@@ -2445,23 +2618,6 @@ class StreamingPostProcessor:
                         reasoning=saved_reasoning,
                         content=post_content if post_content else None,
                     )
-            elif (
-                delta_message
-                and delta_message.content
-                and not delta_message.reasoning
-                and self._should_parse_tools()
-                and not self._uses_dynamo_json_tool_call_fallback
-            ):
-                # Reasoning parser returned content (not reasoning).
-                # The model may have skipped reasoning and gone straight
-                # to tool calls (e.g. Mistral [TOOL_CALLS] without
-                # [THINK]...[/THINK]).  Let the tool parser decide.
-                delta_message = self._extract_tool_calls_streaming(
-                    current_text=current_text,
-                    delta_text=delta_text,
-                    current_token_ids=current_token_ids,
-                    delta_token_ids=delta_token_ids,
-                )
         else:
             if self._should_parse_tools():
                 no_prev_reasoning = (
