@@ -92,6 +92,33 @@ def load_qwen_grid_params(
         return None
 
 
+def with_qwen_pixel_limits(
+    grid_params: QwenGridParams,
+    mm_processor_kwargs: Optional[Dict[str, Any]],
+) -> QwenGridParams:
+    """Return grid_params with the image pixel limits set in the kwargs.
+
+    vLLM resizes images with these processor kwargs, so decode must use the
+    same values to reconstruct the prefill grid. As in vLLM, a limit can be
+    ``min_pixels``/``max_pixels`` or the equivalent ``size`` edge, and
+    ``images_kwargs`` takes precedence over the top level.
+    """
+    kwargs = mm_processor_kwargs or {}
+    limits: Dict[str, int] = {}
+    for scope in (kwargs, kwargs.get("images_kwargs") or {}):
+        size = scope.get("size") or {}
+        for name, edge in (
+            ("min_pixels", "shortest_edge"),
+            ("max_pixels", "longest_edge"),
+        ):
+            value = scope.get(name)
+            if value is None:
+                value = size.get(edge)
+            if value is not None:
+                limits[name] = int(value)
+    return replace(grid_params, **limits)
+
+
 def _compute_qwen_grid_thw(
     image_data: Any,
     params: QwenGridParams,
@@ -171,8 +198,8 @@ def build_qwen_embedding_params(
         grid_params: Cached Qwen VL processor parameters, or None if
             loading failed at init time.
         mm_processor_kwargs: Per-request image processor overrides. The
-            ``min_pixels`` and ``max_pixels`` values must match the prefill
-            processor so decode reconstructs the same grid.
+            pixel limits must match the prefill processor so decode
+            reconstructs the same grid.
 
     Returns:
         Dict with ``image_grid_thw`` and ``embeddings_shape``, or None if
@@ -194,20 +221,8 @@ def build_qwen_embedding_params(
             embedding_params["embeddings_shape"] = list(image_embeds.shape)
     elif image_data is not None and grid_params is not None:
         # Path 2: PIL images — compute grid_thw from image dimensions
-        overrides = mm_processor_kwargs or {}
-        min_pixels = overrides.get("min_pixels")
-        max_pixels = overrides.get("max_pixels")
-        effective_grid_params = replace(
-            grid_params,
-            min_pixels=(
-                grid_params.min_pixels if min_pixels is None else int(min_pixels)
-            ),
-            max_pixels=(
-                grid_params.max_pixels if max_pixels is None else int(max_pixels)
-            ),
-        )
         grid_thw, embeddings_shape = _compute_qwen_grid_thw(
-            image_data, effective_grid_params
+            image_data, with_qwen_pixel_limits(grid_params, mm_processor_kwargs)
         )
         if grid_thw is not None:
             embedding_params["image_grid_thw"] = grid_thw

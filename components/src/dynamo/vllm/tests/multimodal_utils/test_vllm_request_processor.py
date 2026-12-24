@@ -57,16 +57,20 @@ def _processor(
     video_loader=None,
     frontend_decoding: bool = False,
     media_limits: dict[str, int] | None = None,
+    mm_processor_kwargs: dict | None = None,
     real_image_loader: bool = False,
 ) -> mod.VllmMultimodalRequestProcessor:
     engine_client = None
-    if media_limits is not None:
+    if media_limits is not None or mm_processor_kwargs is not None:
         from vllm.config.multimodal import MultiModalConfig
 
         engine_client = SimpleNamespace(
             vllm_config=SimpleNamespace(
                 model_config=SimpleNamespace(
-                    multimodal_config=MultiModalConfig(limit_per_prompt=media_limits)
+                    multimodal_config=MultiModalConfig(
+                        limit_per_prompt=media_limits or {},
+                        mm_processor_kwargs=mm_processor_kwargs,
+                    )
                 )
             )
         )
@@ -2688,6 +2692,92 @@ def test_qwen_handoff_applies_per_request_pixel_overrides(monkeypatch):
     }
     assert captured["params"].min_pixels == 1024
     assert captured["params"].max_pixels == 4096
+
+
+@pytest.mark.parametrize(
+    "engine_kwargs, request_kwargs, expected_grid, expected_tokens",
+    [
+        pytest.param({}, None, [[1, 78, 138], [1, 4, 4]], 2691 + 4, id="no_limits"),
+        pytest.param(
+            {"max_pixels": 1003520},
+            None,
+            [[1, 52, 94], [1, 4, 4]],
+            1222 + 4,
+            id="engine_max_pixels",
+        ),
+        pytest.param(
+            {"size": {"longest_edge": 1003520}},
+            None,
+            [[1, 52, 94], [1, 4, 4]],
+            1222 + 4,
+            id="engine_size_edge",
+        ),
+        pytest.param(
+            {"max_pixels": 12845056, "images_kwargs": {"max_pixels": 1003520}},
+            None,
+            [[1, 52, 94], [1, 4, 4]],
+            1222 + 4,
+            id="engine_images_kwargs",
+        ),
+        pytest.param(
+            {"max_pixels": 1003520},
+            {"max_pixels": 12845056},
+            [[1, 78, 138], [1, 4, 4]],
+            2691 + 4,
+            id="request_overrides_engine",
+        ),
+        pytest.param(
+            {"max_pixels": 1003520},
+            {"size": {"longest_edge": 12845056}},
+            [[1, 78, 138], [1, 4, 4]],
+            2691 + 4,
+            id="request_size_edge_overrides_engine",
+        ),
+        pytest.param(
+            {"min_pixels": 200704, "max_pixels": 1003520},
+            {"max_pixels": 12845056},
+            [[1, 78, 138], [1, 32, 32]],
+            2691 + 256,
+            id="engine_min_and_request_max",
+        ),
+    ],
+)
+def test_qwen_handoff_uses_engine_pixel_limits(
+    monkeypatch, engine_kwargs, request_kwargs, expected_grid, expected_tokens
+):
+    """Decode must rebuild the grid prefill used: vLLM resizes each image with
+    the engine's --mm-processor-kwargs, and per-request kwargs override them."""
+    processor = _processor(
+        model="Qwen/Qwen2.5-VL-3B-Instruct", mm_processor_kwargs=engine_kwargs
+    )
+    qwen25_vl_defaults = qwen_mod.QwenGridParams(
+        patch_size=14,
+        merge_size=2,
+        factor=28,
+        min_pixels=3136,
+        max_pixels=12845056,
+        vision_hidden_dim=2048,
+        decode_embedding_dim=2048,
+    )
+    monkeypatch.setattr(
+        mod,
+        "load_qwen_grid_params",
+        lambda model, trust_remote_code=False: qwen25_vl_defaults,
+    )
+    processor.initialize_prefill_handoff()
+
+    handoff = processor.build_prefill_handoff(
+        multi_modal_data={
+            "image": [Image.new("RGB", (1920, 1080)), Image.new("RGB", (56, 56))]
+        },
+        prompt_token_ids=[1, 2, 3],
+        mm_processor_kwargs=request_kwargs,
+    )
+
+    assert handoff == {
+        "image_grid_thw": expected_grid,
+        "embeddings_shape": [expected_tokens, 2048],
+    }
 
 
 def test_qwen_prefill_handoff_fails_fast_without_grid_metadata(monkeypatch):

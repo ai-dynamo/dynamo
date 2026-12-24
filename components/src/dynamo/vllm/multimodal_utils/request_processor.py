@@ -60,6 +60,7 @@ from .models.qwen import (
     QwenGridParams,
     build_qwen_embedding_params,
     load_qwen_grid_params,
+    with_qwen_pixel_limits,
 )
 from .prefill_worker_utils import parse_image_item
 
@@ -767,6 +768,15 @@ class VllmMultimodalRequestProcessor:
         self._qwen_grid_params = load_qwen_grid_params(
             self.model, trust_remote_code=self.trust_remote_code
         )
+        vllm_config = getattr(self.engine_client, "vllm_config", None)
+        if self._qwen_grid_params is not None and vllm_config is not None:
+            mm_config = vllm_config.model_config.multimodal_config
+            if mm_config is not None:
+                # Prefill resizes images with the engine's --mm-processor-kwargs;
+                # per-request kwargs override them in build_prefill_handoff.
+                self._qwen_grid_params = with_qwen_pixel_limits(
+                    self._qwen_grid_params, mm_config.mm_processor_kwargs
+                )
         if self._qwen_grid_params is None and self.embedding_loader is None:
             raise RuntimeError(
                 "Qwen-VL grid parameters could not be loaded and no encode "
