@@ -8,6 +8,7 @@ from dynamo.profiler.aic.pareto_analysis import (
     _get_best_configs_under_constraint,
     get_best_configs_for_target_load,
 )
+from dynamo.profiler.aic.picking import pick_optimization_type
 
 pytestmark = [
     pytest.mark.gpu_0,
@@ -151,3 +152,59 @@ def test_get_best_configs_under_constraint_excludes_oversized_layouts():
         group_by="parallel",
     )
     assert res_empty.empty
+
+
+def test_pick_optimization_type_excludes_oversized_layouts():
+    df = pd.DataFrame(
+        [
+            {
+                "parallel": "tp4",
+                "num_total_gpus": 4,
+                "tokens/s/gpu": 200.0,
+                "tokens/s/user": 30.0,
+                "ttft": 100.0,
+                "tpot": 30.0,
+                "request_latency": 500.0,
+            },
+            {
+                "parallel": "tp16",
+                "num_total_gpus": 16,
+                "tokens/s/gpu": 300.0,
+                "tokens/s/user": 90.0,
+                "ttft": 50.0,
+                "tpot": 10.0,
+                "request_latency": 200.0,
+            },
+        ]
+    )
+
+    res_latency = pick_optimization_type(
+        pareto_df=df,
+        optimization_type="latency",
+        total_gpus=8,
+        serving_mode="agg",
+        top_n=5,
+    )
+    assert not res_latency["best_config_df"].empty
+    assert (res_latency["best_config_df"]["num_total_gpus"] <= 8).all()
+    assert (res_latency["pareto_frontier_df"]["num_total_gpus"] <= 8).all()
+    assert res_latency["best_config_df"].iloc[0]["parallel"] == "tp4"
+    assert res_latency["best_throughput"] == pytest.approx(200.0)
+
+    oversized_only = df[df["parallel"] == "tp16"].copy()
+    for opt_type in ("latency", "throughput"):
+        res_empty = pick_optimization_type(
+            pareto_df=oversized_only,
+            optimization_type=opt_type,
+            total_gpus=8,
+            serving_mode="agg",
+            top_n=5,
+        )
+        assert res_empty["best_config_df"].empty
+        assert res_empty["pareto_frontier_df"].empty
+        assert res_empty["best_throughput"] == 0.0
+        assert res_empty["best_latencies"] == {
+            "ttft": 0.0,
+            "tpot": 0.0,
+            "request_latency": 0.0,
+        }
