@@ -460,11 +460,20 @@ def _get_best_configs_under_constraint(
         )
         return pd.DataFrame()
 
-    candidate_configs = pareto_df[pareto_df[constraint_col] <= target_value].copy()
-
     if top_n < 1:
         logger.error("top_n is less than 1")
         return pd.DataFrame()
+
+    if total_gpus is not None and total_gpus > 0 and "num_total_gpus" in pareto_df.columns:
+        pareto_df = pareto_df[pareto_df["num_total_gpus"] <= total_gpus]
+        if pareto_df.empty:
+            logger.warning(
+                "No single-replica layout fits within total_gpus (%d).",
+                total_gpus,
+            )
+            return pd.DataFrame()
+
+    candidate_configs = pareto_df[pareto_df[constraint_col] <= target_value].copy()
 
     if candidate_configs.empty:
         # No config meets the constraint strictly -- fall back to closest matches.
