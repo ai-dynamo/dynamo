@@ -611,7 +611,7 @@ The Planner exports these on `metric_reporting_prometheus_port`:
 | Workers advertising router settings that differ from the supplied startup configuration | Live policy-parameter comparison is not a full compatibility check; other settings must retain ordinary SDK defaults |
 | Missing or unsupported Planner launch binding | P4/P10 cannot resolve the operator-provided settings; inspecting launch flags cannot replace the binding |
 | Router overrides hidden in environment values, variable references, shell scripts, or image entrypoints | The remaining direct-flag checks do not reconstruct effective runtime configuration |
-| A frontend that authored environment makes load-only (`DYN_ROUTER_LOAD_AWARE`, or an overlap credit of `0`) or that sets `DYN_ROUTER_HOST_CACHE_HIT_WEIGHT` | The live policy parameters are the three thresholds, so the P14 comparison passes; replay assumes default cache settings, and a load-only router ignores applied thresholds |
+| A frontend made load-only by authored environment (`DYN_ROUTER_LOAD_AWARE`, or an overlap credit of `0`), or one that sets `DYN_ROUTER_HOST_CACHE_HIT_WEIGHT` | The live policy parameters are the three thresholds, so the P14 comparison passes; replay assumes default cache settings, and a load-only router ignores applied thresholds |
 | Local-path models or models that AISimulate cannot resolve | The Run Job has no model mount and must resolve the model by its Hugging Face repository ID |
 | Run Jobs without access to Hugging Face | Retune Requests omit `spec.aisim.dataCache`, so every Run downloads the AISimulate operation data |
 | Several frontends without router replica sync | AISimulate simulates one router |
