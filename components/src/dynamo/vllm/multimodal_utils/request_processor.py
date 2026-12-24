@@ -514,6 +514,7 @@ class VllmMultimodalRequestProcessor:
             if model_video_sampler
             else {}
         )
+        video_frame_limits: dict[str, Any] = {}
         if video_backend is not None:
             try:
                 info = MULTIMODAL_REGISTRY.get_processing_info(model_config)
@@ -524,7 +525,7 @@ class VllmMultimodalRequestProcessor:
                     video_backend = None
                     video_defaults = {}
                 else:
-                    video_defaults = {**get_limits(), **video_defaults}
+                    video_frame_limits = get_limits()
             except (OSError, ValueError) as exc:
                 logger.warning("Could not read video frame limits: %s", exc)
         self.video_loader = video_loader or VideoLoader(
@@ -533,6 +534,7 @@ class VllmMultimodalRequestProcessor:
             video_io_defaults=video_defaults,
             max_decoded_bytes=vllm_envs.VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES,
             model_video_sampler=model_video_sampler,
+            video_frame_limits=video_frame_limits,
         )
         self.audio_loader = audio_loader or AudioLoader(
             enable_frontend_decoding=enable_frontend_decoding

@@ -3565,7 +3565,11 @@ async def test_startup_video_options_and_request_override(
         assert media_io.num_frames == 4
 
 
-def test_checkpoint_video_frame_limits_reach_loader(monkeypatch):
+@pytest.mark.parametrize("sampling_policy", [None, False])
+@pytest.mark.parametrize("startup_max_frames", [None, 24])
+def test_checkpoint_video_frame_limits_reach_loader(
+    monkeypatch, sampling_policy, startup_max_frames
+):
     monkeypatch.setattr(mod, "ModelConfig", _ModelConfig)
     monkeypatch.setattr(
         mod, "get_video_processor_cls_name", lambda config: "Qwen3VLVideoProcessor"
@@ -3578,24 +3582,35 @@ def test_checkpoint_video_frame_limits_reach_loader(monkeypatch):
         ),
     )
     monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
+    config = _ModelConfig()
+    config.multimodal_config = SimpleNamespace(
+        media_io_kwargs={
+            "video": {}
+            if startup_max_frames is None
+            else {"max_frames": startup_max_frames}
+        }
+    )
     processor = mod.VllmMultimodalRequestProcessor(
         model="Qwen/Qwen3-VL-2B-Instruct",
         enable_multimodal=True,
-        engine_client=SimpleNamespace(
-            vllm_config=SimpleNamespace(model_config=_ModelConfig())
-        ),
+        engine_client=SimpleNamespace(vllm_config=SimpleNamespace(model_config=config)),
     )
     loader = processor.video_loader
-    media_io = loader._create_vllm_video_io()
-    assert len(loader._model_frame_selector(media_io)(600, 30)) == 32
-    overridden = loader._create_vllm_video_io({"max_frames": 40})
+    options = {} if sampling_policy is None else {"uniform_sampling": sampling_policy}
+    media_io = loader._create_vllm_video_io(options)
+    expected_frames = (
+        startup_max_frames if sampling_policy is None and startup_max_frames else 32
+    )
+    assert len(loader._model_frame_selector(media_io)(600, 30)) == expected_frames
+    overridden = loader._create_vllm_video_io({**options, "max_frames": 40})
     assert len(loader._model_frame_selector(overridden)(600, 30)) == 40
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("request_kwargs", [None, {"num_frames": 4}, {"fps": 1}])
+@pytest.mark.parametrize("sampling_policy", [None, False, True])
 async def test_disaggregated_video_keeps_legacy_startup_policy(
-    monkeypatch, request_kwargs
+    monkeypatch, request_kwargs, sampling_policy
 ):
     def no_lookup(config):
         raise AssertionError("looked up the video sampler")
@@ -3617,6 +3632,8 @@ async def test_disaggregated_video_keeps_legacy_startup_policy(
         engine_client=SimpleNamespace(vllm_config=SimpleNamespace(model_config=config)),
     )
     assert processor.video_loader._video_io_defaults == {}
+    if sampling_policy is not None:
+        request_kwargs = {**(request_kwargs or {}), "uniform_sampling": sampling_policy}
     media_io = processor.video_loader._create_vllm_video_io(request_kwargs)
     assert media_io.num_frames == (request_kwargs or {}).get("num_frames", 32)
     assert media_io.kwargs.get("fps", -1) == (request_kwargs or {}).get("fps", -1)

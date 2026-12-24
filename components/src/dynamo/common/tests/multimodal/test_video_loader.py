@@ -700,6 +700,11 @@ async def test_model_sampling_preserves_configured_hardware_reader(
     "sampler,request_options,expected_sampler",
     [
         ("qwen3_vl", {"video_backend": "opencv"}, "opencv"),
+        (
+            "qwen3_vl",
+            {"video_backend": "opencv", "uniform_sampling": True},
+            "opencv",
+        ),
         ("molmo2", {}, "molmo2"),
     ],
 )
@@ -804,13 +809,24 @@ async def test_data_url_decodes_with_model_sampler(monkeypatch):
 )
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("vllm_video")
+@pytest.mark.parametrize("env_num_frames", [None, "8"])
 async def test_nvdec_follows_the_model_sampler(
-    monkeypatch, video_backend, total, source_fps, model_sampled, expected_frames
+    monkeypatch,
+    video_backend,
+    total,
+    source_fps,
+    model_sampled,
+    expected_frames,
+    env_num_frames,
 ):
     """H.264/H.265 on NVDEC get the frames the model sampler would feed."""
     monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
+    if env_num_frames is not None:
+        monkeypatch.setenv("DYN_MM_VIDEO_NUM_FRAMES", env_num_frames)
     loader = VideoLoader(video_backend=video_backend)
-    media_io = loader._create_vllm_video_io()
+    media_io = loader._create_vllm_video_io(
+        {"uniform_sampling": False} if env_num_frames else None
+    )
     monkeypatch.setattr(video_loader_module, "probe_video_codec", lambda b: "h264")
     monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda c: True)
     selected = {}
@@ -840,7 +856,9 @@ async def test_nvdec_follows_the_model_sampler(
 
     monkeypatch.setattr(video_loader_module, "decode_video_nvdec", _decode)
 
-    frames, metadata = await loader._decode_video_bytes(b"h264-bytes", media_io)
+    frames, metadata = await loader._decode_video_bytes(
+        b"h264-bytes", media_io, request_sampling=media_io._dynamo_explicit_sampling
+    )
 
     if model_sampled:
         expected = type(media_io.video_loader).compute_frames_index_to_sample(

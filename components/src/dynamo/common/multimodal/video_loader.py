@@ -356,6 +356,7 @@ class VideoLoader:
         max_decoded_bytes: int | None = None,
         video_io_defaults: Dict[str, Any] | None = None,
         model_video_sampler: bool = True,
+        video_frame_limits: Dict[str, Any] | None = None,
     ) -> None:
         """``video_backend`` names the model's registered vLLM video sampler.
 
@@ -379,6 +380,7 @@ class VideoLoader:
         self._model_video_sampler = model_video_sampler
         self._max_decoded_bytes = max_decoded_bytes
         self._video_io_defaults = dict(video_io_defaults or {})
+        self._video_frame_limits = dict(video_frame_limits or {})
         if (
             self._video_backend is not None
             and self._video_backend not in _NVDEC_MODEL_SAMPLERS
@@ -414,11 +416,14 @@ class VideoLoader:
         """Merge the options used by decoding and the processor cache."""
         _, VideoMediaIO, _ = _require_vllm_video_media()
         runtime = media_io_kwargs or {}
-        sampling_policy = runtime.get("uniform_sampling")
+        sampling_policy = (
+            runtime.get("uniform_sampling") if self._model_video_sampler else None
+        )
         defaults = dict(self._video_io_defaults)
         if isinstance(sampling_policy, bool):
             for key in portable_video_io_defaults(defaults):
                 defaults.pop(key, None)
+        defaults = {**self._video_frame_limits, **defaults}
         defaults.setdefault("video_backend", vllm_envs.VLLM_VIDEO_LOADER_BACKEND)
         inherited_decoder = False
         model_backend = (
@@ -450,7 +455,7 @@ class VideoLoader:
         if inherited_decoder and retained_backend and "backend" not in runtime:
             kwargs.pop("backend", None)
         if sampling_policy is True:
-            kwargs["video_backend"] = uniform_video_backend(defaults)
+            kwargs["video_backend"] = uniform_video_backend(kwargs)
             if inherited_decoder and "backend" not in runtime:
                 kwargs.pop("backend", None)
         elif self._model_video_sampler and has_explicit_video_sampling(kwargs):
@@ -583,9 +588,7 @@ class VideoLoader:
         if should_use_nvdec(codec):
             sampler = (
                 None
-                if not self._model_video_sampler
-                or request_sampling
-                or self._num_frames is not None
+                if not self._model_video_sampler or request_sampling
                 else _nvdec_model_sampler(media_io)
             )
             logger.debug(
