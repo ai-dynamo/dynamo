@@ -634,6 +634,19 @@ def get_best_configs_for_target_load(
         )
         return pd.DataFrame()
 
+    if (
+        max_total_gpus is not None
+        and max_total_gpus > 0
+        and "num_total_gpus" in pareto_df.columns
+    ):
+        pareto_df = pareto_df[pareto_df["num_total_gpus"] <= max_total_gpus]
+        if pareto_df.empty:
+            logger.warning(
+                "No single-replica layout fits within max_total_gpus (%d).",
+                max_total_gpus,
+            )
+            return pd.DataFrame()
+
     # 1. Filter by SLA constraint (fall back to closest if none meet it)
     candidates = pareto_df[pareto_df[constraint_col] <= constraint_value].copy()
     if candidates.empty:
@@ -684,16 +697,6 @@ def get_best_configs_for_target_load(
     if max_total_gpus is not None and not candidates["_sla_exceeded"].all():
         fits = candidates[candidates["total_gpus_needed"] <= max_total_gpus]
         if fits.empty:
-            feasible_layouts = candidates[
-                candidates["num_total_gpus"] <= max_total_gpus
-            ]
-            if feasible_layouts.empty:
-                logger.warning(
-                    "No single-replica layout fits within max_total_gpus (%d).",
-                    max_total_gpus,
-                )
-                return pd.DataFrame()
-            candidates = feasible_layouts.copy()
             logger.warning(
                 "Target load requires more GPUs than available (%d). "
                 "Returning best config scaled to use all %d GPUs. "
