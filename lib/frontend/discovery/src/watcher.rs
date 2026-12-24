@@ -1609,7 +1609,8 @@ impl ControllerHost for ModelWatcher {
         mut prepared: Self::Prepared,
         members: &[DesiredInstance],
         adapters: &[DesiredInstance],
-    ) -> anyhow::Result<()> {
+        fallback_adapters: &[DesiredInstance],
+    ) -> anyhow::Result<bool> {
         let group_id = spec.key.id();
         let previous = self
             .manager
@@ -1647,11 +1648,7 @@ impl ControllerHost for ModelWatcher {
         {
             *card = prepared.card.clone();
         }
-        let desired = adapters
-            .iter()
-            .map(|adapter| (adapter.card.name().to_string(), adapter.card.clone()))
-            .collect::<HashMap<_, _>>();
-        self.manager.replace_discovery_group(
+        let used_desired = self.manager.replace_discovery_group_with_fallback(
             &group_id,
             Some(worker_set),
             committed_members,
@@ -1659,7 +1656,22 @@ impl ControllerHost for ModelWatcher {
                 .iter()
                 .map(|adapter| (adapter.key.clone(), adapter.card.clone()))
                 .collect(),
+            Some(
+                fallback_adapters
+                    .iter()
+                    .map(|adapter| (adapter.key.clone(), adapter.card.clone()))
+                    .collect(),
+            ),
         )?;
+        let selected_adapters = if used_desired {
+            adapters
+        } else {
+            fallback_adapters
+        };
+        let desired = selected_adapters
+            .iter()
+            .map(|adapter| (adapter.card.name().to_string(), adapter.card.clone()))
+            .collect::<HashMap<_, _>>();
         self.emit_update(ModelUpdate::Added(prepared.card.clone()));
         for (name, card) in &desired {
             if !adapter_was_available.get(name).copied().unwrap_or(false)
@@ -1678,7 +1690,7 @@ impl ControllerHost for ModelWatcher {
         if prepared.card.model_type.supports_chat() {
             self.notify_on_model.notify_waiters();
         }
-        Ok(())
+        Ok(used_desired)
     }
 
     fn remove_group(&self, key: &GroupKey) {

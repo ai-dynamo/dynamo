@@ -8374,6 +8374,32 @@ async def test_raw_video_fallback_clears_exact_routing(
 
 
 @pytest.mark.multimodal
+@pytest.mark.parametrize("requested_fps", [None, 3])
+def test_retained_renderer_forwards_sampling_to_replacement(tokenizer, requested_fps):
+    request = dict(TOOL_REQUEST)
+    if requested_fps is not None:
+        request["media_io_kwargs"] = {"video": {"fps": requested_fps}}
+    config = SimpleNamespace(
+        multimodal_config=SimpleNamespace(
+            media_io_kwargs={
+                "video": {"fps": 1, "video_backend": "pynvvideocodec", "device": "cuda"}
+            }
+        )
+    )
+    forwarded, _, _, _, params = _prepare_request(
+        request, tokenizer=tokenizer, tool_parser_class=None, model_config=config
+    )
+    video = forwarded.media_io_kwargs["video"]
+    assert (
+        video["fps"] == params.media_io_kwargs["video"]["fps"] == (requested_fps or 1)
+    )
+    assert "device" not in video
+    assert "video_backend" not in video
+    replacement = prepost_module.VideoMediaIO.merge_kwargs({"fps": 2}, video)
+    assert replacement["fps"] == video["fps"]
+
+
+@pytest.mark.multimodal
 @pytest.mark.parametrize("configured", [False, True])
 def test_chat_render_applies_startup_decoder_restrictions(monkeypatch, configured):
     tokenizer = SimpleNamespace(

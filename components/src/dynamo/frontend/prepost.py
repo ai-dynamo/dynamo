@@ -51,6 +51,7 @@ from xgrammar import StructuralTag
 
 from dynamo.common.multimodal.video_loader import (
     has_explicit_video_sampling,
+    portable_video_io_defaults,
     uniform_video_backend,
 )
 from dynamo.common.utils.guided_json import (
@@ -1081,6 +1082,16 @@ def _prepare_request(
         media_io_kwargs["video"] = video_kwargs
     else:
         media_io_kwargs.pop("video", None)
+    forwarded_media = deepcopy(request_for_sampling.media_io_kwargs or {})
+    forwarded_video = dict(forwarded_media.get("video", {}))
+    forwarded_video.update(portable_video_io_defaults(video_kwargs))
+    if forwarded_video:
+        forwarded_media["video"] = forwarded_video
+    # Raw and partial transfers must use the renderer's sampling defaults even
+    # when a replacement worker has already published different defaults.
+    request_for_sampling = request_for_sampling.model_copy(
+        update={"media_io_kwargs": forwarded_media or None}
+    )
     chat_params = ChatParams(
         media_io_kwargs=media_io_kwargs or None,
         chat_template=chat_template,

@@ -245,7 +245,8 @@ pub(crate) trait ControllerHost: Send + Sync + 'static {
         prepared: Self::Prepared,
         members: &[DesiredInstance],
         adapters: &[DesiredInstance],
-    ) -> anyhow::Result<()>;
+        fallback_adapters: &[DesiredInstance],
+    ) -> anyhow::Result<bool>;
 
     fn remove_group(&self, key: &GroupKey);
 
@@ -1254,44 +1255,31 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                 let mut adapters = self.adapters_for_members(&member_keys);
                 group.admission_tx.send_replace(admitted_ids(&members));
                 let commit_result = if committed_members.is_some() {
-                    let adapter_update = match self.host.replace_group(
-                        &result.spec.key,
-                        &members,
-                        &adapters,
-                    ) {
-                        Ok(()) => Ok(()),
-                        Err(error) => {
-                            adapters = group
-                                .committed_adapters
-                                .iter()
-                                .filter(|adapter| {
-                                    self.desired.contains_key(&adapter.key)
-                                        && members.iter().any(|member| {
-                                            member.endpoint_id == adapter.endpoint_id
-                                                && member.mcid.instance_id
-                                                    == adapter.mcid.instance_id
-                                        })
+                    let fallback_adapters = group
+                        .committed_adapters
+                        .iter()
+                        .filter(|adapter| {
+                            self.desired.contains_key(&adapter.key)
+                                && members.iter().any(|member| {
+                                    member.endpoint_id == adapter.endpoint_id
+                                        && member.mcid.instance_id == adapter.mcid.instance_id
                                 })
-                                .cloned()
-                                .collect();
-                            tracing::warn!(group = %result.spec.key.id(), error = %error,
-                                "Discovery-group adapter update failed; replacing renderer with accepted adapters");
-                            self.host
-                                .replace_group(&result.spec.key, &members, &adapters)
-                        }
-                    };
-                    match adapter_update {
-                        Ok(()) => self.host.replace_prepared_group(
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    self.host
+                        .replace_prepared_group(
                             &result.spec,
                             prepared,
                             &members,
                             &adapters,
-                        ),
-                        Err(error) => {
-                            self.host.discard_prepared(prepared);
-                            Err(error)
-                        }
-                    }
+                            &fallback_adapters,
+                        )
+                        .map(|used_desired| {
+                            if !used_desired {
+                                adapters = fallback_adapters;
+                            }
+                        })
                 } else {
                     self.host
                         .commit_group(&result.spec, prepared, &members, &adapters)
@@ -1885,10 +1873,23 @@ mod tests {
             prepared: Self::Prepared,
             members: &[DesiredInstance],
             adapters: &[DesiredInstance],
-        ) -> anyhow::Result<()> {
+            fallback_adapters: &[DesiredInstance],
+        ) -> anyhow::Result<bool> {
             let Prepared(_build) = prepared;
             self.prepared_replacements.fetch_add(1, Ordering::SeqCst);
-            self.replace_group(&spec.key, members, adapters)
+            let used_desired = !adapters
+                .iter()
+                .any(|adapter| adapter.card.display_name == "conflicting-alias");
+            self.replace_group(
+                &spec.key,
+                members,
+                if used_desired {
+                    adapters
+                } else {
+                    fallback_adapters
+                },
+            )?;
+            Ok(used_desired)
         }
 
         fn remove_group(&self, key: &GroupKey) {
@@ -2675,7 +2676,12 @@ mod tests {
         );
         assert_eq!(host.removed_groups.load(Ordering::SeqCst), 0);
 
+        let membership_updates = host.membership_admissions.lock().unwrap().len();
         commit_next_build(&mut controller, &host, &mut starts).await;
+        assert_eq!(
+            host.membership_admissions.lock().unwrap().len(),
+            membership_updates + 1
+        );
         assert!(admission.borrow().is_empty());
         assert_eq!(host.members(&group_key()), BTreeSet::from([second.key]));
         assert_eq!(host.adapters(&group_key()), BTreeSet::from([accepted.key]));

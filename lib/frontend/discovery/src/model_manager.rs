@@ -761,6 +761,24 @@ impl ModelManager {
         members: Vec<(String, ModelDeploymentCard)>,
         adapters: Vec<(String, ModelDeploymentCard)>,
     ) -> anyhow::Result<()> {
+        self.replace_discovery_group_with_fallback(
+            group_id,
+            replacement_worker_set,
+            members,
+            adapters,
+            None,
+        )
+        .map(|_| ())
+    }
+
+    pub(crate) fn replace_discovery_group_with_fallback(
+        &self,
+        group_id: &str,
+        replacement_worker_set: Option<WorkerSet>,
+        members: Vec<(String, ModelDeploymentCard)>,
+        adapters: Vec<(String, ModelDeploymentCard)>,
+        fallback_adapters: Option<Vec<(String, ModelDeploymentCard)>>,
+    ) -> anyhow::Result<bool> {
         let _reservation = self.reservation_lock.lock();
         let group = self
             .discovery_groups
@@ -791,7 +809,19 @@ impl ModelManager {
             worker_set.namespace() == namespace,
             "replacement WorkerSet namespace does not match committed discovery group"
         );
-        self.validate_adapter_claims(&primary, adapters.iter().map(|(_, card)| card))?;
+        let (adapters, used_desired) = match self
+            .validate_adapter_claims(&primary, adapters.iter().map(|(_, card)| card))
+        {
+            Ok(()) => (adapters, true),
+            Err(error) => {
+                let Some(fallback) = fallback_adapters else {
+                    return Err(error);
+                };
+                self.validate_adapter_claims(&primary, fallback.iter().map(|(_, card)| card))?;
+                tracing::warn!(group = group_id, %error, "Replacing renderer with accepted adapters");
+                (fallback, false)
+            }
+        };
         let members = members.into_iter().collect::<HashMap<_, _>>();
         let adapters = adapters.into_iter().collect::<HashMap<_, _>>();
         let desired_member_keys = members.keys().cloned().collect::<HashSet<_>>();
@@ -865,7 +895,7 @@ impl ModelManager {
                 self.reconcile_discovery_topology(&primary, &namespace);
             }
         });
-        Ok(())
+        Ok(used_desired)
     }
 
     pub(crate) fn discovery_group_adapter_cards(&self, group_id: &str) -> Vec<ModelDeploymentCard> {
@@ -4289,7 +4319,7 @@ mod tests {
                 "ready-group",
                 "committed-workers",
                 worker_set,
-                vec![("instance-2".to_string(), card)],
+                vec![("instance-2".to_string(), card.clone())],
                 Vec::new(),
             )
             .unwrap();
@@ -4298,6 +4328,65 @@ mod tests {
         assert!(manager.get_model("committed").is_some());
         assert!(manager.get_model("alias").is_some());
         assert_eq!(manager.resolve_canonical_name("alias"), "committed");
+
+        let old = manager
+            .get_model("committed")
+            .unwrap()
+            .get_worker_set("committed-workers")
+            .unwrap();
+        let mut rejected = ModelDeploymentCard::with_name_only("taken");
+        rejected.lora = Some(LoraInfo {
+            name: "taken".into(),
+            max_gpu_lora_count: None,
+        });
+        let used_desired = manager
+            .replace_discovery_group_with_fallback(
+                "ready-group",
+                Some(WorkerSet::new(
+                    "deployment".into(),
+                    card.mdcsum().into(),
+                    card.clone(),
+                )),
+                vec![("instance-2".into(), card.clone())],
+                vec![("rejected-adapter".into(), rejected)],
+                Some(Vec::new()),
+            )
+            .unwrap();
+        assert!(!used_desired);
+        assert!(
+            manager
+                .discovery_group_adapter_cards("ready-group")
+                .is_empty()
+        );
+        assert_eq!(manager.get_model_cards().len(), 1);
+        let replacement = manager
+            .get_model("committed")
+            .unwrap()
+            .get_worker_set("committed-workers")
+            .unwrap();
+        assert!(!Arc::ptr_eq(&old, &replacement));
+        let mut accepted = ModelDeploymentCard::with_name_only("accepted-adapter");
+        accepted.lora = Some(LoraInfo {
+            name: "accepted-adapter".into(),
+            max_gpu_lora_count: None,
+        });
+        assert!(
+            manager
+                .replace_discovery_group_with_fallback(
+                    "ready-group",
+                    Some(WorkerSet::new(
+                        "deployment".into(),
+                        card.mdcsum().into(),
+                        card.clone()
+                    )),
+                    vec![("instance-2".into(), card)],
+                    vec![("accepted-adapter-card".into(), accepted)],
+                    Some(Vec::new()),
+                )
+                .unwrap()
+        );
+        assert!(manager.get_model("accepted-adapter").is_some());
+        assert_eq!(manager.get_model_cards().len(), 2);
 
         manager.remove_discovery_group("ready-group").unwrap();
         assert!(manager.get_model_cards().is_empty());
