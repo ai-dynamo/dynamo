@@ -2208,7 +2208,7 @@ mod tests {
             assert!(!successor.excludes_images);
             assert_ne!(successor.generation, initial.generation);
             assert_eq!(host.removed_groups.load(Ordering::SeqCst), 0);
-            assert_eq!(*retained.borrow(), vec![3]);
+            assert!(retained.borrow().is_empty());
             assert!(retained.has_changed().is_err());
             assert_eq!(*host.admissions.lock().unwrap()[1].borrow(), vec![1, 2, 3]);
         })
