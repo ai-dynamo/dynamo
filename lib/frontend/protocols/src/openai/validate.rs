@@ -1029,16 +1029,10 @@ pub fn validate_chat_template_args(
 /// `structural_tag` has no `CommonExtProvider` getter, matching `extract_sampling_options`,
 /// which also passes `None` for it.
 ///
-/// An empty `guided_choice` is refused here as well. Past this boundary an empty list
-/// means "no choice constraint", so letting it through served free text to a client that
-/// asked for one of its options. vLLM refuses the same request.
+/// `extract_guided_decoding_options` also refuses an empty `guided_choice`. Past this
+/// boundary an empty list means "no choice constraint", so letting it through served free
+/// text to a client that asked for one of its options. vLLM refuses the same request.
 pub fn validate_guided_decoding(request: &impl CommonExtProvider) -> Result<(), anyhow::Error> {
-    if request
-        .get_guided_choice()
-        .is_some_and(|choices| choices.is_empty())
-    {
-        anyhow::bail!("`guided_choice` must contain at least one choice");
-    }
     extract_guided_decoding_options(request)?;
     Ok(())
 }
