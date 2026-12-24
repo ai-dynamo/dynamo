@@ -193,7 +193,7 @@ mod tests {
 
         let distributed = dynamo_runtime::DistributedRuntime::new(
             dynamo_runtime::Runtime::from_current()?,
-            dynamo_runtime::distributed::DistributedConfig::process_local(),
+            crate::test_process_local_config(),
         )
         .await?;
         let endpoint = distributed

@@ -58,7 +58,6 @@ mod tests {
         DistributedRuntime, Runtime,
         component::TransportType,
         discovery::{DiscoveryQuery, DiscoverySpec, EventChannelQuery},
-        distributed::DistributedConfig,
     };
     use dynamo_session_affinity::host::{AffinityTarget, Hold};
     use std::time::Duration;
@@ -66,7 +65,7 @@ mod tests {
     #[tokio::test]
     async fn replica_runtime_drop_unregisters_before_replacement() {
         let runtime = Runtime::from_current().unwrap();
-        let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local())
+        let drt = DistributedRuntime::new(runtime, crate::test_process_local_config())
             .await
             .unwrap();
         let namespace_name = format!("session-affinity-replica-{}", uuid::Uuid::new_v4());
@@ -118,7 +117,7 @@ mod tests {
     #[tokio::test]
     async fn two_coordinators_replicate_bindings_over_event_plane_replica_bus() {
         let runtime = Runtime::from_current().unwrap();
-        let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local())
+        let drt = DistributedRuntime::new(runtime, crate::test_process_local_config())
             .await
             .unwrap();
         let namespace_name = format!("session-affinity-e2e-{}", uuid::Uuid::new_v4());
