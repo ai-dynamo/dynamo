@@ -23,6 +23,7 @@ use dynamo_frontend_protocols::openai::{GuidedToolConstraint, validate};
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 
 use dynamo_parsers::tool_calling::{ToolChoice, ToolDefinition};
+use dynamo_parsers_v2::unified::gemma4::Gemma4ToolMarkers;
 use dynamo_protocols::types::{
     ChatCompletionTool, ChatCompletionToolChoiceOption, CreateChatCompletionRequest, ResponseFormat,
 };
@@ -40,37 +41,15 @@ fn invalid_argument(message: impl Into<String>, public_message: Option<&str>) ->
     error.build()
 }
 
-const GEMMA4_TOOL_MARKERS: [&str; 4] = [
-    "<|tool_call>",
-    "<tool_call|>",
-    "<|tool_response>",
-    "<tool_response|>",
-];
-
 pub(super) fn gemma4_tool_markers(tokenizer: &dyn Tokenizer) -> Option<[TokenIdType; 4]> {
     let special = tokenizer.special_token_ids().ok()?;
-    let mut ids = [0; 4];
-    for (i, marker) in GEMMA4_TOOL_MARKERS.iter().enumerate() {
-        let id = tokenizer.token_to_id(marker).ok()??;
-        if !special.contains(&id) || ids[..i].contains(&id) {
-            return None;
-        }
-        ids[i] = id;
-    }
-    Some(ids)
-}
-
-fn stop_overlaps_marker(stop: &str, marker: &str) -> bool {
-    if stop.contains(marker) || marker.contains(stop) {
-        return true;
-    }
-
-    // The decoder matches across token boundaries. A stop can begin in
-    // the marker and finish later, or end partway through the marker.
-    let marker = marker.as_bytes();
-    let stop = stop.as_bytes();
-    (1..marker.len().min(stop.len()))
-        .any(|n| stop.starts_with(&marker[marker.len() - n..]) || stop.ends_with(&marker[..n]))
+    Gemma4ToolMarkers::resolve(|marker| {
+        tokenizer
+            .token_to_id(marker)
+            .ok()?
+            .filter(|id| special.contains(id))
+    })
+    .map(Gemma4ToolMarkers::ids)
 }
 
 fn conflicts_with_tool_exclusions(request: &PreprocessedRequest, ids: &[TokenIdType; 4]) -> bool {
@@ -80,11 +59,11 @@ fn conflicts_with_tool_exclusions(request: &PreprocessedRequest, ids: &[TokenIdT
         .iter()
         .flatten()
         .any(|id| ids.contains(id))
-        || stops.stop.iter().flatten().any(|stop| {
-            GEMMA4_TOOL_MARKERS
-                .iter()
-                .any(|marker| stop_overlaps_marker(stop, marker))
-        })
+        || stops
+            .stop
+            .iter()
+            .flatten()
+            .any(|stop| Gemma4ToolMarkers::overlaps_stop(stop))
         || request
             .extra_args
             .as_ref()
