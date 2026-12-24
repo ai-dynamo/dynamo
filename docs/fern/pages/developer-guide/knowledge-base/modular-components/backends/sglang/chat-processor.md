@@ -49,6 +49,10 @@ Dynamo manages sampling settings and constrained decoding. For eligible DeepSeek
 
 The DeepSeek V4 recipe rejects image inputs. For DeepSeek V4.1 recipe requests, image URLs reach the worker in the rendered placeholder order, including when parallel tool results arrive out of call order. Repeated URLs retain separate image slots. Requests with missing or additional images, changed image multiplicities, or UUID-only images are rejected before inference.
 
+## Kimi K3 Structured Output
+
+With the native Kimi K3 encoder, set `response_format.json_schema.strict` to `false` to include the schema in the prompt without enforcing it during decoding. This mode does not guarantee valid JSON. If you omit `strict` or set it to `true`, the processor also sends the schema to the grammar backend. A custom Jinja template bypasses the native encoder and retains schema enforcement.
+
 ## Frontend Arguments
 
 These arguments are passed to the **frontend** (not the worker) when using `--dyn-chat-processor sglang`:

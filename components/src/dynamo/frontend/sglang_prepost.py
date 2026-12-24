@@ -815,6 +815,8 @@ def _legacy_structural_tag_with_one_call(tag: dict[str, Any]) -> dict[str, Any]:
 
 def build_response_format_guided_decoding(
     request: dict[str, Any],
+    *,
+    renderer_handles_response_format: bool = False,
 ) -> dict[str, Any] | None:
     """Build Dynamo guided decoding from OpenAI chat response_format."""
     response_format = request.get("response_format")
@@ -850,6 +852,9 @@ def build_response_format_guided_decoding(
         properties = schema.get("properties")
         if isinstance(properties, dict):
             properties.pop("strict", None)
+    elif renderer_handles_response_format and json_schema.get("strict") is False:
+        # The native K3 encoder already includes the schema in the prompt.
+        return None
     return {"json": schema}
 
 
@@ -1027,7 +1032,9 @@ def preprocess_chat_request(
         if glm_reasoning_parser and glm_open is not None:
             force_reasoning = glm_open
 
-    response_format_guided_decoding = build_response_format_guided_decoding(request)
+    response_format_guided_decoding = build_response_format_guided_decoding(
+        request, renderer_handles_response_format=kimi_k3_bridge
+    )
     tool_call_guided_decoding = build_tool_call_guided_decoding(
         request,
         tool_call_parser_name=tool_call_parser_name,
