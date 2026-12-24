@@ -495,18 +495,101 @@ pub fn validate_messages(messages: &[ChatCompletionRequestMessage]) -> Result<()
     // This was caught in MiniMax-M3 multi-turn tool-call tests.
     // Skipped in non-strict mode: renderers like Kimi K3 accept raw argument strings.
     if !*DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION {
-        for (message_index, message) in messages.iter().enumerate() {
-            if let ChatCompletionRequestMessage::Assistant(assistant) = message
-                && let Some(tool_calls) = &assistant.tool_calls
-            {
-                for (tool_call_index, tool_call) in tool_calls.iter().enumerate() {
-                    validate_json_object_string(
-                        &tool_call.function.arguments,
-                        format!(
-                            "`messages[{message_index}].tool_calls[{tool_call_index}].function.arguments`"
-                        ),
-                    )?;
-                }
+        validate_tool_call_arguments_object_only(messages)?;
+    }
+    Ok(())
+}
+
+/// Historical tool-call `function.arguments` must be JSON object strings for
+/// object-only renderers (e.g. the `glm47` parser family and
+/// `tool_call_arguments_format: json_object`). Shared by the strict admission
+/// preflight and the compatibility-mode renderer-aware check in the HTTP
+/// handlers.
+pub fn validate_tool_call_arguments_object_only(
+    messages: &[ChatCompletionRequestMessage],
+) -> Result<(), anyhow::Error> {
+    for (message_index, message) in messages.iter().enumerate() {
+        if let ChatCompletionRequestMessage::Assistant(assistant) = message
+            && let Some(tool_calls) = &assistant.tool_calls
+        {
+            for (tool_call_index, tool_call) in tool_calls.iter().enumerate() {
+                validate_json_object_string(
+                    &tool_call.function.arguments,
+                    format!(
+                        "`messages[{message_index}].tool_calls[{tool_call_index}].function.arguments`"
+                    ),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Maximum historical tool-call argument nesting admitted for streaming
+/// compatibility-mode requests on routes that JSON-parse arguments lazily.
+/// Matches serde_json's default recursion limit, so nothing the merge base
+/// admitted is newly rejected; the Python preprocessing decoders this guards
+/// fail far deeper (~300 for `copy.deepcopy`, ~1k+ for `json.loads`).
+pub const JSON_NESTING_ADMISSION_LIMIT: usize = 128;
+
+/// Bracket-nesting depth of a JSON document, ignoring brackets inside string
+/// literals. Malformed input is fine here: this guard only protects decoder
+/// recursion budgets downstream, and those fail only on deeply nested input.
+fn json_nesting_depth(value: &str) -> usize {
+    let mut depth = 0usize;
+    let mut max_depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in value.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '[' | '{' => {
+                depth += 1;
+                max_depth = max_depth.max(depth);
+            }
+            ']' | '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    max_depth
+}
+
+/// Rejects historical tool-call arguments whose JSON nesting exceeds
+/// `max_depth`. Non-object and malformed strings pass: lazy Python
+/// preprocessing leaves malformed strings untouched and hands parseable
+/// non-objects to templates that accept them; only nesting depth blows the
+/// decoder recursion budgets after a streaming HTTP 200 is committed.
+pub fn validate_tool_call_arguments_nesting(
+    messages: &[ChatCompletionRequestMessage],
+    max_depth: usize,
+) -> Result<(), anyhow::Error> {
+    for (message_index, message) in messages.iter().enumerate() {
+        let ChatCompletionRequestMessage::Assistant(assistant) = message else {
+            continue;
+        };
+        let Some(tool_calls) = &assistant.tool_calls else {
+            continue;
+        };
+        for (tool_call_index, tool_call) in tool_calls.iter().enumerate() {
+            let arguments = &tool_call.function.arguments;
+            if arguments.trim().is_empty() {
+                continue;
+            }
+            if json_nesting_depth(arguments) > max_depth {
+                anyhow::bail!(
+                    "`messages[{message_index}].tool_calls[{tool_call_index}].function.arguments` \
+                     exceeds the maximum JSON nesting depth of {max_depth}"
+                );
             }
         }
     }
@@ -1846,6 +1929,85 @@ mod tests {
                 .output()
                 .unwrap_or_else(|e| panic!("run isolated preflight test: {e}"));
             crate::test_utils::assert_isolated_success(&output);
+        }
+    }
+
+    #[test]
+    fn object_only_check_rejects_non_objects_with_field_path() {
+        use crate::openai::chat_completions::NvCreateChatCompletionRequest;
+
+        let messages = |arguments: &str| {
+            let request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
+                "model": "test-model",
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "tool_calls": [{
+                        "id": "c1", "type": "function",
+                        "function": {"name": "f", "arguments": arguments}
+                    }]}
+                ]
+            }))
+            .unwrap();
+            request.inner.messages
+        };
+
+        validate_tool_call_arguments_object_only(&messages(r#"{"a": 1}"#)).unwrap();
+        validate_tool_call_arguments_object_only(&messages("")).unwrap();
+        let err = validate_tool_call_arguments_object_only(&messages("[1, 2, 3]")).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("messages[1].tool_calls[0].function.arguments"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn nesting_check_rejects_only_overdeep_arguments() {
+        use crate::openai::chat_completions::NvCreateChatCompletionRequest;
+
+        let messages = |arguments: &str| {
+            let request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
+                "model": "test-model",
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "tool_calls": [{
+                        "id": "c1", "type": "function",
+                        "function": {"name": "f", "arguments": arguments}
+                    }]}
+                ]
+            }))
+            .unwrap();
+            request.inner.messages
+        };
+
+        let deep = "[".repeat(JSON_NESTING_ADMISSION_LIMIT + 1)
+            + "1"
+            + &"]".repeat(JSON_NESTING_ADMISSION_LIMIT + 1);
+        let err =
+            validate_tool_call_arguments_nesting(&messages(&deep), JSON_NESTING_ADMISSION_LIMIT)
+                .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("messages[1].tool_calls[0].function.arguments"),
+            "{err}"
+        );
+
+        let at_limit = "[".repeat(JSON_NESTING_ADMISSION_LIMIT)
+            + "1"
+            + &"]".repeat(JSON_NESTING_ADMISSION_LIMIT);
+        validate_tool_call_arguments_nesting(&messages(&at_limit), JSON_NESTING_ADMISSION_LIMIT)
+            .unwrap();
+
+        let brackets_in_string = "\"".to_string() + &"[".repeat(500) + "\"";
+        for ok in [
+            "[1, 2, 3]",
+            "not-json{",
+            "",
+            "   ",
+            brackets_in_string.as_str(),
+        ] {
+            validate_tool_call_arguments_nesting(&messages(ok), JSON_NESTING_ADMISSION_LIMIT)
+                .unwrap();
         }
     }
 }
