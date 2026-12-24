@@ -306,8 +306,10 @@ pub fn default_factory_with_rng(rng: RandomStream) -> WorkerSelectionPolicyFacto
     factory(Overrides::default(), rng)
 }
 
-/// The parameter map a default policy built from `config` starts with.
-pub(crate) fn startup_parameters(
+/// The parameter map the default policy starts with, as live selection and replay report it
+/// for every role. It does not go through [`default_factory`], so a change of default must
+/// re-export all three from the new default's module.
+pub fn startup_policy_parameters(
     config: &SelectionConfig,
 ) -> serde_json::Map<String, serde_json::Value> {
     Overrides::default().resolve(config.two_tier()).snapshot()

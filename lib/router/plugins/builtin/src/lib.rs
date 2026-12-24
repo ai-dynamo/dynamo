@@ -20,16 +20,7 @@ mod two_tier_cost_fn;
 pub use linear::{
     KVCR_POLICY_TYPE, kvcr_policy, linear_factory, linear_policy, linear_policy_with_rng,
 };
-pub use two_tier_cost_fn::{default_factory, default_factory_with_rng};
-
-/// The parameter map the default policy starts with, as live selection and replay report it
-/// for every role. It does not go through [`default_factory`], so a change of default must
-/// change this function too.
-pub fn startup_policy_parameters(
-    config: &worker_selection::SelectionConfig,
-) -> serde_json::Map<String, serde_json::Value> {
-    two_tier_cost_fn::startup_parameters(config)
-}
+pub use two_tier_cost_fn::{default_factory, default_factory_with_rng, startup_policy_parameters};
 
 /// Registry every host links: the required default, the routing modes ([`router_modes`]), and
 /// the linear policy (`dynamo-linear-cost-fn` and its deprecated alias), without an optional
