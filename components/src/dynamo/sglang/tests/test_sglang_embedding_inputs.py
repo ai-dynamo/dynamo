@@ -57,6 +57,12 @@ class _Context:
         return {"traceparent": "00-test"}
 
 
+@pytest.fixture
+def request_id(monkeypatch) -> str:
+    monkeypatch.setattr(eh, "new_sglang_request_id", lambda: "sglang-request")
+    return "sglang-request"
+
+
 def _handler(*, enable_trace: bool = True) -> eh.EmbeddingWorkerHandler:
     handler = eh.EmbeddingWorkerHandler.__new__(eh.EmbeddingWorkerHandler)
     handler.engine = _Engine()
@@ -92,11 +98,13 @@ async def test_health_check_runs_embedding_inference(monkeypatch, use_text_input
 @pytest.mark.parametrize(
     ("embedding_input", "expected_request_id"),
     [
-        ("hello", "embedding-trace"),
-        (["hello", "world"], ["embedding-trace-0", "embedding-trace-1"]),
+        ("hello", "sglang-request"),
+        (["hello", "world"], ["sglang-request-0", "sglang-request-1"]),
     ],
 )
-async def test_text_inputs_use_async_encode(embedding_input, expected_request_id):
+async def test_text_inputs_use_async_encode(
+    embedding_input, expected_request_id, request_id
+):
     handler = _handler()
 
     outputs = [
@@ -118,7 +126,7 @@ async def test_text_inputs_use_async_encode(embedding_input, expected_request_id
 
 
 @pytest.mark.asyncio
-async def test_single_tokenized_input_uses_native_input_ids():
+async def test_single_tokenized_input_uses_native_input_ids(request_id):
     handler = _handler()
 
     outputs = [
@@ -134,12 +142,12 @@ async def test_single_tokenized_input_uses_native_input_ids():
     assert context is None
     assert request.text is None
     assert request.input_ids == [11, 22, 33]
-    assert request.rid == "embedding-trace"
+    assert request.rid == request_id
     assert request.external_trace_header == {"traceparent": "00-test"}
 
 
 @pytest.mark.asyncio
-async def test_batched_tokenized_input_gets_unique_request_ids():
+async def test_batched_tokenized_input_gets_unique_request_ids(request_id):
     handler = _handler(enable_trace=False)
     token_ids = [[11, 22], [33, 44]]
 
@@ -155,8 +163,22 @@ async def test_batched_tokenized_input_gets_unique_request_ids():
     assert context is None
     assert request.text is None
     assert request.input_ids == token_ids
-    assert request.rid == ["embedding-trace-0", "embedding-trace-1"]
+    assert request.rid == [f"{request_id}-0", f"{request_id}-1"]
     assert request.external_trace_header is None
+
+
+@pytest.mark.asyncio
+async def test_requests_in_one_trace_get_different_request_ids():
+    handler = _handler()
+
+    for _ in range(2):
+        async for _output in handler.generate(
+            {"model": "embedding-model", "input": "hello"}, _Context()
+        ):
+            pass
+
+    first, second = handler.engine.async_encode_calls
+    assert first["rid"] != second["rid"]
 
 
 @pytest.mark.asyncio

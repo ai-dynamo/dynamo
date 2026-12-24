@@ -326,7 +326,7 @@ def _multimodal_request() -> SglangMultimodalRequest:
 
 
 @pytest.mark.asyncio
-async def test_multimodal_decode_handler_ranges_wrap_engine_call(nvtx_log):
+async def test_multimodal_decode_handler_ranges_wrap_engine_call(nvtx_log, monkeypatch):
     engine = _Engine(
         nvtx_log,
         [{"output_ids": [7], "meta_info": {"finish_reason": {"type": "stop"}}}],
@@ -344,7 +344,10 @@ async def test_multimodal_decode_handler_ranges_wrap_engine_call(nvtx_log):
         }
     )
     context = _context()
-    context.trace_id = _ENGINE_RID
+    monkeypatch.setattr(
+        "dynamo.sglang.request_handlers.multimodal.worker_handler.new_sglang_request_id",
+        lambda: _ENGINE_RID,
+    )
 
     outputs = [
         json.loads(out)
@@ -376,7 +379,13 @@ async def _never_cancels(request_id_future, context):
 
 
 @pytest.mark.asyncio
-async def test_multimodal_prefill_first_output_opens_when_consumed(nvtx_log):
+async def test_multimodal_prefill_first_output_opens_when_consumed(
+    nvtx_log, monkeypatch
+):
+    monkeypatch.setattr(
+        "dynamo.sglang.request_handlers.multimodal.worker_handler.new_sglang_request_id",
+        lambda: _ENGINE_RID,
+    )
     handler = MultimodalPrefillWorkerHandler.__new__(MultimodalPrefillWorkerHandler)
     handler.bootstrap_host = "127.0.0.1"
     handler.bootstrap_port = 8998
@@ -415,6 +424,6 @@ async def test_multimodal_prefill_first_output_opens_when_consumed(nvtx_log):
     assert log_at_engine_read == [
         ("start", prepare, "request-id", None),
         ("end", prepare, "request-id"),
-        ("start", first, "request-id", {"engine_rid": "trace-id"}),
+        ("start", first, "request-id", {"engine_rid": _ENGINE_RID}),
     ]
     assert nvtx_log[3:] == [("end", first, "request-id")]
