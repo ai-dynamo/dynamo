@@ -671,6 +671,16 @@ def get_best_configs_for_target_load(
     if max_total_gpus is not None and not candidates["_sla_exceeded"].all():
         fits = candidates[candidates["total_gpus_needed"] <= max_total_gpus]
         if fits.empty:
+            feasible_layouts = candidates[
+                candidates["num_total_gpus"] <= max_total_gpus
+            ]
+            if feasible_layouts.empty:
+                logger.warning(
+                    "No single-replica layout fits within max_total_gpus (%d).",
+                    max_total_gpus,
+                )
+                return pd.DataFrame()
+            candidates = feasible_layouts.copy()
             logger.warning(
                 "Target load requires more GPUs than available (%d). "
                 "Returning best config scaled to use all %d GPUs. "
@@ -683,10 +693,8 @@ def get_best_configs_for_target_load(
             # Save uncapped replicas to compute load_served_pct.
             uncapped_replicas = candidates["replicas_needed"].copy()
             candidates["replicas_needed"] = (
-                (max_total_gpus // candidates["num_total_gpus"])
-                .clip(lower=1)
-                .astype(int)
-            )
+                max_total_gpus // candidates["num_total_gpus"]
+            ).astype(int)
             candidates["total_gpus_needed"] = (
                 candidates["replicas_needed"] * candidates["num_total_gpus"]
             )
