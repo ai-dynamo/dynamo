@@ -2405,6 +2405,12 @@ impl ResponseMetricCollector {
         self.osl = osl;
     }
 
+    /// Count output tokens whose chunk never reaches the client, for example because their
+    /// text is not decodable yet. They add to the output length but not to the latencies.
+    pub fn observe_withheld_tokens(&mut self, num_tokens: usize) {
+        self.output_tokens = self.output_tokens.saturating_add(num_tokens);
+    }
+
     /// Check if this will be the first token (before calling observe_response)
     pub fn is_first_token(&self) -> bool {
         self.is_first_token
@@ -2497,6 +2503,9 @@ impl ResponseMetricCollector {
         }
 
         self.output_tokens = self.output_tokens.saturating_add(num_tokens);
+        // `isl` is one prompt's length. The request knows the sum over a batch, and every
+        // prompt is tokenized by the first output token.
+        self.isl = self.request.known_input_tokens().max(isl);
 
         if self.is_first_token {
             // NOTE: when there are multiple tokens in the first response,
@@ -2535,10 +2544,8 @@ impl ResponseMetricCollector {
                     .set(isl as i64);
             }
 
-            // Publish ISL, and store it for span recording on drop. `isl` is one prompt's
-            // length; every prompt of a batched completion is tokenized by now.
+            // Publish ISL
             // TODO: publish ISL as soon as the tokenization process completes
-            self.isl = self.request.known_input_tokens().max(isl);
             self.input_sequence_length.observe(self.isl as f64);
         }
 
@@ -3480,6 +3487,22 @@ mod tests {
         let osl = metrics.output_sequence_length.with_label_values(&[model]);
         assert_eq!(osl.get_sample_count(), 1);
         assert_eq!(osl.get_sample_sum(), 10.0);
+    }
+
+    #[test]
+    fn span_input_length_follows_a_later_correction() {
+        let metrics = Arc::new(Metrics::new());
+        let model = "corrected-model";
+        let inflight =
+            metrics
+                .clone()
+                .create_inflight_guard(model, Endpoint::Completions, false, "");
+
+        let mut collector = inflight.response_collector();
+        collector.observe_response(5, 1);
+        collector.observe_response(9, 1);
+
+        assert_eq!(collector.isl, 9);
     }
 
     #[test]

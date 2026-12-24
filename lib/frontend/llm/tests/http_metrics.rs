@@ -930,6 +930,108 @@ async fn test_responses_non_streaming_observes_metrics_before_backend_error_pref
     .await;
 }
 
+/// Each prompt generates one token with no text yet, then one visible token.
+struct MockWithheldTextEngine;
+
+#[async_trait]
+impl
+    AsyncEngine<
+        SingleIn<NvCreateCompletionRequest>,
+        ManyOut<Annotated<NvCreateCompletionResponse>>,
+        Error,
+    > for MockWithheldTextEngine
+{
+    async fn generate(
+        &self,
+        request: SingleIn<NvCreateCompletionRequest>,
+    ) -> Result<ManyOut<Annotated<NvCreateCompletionResponse>>, Error> {
+        let (request, context) = request.transfer(());
+        let ctx = context.context();
+        let generator = request.response_generator(ctx.id().to_string());
+
+        let stream = stream! {
+            let stop = dynamo_protocols::types::CompletionFinishReason::Stop;
+            for (output_tokens, text, finish_reason) in [(1, "", None), (2, "hi", Some(stop))] {
+                let mut chunk = Annotated::from_data(generator.create_choice(
+                    0,
+                    Some(text.to_string()),
+                    finish_reason,
+                    None,
+                ));
+                let metrics = LLMMetricAnnotation {
+                    input_tokens: 5,
+                    output_tokens,
+                    chunk_tokens: 1,
+                    ..Default::default()
+                }
+                .to_annotation::<NvCreateCompletionResponse>()
+                .expect("metrics serialize");
+                chunk.event = metrics.event;
+                chunk.comment = metrics.comment;
+                yield chunk;
+            }
+        };
+
+        Ok(ResponseStream::new(Box::pin(stream), ctx))
+    }
+}
+
+/// A streaming batch drops chunks with no text before they reach the client. Their
+/// tokens still belong to the request's output length.
+#[tokio::test]
+async fn test_streaming_completion_batch_counts_tokens_of_withheld_text() {
+    temp_env::async_with_vars([(METRICS_PREFIX_ENV, None::<&str>)], async {
+        let (listener, port) = bind_random_port().await;
+        let service = HttpService::builder()
+            .port(port)
+            .enable_cmpl_endpoints(true)
+            .build()
+            .unwrap();
+        let card = ModelDeploymentCard::with_name_only("withheldmodel");
+        service
+            .state_clone()
+            .manager()
+            .add_completions_model(
+                "withheldmodel",
+                card.mdcsum(),
+                Arc::new(MockWithheldTextEngine),
+            )
+            .unwrap();
+        let (token, task) = spawn_service(service, listener);
+        wait_for_metrics_ready(port).await;
+
+        let response = reqwest::Client::new()
+            .post(format!("http://localhost:{port}/v1/completions"))
+            .json(&serde_json::json!({
+                "model": "withheldmodel",
+                "stream": true,
+                "max_tokens": 8,
+                "prompt": ["first", "second"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success(), "{response:?}");
+        let body = response.text().await.unwrap();
+        assert_eq!(body.matches("\"text\":\"hi\"").count(), 2, "{body}");
+        assert!(!body.contains("\"text\":\"\""), "{body}");
+
+        // The collector publishes the output length when the handler drops it.
+        let expected = "dynamo_frontend_output_sequence_tokens_sum{model=\"withheldmodel\"} 4\n";
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut metrics = scrape(port).await;
+        while !metrics.contains(expected) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            metrics = scrape(port).await;
+        }
+        assert!(metrics.contains(expected), "{metrics}");
+
+        token.cancel();
+        task.await.unwrap().unwrap();
+    })
+    .await;
+}
+
 /// Family names declared by `# TYPE` lines, in order, duplicates kept.
 fn declared_families(text: &str) -> Vec<String> {
     text.lines()

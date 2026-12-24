@@ -2226,15 +2226,20 @@ async fn completions_batch(
         let error_signal = StreamErrorSignal::default();
         let producer_error_signal = error_signal.clone();
         let stream = merged_stream
-            .filter(|r| {
-                // Drop empty chunks from multi-byte token assembly
-                futures::future::ready(
-                    !r.data
-                        .as_ref()
-                        .is_some_and(is_empty_completion_stream_response),
-                )
-            })
             .map(move |mut response| {
+                // Drop empty chunks from multi-byte token assembly. Count their tokens: a
+                // later chunk's cumulative count covers only its own prompt.
+                if response
+                    .data
+                    .as_ref()
+                    .is_some_and(is_empty_completion_stream_response)
+                {
+                    crate::http::service::metrics::observe_withheld_chunk(
+                        &response,
+                        &mut response_collector,
+                    );
+                    return Ok(None);
+                }
                 // Frontend-side SSE conversion for one chunk of the merged stream.
                 let _nvtx_chunk =
                     dynamo_nvtx_keyed_range!("frontend.http.completions.sse_chunk", nvtx_key);

@@ -166,6 +166,16 @@ fn observe_annotation_metrics<T>(
     }
 }
 
+/// Count the output tokens of a chunk that is dropped before SSE conversion.
+pub fn observe_withheld_chunk<T>(
+    annotated: &dynamo_frontend_protocols::types::Annotated<T>,
+    response_collector: &mut ResponseMetricCollector,
+) {
+    if let Ok(Some(metrics)) = LLMMetricAnnotation::from_annotation(annotated) {
+        response_collector.observe_withheld_tokens(metrics.chunk_tokens);
+    }
+}
+
 fn annotated_to_sse_event<T: Serialize>(
     annotated: dynamo_frontend_protocols::types::Annotated<T>,
 ) -> Result<Option<Event>, axum::Error> {
