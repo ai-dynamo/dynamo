@@ -20,9 +20,9 @@ import asyncio
 import json
 import logging
 import random
-from collections.abc import Sequence
+from collections.abc import Coroutine, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Optional, TypeVar
 
 from dynamo.squeeze_evolve.operators import (
     assign_routes,
@@ -47,6 +47,8 @@ except ImportError:  # pragma: no cover
     AutoTokenizer = None  # type: ignore[assignment,misc]
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 # Recombination answer format requested of the models (math/boxed).
 _ANSWER_FORMAT = "\\boxed{}"
@@ -251,6 +253,17 @@ class TierTransport:
 # ---------------------------------------------------------------------------
 
 
+async def _gather_or_cancel(*coros: Coroutine[Any, Any, _T]) -> list[_T]:
+    """``asyncio.gather``, but the first failure cancels the others and waits for them."""
+    tasks = [asyncio.create_task(coro) for coro in coros]
+    try:
+        return await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 class SqueezeEvolveOrchestrator:
     """Runs the Squeeze-Evolve diversity loop for one problem per chat request."""
 
@@ -311,7 +324,7 @@ class SqueezeEvolveOrchestrator:
 
         # -- Loop 0: most expensive tier generates the initial population --------
         candidates = list(
-            await asyncio.gather(
+            await _gather_or_cancel(
                 *(
                     self._transports[-1].generate(messages)
                     for _ in range(cfg.population)
@@ -353,7 +366,7 @@ class SqueezeEvolveOrchestrator:
                 if not prompts:
                     return []
                 return list(
-                    await asyncio.gather(
+                    await _gather_or_cancel(
                         *(
                             self._transports[i].generate(
                                 [{"role": "user", "content": p}]
@@ -363,7 +376,7 @@ class SqueezeEvolveOrchestrator:
                     )
                 )
 
-            tier_resps = await asyncio.gather(
+            tier_resps = await _gather_or_cancel(
                 *(_agg(i, tier_prompts[i]) for i in range(n_tiers))
             )
 

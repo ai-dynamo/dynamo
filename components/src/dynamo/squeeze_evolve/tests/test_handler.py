@@ -39,19 +39,26 @@ class FakeTokenizer:
 
 
 class FakeRouter:
-    """Records each tier request; its stream sends nothing until ``release`` is set."""
+    """Records each tier request; its stream sends nothing until ``release`` is set.
+
+    Setting ``fail_first`` makes the first request report an error instead.
+    """
 
     def __init__(self) -> None:
         self.contexts: list[Context] = []
         self.dispatched = asyncio.Semaphore(0)
         self.release = asyncio.Event()
+        self.fail_first = asyncio.Event()
 
     async def generate_from_request(self, request: dict[str, Any], context: Context):
         self.contexts.append(context)
         self.dispatched.release()
-        return self._stream()
+        return self._stream(first=len(self.contexts) == 1)
 
-    async def _stream(self):
+    async def _stream(self, first: bool):
+        if first and not self.release.is_set():
+            await self.fail_first.wait()
+            yield {"status": "error", "err_msg": "tier down"}
         await self.release.wait()
         yield {"token_ids": [7], "finish_reason": "stop"}
 
@@ -94,6 +101,22 @@ async def test_client_disconnect_stops_in_flight_and_queued_generations():
     # The two in flight are stopped before their first token; the two waiting for a
     # tier slot and the two later loops are never dispatched.
     assert [tier_context.is_stopped() for tier_context in router.contexts] == [True] * 2
+
+
+async def test_failed_generation_stops_the_others():
+    router = FakeRouter()
+    response = asyncio.create_task(_collect(_handler(router), Context()))
+    for _ in range(2):
+        await asyncio.wait_for(router.dispatched.acquire(), timeout=5)
+
+    router.fail_first.set()
+    with pytest.raises(RuntimeError, match="tier down"):
+        await asyncio.wait_for(response, timeout=5)
+
+    # The failed generation frees its tier slot, so one queued generation may start
+    # before the failure reaches the others; it is stopped with them.
+    assert all(tier_context.is_stopped() for tier_context in router.contexts[1:])
+    assert len(router.contexts) < 4
 
 
 async def test_completed_request_gives_each_generation_its_own_id():
