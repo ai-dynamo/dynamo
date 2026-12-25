@@ -735,15 +735,41 @@ def _normalize_vllm_image_parts(messages: list[Any]) -> None:
                 image_url["detail"] = "auto"
 
 
+# The sampling defaults a vLLM worker applies itself: ModelConfig.get_diff_sampling_param()
+# reads them from its generation config, with --override-generation-config on top. This
+# process cannot see that override, so it sends these only when the client set them.
+# n, seed and min_tokens are not among the worker's defaults and are still resolved here.
+_WORKER_DEFAULT_SAMPLING_FIELDS = frozenset(
+    {
+        "presence_penalty",
+        "frequency_penalty",
+        "repetition_penalty",
+        "temperature",
+        "top_p",
+        "top_k",
+        "min_p",
+    }
+)
+
+
+def _client_value(resolved: Any, requested: Any, name: str) -> Any:
+    """Return the resolved sampling value if the client set it, else None (unset).
+
+    A client value that equals vLLM's default is still sent.
+    """
+    if getattr(requested, name, None) is None:
+        return None
+    return getattr(resolved, name)
+
+
 def _disabled_as_unset(value: Any, requested: Any) -> Any:
     """Send a disabled top_k or min_p as unset unless the client disabled it.
 
     vLLM disables top_k at 0 or -1 and min_p at 0. vllm-proto 0.3 also uses 0
     for "unset", so the vLLM gRPC sidecar rejects these values. If the client
-    did not disable the control, it is disabled here only because
-    generation_config does not enable it or because greedy sampling reset it.
-    A backend that reads the same generation_config then samples the same way.
-    A backend override of generation_config now applies instead of this 0.
+    did not disable the control, it is disabled here only because the client
+    omitted it or because greedy sampling reset it. The backend then applies its
+    own default, or the same greedy reset.
     """
     if value <= 0 and (requested is None or requested > 0):
         return None
@@ -1057,8 +1083,9 @@ class VllmProcessor:
         # generation_config.json
         # Skip eos_token_id: vLLM 0.17.0 made SamplingParams.eos_token_id a
         # read-only property; eos tokens are handled via eos_token_ids below.
+        # Skip what the worker fills from its own generation config.
         for k, v in self.input_processor.generation_config_fields.items():
-            if k == "eos_token_id":
+            if k == "eos_token_id" or k in _WORKER_DEFAULT_SAMPLING_FIELDS:
                 continue
             if hasattr(sampling_params, k):
                 setattr(sampling_params, k, v)
@@ -1139,11 +1166,13 @@ class VllmProcessor:
         )
 
         # The fields of a PreprocessedRequest that depend on vLLM's rendering,
-        # tokenizer, parsers or sampling defaults. Every value vLLM resolved
-        # into `sp` is sent, because the generation config can set it without
-        # the client. RoutedEngine.generate fills the rest from the client's
-        # request: routing hints, the cache salt, nvext and sampling
-        # passthrough arguments, and the sampling and stop values not set here.
+        # tokenizer, parsers or sampling defaults. The generation config can set
+        # `n`, `seed` and the stop values without the client, so what vLLM
+        # resolved into `sp` is sent. The other sampling values are sent only if
+        # the client set them: the worker has their defaults.
+        # RoutedEngine.generate fills the rest from the client's request: routing
+        # hints, the cache salt, nvext and sampling passthrough arguments, and
+        # the sampling and stop values not set here.
         sp = vllm_preproc.sampling_params
         dynamo_preproc = {
             "model": request["model"],
@@ -1157,11 +1186,17 @@ class VllmProcessor:
             },
             "sampling_options": {
                 "n": sp.n,
-                "presence_penalty": sp.presence_penalty,
-                "frequency_penalty": sp.frequency_penalty,
-                "repetition_penalty": sp.repetition_penalty,
-                "temperature": sp.temperature,
-                "top_p": sp.top_p,
+                "presence_penalty": _client_value(
+                    sp, request_for_sampling, "presence_penalty"
+                ),
+                "frequency_penalty": _client_value(
+                    sp, request_for_sampling, "frequency_penalty"
+                ),
+                "repetition_penalty": _client_value(
+                    sp, request_for_sampling, "repetition_penalty"
+                ),
+                "temperature": _client_value(sp, request_for_sampling, "temperature"),
+                "top_p": _client_value(sp, request_for_sampling, "top_p"),
                 "top_k": _disabled_as_unset(sp.top_k, request_for_sampling.top_k),
                 "min_p": _disabled_as_unset(sp.min_p, request_for_sampling.min_p),
                 "seed": sp.seed,
