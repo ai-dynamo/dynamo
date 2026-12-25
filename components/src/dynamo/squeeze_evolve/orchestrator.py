@@ -36,8 +36,10 @@ from dynamo.squeeze_evolve.operators import (
 
 try:  # Rust bindings: absent in binding-free unit-test envs (tests inject fakes).
     from dynamo.llm import KvRouter
+    from dynamo.runtime import Context
 except ImportError:  # pragma: no cover
     KvRouter = None  # type: ignore[assignment,misc]
+    Context = None  # type: ignore[assignment,misc]
 
 try:  # core dependency, but fail gracefully if the wheel is missing.
     from transformers import AutoTokenizer
@@ -219,18 +221,28 @@ class TierTransport:
         router = self._get_router()
         out_tokens: list[int] = []
         async with self._semaphore:
-            async for chunk in await router.generate_from_request(request):
-                if not isinstance(chunk, dict):
-                    continue
-                finish = chunk.get("finish_reason")
-                if chunk.get("status") == "error" or (
-                    isinstance(finish, str) and finish.startswith("error")
+            # A context of its own: the KvRouter rejects concurrent requests that
+            # share an ID, so the parallel generations cannot share the caller's.
+            context = Context()
+            try:
+                async for chunk in await router.generate_from_request(
+                    request, context=context
                 ):
-                    raise RuntimeError(
-                        f"tier {self._tier.endpoint} generation failed: "
-                        f"{chunk.get('err_msg') or finish or 'unknown error'}"
-                    )
-                out_tokens.extend(chunk.get("token_ids") or [])
+                    if not isinstance(chunk, dict):
+                        continue
+                    finish = chunk.get("finish_reason")
+                    if chunk.get("status") == "error" or (
+                        isinstance(finish, str) and finish.startswith("error")
+                    ):
+                        raise RuntimeError(
+                            f"tier {self._tier.endpoint} generation failed: "
+                            f"{chunk.get('err_msg') or finish or 'unknown error'}"
+                        )
+                    out_tokens.extend(chunk.get("token_ids") or [])
+            except asyncio.CancelledError:
+                # Dropping the stream reaches the worker only at its next chunk.
+                context.stop_generating()
+                raise
         return tokenizer.decode(out_tokens, skip_special_tokens=True)
 
 
