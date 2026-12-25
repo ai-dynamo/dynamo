@@ -5,6 +5,7 @@
 //! configuration once per process, so the tests in this binary share the one `configure` sets,
 //! and one store: each test uses its own job ids.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Once};
 use std::time::Duration;
 
@@ -70,13 +71,15 @@ fn clip(url: Option<String>, b64_json: Option<String>) -> VideoData {
 
 /// A worker that sends the clip once released, named by the request id as workers name it: as
 /// a hand-off file when the frontend asks for `url`, as base64 otherwise (or always, with
-/// `always_b64`). A failing one sends an error instead.
+/// `always_b64`). A failing one sends an error instead. A cancelled one ends its stream without
+/// a video, and notes whether it was killed rather than stopped.
 struct JobEngine {
     name: &'static str,
     always_b64: bool,
     fail: bool,
     release: Arc<Notify>,
-    killed: Arc<Notify>,
+    cancelled: Arc<Notify>,
+    killed: Arc<AtomicBool>,
 }
 
 impl JobEngine {
@@ -86,7 +89,8 @@ impl JobEngine {
             always_b64,
             fail: false,
             release: Arc::new(Notify::new()),
-            killed: Arc::new(Notify::new()),
+            cancelled: Arc::new(Notify::new()),
+            killed: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -112,12 +116,17 @@ impl AsyncEngine<SingleIn<NvCreateVideoRequest>, ManyOut<Annotated<NvVideosRespo
         let id = ctx.id().to_string();
         let (name, fail) = (self.name, self.fail);
         let to_file = !self.always_b64 && request.response_format == Some(MediaDelivery::Url);
-        let (release, killed) = (self.release.clone(), self.killed.clone());
+        let (release, cancelled, killed) = (
+            self.release.clone(),
+            self.cancelled.clone(),
+            self.killed.clone(),
+        );
         let stream = stream! {
             tokio::select! {
                 _ = release.notified() => {}
-                _ = ctx.killed() => {
-                    killed.notify_one();
+                _ = ctx.stopped() => {
+                    killed.store(ctx.is_killed(), Ordering::SeqCst);
+                    cancelled.notify_one();
                     return;
                 }
             }
@@ -363,8 +372,21 @@ async fn a_job_the_worker_fails_later_is_failed() {
     service.stop().await;
 }
 
+/// The `dynamo_frontend_requests_total` samples of this service's video requests.
+async fn video_request_counts(service: &Service) -> Vec<String> {
+    let metrics = service.get("/metrics").await.text().await.unwrap();
+    metrics
+        .lines()
+        .filter(|line| {
+            line.starts_with("dynamo_frontend_requests_total{")
+                && line.contains(r#"endpoint="videos""#)
+        })
+        .map(str::to_string)
+        .collect()
+}
+
 #[tokio::test]
-async fn deleting_a_running_job_kills_its_request() {
+async fn deleting_a_running_job_stops_its_request_and_counts_it_cancelled() {
     let engine = Arc::new(JobEngine::new("video_running", false));
     let service = Service::start(engine.clone()).await;
     let (_, job) = service.post("/v1/videos").await;
@@ -378,11 +400,34 @@ async fn deleting_a_running_job_kills_its_request() {
         .await
         .unwrap();
     assert_eq!(deleted.status(), StatusCode::OK);
-    tokio::time::timeout(WAIT, engine.killed.notified())
+    tokio::time::timeout(WAIT, engine.cancelled.notified())
         .await
-        .expect("the worker must see its request killed");
+        .expect("the worker must see its request cancelled");
+    // Stopped, not killed: the worker ends the stream itself, so its runtime does not report
+    // the stream's end as lost.
+    assert!(
+        !engine.killed.load(Ordering::SeqCst),
+        "the request was killed"
+    );
     let gone = service.get(&format!("/v1/videos/{job_id}")).await;
     assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+
+    // The request ends as the client's cancellation, not as an internal error.
+    let counts = tokio::time::timeout(WAIT, async {
+        loop {
+            let counts = video_request_counts(&service).await;
+            if !counts.is_empty() {
+                return counts;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the job's request must be counted");
+    assert!(
+        counts.len() == 1 && counts[0].contains(r#"error_type="cancelled""#),
+        "{counts:?}"
+    );
     service.stop().await;
 }
 

@@ -253,8 +253,8 @@ impl VideoJobs {
         true
     }
 
-    /// Register how to kill a running job's request. A job deleted before this is killed at
-    /// once; a finished one needs nothing.
+    /// Register how to cancel a running job's request. A job deleted before this is cancelled
+    /// at once; a finished one needs nothing.
     pub fn set_cancel(&self, id: &str, cancel: impl FnOnce() + Send + 'static) {
         let mut inner = self.inner.lock().expect("video job store poisoned");
         match inner.jobs.get_mut(id) {
@@ -336,6 +336,12 @@ impl VideoJobs {
         Ok(MediaFile { path, len })
     }
 
+    /// Whether the job is in the store.
+    pub fn contains(&self, id: &str) -> bool {
+        let inner = self.inner.lock().expect("video job store poisoned");
+        inner.jobs.contains_key(id)
+    }
+
     pub fn watch(&self, id: &str) -> Option<watch::Receiver<Arc<JobState>>> {
         let inner = self.inner.lock().expect("video job store poisoned");
         inner.jobs.get(id).map(|entry| entry.tx.subscribe())
@@ -351,7 +357,7 @@ impl VideoJobs {
         Some(state)
     }
 
-    /// Remove a job. A running job's request is killed, and its result is dropped when it
+    /// Remove a job. A running job's request is cancelled, and its result is dropped when it
     /// comes.
     pub fn remove(&self, id: &str) -> Option<Arc<JobState>> {
         let mut inner = self.inner.lock().expect("video job store poisoned");
@@ -461,13 +467,15 @@ mod tests {
     }
 
     #[test]
-    fn delete_kills_only_a_running_job() {
+    fn delete_cancels_only_a_running_job() {
         let jobs = store(1000);
         jobs.put("running", job("running", "queued", 0));
-        let (killed, cancel) = counter();
+        let (cancelled, cancel) = counter();
         jobs.set_cancel("running", cancel);
+        assert!(jobs.contains("running"));
         jobs.remove("running").unwrap();
-        assert_eq!(killed.load(Ordering::SeqCst), 1);
+        assert_eq!(cancelled.load(Ordering::SeqCst), 1);
+        assert!(!jobs.contains("running"));
 
         jobs.put("gone", job("gone", "queued", 0));
         jobs.remove("gone").unwrap();
