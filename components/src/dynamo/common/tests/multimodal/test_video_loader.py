@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, Mock
 import numpy as np
 import pytest
 
+from dynamo import nixl_connect
 from dynamo.common.http import HttpConfigurationError, HttpStatusError
 from dynamo.common.http.url_validator import UrlValidationError, UrlValidationPolicy
 from dynamo.common.multimodal import codec_errors
@@ -419,50 +420,64 @@ async def test_frontend_video_receive_allows_disabled_budget(
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
-async def test_cancelled_frontend_receive_keeps_budget_until_receive_finishes(
-    monkeypatch, frontend_video_loader, frontend_video_item
+@pytest.mark.parametrize("phase", ["connect", "transfer"])
+async def test_cancelled_frontend_receive_stops_transfer_before_releasing_budget(
+    monkeypatch, frontend_video_loader, frontend_video_item, phase
 ):
     started = asyncio.Event()
     finish = asyncio.Event()
-    released = asyncio.Event()
-    frames = np.zeros((1, 2, 2, 3), dtype=np.uint8)
+    budget = video_loader_module.DecodedVideoBudget(12)
+    frontend_video_item.update(
+        nixl_metadata="metadata", nixl_descriptor={"addr": 1, "size": 12}
+    )
+    monkeypatch.setattr(
+        nixl_connect, "Descriptor", lambda tensor: SimpleNamespace(tensor=tensor)
+    )
+    descriptor = None
 
-    async def read_decoded(*_args, **_kwargs):
+    async def wait_for_completion():
         started.set()
         await finish.wait()
-        return frames, frontend_video_item["metadata"]
 
-    monkeypatch.setattr(
-        video_loader_module, "read_decoded_media_via_nixl", read_decoded
+    def cancel():
+        assert budget.used == 12
+        assert descriptor.tensor.numel() == 12
+
+    operation = SimpleNamespace(
+        wait_for_completion=AsyncMock(side_effect=wait_for_completion),
+        cancel=Mock(side_effect=cancel),
     )
-    budget = video_loader_module.DecodedVideoBudget(frames.nbytes)
-    original_release = budget.release
 
-    def release(size):
-        original_release(size)
-        released.set()
+    async def begin_read(_metadata, local_descriptor):
+        nonlocal descriptor
+        descriptor = local_descriptor
+        if phase == "connect":
+            started.set()
+            await finish.wait()
+        return operation
 
-    monkeypatch.setattr(budget, "release", release)
+    frontend_video_loader._nixl_connector = SimpleNamespace(begin_read=begin_read)
     token = video_loader_module._request_video_budget.set(budget)
+    task = asyncio.create_task(
+        frontend_video_loader._load_decoded_video(frontend_video_item)
+    )
     try:
-        task = asyncio.create_task(
-            frontend_video_loader._load_decoded_video(frontend_video_item)
-        )
         await asyncio.wait_for(started.wait(), 2)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await task
-        assert budget.used == frames.nbytes
-
-        with pytest.raises(HttpStatusError) as exc_info:
-            await frontend_video_loader._load_decoded_video(frontend_video_item)
-        assert exc_info.value.status == 413
+            await asyncio.wait_for(task, 2)
+        assert budget.used == 0
+        assert operation.cancel.call_count == (1 if phase == "transfer" else 0)
 
         finish.set()
-        await asyncio.wait_for(released.wait(), 2)
-        assert budget.used == 0
+        frames, _ = await frontend_video_loader._load_decoded_video(frontend_video_item)
+        assert frames.shape == (1, 2, 2, 3)
+        assert budget.used == 12
+        assert operation.cancel.call_count == (1 if phase == "transfer" else 0)
     finally:
         finish.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
         video_loader_module._request_video_budget.reset(token)
 
 

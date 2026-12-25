@@ -848,21 +848,8 @@ class VideoLoader:
                     413, "Video exceeds the decoded size limit", "decoded"
                 ) from exc
 
-        receive_task = asyncio.create_task(
-            self._receive_decoded_video(decoded_metadata)
-        )
         try:
-            return await asyncio.shield(receive_task)
-        except asyncio.CancelledError:
-
-            def release_after_receive(task):
-                if budget is not None:
-                    budget.release()
-                if not task.cancelled():
-                    task.exception()
-
-            receive_task.add_done_callback(release_after_receive)
-            raise
+            return await self._receive_decoded_video(decoded_metadata)
         except BaseException:
             if budget is not None:
                 budget.release()
