@@ -452,6 +452,12 @@ class ThunderAgentScheduler:
         )
         return int(program.token_total * (2.0 ** (-(idle / tau))))
 
+    def _resume_required_tokens(self, program: Program) -> int:
+        return (
+            max(self._program_tokens(program), program.token_total)
+            + self._cfg.buffer_per_program
+        )
+
     def _replica_usage_locked(
         self, capacities: dict[ReplicaKey, int]
     ) -> dict[ReplicaKey, _ReplicaUsage]:
@@ -671,7 +677,7 @@ class ThunderAgentScheduler:
         paused_programs.sort(
             key=lambda p: (
                 group_key(p),
-                self._program_tokens(p) + self._cfg.buffer_per_program,
+                self._resume_required_tokens(p),
             )
         )
 
@@ -694,7 +700,7 @@ class ThunderAgentScheduler:
         resumable_programs: list[tuple[Program, int]] = []
         cumulative = 0
         for program in paused_programs:
-            required = self._program_tokens(program) + buffer
+            required = self._resume_required_tokens(program)
             if required <= largest_room and cumulative + required <= total_capacity:
                 resumable_programs.append((program, required))
                 cumulative += required

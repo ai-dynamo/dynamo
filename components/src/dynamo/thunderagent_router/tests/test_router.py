@@ -549,7 +549,8 @@ async def test_weighted_greedy_resume_uses_booked_charge():
     for weight, b_tokens, expected_active, expected_usage in [
         (2.0, 100, False, 200),
         (1.0, 100, True, 800),
-        (0.5, 400, True, 850),
+        (0.5, 400, False, 500),
+        (0.5, 100, True, 550),
     ]:
         cfg = ThunderAgentConfig(
             pause_threshold=0.95,
@@ -585,7 +586,7 @@ async def test_weighted_greedy_resume_packs_largest_weighted_charge_first():
         acting_token_weight=2.0,
         buffer_per_program=100,
         scheduler_interval_seconds=10.0,
-        resume_timeout_seconds=2.0,
+        resume_timeout_seconds=1800.0,
     )
     router, capacity = make_router(config=cfg)
     await router.before_request("acting")
@@ -622,39 +623,40 @@ async def test_weighted_greedy_resume_packs_largest_weighted_charge_first():
 
 @pytest.mark.asyncio
 async def test_weighted_greedy_resume_skips_unplaceable_candidate_in_budget():
-    cfg = ThunderAgentConfig(
-        pause_threshold=1.0,
-        resume_hysteresis=0.0,
-        acting_token_weight=2.0,
-        buffer_per_program=100,
-        scheduler_interval_seconds=10.0,
-    )
-    router, capacity = make_router(config=cfg)
-    await router.before_request("a")
-    place(router, "a", (1, 0))
-    await router.after_request("a", prompt_tokens=500, completion_tokens=0)
+    for weight, a_tokens, expected_b_usage in ((1.0, 1050, 200), (2.0, 500, 300)):
+        cfg = ThunderAgentConfig(
+            pause_threshold=1.0,
+            resume_hysteresis=0.0,
+            acting_token_weight=weight,
+            buffer_per_program=100,
+            scheduler_interval_seconds=10.0,
+        )
+        router, capacity = make_router(config=cfg)
+        await router.before_request("a")
+        place(router, "a", (1, 0))
+        await router.after_request("a", prompt_tokens=a_tokens, completion_tokens=0)
 
-    await router.before_request("b")
-    place(router, "b", (1, 0))
-    await router.after_request("b", prompt_tokens=100, completion_tokens=0)
-    await router.before_request("b")
-    await router.after_request("b", prompt_tokens=100, completion_tokens=0)
+        await router.before_request("b")
+        place(router, "b", (1, 0))
+        await router.after_request("b", prompt_tokens=100, completion_tokens=0)
+        await router.before_request("b")
+        await router.after_request("b", prompt_tokens=100, completion_tokens=0)
 
-    assert await router._pause_acting("a")
-    assert await router._pause_acting("b")
-    assert router._table.programs["a"].step_count == 1
-    assert router._table.programs["b"].step_count == 2
+        assert await router._pause_acting("a")
+        assert await router._pause_acting("b")
+        assert router._table.programs["a"].step_count == 1
+        assert router._table.programs["b"].step_count == 2
 
-    capacity.workers = {(1, 0): 650, (2, 0): 650}
-    tick_usage = usage(router)
-    router._greedy_resume_locked(tick_usage)
+        capacity.workers = {(1, 0): 650, (2, 0): 650}
+        tick_usage = usage(router)
+        router._greedy_resume_locked(tick_usage)
 
-    assert router._table.programs["a"].lifecycle == ProgramLifecycle.PAUSED
-    assert router._table.programs["b"].lifecycle == ProgramLifecycle.ACTIVE
-    assert router._table.programs["b"].assigned_replica == (1, 0)
-    assert tick_usage[(1, 0)].used == 300
-    assert tick_usage[(2, 0)].used == 0
-    assert tick_usage[(1, 0)].used == usage(router)[(1, 0)].used
+        assert router._table.programs["a"].lifecycle == ProgramLifecycle.PAUSED
+        assert router._table.programs["b"].lifecycle == ProgramLifecycle.ACTIVE
+        assert router._table.programs["b"].assigned_replica == (1, 0)
+        assert tick_usage[(1, 0)].used == expected_b_usage
+        assert tick_usage[(2, 0)].used == 0
+        assert tick_usage[(1, 0)].used == usage(router)[(1, 0)].used
 
 
 @pytest.mark.asyncio
@@ -665,7 +667,7 @@ async def test_weighted_greedy_resume_selects_smallest_weighted_charge_in_group(
         acting_token_weight=2.0,
         buffer_per_program=100,
         scheduler_interval_seconds=10.0,
-        resume_timeout_seconds=2.0,
+        resume_timeout_seconds=1800.0,
     )
     router, capacity = make_router(config=cfg)
     await router.before_request("acting")

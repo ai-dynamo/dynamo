@@ -152,8 +152,8 @@ class ThunderAgentArgGroup(ArgGroup):
             flag_name="--acting-token-weight",
             env_var="DYN_THUNDERAGENT_ACTING_TOKEN_WEIGHT",
             default=1.0,
-            help="Multiplier on token_total for ACTING programs in the "
-            "pause-side working set (default: 1.0).",
+            help="Multiplier on token_total for ACTING programs in "
+            "non-decayed working-set accounting (default: 1.0).",
             arg_type=float,
         )
         add_argument(

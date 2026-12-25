@@ -980,7 +980,7 @@ impl<M> State<M> {
             .paused_programs
             .iter()
             .filter_map(|session_id| self.programs.get(session_id))
-            .map(|program| program_charge_tokens(&self.config, program))
+            .map(|program| resume_required_tokens(&self.config, program))
             .min();
         if smallest_paused.is_none_or(|smallest| smallest > largest_room) {
             return false;
@@ -992,7 +992,7 @@ impl<M> State<M> {
             .map(|session_id| {
                 (
                     session_id.clone(),
-                    program_charge_tokens(&self.config, &self.programs[session_id]),
+                    resume_required_tokens(&self.config, &self.programs[session_id]),
                 )
             })
             .collect();
@@ -1308,6 +1308,11 @@ fn program_charge_tokens(config: &ThunderAgentConfig, program: &Program) -> usiz
         current_token_total(program)
     };
     tokens.saturating_add(config.buffer_per_program)
+}
+
+fn resume_required_tokens(config: &ThunderAgentConfig, program: &Program) -> usize {
+    program_charge_tokens(config, program)
+        .max(current_token_total(program).saturating_add(config.buffer_per_program))
 }
 
 fn scale_tokens(tokens: usize, factor: f64) -> usize {
@@ -1806,7 +1811,8 @@ mod tests {
         for (acting_token_weight, b_tokens, expected_resume, expected_usage) in [
             (2.0, 100, false, 200),
             (1.0, 100, true, 800),
-            (0.5, 400, true, 850),
+            (0.5, 400, false, 500),
+            (0.5, 100, true, 550),
         ] {
             let mut state = state(ThunderAgentConfig {
                 acting_token_weight,
@@ -1838,111 +1844,121 @@ mod tests {
     }
 
     #[test]
-    fn weighted_greedy_resume_packs_largest_weighted_charge_first() {
-        let mut state = state(ThunderAgentConfig {
-            acting_token_weight: 2.0,
-            pause_threshold: 1.0,
-            resume_hysteresis: 0.0,
-            ..config()
-        });
-        let setup_caps = capacities(&[(1, 10_000)]);
-        let caps = capacities(&[(1, 1_000), (2, 700)]);
-        let now = Instant::now();
+    fn weighted_greedy_resume_skips_unplaceable_candidate_in_budget() {
+        for (acting_token_weight, a_tokens, expected_b_usage) in
+            [(1.0, 1_050, 200), (2.0, 500, 300)]
+        {
+            let mut state = state(ThunderAgentConfig {
+                acting_token_weight,
+                pause_threshold: 1.0,
+                resume_hysteresis: 0.0,
+                ..config()
+            });
+            let setup_caps = capacities(&[(1, 10_000)]);
+            let caps = capacities(&[(1, 650), (2, 650)]);
+            let now = Instant::now();
 
-        register(&mut state, "a1", "acting", 400, now);
-        state.dispatched("a1", Some(worker(1)), &setup_caps, now);
-        complete(&mut state, "a1", worker(1), 400, &setup_caps, now);
-        assert!(state.pause_acting("acting"));
+            register(&mut state, "a1", "a", a_tokens, now);
+            state.dispatched("a1", Some(worker(1)), &setup_caps, now);
+            complete(&mut state, "a1", worker(1), a_tokens, &setup_caps, now);
 
-        let mut reasoning = Program::new(500);
-        reasoning.lifecycle = ProgramLifecycle::Paused;
-        reasoning.step_count = 2;
-        state.insert_program("reasoning".into(), reasoning);
+            register(&mut state, "b1", "b", 100, now);
+            state.dispatched("b1", Some(worker(1)), &setup_caps, now);
+            complete(&mut state, "b1", worker(1), 100, &setup_caps, now);
+            register(&mut state, "b2", "b", 100, now);
+            state.dispatched("b2", Some(worker(1)), &setup_caps, now);
+            complete(&mut state, "b2", worker(1), 100, &setup_caps, now);
 
-        let mut usage = state.normal_usage.clone();
-        assert!(state.greedy_resume(&caps, &mut usage));
-        assert_eq!(usage, state.normal_usage);
-        assert_eq!(state.programs["acting"].lifecycle, ProgramLifecycle::Active);
-        assert_eq!(state.programs["acting"].assigned_worker, Some(worker(1)));
-        assert_eq!(
-            state.programs["reasoning"].lifecycle,
-            ProgramLifecycle::Active
-        );
-        assert_eq!(state.programs["reasoning"].assigned_worker, Some(worker(2)));
-        assert_eq!(state.normal_usage[&worker(1)], 900);
-        assert_eq!(state.normal_usage[&worker(2)], 600);
+            assert!(state.pause_acting("a"));
+            assert!(state.pause_acting("b"));
+            assert_eq!(state.programs["a"].step_count, 1);
+            assert_eq!(state.programs["b"].step_count, 2);
+
+            let mut usage = state.normal_usage.clone();
+            assert!(state.greedy_resume(&caps, &mut usage));
+            assert_eq!(usage, state.normal_usage);
+            assert_eq!(state.programs["a"].lifecycle, ProgramLifecycle::Paused);
+            assert_eq!(state.programs["b"].lifecycle, ProgramLifecycle::Active);
+            assert_eq!(state.programs["b"].assigned_worker, Some(worker(1)));
+            assert_eq!(state.normal_usage[&worker(1)], expected_b_usage);
+            assert!(!state.normal_usage.contains_key(&worker(2)));
+        }
     }
 
     #[test]
-    fn weighted_greedy_resume_skips_unplaceable_candidate_in_budget() {
+    fn acting_weight_above_one_allows_queued_reasoning_turn_on_empty_worker() {
         let mut state = state(ThunderAgentConfig {
             acting_token_weight: 2.0,
-            pause_threshold: 1.0,
-            resume_hysteresis: 0.0,
+            pause_threshold: 0.95,
+            resume_hysteresis: 0.10,
             ..config()
         });
         let setup_caps = capacities(&[(1, 10_000)]);
-        let caps = capacities(&[(1, 650), (2, 650)]);
+        let caps = capacities(&[(1, 1_000)]);
         let now = Instant::now();
 
         register(&mut state, "a1", "a", 500, now);
         state.dispatched("a1", Some(worker(1)), &setup_caps, now);
         complete(&mut state, "a1", worker(1), 500, &setup_caps, now);
+        assert!(state.pause_acting("a"));
+        assert!(state.normal_usage.is_empty());
+
+        // While idle in Acting, weighted charge (1100) exceeds resume ceiling (850).
+        let mut usage = state.normal_usage.clone();
+        assert!(!state.greedy_resume(&caps, &mut usage));
+        assert_eq!(state.programs["a"].lifecycle, ProgramLifecycle::Paused);
+
+        // Once Turn 2 is queued, dispatching transitions directly to Reasoning (cost 600 <= 850).
+        register(&mut state, "a2", "a", 500, now);
+        let admissions: Vec<_> = state.queued_admissions(&caps).collect();
+        assert_eq!(admissions.len(), 1);
+        assert!(admissions[0].3);
+        assert_eq!(
+            state.check("a2", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
+    }
+
+    #[test]
+    fn acting_weight_below_one_preserves_marked_for_pause_and_resume_ceiling() {
+        let mut state = state(ThunderAgentConfig {
+            acting_token_weight: 0.5,
+            pause_threshold: 0.95,
+            pause_target: 0.80,
+            resume_hysteresis: 0.10,
+            ..config()
+        });
+        let setup_caps = capacities(&[(1, 10_000)]);
+        let caps = capacities(&[(1, 500)]);
+        let now = Instant::now();
 
         register(&mut state, "b1", "b", 100, now);
         state.dispatched("b1", Some(worker(1)), &setup_caps, now);
         complete(&mut state, "b1", worker(1), 100, &setup_caps, now);
-        register(&mut state, "b2", "b", 100, now);
-        state.dispatched("b2", Some(worker(1)), &setup_caps, now);
-        complete(&mut state, "b2", worker(1), 100, &setup_caps, now);
-        assert!(state.pause_acting("a"));
-        assert!(state.pause_acting("b"));
-        assert_eq!(state.programs["a"].step_count, 1);
-        assert_eq!(state.programs["b"].step_count, 2);
-
-        let mut usage = state.normal_usage.clone();
-        assert!(state.greedy_resume(&caps, &mut usage));
-        assert_eq!(usage, state.normal_usage);
-        assert_eq!(state.programs["a"].lifecycle, ProgramLifecycle::Paused);
-        assert_eq!(state.programs["b"].lifecycle, ProgramLifecycle::Active);
-        assert_eq!(state.programs["b"].assigned_worker, Some(worker(1)));
-        assert_eq!(state.normal_usage[&worker(1)], 300);
-        assert!(!state.normal_usage.contains_key(&worker(2)));
-    }
-
-    #[test]
-    fn weighted_greedy_resume_selects_smallest_weighted_charge_in_group() {
-        let mut state = state(ThunderAgentConfig {
-            acting_token_weight: 2.0,
-            pause_threshold: 1.0,
-            resume_hysteresis: 0.0,
-            ..config()
-        });
-        let setup_caps = capacities(&[(1, 10_000)]);
-        let caps = capacities(&[(1, 1_200)]);
-        let now = Instant::now();
-
-        register(&mut state, "a1", "acting", 450, now);
+        register(&mut state, "a1", "a", 400, now);
         state.dispatched("a1", Some(worker(1)), &setup_caps, now);
-        complete(&mut state, "a1", worker(1), 450, &setup_caps, now);
-        assert!(state.pause_acting("acting"));
 
-        for session_id in ["r1", "r2"] {
-            let mut reasoning = Program::new(500);
-            reasoning.lifecycle = ProgramLifecycle::Paused;
-            reasoning.step_count = 1;
-            state.insert_program(session_id.into(), reasoning);
-        }
+        register(&mut state, "wake", "wake", 1, now);
+        state.on_event(
+            ClassifyEvent::Aborted {
+                request_id: "wake".into(),
+                worker: None,
+                error: None,
+            },
+            &caps,
+            now,
+        );
+        assert!(state.programs["a"].marked_for_pause);
 
-        let mut usage = state.normal_usage.clone();
-        assert!(state.greedy_resume(&caps, &mut usage));
-        assert_eq!(usage, state.normal_usage);
-        assert_eq!(state.programs["acting"].lifecycle, ProgramLifecycle::Paused);
-        assert_eq!(state.programs["r1"].lifecycle, ProgramLifecycle::Active);
-        assert_eq!(state.programs["r2"].lifecycle, ProgramLifecycle::Active);
-        assert_eq!(state.programs["r1"].assigned_worker, Some(worker(1)));
-        assert_eq!(state.programs["r2"].assigned_worker, Some(worker(1)));
-        assert_eq!(state.normal_usage[&worker(1)], 1_200);
+        complete(&mut state, "a1", worker(1), 400, &caps, now);
+        assert_eq!(state.programs["a"].lifecycle, ProgramLifecycle::Paused);
+        assert!(!state.programs["a"].marked_for_pause);
+
+        register(&mut state, "a2", "a", 1, now);
+        assert!(matches!(
+            state.check("a2", &caps, now),
+            DispatchDecision::Hold { .. }
+        ));
     }
 
     #[test]
