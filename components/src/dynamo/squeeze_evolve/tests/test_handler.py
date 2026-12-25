@@ -41,10 +41,11 @@ class FakeTokenizer:
 class FakeRouter:
     """Records each tier request; its stream sends nothing until ``release`` is set.
 
-    Setting ``fail_first`` makes the first request report an error instead.
+    Setting ``fail_first`` makes the first request report ``error`` instead.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, error: dict[str, Any] | None = None) -> None:
+        self.error = error
         self.contexts: list[Context] = []
         self.dispatched = asyncio.Semaphore(0)
         self.release = asyncio.Event()
@@ -58,7 +59,7 @@ class FakeRouter:
     async def _stream(self, first: bool):
         if first and not self.release.is_set():
             await self.fail_first.wait()
-            yield {"status": "error", "err_msg": "tier down"}
+            yield self.error
         await self.release.wait()
         yield {"token_ids": [7], "finish_reason": "stop"}
 
@@ -103,8 +104,17 @@ async def test_client_disconnect_stops_in_flight_and_queued_generations():
     assert [tier_context.is_stopped() for tier_context in router.contexts] == [True] * 2
 
 
-async def test_failed_generation_stops_the_others():
-    router = FakeRouter()
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"status": "error", "err_msg": "tier down"},
+        {"token_ids": [], "finish_reason": "error: tier down"},
+        # The form the KvRouter passes on, whichever one the worker sent.
+        {"token_ids": [], "finish_reason": {"error": "tier down"}},
+    ],
+)
+async def test_failed_generation_stops_the_others(error: dict[str, Any]):
+    router = FakeRouter(error)
     response = asyncio.create_task(_collect(_handler(router), Context()))
     for _ in range(2):
         await asyncio.wait_for(router.dispatched.acquire(), timeout=5)

@@ -233,6 +233,9 @@ class TierTransport:
                     if not isinstance(chunk, dict):
                         continue
                     finish = chunk.get("finish_reason")
+                    if isinstance(finish, dict) and "error" in finish:
+                        # The KvRouter passes on a worker's error in this form.
+                        finish = f"error: {finish['error']}"
                     if chunk.get("status") == "error" or (
                         isinstance(finish, str) and finish.startswith("error")
                     ):
