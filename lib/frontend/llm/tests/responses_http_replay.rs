@@ -584,6 +584,74 @@ async fn colliding_namespace_tools_round_trip_through_http() {
     }).await;
 }
 
+#[tokio::test]
+#[serial]
+async fn sampling_extensions_reach_the_engine_and_are_echoed() {
+    temp_env::async_with_vars(ENV, async {
+        for stream in [false, true] {
+            let script = load_agent_fixture("text.sse").await.unwrap();
+            let svc = HarnessService::start([script]).await;
+            let response = post_responses(
+                &svc,
+                &json!({"model": MODEL, "input": "ping", "stream": stream, "top_k": 1,
+                    "seed": 7, "presence_penalty": 0.5, "frequency_penalty": 0.25}),
+            )
+            .await;
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            let body = response.text().await.unwrap();
+            let answer = if stream {
+                let events = parse_responses_sse(&body).await.unwrap();
+                events.last().unwrap().data["response"].clone()
+            } else {
+                serde_json::from_str(&body).unwrap()
+            };
+            assert_eq!(answer["presence_penalty"], 0.5);
+            assert_eq!(answer["frequency_penalty"], 0.25);
+
+            let requests = svc.engine.take_requests().await;
+            assert_eq!(requests[0].common.top_k, Some(1));
+            assert_eq!(requests[0].inner.seed, Some(7));
+            assert_eq!(requests[0].inner.presence_penalty, Some(0.5));
+            assert_eq!(requests[0].inner.frequency_penalty, Some(0.25));
+            svc.shutdown().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn invalid_sampling_extensions_fail_before_dispatch() {
+    temp_env::async_with_vars(ENV, async {
+        let script = load_agent_fixture("text.sse").await.unwrap();
+        let svc = HarnessService::start([script]).await;
+        for (field, value) in [
+            ("top_k", json!(-5)),
+            ("min_p", json!(2)),
+            ("repetition_penalty", json!(0)),
+            ("presence_penalty", json!(3)),
+            ("frequency_penalty", json!(-3)),
+            ("logit_bias", json!({"abc": 1})),
+            ("allowed_token_ids", json!("x")),
+            ("best_of", json!(2)),
+            ("prompt_logprobs", json!(1)),
+            ("continue_final_message", json!(true)),
+        ] {
+            let mut body = json!({"model": MODEL, "input": "ping"});
+            body[field] = value;
+            let response = post_responses(&svc, &body).await;
+            assert_eq!(
+                response.status(),
+                reqwest::StatusCode::BAD_REQUEST,
+                "{field}"
+            );
+        }
+        assert!(svc.engine.take_requests().await.is_empty());
+        svc.shutdown().await;
+    })
+    .await;
+}
+
 async fn post_responses(svc: &HarnessService, body: &Value) -> reqwest::Response {
     svc.client
         .post(format!("{}/v1/responses", svc.base_url))

@@ -5723,12 +5723,8 @@ async fn responses(
         include: request.inner.include.clone(),
         top_logprobs: request.inner.top_logprobs,
         truncation: request.inner.truncation,
-        // Upstream `CreateResponse` doesn't carry these yet; plumbed through so
-        // the response serializer can default to 0.0 without hardcoding at the
-        // build site. When upstream (or our shadow) adds the fields, sourcing
-        // from the request becomes a one-line change here.
-        presence_penalty: None,
-        frequency_penalty: None,
+        presence_penalty: request.presence_penalty,
+        frequency_penalty: request.frequency_penalty,
         // Pass-through metadata — accepted on the request, echoed back on the
         // response so the caller can confirm receipt. Dynamo doesn't act on
         // these; see `validate_response_unsupported_fields` for rationale.
@@ -6165,6 +6161,17 @@ pub fn validate_responses_fields(request: &NvCreateResponse) -> Result<(), Error
     validate::validate_temperature(request.inner.temperature).map_err(invalid_request)?;
     validate::validate_top_p(request.inner.top_p).map_err(invalid_request)?;
     validate::validate_max_tokens(request.inner.max_output_tokens).map_err(invalid_request)?;
+    validate::validate_chat_only_generation_flags(
+        request.common.add_generation_prompt,
+        request.common.continue_final_message,
+    )
+    .map_err(invalid_request)?;
+    // A Responses object has no place to return prompt scores.
+    if request.common.prompt_logprobs.is_some() {
+        return Err(invalid_request(
+            "`prompt_logprobs` is not supported by the Responses API.",
+        ));
+    }
 
     if let Some(text) = &request.inner.text {
         use dynamo_frontend_protocols::openai::responses::convert_text_format;
@@ -8313,7 +8320,7 @@ mod tests {
             },
             nvext: None,
             chat_template_args: None,
-            thinking_token_budget: None,
+            ..Default::default()
         }
     }
 
