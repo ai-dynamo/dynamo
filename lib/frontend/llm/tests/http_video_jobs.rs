@@ -5,6 +5,7 @@
 //! configuration once per process, so the tests in this binary share the one `configure` sets,
 //! and one store: each test uses its own job ids.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Once};
 use std::time::Duration;
 
@@ -17,6 +18,7 @@ use dynamo_frontend_protocols::{
         MediaDelivery,
         videos::{NvCreateVideoRequest, NvVideosResponse, VideoData},
     },
+    worker::video_job::{VIDEO_JOB_ANNOTATION, VideoJobEvent},
 };
 use dynamo_llm::http::service::service_v2::HttpService;
 use dynamo_model_card::{endpoint_type::EndpointType, model_card::ModelDeploymentCard};
@@ -177,6 +179,65 @@ impl AsyncEngine<SingleIn<NvCreateVideoRequest>, ManyOut<Annotated<NvVideosRespo
     }
 }
 
+/// A worker that reports its jobs, named `id` as its engine names them: the report as soon as
+/// the job is accepted, a progress report once `progress` is notified, and the clip (base64)
+/// once `release` is.
+struct ReportingEngine {
+    id: &'static str,
+    asked: Arc<AtomicBool>,
+    progress: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl ReportingEngine {
+    fn new(id: &'static str) -> Self {
+        Self {
+            id,
+            asked: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(Notify::new()),
+            release: Arc::new(Notify::new()),
+        }
+    }
+}
+
+fn report(id: &str, status: &str, progress: i32) -> Annotated<NvVideosResponse> {
+    let event = VideoJobEvent {
+        id: id.to_string(),
+        status: status.to_string(),
+        progress,
+    };
+    Annotated::from_annotation(VIDEO_JOB_ANNOTATION, &event).unwrap()
+}
+
+#[async_trait]
+impl AsyncEngine<SingleIn<NvCreateVideoRequest>, ManyOut<Annotated<NvVideosResponse>>, Error>
+    for ReportingEngine
+{
+    async fn generate(
+        &self,
+        request: SingleIn<NvCreateVideoRequest>,
+    ) -> Result<ManyOut<Annotated<NvVideosResponse>>, Error> {
+        let (request, context) = request.transfer(());
+        let asked = request
+            .nvext
+            .as_ref()
+            .and_then(|nvext| nvext.annotations.as_ref())
+            .is_some_and(|names| names.iter().any(|name| name == VIDEO_JOB_ANNOTATION));
+        self.asked.store(asked, Ordering::SeqCst);
+        let id = self.id;
+        let (progress, release) = (self.progress.clone(), self.release.clone());
+        let stream = stream! {
+            yield report(id, "queued", 0);
+            progress.notified().await;
+            yield report(id, "in_progress", 60);
+            release.notified().await;
+            let data = clip(None, Some(base64::engine::general_purpose::STANDARD.encode(CLIP)));
+            yield job_object(id, "completed", vec![data]);
+        };
+        Ok(ResponseStream::new(Box::pin(stream), context.context()))
+    }
+}
+
 struct Service {
     port: u16,
     token: CancellationToken,
@@ -240,6 +301,18 @@ impl Service {
 
     async fn get(&self, path: &str) -> reqwest::Response {
         self.client.get(self.url(path)).send().await.unwrap()
+    }
+
+    /// The job as the list route shows it, which answers at once even while a status read of
+    /// an unfinished job is held.
+    async fn listed(&self, job_id: &str) -> Option<Value> {
+        let list: Value = self.get("/v1/videos").await.json().await.unwrap();
+        list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|job| job["id"] == job_id)
+            .cloned()
     }
 
     async fn stop(self) {
@@ -426,4 +499,75 @@ async fn a_stream_without_a_video_fails_the_post() {
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{error}");
     assert!(error.to_string().contains("without a video"), "{error}");
     service.stop().await;
+}
+
+#[tokio::test]
+async fn a_job_the_worker_reports_is_named_by_the_worker_and_shows_its_progress() {
+    let engine = Arc::new(ReportingEngine::new("0b7f3c1e-8d2a-4c1b-9f3e-2a7d5e6f8a9b"));
+    let service = Service::start(engine.clone()).await;
+
+    // The POST answers with the worker's job id as soon as the worker reports the job.
+    let (status, job) = service.post("/v1/videos").await;
+    assert_eq!(status, StatusCode::OK, "{job}");
+    assert!(
+        engine.asked.load(Ordering::SeqCst),
+        "the frontend asks for reports"
+    );
+    assert_eq!(job["id"], engine.id);
+    assert_eq!(job["status"], "queued");
+    assert_eq!(job["model"], "video-model");
+
+    // A later report updates the stored job.
+    engine.progress.notify_one();
+    let running = tokio::time::timeout(WAIT, async {
+        loop {
+            if let Some(job) = service.listed(engine.id).await
+                && job["status"] == "in_progress"
+            {
+                return job;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the progress report must reach the stored job");
+    assert_eq!(running["progress"], 60);
+
+    engine.release.notify_one();
+    let done: Value = service
+        .get(&format!("/v1/videos/{}", engine.id))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(done["id"], engine.id);
+    assert_eq!(done["progress"], 100);
+    let content = service
+        .get(&format!("/v1/videos/{}/content", engine.id))
+        .await;
+    assert_eq!(content.status(), StatusCode::OK);
+    assert_eq!(content.bytes().await.unwrap().as_ref(), CLIP);
+    service.stop().await;
+}
+
+#[tokio::test]
+async fn a_worker_id_that_is_unusable_or_taken_leaves_the_request_id() {
+    for id in ["video/../evil", "video_twice"] {
+        let engine = Arc::new(ReportingEngine::new(id));
+        let service = Service::start(engine.clone()).await;
+        let (_, first) = service.post("/v1/videos").await;
+        let (_, second) = service.post("/v1/videos").await;
+        let ids = [
+            first["id"].as_str().unwrap(),
+            second["id"].as_str().unwrap(),
+        ];
+        assert_ne!(ids[0], ids[1], "{first} {second}");
+        let named_by_worker = ids.iter().filter(|job_id| **job_id == id).count();
+        assert_eq!(named_by_worker, usize::from(id == "video_twice"), "{ids:?}");
+        for job_id in ids {
+            assert_eq!(service.listed(job_id).await.unwrap()["status"], "queued");
+        }
+        service.stop().await;
+    }
 }
