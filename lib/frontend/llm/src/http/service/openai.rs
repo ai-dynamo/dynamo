@@ -99,6 +99,7 @@ use dynamo_frontend_protocols::openai::{
 use dynamo_frontend_protocols::unified::UnifiedRequest;
 use dynamo_frontend_protocols::worker::lora_errors;
 use dynamo_frontend_protocols::worker::unique_json::UniqueJsonValue;
+use dynamo_frontend_protocols::worker::video_job::{VIDEO_JOB_ANNOTATION, VideoJobEvent};
 use dynamo_frontend_protocols::{
     nvext::{
         AGENT_CONTEXT_CONTEXT_KEY, NvExt as CommonNvExt, SESSION_AFFINITY_CONTEXT_KEY,
@@ -6935,6 +6936,18 @@ async fn generate_videos(
             dynamo_frontend_protocols::openai::MediaDelivery::B64Json
         });
     }
+    // Ask the worker to report the job: a worker that does it names the job with its engine's
+    // id and reports its progress, and one that does not ignores the request.
+    if jobs.is_some() {
+        let annotations = request
+            .nvext
+            .get_or_insert_with(Default::default)
+            .annotations
+            .get_or_insert_with(Vec::new);
+        if !annotations.iter().any(|name| name == VIDEO_JOB_ANNOTATION) {
+            annotations.push(VIDEO_JOB_ANNOTATION.to_string());
+        }
+    }
 
     request.nest_passthrough();
     let request_id = get_or_create_request_id(&headers);
@@ -7043,38 +7056,61 @@ async fn generate_videos(
         });
 
         if let Some(jobs) = jobs {
-            // Give the worker a second: a request it rejects at once fails this POST, and a
-            // clip it makes at once comes back completed.
+            // Give the worker a second: a request it rejects at once fails this POST, a clip it
+            // makes at once comes back completed, and a job it reports is answered at once.
             let mut stream = Box::pin(stream);
-            if let Ok(first) =
-                tokio::time::timeout(video_jobs::ACCEPT_WAIT, next_video_item(&mut stream)).await
-            {
-                let stored = match first {
+            let report =
+                match tokio::time::timeout(video_jobs::ACCEPT_WAIT, next_video_item(&mut stream))
+                    .await
+                {
+                    Err(_elapsed) => None,
+                    Ok(Ok(Some(VideoItem::Report(report)))) => Some(report),
                     Ok(first) => {
-                        let stream = stream::iter(first.map(Annotated::from_data)).chain(stream);
-                        fold_video_job(jobs, &request_id, stream, inline_media, false).await
+                        let stored = match first {
+                            Ok(first) => {
+                                let first = first
+                                    .and_then(VideoItem::into_result)
+                                    .map(Annotated::from_data);
+                                let stream = stream::iter(first).chain(stream);
+                                fold_video_job(jobs, &request_id, stream, inline_media, false).await
+                            }
+                            Err(e) => Err(non_streaming_aggregation_error_response(
+                                e,
+                                "Failed to start video job",
+                            )),
+                        };
+                        return match stored {
+                            Ok(reply) => {
+                                inflight.mark_ok();
+                                Ok(Json(reply).into_response())
+                            }
+                            Err(err_response) => {
+                                inflight
+                                    .mark_error(extract_error_type_from_response(&err_response));
+                                Err(err_response)
+                            }
+                        };
                     }
-                    Err(e) => Err(non_streaming_aggregation_error_response(
-                        e,
-                        "Failed to start video job",
-                    )),
                 };
-                return match stored {
-                    Ok(reply) => {
-                        inflight.mark_ok();
-                        Ok(Json(reply).into_response())
-                    }
-                    Err(err_response) => {
-                        inflight.mark_error(extract_error_type_from_response(&err_response));
-                        Err(err_response)
-                    }
-                };
-            }
-            let queued = video_job_object(&request_id, &model, "queued");
-            jobs.put(&request_id, video_jobs::JobState::new(queued.clone()));
+            let accepted = match report {
+                Some(report) => accept_reported_video_job(jobs, &request_id, &model, &report),
+                None => {
+                    let queued = video_job_object(&request_id, &model, "queued");
+                    jobs.put(&request_id, video_jobs::JobState::new(queued.clone()));
+                    queued
+                }
+            };
+            let job_id = accepted.id.clone();
             tokio::spawn({
-                let job_id = request_id.clone();
+                let job_id = job_id.clone();
                 async move {
+                    // The worker's later reports keep the job's status and progress current.
+                    let reported_job = job_id.clone();
+                    let stream = stream.inspect(move |item| {
+                        if let Some(report) = video_job_report(item) {
+                            jobs.report(&reported_job, &report.status, report.progress);
+                        }
+                    });
                     match fold_video_job(jobs, &job_id, stream, inline_media, true).await {
                         Ok(_) => inflight.mark_ok(),
                         Err(err_response) => {
@@ -7086,8 +7122,8 @@ async fn generate_videos(
                     }
                 }
             });
-            jobs.set_cancel(&request_id, move || job_ctx.stop_generating());
-            return Ok(Json(queued).into_response());
+            jobs.set_cancel(&job_id, move || job_ctx.stop_generating());
+            return Ok(Json(accepted).into_response());
         }
 
         let response = NvVideosResponse::from_annotated_stream(stream)
@@ -7104,17 +7140,84 @@ async fn generate_videos(
     }
 }
 
-/// The next response a video stream carries; items with only annotations are skipped.
-async fn next_video_item<S>(stream: &mut S) -> Result<Option<NvVideosResponse>, DynamoError>
+/// What a worker's video stream carries next: a report on the job, or the job's result.
+enum VideoItem {
+    Report(VideoJobEvent),
+    Result(NvVideosResponse),
+}
+
+impl VideoItem {
+    fn into_result(self) -> Option<NvVideosResponse> {
+        match self {
+            Self::Report(_) => None,
+            Self::Result(response) => Some(response),
+        }
+    }
+}
+
+/// The next report or response a video stream carries; other annotations are skipped.
+async fn next_video_item<S>(stream: &mut S) -> Result<Option<VideoItem>, DynamoError>
 where
     S: futures::Stream<Item = Annotated<NvVideosResponse>> + Unpin,
 {
     while let Some(item) = stream.next().await {
+        if let Some(report) = video_job_report(&item) {
+            return Ok(Some(VideoItem::Report(report)));
+        }
         if let Some(data) = item.into_data()? {
-            return Ok(Some(data));
+            return Ok(Some(VideoItem::Result(data)));
         }
     }
     Ok(None)
+}
+
+/// The worker's [`VIDEO_JOB_ANNOTATION`] report that `item` carries, if it is one the job store
+/// can apply: an unfinished status, with the progress bounded to 0-99. A report the frontend
+/// cannot read is skipped.
+fn video_job_report(item: &Annotated<NvVideosResponse>) -> Option<VideoJobEvent> {
+    if item.data.is_some() || item.event.as_deref() != Some(VIDEO_JOB_ANNOTATION) {
+        return None;
+    }
+    let comment = item.comment.as_deref()?.first()?;
+    let mut report = match serde_json::from_str::<VideoJobEvent>(comment) {
+        Ok(report) => report,
+        Err(e) => {
+            tracing::debug!(error = %e, "skipping an unreadable video job report");
+            return None;
+        }
+    };
+    if !matches!(report.status.as_str(), "queued" | "in_progress") {
+        tracing::debug!(status = %report.status, "skipping a video job report");
+        return None;
+    }
+    report.progress = report.progress.clamp(0, 99);
+    Some(report)
+}
+
+/// Keep a job the worker reported, under the worker's id, so the id the client polls is the
+/// one the engine's logs carry. A worker id that is not a plain path segment, or that another
+/// job has, leaves the job under the request id. Returns the job object.
+fn accept_reported_video_job(
+    jobs: &VideoJobs,
+    request_id: &str,
+    model: &str,
+    report: &VideoJobEvent,
+) -> NvVideosResponse {
+    let mut accepted = video_job_object(&report.id, model, &report.status);
+    accepted.progress = report.progress;
+    if video_jobs::is_job_id(&report.id)
+        && jobs.put_new(&report.id, video_jobs::JobState::new(accepted.clone()))
+    {
+        return accepted;
+    }
+    tracing::warn!(
+        request_id,
+        worker_job_id = %report.id,
+        "the worker's video job id is not usable or is taken; the job keeps the request id"
+    );
+    accepted.id = request_id.to_string();
+    jobs.put(request_id, video_jobs::JobState::new(accepted.clone()));
+    accepted
 }
 
 /// A job object with no media, as `POST` answers before the job finishes.

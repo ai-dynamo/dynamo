@@ -737,6 +737,16 @@ curl http://localhost:8000/v1/videos/sync \
   }'
 ```
 
+## Serve with `sglang serve`'s settings
+
+The video generation worker builds its `DiffGenerator` from a few LLM-style flags, so it cannot run a diffusion recipe's parallel layout (Ulysses, CFG parallel), warmup, or output settings. `dynamo.sglang.video_inproc` takes the `sglang serve` command line after `--` and runs SGLang's diffusion runtime inside the Dynamo worker the way `sglang serve` runs it, without SGLang's HTTP server:
+
+```bash
+python -m dynamo.sglang.video_inproc -- serve --model-type diffusion <sglang serve flags>
+```
+
+With the frontend's [video jobs](../../../reference/components/frontend-configuration.mdx#video-jobs) on, the worker names each job with SGLang's job id and reports its progress. Set `DYN_VIDEO_JOBS_FILE_ROOT` to a directory that holds SGLang's output directory, on the same host, to hand each video to the frontend as a file instead of base64. The worker sends SGLang the request's OpenAI fields and its other top-level fields as they are. It does not map the `nvext` generation settings, so send SGLang's own field names, such as `num_frames` or `num_inference_steps`, at the top level.
+
 ## See Also
 
 - [Image-to-Video with SGLang](image-to-video.md#sglang)

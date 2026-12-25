@@ -7,6 +7,12 @@
 //! (`GET /v1/videos/{id}/content`), lists jobs (`GET /v1/videos`) and deletes one
 //! (`DELETE /v1/videos/{id}`). The store is in memory and belongs to one frontend.
 //!
+//! The frontend asks the worker for `video_job` reports
+//! (`dynamo_frontend_protocols::worker::video_job`). A worker that sends them has the POST
+//! answered as soon as its engine accepts the job, under the engine's own job id, and keeps the
+//! job's status and progress current until the job ends. Without them the job is named with the
+//! request id and reads `queued` until it ends.
+//!
 //! Off unless `DYN_VIDEO_JOBS` is truthy. `POST /v1/videos/sync` never stores a job.
 //! - `DYN_VIDEO_STATUS_WAIT_MS`: `GET /v1/videos/{id}` on an unfinished job waits up to this
 //!   long and answers as soon as the job ends (long poll). 0, the default, answers at once.
@@ -83,6 +89,16 @@ impl Drop for MediaFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
+}
+
+/// Whether `id` can name a job: a non-empty path segment of at most 128 ASCII letters, digits,
+/// `-` and `_`.
+pub(super) fn is_job_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 pub(super) fn is_terminal_status(status: &str) -> bool {
@@ -202,9 +218,23 @@ impl VideoJobs {
 
     /// Create or replace a job. Watchers of the job see the new state at once.
     pub fn put(&self, id: &str, state: JobState) {
+        let mut inner = self.inner.lock().expect("video job store poisoned");
+        self.put_locked(&mut inner, id, state);
+    }
+
+    /// Create a job unless a job has this id. Returns whether it was created.
+    pub fn put_new(&self, id: &str, state: JobState) -> bool {
+        let mut inner = self.inner.lock().expect("video job store poisoned");
+        if inner.jobs.contains_key(id) {
+            return false;
+        }
+        self.put_locked(&mut inner, id, state);
+        true
+    }
+
+    fn put_locked(&self, inner: &mut Inner, id: &str, state: JobState) {
         let size = state.size();
         let state = Arc::new(state);
-        let mut inner = self.inner.lock().expect("video job store poisoned");
         let old_size = inner.jobs.get_mut(id).map(|entry| {
             let old = entry.size;
             entry.size = size;
@@ -230,7 +260,26 @@ impl VideoJobs {
                 inner.bytes += size;
             }
         }
-        self.evict(&mut inner, id);
+        self.evict(inner, id);
+    }
+
+    /// Apply a worker's report to an unfinished job: its status and progress. A job that
+    /// ended, or that was deleted, stays as it is.
+    pub fn report(&self, id: &str, status: &str, progress: i32) {
+        let inner = self.inner.lock().expect("video job store poisoned");
+        let Some(entry) = inner.jobs.get(id) else {
+            return;
+        };
+        let current = entry.tx.borrow().clone();
+        if current.is_terminal()
+            || (current.response.status == status && current.response.progress == progress)
+        {
+            return;
+        }
+        let mut next = JobState::clone(&current);
+        next.response.status = status.to_string();
+        next.response.progress = progress;
+        entry.tx.send_replace(Arc::new(next));
     }
 
     /// Update a job only if it is still in the store, so a job deleted while it ran stays
@@ -507,5 +556,46 @@ mod tests {
         let ids: Vec<String> = jobs.list().iter().map(|s| s.response.id.clone()).collect();
         assert_eq!(ids, ["a", "c", "d"]);
         assert_eq!(jobs.list()[0].response.status, "completed");
+    }
+
+    #[test]
+    fn put_new_keeps_an_existing_job() {
+        let jobs = store(1000);
+        assert!(jobs.put_new("j", job("j", "queued", 0)));
+        assert!(!jobs.put_new("j", job("j", "in_progress", 0)));
+        assert_eq!(jobs.watch("j").unwrap().borrow().response.status, "queued");
+        assert_eq!(jobs.list().len(), 1);
+    }
+
+    #[test]
+    fn a_report_changes_only_an_unfinished_job() {
+        let jobs = store(1000);
+        jobs.put("j", job("j", "queued", 0));
+        let rx = jobs.watch("j").unwrap();
+        jobs.report("j", "in_progress", 40);
+        let state = rx.borrow().clone();
+        assert_eq!(
+            (state.response.status.as_str(), state.response.progress),
+            ("in_progress", 40)
+        );
+
+        assert!(jobs.update("j", job("j", "completed", 10)));
+        jobs.report("j", "in_progress", 90);
+        let state = rx.borrow().clone();
+        assert_eq!(state.response.status, "completed");
+        assert_eq!(state.content.as_ref().map(Bytes::len), Some(10));
+
+        jobs.report("missing", "in_progress", 10);
+        assert!(jobs.watch("missing").is_none());
+    }
+
+    #[test]
+    fn job_ids_are_plain_path_segments() {
+        assert!(is_job_id("0b7f3c1e-8d2a-4c1b-9f3e-2a7d5e6f8a9b"));
+        assert!(is_job_id("video_0000"));
+        let long = "x".repeat(129);
+        for id in ["", "a/b", "..", "a b", "caf\u{e9}", long.as_str()] {
+            assert!(!is_job_id(id), "{id:?}");
+        }
     }
 }
