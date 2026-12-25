@@ -11,7 +11,9 @@ drives one of two engine traits, selected by request modality:
 - `RawEngine` — raw media pipeline (image/video/audio generation).
   `generate` takes the forwarded request as `serde_json::Value` and
   yields response objects as `serde_json::Value` — no tokenizer,
-  detokenizer, or KV cache. Served through `RawEngineAdapter`. The
+  detokenizer, or KV cache. An item built with `raw_annotation` is
+  forwarded as an annotation instead, as Python workers' items marked
+  `_dynamo_annotated` are. Served through `RawEngineAdapter`. The
   contract is modality-neutral: a new media modality is a new
   `RawEngine`, not a new framework path.
 
