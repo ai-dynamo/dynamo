@@ -26,7 +26,10 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
     ChatCompletionToolsParam,
 )
-from vllm.parser.engine.adapters import ParserEngineToolAdapter
+from vllm.parser.engine.adapters import (
+    ParserEngineReasoningAdapter,
+    ParserEngineToolAdapter,
+)
 from vllm.parser.engine.parser_engine import ParserEngine
 from vllm.reasoning import ReasoningParser
 from vllm.reasoning.glm47_moe_reasoning_parser import Glm47MoeParserReasoningAdapter
@@ -1469,6 +1472,29 @@ def is_gemma4_parser_pair(
     )
 
 
+def _reasoning_parser_uses_only_delta(
+    reasoning_parser: ReasoningParser | None,
+) -> bool:
+    """Recognize the vLLM reasoning adapter and engine that only consume delta inputs."""
+    if not isinstance(reasoning_parser, ParserEngineReasoningAdapter):
+        return False
+    if not getattr(reasoning_parser, "engine_based_streaming", False):
+        return False
+
+    # The stock adapter forwards history to the engine, whose base method
+    # ignores it, and end detection uses has_engine_confirmed_reasoning_end()
+    # rather than is_reasoning_end_streaming(current_token_ids, ...).
+    # An override at either layer may depend on the history.
+    engine = getattr(reasoning_parser, "_parser_engine", None)
+    engine_streaming = getattr(engine, "extract_reasoning_streaming", None)
+    return (
+        getattr(reasoning_parser.extract_reasoning_streaming, "__func__", None)
+        is ParserEngineReasoningAdapter.extract_reasoning_streaming
+        and getattr(engine_streaming, "__func__", None)
+        is ParserEngine.extract_reasoning_streaming
+    )
+
+
 def _tool_parser_uses_only_delta(tool_parser: ToolParser | None) -> bool:
     """Recognize the vLLM adapter and engine that only consume delta inputs."""
     if not isinstance(tool_parser, ParserEngineToolAdapter):
@@ -1535,6 +1561,9 @@ class StreamingPostProcessor:
             if _reasoning_parser_enabled(reasoning_parser_class, chat_template_kwargs)
             and response_reasoning_ended is not True
             else None
+        )
+        self._reasoning_parser_uses_only_delta = _reasoning_parser_uses_only_delta(
+            self.reasoning_parser
         )
         if self.reasoning_parser is not None:
             if response_reasoning_ended is None:
@@ -1651,14 +1680,16 @@ class StreamingPostProcessor:
         # arrive in the same chunk.  The streaming tool parser cannot handle
         # this correctly, so we accumulate text here and fall back to the
         # non-streaming extract_tool_calls() once the buffer is complete.
-        self._tool_text_buffer: str | None = None
+        self._tool_text_buffer: list[str] | None = None
         self._pending_tool_opener = ""
         self._dynamo_json_fallback_chunks: dict[int, list[str]] = {}
         # Whole output of a fallback request whose reasoning is split at the end.
         self._dynamo_json_fallback_raw_chunks: dict[int, list[str]] = {}
         # Reasoning and answer text of the buffered non-streaming tool path.
-        self._buffered_reasoning = ""
-        self._buffered_content = ""
+        self._buffered_reasoning_chunks: list[str] = []
+        self._buffered_content_chunks: list[str] = []
+        # Whole output of that path when it falls back to a text split at the end.
+        self._buffered_raw_chunks: list[str] = []
         # Set when that path falls back to the text split of the whole output.
         self._buffered_text_split = False
 
@@ -1840,11 +1871,15 @@ class StreamingPostProcessor:
             and self.request_for_sampling.tool_choice != "none"
         )
 
-    def _needs_streaming_token_ids(self) -> bool:
-        """Whether any streaming parser can still consume previous_token_ids."""
+    def _needs_streaming_history(self) -> bool:
+        """Whether any streaming parser can still consume accumulated history."""
         if self._tool_text_buffer is not None:
             return False
-        if not self.reasoning_is_done and self.reasoning_parser is not None:
+        if (
+            not self.reasoning_is_done
+            and self.reasoning_parser is not None
+            and not self._reasoning_parser_uses_only_delta
+        ):
             return True
         return (
             not self._tool_parser_uses_only_delta
@@ -2133,7 +2168,6 @@ class StreamingPostProcessor:
     def _process_non_streaming_tool_output(self, output: Any) -> dict[str, Any] | None:
         delta_token_ids = list(output.token_ids or [])
         delta_text = output.text or ""
-        current_text = self.previous_text + delta_text
 
         # Split reasoning chunk by chunk, as the streaming path does. The
         # streaming parser ends reasoning on the end token's id; the text-only
@@ -2150,14 +2184,22 @@ class StreamingPostProcessor:
             and len(delta_token_ids) > 1
         ):
             self._buffered_text_split = True
+            if self.previous_text:
+                self._buffered_raw_chunks.append(self.previous_text)
+                self.previous_text = ""
             self.previous_token_ids = self.previous_token_ids.cleared()
-        split: DeltaMessage | None = DeltaMessage(content=delta_text)
-        if (
-            not self.reasoning_is_done
-            and self.reasoning_parser
-            and not self._buffered_text_split
-        ):
-            current_token_ids = self.previous_token_ids.extend(delta_token_ids)
+
+        if self._buffered_text_split:
+            if delta_text:
+                self._buffered_raw_chunks.append(delta_text)
+        elif not self.reasoning_is_done and self.reasoning_parser:
+            needs_history = not self._reasoning_parser_uses_only_delta
+            current_text = self.previous_text + delta_text if needs_history else ""
+            current_token_ids = (
+                self.previous_token_ids.extend(delta_token_ids)
+                if needs_history
+                else self.previous_token_ids
+            )
             split = self.reasoning_parser.extract_reasoning_streaming(
                 self.previous_text,
                 current_text,
@@ -2180,33 +2222,44 @@ class StreamingPostProcessor:
                 )
             if reasoning_ended:
                 self.reasoning_is_done = True
-            self.previous_token_ids = (
-                current_token_ids.cleared()
-                if reasoning_ended or output.finish_reason
-                else current_token_ids
+            keep_history = needs_history and not (
+                reasoning_ended or output.finish_reason
             )
-        if split is not None:
-            self._buffered_reasoning += split.reasoning or ""
-            self._buffered_content += split.content or ""
+            self.previous_text = current_text if keep_history else ""
+            self.previous_token_ids = (
+                current_token_ids if keep_history else current_token_ids.cleared()
+            )
+            if split is not None:
+                if split.reasoning:
+                    self._buffered_reasoning_chunks.append(split.reasoning)
+                if split.content:
+                    self._buffered_content_chunks.append(split.content)
+        elif delta_text:
+            self._buffered_content_chunks.append(delta_text)
 
-        self.previous_text = current_text
         if not output.finish_reason:
             return None
 
         if self._buffered_text_split and self.reasoning_parser:
             reasoning, content = self.reasoning_parser.extract_reasoning(
-                current_text,
+                "".join(self._buffered_raw_chunks),
                 request=self.request_for_sampling,
             )
-            self._buffered_reasoning = reasoning or ""
-            self._buffered_content = content or ""
+            self._buffered_raw_chunks.clear()
+            buffered_reasoning = reasoning or ""
+            buffered_content = content or ""
+        else:
+            buffered_reasoning = "".join(self._buffered_reasoning_chunks)
+            buffered_content = "".join(self._buffered_content_chunks)
+        self._buffered_reasoning_chunks.clear()
+        self._buffered_content_chunks.clear()
 
-        saved_reasoning = self._buffered_reasoning or None
+        saved_reasoning = buffered_reasoning or None
         if not self.request_for_sampling.include_reasoning:
             saved_reasoning = None
 
         delta_message = self._extract_tool_calls_from_text(
-            self._buffered_content,
+            buffered_content,
             saved_reasoning=saved_reasoning,
         )
         if delta_message is None:
@@ -2348,7 +2401,8 @@ class StreamingPostProcessor:
             self._pending_tool_opener = ""
             markers = self._tool_start_markers()
             if any(delta_text.startswith(marker) for marker in markers):
-                self._tool_text_buffer = ""
+                self._tool_text_buffer = []
+                self.previous_text = ""
                 self.previous_token_ids = TokenIdPrefix()
             elif any(marker.startswith(delta_text) for marker in markers):
                 if not output.finish_reason:
@@ -2358,10 +2412,11 @@ class StreamingPostProcessor:
                     output, {"role": "assistant", "content": delta_text}
                 )
 
-        current_text = self.previous_text + delta_text
+        needs_history = self._needs_streaming_history()
+        current_text = self.previous_text + delta_text if needs_history else ""
         current_token_ids = (
             self.previous_token_ids.extend(delta_token_ids)
-            if self._needs_streaming_token_ids()
+            if needs_history
             else self.previous_token_ids
         )
 
@@ -2374,18 +2429,17 @@ class StreamingPostProcessor:
         # use the non-streaming extract_tool_calls() once complete.
         # ------------------------------------------------------------------
         if self._tool_text_buffer is not None:
-            self._tool_text_buffer += delta_text
+            self._tool_text_buffer.append(delta_text)
             # Parse once at the end: with multi-token steps (e.g. MTP) a chunk
             # can close one call and open the next, and splitting the response
             # between this parse and the streaming parser drops or re-indexes
             # the later calls.
             if output.finish_reason:
-                buffered_text = self._tool_text_buffer
+                buffered_text = "".join(self._tool_text_buffer)
                 self._tool_text_buffer = None
                 delta_message = self._extract_tool_calls_from_text(buffered_text)
             else:
                 # Still accumulating; emit nothing for this chunk.
-                self.previous_text = current_text
                 return None
 
         elif not self.reasoning_is_done and self.reasoning_parser:
@@ -2444,11 +2498,11 @@ class StreamingPostProcessor:
                     # across steps, so the text after the reasoning end goes to
                     # it with its token IDs. Emitting that text as content here
                     # leaked a partial opener and lost the tool call.
-                    current_text = post_content
                     post_content_token_ids = list(
                         self.reasoning_parser.extract_content_ids(delta_token_ids)
                     )
                     if not self._tool_parser_uses_only_delta:
+                        current_text = post_content
                         current_token_ids = self.previous_token_ids.extend(
                             post_content_token_ids
                         )
@@ -2456,7 +2510,7 @@ class StreamingPostProcessor:
                         self._compose_delta_message(saved_reasoning, None),
                         self._extract_tool_calls_streaming(
                             current_text=current_text,
-                            delta_text=current_text,
+                            delta_text=post_content,
                             current_token_ids=current_token_ids,
                             delta_token_ids=post_content_token_ids,
                         ),
@@ -2467,12 +2521,12 @@ class StreamingPostProcessor:
                     # Tool call markup present — buffer for non-streaming
                     # extraction (streaming parser can't handle the combined
                     # reasoning-end + tool-start in a single chunk).
-                    self._tool_text_buffer = post_content
+                    self._tool_text_buffer = [post_content]
                     if output.finish_reason:
                         # If finish_reason is already set, this is the final
                         # chunk; parse buffered text now instead of waiting for
                         # a later call that will never happen.
-                        buffered_text = self._tool_text_buffer
+                        buffered_text = "".join(self._tool_text_buffer)
                         self._tool_text_buffer = None
                         delta_message = self._extract_tool_calls_from_text(
                             buffered_text,
@@ -2550,11 +2604,10 @@ class StreamingPostProcessor:
                 self._tool_parser_streaming_started = False
 
         if self._uses_dynamo_json_tool_call_fallback:
-            self.previous_text = current_text
+            keep_history = not output.finish_reason and self._needs_streaming_history()
+            self.previous_text = current_text if keep_history else ""
             self.previous_token_ids = (
-                current_token_ids.cleared()
-                if output.finish_reason or not self._needs_streaming_token_ids()
-                else current_token_ids
+                current_token_ids if keep_history else current_token_ids.cleared()
             )
             return self._process_dynamo_json_fallback_tool_calls(
                 output,
@@ -2606,10 +2659,9 @@ class StreamingPostProcessor:
             elif output.finish_reason:
                 choice = self._build_choice(output, {})
 
-        self.previous_text = current_text
+        keep_history = not output.finish_reason and self._needs_streaming_history()
+        self.previous_text = current_text if keep_history else ""
         self.previous_token_ids = (
-            current_token_ids.cleared()
-            if output.finish_reason or not self._needs_streaming_token_ids()
-            else current_token_ids
+            current_token_ids if keep_history else current_token_ids.cleared()
         )
         return choice
