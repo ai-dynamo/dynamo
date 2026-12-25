@@ -7045,7 +7045,7 @@ async fn generate_videos(
         connection_handle.disarm();
         Ok(sse_stream.into_response())
     } else {
-        // Killed when the job is deleted while it runs.
+        // Stopped when the job is deleted while it runs (see `fold_video_job`).
         let job_ctx = stream.context();
         let stream = stream.inspect(move |response| {
             process_response_and_observe_metrics(
@@ -7122,7 +7122,7 @@ async fn generate_videos(
                     }
                 }
             });
-            jobs.set_cancel(&job_id, move || job_ctx.kill());
+            jobs.set_cancel(&job_id, move || job_ctx.stop_generating());
             return Ok(Json(accepted).into_response());
         }
 
@@ -7241,6 +7241,11 @@ fn video_job_object(job_id: &str, model: &str, status: &str) -> NvVideosResponse
 }
 
 /// Fold a worker's video stream and keep the result as the job's state.
+///
+/// A job deleted while it ran (`existing_only`) had its request stopped, so the worker may end
+/// the stream early, without a video: that ends the request as a client cancellation, not as an
+/// error. A clip that still arrives is stored and dropped as usual, which removes its hand-off
+/// file.
 async fn fold_video_job(
     jobs: &VideoJobs,
     job_id: &str,
@@ -7248,12 +7253,27 @@ async fn fold_video_job(
     inline_media: bool,
     existing_only: bool,
 ) -> Result<NvVideosResponse, ErrorResponse> {
-    let response = NvVideosResponse::from_annotated_stream(stream)
-        .await
-        .map_err(|e| non_streaming_aggregation_error_response(e, "Failed to fold videos stream"))?;
+    // Only finished jobs are evicted, so a running job that is gone was deleted.
+    let deleted = || existing_only && !jobs.contains(job_id);
+    let response = match NvVideosResponse::from_annotated_stream(stream).await {
+        Ok(response) => response,
+        Err(_) if deleted() => return Err(ErrorMessage::client_disconnected()),
+        Err(e) => {
+            return Err(non_streaming_aggregation_error_response(
+                e,
+                "Failed to fold videos stream",
+            ));
+        }
+    };
     store_video_job(jobs, job_id, response, inline_media, existing_only)
         .await
-        .map_err(|message| ErrorMessage::internal_server_error(&message))
+        .map_err(|message| {
+            if deleted() {
+                ErrorMessage::client_disconnected()
+            } else {
+                ErrorMessage::internal_server_error(&message)
+            }
+        })
 }
 
 /// Keep a finished job, with its clip decoded from base64 or its same-host hand-off file, and
