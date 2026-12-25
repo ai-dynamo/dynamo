@@ -4157,3 +4157,162 @@ class TestGuidedJsonTwelfthReviewRegressions:
         assert elapsed < 5.0, elapsed
         content, _, _ = self._run(_LongPrefixTokenizer(), [[1, 3, 1]])
         assert content == "{}{}"
+
+
+class TestGuidedJsonThirteenthReviewRegressions:
+    """Overlapping spellings, hash collisions, unrelated lengths."""
+
+    @staticmethod
+    def _run(tokenizer, batches, **kwargs):
+        kwargs.setdefault("guided_json_is_content", True)
+        kwargs.setdefault("reasoning_parser", None)
+        post = SglangStreamingPostProcessor(
+            tokenizer=tokenizer,
+            tool_call_parser=None,
+            **kwargs,
+        )
+        parts = []
+        for index, batch in enumerate(batches):
+            choice = post.process_output(
+                {
+                    "token_ids": batch,
+                    "finish_reason": "stop" if index == len(batches) - 1 else None,
+                }
+            )
+            for item in choice if isinstance(choice, list) else [choice]:
+                if item:
+                    parts.append(item["delta"].get("content") or "")
+        return "".join(parts)
+
+    def test_overlapping_marker_spelling_keeps_ordinary_delimiter(self):
+        # ``]<|end|>`` and ``<|end|>`` are separate specials:
+        # ordinary ``[0]`` followed by the shorter marker
+        # spells the longer one across the boundary, and
+        # stripping by spelling ate the closing bracket.
+        # The same composition at the other edge
+        # (``<|end|]`` ahead of ``[0]``), between two markers
+        # (``<|a|>]<|b|>`` around an ordinary bracket), and
+        # after an ordinary digit (``1<|end|>``) must keep
+        # the ordinary text; each longer marker still strips
+        # at the offset its own token generated.
+        class _OverlapTokenizer:
+            _pieces = {
+                1: "[0]",
+                2: "<|end|>",
+                3: "]<|end|>",
+                4: "<|end|]",
+                5: "<|a|>]<|b|>",
+                6: "<|a|>",
+                7: "<|b|>",
+                8: "[0",
+                9: "]",
+                10: "1<|end|>",
+                11: "1",
+            }
+            _special_ids = {2, 3, 4, 5, 6, 7, 10}
+            all_special_tokens = [
+                "<|end|>",
+                "]<|end|>",
+                "<|end|]",
+                "<|a|>]<|b|>",
+                "<|a|>",
+                "<|b|>",
+                "1<|end|>",
+            ]
+            all_special_ids = [2, 3, 4, 5, 6, 7, 10]
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                return "".join(
+                    self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+
+        run = lambda batches: self._run(_OverlapTokenizer(), batches)  # noqa: E731
+        assert run([[1, 2]]) == "[0]"
+        assert run([[1], [2]]) == "[0]"
+        assert run([[3]]) == ""
+        assert run([[2, 1]]) == "[0]"
+        assert run([[4, 1]]) == "[0]"
+        assert run([[8, 6, 9, 7]]) == "[0]"
+        assert run([[8, 5]]) == "[0"
+        assert run([[11, 2]]) == "1"
+        assert run([[10]]) == ""
+
+    def test_long_marker_hash_collision_keeps_both_spellings(self):
+        # Two long specials share a hash key: the 131-point
+        # difference between ``é`` and ``f`` cancels the
+        # difference between ``B`` and ``C`` at the next
+        # position. One spelling overwrote the other in the
+        # whole-marker hash, so the overwritten marker
+        # leaked after a JSON value; the same collision in
+        # the prefix hash kept only one representative, so
+        # a split spelling was not held and leaked in two
+        # pieces. Every spelling for a key is kept and
+        # checked exactly now.
+        prefix = "x" * 33
+        markers = [prefix + "<|éB|>", prefix + "<|fC|>"]
+
+        class _CollisionTokenizer:
+            _pieces = {1: "{}", 2: markers[0], 3: markers[1]}
+            _special_ids = {2, 3}
+            all_special_tokens = markers
+            all_special_ids = [2, 3]
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                return "".join(
+                    self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+
+        content = self._run(_CollisionTokenizer(), [[1, 2, 3, 1]])
+        assert content == "{}{}"
+        for marker in markers:
+            pieces = {1: "{}", 2: marker[:36], 3: marker[36:]}
+
+            class _SplitTokenizer:
+                _pieces = pieces
+                _special_ids = {2, 3}
+                all_special_tokens = markers
+                all_special_ids = [2, 3]
+
+                def decode(self, token_ids, skip_special_tokens=True):
+                    return "".join(self._pieces[token_id] for token_id in token_ids)
+
+            content = self._run(_SplitTokenizer(), [[1, 2], [3, 1]])
+            assert content == "{}{}", marker
+
+    def test_unrelated_long_lengths_do_not_rescan_digit_run(self):
+        # A marker beginning with 33 ``1`` characters sent a
+        # long ordinary JSON number into the long-length
+        # loop at nearly every digit, trying every
+        # registered long length from unrelated branches:
+        # O(n * m) in one flush. Long candidates now come
+        # from the trie branch the walk actually reached,
+        # and a digit-prefixed spelling strips only at its
+        # verified offset, so the number is one pass and
+        # the marker still strips when generated.
+        digit_marker = "1" * 33 + "<"
+        unrelated = ["<y" + "y" * length + ">" for length in range(30, 830)]
+
+        class _LengthsTokenizer:
+            _pieces = {1: "[", 2: "1" * 30000, 3: "]", 4: digit_marker}
+            _special_ids = {4}
+            all_special_tokens = [digit_marker] + unrelated
+            all_special_ids = [4]
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                return "".join(
+                    self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+
+        start = time.perf_counter()
+        content = self._run(_LengthsTokenizer(), [[1], [2], [3]])
+        elapsed = time.perf_counter() - start
+        assert content == "[" + "1" * 30000 + "]"
+        assert elapsed < 5.0, elapsed
+        content = self._run(_LengthsTokenizer(), [[1, 4, 2, 3]])
+        assert content == "[" + "1" * 30000 + "]"

@@ -6361,10 +6361,25 @@ class SglangStreamingPostProcessor:
         character looks distinctive: a registered ``"<tag>"`` is
         exactly an ordinary string value, and testing the full
         match at the opening quote stripped that value before the
-        scanner ever entered the string.
+        scanner ever entered the string. A segment between
+        distinctive characters that guided JSON could spell on
+        its own -- the ``]`` in ``]<|end|>``, ``<|end|]`` or
+        ``<|a|>]<|b|>``, a leading digit in ``1<|end|>`` -- can
+        likewise be ordinary text composed with a shorter
+        marker, so stripping the longer spelling by text ate
+        the ordinary delimiter. Such a marker is framing only
+        at its generating offset too.
         """
+        json_segment = any(
+            segment
+            and all(
+                char in ' \t\r\n[]{},:"0123456789-+.eEtruefalsn' for char in segment
+            )
+            for segment in re.split(r"[<>|]", spelling)
+        )
         return (
             cls._is_ordinary_spelling(spelling)
+            or json_segment
             or '"' in spelling
             # A whitespace edge can be deleted by punctuation
             # cleanup in the actual text (``<|end|> `` before a
@@ -6926,7 +6941,7 @@ class SglangStreamingPostProcessor:
             # O(n * min(n, m)) flush even when the special id
             # never appeared, for a spelling that only ever
             # strips through a verified offset.
-            cached = [set(), {}, 0, {}, {}, set(), None]
+            cached = [set(), {}, 0, {}, {}]
             self._guided_framing_marker_index = cached
         (
             markers,
@@ -6934,8 +6949,6 @@ class SglangStreamingPostProcessor:
             max_marker_len,
             prefix_hashes,
             match_hashes,
-            match_lengths,
-            long_match_lengths,
         ) = cached
         # Newly discovered spellings join the index in place:
         # rebuilding it whenever one marker is learned made a
@@ -6958,8 +6971,18 @@ class SglangStreamingPostProcessor:
             max_marker_len = max(max_marker_len, len(marker))
             if not gated:
                 node = marker_trie
-                for char in marker:
+                for depth, char in enumerate(marker, 1):
                     node = node.setdefault(char, {})
+                    if depth == 32 and len(marker) > 32:
+                        # Long lengths reachable from this
+                        # branch, recorded at the bounded-walk
+                        # depth: the scan below tries only
+                        # these, not every registered long
+                        # length from unrelated branches.
+                        branch = node.setdefault(None, [set(), None])
+                        if len(marker) not in branch[0]:
+                            branch[0].add(len(marker))
+                            branch[1] = None
                 node[""] = marker
             # Every prefix of a non-structural marker, hashed
             # incrementally, with whether every marker sharing
@@ -6970,26 +6993,25 @@ class SglangStreamingPostProcessor:
             # long run of one ordinary character (digits, say)
             # made each of those walks rescan the run, the
             # same quadratic the structural spelling caused
-            # through the match trie. A representative marker
-            # is kept so a hash hit is verified exactly before
+            # through the match trie. Every marker for a key
+            # is kept -- two spellings can share a hash, and
+            # keeping one representative lost the other --
+            # so a hash hit is verified exactly before
             # anything is held.
             prefix_hash = 0
             power = 1
             for prefix_len, char in enumerate(marker, 1):
                 prefix_hash = (prefix_hash + ord(char) * power) & 0xFFFFFFFFFFFFFFFF
                 power = power * 131 & 0xFFFFFFFFFFFFFFFF
-                entry = prefix_hashes.get((prefix_len, prefix_hash))
-                if entry is None:
-                    prefix_hashes[(prefix_len, prefix_hash)] = [gated, marker]
-                else:
-                    entry[0] = entry[0] and gated
+                prefix_hashes.setdefault((prefix_len, prefix_hash), []).append(
+                    (gated, marker)
+                )
             if not gated:
                 # The whole-marker hash, for the long-prefix
-                # match check in the scan below.
-                match_hashes[(len(marker), prefix_hash)] = marker
-                if len(marker) > 32 and len(marker) not in match_lengths:
-                    cached[6] = long_match_lengths = None
-                match_lengths.add(len(marker))
+                # match check in the scan below. A list, for
+                # the collision reason above: overwriting
+                # one spelling leaked that marker.
+                match_hashes.setdefault((len(marker), prefix_hash), []).append(marker)
         if new_markers:
             cached[2] = max_marker_len
         # Proven marker spans strip whole, contextual whitespace
@@ -7030,7 +7052,25 @@ class SglangStreamingPostProcessor:
                 if suffix_len < max_marker_len:
                     entry = prefix_hashes.get((suffix_len, suffix_hash))
                     if entry is not None:
-                        hold_candidates[pos] = (entry[0], entry[1], suffix_hash)
+                        if len(entry) == 1:
+                            gated, representative = entry[0]
+                            hold_candidates[pos] = (gated, representative, suffix_hash)
+                        else:
+                            # A shared key: only spellings whose
+                            # prefix is exactly this suffix can
+                            # be split here, and only their
+                            # gated state counts.
+                            exact = [
+                                (gated, marker)
+                                for gated, marker in entry
+                                if text[pos:] == marker[:suffix_len]
+                            ]
+                            if exact:
+                                hold_candidates[pos] = (
+                                    all(gated for gated, _ in exact),
+                                    exact[0][1],
+                                    suffix_hash,
+                                )
             if hold_candidates and ordinary_tail:
                 tail_hash = 0
                 for suffix_len in range(
@@ -7062,11 +7102,6 @@ class SglangStreamingPostProcessor:
         # the trie walk that made them linear.
         text_hashes: list[int] | None = None
         inverse_powers: list[int] | None = None
-        if long_match_lengths is None:
-            long_match_lengths = sorted(
-                (length for length in match_lengths if length > 32), reverse=True
-            )
-            cached[6] = long_match_lengths
         i = 0
         while i < len(text):
             if self._guided_framing_in_string:
@@ -7097,7 +7132,11 @@ class SglangStreamingPostProcessor:
                         matched = node[""]
                     if cursor >= len(text) or text[cursor] not in node:
                         break
-                    if cursor - i >= 32 and long_match_lengths:
+                    branch = node.get(None) if cursor - i >= 32 else None
+                    if branch is not None:
+                        if branch[1] is None:
+                            branch[1] = sorted(branch[0], reverse=True)
+                        long_lengths = branch[1]
                         if text_hashes is None:
                             text_hashes = [0]
                             inverse_powers = [1]
@@ -7114,15 +7153,19 @@ class SglangStreamingPostProcessor:
                                     inverse_power * inverse_base & 0xFFFFFFFFFFFFFFFF
                                 )
                                 inverse_powers.append(inverse_power)
-                        for length in long_match_lengths:
+                        for length in long_lengths:
                             if i + length > len(text):
                                 continue
                             substring_hash = (
                                 text_hashes[i + length] - text_hashes[i]
                             ) * inverse_powers[i] & 0xFFFFFFFFFFFFFFFF
-                            marker = match_hashes.get((length, substring_hash))
-                            if marker is not None and text.startswith(marker, i):
-                                matched = marker
+                            for marker in match_hashes.get(
+                                (length, substring_hash), ()
+                            ):
+                                if text.startswith(marker, i):
+                                    matched = marker
+                                    break
+                            if matched is not None and len(matched) == length:
                                 break
                         break
                     node = node[text[cursor]]
