@@ -36,6 +36,13 @@ pytestmark = [
     pytest.mark.pre_merge,
 ]
 
+
+@pytest.fixture(autouse=True)
+def _clear_payload_override(monkeypatch):
+    """Tests of the default payloads must not see an inherited override."""
+    monkeypatch.delenv("DYN_HEALTH_CHECK_PAYLOAD", raising=False)
+
+
 PAYLOAD_FACTORIES = [
     pytest.param(VllmHealthCheckPayload, id="VllmHealthCheckPayload"),
     pytest.param(VllmPrefillHealthCheckPayload, id="VllmPrefillHealthCheckPayload"),
@@ -174,10 +181,9 @@ def test_mask_mode_canary_passes_vllm_sampling_checks(cls):
     assert params.top_k > 0
 
 
-def test_rerank_payload_shape_matches_handler_contract(monkeypatch):
+def test_rerank_payload_shape_matches_handler_contract():
     """``VllmRerankHealthCheckPayload`` must produce the ``{model, query,
     documents}`` shape that ``RerankWorkerHandler.generate`` reads."""
-    monkeypatch.delenv("DYN_HEALTH_CHECK_PAYLOAD", raising=False)
     payload = VllmRerankHealthCheckPayload(
         model_name="BAAI/bge-reranker-v2-m3"
     ).to_dict()
