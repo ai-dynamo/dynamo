@@ -313,6 +313,7 @@ class InprocVideoHandler:
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Yield SGLang's job record each time the scheduler reports progress, and last the
         record SGLang stores terminal (or a failure when the job's task ends without one).
+        Ends without a terminal record when the request is cancelled.
         """
         store = self._video_api.VIDEO_STORE
         moved = self._moved.get(job_id)
@@ -340,7 +341,7 @@ class InprocVideoHandler:
                     yield terminal.result()
                     return
                 if killed in done:
-                    raise asyncio.CancelledError()
+                    return
                 if task is not None and task in done:
                     # The job's task ended without a terminal update (deleted or shut down).
                     job = await store.get(job_id) or {}
@@ -396,6 +397,12 @@ class InprocVideoHandler:
                         reported = update
                         if report:
                             yield job_report(job_id, *update)
+            if context.is_stopped():
+                # Cancelled (the client's DELETE, or it went away): stop SGLang's job and end
+                # the stream without a result, as Dynamo's backends end a cancelled request.
+                logger.info("video in-process job %s cancelled", job_id)
+                await self._cancel(job_id)
+                return
             terminal = time.monotonic()
             if final.get("status") != "completed":
                 raise RuntimeError(
@@ -441,6 +448,7 @@ class InprocVideoHandler:
                     completed[key] = float(final[key])
             yield completed
         except asyncio.CancelledError:
+            # The request's task itself was cancelled (the worker is shutting down).
             logger.info("video in-process job %s cancelled", job_id)
             if job_id:
                 await self._cancel(job_id)
