@@ -428,7 +428,7 @@ The embedding cache metrics require `--multimodal-embedding-cache-capacity-gb` g
 
 ### TensorRT-LLM Metrics Computed by Dynamo
 
-TensorRT-LLM workers started with `--publish-metrics` add these to the engine's own `trtllm_*` metrics; the `trtllm_kv_transfer_*` metrics also need `--publish-per-request-metrics`. They carry `model_name`, `disaggregation_mode`, and `engine_type`, plus the labels Dynamo adds to [engine metrics](#engine-metrics).
+TensorRT-LLM workers started with `--publish-metrics` add these to the engine's own `trtllm_*` metrics; the `trtllm_kv_transfer_*` metrics also need `--publish-per-request-metrics`. They carry `model_name`, `disaggregation_mode`, and `engine_type`, plus the labels Dynamo adds to [engine metrics](#engine-metrics). Each one is exported at zero from worker startup, and stays at zero until it has something to record.
 
 | Metric | Type | Labels | Description | Status |
 |---|---|---|---|---|
