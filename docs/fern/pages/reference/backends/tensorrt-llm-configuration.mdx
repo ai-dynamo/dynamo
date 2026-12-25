@@ -406,6 +406,52 @@ _These flags configure the experimental diffusion pipeline (video and image gene
   Environment variable: `DYN_TRTLLM_VISUAL_GEN_ARGS`
 </ParamField>
 
+### Video sidecar
+
+_These flags run the `video_diffusion` worker as a sidecar beside an unmodified `trtllm-serve`, which runs VisualGen: the worker loads no model and sends each request to `trtllm-serve`'s video API. `python -m dynamo.trtllm.sidecar --video` starts the same worker. See [Text-to-Video with TensorRT-LLM](../../use-cases/diffusion/workflows/text-to-video.md#tensorrt-llm)._
+
+<ParamField path="--trtllm-url" type="string" default="null">
+  The URL of the `trtllm-serve` that runs VisualGen, such as `http://127.0.0.1:8001`. Setting it makes the worker a video sidecar: it registers the model once `trtllm-serve` answers `/health`, and sends each request to `POST /v1/videos`. Requires `--modality video_diffusion`, and cannot be combined with `--visual-gen-args`: `trtllm-serve` takes its own `--visual_gen_args`.
+
+  Environment variable: `DYN_TRTLLM_VIDEO_SIDECAR_URL`
+</ParamField>
+
+<ParamField path="--trtllm-media-dir" type="string" default="null">
+  `trtllm-serve`'s media store (its `TRTLLM_MEDIA_STORAGE_PATH`) on this host. The sidecar then reads each video from it instead of from `GET /v1/videos/{id}/content`, and hands the video over as a file when the request asks for `response_format: url`.
+
+  Environment variable: `DYN_TRTLLM_VIDEO_SIDECAR_MEDIA_DIR`
+</ParamField>
+
+<ParamField path="--sidecar-poll-ms" type="integer" default="5">
+  Interval between status reads of a job while `trtllm-serve` encodes its video, in milliseconds. At least 1.
+
+  Environment variable: `DYN_TRTLLM_VIDEO_SIDECAR_POLL_MS`
+</ParamField>
+
+<ParamField path="--sidecar-slow-poll-ms" type="integer" default="50">
+  Interval between status reads of a job before `trtllm-serve` starts encoding its video, in milliseconds. At least 1.
+
+  Environment variable: `DYN_TRTLLM_VIDEO_SIDECAR_SLOW_POLL_MS`
+</ParamField>
+
+<ParamField path="--sidecar-status-wait-ms" type="integer" default="0">
+  Ask `trtllm-serve` to hold each status read until the job ends, for up to this many milliseconds (`GET /v1/videos/{id}?wait_ms=N`). `0` polls. A `trtllm-serve` that does not hold status reads answers at once, and the sidecar then polls.
+
+  Environment variable: `DYN_TRTLLM_VIDEO_SIDECAR_STATUS_WAIT_MS`
+</ParamField>
+
+<ParamField path="--sidecar-watch" type="boolean" default="false">
+  Linux only. Watch `--trtllm-media-dir` and end the wait for a job as soon as its video gets its final name, `<job id>_0.<ext>`. Requires `--trtllm-media-dir` and a `trtllm-serve` that writes each video elsewhere and gives it its final name only once it is complete (TensorRT-LLM 1.4.0rc8 and later). `--no-sidecar-watch` turns it off.
+
+  Environment variable: `DYN_TRTLLM_VIDEO_SIDECAR_WATCH`
+</ParamField>
+
+<ParamField path="--sidecar-ready-timeout-s" type="number" default="3600">
+  How long the sidecar waits for `trtllm-serve` to answer `/health` before the worker fails, in seconds.
+
+  Environment variable: `DYN_TRTLLM_VIDEO_SIDECAR_READY_TIMEOUT_S`
+</ParamField>
+
 ## Diffusion request defaults (experimental)
 
 _These flags set the default values applied to video and image generation requests that do not specify the corresponding parameter. They are only relevant when `--modality` is `video_diffusion` or `image_diffusion`. See [TensorRT-LLM visual generation setup](../../use-cases/diffusion/overview.md#install-the-backend) for usage details._

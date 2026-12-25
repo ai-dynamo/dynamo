@@ -816,6 +816,32 @@ The worker sends TensorRT-LLM the request's OpenAI fields and its other top-leve
 
 With the frontend's [video jobs](../../../reference/components/frontend-configuration.mdx#video-jobs) on, the worker names each job with an id of trtllm-serve's form (`video_<hex>`) and reports the job as `queued` when the engine accepts it. Set `DYN_VIDEO_JOBS_FILE_ROOT` to a directory that holds the worker's media store (`--media-output-fs-url`), on the same host, to hand each video to the frontend as a file instead of base64: the worker writes the video into the store, and the frontend takes the file over without a copy. TensorRT-LLM cannot stop a request that its engine has accepted. A cancelled job ends at once, and the engine finishes the video, which the worker drops.
 
+## Serve beside an unmodified `trtllm-serve`
+
+Dynamo can also serve video from `trtllm-serve` itself, started with its usual command. TensorRT-LLM's sidecar uses OpenEngine gRPC, which has no video generation call, so the video sidecar uses `trtllm-serve`'s video API instead. The sidecar loads no model and needs no GPU. It registers the model once `trtllm-serve` answers `/health`, sends each request to `POST /v1/videos`, follows the job with `GET /v1/videos/{id}`, and deletes `trtllm-serve`'s job once it has the video:
+
+```bash
+TRTLLM_MEDIA_STORAGE_PATH=/dev/shm/trtllm-media \
+  trtllm-serve <model path> --visual_gen_args <visual_gen_args YAML file> \
+  --host 127.0.0.1 --port 8001 &
+
+python -m dynamo.trtllm.sidecar --video \
+  --model <model path> \
+  --trtllm-url http://127.0.0.1:8001 \
+  --trtllm-media-dir /dev/shm/trtllm-media
+```
+
+`python -m dynamo.trtllm --modality video_diffusion --trtllm-url <url>` starts the same worker. It needs an image with TensorRT-LLM installed, but not the model's weights.
+
+Request fields and video jobs work as for the worker started with `--visual-gen-args`, and each job keeps `trtllm-serve`'s job id. With `--trtllm-media-dir`, run the sidecar on `trtllm-serve`'s host: it reads each video from the media store instead of over HTTP, and for `response_format: url` it hands the video over by path, under a name of its own in `<media dir>/dynamo`. Set `DYN_VIDEO_JOBS_FILE_ROOT` to a directory that holds the media store to have the frontend take each video over as a file. Without `--trtllm-media-dir`, the sidecar downloads each video from `trtllm-serve` and returns it as base64.
+
+The sidecar reads a job's status every `--sidecar-slow-poll-ms` (50 ms) until `trtllm-serve` starts encoding the video, then every `--sidecar-poll-ms` (5 ms). Two options end the wait sooner:
+
+- `--sidecar-status-wait-ms N` asks `trtllm-serve` to hold each status read until the job ends, for up to N milliseconds. A `trtllm-serve` that does not hold status reads answers at once, and the sidecar polls.
+- `--sidecar-watch` (Linux) watches the media store and ends the wait as soon as the video gets its final name. It needs a `trtllm-serve` that writes each video elsewhere and gives it its final name only once it is complete (TensorRT-LLM 1.4.0rc8 and later). An older one writes the video in place, where the sidecar could read it unfinished.
+
+A cancelled request ends at once: the sidecar deletes `trtllm-serve`'s job, which removes its record and its files. As with the in-process worker, the engine finishes the video.
+
 ## Limitations
 
 - Diffusion is experimental and not recommended for production use.

@@ -322,6 +322,61 @@ def test_visual_gen_args_requires_video_diffusion(monkeypatch):
         )
 
 
+_VIDEO_SIDECAR_ENV = (
+    "DYN_TRTLLM_VISUAL_GEN_ARGS",
+    "DYN_TRTLLM_VIDEO_SIDECAR_URL",
+    "DYN_TRTLLM_VIDEO_SIDECAR_MEDIA_DIR",
+    "DYN_TRTLLM_VIDEO_SIDECAR_POLL_MS",
+    "DYN_TRTLLM_VIDEO_SIDECAR_SLOW_POLL_MS",
+    "DYN_TRTLLM_VIDEO_SIDECAR_STATUS_WAIT_MS",
+    "DYN_TRTLLM_VIDEO_SIDECAR_WATCH",
+)
+
+
+def test_video_sidecar_flags_reach_the_diffusion_config(monkeypatch):
+    from dynamo.trtllm.configs.diffusion_config import DiffusionConfig
+
+    for name in _VIDEO_SIDECAR_ENV:
+        monkeypatch.delenv(name, raising=False)
+    config = parse_args(
+        [
+            "--model",
+            "fake-model",
+            "--modality",
+            "video_diffusion",
+            "--trtllm-url",
+            "http://127.0.0.1:30284",
+            "--trtllm-media-dir",
+            "/dev/shm/trtllm-media",
+            "--sidecar-status-wait-ms",
+            "20000",
+            "--sidecar-watch",
+        ]
+    )
+    diffusion = DiffusionConfig.from_config(config)
+    assert diffusion.trtllm_url == "http://127.0.0.1:30284"
+    assert diffusion.trtllm_media_dir == "/dev/shm/trtllm-media"
+    assert diffusion.sidecar_status_wait_ms == 20000
+    assert diffusion.sidecar_watch is True
+    assert (diffusion.sidecar_poll_ms, diffusion.sidecar_slow_poll_ms) == (5, 50)
+
+
+@pytest.mark.parametrize(
+    "extra, message",
+    [
+        (["--sidecar-watch"], "--sidecar-watch needs --trtllm-media-dir"),
+        (["--visual-gen-args", "/recipes/visual_gen.yaml"], "--visual-gen-args"),
+        (["--sidecar-poll-ms", "0"], "must be at least 1"),
+    ],
+)
+def test_video_sidecar_flag_checks(monkeypatch, extra, message):
+    for name in _VIDEO_SIDECAR_ENV:
+        monkeypatch.delenv(name, raising=False)
+    argv = ["--model", "fake-model", "--modality", "video_diffusion"]
+    with pytest.raises(ValueError, match=message):
+        parse_args([*argv, "--trtllm-url", "http://127.0.0.1:30284", *extra])
+
+
 def test_enable_multimodal_maps_to_multimodal_modality():
     config = parse_args(["--model", "fake-model", "--enable-multimodal"])
 

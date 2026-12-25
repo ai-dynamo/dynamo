@@ -108,6 +108,15 @@ class DiffusionConfig:
     # from it and video requests take trtllm-serve's request path.
     visual_gen_args: Optional[str] = None
 
+    # Video sidecar: the trtllm-serve that runs VisualGen, and how it is followed.
+    trtllm_url: Optional[str] = None
+    trtllm_media_dir: Optional[str] = None
+    sidecar_poll_ms: int = 5
+    sidecar_slow_poll_ms: int = 50
+    sidecar_status_wait_ms: int = 0
+    sidecar_watch: bool = False
+    sidecar_ready_timeout_s: float = 3600.0
+
     def __post_init__(self) -> None:
         # The image request model bounds `n` to 1..10 (OpenAI's documented
         # range). The default used when a request omits `n` obeys the same rule.
@@ -153,5 +162,6 @@ class DiffusionConfig:
             f"dit_cfg_size={self.dit_cfg_size}, "
             f"dit_ulysses_size={self.dit_ulysses_size}, "
             f"dit_ring_size={self.dit_ring_size}, "
-            f"visual_gen_args={self.visual_gen_args})"
+            f"visual_gen_args={self.visual_gen_args}, "
+            f"trtllm_url={self.trtllm_url})"
         )
