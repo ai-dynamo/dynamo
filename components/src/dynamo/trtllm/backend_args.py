@@ -454,6 +454,78 @@ class DynamoTrtllmArgGroup(ArgGroup):
                 "checks. The other diffusion engine and request default flags are ignored."
             ),
         )
+        add_argument(
+            diffusion_group,
+            flag_name="--trtllm-url",
+            env_var="DYN_TRTLLM_VIDEO_SIDECAR_URL",
+            default=None,
+            help=(
+                "video_diffusion only: run as a video sidecar. The worker loads no model: it "
+                "sends each request to the trtllm-serve at this URL (its /v1/videos API) and "
+                "registers the model once that trtllm-serve answers /health."
+            ),
+        )
+        add_argument(
+            diffusion_group,
+            flag_name="--trtllm-media-dir",
+            env_var="DYN_TRTLLM_VIDEO_SIDECAR_MEDIA_DIR",
+            default=None,
+            help=(
+                "Video sidecar: trtllm-serve's media store (its TRTLLM_MEDIA_STORAGE_PATH), as "
+                "this host sees it. The sidecar then reads clips from it instead of over HTTP, "
+                "and hands them over by path for response_format url."
+            ),
+        )
+        add_argument(
+            diffusion_group,
+            flag_name="--sidecar-poll-ms",
+            env_var="DYN_TRTLLM_VIDEO_SIDECAR_POLL_MS",
+            default=5,
+            arg_type=int,
+            help="Video sidecar: interval between status reads of a job while trtllm-serve "
+            "encodes its clip, in milliseconds.",
+        )
+        add_argument(
+            diffusion_group,
+            flag_name="--sidecar-slow-poll-ms",
+            env_var="DYN_TRTLLM_VIDEO_SIDECAR_SLOW_POLL_MS",
+            default=50,
+            arg_type=int,
+            help="Video sidecar: interval between status reads of a job before its encode "
+            "starts, in milliseconds.",
+        )
+        add_argument(
+            diffusion_group,
+            flag_name="--sidecar-status-wait-ms",
+            env_var="DYN_TRTLLM_VIDEO_SIDECAR_STATUS_WAIT_MS",
+            default=0,
+            arg_type=int,
+            help=(
+                "Video sidecar: ask trtllm-serve to hold each status read until the job ends, "
+                "for up to this many milliseconds (GET /v1/videos/{id}?wait_ms=N). 0 polls. A "
+                "trtllm-serve that does not hold status reads is polled."
+            ),
+        )
+        add_negatable_bool_argument(
+            diffusion_group,
+            flag_name="--sidecar-watch",
+            env_var="DYN_TRTLLM_VIDEO_SIDECAR_WATCH",
+            default=False,
+            help=(
+                "Video sidecar (Linux): end the wait for a job when its clip gets its final "
+                "name in --trtllm-media-dir, seen with inotify. Needs a trtllm-serve that gives "
+                "a clip its final name only when it is complete (TensorRT-LLM 1.4.0rc8 and later)."
+            ),
+        )
+        add_argument(
+            diffusion_group,
+            flag_name="--sidecar-ready-timeout-s",
+            env_var="DYN_TRTLLM_VIDEO_SIDECAR_READY_TIMEOUT_S",
+            default=3600.0,
+            arg_type=float,
+            help="Video sidecar: how long to wait for trtllm-serve to answer /health before "
+            "the worker gives up, in seconds.",
+        )
 
     def _add_diffusion_request_arguments(self, parser: argparse.ArgumentParser) -> None:
         # Check TRT-LLM's public VisualGenParams for the list of fields. Note that
@@ -571,6 +643,13 @@ class DynamoTrtllmConfig(ConfigBase):
     enable_layerwise_nvtx_marker: bool
     skip_warmup: bool
     visual_gen_args: Optional[str] = None
+    trtllm_url: Optional[str] = None
+    trtllm_media_dir: Optional[str] = None
+    sidecar_poll_ms: int = 5
+    sidecar_slow_poll_ms: int = 50
+    sidecar_status_wait_ms: int = 0
+    sidecar_watch: bool = False
+    sidecar_ready_timeout_s: float = 3600.0
     dit_ulysses_size: int
     dit_ring_size: int
     dit_cfg_size: int
@@ -616,3 +695,24 @@ class DynamoTrtllmConfig(ConfigBase):
                 "--visual-gen-args requires --modality video_diffusion: only the "
                 "video worker takes trtllm-serve's request path."
             )
+        self.trtllm_url = self.trtllm_url or None
+        self.trtllm_media_dir = self.trtllm_media_dir or None
+        if self.trtllm_url:
+            if self.modality != Modality.VIDEO_DIFFUSION:
+                raise ValueError(
+                    "--trtllm-url requires --modality video_diffusion: only video "
+                    "generation has a sidecar for trtllm-serve's HTTP API."
+                )
+            if self.visual_gen_args:
+                raise ValueError(
+                    "--visual-gen-args configures VisualGen in this worker; with "
+                    "--trtllm-url, trtllm-serve takes its own --visual_gen_args."
+                )
+            if self.sidecar_watch and not self.trtllm_media_dir:
+                raise ValueError("--sidecar-watch needs --trtllm-media-dir.")
+            if min(self.sidecar_poll_ms, self.sidecar_slow_poll_ms) < 1:
+                raise ValueError(
+                    "--sidecar-poll-ms and --sidecar-slow-poll-ms must be at least 1."
+                )
+            if self.sidecar_status_wait_ms < 0:
+                raise ValueError("--sidecar-status-wait-ms must not be negative.")
