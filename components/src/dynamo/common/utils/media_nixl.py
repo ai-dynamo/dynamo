@@ -100,7 +100,11 @@ async def read_decoded_media_via_nixl(
         await read_op.wait_for_completion()
     except asyncio.CancelledError:
         # Stop the transfer while its receive tensor and descriptor are still alive.
-        read_op.cancel()
+        try:
+            with read_op:
+                read_op.cancel()
+        except Exception:
+            logger.exception("Failed to clean up cancelled NIXL media receive")
         raise
     read_end = time.perf_counter()
 

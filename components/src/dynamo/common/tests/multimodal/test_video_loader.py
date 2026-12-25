@@ -9,7 +9,7 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import numpy as np
 import pytest
@@ -420,7 +420,7 @@ async def test_frontend_video_receive_allows_disabled_budget(
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
-@pytest.mark.parametrize("phase", ["connect", "transfer"])
+@pytest.mark.parametrize("phase", ["connect", "transfer", "failed-transfer"])
 async def test_cancelled_frontend_receive_stops_transfer_before_releasing_budget(
     monkeypatch, frontend_video_loader, frontend_video_item, phase
 ):
@@ -442,11 +442,20 @@ async def test_cancelled_frontend_receive_stops_transfer_before_releasing_budget
     def cancel():
         assert budget.used == 12
         assert descriptor.tensor.numel() == 12
+        if phase == "failed-transfer":
+            raise RuntimeError("Operation is errored, unable to cancel the operation.")
 
-    operation = SimpleNamespace(
+    def release(*_args):
+        assert budget.used == 12
+        assert descriptor.tensor.numel() == 12
+        return False
+
+    operation = MagicMock(
         wait_for_completion=AsyncMock(side_effect=wait_for_completion),
         cancel=Mock(side_effect=cancel),
     )
+    operation.__enter__.return_value = operation
+    operation.__exit__.side_effect = release
 
     async def begin_read(_metadata, local_descriptor):
         nonlocal descriptor
@@ -467,13 +476,16 @@ async def test_cancelled_frontend_receive_stops_transfer_before_releasing_budget
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, 2)
         assert budget.used == 0
-        assert operation.cancel.call_count == (1 if phase == "transfer" else 0)
+        expected_cancels = 0 if phase == "connect" else 1
+        assert operation.cancel.call_count == expected_cancels
+        assert operation.__exit__.call_count == expected_cancels
 
         finish.set()
         frames, _ = await frontend_video_loader._load_decoded_video(frontend_video_item)
         assert frames.shape == (1, 2, 2, 3)
         assert budget.used == 12
-        assert operation.cancel.call_count == (1 if phase == "transfer" else 0)
+        assert operation.cancel.call_count == expected_cancels
+        assert operation.__exit__.call_count == expected_cancels
     finally:
         finish.set()
         task.cancel()
