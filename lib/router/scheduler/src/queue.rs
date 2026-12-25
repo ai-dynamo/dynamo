@@ -193,9 +193,8 @@ fn capacity_wake<'a>(
         .or_else(|| dispatch_gate.get().map(|_| actor_wake))
 }
 
-// Bounds the recheck delay before soft affinity can fall back after its target
-// becomes overloaded, unavailable, or host-full; admission still needs capacity.
-const AFFINITY_RECHECK_INTERVAL: Duration = Duration::from_millis(100);
+// Bound the delay before rechecking soft affinity and capacity for expiring work.
+const BACKLOG_RECHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Ranks the actor counted every write of, by its own bookings and releases, so a prepared
 /// load can be brought up to date with them.
@@ -2879,7 +2878,7 @@ mod tests {
             } else {
                 changed.store(true, Ordering::Relaxed);
             }
-            tokio::time::advance(AFFINITY_RECHECK_INTERVAL).await;
+            tokio::time::advance(BACKLOG_RECHECK_INTERVAL).await;
             let response = tokio::time::timeout(Duration::from_millis(1), &mut soft_rx)
                 .await
                 .expect("affinity timer must notice changed eligibility")

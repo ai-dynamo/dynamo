@@ -15,22 +15,22 @@ impl<
     pub(super) async fn run(mut self) {
         let mut commands_since_cleanup = 0usize;
         let capacity_updates = Arc::clone(&self.capacity_updates);
-        let mut affinity_recheck = tokio::time::interval(AFFINITY_RECHECK_INTERVAL);
-        affinity_recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut backlog_recheck = tokio::time::interval(BACKLOG_RECHECK_INTERVAL);
+        backlog_recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             self.turn_prepared.begin_turn();
-            let due_at = self
-                .pending
-                .next_expiry()
-                .into_iter()
-                .chain(self.gate_recheck_at)
-                .min();
+            let next_expiry = self.pending.next_expiry();
+            let due_at = next_expiry.into_iter().chain(self.gate_recheck_at).min();
             let has_affinity_backlog = self.pending.has_affinity_backlog();
             let command = tokio::select! {
                 command = self.commands.next() => command,
-                _ = affinity_recheck.tick(), if has_affinity_backlog => {
-                    self.pending.recheck_affinity_lanes();
-                    self.handle_update(None);
+                _ = backlog_recheck.tick(), if has_affinity_backlog || next_expiry.is_some() => {
+                    // Prefill load can decay without a worker event. Recheck capacity
+                    // before queued deadlines expire, but leave gate holds to the gate.
+                    if has_affinity_backlog {
+                        self.pending.recheck_affinity_lanes();
+                    }
+                    self.handle_update(next_expiry.map(|_| RecheckScope::Capacity));
                     continue;
                 }
                 _ = capacity_updates.notified() => {
