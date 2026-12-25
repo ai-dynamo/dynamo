@@ -38,6 +38,7 @@ use dynamo_backend_common::{
     GenerateContext, ModelInput, RawEngine, WorkerConfig, raw_annotation,
 };
 use dynamo_frontend_protocols::worker::video_job::{VIDEO_JOB_ANNOTATION, VideoJobEvent};
+use dynamo_runtime::config::parse_bool;
 use futures::stream::BoxStream;
 use reqwest::StatusCode;
 use serde_json::{Map, Value, json};
@@ -204,13 +205,12 @@ fn env_percent(name: &str, max: u32, default: u32) -> Result<u32, DynamoError> {
     }
 }
 
+/// `name` as a boolean in Dynamo's vocabulary ([`parse_bool`]), or `default` when unset.
 fn env_flag(name: &str, default: bool) -> Result<bool, DynamoError> {
     match std::env::var(name) {
-        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => Ok(true),
-            "0" | "false" | "no" | "off" => Ok(false),
-            _ => Err(invalid_argument(format!("{name}={value} is not a boolean"))),
-        },
+        Ok(value) => {
+            parse_bool(&value).map_err(|error| invalid_argument(format!("{name}: {error}")))
+        }
         Err(_) => Ok(default),
     }
 }
