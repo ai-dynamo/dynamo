@@ -25,6 +25,12 @@ pytestmark = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def _clear_document_limit(monkeypatch):
+    """An inherited limit would reject the multi-document requests here."""
+    monkeypatch.delenv("VLLM_MAX_COMPLETION_PROMPTS", raising=False)
+
+
 def _config(**overrides: Any) -> SimpleNamespace:
     values = {
         "model": "BAAI/bge-reranker-v2-m3",
