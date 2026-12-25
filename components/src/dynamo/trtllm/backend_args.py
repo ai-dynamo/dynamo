@@ -442,6 +442,18 @@ class DynamoTrtllmArgGroup(ArgGroup):
             default=False,
             help="Skip warmup inference during initialization.",
         )
+        add_argument(
+            diffusion_group,
+            flag_name="--visual-gen-args",
+            env_var="DYN_TRTLLM_VISUAL_GEN_ARGS",
+            default=None,
+            help=(
+                "video_diffusion only: YAML file of VisualGen settings, in the format of "
+                "trtllm-serve's --visual_gen_args. VisualGen is then configured from this "
+                "file, and requests take trtllm-serve's request fields, defaults and "
+                "checks. The other diffusion engine and request default flags are ignored."
+            ),
+        )
 
     def _add_diffusion_request_arguments(self, parser: argparse.ArgumentParser) -> None:
         # Check TRT-LLM's public VisualGenParams for the list of fields. Note that
@@ -558,6 +570,7 @@ class DynamoTrtllmConfig(ConfigBase):
     enable_cuda_graph: bool
     enable_layerwise_nvtx_marker: bool
     skip_warmup: bool
+    visual_gen_args: Optional[str] = None
     dit_ulysses_size: int
     dit_ring_size: int
     dit_cfg_size: int
@@ -595,4 +608,11 @@ class DynamoTrtllmConfig(ConfigBase):
             raise ValueError(
                 "--publish-per-request-metrics requires --publish-metrics, which "
                 "exposes the Prometheus endpoint they are published on."
+            )
+        if not self.visual_gen_args:
+            self.visual_gen_args = None
+        elif self.modality != Modality.VIDEO_DIFFUSION:
+            raise ValueError(
+                "--visual-gen-args requires --modality video_diffusion: only the "
+                "video worker takes trtllm-serve's request path."
             )

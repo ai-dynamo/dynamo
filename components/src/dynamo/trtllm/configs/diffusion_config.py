@@ -104,6 +104,10 @@ class DiffusionConfig:
     dit_ring_size: int = 1
     dit_cfg_size: int = 1
 
+    # trtllm-serve's --visual_gen_args file. When set, VisualGen is configured
+    # from it and video requests take trtllm-serve's request path.
+    visual_gen_args: Optional[str] = None
+
     def __post_init__(self) -> None:
         # The image request model bounds `n` to 1..10 (OpenAI's documented
         # range). The default used when a request omits `n` obeys the same rule.
@@ -148,5 +152,6 @@ class DiffusionConfig:
             f"skip_warmup={self.skip_warmup}, "
             f"dit_cfg_size={self.dit_cfg_size}, "
             f"dit_ulysses_size={self.dit_ulysses_size}, "
-            f"dit_ring_size={self.dit_ring_size})"
+            f"dit_ring_size={self.dit_ring_size}, "
+            f"visual_gen_args={self.visual_gen_args})"
         )

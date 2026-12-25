@@ -28,6 +28,9 @@ from dynamo.common.utils.video_utils import encode_to_video_bytes
 from dynamo.trtllm.configs.diffusion_config import DiffusionConfig
 from dynamo.trtllm.engines.diffusion_engine import DiffusionEngine
 from dynamo.trtllm.request_handlers.base_generative_handler import BaseGenerativeHandler
+from dynamo.trtllm.request_handlers.diffusion.video_trtllm_path import (
+    TrtllmServeVideoPath,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +75,12 @@ class VideoGenerationHandler(BaseGenerativeHandler):
         # asyncio.Lock suspends waiting coroutines cooperatively so the event
         # loop stays free for health checks and signal handling.
         self._generate_lock = asyncio.Lock()
+        # With --visual-gen-args, requests take trtllm-serve's own request path.
+        self.trtllm_serve_path: Optional[TrtllmServeVideoPath] = None
+        if config.visual_gen_args:
+            self.trtllm_serve_path = TrtllmServeVideoPath(
+                engine.visual_gen, self.media_output_fs, self.media_output_http_url
+            )
 
     def _parse_size(self, size: Optional[str]) -> tuple[int, int]:
         """Parse 'WxH' string to (width, height) tuple.
@@ -183,6 +192,11 @@ class VideoGenerationHandler(BaseGenerativeHandler):
         Yields:
             Response dictionary with generated media data.
         """
+        if self.trtllm_serve_path is not None:
+            async for item in self.trtllm_serve_path.generate(request, context):
+                yield item
+            return
+
         start_time = time.time()
         request_id = str(uuid.uuid4())
 
@@ -341,3 +355,5 @@ class VideoGenerationHandler(BaseGenerativeHandler):
     def cleanup(self) -> None:
         """Cleanup handler resources."""
         logger.info("VideoGenerationHandler cleanup")
+        if self.trtllm_serve_path is not None:
+            self.trtllm_serve_path.cleanup()

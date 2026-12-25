@@ -800,6 +800,22 @@ curl -X POST http://localhost:8000/v1/videos/sync \
 
 For the full flag surface (quantization, TeaCache, torch.compile, attention backend, and request defaults), see the [TensorRT-LLM Configuration reference](../../../reference/backends/tensorrt-llm-configuration.mdx#diffusion-experimental).
 
+## Serve with `trtllm-serve`'s settings
+
+The worker builds VisualGen from its own diffusion flags and fills in requests with its own defaults, so it cannot run a `trtllm-serve` recipe as `trtllm-serve` runs it. Start the worker with `--visual-gen-args` and the recipe's `--visual_gen_args` YAML file. VisualGen is then configured from that file, and the worker handles each request with TensorRT-LLM's own code for `POST /v1/videos`, from the request fields, defaults, and checks to the encoder settings:
+
+```bash
+python -m dynamo.trtllm \
+  --modality video_diffusion \
+  --model <model path> \
+  --visual-gen-args <visual_gen_args YAML file> \
+  --media-output-fs-url file:///dev/shm/dynamo-media
+```
+
+The worker sends TensorRT-LLM the request's OpenAI fields and its other top-level fields as they are, with `output_format` as trtllm-serve's `format`. It does not map the `nvext` generation settings, so send trtllm-serve's own field names, such as `num_frames` or `seed`, at the top level. A field that trtllm-serve does not know fails the request.
+
+With the frontend's [video jobs](../../../reference/components/frontend-configuration.mdx#video-jobs) on, the worker names each job with an id of trtllm-serve's form (`video_<hex>`) and reports the job as `queued` when the engine accepts it. Set `DYN_VIDEO_JOBS_FILE_ROOT` to a directory that holds the worker's media store (`--media-output-fs-url`), on the same host, to hand each video to the frontend as a file instead of base64: the worker writes the video into the store, and the frontend takes the file over without a copy. TensorRT-LLM cannot stop a request that its engine has accepted. A cancelled job ends at once, and the engine finishes the video, which the worker drops.
+
 ## Limitations
 
 - Diffusion is experimental and not recommended for production use.
