@@ -23,6 +23,7 @@ Note on imports:
 """
 
 import logging
+import os
 import random
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -77,17 +78,58 @@ class DiffusionEngine:
         # Import TensorRT-LLM VisualGen lazily because it is an optional backend.
         from tensorrt_llm.visual_gen import VisualGen
 
-        # Build VisualGenArgs from DiffusionConfig
-        diffusion_args = self._build_diffusion_args()
+        if self.config.visual_gen_args:
+            diffusion_args = self._load_visual_gen_args(self.config.visual_gen_args)
+        else:
+            # Build VisualGenArgs from DiffusionConfig
+            diffusion_args = self._build_diffusion_args()
         logger.info(f"VisualGenArgs: {diffusion_args}")
 
         self._visual_gen = VisualGen(
             model=self.config.model_path,
             args=diffusion_args,
         )
+        if self.config.visual_gen_args:
+            self._log_visual_gen_args()
 
         self._initialized = True
         logger.info("DiffusionEngine initialization complete")
+
+    @staticmethod
+    def _load_visual_gen_args(path: str) -> "VisualGenArgs":
+        """Load VisualGenArgs from a trtllm-serve ``--visual_gen_args`` file.
+
+        trtllm-serve reads the same file with ``VisualGenArgs.from_yaml`` and
+        logs at info level. VisualGen's workers take the log level of the
+        process that starts them, so the worker sets TensorRT-LLM's logger to
+        info as well, unless TLLM_LOG_LEVEL is set.
+        """
+        from tensorrt_llm.visual_gen.args import VisualGenArgs
+
+        if "TLLM_LOG_LEVEL" not in os.environ:
+            from tensorrt_llm.logger import logger as trt_logger
+
+            trt_logger.set_level("info")
+        return VisualGenArgs.from_yaml(path)
+
+    def _log_visual_gen_args(self) -> None:
+        """Write the startup work record that trtllm-serve writes.
+
+        TensorRT-LLM releases without the VisualGen work log skip it.
+        """
+        try:
+            from tensorrt_llm import _visual_gen_work_log as work_log
+            from tensorrt_llm._torch.visual_gen.executor import (
+                visual_gen_args_log_record,
+            )
+            from tensorrt_llm.logger import logger as trt_logger
+        except ImportError:
+            return
+        trt_logger.info(
+            work_log.format_work_record(
+                work_log.ARGS_TAG, visual_gen_args_log_record(self.visual_gen.args)
+            )
+        )
 
     def _build_diffusion_args(self) -> "VisualGenArgs":
         """Build VisualGenArgs from DiffusionConfig.
@@ -244,6 +286,13 @@ class DiffusionEngine:
                     )
 
         return output
+
+    @property
+    def visual_gen(self) -> "VisualGen":
+        """The VisualGen instance; raises if initialize() has not run."""
+        if self._visual_gen is None:
+            raise RuntimeError("Engine not initialized. Call initialize() first.")
+        return self._visual_gen
 
     def cleanup(self) -> None:
         """Cleanup resources."""

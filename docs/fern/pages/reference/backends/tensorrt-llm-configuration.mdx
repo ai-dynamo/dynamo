@@ -400,6 +400,12 @@ _These flags configure the experimental diffusion pipeline (video and image gene
   Environment variable: `DYN_TRTLLM_SKIP_WARMUP`
 </ParamField>
 
+<ParamField path="--visual-gen-args" type="string" default="null">
+  `video_diffusion` only. Path to a YAML file of VisualGen settings, in the format of `trtllm-serve --visual_gen_args`. VisualGen is then configured from this file, and video requests take trtllm-serve's request fields, defaults, and checks. The other flags in this section and the request defaults below do not apply. See [Text-to-Video with TensorRT-LLM](../../use-cases/diffusion/workflows/text-to-video.md#tensorrt-llm).
+
+  Environment variable: `DYN_TRTLLM_VISUAL_GEN_ARGS`
+</ParamField>
+
 ## Diffusion request defaults (experimental)
 
 _These flags set the default values applied to video and image generation requests that do not specify the corresponding parameter. They are only relevant when `--modality` is `video_diffusion` or `image_diffusion`. See [TensorRT-LLM visual generation setup](../../use-cases/diffusion/overview.md#install-the-backend) for usage details._

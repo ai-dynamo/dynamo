@@ -294,6 +294,34 @@ def test_config_multiple_connectors_fails(monkeypatch):
         parse_args(["--connector", "none", "none"])
 
 
+def test_visual_gen_args_reaches_the_video_diffusion_config(monkeypatch):
+    from dynamo.trtllm.configs.diffusion_config import DiffusionConfig
+
+    monkeypatch.delenv("DYN_TRTLLM_VISUAL_GEN_ARGS", raising=False)
+    argv = ["--model", "fake-model", "--modality", "video_diffusion"]
+    assert parse_args(argv).visual_gen_args is None
+    config = parse_args([*argv, "--visual-gen-args", "/recipes/visual_gen.yaml"])
+    assert config.visual_gen_args == "/recipes/visual_gen.yaml"
+    assert DiffusionConfig.from_config(config).visual_gen_args == (
+        "/recipes/visual_gen.yaml"
+    )
+
+
+def test_visual_gen_args_requires_video_diffusion(monkeypatch):
+    monkeypatch.delenv("DYN_TRTLLM_VISUAL_GEN_ARGS", raising=False)
+    with pytest.raises(ValueError, match="--visual-gen-args requires --modality"):
+        parse_args(
+            [
+                "--model",
+                "fake-model",
+                "--modality",
+                "image_diffusion",
+                "--visual-gen-args",
+                "/recipes/visual_gen.yaml",
+            ]
+        )
+
+
 def test_enable_multimodal_maps_to_multimodal_modality():
     config = parse_args(["--model", "fake-model", "--enable-multimodal"])
 

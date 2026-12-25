@@ -1435,11 +1435,13 @@ rejects in that time fails the `POST`, and a video it finishes in that time come
 `completed` job. Streaming requests and `POST /v1/videos/sync` are unchanged.
 
 The frontend asks the worker to report the job (the `video_job` annotation). A worker that
-reports its jobs, such as the SGLang video workers, has the `POST` answered as soon as its
+reports its jobs, such as the SGLang video workers or the TensorRT-LLM video worker started
+with `--visual-gen-args`, has the `POST` answered as soon as its
 engine accepts the job, under the engine's own job id, so the id a client polls is the one in
-the engine's logs. Its reports keep the job's `status` (`queued`, then `in_progress`) and
-`progress` current until the job ends. A worker that does not report leaves the job under the
-request id, reading `queued` until it ends.
+the engine's logs. The SGLang workers' reports then keep the job's `status` (`queued`, then
+`in_progress`) and `progress` current until the job ends. The TensorRT-LLM worker reports the
+job only when its engine accepts it, so the job reads `queued` until it ends. A worker that
+does not report leaves the job under the request id, reading `queued` until it ends.
 
 | Method | Path | Description |
 |--------|------|-------------|
