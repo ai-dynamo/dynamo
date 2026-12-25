@@ -25,6 +25,10 @@
 //! worker with `route_to_encoder` forwards that descriptor to SGLang, which
 //! then receives the embeddings from the encoder itself.
 //!
+//! [`SglangVideoEngine`] serves SGLang's diffusion HTTP server (`sglang serve --model-type
+//! diffusion`), which has no gRPC API, as a video worker over its `/v1/videos` job API. It is
+//! the `sglang-video` engine type.
+//!
 //! [`generate_format`] is SGLang's native `/generate` format, Dynamo's default
 //! client-facing `/generate` format.
 //!
@@ -45,6 +49,7 @@ pub mod plugin;
 #[doc(hidden)]
 pub mod proto;
 mod protocol;
+mod video;
 
 /// The transport types of [`SglangEngineOptions`].
 pub use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
@@ -52,3 +57,4 @@ pub use engine::{
     BootstrapHostFallback, DEFAULT_NATIVE_HTTP_MAX_EVENT_BYTES, SglangEncoderOptions, SglangEngine,
     SglangEngineOptions,
 };
+pub use video::{SglangVideoEngine, SglangVideoOptions, VideoTiming};

@@ -61,7 +61,7 @@ pub use engine::{
     LogProbs, Metrics, MetricsBindings, MetricsCtx, MultimodalData, MultimodalItemRef,
     OnPublisherReady, OnSnapshotPublisherReady, OutputOptions, PrefillResult, PreprocessedRequest,
     PromptTokensDetails, RawEngine, SamplingOptions, StopConditions, StopReason, TopLogprob,
-    TopLogprobs, chunk, usage,
+    TopLogprobs, chunk, raw_annotation, usage,
 };
 pub use error::{BackendError, DynamoError, ErrorType};
 pub use metrics::{ComponentGauges, EngineMetrics, LifecycleGauges};

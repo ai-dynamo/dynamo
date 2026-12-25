@@ -72,6 +72,8 @@ SGLang's native gRPC server ends a stream with `DEADLINE_EXCEEDED` when it sends
 
 Request migration can retry a stream that closes early without an error. See the [shared operational limits](#operational-limits) for migration rules, observability, planning, cache offloading, and shutdown behavior.
 
+With `--video`, the sidecar fronts SGLang's diffusion server (`sglang serve --model-type diffusion`) as a video worker instead. That server has no gRPC API: `--grpc-endpoint` names its HTTP listener, the sidecar drives its `/v1/videos` job API, and it registers the model the server serves. Each request becomes one SGLang job. The sidecar sends SGLang the request's OpenAI fields and its other top-level fields, follows the job by reading its status (timed on Linux by inotify on the job's output file), and returns the video as a `file://` path when the frontend asks for `url` delivery, or as base64. Cancelling a request deletes its SGLang job. `DYN_SGLANG_VIDEO_*` variables time the status reads. A `--direct` frontend serves the same engine as `--direct-backend sglang-video`.
+
 ## TensorRT-LLM
 
 The standard generation path requires one completion per request (`n=1`). It accepts images, video, and audio when the engine reports support for them. The sidecar provides basic structured output. It supports fewer constraint controls than the in-process backend. The sidecar returns output logprobs (token log probabilities). It does not return prompt logprobs.

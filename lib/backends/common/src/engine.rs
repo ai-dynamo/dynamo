@@ -492,6 +492,26 @@ pub trait LLMEngine: Send + Sync + 'static {
     }
 }
 
+/// The key that marks a [`RawEngine`] output item as an annotation instead of a
+/// response object. Python workers mark theirs with the same key.
+pub(crate) const RAW_ANNOTATION_KEY: &str = "_dynamo_annotated";
+
+/// A [`RawEngine`] output item that carries an annotation instead of a response
+/// object: the event `name`, with `value` as JSON in its comment, as
+/// `Annotated::from_annotation` builds it. A frontend that folds a stream into
+/// one response skips annotations, so an engine emits one only when the request
+/// asks for it in `nvext.annotations`.
+pub fn raw_annotation<S: serde::Serialize>(
+    name: &str,
+    value: &S,
+) -> Result<serde_json::Value, serde_json::Error> {
+    Ok(serde_json::json!({
+        RAW_ANNOTATION_KEY: true,
+        "event": name,
+        "comment": [serde_json::to_string(value)?],
+    }))
+}
+
 /// Raw non-token engine trait — the sibling of [`LLMEngine`] used for tensor
 /// and media requests.
 ///
@@ -514,7 +534,9 @@ pub trait RawEngine: Send + Sync + 'static {
     ///
     /// Yield the response body as JSON: exactly one object for non-streaming
     /// modalities, or intermediate progress objects ending with a terminal
-    /// one for streaming modalities (e.g. video progress).
+    /// one for streaming modalities (e.g. video progress). An item built with
+    /// [`raw_annotation`] is forwarded as an annotation (an event, no data)
+    /// instead of a response object.
     ///
     /// As with [`LLMEngine::generate`], poll `ctx.is_stopped()` between
     /// yields and stop promptly on cancellation. A mid-stream `Err` is

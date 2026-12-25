@@ -63,7 +63,7 @@ mod tests {
             .engine_types()
             .map(str::to_owned)
             .collect();
-        assert_eq!(types, ["policy-scheduler", "sglang"]);
+        assert_eq!(types, ["policy-scheduler", "sglang", "sglang-video"]);
     }
 
     #[test]
@@ -71,7 +71,7 @@ mod tests {
         let registry = default_registry();
         assert_eq!(
             registry.engine_types().collect::<Vec<_>>(),
-            ["policy-scheduler", "sglang"]
+            ["policy-scheduler", "sglang", "sglang-video"]
         );
         assert_eq!(
             registry.hosts("policy-scheduler"),
@@ -79,6 +79,10 @@ mod tests {
         );
         assert_eq!(
             registry.hosts("sglang"),
+            Some(&[EngineHost::Direct, EngineHost::Sidecar][..])
+        );
+        assert_eq!(
+            registry.hosts("sglang-video"),
             Some(&[EngineHost::Direct, EngineHost::Sidecar][..])
         );
     }

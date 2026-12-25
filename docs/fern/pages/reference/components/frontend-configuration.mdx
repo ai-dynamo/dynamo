@@ -1181,9 +1181,9 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
 </ParamField>
 
 <ParamField path="--direct-backend" type="string" default="sglang">
-  Engine type behind `--engine-url`: `sglang` or the experimental `policy-scheduler` described
-  below, which Dynamo ships, or an engine type that a custom image adds through the engine
-  catalog. The default `sglang` connects to SGLang's Rust server (`SGLANG_RUST_SERVER=1`, v0.5.23
+  Engine type behind `--engine-url`: `sglang`, `sglang-video` (SGLang's diffusion server, for the
+  video API) or the experimental `policy-scheduler` described below, which Dynamo ships, or an
+  engine type that a custom image adds through the engine catalog. The default `sglang` connects to SGLang's Rust server (`SGLANG_RUST_SERVER=1`, v0.5.23
   or later) started with `--grpc-port` and `--incremental-streaming-output`. SGLang defaults to
   cumulative output, and the frontend does not serve an engine that reports it. Direct mode does
   not accept the other engines that have a sidecar (LPX, Triton, TensorRT-LLM, and vLLM). An

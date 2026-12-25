@@ -3461,6 +3461,7 @@ dependencies = [
  "dynamo-protocols 12.0.0",
  "dynamo-runtime",
  "futures",
+ "libc",
  "rand 0.9.4",
  "reqwest 0.12.28",
  "serde",

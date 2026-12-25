@@ -1178,7 +1178,7 @@ mod direct_engine_tests {
         };
         assert_eq!(
             error,
-            r#"--direct-backend: unknown engine type "toy"; available: policy-scheduler, sglang"#
+            r#"--direct-backend: unknown engine type "toy"; available: policy-scheduler, sglang, sglang-video"#
         );
     }
 
@@ -1203,7 +1203,7 @@ mod direct_engine_tests {
         let linked = linked_engine_plugins(catalog_with("toy")).unwrap();
         assert_eq!(
             linked.engine_types().collect::<Vec<_>>(),
-            ["policy-scheduler", "sglang", "toy"]
+            ["policy-scheduler", "sglang", "sglang-video", "toy"]
         );
 
         for shipped in ["sglang", "policy-scheduler"] {

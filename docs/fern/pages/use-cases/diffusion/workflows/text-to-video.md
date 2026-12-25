@@ -747,6 +747,15 @@ python -m dynamo.sglang.video_inproc -- serve --model-type diffusion <sglang ser
 
 With the frontend's [video jobs](../../../reference/components/frontend-configuration.mdx#video-jobs) on, the worker names each job with SGLang's job id and reports its progress. Set `DYN_VIDEO_JOBS_FILE_ROOT` to a directory that holds SGLang's output directory, on the same host, to hand each video to the frontend as a file instead of base64. The worker sends SGLang the request's OpenAI fields and its other top-level fields as they are. It does not map the `nvext` generation settings, so send SGLang's own field names, such as `num_frames` or `num_inference_steps`, at the top level.
 
+## Serve an unmodified `sglang serve`
+
+Dynamo can also serve video from SGLang's own diffusion server, started with its usual command. That server has no gRPC API, so these workers use its video API:
+
+- **Video sidecar.** `python -m dynamo.sglang.sidecar --video --grpc-endpoint http://127.0.0.1:30000` runs on CPU beside the server, registers the model the server serves, and drives the server's `/v1/videos` API. A frontend started with `--direct --direct-backend sglang-video --engine-url http://127.0.0.1:30000` runs the same engine itself, without a sidecar.
+- **Attached sidecar.** `python -m dynamo.sglang.video_attach --sglang-url http://127.0.0.1:30000 -- serve <the server's arguments>` runs SGLang's own video request handler in the sidecar, as the in-process worker does, and hands each job to the server's scheduler over the scheduler's socket, skipping the server's HTTP layer. Give `sglang serve` and the sidecar the same `--scheduler-port`; they must run on one host from the same SGLang build. In this mode jobs report no progress, and cancelling a request does not stop a job that is already running.
+
+Video jobs, `DYN_VIDEO_JOBS_FILE_ROOT` and the request fields work as for the in-process worker.
+
 ## See Also
 
 - [Image-to-Video with SGLang](image-to-video.md#sglang)

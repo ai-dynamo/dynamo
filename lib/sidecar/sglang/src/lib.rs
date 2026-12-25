@@ -12,6 +12,10 @@
 //! With `--disaggregation-mode encode` the sidecar instead fronts SGLang's
 //! native HTTP encoder (`--encoder-only`) as a Dynamo encode worker, and
 //! `--grpc-endpoint` names the encoder's HTTP listener.
+//!
+//! With `--video` it fronts SGLang's diffusion HTTP server as a video worker
+//! ([`dynamo_sglang::SglangVideoEngine`], the `sglang-video` plugin), and
+//! `--grpc-endpoint` names that server's HTTP listener.
 
 use clap::{CommandFactory, FromArgMatches};
 use dynamo_sglang::plugin::{self, SglangParameters};
@@ -44,7 +48,16 @@ fn parse_args(argv: Vec<String>, injected_endpoint: Option<String>) -> clap::err
 pub fn run(argv: Vec<String>) -> anyhow::Result<()> {
     let args = parse_args(argv, std::env::var(SGLANG_GRPC_ENDPOINT_ENV).ok())
         .map_err(SidecarStartupError::from)?;
+    let video = args.video;
     let options = args.engine_options();
+    if video {
+        dynamo_sglang::VideoTiming::from_env().map_err(SidecarStartupError::from)?;
+        return dynamo_sidecar_common::run_engine(dynamo_sidecar_common::engine_bootstrap(
+            plugin::video_engine_factory(),
+            options.endpoint.as_str(),
+            options.worker,
+        ));
+    }
     options.validate().map_err(SidecarStartupError::from)?;
     let factory = plugin::engine_factory(SglangParameters::from_options(&options));
     dynamo_sidecar_common::run_engine(dynamo_sidecar_common::engine_bootstrap(

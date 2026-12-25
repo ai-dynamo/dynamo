@@ -45,6 +45,10 @@ url = { workspace = true }
 sglang-api-types = { workspace = true }
 tonic-v14 = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# inotify, for the video engine's output watch.
+libc = { workspace = true }
+
 [dev-dependencies]
 prost-v14 = { workspace = true }
 dynamo-backend-common = { workspace = true, features = ["testing"] }

@@ -523,7 +523,9 @@ impl EngineKind {
         }
     }
 
-    fn tensor_model_config(&self) -> Option<dynamo_model_card::tensor_model::TensorModelConfig> {
+    pub(crate) fn tensor_model_config(
+        &self,
+    ) -> Option<dynamo_model_card::tensor_model::TensorModelConfig> {
         match self {
             EngineKind::Llm(_) | EngineKind::Frames(_) => None,
             EngineKind::Raw(engine) => engine.tensor_model_config(),
@@ -599,7 +601,7 @@ impl EngineKind {
     /// Raw media engines (image/video/audio) register name-only — the engine
     /// loads the model itself and the model has no LLM artifacts (tokenizer /
     /// chat template / config.json) for Dynamo to fetch.
-    fn is_raw(&self) -> bool {
+    pub(crate) fn is_raw(&self) -> bool {
         matches!(self, EngineKind::Raw(_))
     }
 }

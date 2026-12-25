@@ -717,8 +717,8 @@ impl AsyncEngine<SingleIn<serde_json::Value>, ManyOut<Annotated<serde_json::Valu
             let mut chunk_count: usize = 0;
             while let Some(item) = inner.next().await {
                 chunk_count += 1;
-                match item {
-                    Ok(value) => yield Annotated::from_data(value),
+                match item.and_then(raw_item) {
+                    Ok(item) => yield item,
                     Err(dynamo_err) => {
                         tracing::debug!(
                             request_id = stream_ctx.id(),
@@ -742,6 +742,30 @@ impl AsyncEngine<SingleIn<serde_json::Value>, ManyOut<Annotated<serde_json::Valu
             );
         };
         Ok(ResponseStream::new(Box::pin(mapped), ctx))
+    }
+}
+
+/// The wire item for one value a raw engine yields. An object marked by
+/// [`raw_annotation`](crate::engine::raw_annotation) is an `Annotated`
+/// envelope, as a Python worker's marked dict is; any other value is a
+/// response object.
+fn raw_item(value: serde_json::Value) -> Result<Annotated<serde_json::Value>, DynamoError> {
+    match value {
+        serde_json::Value::Object(mut fields)
+            if fields
+                .get(crate::engine::RAW_ANNOTATION_KEY)
+                .and_then(serde_json::Value::as_bool)
+                == Some(true) =>
+        {
+            fields.remove(crate::engine::RAW_ANNOTATION_KEY);
+            serde_json::from_value(serde_json::Value::Object(fields)).map_err(|e| {
+                crate::error::backend_error(
+                    BackendError::Unknown,
+                    format!("raw engine yielded a malformed annotation: {e}"),
+                )
+            })
+        }
+        value => Ok(Annotated::from_data(value)),
     }
 }
 
@@ -2289,6 +2313,48 @@ mod tests {
             0,
             "clean completion must not call engine.abort"
         );
+    }
+
+    #[tokio::test]
+    async fn raw_adapter_forwards_marked_items_as_annotations() {
+        let report = serde_json::json!({"id": "v1", "status": "queued", "progress": 0});
+        let engine = RawMockEngine::new(vec![
+            crate::engine::raw_annotation("video_job", &report).unwrap(),
+            serde_json::json!({"id": "v1", "status": "completed"}),
+        ]);
+        let adapter = RawEngineAdapter::new(engine);
+
+        let input = Context::new(serde_json::json!({"prompt": "a cat"}));
+        let collected: Vec<_> = adapter.generate(input).await.unwrap().collect().await;
+
+        assert_eq!(collected.len(), 2);
+        let annotation = &collected[0];
+        assert!(annotation.data.is_none() && annotation.error.is_none());
+        assert_eq!(annotation.event.as_deref(), Some("video_job"));
+        let comment = annotation.comment.as_deref().unwrap();
+        assert_eq!(comment.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&comment[0]).unwrap(),
+            report
+        );
+        assert_eq!(collected[1].data.as_ref().unwrap()["status"], "completed");
+    }
+
+    #[tokio::test]
+    async fn raw_adapter_ends_the_stream_on_a_malformed_annotation() {
+        let engine = RawMockEngine::new(vec![
+            serde_json::json!({"_dynamo_annotated": true, "comment": "not a list"}),
+            serde_json::json!({"status": "completed"}),
+        ]);
+        let adapter = RawEngineAdapter::new(engine);
+
+        let input = Context::new(serde_json::json!({"prompt": "a cat"}));
+        let collected: Vec<_> = adapter.generate(input).await.unwrap().collect().await;
+
+        assert_eq!(collected.len(), 1, "nothing follows the error item");
+        let err = collected[0].error.as_ref().expect("typed error item");
+        assert_eq!(err.error_type(), ErrorType::Backend(BackendError::Unknown));
+        assert!(err.to_string().contains("malformed annotation"));
     }
 
     #[tokio::test]
