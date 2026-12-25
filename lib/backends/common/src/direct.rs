@@ -17,7 +17,9 @@
 //! through the token pipeline, and an experimental
 //! [`FrameEngine`](crate::experimental::frames::FrameEngine) through
 //! one bidirectional stream of opaque frames per session. A [`RawEngine`](crate::RawEngine)
-//! is not served in direct mode yet.
+//! is served for the video API only: its requests reach the engine as JSON through the
+//! same [`RawEngineAdapter`] a sidecar's worker serves it with. The other media APIs have
+//! no direct dispatch yet, so an engine that declares one is rejected.
 //!
 //! An engine that stops serving ([`EngineKind`]'s `engine_lost`) leaves
 //! discovery and is probed again until it serves, then registered again. An
@@ -29,6 +31,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use dynamo_frontend_protocols::openai::videos::{NvCreateVideoRequest, NvVideosResponse};
 use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 use dynamo_model_card::local_model::model_card_instance;
@@ -52,7 +55,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::Instrument;
 
-use crate::adapter::EngineAdapter;
+use crate::adapter::{EngineAdapter, RawEngineAdapter};
 use crate::disagg::DisaggregationMode;
 use crate::engine::{EngineConfig, KvEventSource};
 use crate::error::{BackendError, DynamoError, ErrorType};
@@ -135,6 +138,8 @@ impl DirectEngineOptions {
 #[derive(Default)]
 pub struct DirectDispatch {
     adapters: parking_lot::RwLock<HashMap<u64, Arc<EngineAdapter>>>,
+    /// Raw media engines, which take the video API's requests as JSON.
+    raws: parking_lot::RwLock<HashMap<u64, Arc<RawEngineAdapter>>>,
     /// Frame engines, which serve their sessions without an adapter.
     frames: parking_lot::RwLock<HashMap<u64, Arc<dyn FrameEngine>>>,
     /// One supervisor per engine. Nothing waits for them on shutdown: an
@@ -226,6 +231,101 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>> for Dire
         _address: String,
         _input: ManyIn<PreprocessedRequest>,
     ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+        Err(error(
+            ErrorType::Backend(BackendError::InvalidArgument),
+            "engines dialed directly take unary requests only",
+        )
+        .into())
+    }
+}
+
+#[async_trait]
+impl StreamingDispatch<NvCreateVideoRequest, Annotated<NvVideosResponse>> for DirectDispatch {
+    async fn generate(
+        &self,
+        request: SingleIn<AddressedRequest<NvCreateVideoRequest>>,
+    ) -> Result<ManyOut<Annotated<NvVideosResponse>>, Error> {
+        let (addressed, context) = request.transfer(());
+        let establish_timeout = addressed.establish_timeout();
+        let (request, _, instance) = addressed.into_parts();
+        let instance_id = instance
+            .ok_or_else(|| {
+                error(
+                    ErrorType::CannotConnect,
+                    "direct dispatch needs the routed instance",
+                )
+            })?
+            .id();
+        let adapter = self.raws.read().get(&instance_id).cloned().ok_or_else(|| {
+            error(
+                ErrorType::CannotConnect,
+                format!("engine {instance_id} is not serving"),
+            )
+        })?;
+        // The request plane would serialize the request to send it; the
+        // engine reads it as JSON either way.
+        let request = serde_json::to_value(request).map_err(|encode_error| {
+            error(
+                ErrorType::Backend(BackendError::InvalidArgument),
+                format!("video request: {encode_error}"),
+            )
+        })?;
+        // As for an `LLMEngine` above: a bounded setup, a client that went
+        // away ends the stream, and any other setup failure reports the
+        // engine down.
+        let engine_context = context.context();
+        let setup = adapter.generate(Context::rejoin(request, context));
+        let stream = match establish_timeout {
+            Some(timeout) => tokio::time::timeout(timeout, setup).await.map_err(|_| {
+                tracing::warn!(
+                    request_id = engine_context.id(),
+                    instance_id,
+                    timeout_secs = timeout.as_secs_f64(),
+                    "engine did not establish its response stream before the timeout"
+                );
+                error(
+                    ErrorType::ResponseTimeout,
+                    format!(
+                        "engine {instance_id} did not establish its response stream within {timeout:?}"
+                    ),
+                )
+            })?,
+            None => setup.await,
+        };
+        let stream = match stream {
+            Ok(stream) => stream,
+            Err(_) if engine_context.is_stopped() || engine_context.is_killed() => {
+                return Ok(ResponseStream::new(
+                    Box::pin(futures::stream::empty()),
+                    engine_context,
+                ));
+            }
+            Err(setup_error) => {
+                let engine_error: &(dyn std::error::Error + 'static) = setup_error.as_ref();
+                return Err(pre_stream_failure_error(StreamPrologueError::new(
+                    setup_error.to_string(),
+                    DynamoError::from(engine_error),
+                ))
+                .into());
+            }
+        };
+        // The engine's objects become the frontend's response type, as the
+        // request plane decodes them; one that does not fit is an error item.
+        let responses = futures::StreamExt::map(stream, |item: Annotated<serde_json::Value>| {
+            item.map_data(|value| {
+                serde_json::from_value::<NvVideosResponse>(value)
+                    .map_err(|decode_error| format!("video response: {decode_error}"))
+            })
+        });
+        Ok(ResponseStream::new(Box::pin(responses), engine_context))
+    }
+
+    async fn generate_bidirectional(
+        &self,
+        _instance: Instance,
+        _address: String,
+        _input: ManyIn<NvCreateVideoRequest>,
+    ) -> Result<ManyOut<Annotated<NvVideosResponse>>, Error> {
         Err(error(
             ErrorType::Backend(BackendError::InvalidArgument),
             "engines dialed directly take unary requests only",
@@ -357,6 +457,11 @@ async fn serve_engines(
         dispatch.clone(),
     )
     .and_then(|()| drt.register_direct_dispatch::<Frame, FrameResponse>(dispatch.clone()))
+    .and_then(|()| {
+        drt.register_direct_dispatch::<NvCreateVideoRequest, Annotated<NvVideosResponse>>(
+            dispatch.clone(),
+        )
+    })
     .map_err(|register_error| {
         error(
             ErrorType::Backend(BackendError::InvalidArgument),
@@ -456,8 +561,12 @@ impl DirectEngineHost {
                     .write()
                     .insert(self.instance_id, engine.clone());
             }
-            // `validate_direct_engine` rejected it before `start`.
-            EngineKind::Raw(_) => {}
+            EngineKind::Raw(raw) => {
+                self.dispatch.raws.write().insert(
+                    self.instance_id,
+                    Arc::new(RawEngineAdapter::new(raw.clone())),
+                );
+            }
         }
         let mut hosted = HostedEngine {
             engine,
@@ -495,15 +604,18 @@ impl DirectEngineHost {
             }
         }
         // Only the map `start` put this engine in: every LLM request reads
-        // `adapters`, and every session open reads `frames`.
+        // `adapters`, every video request `raws`, and every session open
+        // reads `frames`.
         match &hosted.engine {
             EngineKind::Llm(_) => {
                 self.dispatch.adapters.write().remove(&self.instance_id);
             }
+            EngineKind::Raw(_) => {
+                self.dispatch.raws.write().remove(&self.instance_id);
+            }
             EngineKind::Frames(_) => {
                 self.dispatch.frames.write().remove(&self.instance_id);
             }
-            EngineKind::Raw(_) => {}
         }
         hosted.engine_cleanup.cancel();
         self.cleanup(&hosted.engine).await;
@@ -644,7 +756,15 @@ impl DirectEngineHost {
                         &self.spec.url,
                     )?;
                 }
-                let local_model = build_local_model(&config, &engine_config, false, None).await?;
+                // As `Worker` registers it: a raw media engine loads its model
+                // itself, so its card carries the name only.
+                let local_model = build_local_model(
+                    &config,
+                    &engine_config,
+                    engine.is_raw(),
+                    engine.tensor_model_config(),
+                )
+                .await?;
                 let mut card = local_model.into_card();
                 card.model_type = model_type;
                 card.model_input = config.model_input;
@@ -696,8 +816,10 @@ enum ProbeError {
 
 /// Check an engine this frontend built before starting it. As the sidecar
 /// `Worker` checks, an `LLMEngine` needs token input, since only the token
-/// pipeline's requests have a direct dispatch to reach it. A frame engine
-/// serves its sessions as one aggregated worker.
+/// pipeline's requests have a direct dispatch to reach it. A raw media engine
+/// takes text and serves the video API only, aggregated, since only video
+/// requests have a direct dispatch to reach it. A frame engine serves its
+/// sessions as one aggregated worker.
 fn validate_direct_engine(engine: &EngineKind, config: &WorkerConfig) -> Result<(), DynamoError> {
     match engine {
         EngineKind::Llm(_) => validate_llm_model_input(config.model_input),
@@ -711,10 +833,31 @@ fn validate_direct_engine(engine: &EngineKind, config: &WorkerConfig) -> Result<
             ))
         }
         EngineKind::Frames(_) => Ok(()),
-        EngineKind::Raw(_) => Err(error(
-            ErrorType::Backend(BackendError::InvalidArgument),
-            "a RawEngine is not served in direct mode",
-        )),
+        EngineKind::Raw(_) => {
+            let rejected = |message: String| {
+                Err(error(
+                    ErrorType::Backend(BackendError::InvalidArgument),
+                    message,
+                ))
+            };
+            if config.disaggregation_mode != DisaggregationMode::Aggregated {
+                return rejected(format!(
+                    "a RawEngine serves aggregated only; got {:?}",
+                    config.disaggregation_mode
+                ));
+            }
+            if config.model_input == ModelInput::Tokens {
+                return rejected("a RawEngine takes text or tensors, not tokens".to_string());
+            }
+            let model_type = resolve_model_type(config)?;
+            if model_type != ModelType::Videos {
+                return rejected(format!(
+                    "a RawEngine is served in direct mode for videos only; it declares {:?}",
+                    model_type.as_vec()
+                ));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1303,6 +1446,138 @@ mod tests {
             request_plane_codec: None,
         };
         (dispatch, AddressedRequest::for_instance(request, instance))
+    }
+
+    /// A video engine that answers each request with the objects the test gives it,
+    /// after recording the request it got.
+    struct FakeVideoEngine {
+        replies: Vec<serde_json::Value>,
+        requests: parking_lot::Mutex<Vec<serde_json::Value>>,
+    }
+
+    #[async_trait]
+    impl crate::RawEngine for FakeVideoEngine {
+        async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
+            Ok(EngineConfig {
+                model: "fake-video".to_string(),
+                ..EngineConfig::default()
+            })
+        }
+
+        async fn generate(
+            &self,
+            request: serde_json::Value,
+            _ctx: GenerateContext,
+        ) -> Result<BoxStream<'static, Result<serde_json::Value, DynamoError>>, DynamoError>
+        {
+            self.requests.lock().push(request);
+            Ok(futures::stream::iter(self.replies.clone().into_iter().map(Ok)).boxed())
+        }
+
+        async fn cleanup(&self) -> Result<(), DynamoError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_video_request_reaches_its_engine_as_json_and_its_replies_return_typed() {
+        let engine = Arc::new(FakeVideoEngine {
+            replies: vec![
+                serde_json::json!({
+                    "id": "job-1", "object": "video", "model": "fake-video",
+                    "status": "queued", "progress": 0, "created": 7, "data": [],
+                }),
+                serde_json::json!({
+                    "id": "job-1", "object": "video", "model": "fake-video",
+                    "status": "completed", "progress": 100, "created": 7,
+                    "data": [{"output_format": "mp4", "url": "file:///clips/job-1.mp4"}],
+                    "inference_time_s": 1.5,
+                }),
+                // Not a video object: the client gets an error item, not a dropped stream.
+                serde_json::json!({"id": "job-1"}),
+            ],
+            requests: parking_lot::Mutex::default(),
+        });
+        let dispatch = DirectDispatch::default();
+        dispatch.raws.write().insert(
+            instance_id_for_url(A),
+            Arc::new(RawEngineAdapter::new(engine.clone())),
+        );
+        let request: NvCreateVideoRequest = serde_json::from_value(serde_json::json!({
+            "prompt": "a red fox", "model": "fake-video", "seconds": 4, "size": "832x480",
+        }))
+        .unwrap();
+        let instance = Instance {
+            namespace: "direct-dispatch".to_string(),
+            component: "backend".to_string(),
+            endpoint: "generate".to_string(),
+            instance_id: instance_id_for_url(A),
+            transport: TransportType::Direct(A.to_string()),
+            device_type: None,
+            request_plane_codec: None,
+        };
+        let stream =
+            StreamingDispatch::<NvCreateVideoRequest, Annotated<NvVideosResponse>>::generate(
+                &dispatch,
+                Context::new(AddressedRequest::for_instance(request, instance)),
+            )
+            .await
+            .unwrap();
+        let items: Vec<_> = stream.collect().await;
+
+        let sent = engine.requests.lock().clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["prompt"], "a red fox");
+        assert_eq!(sent[0]["seconds"], 4);
+        assert_eq!(sent[0]["size"], "832x480");
+        assert_eq!(items.len(), 3);
+        let accepted = items[0].data.as_ref().unwrap();
+        assert_eq!(
+            (accepted.id.as_str(), accepted.status.as_str()),
+            ("job-1", "queued")
+        );
+        let done = items[1].data.as_ref().unwrap();
+        assert_eq!(done.status, "completed");
+        assert_eq!(done.progress, 100);
+        assert_eq!(done.data[0].url.as_deref(), Some("file:///clips/job-1.mp4"));
+        assert_eq!(done.inference_time_s, Some(1.5));
+        assert!(
+            items[2].data.is_none() && items[2].is_error(),
+            "{:?}",
+            items[2]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_video_request_for_an_engine_that_is_not_serving_cannot_connect() {
+        let dispatch = DirectDispatch::default();
+        let request: NvCreateVideoRequest =
+            serde_json::from_value(serde_json::json!({"prompt": "p", "model": "m"})).unwrap();
+        let instance = Instance {
+            namespace: "direct-dispatch".to_string(),
+            component: "backend".to_string(),
+            endpoint: "generate".to_string(),
+            instance_id: instance_id_for_url(A),
+            transport: TransportType::Direct(A.to_string()),
+            device_type: None,
+            request_plane_codec: None,
+        };
+        let Err(refused) =
+            StreamingDispatch::<NvCreateVideoRequest, Annotated<NvVideosResponse>>::generate(
+                &dispatch,
+                Context::new(AddressedRequest::for_instance(request, instance)),
+            )
+            .await
+        else {
+            panic!("no engine serves this instance");
+        };
+        assert_eq!(
+            refused
+                .downcast_ref::<DynamoError>()
+                .map(DynamoError::error_type),
+            Some(ErrorType::CannotConnect),
+            "{refused}"
+        );
     }
 
     #[tokio::test]
@@ -1953,7 +2228,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_mode_serves_llm_and_aggregated_action_engines_only() {
+    fn direct_mode_serves_llm_and_aggregated_action_and_video_engines_only() {
         struct NoRaw;
 
         #[async_trait]
@@ -1986,9 +2261,36 @@ mod tests {
             disaggregation_mode: DisaggregationMode::Prefill,
             ..WorkerConfig::default()
         };
+        let raw = || EngineKind::Raw(Arc::new(NoRaw));
+        let video = WorkerConfig {
+            model_input: ModelInput::Text,
+            endpoint_types: "videos".to_string(),
+            ..WorkerConfig::default()
+        };
+        validate_direct_engine(&raw(), &video).unwrap();
+        let images = WorkerConfig {
+            endpoint_types: "images".to_string(),
+            ..video.clone()
+        };
+        let videos_and_images = WorkerConfig {
+            endpoint_types: "videos,images".to_string(),
+            ..video.clone()
+        };
+        let video_prefill = WorkerConfig {
+            disaggregation_mode: DisaggregationMode::Prefill,
+            ..video.clone()
+        };
+        let video_tokens = WorkerConfig {
+            model_input: ModelInput::Tokens,
+            ..video.clone()
+        };
         for (engine, config) in [
             (action, &prefill),
-            (EngineKind::Raw(Arc::new(NoRaw)), &config),
+            (raw(), &config),
+            (raw(), &images),
+            (raw(), &videos_and_images),
+            (raw(), &video_prefill),
+            (raw(), &video_tokens),
         ] {
             let rejected = validate_direct_engine(&engine, config).unwrap_err();
             assert!(is_configuration_error(&rejected), "{rejected}");
