@@ -799,7 +799,6 @@ class DiffusionFormatter:
             OSError: If an image cannot be encoded or uploaded.
         """
         image_format = _normalize_image_output_options(output_format, response_format)
-        # A layered model returns one list of images per sample.
         images = [
             image
             for item in images
