@@ -52,9 +52,12 @@ mode.
   flags and uses the file's engine settings, with these exceptions:
 
   - `--kv-bytes-per-token` replaces `engine.kv_transfer_bytes_per_token`. If you omit the flag and
-    pass `--model-path`, the value computed from the model replaces it instead.
+    pass `--model-path`, the value computed from the model's `config.json` and `--kv-cache-dtype`
+    replaces it instead. When that `config.json` cannot be read, the file's value stays.
   - `--bootstrap-ports`, `--zmq-kv-events-ports`, and `--zmq-replay-ports` replace the per-worker
     ports under `dynamo`.
+  - `--ais-perf-model` (or `DYN_AIS_PERF_MODEL`) sets `engine.timing_model`; the file must leave it
+    out. See [AIS performance model](#ais-performance-model).
 
   See [Canonical Python Engine Configuration](dynosim-replay-cli-reference.mdx#canonical-python-engine-configuration).
 </ParamField>
