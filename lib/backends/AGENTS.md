@@ -11,7 +11,7 @@ Each engine crate here holds what Dynamo knows about one engine: the engine that
 |------|-------|----------|
 | `common/` | `dynamo-backend-common` | The `LLMEngine` contract, `Worker`, and the worker-side services (admission gate, first token, KV publisher). Its own rules are in [`common/AGENTS.md`](common/AGENTS.md); the rules below apply to the engine crates only. |
 | `plugins/` | `dynamo-engine-plugins`, `dynamo-engine-catalog` | The engine types Dynamo ships, and the catalog slot a custom image replaces. Read [`plugins/AGENTS.md`](plugins/AGENTS.md) to add an engine as a plugin. |
-| `sglang/` | `dynamo-sglang` | `SglangEngine` for SGLang's native gRPC server, its engine plugin (`plugin`), which a direct-mode frontend and the SGLang sidecar build it through, and SGLang's `/generate` format |
+| `sglang/` | `dynamo-sglang` | `SglangEngine` for SGLang's native gRPC server, `SglangVideoEngine` for SGLang's diffusion HTTP server (`/v1/videos`), their engine plugins (`plugin`), which a direct-mode frontend and the SGLang sidecar build them through, and SGLang's `/generate` format |
 | `vllm/` | `dynamo-vllm` | `VllmEngine` for vLLM's native gRPC server, its engine plugin (`plugin`), which the vLLM sidecar builds it through, and vLLM's `/generate` format |
 | `trtllm/` | `dynamo-trtllm` | `TrtllmEngine` for TensorRT-LLM's OpenEngine gRPC server, `TrtllmNode` for a multi-node engine's leader and followers, and its engine plugin (`plugin`), which the TensorRT-LLM sidecar builds a node through |
 | `lpx/` | `dynamo-lpx` | `LpxEngine` for the LPX engines' OpenEngine gRPC servers, and its engine plugin (`plugin`), which the LPX sidecar builds it through |

@@ -4144,6 +4144,7 @@ dependencies = [
  "dynamo-runtime",
  "dynamo-sglang-mocker",
  "futures",
+ "libc",
  "proptest",
  "prost 0.14.6",
  "rand 0.9.4",

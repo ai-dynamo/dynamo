@@ -60,6 +60,12 @@ pub struct Args {
         default_value_t = DEFAULT_NATIVE_HTTP_MAX_EVENT_BYTES
     )]
     pub native_http_max_event_bytes: NonZeroUsize,
+
+    /// Serve SGLang's diffusion HTTP server (`sglang serve --model-type diffusion`) as a video
+    /// worker: `--grpc-endpoint` names its HTTP listener, the sidecar speaks no gRPC, and it
+    /// registers the model SGLang serves. The `DYN_SGLANG_VIDEO_*` variables time its reads.
+    #[arg(long, env = "DYN_SGLANG_VIDEO", default_value_t = false)]
+    pub video: bool,
 }
 
 impl Args {

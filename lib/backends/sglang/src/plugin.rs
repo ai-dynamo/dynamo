@@ -18,9 +18,15 @@ use crate::GrpcEndpoint;
 use crate::engine::{
     BootstrapHostFallback, SglangEncoderOptions, SglangEngine, SglangEngineOptions,
 };
+use crate::video::{SglangVideoEngine, SglangVideoOptions};
+use dynamo_backend_common::transport::HttpEndpoint;
 
 /// The engine type SGLang registers as.
 pub const ENGINE_TYPE: &str = "sglang";
+
+/// The engine type of SGLang's diffusion HTTP server, served as video. It takes no parameters:
+/// its read timing comes from the environment ([`crate::VideoTiming::from_env`]).
+pub const VIDEO_ENGINE_TYPE: &str = "sglang-video";
 
 /// The SGLang settings a host passes beyond the engine's address and its worker configuration.
 /// A field left unset keeps [`SglangEngineOptions::new`]'s default. The sidecar sets every field
@@ -93,7 +99,7 @@ impl SglangParameters {
     }
 }
 
-/// Register the `sglang` engine type for both hosts.
+/// Register the `sglang` and `sglang-video` engine types for both hosts.
 pub fn register(registry: &mut EnginePluginRegistry) -> Result<(), EnginePluginRegistryError> {
     registry.register(
         ENGINE_TYPE,
@@ -103,7 +109,32 @@ pub fn register(registry: &mut EnginePluginRegistry) -> Result<(), EnginePluginR
             parameters.validate()?;
             Ok(engine_factory(parameters))
         }),
+    )?;
+    registry.register(
+        VIDEO_ENGINE_TYPE,
+        &[EngineHost::Direct, EngineHost::Sidecar],
+        Arc::new(|parameters: &EngineParameters| {
+            parameters.expect_none()?;
+            // What the factory would refuse on every probe fails startup instead.
+            crate::VideoTiming::from_env()?;
+            Ok(video_engine_factory())
+        }),
     )
+}
+
+/// Build each target with [`SglangVideoEngine::connect`]: wait until SGLang's diffusion server
+/// serves, and register what it reports it serves, as a video model.
+pub fn video_engine_factory() -> EngineFactory {
+    Arc::new(|target: EngineTarget| {
+        async move {
+            let endpoint = HttpEndpoint::parse(&target.url, "--engine-url")?;
+            let mut options = SglangVideoOptions::from_env(endpoint)?;
+            options.worker = target.worker;
+            let (engine, config) = SglangVideoEngine::connect(options).await?;
+            Ok(EngineBuild::one(EngineKind::Raw(Arc::new(engine)), config))
+        }
+        .boxed()
+    })
 }
 
 /// Build each target with [`SglangEngine::connect`], from what the engine reports: its role,

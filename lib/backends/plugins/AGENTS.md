@@ -10,7 +10,7 @@ An engine plugin connects Dynamo to an inference engine that runs in its own pro
 | Path | Crate | Contents |
 |------|-------|----------|
 | `../common/src/plugins.rs` | `dynamo-backend-common` | The plugin API: `EnginePluginRegistry`, `EngineProvider`, `EngineFactory`, `EngineTarget`, `EngineHost`, `EngineParameters`. `plugins::host` holds what only a host names. |
-| `builtin/` | `dynamo-engine-plugins` | `register` and `default_registry`: lists the engine types Dynamo ships for a host that resolves them by name, which are `sglang` and the experimental `policy-scheduler` today. Also holds the process-wide registry: `install_engine_plugin_registry`, and `engine_plugin_registry`, which falls back to `default_registry`, as `dynamo-router-host` does for router plugins. Each engine owns its `register` in its own crate (`dynamo_sglang::plugin`, `dynamo_robot_policy::plugin`, `dynamo_vllm::plugin`, `dynamo_lpx::plugin`, `dynamo_trtllm::plugin`, `dynamo_triton::plugin`). |
+| `builtin/` | `dynamo-engine-plugins` | `register` and `default_registry`: lists the engine types Dynamo ships for a host that resolves them by name, which are `sglang`, `sglang-video` and the experimental `policy-scheduler` today. Also holds the process-wide registry: `install_engine_plugin_registry`, and `engine_plugin_registry`, which falls back to `default_registry`, as `dynamo-router-host` does for router plugins. Each engine owns its `register` in its own crate (`dynamo_sglang::plugin`, `dynamo_robot_policy::plugin`, `dynamo_vllm::plugin`, `dynamo_lpx::plugin`, `dynamo_trtllm::plugin`, `dynamo_triton::plugin`). |
 | `catalog/` | `dynamo-engine-catalog` | The catalog slot. Its `register` is empty; a custom image replaces this crate to add engine types. |
 
 One crate per engine, with an optional sidecar binary per engine:
@@ -36,7 +36,7 @@ serve_direct_engines (the default)          Worker: event-plane KV events and me
 
 `lib/backends/sglang/src/plugin.rs` is the reference, for both hosts: `SglangParameters` carries the sidecar's settings, and `lib/sidecar/sglang/src/lib.rs` maps its command line to them with `SglangParameters::from_options` and hosts what `plugin::engine_factory` builds for an `EngineHost::Sidecar` target. The factory picks the bootstrap-host fallback from the target's host.
 
-The frontend installs the shipped engine types (`sglang` and the experimental `policy-scheduler`) and the image's catalog when the Python extension is imported (`dynamo_engine_plugins::install_engine_plugin_registry`), beside its router plugins, and resolves `--direct-backend` from that registry. Hosts pass no engine parameters from the command line yet: `EngineParameters` is in the provider signature so a host can add them without breaking plugins.
+The frontend installs the shipped engine types (`sglang`, `sglang-video` and the experimental `policy-scheduler`) and the image's catalog when the Python extension is imported (`dynamo_engine_plugins::install_engine_plugin_registry`), beside its router plugins, and resolves `--direct-backend` from that registry. Hosts pass no engine parameters from the command line yet: `EngineParameters` is in the provider signature so a host can add them without breaking plugins.
 
 ## Rules
 
