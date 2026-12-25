@@ -652,8 +652,9 @@ def _add_mocker_arguments(parser: argparse.ArgumentParser, env: ArgEnv | None) -
     parser.add_argument(
         "--extra-engine-args",
         type=Path,
-        help="Path to JSON file with mocker configuration. "
-        "If provided, overrides individual CLI arguments.",
+        help="Path to JSON file with mocker configuration. If provided, its engine "
+        "settings replace the engine CLI flags, except that --kv-bytes-per-token (or "
+        "the value computed from --model-path) and the per-worker port lists still apply.",
     )
 
     # Worker type configuration
