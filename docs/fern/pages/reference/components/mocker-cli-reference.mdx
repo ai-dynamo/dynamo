@@ -56,8 +56,9 @@ mode.
     replaces it instead. When that `config.json` cannot be read, the file's value stays.
   - `--bootstrap-ports`, `--zmq-kv-events-ports`, and `--zmq-replay-ports` replace the per-worker
     ports under `dynamo`.
-  - `--ais-perf-model` (or `DYN_AIS_PERF_MODEL`) sets `engine.timing_model`; the file must leave it
-    out. See [AIS performance model](#ais-performance-model).
+  - `--ais-perf-model VALUE` (or `DYN_AIS_PERF_MODEL`) sets `engine.timing_model`; the file must
+    leave it out. The deprecated `--ais-perf-model` without a value does not change the file's
+    timing model. See [AIS performance model](#ais-performance-model).
 
   See [Canonical Python Engine Configuration](dynosim-replay-cli-reference.mdx#canonical-python-engine-configuration).
 </ParamField>

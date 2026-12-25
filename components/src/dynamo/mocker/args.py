@@ -654,8 +654,9 @@ def _add_mocker_arguments(parser: argparse.ArgumentParser, env: ArgEnv | None) -
         type=Path,
         help="Path to JSON file with mocker configuration. If provided, its engine "
         "settings replace the engine CLI flags, except that --kv-bytes-per-token (or "
-        "the value computed from --model-path), --ais-perf-model, and the per-worker "
-        "port lists still apply.",
+        "the value computed from --model-path), --ais-perf-model VALUE, and the "
+        "per-worker port lists still apply. --ais-perf-model without a value does "
+        "not change the file's timing model.",
     )
 
     # Worker type configuration
