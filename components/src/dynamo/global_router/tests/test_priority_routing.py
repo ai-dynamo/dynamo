@@ -4,6 +4,7 @@
 """Tests for priority-based pool routing in the global router."""
 
 import json
+from itertools import product
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ from dynamo.global_router.pool_selection import (
     PrefillPoolSelectionStrategy,
     PriorityPoolOverride,
     _apply_priority_overrides,
+    build_priority_retry_orders,
     get_priority_retry_order,
     load_config,
 )
@@ -396,3 +398,35 @@ class TestValidatePriorityRetry:
         )
         with pytest.raises(ValueError, match="enable_priority_retry"):
             config.validate()
+
+
+def test_compiled_orders_match_priority_tiers_for_all_selections():
+    """Exercise duplicates, sparse and negative priorities in any pool order."""
+    for values in product((-3, 0, 20), repeat=5):
+        priorities = list(values)
+        orders = build_priority_retry_orders(priorities, True)
+        for selected, order in enumerate(orders):
+            expected = [selected]
+            for tier in sorted(set(values), reverse=True):
+                if tier < values[selected]:
+                    expected.extend(i for i, p in enumerate(values) if p == tier)
+            assert list(order) == expected
+            assert str(order) == str(expected)
+
+
+def test_orders_share_one_ranking_and_keep_independent_cursors():
+    priorities = list(range(128))
+    orders = build_priority_retry_orders(priorities, True)
+    assert all(o.ranked_pools is orders[0].ranked_pools for o in orders)
+    # Reusing the same selection must not advance another request's cursor.
+    first = iter(orders[-1])
+    assert next(first) == 127
+    assert next(first) == 126
+    assert list(orders[-1]) == priorities[::-1]
+    assert list(first) == priorities[-3::-1]
+
+
+def test_disabled_orders_do_not_build_a_fallback_ranking():
+    orders = build_priority_retry_orders([10, 5, 5, 0], False)
+    assert [list(order) for order in orders] == [[0], [1], [2], [3]]
+    assert not any(order.ranked_pools for order in orders)

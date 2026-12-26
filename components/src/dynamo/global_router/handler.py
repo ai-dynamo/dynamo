@@ -19,7 +19,7 @@ from typing import Any, AsyncGenerator, Dict, List, Optional
 from dynamo.common.utils.token_ids import normalize_request_token_ids, token_ids_len
 from dynamo.runtime import Client, DistributedRuntime
 
-from .pool_selection import get_priority_retry_order, load_config
+from .pool_selection import PriorityRetryOrder, build_priority_retry_orders, load_config
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +45,15 @@ class GlobalRouterHandler:
     ):
         self.runtime = runtime
         self.config = load_config(config_path)
+        self._prefill_orders = build_priority_retry_orders(
+            self.config.prefill_pool_priorities or [], self.config.enable_priority_retry
+        )
+        self._decode_orders = build_priority_retry_orders(
+            self.config.decode_pool_priorities or [], self.config.enable_priority_retry
+        )
+        self._agg_orders = build_priority_retry_orders(
+            self.config.agg_pool_priorities or [], self.config.enable_priority_retry
+        )
         self.model_name = model_name
         self.default_ttft_target_ms = default_ttft_target_ms
         self.default_itl_target_ms = default_itl_target_ms
@@ -76,10 +85,9 @@ class GlobalRouterHandler:
         self,
         request: Dict[str, Any],
         request_type: str,
-        initial_pool_idx: int,
+        pool_order: PriorityRetryOrder,
         namespaces: List[str],
         clients: Dict[str, Client],
-        pool_priorities: List[int],
         context=None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """
@@ -88,16 +96,13 @@ class GlobalRouterHandler:
         Retry order is controlled by pool priorities: lower priority numbers are
         faster, so retries walk from the selected pool toward faster pools.
         """
-        pool_order = get_priority_retry_order(
-            selected_pool=initial_pool_idx,
-            pool_priorities=pool_priorities,
-            enable_priority_retry=self.config.enable_priority_retry,
-        )
         # The egress codec is chosen per destination; a JSON destination would read
         # a packed buffer as one id per byte, so forward a list.
         request = normalize_request_token_ids(dict(request))
 
-        for attempt_idx, pool_idx in enumerate(pool_order):
+        attempts = iter(pool_order)
+        pool_idx = next(attempts)
+        while True:
             namespace = namespaces[pool_idx]
             client = clients[namespace]
             yielded_output = False
@@ -116,7 +121,6 @@ class GlobalRouterHandler:
                     )
                     raise
 
-                is_last_attempt = attempt_idx == len(pool_order) - 1
                 if yielded_output:
                     logger.error(
                         f"Error forwarding {request_type} request to {namespace} "
@@ -124,14 +128,14 @@ class GlobalRouterHandler:
                     )
                     raise
 
-                if is_last_attempt:
+                next_pool_idx = next(attempts, None)
+                if next_pool_idx is None:
                     logger.error(
                         f"Error forwarding {request_type} request to {namespace}; "
                         f"no priority retry pools remain: {e}"
                     )
                     raise
 
-                next_pool_idx = pool_order[attempt_idx + 1]
                 next_namespace = namespaces[next_pool_idx]
                 if request_type == "decode":
                     # A failed decode attempt may already have caused the prefill
@@ -145,6 +149,7 @@ class GlobalRouterHandler:
                     f"({namespace}): {e}; retrying faster pool {next_pool_idx} "
                     f"({next_namespace})"
                 )
+                pool_idx = next_pool_idx
 
     async def initialize(self) -> None:
         """
@@ -248,27 +253,26 @@ class GlobalRouterHandler:
             isl=isl, ttft_target_ms=ttft_target_ms, priority=priority
         )
         namespace = self.config.prefill_pool_dynamo_namespaces[pool_idx]
-        assert self.config.prefill_pool_priorities is not None
-        pool_order = get_priority_retry_order(
-            selected_pool=pool_idx,
-            pool_priorities=self.config.prefill_pool_priorities,
-            enable_priority_retry=self.config.enable_priority_retry,
-        )
+        pool_order = self._prefill_orders[pool_idx]
 
         logger.info(
-            f"Routing prefill request: ISL={isl}, TTFT_target={ttft_target_ms}ms, "
-            f"priority={priority} -> pool {pool_idx} ({namespace}); "
-            f"retry_order={pool_order}"
+            "Routing prefill request: ISL=%s, TTFT_target=%sms, "
+            "priority=%s -> pool %s (%s); retry_order=%s",
+            isl,
+            ttft_target_ms,
+            priority,
+            pool_idx,
+            namespace,
+            pool_order,
         )
 
         # Forward request to local router and stream back responses
         async for data in self._forward_with_priority_retry(
             request=request,
             request_type="prefill",
-            initial_pool_idx=pool_idx,
+            pool_order=pool_order,
             namespaces=self.config.prefill_pool_dynamo_namespaces,
             clients=self.prefill_clients,
-            pool_priorities=self.config.prefill_pool_priorities,
             context=context,
         ):
             yield data
@@ -306,27 +310,26 @@ class GlobalRouterHandler:
             priority=priority,
         )
         namespace = self.config.decode_pool_dynamo_namespaces[pool_idx]
-        assert self.config.decode_pool_priorities is not None
-        pool_order = get_priority_retry_order(
-            selected_pool=pool_idx,
-            pool_priorities=self.config.decode_pool_priorities,
-            enable_priority_retry=self.config.enable_priority_retry,
-        )
+        pool_order = self._decode_orders[pool_idx]
 
         logger.info(
-            f"Routing decode request: context_length={context_length}, "
-            f"ITL_target={itl_target_ms}ms, priority={priority} -> "
-            f"pool {pool_idx} ({namespace}); retry_order={pool_order}"
+            "Routing decode request: context_length=%s, ITL_target=%sms, "
+            "priority=%s -> pool %s (%s); retry_order=%s",
+            context_length,
+            itl_target_ms,
+            priority,
+            pool_idx,
+            namespace,
+            pool_order,
         )
 
         # Forward request to local router and stream back responses
         async for data in self._forward_with_priority_retry(
             request=request,
             request_type="decode",
-            initial_pool_idx=pool_idx,
+            pool_order=pool_order,
             namespaces=self.config.decode_pool_dynamo_namespaces,
             clients=self.decode_clients,
-            pool_priorities=self.config.decode_pool_priorities,
             context=context,
         ):
             yield data
@@ -370,12 +373,7 @@ class GlobalRouterHandler:
             isl=isl,
         )
         namespace = self.config.agg_pool_dynamo_namespaces[pool_idx]
-        assert self.config.agg_pool_priorities is not None
-        pool_order = get_priority_retry_order(
-            selected_pool=pool_idx,
-            pool_priorities=self.config.agg_pool_priorities,
-            enable_priority_retry=self.config.enable_priority_retry,
-        )
+        pool_order = self._agg_orders[pool_idx]
 
         logger.info(
             "Routing agg request: ISL=%s, TTFT_target=%sms, ITL_target=%sms, "
@@ -393,10 +391,9 @@ class GlobalRouterHandler:
         async for data in self._forward_with_priority_retry(
             request=request,
             request_type="agg",
-            initial_pool_idx=pool_idx,
+            pool_order=pool_order,
             namespaces=self.config.agg_pool_dynamo_namespaces,
             clients=self.agg_clients,
-            pool_priorities=self.config.agg_pool_priorities,
             context=context,
         ):
             yield data
