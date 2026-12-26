@@ -5,6 +5,7 @@ import logging
 import os
 import shutil
 import time
+from typing import Optional
 
 import pytest
 
@@ -37,6 +38,7 @@ class DynamoWorkerProcess(ManagedProcess):
         request,
         etcd_endpoints: list,
         mode: str = "agg",
+        lease_ttl_secs: Optional[int] = None,
     ):
         """
         Initialize TRT-LLM worker process with ETCD HA support.
@@ -45,6 +47,7 @@ class DynamoWorkerProcess(ManagedProcess):
             request: pytest request object
             etcd_endpoints: List of ETCD endpoints for HA
             mode: One of "agg", "prefill", "decode"
+            lease_ttl_secs: ETCD_LEASE_TTL to set; None keeps the runtime default
         """
         command = [
             "python3",
@@ -96,7 +99,10 @@ class DynamoWorkerProcess(ManagedProcess):
         env = os.environ.copy()
         env["DYN_LOG"] = "debug"
         env["ETCD_ENDPOINTS"] = ",".join(etcd_endpoints)
-        env["ETCD_LEASE_TTL"] = str(ETCD_LEASE_TTL_SECS)
+        if lease_ttl_secs is not None:
+            env["ETCD_LEASE_TTL"] = str(lease_ttl_secs)
+        else:
+            env.pop("ETCD_LEASE_TTL", None)
         env["DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS"] = '["generate"]'
         env["DYN_SYSTEM_PORT"] = port
 
@@ -303,11 +309,18 @@ def test_etcd_non_ha_shutdown_trtllm_aggregated(request, predownload_models):
             logger.info(f"ETCD endpoint: {etcd_endpoints}")
 
             # Step 3: Start the frontend with ETCD endpoint
-            with DynamoFrontendProcess(request, etcd_endpoints) as frontend:
+            with DynamoFrontendProcess(
+                request, etcd_endpoints, lease_ttl_secs=ETCD_LEASE_TTL_SECS
+            ) as frontend:
                 logger.info("Frontend started successfully")
 
                 # Step 4: Start an aggregated TRT-LLM worker
-                with DynamoWorkerProcess(request, etcd_endpoints, mode="agg") as worker:
+                with DynamoWorkerProcess(
+                    request,
+                    etcd_endpoints,
+                    mode="agg",
+                    lease_ttl_secs=ETCD_LEASE_TTL_SECS,
+                ) as worker:
                     logger.info("Aggregated TRT-LLM worker started successfully")
 
                     # TODO: Fix disagg health checks
@@ -363,18 +376,26 @@ def test_etcd_non_ha_shutdown_trtllm_disaggregated(
             logger.info(f"ETCD endpoint: {etcd_endpoints}")
 
             # Step 3: Start the frontend with ETCD endpoint
-            with DynamoFrontendProcess(request, etcd_endpoints) as frontend:
+            with DynamoFrontendProcess(
+                request, etcd_endpoints, lease_ttl_secs=ETCD_LEASE_TTL_SECS
+            ) as frontend:
                 logger.info("Frontend started successfully")
 
                 # Step 4: Start the prefill worker
                 with DynamoWorkerProcess(
-                    request, etcd_endpoints, mode="prefill"
+                    request,
+                    etcd_endpoints,
+                    mode="prefill",
+                    lease_ttl_secs=ETCD_LEASE_TTL_SECS,
                 ) as prefill_worker:
                     logger.info("Prefill worker started successfully")
 
                     # Step 5: Start the decode worker
                     with DynamoWorkerProcess(
-                        request, etcd_endpoints, mode="decode"
+                        request,
+                        etcd_endpoints,
+                        mode="decode",
+                        lease_ttl_secs=ETCD_LEASE_TTL_SECS,
                     ) as decode_worker:
                         logger.info("Decode worker started successfully")
 

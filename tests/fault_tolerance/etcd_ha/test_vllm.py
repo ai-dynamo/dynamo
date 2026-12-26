@@ -8,6 +8,7 @@ import shutil
 import threading
 import time
 from enum import Enum
+from typing import Optional
 
 import psutil
 import pytest
@@ -54,6 +55,7 @@ class DynamoWorkerProcess(ManagedProcess):
         request,
         etcd_endpoints: list,
         mode: WorkerMode = WorkerMode.AGGREGATED,
+        lease_ttl_secs: Optional[int] = None,
     ):
         # Allocate system port for this worker.
         self.system_port = allocate_port(DynamoPortRange.SERVE.value)
@@ -99,7 +101,10 @@ class DynamoWorkerProcess(ManagedProcess):
         env = os.environ.copy()
         env["DYN_LOG"] = "debug"
         env["ETCD_ENDPOINTS"] = ",".join(etcd_endpoints)
-        env["ETCD_LEASE_TTL"] = str(ETCD_LEASE_TTL_SECS)
+        if lease_ttl_secs is not None:
+            env["ETCD_LEASE_TTL"] = str(lease_ttl_secs)
+        else:
+            env.pop("ETCD_LEASE_TTL", None)
         env["DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS"] = '["generate"]'
         env["DYN_SYSTEM_PORT"] = port
         if detect_target_device() == "xpu":
@@ -382,11 +387,15 @@ def test_etcd_non_ha_shutdown_vllm_aggregated(request, predownload_models):
             logger.info(f"ETCD endpoint: {etcd_endpoints}")
 
             # Step 3: Start the frontend with ETCD endpoint
-            with DynamoFrontendProcess(request, etcd_endpoints) as frontend:
+            with DynamoFrontendProcess(
+                request, etcd_endpoints, lease_ttl_secs=ETCD_LEASE_TTL_SECS
+            ) as frontend:
                 logger.info("Frontend started successfully")
 
                 # Step 4: Start a vLLM worker
-                with DynamoWorkerProcess(request, etcd_endpoints) as worker:
+                with DynamoWorkerProcess(
+                    request, etcd_endpoints, lease_ttl_secs=ETCD_LEASE_TTL_SECS
+                ) as worker:
                     logger.info("Worker started successfully")
 
                     # Step 5: Send inference request to verify system is working
@@ -440,7 +449,9 @@ def test_etcd_non_ha_shutdown_vllm_disaggregated(
             logger.info(f"ETCD endpoint: {etcd_endpoints}")
 
             # Step 3: Start the frontend with ETCD endpoint
-            with DynamoFrontendProcess(request, etcd_endpoints) as frontend:
+            with DynamoFrontendProcess(
+                request, etcd_endpoints, lease_ttl_secs=ETCD_LEASE_TTL_SECS
+            ) as frontend:
                 logger.info("Frontend started successfully")
 
                 # Step 4: Start the prefill worker
@@ -448,6 +459,7 @@ def test_etcd_non_ha_shutdown_vllm_disaggregated(
                     request,
                     etcd_endpoints,
                     mode=WorkerMode.PREFILL,
+                    lease_ttl_secs=ETCD_LEASE_TTL_SECS,
                 ) as prefill_worker:
                     logger.info("Prefill worker started successfully")
 
@@ -456,6 +468,7 @@ def test_etcd_non_ha_shutdown_vllm_disaggregated(
                         request,
                         etcd_endpoints,
                         mode=WorkerMode.DECODE,
+                        lease_ttl_secs=ETCD_LEASE_TTL_SECS,
                     ) as decode_worker:
                         logger.info("Decode worker started successfully")
 
@@ -604,9 +617,14 @@ def test_etcd_lease_loss_zombie_vllm_frozen_engine(
     with NatsServer(request):
         with EtcdCluster(request, num_replicas=1) as etcd_cluster:
             etcd_endpoints = etcd_cluster.get_client_endpoints()
-            with DynamoFrontendProcess(request, etcd_endpoints):
+            with DynamoFrontendProcess(
+                request, etcd_endpoints, lease_ttl_secs=ETCD_LEASE_TTL_SECS
+            ):
                 worker = DynamoWorkerProcess(
-                    request, etcd_endpoints, mode=WorkerMode.AGGREGATED
+                    request,
+                    etcd_endpoints,
+                    mode=WorkerMode.AGGREGATED,
+                    lease_ttl_secs=ETCD_LEASE_TTL_SECS,
                 )
                 worker.env["DYN_RUNTIME_GRACEFUL_SHUTDOWN_TIMEOUT_SECS"] = str(
                     ZOMBIE_GRACEFUL_SHUTDOWN_TIMEOUT_SECS
