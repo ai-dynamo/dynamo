@@ -689,6 +689,13 @@ def pick_optimization_type(
     df = pareto_df.copy()
 
     if total_gpus > 0 and "num_total_gpus" in df.columns:
+        df = df[df["num_total_gpus"] <= total_gpus].copy()
+        if df.empty:
+            logger.warning(
+                "No single-replica layout fits within total_gpus (%d).",
+                total_gpus,
+            )
+            return empty_result
         df["tokens/s/gpu_cluster"] = (
             df["tokens/s/gpu"]
             * (total_gpus // df["num_total_gpus"])
