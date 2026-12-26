@@ -59,6 +59,7 @@ from dynamo.planner.monitoring.planner_metrics import PlannerPrometheusMetrics
 from dynamo.planner.offline.trace_data import extract_traffic_observations_from_trace
 from dynamo.planner.reconfiguration import (
     PlannerReconfiguration,
+    fleet_policy_errors,
     live_retune_sla_errors,
     runtime_candidate_errors,
     runtime_configuration_errors,
@@ -221,6 +222,14 @@ class NativePlannerBase:
             raise ValueError(
                 "planner.retune is replay-only with executor 'local'; "
                 "use executor: dgdr"
+            )
+        policy = config.fleet_policy()
+        if policy is not None and getattr(config, policy).feedback == "telemetry":
+            # Only replay delivers that feedback: a live policy would wait
+            # for it and never propose a fleet.
+            raise ValueError(
+                f"{policy}.feedback 'telemetry' is replay-only; a live planner "
+                "reads feedback: frontend"
             )
         self.runtime = runtime
         self.config = config
@@ -582,12 +591,21 @@ class NativePlannerBase:
         max_gpu_budget: int,
     ) -> list[str]:
         capabilities = self._build_worker_capabilities()
+        # A whole-fleet policy has limits of its own: it plans at most its
+        # max_replicas workers of a pool, agent_scaling needs a GPU budget,
+        # and the budget must hold the smallest fleet the policy plans.
         return runtime_configuration_errors(
             prefill_min_endpoint,
             decode_min_endpoint,
             min_gpu_budget,
             max_gpu_budget,
             self.config.total_gpu_power_limit,
+            capabilities,
+        ) + fleet_policy_errors(
+            self.config,
+            prefill_min_endpoint,
+            decode_min_endpoint,
+            max_gpu_budget,
             capabilities,
         )
 
@@ -909,7 +927,7 @@ class NativePlannerBase:
         refresh = getattr(self.environment, "refresh_live_signals", None)
         if attach is None or refresh is None:
             return
-        if not self.config.burst_scaling.enabled:
+        if not self.config.reads_frontend_series():
             attach(None)
             return
         try:
@@ -1386,6 +1404,7 @@ class NativePlannerBase:
         return (
             tick.run_load_scaling
             or tick.run_throughput_scaling
+            or tick.run_fleet_policy
             or effects.scale_to is not None
             or bool(effects.batch_drain_limits)
             or bool(diag.audit_events)

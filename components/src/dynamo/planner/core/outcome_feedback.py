@@ -1,7 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Bounded completion-window feedback, available before each replay decision."""
+"""Bounded completion-window feedback, available before each scaling decision.
+
+The source is the ``completion_feedback`` block of a telemetry sample: the
+cumulative counts of ended, completed and SLO-satisfying requests, the
+integrated GPU-seconds, and a sample of TTFT/ITL pairs per interval. Replay
+telemetry carries it at ``COMPLETION_FEEDBACK_INTERVAL_S``.
+"""
 
 from __future__ import annotations
 
@@ -10,8 +16,23 @@ import math
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
-from autoscaling_arena.worker_limits import resident_workers
+# The sampling interval the consumers of this feedback were derived at.
+COMPLETION_FEEDBACK_INTERVAL_S = 5.0
+# The oldest sample a decision may read.
+MAX_FEEDBACK_AGE_S = 10.0
+
+
+def resident_workers(snapshot, pool):
+    """Count every allocated worker, including starts and drains."""
+    states = [
+        set(snapshot[state + "_" + pool + "_ids"])
+        for state in ("active", "starting", "draining")
+    ]
+    if any(a & b for i, a in enumerate(states) for b in states[i + 1 :]):
+        raise ValueError("Overlapping worker lifecycle states")
+    return len(set().union(*states))
 
 
 @dataclass(frozen=True)
@@ -47,7 +68,7 @@ class OutcomeFeedback:
         self.window_s = window_s
         self.latest = None
         self._counters = None
-        self._windows = deque()
+        self._windows: deque[_Interval] = deque()
         # The interval of the newest sample, or None when it added no time.
         self.latest_interval = None
         self._sums = [0, 0, 0, 0.0, 0.0, 0, 0.0, 0]
@@ -61,10 +82,16 @@ class OutcomeFeedback:
         if not isinstance(feedback, Mapping) or feedback.get("schema_version") != 1:
             raise ValueError(
                 "Dynamo-MPC and Dynamo-Agent require completion feedback v1, which this "
-                "replay runtime's telemetry does not carry; see docs/mpc.md"
+                "replay runtime's telemetry does not carry; see "
+                "gyms/planner-gym/docs/mpc.md"
             )
         if feedback["sla"] != self.slo:
-            raise ValueError("completion-feedback SLO differs from controller SLO")
+            raise ValueError(
+                "completion-feedback SLO differs from controller SLO: the "
+                f"telemetry scores requests against {dict(feedback['sla'])}, the "
+                f"policy scales to {self.slo}; a replay must be given the same "
+                "objectives as the planner"
+            )
         at = sample["sampled_at_ms"] / 1000
         if not math.isfinite(at) or at < 0:
             raise ValueError("invalid telemetry time")
@@ -173,7 +200,7 @@ class OutcomeFeedback:
         at = self.latest["sampled_at_ms"] / 1000
         if at > now_s + 1e-6:
             raise ValueError("future telemetry must not enter a decision")
-        if now_s - at > 10 + 1e-6:
+        if now_s - at > MAX_FEEDBACK_AGE_S + 1e-6:
             raise ValueError("completion feedback is stale")
         if not self._windows:
             return None
@@ -263,7 +290,7 @@ class GoodnessCurve:
         self._good = [0.0] * self._BINS
         self._total = [0.0] * self._BINS
         self._at = None
-        self._shares = None
+        self._shares: Any = None
 
     def _bin(self, margin):
         if margin <= self._LOW:

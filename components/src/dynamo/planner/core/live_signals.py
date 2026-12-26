@@ -20,7 +20,11 @@ What it holds, per scrape interval:
     means       itl  = dynamo_frontend_inter_token_latency_seconds
                 isl  = dynamo_frontend_input_sequence_tokens
                 osl  = dynamo_frontend_output_sequence_tokens
+                ttft = dynamo_frontend_time_to_first_token_seconds
                 (_sum and _count only)
+
+The whole-fleet scaling policies read the series one scrape at a time
+(``scrape_bin``); the burst-scaling options read windows of several scrapes.
 
 Time model. Scrape k happens at ``k * scrape_interval_s`` on the feeder's
 clock. Bin k holds the increments between scrapes k and k + 1, that is what
@@ -46,7 +50,7 @@ from typing import Literal, Optional, Sequence
 
 EPS = 1e-9
 CounterName = Literal["started"]
-HistogramName = Literal["ttft", "isl"]
+HistogramName = Literal["ttft", "isl", "itl"]
 # Old bins are dropped this many at a time.
 _DROP_CHUNK = 64
 
@@ -76,6 +80,9 @@ def generate_log_buckets(low: float, high: float, count: int) -> tuple[float, ..
 # at these edges; live reads the edges from the ``le`` labels.
 DEFAULT_TTFT_EDGES_S = generate_log_buckets(0.001, 480.0, 18)
 DEFAULT_ISL_EDGES = generate_log_buckets(50.0, 128000.0, 12)
+# DYN_METRICS_ITL_{MIN,MAX,COUNT}. Only the whole-fleet policies read the
+# buckets of this histogram.
+DEFAULT_ITL_EDGES_S = generate_log_buckets(0.001, 80.0, 20)
 
 
 @dataclass(frozen=True)
@@ -135,6 +142,31 @@ class HistWindow:
         return None if edge is None else self.share_above(edge)
 
 
+@dataclass(frozen=True)
+class ScrapeBin:
+    """What one scrape interval ``(start_s, end_s]`` added to the series.
+
+    ``ended`` requests ended in the interval, and ``completed`` of them
+    succeeded: the frontend's request counter by status. A stream that failed
+    or was cancelled after its first tokens is ended, not completed.
+    ``ttft_buckets`` holds the count of every finite bucket of the TTFT
+    histogram (``ttft_edges_s``), then of +Inf. ``itl_buckets`` holds the
+    token gaps the same way: the frontend observes the ITL once per token."""
+
+    start_s: float
+    end_s: float
+    started: float
+    ended: float
+    completed: float
+    ttft_edges_s: tuple[float, ...]
+    ttft_buckets: tuple[float, ...]
+    ttft_sum_s: float
+    itl_edges_s: tuple[float, ...]
+    itl_buckets: tuple[float, ...]
+    itl_count: float
+    itl_sum_s: float
+
+
 class _Bins:
     """Rows of per-bin increments, kept from bin ``first`` on."""
 
@@ -185,12 +217,16 @@ class LiveSignals:
         lag_scrapes: int = 1,
         ttft_edges_s: tuple[float, ...] = DEFAULT_TTFT_EDGES_S,
         isl_edges: tuple[float, ...] = DEFAULT_ISL_EDGES,
+        itl_edges_s: tuple[float, ...] = DEFAULT_ITL_EDGES_S,
         max_staleness_s: Optional[float] = None,
         retention_s: float = 3600.0,
     ) -> None:
         self.scrape_interval_s = float(scrape_interval_s)
         self.lag_scrapes = lag_scrapes
         self.max_staleness_s = max_staleness_s
+        # The planner's time at the series' time zero. Replay counts both
+        # from the start of the trace; a live feeder sets its grid origin.
+        self.origin_s = 0.0
         self._now_s = 0.0
         # Bins [0, _fed_bins) hold everything their scrapes will ever show.
         self._fed_bins = 0
@@ -199,20 +235,25 @@ class LiveSignals:
         self._retain_bins = math.ceil(retention_s / self.scrape_interval_s)
         self._first_bin = 0
         self._started = _Bins(1)
+        # Per bin: the requests that ended, and those of them that succeeded.
+        self._ended = _Bins(2)
         self._edges: dict[str, tuple[float, ...]] = {
             "ttft": tuple(ttft_edges_s),
             "isl": tuple(isl_edges),
+            "itl": tuple(itl_edges_s),
         }
         # Per bin: the count of every finite bucket, then of +Inf.
         self._hists: dict[str, _Bins] = {
             metric: _Bins(len(edges) + 1) for metric, edges in self._edges.items()
         }
         # Per bin: [count, sum] of the ITL (seconds, one observation per
-        # token gap), input-length and output-length histograms.
+        # token gap), input-length, output-length and TTFT (seconds)
+        # histograms.
         self._means: dict[str, _Bins] = {
             "itl": _Bins(2),
             "isl": _Bins(2),
             "osl": _Bins(2),
+            "ttft": _Bins(2),
         }
         # Written by the scaling logic, read by the host into its tick
         # record: what each enabled option computed on this tick.
@@ -245,7 +286,12 @@ class LiveSignals:
         oldest = self._visible_bins() - self._retain_bins
         if oldest - self._first_bin >= _DROP_CHUNK:
             self._first_bin = oldest
-            for bins in (self._started, *self._hists.values(), *self._means.values()):
+            for bins in (
+                self._started,
+                self._ended,
+                *self._hists.values(),
+                *self._means.values(),
+            ):
                 bins.drop_before(oldest)
 
     def set_edges(self, metric: HistogramName, edges: Sequence[float]) -> None:
@@ -263,9 +309,17 @@ class LiveSignals:
         if row is not None:
             row[0] += started
 
+    def add_ended(self, end_s: float, ended: float, succeeded: float) -> None:
+        """Requests that ended, and those of them that succeeded, in an
+        interval ending at ``end_s`` that does not span a scrape."""
+        row = self._ended.row(self.bin_of(end_s))
+        if row is not None:
+            row[0] += ended
+            row[1] += succeeded
+
     def add_mean(
         self,
-        metric: Literal["itl", "isl", "osl"],
+        metric: Literal["itl", "isl", "osl", "ttft"],
         end_s: float,
         count: float,
         total: float,
@@ -321,6 +375,7 @@ class LiveSignals:
         span = end_s - start_s
         if span <= EPS:
             self.add_mean("itl", end_s, gaps, itl_s * gaps)
+            self.observe("itl", end_s, itl_s, gaps)
             return
         step = self.scrape_interval_s
         for k in range(math.floor(start_s / step), self.bin_of(end_s) + 1):
@@ -328,6 +383,7 @@ class LiveSignals:
             if overlap > 0:
                 share = gaps * overlap / span
                 self.add_mean("itl", (k + 1) * step, share, itl_s * share)
+                self.observe("itl", (k + 1) * step, itl_s, share)
 
     # ------------------------------------------------------------------
     # Planner side: queries
@@ -342,6 +398,28 @@ class LiveSignals:
         return self._now_s - newest_s > self.max_staleness_s + EPS
 
     @property
+    def read_at_s(self) -> float:
+        """The planner's time at which the series were last brought up to
+        date (the clock of the last ``advance``)."""
+        return self.origin_s + self._now_s
+
+    def time_of_read(self, now_s: float) -> float:
+        """The time this tick's series were read at, on the planner's clock.
+
+        A live tick reads Prometheus first and uses the series once its
+        other observations are collected. A scrape is up to 10 s old when it
+        is read, which is as old as the whole-fleet policies accept: judged
+        at the time of use, it would be refused in every tick of a planner
+        whose ticks fall late in a scrape interval. The time of the read
+        stands for the tick while it is less than one scrape interval before
+        ``now_s``. Series that were not refreshed leave ``now_s`` in force,
+        and turn stale."""
+        waited = now_s - self.read_at_s
+        if 0.0 <= waited < self.scrape_interval_s:
+            return self.read_at_s
+        return now_s
+
+    @property
     def readable_lag_s(self) -> float:
         """How far the newest readable scrape is behind the clock: the lag
         of ``lag_scrapes``, more while the feeder is behind."""
@@ -353,6 +431,35 @@ class LiveSignals:
             math.floor(self._now_s / self.scrape_interval_s + EPS) - self.lag_scrapes
         )
         return min(by_clock, self._fed_bins)
+
+    def readable_bins(self) -> int:
+        """Number of scrape intervals the planner can read, from the first."""
+        return max(0, self._visible_bins())
+
+    def scrape_bin(self, index: int) -> Optional[ScrapeBin]:
+        """Scrape interval ``index`` of the series; None when it is not
+        readable yet or is no longer held."""
+        if not self._first_bin <= index < self._visible_bins():
+            return None
+        ttft = self._hists["ttft"].total(index, index + 1)
+        itl = self._hists["itl"].total(index, index + 1)
+        _, ttft_sum = self._means["ttft"].total(index, index + 1)
+        itl_count, itl_sum = self._means["itl"].total(index, index + 1)
+        ended, completed = self._ended.total(index, index + 1)
+        return ScrapeBin(
+            start_s=index * self.scrape_interval_s,
+            end_s=(index + 1) * self.scrape_interval_s,
+            started=self._started.value(index),
+            ended=ended,
+            completed=completed,
+            ttft_edges_s=self._edges["ttft"],
+            ttft_buckets=tuple(ttft),
+            ttft_sum_s=ttft_sum,
+            itl_edges_s=self._edges["itl"],
+            itl_buckets=tuple(itl),
+            itl_count=itl_count,
+            itl_sum_s=itl_sum,
+        )
 
     def _bins_of(self, window_s: float, min_scrapes: int, what: str) -> int:
         ratio = window_s / self.scrape_interval_s
@@ -384,6 +491,22 @@ class LiveSignals:
         """``increase / window_s`` in requests per second."""
         increase = self.increase(name, window_s)
         return None if increase is None else increase / window_s
+
+    def started_over(self, window_s: float) -> Optional[tuple[float, float]]:
+        """(requests started, seconds they started in) over the scrapes that
+        cover the last ``window_s`` up to the newest readable one. The count
+        of a scrape is the difference of two samples, so one scrape is a
+        window here, where ``increase`` stands for a PromQL range and needs
+        two. Fewer scrapes while no more are held; None while none is
+        readable."""
+        n_bins = max(1, math.ceil(window_s / self.scrape_interval_s - EPS))
+        self._keep(n_bins)
+        end = self._visible_bins()
+        first = max(self._first_bin, end - n_bins)
+        if end <= first:
+            return None
+        started = sum(self._started.value(k) for k in range(first, end))
+        return started, (end - first) * self.scrape_interval_s
 
     def rolling_rate_stats(
         self, name: CounterName, window_s: float, history_s: float, q: float = 1.0

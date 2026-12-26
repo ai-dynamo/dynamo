@@ -230,10 +230,32 @@ def runtime_configuration_errors(
     return errors
 
 
+def fleet_policy_errors(
+    config: PlannerConfig,
+    prefill_min_endpoint: int | None,
+    decode_min_endpoint: int | None,
+    max_gpu_budget: int,
+    capabilities: WorkerCapabilities,
+) -> list[str]:
+    """Why the whole-fleet policy of ``config`` (``mpc_scaling``,
+    ``agent_scaling``) cannot run within these limits on ``capabilities``.
+    Empty without such a policy."""
+
+    prefill, decode = capabilities.prefill, capabilities.decode
+    return config.fleet_policy_limit_errors(
+        prefill_min_endpoint,
+        decode_min_endpoint,
+        max_gpu_budget,
+        prefill_gpus=prefill.resolved_gpu_cost_per_replica if prefill else None,
+        decode_gpus=decode.resolved_gpu_cost_per_replica if decode else None,
+    )
+
+
 def runtime_candidate_errors(
     candidate: PlannerConfig, capabilities: WorkerCapabilities
 ) -> list[str]:
-    """``runtime_configuration_errors`` for a full candidate configuration."""
+    """``runtime_configuration_errors`` and ``fleet_policy_errors`` for a full
+    candidate configuration."""
 
     prefill_min_endpoint, decode_min_endpoint = candidate.active_min_endpoints()
     return runtime_configuration_errors(
@@ -242,6 +264,12 @@ def runtime_candidate_errors(
         candidate.min_gpu_budget,
         candidate.max_gpu_budget,
         candidate.total_gpu_power_limit,
+        capabilities,
+    ) + fleet_policy_errors(
+        candidate,
+        prefill_min_endpoint,
+        decode_min_endpoint,
+        candidate.max_gpu_budget,
         capabilities,
     )
 

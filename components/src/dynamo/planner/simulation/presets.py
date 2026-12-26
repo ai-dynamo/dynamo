@@ -51,8 +51,30 @@ LOAD_SENSITIVITY: dict[str, dict[str, int]] = {
 }
 
 
+# ``PlannerConfig`` blocks of the whole-fleet policies. Enabled, one replaces
+# the load and throughput loops.
+FLEET_POLICIES: tuple[str, ...] = ("mpc_scaling", "agent_scaling")
+
+
+def fleet_policy(entry: str | dict[str, Any]) -> str | None:
+    """The whole-fleet policy a scaling-policy entry runs, if it is one.
+
+    Such an entry is a mapping with one key, ``mpc_scaling`` or
+    ``agent_scaling``, that holds the policy's ``PlannerConfig`` block.
+    """
+
+    if isinstance(entry, dict):
+        for name in FLEET_POLICIES:
+            if name in entry:
+                return name
+    return None
+
+
 def scaling_fields(entry: str | dict[str, Any]) -> dict[str, Any]:
-    """Expand one scaling-policy preset or self-contained custom value."""
+    """Expand one scaling-policy preset or self-contained custom value.
+
+    A whole-fleet policy entry has both scaling modes off.
+    """
 
     if isinstance(entry, dict):
         throughput_interval = entry.get("throughput_adjustment_interval_seconds")

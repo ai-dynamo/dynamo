@@ -35,6 +35,7 @@ from dynamo.llm import KvRouterConfig
 from dynamo.mocker.config import normalize_mocker_config, performance_config
 from dynamo.planner.core.types import TrafficObservation
 from dynamo.replay.api import TelemetryOptions, _perf_model_inputs, run_traffic_replay
+from dynamo.replay.planner import engine_perf_model
 
 _PLANNER_HOOK = HookCapability(
     provider="dynamo.planner",
@@ -170,6 +171,21 @@ class DynamoReplayRunner:
                     "router.ais_perf_model: {use: engine} needs an AIS perf model "
                     f"on the {role} engine; it has none"
                 )
+        if planner_config is not None and self._takes_engine_perf_model(planner_config):
+            deployment = spec.backend_deployment
+            roles = (
+                ("aggregated",)
+                if deployment.deployment_mode == "agg"
+                else ("prefill", "decode")
+            )
+            planner_config = {
+                **planner_config,
+                "ais_perf_model": engine_perf_model(
+                    deployment.deployment_mode,
+                    {role: self._engine_args(deployment, role) for role in roles},
+                    deployment.performance_model_metadata,
+                ),
+            }
         planner_warmup = self._planner_warmup(spec.runtime_hooks)
         is_trace = self._is_trace(spec)
         if planner_warmup is not None and not is_trace:
@@ -270,6 +286,18 @@ class DynamoReplayRunner:
         The current replay entry points are call-scoped and retain no resources
         between candidates.
         """
+
+    @staticmethod
+    def _takes_engine_perf_model(planner_config: Mapping[str, JSONValue]) -> bool:
+        """Whether the Planner hook runs ``mpc_scaling`` without a perf model
+        of its own: it then predicts with the one of the replayed engines."""
+
+        policy = planner_config.get("mpc_scaling")
+        return (
+            isinstance(policy, Mapping)
+            and policy.get("enabled") is True
+            and planner_config.get("ais_perf_model") is None
+        )
 
     @staticmethod
     def _planner_warmup(
@@ -469,6 +497,10 @@ class DynamoReplayRunner:
             if planner is not None:
                 trace_report["planner_total_ticks"] = float(planner.total_ticks)
                 metadata["planner_total_ticks"] = int(planner.total_ticks)
+                plugin_ids = planner.metadata.get("builtin_plugin_ids")
+                if plugin_ids is not None:
+                    # The built-in plugins that decided the scaling.
+                    metadata["planner_builtin_plugin_ids"] = list(plugin_ids)
         elif hasattr(report, "trace_report"):
             trace_report = dict(report.trace_report)
             if hasattr(report, "total_ticks"):

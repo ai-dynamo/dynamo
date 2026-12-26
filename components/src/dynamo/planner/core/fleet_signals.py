@@ -1,21 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Shared fleet-observation helpers for Arena rival autoscalers.
+"""Fleet-level signals from per-worker forward-pass metrics.
 
-Lives in the Autoscaling Arena (not in ``dynamo.planner.core``): these
-helpers are consumed only by the Arena's rival adapters, so they belong
-here rather than in the Dynamo planner core, which never uses them. Only
-dynamo *types* are referenced (under ``TYPE_CHECKING``).
-
-Rival autoscaler adapters (KEDA queue-depth, Ray Serve, llm-d, reactive
-thresholds) scale on *fleet-level* scalar signals — total requests waiting,
-mean KV-cache utilization. The simulation (and the planner's observation
-contract) expose those per (worker, data-parallel rank), inside
+The MPC and agent scaling policies, and the Planner Gym's KEDA and Reactive
+adapters, scale on *fleet-level* scalar signals: total requests waiting, mean
+KV-cache utilization. The planner's observation contract exposes those per
+(worker, data-parallel rank), inside
 :class:`~dynamo.planner.core.types.FpmObservations`. These helpers collapse the
-per-worker FPM view into the scalar signals rival autoscalers consume, so every
-adapter derives them the same way rather than each re-implementing the reduction
-(and disagreeing on it).
+per-worker FPM view into the scalar signals, so every policy derives them the
+same way.
 
 Absolute scaling targets use the lifecycle-aware ``expected_num_*`` worker
 counts (active + starting), while utilization and queue signals continue to
@@ -30,7 +24,7 @@ The ``pool`` argument selects which engine pool to read:
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Iterable, Literal, Optional
+from typing import TYPE_CHECKING, Any, Iterable, Literal, Optional
 
 if TYPE_CHECKING:
     from dynamo.common.forward_pass_metrics import ForwardPassMetrics
@@ -50,7 +44,7 @@ def current_replica_target(
     role: Role,
     minimum: int,
 ) -> int:
-    """Return the absolute-target baseline for a replay scaling decision.
+    """Return the absolute-target baseline for a scaling decision.
 
     Dynamo applies absolute targets against the non-draining fleet
     (active + starting). ``expected_num_*`` carries that value, including any
@@ -79,7 +73,7 @@ def _iter_pool(
     """Yield each rank's pool, worker ID, and FPM for the requested pool(s)."""
     if fpm is None:
         return
-    pools = []
+    pools: list[tuple[Role, Any]] = []
     if pool in ("prefill", "all"):
         pools.append(("prefill", fpm.prefill))
     if pool in ("decode", "all"):

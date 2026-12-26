@@ -7,8 +7,9 @@ SPDX-License-Identifier: Apache-2.0
 
 Dynamo-MPC is a model predictive controller for offline Gym matches. Select
 `type: mpc` in a Match Config; [match.mpc.example.yaml](../configs/match.mpc.example.yaml)
-runs it beside Planner and the CPU baselines. The implementation is
-`MPCAutoscaler` in `adapters/mpc.py`; controller tests live in
+runs it beside Planner and the CPU baselines. The controller is the Planner's
+`MPCAutoscaler` in `dynamo.planner.core.mpc_scaling`, which the Gym runs
+through `adapters/planner_mpc.py`; controller tests live in
 `tests/test_mpc.py`. It needs no trained checkpoint. The Autoscaling Gym's
 saved runs carry its earlier label, `cloudAI-MPC`.
 
