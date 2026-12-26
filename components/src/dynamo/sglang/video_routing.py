@@ -3,15 +3,32 @@
 
 """Publish SGLang's effective Qwen video preprocessing contract."""
 
+import importlib
 import json
 import logging
 from collections.abc import Callable
+from types import ModuleType
 from typing import Any, Optional
 
 import transformers
 
 from dynamo.llm import ModelRuntimeConfig
-from dynamo.sglang._compat import import_qwen_vl_media_module
+
+
+def import_qwen_vl_media_module() -> Optional[ModuleType]:
+    """Load the Qwen video constants without importing GPU code until needed."""
+    try:
+        return importlib.import_module("sglang.srt.multimodal.qwen_vl_media_processing")
+    except ImportError:
+        pass
+    try:
+        # XPU only: keep until the XPU SGLang version is bumped to 1.0.0.
+        # SGLang 0.5.23 keeps these constants in processors.qwen_vl (moved by
+        # sgl-project/sglang#46413).
+        return importlib.import_module("sglang.srt.multimodal.processors.qwen_vl")
+    except ImportError:
+        return None
+
 
 qwen3_smart_resize: Optional[Callable[..., Any]]
 try:
