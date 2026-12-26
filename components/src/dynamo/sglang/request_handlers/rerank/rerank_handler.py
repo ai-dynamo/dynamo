@@ -11,6 +11,7 @@ from sglang.srt.managers.io_struct import EmbeddingReqInput
 
 from dynamo._core import Context
 from dynamo.sglang.args import Config
+from dynamo.sglang.engine_generate import new_sglang_request_id
 from dynamo.sglang.protocol import RerankRequest
 from dynamo.sglang.publisher import DynamoSglangPublisher
 from dynamo.sglang.request_handlers.handler_base import BaseWorkerHandler
@@ -97,12 +98,8 @@ class RerankWorkerHandler(BaseWorkerHandler):
         pairs = [
             [rerank_request.query, document] for document in rerank_request.documents
         ]
-        trace_id = context.trace_id
-        request_ids = (
-            [f"{trace_id}-{index}" for index in range(len(pairs))]
-            if trace_id is not None
-            else None
-        )
+        base_request_id = new_sglang_request_id()
+        request_ids = [f"{base_request_id}-{index}" for index in range(len(pairs))]
         internal_request = EmbeddingReqInput(
             text=pairs,
             is_cross_encoder_request=True,

@@ -234,7 +234,11 @@ async def test_build_mm_items_routes_video_to_video_data():
 
 
 @pytest.mark.asyncio
-async def test_multimodal_prefill_starts_before_returning_bootstrap():
+async def test_multimodal_prefill_starts_before_returning_bootstrap(monkeypatch):
+    monkeypatch.setattr(
+        "dynamo.sglang.request_handlers.multimodal.worker_handler.new_sglang_request_id",
+        lambda: "sglang-request",
+    )
     handler = MultimodalPrefillWorkerHandler.__new__(MultimodalPrefillWorkerHandler)
     handler.bootstrap_host = "prefill-host"
     handler.bootstrap_port = 1234
@@ -266,8 +270,8 @@ async def test_multimodal_prefill_starts_before_returning_bootstrap():
     bootstrap = json.loads(await anext(stream))
 
     assert events == [
-        ("start", 17, "request-id"),
-        ("registered", "request-id"),
+        ("start", 17, "sglang-request"),
+        ("registered", "sglang-request"),
         ("iterate", None),
     ]
     assert bootstrap == {
@@ -279,8 +283,8 @@ async def test_multimodal_prefill_starts_before_returning_bootstrap():
     with pytest.raises(StopAsyncIteration):
         await anext(stream)
     assert events == [
-        ("start", 17, "request-id"),
-        ("registered", "request-id"),
+        ("start", 17, "sglang-request"),
+        ("registered", "sglang-request"),
         ("iterate", None),
     ]
 
@@ -587,6 +591,46 @@ async def test_multimodal_worker_rejects_invalid_request(serving_mode):
 
     with pytest.raises(InvalidArgument, match=re.escape(_SGLANG_VALIDATION_ERROR)):
         await anext(handler.generate(request, _FakeContext("request-id")))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "serving_mode", [DisaggregationMode.AGGREGATED, DisaggregationMode.DECODE]
+)
+async def test_requests_in_one_trace_get_different_request_ids(serving_mode):
+    async def results():
+        yield {"output_ids": [7], "meta_info": {"finish_reason": {"type": "stop"}}}
+
+    handler = MultimodalWorkerHandler.__new__(MultimodalWorkerHandler)
+    handler.serving_mode = serving_mode
+    handler.config = SimpleNamespace(server_args=SimpleNamespace())
+    handler.enable_trace = False
+    handler.embeddings_processor = None
+    handler._get_bootstrap_from_prefill = AsyncMock(
+        return_value={
+            "bootstrap_host": "prefill.invalid",
+            "bootstrap_port": 1,
+            "bootstrap_room": 42,
+        }
+    )
+    handler.engine = SimpleNamespace(
+        async_generate=AsyncMock(side_effect=lambda **_: results())
+    )
+
+    for context_id in ("request-1", "request-2"):
+        context = _FakeContext(context_id, trace_id="shared-trace")
+        request = SglangMultimodalRequest(
+            request=PreprocessedRequest(
+                token_ids=[1, 2, 3],
+                stop_conditions=StopConditions(max_tokens=1),
+                sampling_options=SamplingOptions(),
+            )
+        )
+        async for _ in handler.generate(request, context):
+            pass
+
+    first, second = handler.engine.async_generate.await_args_list
+    assert first.kwargs["rid"] != second.kwargs["rid"]
 
 
 @pytest.mark.asyncio

@@ -14,6 +14,7 @@ from sglang.srt.managers.io_struct import EmbeddingReqInput
 from dynamo._core import Context
 from dynamo.llm.exceptions import InvalidArgument
 from dynamo.sglang.args import Config
+from dynamo.sglang.engine_generate import new_sglang_request_id
 from dynamo.sglang.protocol import EmbeddingRequest
 from dynamo.sglang.publisher import DynamoSglangPublisher
 from dynamo.sglang.request_handlers.embedding.metrics import (
@@ -56,18 +57,19 @@ class EmbeddingWorkerHandler(BaseWorkerHandler):
         embedding_input: str | list[Any],
         *,
         trace_header: dict[str, str] | None,
-        trace_id: str | None,
     ) -> Any:
         """Dispatch text and pre-tokenized inputs through their native paths."""
-        request_id: str | list[str] | None = trace_id
+        # A trace ID is shared by every request in a trace, and SGLang rejects a
+        # request ID that is already in flight.
+        base_request_id = new_sglang_request_id()
+        request_id: str | list[str] = base_request_id
         if (
             isinstance(embedding_input, list)
             and embedding_input
             and isinstance(embedding_input[0], (str, list))
-            and trace_id is not None
         ):
             request_id = [
-                f"{trace_id}-{index}" for index in range(len(embedding_input))
+                f"{base_request_id}-{index}" for index in range(len(embedding_input))
             ]
 
         if isinstance(embedding_input, list) and (
@@ -146,12 +148,10 @@ class EmbeddingWorkerHandler(BaseWorkerHandler):
         encoding_format = embedding_request.encoding_format
 
         trace_header = context.trace_headers() if self.enable_trace else None
-        trace_id = context.trace_id
 
         result = await self._encode_input(
             prompt,
             trace_header=trace_header,
-            trace_id=trace_id,
         )
 
         # Transform the response to OpenAI format
