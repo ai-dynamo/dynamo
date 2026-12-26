@@ -204,7 +204,7 @@ def describe_error_detail(detail: str, limit: int = SOURCE_LABEL_LIMIT) -> str:
     if budget <= 0:
         return marker
     head = budget // 2
-    return f"{detail[:head]}{marker}{detail[-(budget - head):]}"
+    return f"{detail[:head]}{marker}{detail[-(budget - head) :]}"
 
 
 def is_blocked_ip(ip_text: str) -> bool:
@@ -244,11 +244,18 @@ class UrlValidationPolicy:
         )
 
 
+def _parse_url(url: str):
+    try:
+        return urlparse(url)
+    except ValueError as exc:
+        raise UrlValidationError(f"Invalid URL {describe_media_source(url)!r}") from exc
+
+
 def fast_url_scheme(url: str) -> str:
     """urlparse(url).scheme.lower(), without parsing a data: URL's base64 payload."""
     if url[:5].lower() == "data:":
         return "data"
-    return urlparse(url).scheme.lower()
+    return _parse_url(url).scheme.lower()
 
 
 def check_remote_url_allowed(url: str, policy: UrlValidationPolicy) -> None:
@@ -322,11 +329,12 @@ async def validate_url(url: str, policy: UrlValidationPolicy) -> str:
             "http:// URLs are not allowed; set DYN_MM_ALLOW_INTERNAL=1 to enable"
         )
 
-    host = (urlparse(url).hostname or "").lower()
-    if not host:
+    host = (_parse_url(url).hostname or "").lower()
+    normalized_host = host.rstrip(".")
+    if not normalized_host:
         raise UrlValidationError(f"URL has no host component: {label!r}")
 
-    if not policy.allow_private_ips and host in _BLOCKED_HOSTS:
+    if not policy.allow_private_ips and normalized_host in _BLOCKED_HOSTS:
         raise UrlValidationError(
             f"Host '{describe_media_source(host)}' is blocked "
             "(resolves to internal service)"
@@ -372,7 +380,7 @@ def validate_local_path(path: str, policy: UrlValidationPolicy) -> Path:
     """
     if not policy.allowed_local_path:
         raise UrlValidationError(
-            "Local media paths are not permitted; set " "DYN_MM_LOCAL_PATH to enable"
+            "Local media paths are not permitted; set DYN_MM_LOCAL_PATH to enable"
         )
 
     # ``path`` is client-supplied and unbounded: describe_media_source keeps it
@@ -438,7 +446,7 @@ async def validate_media_url(url: str, policy: UrlValidationPolicy) -> str:
 
     if scheme in ("", "file"):
         # file:// paths are percent-encoded; a bare path is literal.
-        raw_path = unquote(urlparse(url).path) if scheme == "file" else url
+        raw_path = unquote(_parse_url(url).path) if scheme == "file" else url
         resolved = validate_local_path(raw_path, policy)
         return resolved.as_uri()
 
@@ -453,10 +461,12 @@ async def validate_media_reference(reference: str, policy: UrlValidationPolicy) 
     if not reference:
         raise UrlValidationError("Media reference is empty")
 
-    parsed = urlparse(reference)
-    if parsed.scheme.lower() in ("", "file"):
+    scheme = fast_url_scheme(reference)
+    if scheme in ("", "file"):
         # file:// paths are percent-encoded; a bare path is literal.
-        raw_path = unquote(parsed.path) if parsed.scheme else reference
+        raw_path = (
+            unquote(_parse_url(reference).path) if scheme == "file" else reference
+        )
         return str(validate_local_path(raw_path, policy))
     return await validate_url(reference, policy)
 
