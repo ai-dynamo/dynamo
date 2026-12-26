@@ -21,6 +21,7 @@ pub(crate) use registration::EndpointRegistrationManager;
 mod mock;
 pub use mock::{MockDiscovery, SharedMockRegistry};
 mod kv_store;
+pub(crate) use kv_store::INSTANCES_BUCKET;
 pub use kv_store::KVStoreDiscovery;
 
 mod kube;

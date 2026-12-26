@@ -494,6 +494,7 @@ async fn health_handler(state: Arc<SystemStatusState>) -> impl IntoResponse {
     let system_health_lock = system_health.lock();
     let (healthy, endpoints) = system_health_lock.get_health_status();
     let uptime = Some(system_health_lock.uptime());
+    let replica_role = system_health_lock.replica_role;
     drop(system_health_lock);
 
     let healthy_string = if healthy { "ready" } else { "notready" };
@@ -503,11 +504,14 @@ async fn health_handler(state: Arc<SystemStatusState>) -> impl IntoResponse {
         StatusCode::SERVICE_UNAVAILABLE
     };
 
-    let response = json!({
+    let mut response = json!({
         "status": healthy_string,
         "uptime": uptime,
         "endpoints": endpoints,
     });
+    if let Some(role) = replica_role {
+        response["replica_role"] = json!(role);
+    }
 
     tracing::trace!("Response {}", response.to_string());
 
