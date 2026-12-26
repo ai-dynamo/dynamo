@@ -325,6 +325,11 @@ impl PromptRegistry {
     }
 
     #[cfg(test)]
+    pub(super) fn membership_mut(&mut self) -> &mut PromptMembershipTrie {
+        &mut self.membership
+    }
+
+    #[cfg(test)]
     pub(super) fn cleanup_attempts(&self) -> usize {
         self.cleanup_attempts.load(Ordering::Relaxed)
     }

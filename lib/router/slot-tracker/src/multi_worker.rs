@@ -1904,7 +1904,7 @@ mod tests {
     }
 
     struct ChannelSubscriber {
-        rx: mpsc::UnboundedReceiver<anyhow::Result<ActiveSequenceEvent>>,
+        rx: mpsc::Receiver<anyhow::Result<ActiveSequenceEvent>>,
     }
 
     impl SequenceSubscriber for ChannelSubscriber {
@@ -3846,11 +3846,11 @@ mod tests {
             0,
             "test",
         ));
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(1);
         let cancel_token = CancellationToken::new();
         sequences.start_replica_sync(ChannelSubscriber { rx }, cancel_token.clone());
 
-        tx.send(Ok(replica_add("req-1", worker, vec![1, 2, 3])))
+        tx.try_send(Ok(replica_add("req-1", worker, vec![1, 2, 3])))
             .unwrap();
 
         tokio::time::timeout(Duration::from_millis(250), async {
@@ -3865,6 +3865,54 @@ mod tests {
         .unwrap();
 
         cancel_token.cancel();
+    }
+
+    #[tokio::test]
+    async fn replica_sync_applies_a_second_batch_during_prompt_cleanup() {
+        let worker = WorkerWithDpRank::new(1, 0);
+        let (mut sequences, publisher) = make_recording_sequences(HashMap::from([(1, (0, 1))]));
+        sequences.apply_replica_batch(vec![replica_add("seed", worker, vec![1])]);
+        publisher.clear();
+        let seed = sequences.prompt_registry.membership_mut().prepare_sweep(1);
+        let (tx, rx) = mpsc::channel(1);
+        let (drained, done) = std_mpsc::channel();
+
+        // Keep the timeout independent of the runtime in case a synchronous sweep
+        // blocks its only thread. The peer requests use a different trie branch.
+        let peer = tokio::task::spawn_blocking(move || {
+            let _blocked = seed.write();
+            tx.try_send(Ok(replica_add("peer", worker, vec![2])))
+                .unwrap();
+
+            // The sweep records a weak edge before trying to read the locked child.
+            let timeout = Duration::from_secs(5);
+            let deadline = std::time::Instant::now() + timeout;
+            while Arc::weak_count(&seed) == 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "sweep never reached seed"
+                );
+                std::thread::yield_now();
+            }
+            tx.try_send(Ok(replica_free("peer", worker))).unwrap();
+            drop(tx);
+            done.recv_timeout(timeout)
+                .expect("replica sync stalled behind cleanup");
+        });
+
+        sequences
+            .run_replica_sync(ChannelSubscriber { rx }, CancellationToken::new())
+            .await
+            .unwrap();
+        let _ = drained.send(());
+        peer.await.unwrap();
+
+        let batches = publisher.load_batches();
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0][0].active_decode_blocks, 2);
+        assert_eq!(batches[1][0].active_decode_blocks, 1);
+        assert_eq!(sequences.request_index.worker_for("peer"), None);
+        assert_eq!(sequences.request_index.worker_for("seed"), Some(worker));
     }
 
     #[tokio::test]
