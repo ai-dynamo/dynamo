@@ -739,6 +739,7 @@ class DynamoVllmConfig(ConfigBase):
         self._validate_transcription_worker_exclusivity()
         self._validate_realtime_worker_exclusivity()
         self._validate_classify_worker_exclusivity()
+        self._validate_text_mode_lora()
         self._validate_custom_encoder()
         self._validate_freeze_gc_after_init()
         self._load_explicit_benchmark_points()
@@ -1203,6 +1204,22 @@ class DynamoVllmConfig(ConfigBase):
         if getattr(getattr(self, "engine_args", None), "enable_lora", False):
             raise ValueError(
                 "--transcription-worker cannot be combined with --enable-lora."
+            )
+
+    def _validate_text_mode_lora(self) -> None:
+        if not self.use_vllm_tokenizer or self.embedding_worker:
+            return
+        if self.disaggregation_mode not in (
+            DisaggregationMode.AGGREGATED,
+            DisaggregationMode.DECODE,
+        ):
+            return
+        if getattr(getattr(self, "engine_args", None), "enable_lora", False):
+            raise ValueError(
+                "--use-vllm-tokenizer cannot be combined with --enable-lora. "
+                "The text-mode handler does not forward lora_request to the "
+                "engine, so an adapter-targeted request would silently run "
+                "against the base model. Remove --use-vllm-tokenizer."
             )
 
     def _validate_classify_worker_exclusivity(self) -> None:

@@ -200,6 +200,13 @@ def test_custom_jinja_template_valid_path(mock_vllm_cli):
     )
 
 
+def test_vllm_tokenizer_rejects_lora(mock_vllm_cli):
+    mock_vllm_cli("--model", "Qwen/Qwen3-0.6B", "--use-vllm-tokenizer", "--enable-lora")
+
+    with pytest.raises(ValueError, match="--use-vllm-tokenizer cannot be combined"):
+        parse_args()
+
+
 def test_custom_jinja_template_rejects_vllm_tokenizer(mock_vllm_cli):
     mock_vllm_cli(
         "--model",
