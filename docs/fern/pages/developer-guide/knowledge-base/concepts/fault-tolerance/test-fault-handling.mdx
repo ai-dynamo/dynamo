@@ -264,7 +264,7 @@ Migration and cancellation start in the frontend and the Dynamo runtime, so kill
 <AccordionGroup>
 <Accordion title="Streams fail even though migration is on">
 
-Check the frontend log for `Request migration enabled (limit: 3)` at startup. Migration is skipped for requests with `n > 1` and for guided decoding (structured output); see [Known Limitations](../../../../kubernetes/fault-tolerance/request-migration.md#known-limitations). A request also fails once it has used its migration limit, so a test that kills every worker fails.
+Check the frontend log for `Request migration enabled (limit: 3)` at startup. Migration is skipped for requests with `n > 1`, and for guided-decoding (structured output) requests once they have generated a token; see [Known Limitations](../../../../kubernetes/fault-tolerance/request-migration.md#known-limitations). A request also fails once it has used its migration limit, so a test that kills every worker fails.
 
 </Accordion>
 <Accordion title="All streams land on one worker">

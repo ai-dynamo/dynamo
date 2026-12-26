@@ -551,25 +551,15 @@ where
         // `jail_seed` / `track_response`), but generated-token penalties and thinking-token
         // budgets are not.
 
-        // Disable migration for structured-output (guided-decoding) requests.
-        // Inference backends initialize the guided-decoding FSM (finite state machine) fresh
-        // for every new request and only advance it on newly-generated tokens, not on
-        // context/prompt tokens. Migrating a partial structured-output response would replay
-        // already-generated tokens as context, causing the FSM to restart from the schema
-        // root and producing duplicated or nested JSON. This applies to all backends
-        // (vLLM, SGLang, TRT-LLM) equally. Propagate the error cleanly instead.
-        if preprocessed_request
-            .sampling_options
-            .guided_decoding
-            .is_some()
-        {
-            if retries_left > 0 {
-                tracing::warn!(
-                    "Guided-decoding request: migration disabled — FSM state is not transferable (applies to all backends)"
-                );
-            }
-            retries_left = 0;
-        }
+        // Structured-output (guided-decoding) requests can migrate until the first token
+        // comes back. Inference backends initialize the guided-decoding FSM (finite state
+        // machine) fresh for every new request and only advance it on newly-generated
+        // tokens, not on context/prompt tokens. Migrating a partial structured-output
+        // response would replay already-generated tokens as context, causing the FSM to
+        // restart from the schema root and producing duplicated or nested JSON. This
+        // applies to all backends (vLLM, SGLang, TRT-LLM) equally. A retry before any
+        // token has been generated has no FSM state to lose, so the exclusion is applied
+        // in `track_response` when the first token is recorded.
 
         if preprocessed_request.sampling_options.n.unwrap_or(1) > 1 {
             if retries_left > 0 {
@@ -1018,6 +1008,19 @@ where
         // counter already at zero; keeping this behind the replay guard below
         // would drop its tokens from `migration retries exhausted`.
         self.completed_tokens += token_ids.len();
+
+        // A guided-decoding request has no FSM state to lose until its first token, so a
+        // retry before then is safe. Once any token has been delivered, disable migration
+        // for the rest of the request: the FSM state is not transferable (see `build`).
+        if !token_ids.is_empty() && self.request.sampling_options.guided_decoding.is_some() {
+            if self.attempts.has_remaining() {
+                tracing::warn!(
+                    "Guided-decoding request: migration disabled after first token — FSM state is not transferable (applies to all backends)"
+                );
+            }
+            self.attempts.disable();
+            self.release_replay_state_if_final();
+        }
 
         // Everything past this point rebuilds replay state for a *future*
         // attempt. Once no retry can happen there is nothing to replay onto,
@@ -3645,8 +3648,9 @@ mod tests {
     /// from the schema root while treating already-generated tokens as context, producing
     /// duplicated or nested JSON in the final response.
     ///
-    /// Fix: Disable migration for structured-output requests by zeroing retries_left in
-    /// RetryManager::build() when guided_decoding is set, propagating the error cleanly.
+    /// Fix: Disable migration for structured-output requests once the first token is
+    /// recorded in RetryManager::track_response() when guided_decoding is set, propagating
+    /// the error cleanly.
     ///
     /// Expected behavior BEFORE fix: All 10 responses received (migration happened — wrong)
     /// Expected behavior AFTER fix: 3 successful + 1 error (migration blocked — correct)
@@ -3729,6 +3733,68 @@ mod tests {
             ErrorType::Disconnected,
             "Error type should be Disconnected"
         );
+    }
+
+    /// A guided-decoding request that fails before its first token has no FSM state to
+    /// lose, so migration still resends it. Once any token has been delivered the
+    /// exclusion applies (see `test_retry_manager_no_migration_for_guided_decoding`).
+    #[tokio::test]
+    async fn test_retry_manager_migrates_guided_decoding_before_first_token() {
+        dynamo_runtime::logging::init();
+
+        let context_id = uuid::Uuid::new_v4().to_string();
+        let mut request = create_mock_request(10);
+        request.sampling_options.guided_decoding = Some(GuidedDecodingOptions::new(
+            Some(serde_json::json!({"type": "object", "properties": {"name": {"type": "string"}}})),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+
+        // The first worker fails before it emits a token.
+        let mock_engine = Arc::new(MockEngine::new(
+            MockBehavior::MidStreamFail { fail_after: 0 },
+            10,
+            100,
+            context_id.clone(),
+        ));
+        let next_generate: ServerStreamingEngine<PreprocessedRequest, Annotated<BackendOutput>> =
+            mock_engine;
+
+        let ctx = Arc::new(Controller::new(context_id.clone()));
+        let metrics = Arc::new(Metrics::new());
+        let mut retry_manager = RetryManager::build(
+            ctx,
+            BTreeMap::new(),
+            request,
+            next_generate,
+            3,
+            None,
+            Arc::new(TEST_MODEL.to_string()),
+            metrics.clone(),
+            None,
+        )
+        .await
+        .expect("Failed to build RetryManager");
+
+        let mut responses = Vec::new();
+        while let Some(response) = retry_manager.next().await {
+            responses.push(response);
+        }
+
+        assert_eq!(responses.len(), 10);
+        for (i, response) in responses.iter().enumerate() {
+            assert!(response.err().is_none());
+            if let Some(output) = &response.data {
+                assert_eq!(output.token_ids, vec![101 + i as u32]);
+            }
+        }
+
+        assert_eq!(metrics.get_migration_new_request_count(TEST_MODEL), 0);
+        assert_eq!(metrics.get_migration_ongoing_request_count(TEST_MODEL), 1);
     }
 
     /// Test case 9: max_seq_len exceeded limit + 1 disables migration
