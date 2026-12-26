@@ -20,8 +20,8 @@ PERF_MODEL = {
 
 
 def main() -> None:
-    # Keep this smoke offline: the model config ships in the AISimulate wheel,
-    # and CI fetches the operation-latency tables in the step before this one.
+    # CI prepares both the model configuration and the operation-latency tables.
+    os.environ["AISIM_DATA_OFFLINE"] = "1"
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
     # An old AIS input only warns; here it fails, so the smoke stays on the

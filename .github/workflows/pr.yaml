@@ -1140,6 +1140,10 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: python -c "from aisim_core.data.default_systems import default_systems_path; default_systems_path()"
+      - name: Fetch the model configuration for the offline router smoke
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: python -m aisim data fetch --category model-config --model Qwen/Qwen3-32B
       - name: Validate router-side AIC in the frontend image
         working-directory: /workspace
         run: python tests/frontend/router_ais_image_smoke.py
