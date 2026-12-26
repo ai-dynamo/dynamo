@@ -158,6 +158,7 @@ impl BenchHost {
         let load = HostLoad {
             prefill_estimator: None,
             overloaded_workers: Some(Arc::new(move || Some(Arc::clone(&none_overloaded)))),
+            overloaded_ranks: None,
             available_workers: Some(Arc::new(move || Some(Arc::clone(&all_workers)))),
             reject_thresholds: busy
                 .is_configured()

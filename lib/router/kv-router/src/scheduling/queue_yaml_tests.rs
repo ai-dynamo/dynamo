@@ -121,6 +121,7 @@ fn make_queue_with_profile_sender_and_reject(
         None,
         None,
         None,
+        None,
         reject_thresholds,
     ));
     (queue, slots, cfg_tx)
