@@ -3498,6 +3498,58 @@ def test_maybe_freeze_gc_after_init_runs_once(monkeypatch, enabled):
     assert freeze.call_count == (1 if enabled else 0)
 
 
+def _stub_register_vllm_model_deps(monkeypatch, vllm_main, dp_size=1):
+    # Keep the real runtime config and LoRA capacity calculation; stub unrelated
+    # capability publishers so tests check the card passed to registration.
+    for name in (
+        "publish_json_multimodal_capability",
+        "publish_vllm_structural_tag_reasoning_policy",
+        "publish_vllm_structural_tag_backend",
+        "publish_vllm_llguidance_lark_grammar",
+        "publish_vllm_qwen_video_processor_contract",
+        "publish_vllm_nemotron_video_processor_contract",
+        "publish_vllm_decision_capability",
+        "apply_data_parallel_runtime_config",
+        "publish_kv_hint_capabilities",
+        "publish_vllm_token_budget",
+        "publish_vllm_max_logprobs",
+        "apply_topology_config",
+        "_register_model_source_path",
+        "build_router_config",
+        "should_register_model_ignore_weights",
+    ):
+        monkeypatch.setattr(vllm_main, name, Mock())
+    monkeypatch.setattr(vllm_main, "get_dp_range_for_worker", lambda _: (0, dp_size))
+    monkeypatch.setattr(vllm_main, "state_agent_settings", lambda _: None)
+    monkeypatch.setattr(
+        vllm_main, "publish_engine_generate_capability", lambda *_: False
+    )
+    monkeypatch.setattr(vllm_main, "get_spec_decode_runtime_data", lambda *_: None)
+    monkeypatch.setattr(
+        vllm_main, "create_frontend_media_config", lambda _: (None, None)
+    )
+
+
+def _register_vllm_model_config(enable_lora=False):
+    return Mock(
+        freeze_gc_after_init=True,
+        dyn_default_thinking_mode=None,
+        dyn_tool_call_parser=None,
+        dyn_reasoning_parser=None,
+        enable_local_indexer=False,
+        use_kv_events=False,
+        kv_state_endpoint=None,
+        exclude_tools_when_tool_choice_none=False,
+        structural_tag=None,
+        engine_args=SimpleNamespace(
+            enable_lora=enable_lora,
+            max_loras=3,
+            stream_interval=None,
+            kv_transfer_config=None,
+        ),
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("enable_lora", [True, False])
 @pytest.mark.parametrize(
@@ -3535,36 +3587,8 @@ async def test_register_vllm_model_publishes_lora_registration_contract(
             assert kwargs["max_gpu_lora_count"] is None
 
     monkeypatch.setattr(vllm_main, "register_model", fake_register_model)
-    # Keep the real runtime config and LoRA capacity calculation; stub unrelated
-    # capability publishers so this checks the card passed to registration.
-    for name in (
-        "publish_json_multimodal_capability",
-        "publish_vllm_structural_tag_reasoning_policy",
-        "publish_vllm_structural_tag_backend",
-        "publish_vllm_llguidance_lark_grammar",
-        "publish_vllm_qwen_video_processor_contract",
-        "publish_vllm_nemotron_video_processor_contract",
-        "publish_vllm_decision_capability",
-        "apply_data_parallel_runtime_config",
-        "publish_kv_hint_capabilities",
-        "publish_vllm_token_budget",
-        "publish_vllm_max_logprobs",
-        "apply_topology_config",
-        "_register_model_source_path",
-        "build_router_config",
-        "should_register_model_ignore_weights",
-    ):
-        monkeypatch.setattr(vllm_main, name, Mock())
-    monkeypatch.setattr(vllm_main, "get_dp_range_for_worker", lambda _: (0, 1))
-    monkeypatch.setattr(vllm_main, "state_agent_settings", lambda _: None)
-    monkeypatch.setattr(
-        vllm_main, "publish_engine_generate_capability", lambda *_: False
-    )
+    _stub_register_vllm_model_deps(monkeypatch, vllm_main)
     monkeypatch.setattr(vllm_main, "per_rank_kv_blocks", lambda blocks, _: blocks)
-    monkeypatch.setattr(vllm_main, "get_spec_decode_runtime_data", lambda *_: None)
-    monkeypatch.setattr(
-        vllm_main, "create_frontend_media_config", lambda _: (None, None)
-    )
     monkeypatch.setattr(
         vllm_main,
         "get_engine_cache_info",
@@ -3577,23 +3601,7 @@ async def test_register_vllm_model_publishes_lora_registration_contract(
         },
     )
 
-    config = Mock(
-        freeze_gc_after_init=True,
-        dyn_default_thinking_mode=None,
-        dyn_tool_call_parser=None,
-        dyn_reasoning_parser=None,
-        enable_local_indexer=False,
-        use_kv_events=False,
-        kv_state_endpoint=None,
-        exclude_tools_when_tool_choice_none=False,
-        structural_tag=None,
-        engine_args=SimpleNamespace(
-            enable_lora=enable_lora,
-            max_loras=3,
-            stream_interval=None,
-            kv_transfer_config=None,
-        ),
-    )
+    config = _register_vllm_model_config(enable_lora)
     vllm_config = Mock(lora_config=None, model_config=Mock(max_model_len=2048))
     vllm_config.num_hash_lookahead_tokens = 0
 
@@ -3608,6 +3616,59 @@ async def test_register_vllm_model_publishes_lora_registration_contract(
     )
 
     assert order == ["freeze_gc_heap", "register_model"]
+
+
+async def _register_with_num_gpu_blocks(monkeypatch, num_gpu_blocks, dp_size=1):
+    vllm_main = _load_vllm_main()
+    register_model = AsyncMock()
+    monkeypatch.setattr(vllm_main, "register_model", register_model)
+    monkeypatch.setattr(vllm_main, "freeze_gc_heap", Mock())
+    monkeypatch.setattr(vllm_main, "_gc_frozen_after_init", False)
+    _stub_register_vllm_model_deps(monkeypatch, vllm_main, dp_size)
+    # get_engine_cache_info runs for real against this config.
+    vllm_config = Mock(
+        lora_config=None,
+        model_config=Mock(max_model_len=2048),
+        additional_config=None,
+        cache_config=SimpleNamespace(num_gpu_blocks=num_gpu_blocks, block_size=16),
+        scheduler_config=SimpleNamespace(max_num_seqs=8, max_num_batched_tokens=512),
+    )
+    vllm_config.num_hash_lookahead_tokens = 0
+
+    await vllm_main.register_vllm_model(
+        dynamo_llm.ModelInput.Tokens,
+        dynamo_llm.ModelType.Chat,
+        Mock(),
+        _register_vllm_model_config(),
+        SimpleNamespace(vllm_config=vllm_config),
+        vllm_config,
+        worker_type=dynamo_llm.WorkerType.Aggregated,
+    )
+    return register_model
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "num_gpu_blocks,dp_size,expected",
+    [(4096, 1, 4096), (4096, 2, 2048), (0, 1, 0)],
+)
+async def test_register_vllm_model_publishes_engine_kv_blocks(
+    monkeypatch, num_gpu_blocks, dp_size, expected
+):
+    register_model = await _register_with_num_gpu_blocks(
+        monkeypatch, num_gpu_blocks, dp_size
+    )
+
+    runtime_config = register_model.await_args.kwargs["runtime_config"]
+    assert runtime_config.total_kv_blocks == expected
+
+
+@pytest.mark.asyncio
+async def test_register_vllm_model_rejects_missing_num_gpu_blocks(monkeypatch):
+    with pytest.raises(RuntimeError, match="num_gpu_blocks"):
+        await _register_with_num_gpu_blocks(monkeypatch, None)
+
+    _load_vllm_main().register_model.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
