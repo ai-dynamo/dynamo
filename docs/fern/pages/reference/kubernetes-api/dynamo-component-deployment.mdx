@@ -509,7 +509,7 @@ Groups opt-in preview features for a component. Referenced by `experimental`. Ne
     The DRA `DeviceClass` to request GPUs from.
   </ParamField>
   <ParamField path="extraClientContainers" type="[]string">
-    Additional user-declared containers that should be wired as GMS clients in service pods. `SnapshotJob` capture Pod clients are declared under `checkpoint.job.gmsClientContainers` instead. In each rendered pod, only matching container names are wired; absent names are ignored. Each name must match `^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`, 1–63 characters.
+    Additional user-declared containers that should be wired as GMS clients in service pods. `SnapshotJob` capture Pod clients are declared under `checkpoint.job.gmsClientContainers` instead. Supported only with `mode: IntraPod`, the default; admission rejects a non-empty list when `mode` is `InterPod`. Every name must match a container in `podTemplate.spec.containers` and may appear only once. Admission rejects a name that matches no container; if admission is bypassed, the operator fails to render the pod instead. Each name must match `^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`, 1–63 characters.
   </ParamField>
   <ParamField path="extraClientPods" type="[]GMSClientPodSpec">
     Additional GMS client pods for inter-pod GMS. Reserved for future use and rejected until inter-pod client orchestration is wired.
