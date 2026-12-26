@@ -63,7 +63,7 @@ pub(crate) fn check_schema_release(reported: &str) -> Result<(), String> {
 pub use client::generate_stream;
 /// The transport types of [`TrtllmEngineOptions`].
 pub use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
-pub use engine::{TrtllmEngine, TrtllmEngineOptions};
+pub use engine::{DEFAULT_DECODE_CANCEL_DRAIN_TIMEOUT_SECS, TrtllmEngine, TrtllmEngineOptions};
 pub use headless::TrtllmFollower;
 pub use node::TrtllmNode;
 
