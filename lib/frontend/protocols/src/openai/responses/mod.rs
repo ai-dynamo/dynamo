@@ -55,12 +55,34 @@ use uuid::Uuid;
 use validator::Validate;
 
 use super::chat_completions::{NvCreateChatCompletionRequest, NvCreateChatCompletionResponse};
+use super::common_ext::CommonExt;
 #[cfg(test)]
 use super::tools::custom_input;
 use super::{OpenAISamplingOptionsProvider, OpenAIStopConditionsProvider};
 use crate::anthropic::types::backend_id_occurrence;
 use crate::nvext::{NvExt, NvExtProvider};
 use crate::openai::validate::DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION;
+
+/// Top-level request members that describe the client or its conversation.
+/// They do not change generation, so they are accepted without being forwarded.
+const METADATA_FIELDS: &[&str] = &[
+    "client_metadata",
+    "conversation_params",
+    "prompt_cache_options",
+    "user",
+];
+
+/// Collect the members no typed field takes, leaving out nulls and [`METADATA_FIELDS`].
+fn deserialize_extra_fields<'de, D>(
+    deserializer: D,
+) -> Result<HashMap<String, serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut fields = HashMap::<String, serde_json::Value>::deserialize(deserializer)?;
+    fields.retain(|key, value| !value.is_null() && !METADATA_FIELDS.contains(&key.as_str()));
+    Ok(fields)
+}
 
 /// Request body for `POST /v1/responses`.
 #[derive(ToSchema, Serialize, Deserialize, Validate, Debug, Clone, Default)]
@@ -95,6 +117,34 @@ pub struct NvCreateResponse {
     /// `thinking_token_budget` sampling parameter when supported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_token_budget: Option<u32>,
+
+    /// Extension fields shared with Chat Completions (`top_k`, `min_p`,
+    /// `repetition_penalty`, ...), forwarded to the converted chat request.
+    #[serde(flatten, default)]
+    pub common: CommonExt,
+
+    /// Chat Completions sampling fields that the Responses API does not define,
+    /// forwarded to the converted chat request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frequency_penalty: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence_penalty: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Object)]
+    pub logit_bias: Option<HashMap<String, serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
+
+    /// Catch-all for the remaining fields, forwarded to the converted chat
+    /// request, whose validation accepts the named passthrough fields and
+    /// rejects the others.
+    #[serde(
+        flatten,
+        default,
+        skip_serializing,
+        deserialize_with = "deserialize_extra_fields"
+    )]
+    pub unsupported_fields: HashMap<String, serde_json::Value>,
 }
 
 #[derive(ToSchema, Deserialize, Validate, Debug, Clone)]
@@ -281,11 +331,11 @@ impl OpenAISamplingOptionsProvider for NvCreateResponse {
     }
 
     fn get_frequency_penalty(&self) -> Option<f32> {
-        None
+        self.frequency_penalty
     }
 
     fn get_presence_penalty(&self) -> Option<f32> {
-        None
+        self.presence_penalty
     }
 
     fn nvext(&self) -> Option<&NvExt> {
@@ -293,7 +343,7 @@ impl OpenAISamplingOptionsProvider for NvCreateResponse {
     }
 
     fn get_seed(&self) -> Option<i64> {
-        None
+        self.seed
     }
 
     fn get_n(&self) -> Option<u8> {
@@ -1329,6 +1379,10 @@ impl TryFrom<NvCreateResponse> for NvCreateChatCompletionRequest {
                 model: resp.inner.model.unwrap_or_default(),
                 temperature: resp.inner.temperature,
                 top_p: resp.inner.top_p,
+                frequency_penalty: resp.frequency_penalty,
+                presence_penalty: resp.presence_penalty,
+                logit_bias: resp.logit_bias,
+                seed: resp.seed,
                 max_completion_tokens: resp.inner.max_output_tokens,
                 store: resp.inner.store,
                 parallel_tool_calls: resp.inner.parallel_tool_calls,
@@ -1346,7 +1400,7 @@ impl TryFrom<NvCreateResponse> for NvCreateChatCompletionRequest {
                 service_tier,
                 ..Default::default()
             },
-            common: Default::default(),
+            common: resp.common,
             responses_tools,
             chat_template_tools: None,
             nvext: resp.nvext,
@@ -1355,7 +1409,7 @@ impl TryFrom<NvCreateResponse> for NvCreateChatCompletionRequest {
             thinking_token_budget: resp.thinking_token_budget,
             media_io_kwargs: None,
             return_tokens_as_token_ids: None,
-            unsupported_fields: Default::default(),
+            unsupported_fields: resp.unsupported_fields,
         })
     }
 }
@@ -1447,12 +1501,8 @@ pub struct ResponseParams {
     /// Requested top-k per token, echoed on the response object.
     pub top_logprobs: Option<u8>,
     pub truncation: Option<Truncation>,
-    /// OpenResponses spec requires these fields on the response body. Upstream
-    /// `CreateResponse` doesn't model them on the request yet, so for now they
-    /// pass through as `None`; the response serializer defaults to 0.0 (the
-    /// effective sglang default). Wired through `ResponseParams` anyway so
-    /// that when upstream relaxes or we shadow `CreateResponse`, threading a
-    /// real value becomes a one-line change at the request-extraction site.
+    /// OpenResponses spec requires these fields on the response body. The
+    /// response serializer defaults to 0.0 when the request leaves them out.
     pub presence_penalty: Option<f32>,
     pub frequency_penalty: Option<f32>,
     /// Pass-through metadata fields. Codex and other clients send these as
@@ -2148,7 +2198,7 @@ mod tests {
 
     use super::*;
     use crate::types::openai::chat_completions::NvCreateChatCompletionResponse;
-    use crate::worker::StopConditionsProvider;
+    use crate::worker::{SamplingOptionsProvider, StopConditionsProvider};
 
     fn make_response_with_input(text: &str) -> NvCreateResponse {
         NvCreateResponse {
@@ -2186,7 +2236,7 @@ mod tests {
             },
             nvext: None,
             chat_template_args: None,
-            thinking_token_budget: None,
+            ..Default::default()
         }
     }
 
@@ -2476,6 +2526,81 @@ mod tests {
             make_response_with_input("hi there").try_into().unwrap();
 
         assert!(nv_req.chat_template_args.is_none());
+    }
+
+    #[test]
+    fn sampling_extensions_survive_the_conversion() {
+        let req: NvCreateResponse = serde_json::from_value(serde_json::json!({
+            "model": "test-model",
+            "input": "hi",
+            "max_tokens": 8,
+            "top_k": 1,
+            "min_p": 0.25,
+            "repetition_penalty": 1.5,
+            "presence_penalty": 0.5,
+            "frequency_penalty": -0.5,
+            "logit_bias": {"42": 100},
+            "seed": 7,
+            "allowed_token_ids": [1, 2],
+        }))
+        .unwrap();
+        // The deprecated spelling still belongs to `max_output_tokens`.
+        assert_eq!(req.inner.max_output_tokens, Some(8));
+
+        let chat_req: NvCreateChatCompletionRequest = req.try_into().unwrap();
+        chat_req.validate_with_max_top_logprobs(20).unwrap();
+        let sampling = chat_req.extract_sampling_options().unwrap();
+        assert_eq!(sampling.top_k, Some(1));
+        assert_eq!(sampling.min_p, Some(0.25));
+        assert_eq!(sampling.repetition_penalty, Some(1.5));
+        assert_eq!(sampling.presence_penalty, Some(0.5));
+        assert_eq!(sampling.frequency_penalty, Some(-0.5));
+        assert_eq!(sampling.logit_bias, Some(HashMap::from([(42, 100.0)])));
+        assert_eq!(sampling.seed, Some(7));
+        assert_eq!(
+            chat_req.passthrough_extra_fields().collect::<Vec<_>>(),
+            [("allowed_token_ids", &serde_json::json!([1, 2]))]
+        );
+    }
+
+    #[test]
+    fn absent_sampling_extensions_stay_absent() {
+        let req: NvCreateResponse = serde_json::from_value(serde_json::json!({
+            "model": "test-model", "input": "hi", "temperature": 0.5, "top_p": 0.9,
+            "top_k": null, "seed": null, "logit_bias": null, "allowed_token_ids": null,
+        }))
+        .unwrap();
+        let chat_req: NvCreateChatCompletionRequest = req.try_into().unwrap();
+        let body = serde_json::to_value(&chat_req).unwrap();
+        for field in [
+            "top_k",
+            "min_p",
+            "repetition_penalty",
+            "presence_penalty",
+            "frequency_penalty",
+            "logit_bias",
+            "seed",
+        ] {
+            assert!(body.get(field).is_none(), "{field} must stay absent");
+        }
+        assert!(chat_req.unsupported_fields.is_empty());
+    }
+
+    #[test]
+    fn unknown_fields_are_rejected_and_client_metadata_is_not() {
+        let convert = |field: &str, value: serde_json::Value| {
+            let mut body = serde_json::json!({"model": "test-model", "input": "hi"});
+            body[field] = value;
+            let req: NvCreateResponse = serde_json::from_value(body).unwrap();
+            let chat_req: NvCreateChatCompletionRequest = req.try_into().unwrap();
+            chat_req.validate_with_max_top_logprobs(20)
+        };
+        for field in METADATA_FIELDS {
+            convert(field, serde_json::json!({"thread_id": "t"})).unwrap();
+        }
+        convert("best_of", serde_json::Value::Null).unwrap();
+        let error = convert("best_of", serde_json::json!(2)).unwrap_err();
+        assert_eq!(error.to_string(), "Unsupported parameter(s): `best_of`");
     }
 
     #[test]
@@ -3290,7 +3415,7 @@ mod tests {
                 },
                 nvext: None,
                 chat_template_args: None,
-                thinking_token_budget: None,
+                ..Default::default()
             };
 
             let chat_req: NvCreateChatCompletionRequest = req.try_into().unwrap();
