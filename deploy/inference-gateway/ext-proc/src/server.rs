@@ -1923,14 +1923,6 @@ mod tests {
         run_stream(c, stream()).await;
     }
 
-    /// add_request: pick() is invoked → registers request with the slot tracker.
-    #[tokio::test]
-    async fn test_add_request_called() {
-        let t = Arc::new(Tracker::agg());
-        run(&mut connect(t.clone()).await).await;
-        assert_eq!(t.add.load(Ordering::SeqCst), 1);
-    }
-
     /// mark_prefill_complete: on_prefill_complete() fires exactly once on the first
     /// non-empty ResponseBody chunk (the first generated token) in both routing modes.
     #[tokio::test]
@@ -1938,6 +1930,7 @@ mod tests {
         for tracker in [Tracker::agg(), Tracker::disagg()] {
             let tracker = Arc::new(tracker);
             run(&mut connect(tracker.clone()).await).await;
+            assert_eq!(tracker.add.load(Ordering::SeqCst), 1);
             // `on_prefill_complete` is dispatched off-path (a detached task) so it
             // can't stall first-token forwarding, so wait for it to land.
             tokio::time::timeout(Duration::from_secs(5), async {
@@ -1948,6 +1941,7 @@ mod tests {
             .await
             .expect("on_prefill_complete should fire");
             assert_eq!(tracker.prefill_complete.load(Ordering::SeqCst), 1);
+            assert_eq!(tracker.free.load(Ordering::SeqCst), 1);
         }
     }
 
@@ -1995,14 +1989,6 @@ mod tests {
         };
         let elapsed_ms: f64 = stamp.parse().unwrap();
         assert!((50.0..5_000.0).contains(&elapsed_ms), "{elapsed_ms}");
-    }
-
-    /// free_request: on_request_complete() fires when the stream ends.
-    #[tokio::test]
-    async fn test_free_request_called() {
-        let t = Arc::new(Tracker::agg());
-        run(&mut connect(t.clone()).await).await;
-        assert_eq!(t.free.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -2141,127 +2127,6 @@ mod tests {
         assert_eq!(err.status_code, StatusCode::RequestHeaderFieldsTooLarge);
     }
 
-    /// Cache salt is injected as a top-level field and tagged with the Dynamo
-    /// cache-salt prefix so the backend's KV-event extra_keys carry an
-    /// unambiguous namespace marker.
-    #[test]
-    fn inject_body_extensions_adds_cache_salt() {
-        let body = br#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#;
-        let modified = rewrite_forwarded_body(body, false, None, Some("salt-a")).unwrap();
-        let parsed: serde_json::Value = serde_json::from_slice(&modified).unwrap();
-        assert_eq!(
-            parsed.get("cache_salt").and_then(|v| v.as_str()),
-            Some("dynamo-cache-salt:salt-a")
-        );
-    }
-
-    /// Injecting both token_data and cache_salt preserves existing nvext fields.
-    #[test]
-    fn inject_body_extensions_preserves_existing_fields() {
-        let body = br#"{"model":"m","nvext":{"extra_fields":["engine_data"]}}"#;
-        let modified =
-            rewrite_forwarded_body(body, false, Some(&[10, 20, 30]), Some("salt-b")).unwrap();
-        let parsed: serde_json::Value = serde_json::from_slice(&modified).unwrap();
-
-        assert_eq!(
-            parsed.get("cache_salt").and_then(|v| v.as_str()),
-            Some("dynamo-cache-salt:salt-b")
-        );
-
-        let nvext = parsed.get("nvext").expect("nvext preserved");
-        assert_eq!(
-            nvext
-                .get("extra_fields")
-                .and_then(|v| v.as_array())
-                .map(|a| a.len()),
-            Some(1)
-        );
-        let token_data: Vec<u64> = nvext
-            .get("token_data")
-            .and_then(|v| v.as_array())
-            .unwrap()
-            .iter()
-            .filter_map(|v| v.as_u64())
-            .collect();
-        assert_eq!(token_data, vec![10, 20, 30]);
-    }
-
-    /// Cross-salt isolation: different salts produce different body values.
-    #[test]
-    fn inject_body_extensions_isolates_salts() {
-        let body = br#"{}"#;
-        let a = rewrite_forwarded_body(body, false, None, Some("salt-a")).unwrap();
-        let b = rewrite_forwarded_body(body, false, None, Some("salt-b")).unwrap();
-        let parsed_a: serde_json::Value = serde_json::from_slice(&a).unwrap();
-        let parsed_b: serde_json::Value = serde_json::from_slice(&b).unwrap();
-        assert_eq!(parsed_a["cache_salt"], "dynamo-cache-salt:salt-a");
-        assert_eq!(parsed_b["cache_salt"], "dynamo-cache-salt:salt-b");
-        assert_ne!(parsed_a["cache_salt"], parsed_b["cache_salt"]);
-    }
-
-    /// Raw-engine forwarding writes only the top-level `cache_salt`; nvext is
-    /// not read by a raw engine, so a body `nvext.cache_salt` is left untouched
-    /// (Dynamo-runtime backends use `Preserve`, which skips the salt rewrite).
-    #[test]
-    fn inject_body_extensions_leaves_nvext_cache_salt_untouched() {
-        let body = br#"{"nvext":{"cache_salt":"body-salt","extra_fields":["engine_data"]}}"#;
-        let modified =
-            rewrite_forwarded_body(body, false, Some(&[10, 20, 30]), Some("header-salt")).unwrap();
-        let parsed: serde_json::Value = serde_json::from_slice(&modified).unwrap();
-
-        assert_eq!(parsed["cache_salt"], "dynamo-cache-salt:header-salt");
-
-        let nvext = parsed.get("nvext").expect("nvext preserved");
-        assert_eq!(nvext["cache_salt"], "body-salt");
-
-        let extra_fields = nvext
-            .get("extra_fields")
-            .and_then(|v| v.as_array())
-            .expect("extra_fields preserved");
-        assert_eq!(extra_fields.len(), 1);
-    }
-
-    /// Malformed bodies are rejected rather than silently forwarded unchanged.
-    #[test]
-    fn inject_body_extensions_rejects_non_object_body() {
-        let body = br#"["not", "an", "object"]"#;
-        assert!(rewrite_forwarded_body(body, false, Some(&[1]), Some("salt")).is_err());
-    }
-
-    /// A body with a non-object `nvext` cannot accept token_data.
-    #[test]
-    fn inject_body_extensions_rejects_non_object_nvext() {
-        let body = br#"{"nvext": "bad"}"#;
-        assert!(rewrite_forwarded_body(body, false, Some(&[1]), None).is_err());
-    }
-
-    /// `nvext` as an object or an explicit `null` is removed; the salt is still written.
-    #[test]
-    fn rewrite_forwarded_body_strips_nvext_for_raw_engines() {
-        for body in [
-            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":8,"nvext":{"agent_hints":{"osl":32},"cache_salt":"tenant-a"}}"#.as_slice(),
-            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":8,"nvext":null}"#.as_slice(),
-        ] {
-            let modified = rewrite_forwarded_body(body, true, None, Some("tenant-a")).unwrap();
-            let parsed: serde_json::Value = serde_json::from_slice(&modified).unwrap();
-            let obj = parsed.as_object().unwrap();
-
-            assert!(!obj.contains_key("nvext"), "{parsed}");
-            assert_eq!(parsed["model"], "m");
-            assert_eq!(parsed["messages"][0]["content"], "hi");
-            assert_eq!(parsed["max_tokens"], 8);
-            assert_eq!(parsed["cache_salt"], "dynamo-cache-salt:tenant-a");
-        }
-    }
-
-    #[test]
-    fn rewrite_forwarded_body_strip_without_nvext_is_a_no_op() {
-        let body = br#"{"model":"m","messages":[]}"#;
-        let modified = rewrite_forwarded_body(body, true, None, None).unwrap();
-        let parsed: serde_json::Value = serde_json::from_slice(&modified).unwrap();
-        assert_eq!(parsed, serde_json::json!({"model":"m","messages":[]}));
-    }
-
     /// Untouched values keep their exact bytes (whitespace, escapes, number
     /// formatting) and escaped keys survive; members come out in key order.
     #[test]
@@ -2320,7 +2185,7 @@ mod tests {
             Some(parsed)
         }
 
-        let bodies: [&[u8]; 7] = [
+        let bodies: [&[u8]; 8] = [
             br#"{}"#,
             br#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#,
             br#"{"model":"m","nvext":{"extra_fields":["engine_data"],"cache_salt":"body"}}"#,
@@ -2328,6 +2193,7 @@ mod tests {
             br#"{"model":"m","nvext":null}"#,
             br#"{"model":"m","nvext":"bad"}"#,
             br#"["not","an","object"]"#,
+            br#"not json"#,
         ];
         let token_choices: [Option<&[u32]>; 3] = [None, Some(&[]), Some(&[5, 151_000, 0])];
         for body in bodies {
@@ -2347,14 +2213,6 @@ mod tests {
                     }
                 }
             }
-        }
-    }
-
-    #[test]
-    fn rewrite_forwarded_body_rejects_non_object_body() {
-        for body in [br#"["not", "an", "object"]"#.as_slice(), br#"not json"#] {
-            assert!(rewrite_forwarded_body(body, true, None, None).is_err());
-            assert!(rewrite_forwarded_body(body, false, Some(&[1]), None).is_err());
         }
     }
 

@@ -354,18 +354,12 @@ fn streamed_text(body: &str) -> String {
         .collect()
 }
 
+/// Both direct selection and the router core forward every route identically.
 #[tokio::test]
 async fn forwards_each_route_to_the_pool() {
     let pool_frontend = echo_pool_frontend().await;
     let pools = vec![pool("blue", MODEL, &pool_frontend.url)];
     forwards_each_route(&global_frontend(pools.clone()).await).await;
-}
-
-/// The same requests, through the router core: the same responses.
-#[tokio::test]
-async fn forwards_each_route_to_the_pool_through_the_core() {
-    let pool_frontend = echo_pool_frontend().await;
-    let pools = vec![pool("blue", MODEL, &pool_frontend.url)];
     forwards_each_route(&frontend_with_selection_core(pools).await).await;
 }
 

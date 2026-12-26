@@ -1239,19 +1239,6 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn overloaded_worker_tracker_updates_one_worker() {
-        let mut tracker = OverloadedWorkerTracker::default();
-
-        assert!(tracker.update_worker(7, true));
-        assert!(tracker.contains(7));
-        assert!(!tracker.update_worker(7, true));
-
-        assert!(tracker.update_worker(7, false));
-        assert!(!tracker.contains(7));
-        assert!(!tracker.update_worker(7, false));
-    }
-
-    #[test]
     fn local_and_remote_scheduler_snapshots_share_last_writer_wins_state() {
         let worker = WorkerWithDpRank::new(7, 0);
         let local = LoadObservation::Scheduler(SchedulerLoadSnapshot {
@@ -1324,6 +1311,8 @@ mod tests {
             "rejoined overloaded workers must be republished after removal"
         );
         assert!(tracker.contains(3));
+        assert!(!tracker.update_worker(3, true));
+        assert!(tracker.update_worker(3, false) && !tracker.update_worker(3, false));
 
         assert!(!tracker.remove_workers(&[2, 4]));
     }

@@ -185,11 +185,6 @@ mod tests {
     }
 
     #[test]
-    fn valid_transport_configuration_is_accepted() {
-        valid_config().validate().unwrap();
-    }
-
-    #[test]
     fn positive_limits_are_required() {
         let mut config = valid_config();
         config.max_pool_streams_total = 0;

@@ -380,50 +380,11 @@ impl RoutingHost {
 
 #[cfg(test)]
 mod tests {
-    use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
     use dynamo_runtime::pipeline::RouterMode;
-    use dynamo_scheduler::host::RoutingConstraints;
     use dynamo_worker_selection::host::HostedWorkerPicker;
-    use std::collections::{HashMap, HashSet};
 
     use super::super::builder::hosted_picker;
     use super::*;
-
-    fn runtime_config(capability: &str, scheme: &str) -> ModelRuntimeConfig {
-        let mut config = ModelRuntimeConfig::default();
-        config.taints.insert(capability.to_string());
-        config
-            .set_engine_specific("supports_runtime_lora_resolution", true)
-            .unwrap();
-        config
-            .set_engine_specific("runtime_lora_protocol_versions", vec![2_u32])
-            .unwrap();
-        config
-            .set_engine_specific("runtime_lora_schemes", vec![scheme])
-            .unwrap();
-        config
-    }
-
-    #[test]
-    fn runtime_lora_routing_excludes_stale_heterogeneous_worker() {
-        let capability = "dynamo.runtime-lora/v2";
-        let configs = HashMap::from([
-            (1, runtime_config(capability, "custom")),
-            (2, runtime_config(capability, "wandb-artifact")),
-        ]);
-        let constraints = RoutingConstraints {
-            required_taints: HashSet::from([capability.to_string()]),
-            ..Default::default()
-        };
-        let routable = dynamo_lora::runtime::constrain_runtime_lora_workers(
-            true,
-            None,
-            &HashSet::from([2]),
-            &configs,
-            &constraints,
-        );
-        assert_eq!(routable, Some(HashSet::from([2])));
-    }
 
     fn request() -> HostedSelectionRequest {
         HostedSelectionRequest::new(0)

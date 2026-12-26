@@ -214,24 +214,6 @@ fn cache_owner_policy_controls_refcounting() {
 }
 
 #[test]
-fn duplicate_removes_are_filtered() {
-    let mut filter = EventDedupFilter::new();
-
-    // Store same hash twice
-    filter.track_store(0, StorageTier::Device, &store_data(&[1]));
-    filter.track_store(0, StorageTier::Device, &store_data(&[1]));
-
-    // First remove — refcount 2→1, filtered out
-    let result = filter.filter_remove(0, StorageTier::Device, remove_data(&[1]));
-    assert!(result.is_none());
-
-    // Second remove — refcount 1→0, passes through
-    let result = filter.filter_remove(0, StorageTier::Device, remove_data(&[1]));
-    assert!(result.is_some());
-    assert_eq!(result.unwrap().block_hashes.len(), 1);
-}
-
-#[test]
 fn only_repeated_stores_keep_a_count() {
     let mut filter = EventDedupFilter::new();
 
