@@ -58,6 +58,10 @@ from dynamo.common.utils.structural_tag import (
 )
 from dynamo.llm.exceptions import InvalidArgument
 
+from .forced_tool_choice import (
+    named_tool_choice_name,
+    unsatisfiable_forced_tool_choice_message,
+)
 from .prompt_token_ids import (
     apply_kimi_k3_tool_result_indices,
     truncate_prompt_token_ids,
@@ -145,31 +149,11 @@ def _reject_non_finite_json(value: str) -> Any:
 def _is_named_tool_choice(tool_choice: Any) -> bool:
     """True only for a well-formed named tool choice.
 
-    tool_choice arrives either validated (ChatCompletionNamedToolChoiceParam) or,
-    on the DYN_VLLM_SKIP_REQUEST_VALIDATION fast path, as the raw client dict, so
-    both shapes are checked. Testing only `not isinstance(tool_choice, str)` would
-    classify malformed values such as {} or {"type": "function"} as a forced tool
-    choice, which then gates the conflict check below.
+    ``named_tool_choice_name`` is the single extractor for the typed vLLM
+    parameter and the raw client dict. A malformed value such as ``{}`` or
+    ``{"type": "function"}`` is not a forced tool choice.
     """
-    if isinstance(tool_choice, ChatCompletionNamedToolChoiceParam):
-        return bool(tool_choice.function.name)
-    if isinstance(tool_choice, dict):
-        function = tool_choice.get("function")
-        return (
-            tool_choice.get("type") == "function"
-            and isinstance(function, dict)
-            and bool(function.get("name"))
-        )
-    return False
-
-
-def _named_tool_choice_name(tool_choice: Any) -> str | None:
-    """The function a named tool choice selects, or None for any other choice."""
-    if not _is_named_tool_choice(tool_choice):
-        return None
-    if isinstance(tool_choice, ChatCompletionNamedToolChoiceParam):
-        return tool_choice.function.name
-    return tool_choice["function"]["name"]
+    return named_tool_choice_name(tool_choice) is not None
 
 
 # Parsers that write their own markup do not bound the tool name, so cap what
@@ -250,13 +234,8 @@ def _should_build_tool_call_guidance(
     structural_tag_scope: str,
 ) -> bool:
     tool_choice = request.tool_choice or "auto"
-    # TODO: a forced tool_choice with no tools is unsatisfiable and should be a
-    # 400, not an unconstrained request. preprocessor/tool_choice.rs rejects it
-    # (ToolChoiceError::EmptyTools via get_json_schema_from_tools); here and in
-    # sglang_prepost.py it returns no constraint and the caller gets a plausible
-    # answer that can never contain the tool call they required. vLLM's own
-    # "when using tool_choice, tools must be set" validator does not run because
-    # the DYN_VLLM_SKIP_REQUEST_VALIDATION fast path uses model_construct.
+    # preprocess_chat_request already rejected a forced choice that these tools
+    # cannot satisfy. With nothing left to constrain, skip grammar construction.
     if not request.tools:
         return False
 
@@ -324,12 +303,7 @@ def _request_for_vllm_structural_tag(
 def _tool_fallback_preserves_schema_policy(
     request: ChatCompletionRequest, schema_mode: str
 ) -> bool:
-    choice = request.tool_choice
-    named_tool = (
-        choice.function.name
-        if isinstance(choice, ChatCompletionNamedToolChoiceParam)
-        else None
-    )
+    named_tool = named_tool_choice_name(request.tool_choice)
     return all(
         effective_tool_strict(tool.function.strict, schema_mode)
         for tool in request.tools or []
@@ -1091,6 +1065,14 @@ async def preprocess_chat_request(
 ) -> PreprocessResult:
     """Render a validated chat request and select its engine guidance and parsers."""
     validated_request = _validate_chat_completion_request(request)
+    # vLLM's "when using tool_choice, tools must be set" validator does not run
+    # on the DYN_VLLM_SKIP_REQUEST_VALIDATION fast path. Reject here, before
+    # render, with the same text as the Rust frontend's validate_tool_choice.
+    forced_tool_error = unsatisfiable_forced_tool_choice_message(
+        validated_request.tool_choice, validated_request.tools
+    )
+    if forced_tool_error is not None:
+        raise InvalidArgument(forced_tool_error)
     assistant_guided_decoding = _build_assistant_guided_decoding(validated_request)
     client_structured_guidance = deepcopy(
         _guided_decoding_from_structured_outputs(
@@ -1635,7 +1617,7 @@ class StreamingPostProcessor:
         # The parser may not constrain the tool name, so enforce a named tool_choice
         # per parser index; only a call's first streaming delta carries its name.
         self._selected_tool_name = (
-            _named_tool_choice_name(request_for_sampling.tool_choice)
+            named_tool_choice_name(request_for_sampling.tool_choice)
             if tool_parser is not None or uses_dynamo_json_tool_call_fallback
             else None
         )
