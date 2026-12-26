@@ -28,6 +28,7 @@
 //! "test_logging::api" = "trace"
 //! ```
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Once, OnceLock};
@@ -1851,15 +1852,15 @@ fn load_config() -> LoggingConfig {
 #[derive(Serialize)]
 struct JsonLog<'a> {
     time: String,
-    level: String,
+    level: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     file: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     line: Option<u32>,
-    target: String,
+    target: &'a str,
     message: serde_json::Value,
     #[serde(flatten)]
-    fields: BTreeMap<String, serde_json::Value>,
+    fields: BTreeMap<Cow<'static, str>, serde_json::Value>,
 }
 
 struct TimeFormatter {
@@ -1904,6 +1905,21 @@ impl CustomJsonFormatter {
     }
 }
 
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub fn jsonl_benchmark_subscriber() -> impl Subscriber {
+    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
+    tracing_subscriber::registry()
+        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("jsonl-benchmark")))
+        .with(DistributedTraceIdLayer)
+        .with(
+            fmt::layer()
+                .with_ansi(false)
+                .event_format(CustomJsonFormatter::new())
+                .with_writer(std::io::sink),
+        )
+}
+
 use once_cell::sync::Lazy;
 use regex::Regex;
 
@@ -1943,9 +1959,9 @@ where
         let mut message = visitor
             .fields
             .remove("message")
-            .unwrap_or(serde_json::Value::String("".to_string()));
+            .unwrap_or_else(|| serde_json::Value::String(String::new()));
 
-        let mut target_override: Option<String> = None;
+        let mut target_override = None;
 
         let current_span = event
             .parent()
@@ -1954,16 +1970,17 @@ where
         if let Some(span) = current_span {
             let ext = span.extensions();
             let data = ext.get::<FormattedFields<N>>().unwrap();
-            let span_fields: Vec<(&str, &str)> = data
+            for (name, value) in data
                 .fields
                 .split(' ')
                 .filter_map(|entry| entry.split_once('='))
-                .collect();
-            for (name, value) in span_fields {
-                visitor.fields.insert(
-                    name.to_string(),
-                    serde_json::Value::String(value.trim_matches('"').to_string()),
-                );
+            {
+                let value = serde_json::Value::String(value.trim_matches('"').to_string());
+                if let Some(existing) = visitor.fields.get_mut(name) {
+                    *existing = value;
+                } else {
+                    visitor.fields.insert(Cow::Owned(name.to_string()), value);
+                }
             }
 
             let busy_us = visitor
@@ -1977,15 +1994,15 @@ where
 
             if let (Some(busy_us), Some(idle_us)) = (busy_us, idle_us) {
                 visitor.fields.insert(
-                    "time.busy_us".to_string(),
+                    Cow::Borrowed("time.busy_us"),
                     serde_json::Value::Number(busy_us.into()),
                 );
                 visitor.fields.insert(
-                    "time.idle_us".to_string(),
+                    Cow::Borrowed("time.idle_us"),
                     serde_json::Value::Number(idle_us.into()),
                 );
                 visitor.fields.insert(
-                    "time.duration_us".to_string(),
+                    Cow::Borrowed("time.duration_us"),
                     serde_json::Value::Number((busy_us + idle_us).into()),
                 );
             }
@@ -1993,29 +2010,29 @@ where
             let is_span_created = message.as_str() == Some("SPAN_FIRST_ENTRY");
             let is_span_closed = message.as_str() == Some("close");
             if is_span_created || is_span_closed {
-                target_override = Some(span.metadata().target().to_string());
+                target_override = Some(span.metadata().target());
                 if is_span_closed {
                     message = serde_json::Value::String("SPAN_CLOSED".to_string());
                 }
             }
 
             visitor.fields.insert(
-                "span_name".to_string(),
+                Cow::Borrowed("span_name"),
                 serde_json::Value::String(span.name().to_string()),
             );
 
             if let Some(tracing_context) = ext.get::<DistributedTraceContext>() {
                 visitor.fields.insert(
-                    "span_id".to_string(),
+                    Cow::Borrowed("span_id"),
                     serde_json::Value::String(tracing_context.span_id.clone()),
                 );
                 visitor.fields.insert(
-                    "trace_id".to_string(),
+                    Cow::Borrowed("trace_id"),
                     serde_json::Value::String(tracing_context.trace_id.clone()),
                 );
                 if let Some(parent_id) = tracing_context.parent_id.clone() {
                     visitor.fields.insert(
-                        "parent_id".to_string(),
+                        Cow::Borrowed("parent_id"),
                         serde_json::Value::String(parent_id),
                     );
                 } else {
@@ -2023,7 +2040,7 @@ where
                 }
                 if let Some(tracestate) = tracing_context.tracestate.clone() {
                     visitor.fields.insert(
-                        "tracestate".to_string(),
+                        Cow::Borrowed("tracestate"),
                         serde_json::Value::String(tracestate),
                     );
                 } else {
@@ -2031,7 +2048,7 @@ where
                 }
                 if let Some(x_request_id) = tracing_context.x_request_id.clone() {
                     visitor.fields.insert(
-                        "x_request_id".to_string(),
+                        Cow::Borrowed("x_request_id"),
                         serde_json::Value::String(x_request_id),
                     );
                 } else {
@@ -2040,7 +2057,7 @@ where
 
                 if let Some(request_id) = tracing_context.request_id.clone() {
                     visitor.fields.insert(
-                        "request_id".to_string(),
+                        Cow::Borrowed("request_id"),
                         serde_json::Value::String(request_id),
                     );
                 } else {
@@ -2053,12 +2070,12 @@ where
                     "Distributed Trace Context not found, falling back to internal ids"
                 );
                 visitor.fields.insert(
-                    "span_id".to_string(),
+                    Cow::Borrowed("span_id"),
                     serde_json::Value::String(span.id().into_u64().to_string()),
                 );
                 if let Some(parent) = span.parent() {
                     visitor.fields.insert(
-                        "parent_id".to_string(),
+                        Cow::Borrowed("parent_id"),
                         serde_json::Value::String(parent.id().into_u64().to_string()),
                     );
                 }
@@ -2077,11 +2094,11 @@ where
         }
         let metadata = event.metadata();
         let log = JsonLog {
-            level: metadata.level().to_string(),
+            level: metadata.level().as_str(),
             time,
             file: metadata.file(),
             line: metadata.line(),
-            target: target_override.unwrap_or_else(|| metadata.target().to_string()),
+            target: target_override.unwrap_or_else(|| metadata.target()),
             message,
             fields: visitor.fields,
         };
@@ -2092,13 +2109,13 @@ where
 
 #[derive(Default)]
 struct JsonVisitor {
-    fields: BTreeMap<String, serde_json::Value>,
+    fields: BTreeMap<Cow<'static, str>, serde_json::Value>,
 }
 
 impl tracing::field::Visit for JsonVisitor {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
         self.fields.insert(
-            field.name().to_string(),
+            Cow::Borrowed(field.name()),
             serde_json::Value::String(format!("{value:?}")),
         );
     }
@@ -2106,29 +2123,32 @@ impl tracing::field::Visit for JsonVisitor {
     fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
         if field.name() != "message" {
             match serde_json::from_str::<Value>(value) {
-                Ok(json_val) => self.fields.insert(field.name().to_string(), json_val),
-                Err(_) => self.fields.insert(field.name().to_string(), value.into()),
+                Ok(json_val) => self.fields.insert(Cow::Borrowed(field.name()), json_val),
+                Err(_) => self
+                    .fields
+                    .insert(Cow::Borrowed(field.name()), value.into()),
             };
         } else {
-            self.fields.insert(field.name().to_string(), value.into());
+            self.fields
+                .insert(Cow::Borrowed(field.name()), value.into());
         }
     }
 
     fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
         self.fields
-            .insert(field.name().to_string(), serde_json::Value::Bool(value));
+            .insert(Cow::Borrowed(field.name()), serde_json::Value::Bool(value));
     }
 
     fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
         self.fields.insert(
-            field.name().to_string(),
+            Cow::Borrowed(field.name()),
             serde_json::Value::Number(value.into()),
         );
     }
 
     fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
         self.fields.insert(
-            field.name().to_string(),
+            Cow::Borrowed(field.name()),
             serde_json::Value::Number(value.into()),
         );
     }
@@ -2136,7 +2156,7 @@ impl tracing::field::Visit for JsonVisitor {
     fn record_f64(&mut self, field: &tracing::field::Field, value: f64) {
         use serde_json::value::Number;
         self.fields.insert(
-            field.name().to_string(),
+            Cow::Borrowed(field.name()),
             serde_json::Value::Number(Number::from_f64(value).unwrap_or(0.into())),
         );
     }
@@ -2155,6 +2175,171 @@ pub mod tests {
     use std::io::{BufRead, BufReader};
     use stdio_override::*;
     use tempfile::NamedTempFile;
+
+    #[derive(Clone, Default)]
+    struct JsonlCapture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for JsonlCapture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl JsonlCapture {
+        fn capture(emit: impl FnOnce(), distributed: bool, span_events: FmtSpan) -> String {
+            let capture = Self::default();
+            let subscriber = tracing_subscriber::registry()
+                .with(distributed.then_some(DistributedTraceIdLayer))
+                .with(
+                    fmt::layer()
+                        .without_time()
+                        .with_ansi(false)
+                        .with_span_events(span_events)
+                        .event_format(CustomJsonFormatter {
+                            time_formatter: TimeFormatter {
+                                use_local_tz: false,
+                            },
+                        })
+                        .with_writer({
+                            let capture = capture.clone();
+                            move || capture.clone()
+                        })
+                        .with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
+                            metadata.target() == "golden"
+                        })),
+                );
+            tracing::subscriber::with_default(subscriber, emit);
+
+            let output = capture.0.lock().unwrap();
+            let output = std::str::from_utf8(&output).unwrap();
+            output
+                .split_inclusive('\n')
+                .map(|line| {
+                    let time = line.strip_prefix(r#"{"time":""#).unwrap();
+                    let (time, rest) = time.split_once('"').unwrap();
+                    assert_eq!(time.len(), 27);
+                    assert!(DateTime::parse_from_rfc3339(time).is_ok());
+                    format!(r#"{{"time":"<time>"{rest}"#)
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn jsonl_plain_event_bytes() {
+        let mut line = 0;
+        let output = JsonlCapture::capture(
+            || {
+                line = line!() + 1;
+                tracing::info!(target: "golden", z = "null", a = "42", target = "extra", level = "shadow", message = "café\n\"\\");
+            },
+            false,
+            FmtSpan::NONE,
+        );
+        assert_eq!(
+            output,
+            format!(
+                concat!(
+                    r#"{{"time":"<time>","level":"INFO","file":"{}","line":{},"target":"golden","message":"café\n\"\\","a":42,"level":"shadow","target":"extra","z":null}}"#,
+                    "\n"
+                ),
+                file!().replace('\\', "\\\\"),
+                line
+            )
+        );
+    }
+
+    #[test]
+    fn jsonl_event_without_message_bytes() {
+        let mut line = 0;
+        let output = JsonlCapture::capture(
+            || {
+                line = line!() + 1;
+                tracing::info!(target: "golden", trace_id = "ignored", ok = true);
+            },
+            false,
+            FmtSpan::NONE,
+        );
+        assert_eq!(
+            output,
+            format!(
+                concat!(
+                    r#"{{"time":"<time>","level":"INFO","file":"{}","line":{},"target":"golden","message":"","ok":true}}"#,
+                    "\n"
+                ),
+                file!().replace('\\', "\\\\"),
+                line
+            )
+        );
+    }
+
+    #[test]
+    fn jsonl_scoped_event_bytes() {
+        let mut line = 0;
+        let output = JsonlCapture::capture(
+            || {
+                let span = tracing::info_span!(
+                    target: "golden",
+                    "scoped",
+                    trace_id = "0123456789abcdef0123456789abcdef",
+                    span_id = "0123456789abcdef",
+                    count = 9,
+                    note = "two words",
+                    pattern = "a \"quoted\"",
+                );
+                let _entered = span.enter();
+                line = line!() + 1;
+                tracing::info!(target: "golden", count = 42, "inside");
+            },
+            true,
+            FmtSpan::NONE,
+        );
+        let mut lines = output.split_inclusive('\n');
+        assert_eq!(
+            lines.next().unwrap(),
+            format!(
+                concat!(
+                    r#"{{"time":"<time>","level":"INFO","file":"{}","line":{},"target":"golden","message":"inside","count":"9","note":"two","pattern":"a","span_id":"0123456789abcdef","span_name":"scoped","trace_id":"0123456789abcdef0123456789abcdef"}}"#,
+                    "\n"
+                ),
+                file!().replace('\\', "\\\\"),
+                line
+            )
+        );
+        assert!(lines.next().is_none());
+    }
+
+    #[test]
+    fn jsonl_close_without_trace_context_bytes() {
+        let mut line = 0;
+        let mut span_id = 0;
+        let output = JsonlCapture::capture(
+            || {
+                line = line!() + 1;
+                let span = tracing::info_span!(target: "golden", "closing", label = "value");
+                span_id = span.id().unwrap().into_u64();
+            },
+            false,
+            FmtSpan::CLOSE,
+        );
+        assert_eq!(
+            output,
+            format!(
+                concat!(
+                    r#"{{"time":"<time>","level":"INFO","file":"{}","line":{},"target":"golden","message":"SPAN_CLOSED","label":"value","span_id":"{}","span_name":"closing"}}"#,
+                    "\n"
+                ),
+                file!().replace('\\', "\\\\"),
+                line,
+                span_id
+            )
+        );
+    }
 
     /// With no `DistributedTraceIdLayer` (plain registry), the handler must still see the
     /// id the request span minted rather than minting a second one.

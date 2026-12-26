@@ -156,3 +156,8 @@ harness = false
 [[bench]]
 name = "ingress_allocations"
 harness = false
+
+[[bench]]
+name = "jsonl_logging"
+harness = false
+required-features = ["testing"]
