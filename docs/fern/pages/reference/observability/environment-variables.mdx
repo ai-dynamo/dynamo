@@ -207,7 +207,7 @@ Every Dynamo process reads its own environment at startup, so set these on each 
 </ParamField>
 
 <ParamField path="DYN_LOGGING_SPAN_EVENTS" type="boolean" default="false">
-  Emit span entry/close events (`SPAN_FIRST_ENTRY`, `SPAN_CLOSED` messages).
+  Emit span entry and close events (`SPAN_FIRST_ENTRY` and `SPAN_CLOSED` in JSONL output). Takes effect only when trace context is enabled: `DYN_LOGGING_CONSOLE_FORMAT=jsonl`, the legacy `DYN_LOGGING_JSONL=1`, or OTLP trace or log export. Has no effect with readable output alone.
 </ParamField>
 
 <ParamField path="DYN_LOG" type="string" default="info">
