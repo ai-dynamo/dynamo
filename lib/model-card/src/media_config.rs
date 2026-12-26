@@ -110,6 +110,11 @@ pub struct VideoDecoder {
     #[serde(default)]
     pub limits: VideoDecoderLimits,
 
+    /// Selected by the deployment's media decoder, independently of request sampling options.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub apply_display_rotation: bool,
+
     /// sample N frames per second
     #[serde(default)]
     pub fps: Option<f64>,
@@ -139,6 +144,10 @@ pub struct MediaDecoder {
     /// Not in `image`: older frontends reject unknown `image` fields but ignore them here.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub apply_exif_orientation: bool,
+    /// Apply the track rotation used by the worker's video loader. Older cards omit this.
+    /// Keep this outside `video` so older frontends can deserialize new deployment cards.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub apply_video_rotation: bool,
 }
 
 impl MediaDecoder {
@@ -261,6 +270,31 @@ mod tests {
         let mut card = MediaDecoder::default();
         card.configure_image_decoder();
         assert!(card.image.is_none());
+    }
+
+    #[cfg(feature = "media-ffmpeg")]
+    #[test]
+    fn video_rotation_is_set_by_the_deployment_card() {
+        let old: MediaDecoder = serde_json::from_value(serde_json::json!({"video": {}})).unwrap();
+        assert!(!old.apply_video_rotation);
+        assert!(
+            serde_json::to_value(&old)
+                .unwrap()
+                .get("apply_video_rotation")
+                .is_none()
+        );
+        let configured = MediaDecoder {
+            apply_video_rotation: true,
+            ..old
+        };
+        let json = serde_json::to_value(configured).unwrap();
+        assert_eq!(json["apply_video_rotation"], true);
+        assert_eq!(json["video"].get("apply_display_rotation"), None);
+        assert!(
+            serde_json::from_value::<MediaDecoder>(json)
+                .unwrap()
+                .apply_video_rotation
+        );
     }
 
     #[test]

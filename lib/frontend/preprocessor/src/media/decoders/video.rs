@@ -245,7 +245,49 @@ fn handle_sample_error(
     Ok(*target_index == target_count)
 }
 
-fn copy_rgb_frame(frame: &ffmpeg_next::frame::Video, output_buffer: &mut [u8]) -> Result<()> {
+#[derive(Clone, Copy, Default)]
+enum DisplayRotation {
+    #[default]
+    None,
+    Counterclockwise,
+    HalfTurn,
+    Clockwise,
+}
+
+impl DisplayRotation {
+    fn from_stream(stream: &ffmpeg_next::format::stream::Stream<'_>) -> Self {
+        use ffmpeg_next::codec::packet::side_data::Type;
+        let Some(side) = stream
+            .side_data()
+            .find(|side| side.kind() == Type::DisplayMatrix)
+        else {
+            return Self::None;
+        };
+        let Some(bytes) = side.data().first_chunk::<36>() else {
+            return Self::None;
+        };
+        let words = bytes.as_chunks::<4>().0;
+        let matrix: [i32; 9] = std::array::from_fn(|i| i32::from_ne_bytes(words[i]));
+        // SAFETY: FFmpeg reads nine native-endian, aligned i32s from this array.
+        let degrees = unsafe { ffmpeg_next::ffi::av_display_rotation_get(matrix.as_ptr()) };
+        match (degrees.round() as i32).rem_euclid(360) {
+            90 => Self::Counterclockwise,
+            180 => Self::HalfTurn,
+            270 => Self::Clockwise,
+            _ => Self::None,
+        }
+    }
+
+    fn swaps_dimensions(self) -> bool {
+        matches!(self, Self::Counterclockwise | Self::Clockwise)
+    }
+}
+
+fn copy_rgb_frame(
+    frame: &ffmpeg_next::frame::Video,
+    output_buffer: &mut [u8],
+    rotation: DisplayRotation,
+) -> Result<()> {
     let width = frame.width();
     let height = frame.height();
     let row_bytes = width as usize * 3;
@@ -261,13 +303,56 @@ fn copy_rgb_frame(frame: &ffmpeg_next::frame::Video, output_buffer: &mut [u8]) -
         rgb_data.len() >= stride * height as usize,
         "FFmpeg RGB frame data is truncated"
     );
-    for row in 0..height as usize {
-        let source_offset = row * stride;
-        let output_offset = row * row_bytes;
-        output_buffer[output_offset..output_offset + row_bytes]
-            .copy_from_slice(&rgb_data[source_offset..source_offset + row_bytes]);
+    let rows = rgb_data[..stride * height as usize].chunks_exact(stride);
+    match rotation {
+        DisplayRotation::None => {
+            for (src, dst) in rows.zip(output_buffer.chunks_exact_mut(row_bytes)) {
+                dst.copy_from_slice(&src[..row_bytes]);
+            }
+        }
+        DisplayRotation::HalfTurn => {
+            for (src, dst) in rows.rev().zip(output_buffer.chunks_exact_mut(row_bytes)) {
+                let pixels = src[..row_bytes].as_chunks::<3>().0;
+                for (to, from) in dst
+                    .as_chunks_mut::<3>()
+                    .0
+                    .iter_mut()
+                    .zip(pixels.iter().rev())
+                {
+                    *to = *from;
+                }
+            }
+        }
+        DisplayRotation::Clockwise => {
+            copy_quarter_turn::<true>(rows, width as usize, output_buffer)
+        }
+        DisplayRotation::Counterclockwise => {
+            copy_quarter_turn::<false>(rows, width as usize, output_buffer)
+        }
     }
     Ok(())
+}
+
+fn copy_quarter_turn<const CLOCKWISE: bool>(
+    rows: std::slice::ChunksExact<'_, u8>,
+    width: usize,
+    output: &mut [u8],
+) {
+    let height = rows.len();
+    let out = output.as_chunks_mut::<3>().0;
+    // Write a band of output rows together so a quarter turn does not touch
+    // one cache line per row across the whole image for each input row.
+    const BAND_ROWS: usize = 32;
+    for (band, output_rows) in out.chunks_mut(BAND_ROWS * height).enumerate() {
+        for (y, src_row) in rows.clone().enumerate() {
+            let src = src_row[..3 * width].as_chunks::<3>().0;
+            let column = if CLOCKWISE { height - 1 - y } else { y };
+            for (i, dst) in output_rows.chunks_exact_mut(height).enumerate() {
+                let x = band * BAND_ROWS + i;
+                dst[column] = src[if CLOCKWISE { x } else { width - 1 - x }];
+            }
+        }
+    }
 }
 
 fn convert_ffmpeg_frame_to_rgb(
@@ -275,9 +360,10 @@ fn convert_ffmpeg_frame_to_rgb(
     decoded_frame: &ffmpeg_next::frame::Video,
     rgb_frame: &mut ffmpeg_next::frame::Video,
     output_buffer: &mut [u8],
+    rotation: DisplayRotation,
 ) -> Result<()> {
     scaler.run(decoded_frame, rgb_frame)?;
-    copy_rgb_frame(rgb_frame, output_buffer)
+    copy_rgb_frame(rgb_frame, output_buffer, rotation)
 }
 
 fn video_open_error(error: ffmpeg_next::Error) -> anyhow::Error {
@@ -341,7 +427,15 @@ fn decode_video(config: &VideoDecoder, bytes: Vec<u8>) -> Result<DecodedMediaDat
         .map_err(memfile_error)?;
     let fd_path = format!("/proc/self/fd/{}", mem_file.as_raw_fd());
     let mut input = ffmpeg_next::format::input(&fd_path).map_err(video_open_error)?;
-    let (stream_index, stream_time_base, stream_duration, source_fps, total_frames, parameters) = {
+    let (
+        stream_index,
+        stream_time_base,
+        stream_duration,
+        source_fps,
+        total_frames,
+        parameters,
+        rotation,
+    ) = {
         let input_stream = input
             .streams()
             .best(ffmpeg_next::media::Type::Video)
@@ -359,6 +453,11 @@ fn decode_video(config: &VideoDecoder, bytes: Vec<u8>) -> Result<DecodedMediaDat
             (frame_rate.numerator() as f32 / frame_rate.denominator() as f32) as f64,
             input_stream.frames().max(0) as u64,
             input_stream.parameters(),
+            if config.apply_display_rotation {
+                DisplayRotation::from_stream(&input_stream)
+            } else {
+                DisplayRotation::None
+            },
         )
     };
     let source_timing = if stream_duration > 0 {
@@ -444,6 +543,7 @@ fn decode_video(config: &VideoDecoder, bytes: Vec<u8>) -> Result<DecodedMediaDat
                         &decoded_frame,
                         &mut rgb_frame,
                         &mut all_frames[offset..offset + frame_size],
+                        rotation,
                     ) {
                         if let Some(ffmpeg_error) = error.downcast_ref::<ffmpeg_next::Error>()
                             && let Some(error) =
@@ -535,6 +635,11 @@ fn decode_video(config: &VideoDecoder, bytes: Vec<u8>) -> Result<DecodedMediaDat
     );
     all_frames.truncate(num_frames_decoded * frame_size);
 
+    let (width, height) = if rotation.swaps_dimensions() {
+        (height, width)
+    } else {
+        (width, height)
+    };
     let shape = (num_frames_decoded, height as usize, width as usize, 3);
     let array = Array4::from_shape_vec(shape, all_frames)?;
     let mut decoded: DecodedMediaData = array.try_into()?;
@@ -552,6 +657,7 @@ impl Decoder for VideoDecoder {
             Some(r) => {
                 let mut d = r.clone();
                 d.limits.clone_from(&self.limits);
+                d.apply_display_rotation = self.apply_display_rotation;
                 d
             }
             None => self.clone(),
@@ -642,7 +748,7 @@ mod tests {
                 continue;
             }
             let output = &mut frames[target_index * frame_size..(target_index + 1) * frame_size];
-            copy_rgb_frame(&frame, output)?;
+            copy_rgb_frame(&frame, output, DisplayRotation::None)?;
             sampled_timestamps.push(timestamp);
             target_index += 1;
             if target_index == target_times.len() {
@@ -701,12 +807,68 @@ mod tests {
             max_frames: None,
             num_frames: Some(2),
             strict: false,
+            ..Default::default()
         };
 
         let err = decoder.decode(encoded).expect_err("h264 must not decode");
         let msg = format!("{err:#}");
         assert!(msg.contains("VP8/VP9"), "no codec guidance in: {msg}");
         assert!(msg.contains("libvpx-vp9"), "no re-encode hint in: {msg}");
+    }
+
+    #[rstest]
+    #[case([0, -1, 1, 0], 90)]
+    #[case([-1, 0, 0, -1], 180)]
+    #[case([0, 1, -1, 0], 270)]
+    fn test_track_rotation_preserves_presented_rgb(#[case] axes: [i32; 4], #[case] degrees: u32) {
+        use dynamo_memory::actions::Slice;
+        let (encoded, width, height, _) = load_test_video("240p_1.mp4");
+        let mut bytes = encoded.bytes;
+        // This single-track fixture has a version 0 tkhd and an identity display matrix.
+        let header = bytes.windows(4).position(|tag| tag == b"tkhd").unwrap();
+        assert_eq!(bytes[header + 4], 0);
+        let matrix = &mut bytes[header + 44..header + 80];
+        for (i, expected, next) in [
+            (0, 1, axes[0]),
+            (1, 0, axes[1]),
+            (3, 0, axes[2]),
+            (4, 1, axes[3]),
+        ] {
+            let entry = &mut matrix[4 * i..4 * i + 4];
+            assert_eq!(entry, &((expected as i32) << 16).to_be_bytes());
+            entry.copy_from_slice(&(next << 16).to_be_bytes());
+        }
+        let decode = |rotate| {
+            VideoDecoder {
+                num_frames: Some(1),
+                apply_display_rotation: rotate,
+                ..Default::default()
+            }
+            .decode(EncodedMediaData::from_bytes(bytes.clone()))
+            .unwrap()
+        };
+        let coded = decode(false);
+        let displayed = decode(true);
+        let (w, h) = (width as usize, height as usize);
+        let (out_w, out_h) = if degrees == 180 { (w, h) } else { (h, w) };
+        assert_eq!(coded.tensor_info.shape, [1, h, w, 3]);
+        assert_eq!(displayed.tensor_info.shape, [1, out_h, out_w, 3]);
+        // Both owned media allocations remain live while their host slices are compared.
+        let pixels = unsafe { coded.data.as_slice().unwrap() };
+        let observed = unsafe { displayed.data.as_slice().unwrap() };
+        for y in 0..h {
+            for x in 0..w {
+                let (out_x, out_y) = match degrees {
+                    90 => (y, w - 1 - x),
+                    180 => (w - 1 - x, h - 1 - y),
+                    270 => (h - 1 - y, x),
+                    _ => unreachable!(),
+                };
+                let src = 3 * (y * w + x);
+                let dst = 3 * (out_y * out_w + out_x);
+                assert_eq!(&observed[dst..dst + 3], &pixels[src..src + 3]);
+            }
+        }
     }
 
     #[test]
@@ -720,6 +882,7 @@ mod tests {
             max_frames: None,
             num_frames: Some(requested_frames),
             strict: false,
+            ..Default::default()
         };
 
         let decoded = decoder.decode(encoded_data).unwrap();
@@ -828,6 +991,7 @@ mod tests {
             max_frames: None,
             num_frames: None,
             strict: false,
+            ..Default::default()
         };
 
         let decoded = decoder.decode(encoded_data).unwrap();
@@ -939,6 +1103,7 @@ mod tests {
             max_frames: None,
             num_frames: Some(num_frames),
             strict: false,
+            ..Default::default()
         };
 
         let result = decoder.decode(encoded_data);
@@ -967,6 +1132,7 @@ mod tests {
             max_frames: None,
             num_frames: Some(5u64),
             strict: false,
+            ..Default::default()
         };
 
         let result = decoder.decode(encoded_data);
@@ -1008,6 +1174,7 @@ mod tests {
             max_alloc: Some(1024),
         };
         let server_config = VideoDecoder {
+            apply_display_rotation: true,
             limits: server_limits,
             fps: Some(1.0),
             ..Default::default()
@@ -1026,6 +1193,7 @@ mod tests {
 
         let merged = server_config.with_runtime(Some(&runtime_config));
 
+        assert!(merged.apply_display_rotation);
         // Check that server limits are preserved
         assert_eq!(merged.limits.max_alloc, Some(1024));
 
