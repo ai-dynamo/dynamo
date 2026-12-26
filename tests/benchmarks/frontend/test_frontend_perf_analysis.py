@@ -115,6 +115,67 @@ def test_compare_missing_candidate_result_has_no_verdict(
     assert row.split() == [POINT, "100.00", "-", "-", "10.00", "-", "-", "MISSING"]
 
 
+@pytest.mark.parametrize(
+    "baseline, candidate, expected, summary",
+    [
+        (
+            _export(100, 10),
+            {"time_to_first_token": {"p50": 100}},
+            "100.00 100.00 +0.0% 10.00 - - OK",
+            None,
+        ),
+        (
+            {"ttft": {"avg": 100}},
+            _export(100, 10),
+            "100.00 100.00 +0.0% - 10.00 - OK",
+            None,
+        ),
+        (
+            {"ttft": {"p50": 100}},
+            {"itl": {"p50": 10}},
+            "100.00 - - - 10.00 - MISSING",
+            None,
+        ),
+        (
+            _export(100, 10),
+            {"itl": {"p50": 0}},
+            "100.00 - - 10.00 0.00 -100.0% IMPROVED",
+            None,
+        ),
+        (
+            _export(100, 10),
+            {"ttft": {"p50": None}, "itl": {"p50": 20}},
+            "100.00 - - 10.00 20.00 +100.0% REGRESSION",
+            "TTFT -, ITL +100.0%",
+        ),
+    ],
+    ids=[
+        "missing_candidate_itl",
+        "missing_baseline_itl",
+        "no_overlap",
+        "zero_itl",
+        "null_ttft",
+    ],
+)
+def test_compare_latency_availability(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    baseline: dict,
+    candidate: dict,
+    expected: str,
+    summary: str | None,
+) -> None:
+    _write(tmp_path / "baseline" / POINT / "profile_export_aiperf.json", baseline)
+    _write(tmp_path / "candidate" / POINT / "profile_export_aiperf.json", candidate)
+
+    compare_runs(tmp_path / "baseline", tmp_path / "candidate")
+
+    output = capsys.readouterr().out
+    assert _row(output).split() == [POINT, *expected.split()]
+    if summary is not None:
+        assert f"{POINT}: {summary}" in output
+
+
 def test_compare_reports_regression_behind_metadata_json(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
