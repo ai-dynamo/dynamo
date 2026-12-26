@@ -76,7 +76,8 @@ impl WorkerConfigLike for SimpleWorkerConfig {
 
 /// The kernel configuration the selection-core tests run under: stage defaults, a synthetic
 /// policy profile (optionally queueing at `queue_threshold`), the flat configuration's default
-/// `assume_kv_reuse` (true) and `track_prefill_tokens` (true), a 60 s recheck.
+/// `assume_kv_reuse` (true), `track_active_blocks` (true), and `track_prefill_tokens` (true),
+/// a 60 s recheck.
 pub fn test_router_config(
     use_kv_events: bool,
     queue_threshold: Option<f64>,
@@ -85,6 +86,7 @@ pub fn test_router_config(
         selection: dynamo_worker_selection::SelectionConfig::default(),
         conditional_disagg: dynamo_worker_selection::ConditionalDisaggConfig::default(),
         use_kv_events,
+        track_active_blocks: true,
         track_prefill_tokens: true,
         assume_kv_reuse: true,
         queue_recheck_interval: std::time::Duration::from_secs(60),
