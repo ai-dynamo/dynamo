@@ -75,6 +75,31 @@ async fn a_stalled_or_unavailable_model_info_call_is_retried() {
     }
 }
 
+/// `--grpc-retry-interval-secs` takes any positive `u64`; a retry the clock
+/// cannot represent ends the wait with the deadline error instead of panicking.
+#[tokio::test]
+async fn a_retry_interval_past_the_clocks_range_ends_the_wait() {
+    let fake = FakeEngine::new(AGG);
+    *fake.0.model_info_status.lock().unwrap() = Some(tonic::Code::Unavailable);
+    let server = FakeServer::start(fake).await;
+    let deadline = startup_deadline(Duration::from_secs(5)).unwrap();
+    let error = client(&server)
+        .await
+        .wait_for_model_info(
+            deadline,
+            Duration::from_secs(u64::MAX),
+            Duration::from_millis(200),
+        )
+        .await
+        .expect_err("an unrepresentable retry must end the wait");
+    assert_backend(&error, BackendError::ConnectionTimeout);
+    assert!(
+        error.to_string().contains("--grpc-startup-deadline-secs"),
+        "{error}"
+    );
+    assert_eq!(server.fake.0.model_info_calls.load(Ordering::SeqCst), 1);
+}
+
 #[tokio::test]
 async fn a_stalled_server_info_call_stops_at_the_startup_deadline() {
     let fake = FakeEngine::new(AGG);
