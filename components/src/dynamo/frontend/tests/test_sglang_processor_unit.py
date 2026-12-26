@@ -5750,29 +5750,51 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
         assert "response_format" not in kwargs
         assert "return_dict" not in kwargs
 
-    def test_kimi_k3_forwards_json_schema_response_format(self, monkeypatch):
+    @pytest.mark.parametrize(
+        "options,chat_template,expect_guidance",
+        [
+            ({}, None, True),
+            ({"strict": None}, None, True),
+            ({"strict": True}, None, True),
+            ({"strict": False}, None, False),
+            ({"strict": False}, "custom-template", True),
+        ],
+        ids=["omitted", "null", "strict", "non-strict", "non-strict-jinja"],
+    )
+    def test_kimi_k3_forwards_json_schema_response_format(
+        self, monkeypatch, options, chat_template, expect_guidance
+    ):
         response_format = {
             "type": "json_schema",
             "json_schema": {
                 "name": "answer",
+                **options,
                 "schema": {
                     "type": "object",
-                    "properties": {"answer": {"type": "string"}},
+                    "properties": {"answer": {"type": "integer", "multipleOf": 2}},
                     "required": ["answer"],
                 },
             },
         }
+        original = copy.deepcopy(response_format)
         request = {
             "model": "moonshotai/Kimi-K3",
             "messages": [{"role": "user", "content": "Hello"}],
             "response_format": response_format,
         }
 
-        _, captured = self._preprocess_with_kimi_k3_template_capture(
-            monkeypatch, request
+        result, captured = self._preprocess_with_kimi_k3_template_capture(
+            monkeypatch, request, chat_template=chat_template
         )
 
-        assert captured["kwargs"]["response_format"] == response_format
+        if chat_template is None:
+            assert captured["kwargs"]["response_format"] == original
+        else:
+            assert "response_format" not in captured["kwargs"]
+        if expect_guidance:
+            assert result.guided_decoding == {"json": original["json_schema"]["schema"]}
+        else:
+            assert result.guided_decoding is None
 
     def test_kimi_k3_tokenizer_cannot_mutate_request_response_format(self, monkeypatch):
         request = {
