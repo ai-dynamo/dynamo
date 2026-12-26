@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dynamo_admission::host::RequestProgressUpdater;
@@ -156,6 +156,11 @@ pub struct RequestTracker {
     /// Output sequence length in tokens - updated atomically as tokens stream back
     osl_tokens: AtomicU64,
 
+    /// Set once a decode leg of the current attempt reached its worker. That leg, and the
+    /// frontend after it, then own the request's output count and finish time, which a
+    /// disaggregated prefill leg ending later must not replace.
+    decode_dispatched: AtomicBool,
+
     /// Prefill and decode workers. In aggregated mode both name the same worker.
     workers: Mutex<RoutedWorkers>,
 
@@ -243,6 +248,7 @@ impl RequestTracker {
             isl_tokens: OnceLock::new(),
             cached_tokens: OnceLock::new(),
             osl_tokens: AtomicU64::new(0),
+            decode_dispatched: AtomicBool::new(false),
             workers: Mutex::new(RoutedWorkers::default()),
             phase: Mutex::new(RequestPhase::Aggregated),
             phase_semaphore: Arc::new(Semaphore::new(1)),
@@ -329,6 +335,17 @@ impl RequestTracker {
 
     pub fn osl_tokens(&self) -> u64 {
         self.osl_tokens.load(Ordering::Relaxed)
+    }
+
+    /// Record that a decode leg of the current attempt reached its worker.
+    pub fn record_decode_dispatched(&self) {
+        self.decode_dispatched.store(true, Ordering::Release);
+    }
+
+    /// Whether a decode leg of the current attempt reached its worker. A disaggregated
+    /// prefill leg then leaves the output count and finish time to decode.
+    pub fn decode_dispatched(&self) -> bool {
+        self.decode_dispatched.load(Ordering::Acquire)
     }
 
     /// Time from request received to prefill start (queue/wait time) in milliseconds.
@@ -464,6 +481,7 @@ impl RequestTracker {
     /// Start a migration retry: the next worker recorded replaces those of the failed attempt.
     pub fn begin_retry(&self) {
         self.workers.lock().superseded = true;
+        self.decode_dispatched.store(false, Ordering::Release);
     }
 
     /// Record worker ID, optional DP rank, and worker type based on the current phase.
@@ -564,11 +582,15 @@ impl RequestTracker {
     /// Computed as `decode_first_token_time - prefill_complete_time`, which captures:
     /// router dispatch overhead + network + KV transfer (NIXL) + one decode forward pass.
     /// Works for all disaggregated paths (original and bootstrap).
-    /// Returns None if either timestamp was not recorded.
+    /// Returns None if either timestamp was not recorded, or if prefill completion was
+    /// recorded after decode's first token: the transfer then ended before prefill reported
+    /// it, so the two timestamps do not bound its duration.
     pub fn kv_transfer_estimated_latency_secs(&self) -> Option<f64> {
         let complete = *self.prefill_complete_time.get()?;
         let first_tok = *self.decode_first_token_time.get()?;
-        Some(first_tok.saturating_duration_since(complete).as_secs_f64())
+        first_tok
+            .checked_duration_since(complete)
+            .map(|latency| latency.as_secs_f64())
     }
 
     /// Get worker ID information if any worker IDs have been recorded.
@@ -1031,6 +1053,34 @@ mod tests {
             tracker.kv_transfer_estimated_latency_secs().is_none(),
             "Should return None when prefill_complete_time is not set"
         );
+    }
+
+    /// A prefill reply that arrives after decode's first token says nothing about how long
+    /// the transfer took. The estimate is then absent, as it is when read before that reply.
+    #[test]
+    fn test_kv_transfer_estimated_latency_none_when_prefill_completes_after_decode() {
+        let tracker = RequestTracker::new();
+        tracker.record_decode_first_token();
+        assert!(tracker.kv_transfer_estimated_latency_secs().is_none());
+        thread::sleep(Duration::from_millis(2));
+        tracker.record_prefill_complete();
+        assert!(tracker.kv_transfer_estimated_latency_secs().is_none());
+        assert!(
+            tracker
+                .get_timing_info()
+                .kv_transfer_estimated_latency_ms
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_begin_retry_clears_decode_dispatched() {
+        let tracker = RequestTracker::new();
+        assert!(!tracker.decode_dispatched());
+        tracker.record_decode_dispatched();
+        assert!(tracker.decode_dispatched());
+        tracker.begin_retry();
+        assert!(!tracker.decode_dispatched());
     }
 
     #[test]
