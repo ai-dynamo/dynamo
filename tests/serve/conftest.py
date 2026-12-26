@@ -1,16 +1,24 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import logging
 import os
+import traceback
 from io import BytesIO
 from pathlib import Path
 
 import pytest
+from _pytest.skipping import evaluate_skip_marks
+from huggingface_hub import hf_hub_download, try_to_load_from_cache
+from huggingface_hub.constants import HF_HUB_OFFLINE
 from pytest_httpserver import HTTPServer
+from werkzeug.wrappers import Request, Response
 
 from dynamo.common.utils.paths import WORKSPACE_DIR
 from tests.serve.lora_utils import MinioLoraConfig, MinioService
 from tests.utils.port_utils import allocate_port, deallocate_port
+
+_logger = logging.getLogger(__name__)
 
 
 def pytest_collection_modifyitems(config, items):
@@ -46,6 +54,114 @@ def pytest_collection_modifyitems(config, items):
 # Shared constants for multimodal testing
 IMAGE_SERVER_PORT = allocate_port(8765)
 MULTIMODAL_IMG_URL = f"http://localhost:{IMAGE_SERVER_PORT}/llm-graphic.png"
+_HF_IMAGE_REPO = "huggingface/documentation-images"
+_HF_IMAGE_PATH = "diffusers/inpaint.png"
+_HF_IMAGE_REVISION = "6501adaed8ac2f637c2d67867f43ce0aa2d8ec4b"
+HF_INPAINT_IMG_URL = f"http://localhost:{IMAGE_SERVER_PORT}/{_HF_IMAGE_PATH}"
+_hf_image_prefetch_error: pytest.StashKey[str] = pytest.StashKey()
+
+
+def _prefetch_error_details(exc: BaseException | None) -> str:
+    # Hub exceptions can contain signed URLs; don't print their messages or locals.
+    details = []
+    while exc is not None:
+        detail = type(exc).__name__
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        if isinstance(status, int):
+            detail += f" (HTTP {status})"
+        elif isinstance(exc, OSError) and exc.errno is not None:
+            detail += f" ({os.strerror(exc.errno)})"
+        details.append("".join(traceback.format_tb(exc.__traceback__)) + detail)
+        exc = exc.__cause__
+    return "\nCaused by:\n".join(details)
+
+
+def _is_runnable_trtllm_multimodal(item: pytest.Item) -> bool:
+    if not (
+        item.get_closest_marker("trtllm") and item.get_closest_marker("multimodal")
+    ):
+        return False
+    try:
+        return evaluate_skip_marks(item) is None
+    except pytest.fail.Exception:
+        return False
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtestloop(session: pytest.Session):
+    if (
+        not session.config.option.collectonly
+        and not HF_HUB_OFFLINE
+        and not session.config.getoption("--models-dir")
+        and any(_is_runnable_trtllm_multimodal(item) for item in session.items)
+    ):
+        # Prefetch before the GPU scheduler switches Hugging Face Hub to offline mode.
+        try:
+            cached_path = try_to_load_from_cache(
+                _HF_IMAGE_REPO,
+                _HF_IMAGE_PATH,
+                repo_type="dataset",
+                revision=_HF_IMAGE_REVISION,
+            )
+            if not isinstance(cached_path, str):
+                hf_hub_download(
+                    _HF_IMAGE_REPO,
+                    _HF_IMAGE_PATH,
+                    repo_type="dataset",
+                    revision=_HF_IMAGE_REVISION,
+                )
+        except Exception as exc:
+            details = _prefetch_error_details(exc)
+            session.config.stash[_hf_image_prefetch_error] = details
+            _logger.warning("Could not prefetch %s:\n%s", _HF_IMAGE_PATH, details)
+    return (yield)
+
+
+def _inpaint_cache_dir(pytestconfig: pytest.Config) -> Path | None:
+    models_dir = pytestconfig.getoption("--models-dir")
+    if models_dir:
+        root = Path(models_dir)
+        return root / "hub" if (root / "hub").is_dir() else root
+    return None
+
+
+@pytest.fixture(scope="session")
+def cached_inpaint_image(pytestconfig):
+    try:
+        path = hf_hub_download(
+            _HF_IMAGE_REPO,
+            _HF_IMAGE_PATH,
+            repo_type="dataset",
+            revision=_HF_IMAGE_REVISION,
+            cache_dir=_inpaint_cache_dir(pytestconfig),
+            local_files_only=True,
+        )
+    except FileNotFoundError:
+        return None
+    return Path(path).read_bytes()
+
+
+@pytest.fixture(scope="session")
+def require_inpaint_image(pytestconfig, cached_inpaint_image):
+    if cached_inpaint_image is not None:
+        return
+    cache_dir = _inpaint_cache_dir(pytestconfig)
+    if cache_dir is not None:
+        pytest.skip(
+            f"--models-dir is offline and lacks {_HF_IMAGE_REPO}/{_HF_IMAGE_PATH}; "
+            "omit --models-dir or run this command with network access: "
+            f"hf download {_HF_IMAGE_REPO} {_HF_IMAGE_PATH} --repo-type dataset "
+            f"--revision {_HF_IMAGE_REVISION} --cache-dir '{cache_dir}'"
+        )
+    prefetch_error = pytestconfig.stash.get(_hf_image_prefetch_error, None)
+    pytest.fail(
+        f"Could not prefetch {_HF_IMAGE_PATH}:\n{prefetch_error}"
+        if prefetch_error
+        else f"{_HF_IMAGE_REPO}/{_HF_IMAGE_PATH} is not in the Hugging Face cache",
+        pytrace=False,
+    )
+
+
 # A yellow triangle sweeping left to right on a near-black background, 320x240,
 # 10 frames. Deliberately one unmistakable object rather than a test pattern: the
 # assertion below needs a word a vision model reliably reaches for.
@@ -159,7 +275,7 @@ def httpserver_listen_address():
 
 
 @pytest.fixture(scope="function")
-def image_server(httpserver: HTTPServer):
+def image_server(httpserver: HTTPServer, cached_inpaint_image: bytes | None):
     """
     Provide an HTTP server that serves test images for multimodal inference.
 
@@ -167,8 +283,8 @@ def image_server(httpserver: HTTPServer):
     a deterministic synthetic image. It's designed for testing multimodal
     inference capabilities where models need to fetch images via HTTP.
 
-    Currently serves:
-        - /llm-graphic.png - synthetic green-square PNG used by multimodal serve tests
+    Serves /llm-graphic.png and /diffusers/inpaint.png when the Hugging Face
+    image is cached.
 
     The handler honors `Range: bytes=A-B` and returns 206 Partial Content.
     The MM-routing dim-fetch path (`fetch_image_dims_uncached`) strictly
@@ -181,11 +297,8 @@ def image_server(httpserver: HTTPServer):
             # Use MULTIMODAL_IMG_URL from this module
             # ... use url in your test payload
     """
-    from werkzeug.wrappers import Request, Response
 
-    image_data = get_multimodal_test_image_bytes()
-
-    def _handler(request: Request) -> Response:
+    def _handler(request: Request, image_data: bytes) -> Response:
         range_hdr = request.headers.get("Range", "")
         if range_hdr.startswith("bytes="):
             spec = range_hdr[len("bytes=") :]
@@ -206,7 +319,14 @@ def image_server(httpserver: HTTPServer):
             return resp
         return Response(image_data, status=200, content_type="image/png")
 
-    httpserver.expect_request("/llm-graphic.png").respond_with_handler(_handler)
+    synthetic_image = get_multimodal_test_image_bytes()
+    httpserver.expect_request("/llm-graphic.png").respond_with_handler(
+        lambda req: _handler(req, synthetic_image)
+    )
+    if cached_inpaint_image is not None:
+        httpserver.expect_request(f"/{_HF_IMAGE_PATH}").respond_with_handler(
+            lambda req: _handler(req, cached_inpaint_image)
+        )
 
     # Serve the video fixtures over http (VP9 + the H.264/H.265 NVDEC clips) for
     # multimodal video tests. Guard against unpulled Git-LFS pointer files.
