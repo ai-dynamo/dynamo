@@ -89,7 +89,8 @@ class CapacityManager:
 
         When ``require_complete`` is true, a failure to read any participant
         raises instead of being skipped, so budget enforcement cannot
-        under-count usage from a partially-read snapshot.
+        under-count usage from a partially-read snapshot. A participant that
+        no longer exists is left out of the snapshot and never raises.
         """
         raise NotImplementedError
 
