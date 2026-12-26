@@ -30,7 +30,8 @@ pub(crate) use self::extension::FrontendRouteExtension;
 pub(crate) use self::frontend_core::{
     FrontendCore, FrontendCoreConfig, FrontendHandle, InputLifecycle, SystemRoutes,
     admin_api_enabled_from_env, default_admin_host, default_admin_port, default_rl_port,
-    log_http_response, rl_routes, spawn_admin_listener, spawn_rl_listener, system_trace_layer,
+    log_http_response, rl_routes, spawn_admin_listener, spawn_admin_on_listener, spawn_rl_listener,
+    system_trace_layer,
 };
 pub(crate) use self::route_doc::RouteDoc;
 

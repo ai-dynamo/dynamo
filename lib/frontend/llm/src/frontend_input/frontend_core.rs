@@ -528,7 +528,16 @@ pub(crate) fn spawn_admin_listener(
 ) -> anyhow::Result<()> {
     let listener = dynamo_http_server::server::bind_listener(addr)
         .map_err(|e| anyhow::anyhow!("Failed to bind admin listener on {addr}: {e}"))?;
-    tracing::info!(address = %addr, "Admin listener started");
+    spawn_admin_on_listener(admin_router, listener, tls, cancel_token)
+}
+
+pub(crate) fn spawn_admin_on_listener(
+    admin_router: Router,
+    listener: tokio::net::TcpListener,
+    tls: Option<TlsAcceptor>,
+    cancel_token: &CancellationToken,
+) -> anyhow::Result<()> {
+    tracing::info!(address = %listener.local_addr()?, "Admin listener started");
     let admin_cancel = cancel_token.child_token();
     tokio::spawn(dynamo_http_server::server::serve(
         listener,
