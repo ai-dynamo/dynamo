@@ -85,7 +85,6 @@ class TestAdditionalMetricsCollector(unittest.TestCase):
             self.collector = AdditionalMetricsCollector(labels=self.labels)
 
     def _value(self, sample_name):
-        """Read a sample recorded under the collector's labels."""
         return self.registry.get_sample_value(sample_name, self.labels)
 
     def test_all_metrics_are_exported_before_the_first_event(self):
