@@ -973,6 +973,59 @@ async def test_vp9_with_software_decoder_passes_bytes_through(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_non_video_bytes_without_software_decoder_are_unsupported_media(
+    monkeypatch,
+):
+    """Bytes with no codec and no container signature are the client's input
+    problem (415), not a missing decoder (500) with install guidance."""
+    import dynamo.sglang.request_handlers.multimodal.encode_worker_handler as ewh
+    from dynamo.common.http import HttpStatusError
+
+    async def fake_validate(url, policy):
+        return url
+
+    async def fake_fetch(url, timeout, policy=None, max_bytes=None):
+        return b"<html><body>not a real video</body></html>" * 10
+
+    monkeypatch.setattr(ewh, "validate_media_url", fake_validate)
+    monkeypatch.setattr(ewh, "fetch_bytes", fake_fetch)
+    monkeypatch.setattr(ewh, "probe_video_codec", lambda b: None)
+    monkeypatch.setattr(ewh, "should_use_nvdec", lambda c: False)
+    monkeypatch.setattr(ewh.importlib, "import_module", _selective_import(set()))
+
+    handler = _bare_handler()
+    with pytest.raises(HttpStatusError) as exc_info:
+        await handler._maybe_nvdec_decoder("https://example.com/page.mp4")
+
+    assert exc_info.value.status == 415
+    assert exc_info.value.message == "Unsupported video media"
+
+
+@pytest.mark.asyncio
+async def test_known_container_without_software_decoder_keeps_guidance(monkeypatch):
+    """An MP4 the probe cannot name is still a video; it keeps the
+    missing-decoder error rather than the 415."""
+    import dynamo.sglang.request_handlers.multimodal.encode_worker_handler as ewh
+    from dynamo.common.multimodal.codec_errors import MissingMediaDecoderError
+
+    async def fake_validate(url, policy):
+        return url
+
+    async def fake_fetch(url, timeout, policy=None, max_bytes=None):
+        return b"\x00\x00\x00\x18ftypisom" + b"\x00" * 16
+
+    monkeypatch.setattr(ewh, "validate_media_url", fake_validate)
+    monkeypatch.setattr(ewh, "fetch_bytes", fake_fetch)
+    monkeypatch.setattr(ewh, "probe_video_codec", lambda b: None)
+    monkeypatch.setattr(ewh, "should_use_nvdec", lambda c: False)
+    monkeypatch.setattr(ewh.importlib, "import_module", _selective_import(set()))
+
+    handler = _bare_handler()
+    with pytest.raises(MissingMediaDecoderError):
+        await handler._maybe_nvdec_decoder("https://example.com/clip.mp4")
+
+
+@pytest.mark.asyncio
 async def test_remote_video_fetch_honors_configured_media_limit(monkeypatch):
     import dynamo.sglang.request_handlers.multimodal.encode_worker_handler as ewh
     from dynamo.common.http.media_reference import DYN_MM_MAX_FILE_SIZE_MB

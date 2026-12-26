@@ -46,7 +46,11 @@ from dynamo.common.multimodal.image_loader import (
 )
 from dynamo.common.multimodal.media_source import decode_data_uri, describe_media_source
 from dynamo.common.multimodal.nvdec_decoder import probe_video_codec, should_use_nvdec
-from dynamo.common.multimodal.video_loader import VideoLoader
+from dynamo.common.multimodal.video_loader import (
+    VideoLoader,
+    is_non_video,
+    unsupported_video_input,
+)
 from dynamo.common.utils.token_ids import token_ids_to_list
 from dynamo.llm.exceptions import InvalidArgument
 from dynamo.runtime.logging import configure_dynamo_logging
@@ -797,6 +801,12 @@ class MultimodalRequestProcessor:
                                         )
                                     )
                                 except ImportError as exc:
+                                    # Non-video bytes are client input;
+                                    # install guidance would mislead.
+                                    if is_non_video(content, codec):
+                                        raise unsupported_video_input(
+                                            source, exc
+                                        ) from exc
                                     # The vendor loader needs cv2, which the
                                     # image deliberately omits; its bare error
                                     # names neither codec nor remedy. Carry its
@@ -809,6 +819,13 @@ class MultimodalRequestProcessor:
                                         codec,
                                         cause=str(exc),
                                     ) from exc
+                                except ValueError as exc:
+                                    # Known containers keep the generic 400.
+                                    if is_non_video(content, codec):
+                                        raise unsupported_video_input(
+                                            source, exc
+                                        ) from exc
+                                    raise
                     else:
                         try:
                             videos.append(
