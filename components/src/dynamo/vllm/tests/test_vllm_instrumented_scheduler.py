@@ -164,7 +164,10 @@ def _isolate_synthetic_content_env(monkeypatch):
 # not be resolvable and ``instrumented_scheduler`` will fail to load with
 # ``ModuleNotFoundError: No module named 'vllm.sampling_params'``.
 import dynamo.vllm.instrumented_scheduler as instrumented_scheduler_module  # noqa: E402
-from dynamo.common.forward_pass_metrics import decode  # noqa: E402
+from dynamo.common.forward_pass_metrics import (  # noqa: E402
+    PrefillRequestTotals,
+    decode,
+)
 from dynamo.vllm.benchmark_points import (  # noqa: E402
     BenchmarkPoints,
     PrefillPointCandidate,
@@ -307,6 +310,40 @@ def test_extract_scheduled_counts_normal_new_requests_as_prefill():
     assert metrics.sum_prefill_kv_tokens == 0
     assert metrics.num_decode_requests == 0
     assert metrics.sum_decode_kv_tokens == 0
+
+
+def test_fpm_counts_full_prompt_once_across_chunks_and_resume():
+    scheduler = InstrumentedScheduler.__new__(InstrumentedScheduler)
+    scheduler._bench_active = False
+    scheduler._fpm_worker_id = "w"
+    scheduler._fpm_dp_rank = 0
+    scheduler._prompt_len_per_req = {}
+    first = _make_new_request("req", prompt_len=8192, num_computed_tokens=0)
+
+    generation = None
+    for computed_tokens in range(0, 8192, 2048):
+        # A resumed request can reappear as new in vLLM's output.
+        resumed = computed_tokens == 4096
+        first.num_computed_tokens = computed_tokens
+        new_reqs = [first] if computed_tokens == 0 or resumed else []
+        cached = (
+            _CachedRequestStub(["req"], [computed_tokens], ["req"])
+            if not new_reqs
+            else _CachedRequestStub()
+        )
+        output = SimpleNamespace(
+            scheduled_new_reqs=new_reqs,
+            scheduled_cached_reqs=cached,
+            num_scheduled_tokens={"req": 2048},
+        )
+        fpm = scheduler._extract_metrics(output, None, 0.01)
+        assert fpm.scheduled_requests.sum_prefill_tokens == 2048
+        totals = fpm.prefill_request_totals
+        assert totals is not None
+        assert (totals.requests, totals.prompt_tokens) == (1, 8192)
+        if generation is None:
+            generation = totals.generation
+        assert totals.generation == generation
 
 
 def test_extract_scheduled_reports_prefill_kv_reads():
@@ -1756,6 +1793,7 @@ def test_fpm_publisher_drops_benchmark_metrics_until_resumed():
     publisher._heartbeat_state = (
         instrumented_scheduler_module.QueuedRequestMetrics(),
         False,
+        None,
     )
     publisher._queue = instrumented_scheduler_module.queue.Queue()
     metrics = instrumented_scheduler_module.ForwardPassMetrics()
@@ -1791,6 +1829,7 @@ def test_fpm_heartbeat_reports_latest_queued_snapshot(monkeypatch):
     queued = instrumented_scheduler_module.QueuedRequestMetrics(
         num_prefill_requests=1, sum_prefill_tokens=30000
     )
+    totals = PrefillRequestTotals(1, 1, 8192)
     publisher = publisher_cls(
         "tcp://127.0.0.1:*", worker_id="w", dp_rank=0, start_paused=True
     )
@@ -1800,7 +1839,7 @@ def test_fpm_heartbeat_reports_latest_queued_snapshot(monkeypatch):
         sub.setsockopt(zmq.SUBSCRIBE, b"")
         sub.connect(publisher.endpoint)
         publisher.resume()
-        publisher.set_heartbeat_state(queued, True)
+        publisher.set_heartbeat_state(queued, True, totals)
 
         busy, seen = _recv_fpm_until(sub, lambda f: f.queued_requests == queued)
         for frame in seen:
@@ -1811,12 +1850,14 @@ def test_fpm_heartbeat_reports_latest_queued_snapshot(monkeypatch):
             )
         assert busy.worker_id == "w"
         assert not busy.is_idle()
+        assert busy.prefill_request_totals == totals
 
         publisher.set_heartbeat_state(
-            instrumented_scheduler_module.QueuedRequestMetrics(), False
+            instrumented_scheduler_module.QueuedRequestMetrics(), False, totals
         )
         idle, _ = _recv_fpm_until(sub, lambda f: f.is_idle())
         assert idle.wall_time == 0.0
+        assert idle.prefill_request_totals == totals
     finally:
         publisher.shutdown()
         if sub is not None:
@@ -1838,6 +1879,7 @@ def heartbeat_scheduler(monkeypatch):
     publisher._heartbeat_state = (
         instrumented_scheduler_module.QueuedRequestMetrics(),
         False,
+        None,
     )
     publisher._queue = instrumented_scheduler_module.queue.Queue()
     publisher._seq = count()
@@ -1980,6 +2022,33 @@ def test_long_pass_reports_waiting_requests(heartbeat_scheduler):
     )
     assert frames[0].queued_requests.num_prefill_requests == 1
     assert frames[0].queued_requests.sum_prefill_tokens == 30000
+
+
+def test_heartbeat_prefill_totals_advance_after_first_pass(heartbeat_scheduler):
+    stub, _, heartbeat = heartbeat_scheduler
+    del stub._extract_scheduled  # Use the real extractor with the synthetic output.
+    stub._prompt_len_per_req = {}
+    for _ in range(2):
+        stub.add_request(_make_request(RequestStatus.WAITING, num_tokens=30000))
+    output = stub.schedule()
+    output.scheduled_new_reqs = [_make_new_request("req", 8192, 0)]
+    output.scheduled_cached_reqs = _CachedRequestStub()
+    output.num_scheduled_tokens = {"req": 2048}
+    output.total_num_scheduled_tokens = 2048
+
+    (during_pass,) = heartbeat()
+    assert during_pass.wall_time == 0.0
+    assert during_pass.prefill_request_totals is None
+
+    stub.update_from_output(output, object())
+    completed, after_pass = heartbeat()
+    assert completed.wall_time > 0
+    assert completed.scheduled_requests.sum_prefill_tokens == 2048
+    totals = completed.prefill_request_totals
+    assert totals is not None
+    assert (totals.requests, totals.prompt_tokens) == (1, 8192)
+    assert after_pass.wall_time == 0.0
+    assert after_pass.prefill_request_totals == totals
 
 
 @pytest.mark.parametrize("out_of_order", [False, True])
