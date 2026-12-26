@@ -18,7 +18,8 @@ drives one of two engine traits, selected by request modality:
 A third trait is experimental and has no compatibility guarantee:
 
 - `FrameEngine` (`experimental::frames`) exchanges opaque frames in both directions.
-  The plugin owns the handshake. The direct host publishes the plugin's
+  The direct host separates the initial head from the stream before calling
+  the plugin. It publishes the plugin's
   model types and the experimental `FRAME_CAPABILITY` in process-local discovery. Only
   round-robin, random and least-loaded routing support bidirectional dispatch.
 

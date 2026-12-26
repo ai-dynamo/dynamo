@@ -3,11 +3,19 @@
 
 //! A direct engine that owns its application protocol.
 
+mod stream;
+
+pub use stream::{call, join_response, split_request};
+#[cfg(test)]
+pub(crate) use stream::{join_request, split_response};
+
 use async_trait::async_trait;
 pub use dynamo_model_card::model_type::ModelType;
 use dynamo_runtime::pipeline::{ManyIn, ManyOut};
 
-pub use dynamo_frontend_protocols::types::experimental::frames::{Frame, FrameKind, FrameResponse};
+pub use dynamo_frontend_protocols::types::experimental::frames::{
+    Frame, FrameKind, FrameResponse, RequestHead, RequestItem, ResponseHead, ResponseItem,
+};
 
 use crate::engine::EngineConfig;
 use crate::error::DynamoError;
@@ -24,8 +32,8 @@ pub trait FrameEngine: Send + Sync + 'static {
     /// [`LLMEngine::start`](crate::LLMEngine::start).
     async fn start(&self, worker_id: u64) -> Result<EngineConfig, DynamoError>;
 
-    /// Exchange opaque frames. The plugin owns the handshake and may send the
-    /// first frame before the client sends any input.
+    /// Return the response head before streaming any payload. A server-first
+    /// session must be able to open without waiting for a client message.
     ///
     /// It must fail once [`cleanup`](Self::cleanup) has begun: a session the host was
     /// already opening when it withdrew the engine can still arrive after that.
@@ -44,7 +52,11 @@ pub trait FrameEngine: Send + Sync + 'static {
     /// crate's `error` constructors. The same failure typed with a canonical class, such
     /// as `Unavailable` with the reason `backend.cannot_connect`, is passed on as it is
     /// and leaves the engine in routing.
-    async fn generate(&self, frames: ManyIn<Frame>) -> Result<ManyOut<FrameResponse>, DynamoError>;
+    async fn generate(
+        &self,
+        head: RequestHead,
+        frames: ManyIn<Frame>,
+    ) -> Result<(ResponseHead, ManyOut<FrameResponse>), DynamoError>;
 
     /// Resolves once the engine can no longer serve. Default: never resolves. See
     /// [`LLMEngine::engine_lost`](crate::LLMEngine::engine_lost).
