@@ -18,7 +18,6 @@ ignored = ["mio"]
 default = []
 integration = []
 velo-ucx = ["velo/ucx", "dynamo-transports/velo-ucx"]
-testing-etcd = [] # Tests that require an active ETCD server
 # White-box helpers for cross-crate lifecycle tests. Never enabled by a normal build.
 testing = ["dynamo-transports/testing"]
 tokio-console = ["dep:console-subscriber", "tokio/tracing"]

@@ -85,6 +85,10 @@ Upgrading? Pick the version you run today to see the dependency migration and th
 
   > **Migrate (Rust):** For engine aliases such as `OpenAIChatCompletionsStreamingEngine` and `OpenAICompletionsUnaryEngine`, depend on `dynamo-discovery` and import from `dynamo_discovery::types`, for example `dynamo_discovery::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine`.
 
+<span className="dynref-badge dynref-badge--red">Removed</span> **Removed the unused `dynamo-runtime` Cargo feature `testing-etcd`** ([#21272](https://github.com/ai-dynamo/dynamo/pull/21272)). It has selected no code since the tests it gated were deleted in [#20495](https://github.com/ai-dynamo/dynamo/pull/20495). A build that selects it, such as `cargo test -p dynamo-runtime --features testing-etcd` or a dependency on `dynamo-runtime` with `features = ["testing-etcd"]`, now fails because the package has no such feature.
+
+  > **Migrate (Rust):** Remove `testing-etcd` from `--features` and from `dynamo-runtime` `features = [...]` lists. Nothing else changes, because the feature had no effect.
+
 <a id="v180"></a>
 
 ## v1.8.0 - Dec 17, 2026
