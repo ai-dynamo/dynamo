@@ -1402,6 +1402,7 @@ The frontend exposes the following HTTP endpoints.
 | `POST` | `/v1/videos` | Alias for `/v1/videos/sync` |
 | `POST` | `/v1/videos/sync` | Synchronous video generation with a single JSON response by default |
 | `POST` | `/v1/videos/stream` | Experimental Motion JPEG (MJPEG) streaming for workers that emit JPEG frames |
+| `POST` | `/v1/videos/stream/cmaf` | Experimental CMAF (fragmented MP4) streaming over binary frames for vLLM-Omni workers; see the [CMAF streaming example](https://github.com/ai-dynamo/dynamo/blob/main/examples/custom_backend/cmaf_binary_video_streaming/README.md) for the wire format |
 | `GET` | `/v1/models` | List available models |
 
 Set `"stream": true` in a request to `/v1/videos` or `/v1/videos/sync` to receive
