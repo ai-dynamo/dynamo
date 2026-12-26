@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 
 from dynamo.common.output_token_limit import cap_output_tokens
 from dynamo.common.utils.guided_json import reject_nonprogressing_guided_json_ref_cycles
+from dynamo.common.utils.token_ids import token_ids_len, token_ids_to_list
 from dynamo.llm import HttpError, ModelInput, ModelRuntimeConfig, ModelType, WorkerType
 
 VLLM_GENERATE_CAPABILITY = "vllm_inference_v1_generate"
@@ -149,7 +150,7 @@ def _image_features(
             raise ValueError("TITO image routing hash count or value is invalid")
         hashes = routing_hashes
 
-    prompt_length = len(request["token_ids"])
+    prompt_length = token_ids_len(request["token_ids"])
     restored_ranges: list[PlaceholderRange] = []
     for item in ranges:
         if not isinstance(item, dict):
@@ -251,7 +252,9 @@ def adapt_engine_generate_request(
         kwargs_data = features.get("kwargs_data")
         if not isinstance(kwargs_data, dict):
             raise TypeError("TITO features kwargs_data must be an object")
-    token_ids = list(request.get("token_ids") or [])
+    # Decode the packed int32 form (DYN_TOKEN_IDS_AS_BYTES); a bare
+    # ``list(bytes)`` would spell one int per byte.
+    token_ids = token_ids_to_list(request.get("token_ids") or [])
     raw_prompt_start = raw_sampling_params.get("routed_experts_prompt_start", 0)
     if (
         isinstance(raw_prompt_start, bool)
