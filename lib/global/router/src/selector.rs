@@ -3,12 +3,14 @@
 
 use std::borrow::Borrow;
 use std::hash::Hash;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, TryLockError};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use dashmap::DashMap;
 use dynamo_global_common::PoolId;
+use tokio::time::Instant;
 use url::Url;
 
 use crate::Pool;
@@ -182,13 +184,36 @@ pub(crate) fn target<'a>(frontends: &Cursors<PoolId>, pool: &'a Pool) -> Option<
     Some(PoolTarget { pool, frontend })
 }
 
-/// One rotating cursor per key.
+/// More keys than one process usually routes for. Fewer are never swept.
+const MIN_SWEEP_KEYS: usize = 4096;
+
+/// How often the cursors may be swept. A key used at least once this often
+/// keeps its rotation, however many keys there are.
+const SWEEP_EVERY: Duration = Duration::from_secs(300);
+
+/// One rotating cursor per key. Once there are `MIN_SWEEP_KEYS`, a new key
+/// sweeps them at most every `SWEEP_EVERY`: keys whose cursor has not moved
+/// since the last sweep, such as pools that went away, are dropped.
 #[derive(Debug)]
-pub(crate) struct Cursors<K: Eq + Hash>(DashMap<K, AtomicUsize>);
+pub(crate) struct Cursors<K: Eq + Hash> {
+    cursors: DashMap<K, Cursor>,
+    /// When the last sweep ran, or the cursors were made.
+    swept_at: Mutex<Instant>,
+}
+
+/// A key's next turn, and that turn as the last sweep saw it.
+#[derive(Debug, Default)]
+struct Cursor {
+    turn: AtomicUsize,
+    swept: usize,
+}
 
 impl<K: Eq + Hash> Default for Cursors<K> {
     fn default() -> Self {
-        Self(DashMap::new())
+        Self {
+            cursors: DashMap::new(),
+            swept_at: Mutex::new(Instant::now()),
+        }
     }
 }
 
@@ -203,15 +228,41 @@ impl<K: Eq + Hash> Cursors<K> {
         if count == 0 {
             return None;
         }
-        let turn = match self.0.get(key) {
-            Some(cursor) => cursor.fetch_add(1, Ordering::Relaxed),
-            None => self
-                .0
-                .entry(key.to_owned())
-                .or_default()
-                .fetch_add(1, Ordering::Relaxed),
+        let turn = match self.cursors.get(key) {
+            Some(cursor) => cursor.turn.fetch_add(1, Ordering::Relaxed),
+            None => {
+                self.sweep_if_due();
+                self.cursors
+                    .entry(key.to_owned())
+                    .or_default()
+                    .turn
+                    .fetch_add(1, Ordering::Relaxed)
+            }
         };
         Some(turn % count)
+    }
+
+    /// Sweeps if one is due, one thread at a time.
+    fn sweep_if_due(&self) {
+        let mut swept_at = match self.swept_at.try_lock() {
+            Ok(swept_at) => swept_at,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            // Another thread is checking or sweeping.
+            Err(TryLockError::WouldBlock) => return,
+        };
+        let now = Instant::now();
+        if now.saturating_duration_since(*swept_at) < SWEEP_EVERY
+            || self.cursors.len() < MIN_SWEEP_KEYS
+        {
+            return;
+        }
+        self.cursors.retain(|_, cursor| {
+            let turn = *cursor.turn.get_mut();
+            let moved = turn != cursor.swept;
+            cursor.swept = turn;
+            moved
+        });
+        *swept_at = now;
     }
 
     /// The position `next` would choose after the last one, without
@@ -225,9 +276,9 @@ impl<K: Eq + Hash> Cursors<K> {
             return None;
         }
         let turn = self
-            .0
+            .cursors
             .get(key)
-            .map_or(0, |cursor| cursor.load(Ordering::Relaxed));
+            .map_or(0, |cursor| cursor.turn.load(Ordering::Relaxed));
         Some(turn % count)
     }
 }
@@ -297,6 +348,47 @@ pub(crate) mod tests {
         assert_eq!(picks(&selector, "llama", &llama), "llama-a");
         assert_eq!(picks(&selector, "qwen", &qwen), "qwen-b");
         assert_eq!(picks(&selector, "llama", &llama), "llama-b");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sweeps_keep_the_cursors_in_use() {
+        let cursors = Cursors::<String>::default();
+        // Fewer keys than `MIN_SWEEP_KEYS` are never swept.
+        cursors.next("idle", 1);
+        for new in ["x", "y"] {
+            tokio::time::advance(SWEEP_EVERY).await;
+            cursors.next(new, 1);
+        }
+        assert!(cursors.cursors.contains_key("idle"));
+        let keys = (0..3 * MIN_SWEEP_KEYS)
+            .map(|key| key.to_string())
+            .collect::<Vec<_>>();
+        // Keys requested in turn more often than `SWEEP_EVERY` keep their
+        // rotation however many there are. Each pass adds a key, which sweeps
+        // when a sweep is due.
+        for pass in 0..4 {
+            tokio::time::advance(SWEEP_EVERY / 2).await;
+            cursors.next(format!("new-{pass}").as_str(), 1);
+            for key in &keys {
+                assert_eq!(cursors.next(key.as_str(), 3), Some(pass % 3));
+            }
+        }
+        // A sweep drops the keys not used since the last one, and the next
+        // waits for `SWEEP_EVERY`.
+        tokio::time::advance(SWEEP_EVERY).await;
+        cursors.next("a", 1);
+        cursors.next("0", 1);
+        cursors.next("b", 1);
+        assert!(cursors.cursors.contains_key("1"));
+        tokio::time::advance(SWEEP_EVERY).await;
+        cursors.next("c", 1);
+        let mut left = cursors
+            .cursors
+            .iter()
+            .map(|cursor| cursor.key().clone())
+            .collect::<Vec<_>>();
+        left.sort();
+        assert_eq!(left, ["0", "a", "b", "c"]);
     }
 
     #[test]

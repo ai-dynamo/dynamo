@@ -3,7 +3,7 @@
 
 use dynamo_global_common::grpc::MAX_POOL_VIEW_FRAME_BYTES;
 use dynamo_global_common::{PoolKey, grpc};
-use dynamo_global_frontend::{PoolSnapshot, RelayGatedPoolCatalog, serve_relay_views};
+use dynamo_global_frontend::{Metrics, PoolSnapshot, RelayGatedPoolCatalog, serve_relay_views};
 use dynamo_global_router::Pool;
 use dynamo_pool_relay::wan::grpc::protocol as relay;
 use prost::Message;
@@ -94,6 +94,7 @@ async fn combined_subscription_state_fits_receiving_frame_limit() {
         let server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(serve_relay_views(
             listener,
             gated,
+            Metrics::new(None, Arc::default()).relay_views(),
             cancel.clone(),
         )));
         let mut client = grpc::pool_view_receiver_client::PoolViewReceiverClient::connect(format!(

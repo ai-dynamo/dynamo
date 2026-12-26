@@ -5,8 +5,9 @@
 //! router replica directories. Each slice event updates only what that slice
 //! affects; a relist rebuilds the index once, at `InitDone`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::hash::Hash;
 use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 use std::time::Duration;
 
@@ -29,19 +30,23 @@ use super::super::stream::{EVENT_BUFFER, wake_at, watch_stream};
 /// as `Estimated`. It keeps serving that view, and the service stays ready.
 pub(super) const STALE_AFTER: Duration = Duration::from_secs(60);
 
-/// How long without an error before a failing watch counts as working again.
-/// kube resumes a watch without an event, so silence is the only sign of it.
-/// While the watch fails, errors come at least every 30 s backoff plus the
-/// time an attempt takes to fail: within the client's connect and read
-/// timeouts, which together should be under 90 s (the service's are 10 s and
-/// 75 s), since a watch asks the server to end it after
-/// [`WATCH_TIMEOUT_SECS`].
-pub(super) const RECOVERED_AFTER: Duration = Duration::from_secs(120);
+/// How long without an error before a failing watch counts as working again,
+/// since kube resumes a watch without an event. While it fails, errors come
+/// at least every 30 s of backoff (60 s should kube ever apply its jitter)
+/// plus up to 85 s for an attempt to fail within the client's 10 s connect
+/// and 75 s read timeouts.
+pub(super) const RECOVERED_AFTER: Duration = Duration::from_secs(180);
+
+/// How long a pool or router that leaves stays listed, and how long the view
+/// stays `Estimated` after it empties or refills. An MCS implementation can
+/// drop healthy clusters' imports for a while, as when its registry restarts
+/// or a cluster's lease lapses, and then imports them again one by one.
+pub(super) const REMOVAL_HOLD: Duration = Duration::from_secs(60);
 
 /// Each watch asks the server to end it after this long and starts again, so
 /// a server that stops answering fails within the client's read timeout
 /// rather than kube's default of nearly five minutes.
-const WATCH_TIMEOUT_SECS: u32 = 50;
+pub(super) const WATCH_TIMEOUT_SECS: u32 = 50;
 
 /// Slices are keyed by (namespace, name).
 pub(super) type SliceKey = (String, String);
@@ -84,10 +89,27 @@ pub(super) fn ready_endpoints(slice: &EndpointSlice) -> impl Iterator<Item = &En
     })
 }
 
+/// What one slice event did to an item.
+pub(super) enum Change<T> {
+    /// A new or changed item, and how it was listed before, if it was.
+    Upserted { before: Option<T>, after: T },
+    /// An item that is gone, as it was last listed.
+    Removed(T),
+}
+
+/// Which kind of watch event changed a slice.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SliceEvent {
+    Applied,
+    /// An MCS implementation that drops a cluster's imports deletes their
+    /// slices one at a time.
+    Deleted,
+}
+
 /// What a directory derives from slices.
 pub(super) trait SliceIndex: Default + Send + Sync + 'static {
-    type Item: Clone + Send + Sync + 'static;
-    type Key: Clone + Send + Sync + 'static;
+    type Item: Clone + PartialEq + Send + Sync + 'static;
+    type Key: Clone + Eq + Hash + Send + Sync + 'static;
     /// Turns a slice into an entry.
     type Rules: Send + Sync + 'static;
     /// What one slice contributes.
@@ -96,29 +118,68 @@ pub(super) trait SliceIndex: Default + Send + Sync + 'static {
     /// `None` for a slice this index does not use.
     fn entry(rules: &Self::Rules, slice: &EndpointSlice) -> Option<Self::Entry>;
 
+    /// The key `item` is listed under.
+    fn key(item: &Self::Item) -> &Self::Key;
+
     /// One slice changed, or went away (`None`). Touches only what that slice
-    /// affects and returns the events to publish.
+    /// affects and returns the items that changed.
     fn upsert(
         &mut self,
         rules: &Self::Rules,
         key: SliceKey,
         entry: Option<Self::Entry>,
-    ) -> Vec<WatchEvent<Self::Item, Self::Key>>;
+    ) -> Vec<Change<Self::Item>>;
 
     /// A relist: every slice at once. The cache publishes one `Resync`.
-    fn replace(&mut self, rules: &Self::Rules, entries: HashMap<SliceKey, Self::Entry>);
+    /// Returns the items listed before that are gone, as they were listed.
+    fn replace(
+        &mut self,
+        rules: &Self::Rules,
+        entries: HashMap<SliceKey, Self::Entry>,
+    ) -> Vec<Self::Item>;
 
-    fn snapshot(&self) -> Snapshot<Self::Item>;
+    /// Every listed item.
+    fn items(&self) -> Vec<Self::Item>;
+
+    /// Whether an item is listed under `key`.
+    fn contains(&self, key: &Self::Key) -> bool;
+
+    /// Whether no item is listed.
+    fn is_empty(&self) -> bool;
 }
 
 pub(super) struct CacheState<I: SliceIndex> {
     pub(super) synced: bool,
     /// The current run of watch errors. `None` while the watch works.
     failures: Option<Failures>,
+    /// When the index last went from empty to listing something, until
+    /// [`REMOVAL_HOLD`] after.
+    refilled_at: Option<Instant>,
+    /// When the index last went from listing something to empty, or the first
+    /// list found it empty, until [`REMOVAL_HOLD`] after.
+    emptied_at: Option<Instant>,
+    /// Items that left the index less than [`REMOVAL_HOLD`] ago, still listed.
+    departed: HashMap<I::Key, Held<I::Item>>,
+    /// When each item in `departed` left, oldest first. An entry is skipped
+    /// once its item came back or left again.
+    departures: VecDeque<(Instant, I::Key)>,
+    /// Listed items as they were before a slice deletion changed them. One
+    /// that a deletion or relist removes less than [`REMOVAL_HOLD`] after
+    /// is held as pinned. A slice update that changes it, or a relist that
+    /// lists it, unpins it.
+    pinned: HashMap<I::Key, Held<I::Item>>,
+    /// The completeness watchers last learned from a `Resync`.
+    published: Completeness,
     /// Slices listed since the current relist began; they replace the index
     /// at `InitDone`.
     relist: Option<HashMap<SliceKey, I::Entry>>,
     pub(super) index: I,
+}
+
+/// An item as it was listed, and when it was held or pinned.
+struct Held<T> {
+    item: T,
+    at: Instant,
 }
 
 impl<I: SliceIndex> Default for CacheState<I> {
@@ -126,6 +187,12 @@ impl<I: SliceIndex> Default for CacheState<I> {
         Self {
             synced: false,
             failures: None,
+            refilled_at: None,
+            emptied_at: None,
+            departed: HashMap::new(),
+            departures: VecDeque::new(),
+            pinned: HashMap::new(),
+            published: Completeness::Exact,
             relist: None,
             index: I::default(),
         }
@@ -133,24 +200,175 @@ impl<I: SliceIndex> Default for CacheState<I> {
 }
 
 impl<I: SliceIndex> CacheState<I> {
-    /// `None` until the first list completes.
-    fn snapshot(&self) -> Option<Snapshot<I::Item>> {
-        let mut snapshot = self.synced.then(|| self.index.snapshot())?;
-        if self
-            .failures
-            .is_some_and(|failures| failures.stale(Instant::now()))
-        {
-            snapshot.completeness = Completeness::Estimated;
+    /// `Estimated` while the watch keeps failing, and for [`REMOVAL_HOLD`]
+    /// after the index empties or refills, as at the first sync: an MCS
+    /// implementation that dropped every import looks the same as no pools or
+    /// routers at all. An index that stays empty is `Exact` after the hold, so
+    /// readers drop the last pool or router once it is gone.
+    fn completeness(&self, now: Instant) -> Completeness {
+        let stale = self.failures.is_some_and(|failures| failures.stale(now));
+        let held = |since: Option<Instant>| since.is_some_and(|at| now < at + REMOVAL_HOLD);
+        if stale || held(self.refilled_at) || held(self.emptied_at) {
+            Completeness::Estimated
+        } else {
+            Completeness::Exact
         }
-        Some(snapshot)
     }
 
-    /// The index with the given completeness, for a `Resync` that tells
-    /// watchers it changed. `None` until the first list completes.
-    fn resync(&self, completeness: Completeness) -> Option<WatchEvent<I::Item, I::Key>> {
-        let mut snapshot = self.synced.then(|| self.index.snapshot())?;
-        snapshot.completeness = completeness;
+    /// The index and what left it less than [`REMOVAL_HOLD`] ago. `None`
+    /// until the first list completes.
+    fn snapshot(&self, now: Instant) -> Option<Snapshot<I::Item>> {
+        if !self.synced {
+            return None;
+        }
+        let mut items = self.index.items();
+        items.extend(
+            self.departed
+                .values()
+                .filter(|departed| now < departed.at + REMOVAL_HOLD)
+                .map(|departed| departed.item.clone()),
+        );
+        Some(Snapshot {
+            items,
+            completeness: self.completeness(now),
+        })
+    }
+
+    /// The view as a `Resync`, which tells watchers its completeness. `None`
+    /// until the first list completes.
+    fn resync(&mut self, now: Instant) -> Option<WatchEvent<I::Item, I::Key>> {
+        let snapshot = self.snapshot(now)?;
+        self.published = snapshot.completeness;
         Some(WatchEvent::Resync(snapshot))
+    }
+
+    /// A `Resync` if the completeness changed since watchers last learned it.
+    fn resync_if_changed(&mut self, now: Instant) -> Option<WatchEvent<I::Item, I::Key>> {
+        if !self.synced || self.completeness(now) == self.published {
+            return None;
+        }
+        self.resync(now)
+    }
+
+    /// Ends the run of errors if it has been quiet for `RECOVERED_AFTER`.
+    fn end_quiet_run(&mut self, now: Instant) {
+        if self
+            .failures
+            .is_some_and(|failures| now.saturating_duration_since(failures.last) >= RECOVERED_AFTER)
+        {
+            self.failures = None;
+        }
+    }
+
+    /// The events for what one slice event changed. An item that left stays
+    /// listed for [`REMOVAL_HOLD`], and watchers learn it left only then.
+    fn publish(
+        &mut self,
+        changes: Vec<Change<I::Item>>,
+        event: SliceEvent,
+        now: Instant,
+    ) -> Vec<WatchEvent<I::Item, I::Key>> {
+        changes
+            .into_iter()
+            .filter_map(|change| match change {
+                Change::Upserted { before, after } => {
+                    self.departed.remove(I::key(&after));
+                    match (event, before) {
+                        (SliceEvent::Deleted, Some(before)) => self.pin(before, now),
+                        _ => self.unpin(I::key(&after)),
+                    }
+                    Some(WatchEvent::Upserted(after))
+                }
+                Change::Removed(item) => self.depart(item, event, now),
+            })
+            .collect()
+    }
+
+    /// After a relist: what it lists again is no longer departed, and what
+    /// it no longer lists departs, as deleted. Then no item is pinned, as
+    /// the relist may have changed it. Its `Resync` tells watchers what is
+    /// held.
+    fn relisted(&mut self, gone: Vec<I::Item>, now: Instant) {
+        let index = &self.index;
+        self.departed.retain(|key, _| !index.contains(key));
+        for item in gone {
+            self.depart(item, SliceEvent::Deleted, now);
+        }
+        self.pinned.clear();
+    }
+
+    /// Pins `before`, unless a deletion less than [`REMOVAL_HOLD`] ago
+    /// pinned an earlier version.
+    fn pin(&mut self, before: I::Item, now: Instant) {
+        let key = I::key(&before);
+        if self
+            .pinned
+            .get(key)
+            .is_none_or(|pin| now >= pin.at + REMOVAL_HOLD)
+        {
+            self.pinned.insert(
+                key.clone(),
+                Held {
+                    item: before,
+                    at: now,
+                },
+            );
+        }
+    }
+
+    /// Forgets the pin of `key`, if any. Most updates find no pins.
+    fn unpin(&mut self, key: &I::Key) {
+        if !self.pinned.is_empty() {
+            self.pinned.remove(key);
+        }
+    }
+
+    /// Holds `item` from `now`, or after a deletion its pin from less than
+    /// [`REMOVAL_HOLD`] ago. Returns an `Upserted` when watchers last learned
+    /// another version.
+    fn depart(
+        &mut self,
+        item: I::Item,
+        event: SliceEvent,
+        now: Instant,
+    ) -> Option<WatchEvent<I::Item, I::Key>> {
+        let key = I::key(&item).clone();
+        let pin = self
+            .pinned
+            .remove(&key)
+            .filter(|pin| event == SliceEvent::Deleted && now < pin.at + REMOVAL_HOLD);
+        let (item, update) = match pin {
+            Some(pin) => {
+                let update = (pin.item != item).then(|| WatchEvent::Upserted(pin.item.clone()));
+                (pin.item, update)
+            }
+            None => (item, None),
+        };
+        self.departures.push_back((now, key.clone()));
+        self.departed.insert(key, Held { item, at: now });
+        update
+    }
+
+    /// Drops the departed items whose hold has run out, and returns a
+    /// `Removed` for each.
+    fn expire(&mut self, now: Instant) -> Vec<WatchEvent<I::Item, I::Key>> {
+        let mut removed = Vec::new();
+        while let Some((at, _)) = self.departures.front()
+            && now >= *at + REMOVAL_HOLD
+        {
+            let Some((at, key)) = self.departures.pop_front() else {
+                break;
+            };
+            if self
+                .departed
+                .get(&key)
+                .is_some_and(|departed| departed.at == at)
+            {
+                self.departed.remove(&key);
+                removed.push(WatchEvent::Removed(key));
+            }
+        }
+        removed
     }
 }
 
@@ -200,23 +418,24 @@ impl<I: SliceIndex> SliceCache<I> {
 
     /// `None` until the first list completes.
     pub(super) fn snapshot(&self) -> Option<Snapshot<I::Item>> {
-        self.read().snapshot()
+        self.read().snapshot(Instant::now())
     }
 
     /// Applies one watch event. Returns `true` for a relist that found
     /// nothing.
     pub(super) fn apply(&self, event: watcher::Event<EndpointSlice>) -> bool {
+        let now = Instant::now();
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
         // `Apply`, `Delete` and `InitDone` show that the watch works and the
         // index is current. A relist's slices replace the index only at
         // `InitDone`, so `InitApply` does not end a run of errors, and kube
         // sends `Init` before each relist attempt, before any request.
-        let ended_long_run = !matches!(event, watcher::Event::Init | watcher::Event::InitApply(_))
-            && state
-                .failures
-                .take()
-                .is_some_and(|failures| failures.long());
-        let mut listed_nothing = false;
+        if !matches!(event, watcher::Event::Init | watcher::Event::InitApply(_)) {
+            state.failures = None;
+        }
+        let was_empty = state.index.is_empty();
+        let was_synced = state.synced;
+        let relisted = matches!(event, watcher::Event::InitDone);
         let mut events = match event {
             watcher::Event::Init => {
                 state.relist = Some(HashMap::new());
@@ -236,30 +455,39 @@ impl<I: SliceIndex> SliceCache<I> {
             }
             watcher::Event::InitDone => {
                 let entries = state.relist.take().unwrap_or_default();
-                state.index.replace(&self.rules, entries);
+                let gone = state.index.replace(&self.rules, entries);
+                state.relisted(gone, now);
                 state.synced = true;
-                let snapshot = state.index.snapshot();
-                listed_nothing = snapshot.items.is_empty();
-                vec![WatchEvent::Resync(snapshot)]
+                Vec::new()
             }
             watcher::Event::Apply(slice) => {
                 let entry = I::entry(&self.rules, &slice);
-                state.index.upsert(&self.rules, slice_key(&slice), entry)
+                let changes = state.index.upsert(&self.rules, slice_key(&slice), entry);
+                state.publish(changes, SliceEvent::Applied, now)
             }
             watcher::Event::Delete(slice) => {
-                state.index.upsert(&self.rules, slice_key(&slice), None)
+                let changes = state.index.upsert(&self.rules, slice_key(&slice), None);
+                state.publish(changes, SliceEvent::Deleted, now)
             }
         };
-        // Watchers learn that the view is complete again, as a relist would
-        // tell them.
-        if ended_long_run && !matches!(events.last(), Some(WatchEvent::Resync(_))) {
-            events.extend(state.resync(Completeness::Exact));
+        let is_empty = state.index.is_empty();
+        if was_empty && !is_empty {
+            state.refilled_at = Some(now);
+            state.emptied_at = None;
+        } else if is_empty && state.synced && (!was_empty || !was_synced) {
+            state.emptied_at = Some(now);
+        }
+        if relisted {
+            // A relist tells watchers everything.
+            events.extend(state.resync(now));
+        } else {
+            events.extend(state.resync_if_changed(now));
         }
         for event in events {
             // No subscribers is not an error.
             let _ = self.events.send(event);
         }
-        listed_nothing
+        relisted && state.index.is_empty()
     }
 
     /// The watch failed. Returns how long it has been failing.
@@ -269,57 +497,88 @@ impl<I: SliceIndex> SliceCache<I> {
         // A relist that failed starts over, so its slices so far are dropped.
         state.relist = None;
         // A run that has been quiet for `RECOVERED_AFTER` is over, though
-        // `quiet` may not have run yet; this error starts a new one.
-        self.end_quiet_run(&mut state, now);
-        let (failures, was_long) = match state.failures {
-            Some(failures) => (
-                Failures {
-                    last: now,
-                    ..failures
-                },
-                failures.long(),
-            ),
-            None => (
-                Failures {
-                    first: now,
-                    last: now,
-                },
-                false,
-            ),
+        // `recheck` may not have run yet; this error starts a new one.
+        state.end_quiet_run(now);
+        let failures = match state.failures {
+            Some(failures) => Failures {
+                last: now,
+                ..failures
+            },
+            None => Failures {
+                first: now,
+                last: now,
+            },
         };
         state.failures = Some(failures);
-        // Watchers learn that the view turned `Estimated`.
-        if failures.long()
-            && !was_long
-            && let Some(event) = state.resync(Completeness::Estimated)
-        {
+        // Watchers learn when the view turns `Estimated`.
+        if let Some(event) = state.resync_if_changed(now) {
             // No subscribers is not an error.
             let _ = self.events.send(event);
         }
         now.saturating_duration_since(failures.first)
     }
 
-    /// Ends a run of errors that has been quiet for `RECOVERED_AFTER`: kube
-    /// resumed the watch without an event. Watchers learn that the view is
-    /// complete again.
-    pub(super) fn quiet(&self) {
+    /// Ends a run of errors that has been quiet for `RECOVERED_AFTER`, as kube
+    /// resumes a watch without an event, and the holds that have run out.
+    /// Watchers learn which items are gone and if the view is complete again.
+    pub(super) fn recheck(&self) {
+        let now = Instant::now();
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        self.end_quiet_run(&mut state, Instant::now());
+        state.end_quiet_run(now);
+        if state.refilled_at.is_some_and(|at| now >= at + REMOVAL_HOLD) {
+            state.refilled_at = None;
+        }
+        if state.emptied_at.is_some_and(|at| now >= at + REMOVAL_HOLD) {
+            state.emptied_at = None;
+        }
+        let mut events = state.expire(now);
+        events.extend(state.resync_if_changed(now));
+        for event in events {
+            // No subscribers is not an error.
+            let _ = self.events.send(event);
+        }
     }
 
-    /// Ends the run of errors if it has been quiet for `RECOVERED_AFTER`, and
-    /// tells watchers if it had made the view `Estimated`.
-    fn end_quiet_run(&self, state: &mut CacheState<I>, now: Instant) {
-        let Some(failures) = state.failures else {
-            return;
-        };
-        if now.saturating_duration_since(failures.last) < RECOVERED_AFTER {
-            return;
-        }
-        state.failures = None;
-        if failures.long()
-            && let Some(event) = state.resync(Completeness::Exact)
-        {
+    /// When the view can next change without a watch event: a run of errors
+    /// falls quiet, or a hold runs out.
+    pub(super) fn next_recheck(&self) -> Option<Instant> {
+        let state = self.read();
+        let quiet = state
+            .failures
+            .map(|failures| failures.last + RECOVERED_AFTER);
+        let refilled = state.refilled_at.map(|at| at + REMOVAL_HOLD);
+        let emptied = state.emptied_at.map(|at| at + REMOVAL_HOLD);
+        let departed = state.departures.front().map(|(at, _)| *at + REMOVAL_HOLD);
+        [quiet, refilled, emptied, departed]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// Sends every watcher a `Resync` once `signal` resolves, unless `stop`
+    /// is cancelled first. Called from `Directory` methods, which run in a
+    /// Tokio runtime.
+    pub(super) fn resync_after(
+        self: &Arc<Self>,
+        signal: impl Future<Output = ()> + Send + 'static,
+        stop: CancellationToken,
+    ) {
+        let cache = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => {}
+                () = signal => cache.resync_watchers(),
+            }
+        });
+    }
+
+    /// Sends every watcher a `Resync` if the first list has completed; until
+    /// then, watchers wait for that list.
+    fn resync_watchers(&self) {
+        let now = Instant::now();
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(event) = state.resync(now) {
             // No subscribers is not an error.
             let _ = self.events.send(event);
         }
@@ -337,11 +596,33 @@ impl<I: SliceIndex> SliceCache<I> {
             move || {
                 let state = cache.read();
                 let receiver = cache.events.subscribe();
-                (receiver, state.snapshot())
+                (receiver, state.snapshot(Instant::now()))
             },
             cancel,
             stop,
         )
+    }
+
+    /// A function returning the next `Upserted` or `Removed` event sent after
+    /// this call, or `None` when none is waiting. It skips `Resync`s, which
+    /// only report the view's completeness.
+    #[cfg(test)]
+    pub(super) fn item_events(&self) -> impl FnMut() -> Option<WatchEvent<I::Item, I::Key>> {
+        let mut receiver = self.events.subscribe();
+        move || loop {
+            match receiver.try_recv() {
+                Ok(WatchEvent::Resync(_)) => {}
+                Ok(event) => return Some(event),
+                Err(broadcast::error::TryRecvError::Empty) => return None,
+                Err(error) => panic!("cannot read the events: {error}"),
+            }
+        }
+    }
+
+    /// How many items are pinned.
+    #[cfg(test)]
+    pub(super) fn pin_count(&self) -> usize {
+        self.read().pinned.len()
     }
 }
 
@@ -374,22 +655,21 @@ pub(super) async fn follow<I: SliceIndex>(
     stop: &CancellationToken,
 ) {
     let mut events = std::pin::pin!(events);
-    // When a run of errors counts as over, unless another error comes first.
-    let mut quiet_at = None;
+    // When the view can change without an event.
+    let mut recheck_at = cache.next_recheck();
     loop {
         let event = tokio::select! {
             biased;
             () = stop.cancelled() => return,
-            () = wake_at(quiet_at) => {
-                quiet_at = None;
-                cache.quiet();
+            () = wake_at(recheck_at) => {
+                cache.recheck();
+                recheck_at = cache.next_recheck();
                 continue;
             }
             event = events.next() => event,
         };
         match event {
             Some(Ok(event)) => {
-                quiet_at = None;
                 if cache.apply(event) {
                     tracing::warn!(
                         %selector,
@@ -402,7 +682,6 @@ pub(super) async fn follow<I: SliceIndex>(
             // `STALE_AFTER`, the view is `Estimated`.
             Some(Err(error)) => {
                 let failing_for = cache.failed();
-                quiet_at = Some(Instant::now() + RECOVERED_AFTER);
                 if failing_for < STALE_AFTER {
                     tracing::warn!(%error, %selector, "EndpointSlice watch error");
                 } else {
@@ -416,6 +695,7 @@ pub(super) async fn follow<I: SliceIndex>(
             }
             None => return,
         }
+        recheck_at = cache.next_recheck();
     }
 }
 
@@ -423,10 +703,10 @@ pub(super) async fn follow<I: SliceIndex>(
 /// sends `Init` before each relist attempt, before any request, so a list that
 /// keeps failing would be retried every 800 ms. `Init` is dropped: the cache
 /// starts a relist at its first `InitApply` instead, which works because, with
-/// paging off, a list's slices arrive together.
-fn retried(
-    events: impl Stream<Item = watcher::Result<watcher::Event<EndpointSlice>>>,
-) -> impl Stream<Item = watcher::Result<watcher::Event<EndpointSlice>>> {
+/// paging off, a list's objects arrive together.
+pub(super) fn retried<K>(
+    events: impl Stream<Item = watcher::Result<watcher::Event<K>>>,
+) -> impl Stream<Item = watcher::Result<watcher::Event<K>>> {
     events
         .filter(|event| std::future::ready(!matches!(event, Ok(watcher::Event::Init))))
         .default_backoff()
@@ -464,6 +744,12 @@ impl<I: SliceIndex> SliceDirectory<I> {
             ));
         });
     }
+
+    /// Sends every watcher a `Resync` once `signal` resolves, unless the
+    /// directory is dropped first.
+    pub(super) fn resync_after(&self, signal: impl Future<Output = ()> + Send + 'static) {
+        self.cache.resync_after(signal, self.stop.clone());
+    }
 }
 
 impl<I: SliceIndex> fmt::Debug for SliceDirectory<I> {
@@ -483,7 +769,8 @@ impl<I: SliceIndex> Drop for SliceDirectory<I> {
 #[async_trait]
 impl<I: SliceIndex> Directory<I::Item, I::Key> for SliceDirectory<I> {
     /// From the cache once it has synced. Before that, one list from the API
-    /// server's cache, so a caller never waits for the watch to start.
+    /// server's cache, so a caller never waits for the watch to start. That
+    /// list is `Estimated`, as the first sync is for a while.
     async fn list(&self) -> Result<Snapshot<I::Item>, DiscoveryError> {
         self.ensure_watching();
         if let Some(snapshot) = self.cache.snapshot() {
@@ -501,7 +788,10 @@ impl<I: SliceIndex> Directory<I::Item, I::Key> for SliceDirectory<I> {
             .collect();
         let mut index = I::default();
         index.replace(&self.cache.rules, entries);
-        Ok(index.snapshot())
+        Ok(Snapshot {
+            items: index.items(),
+            completeness: Completeness::Estimated,
+        })
     }
 
     /// The stream starts at the first full listing. Until then it waits while
@@ -530,7 +820,7 @@ mod tests {
     async fn a_relist_that_keeps_failing_backs_off_without_its_init() {
         let attempts = (0..4).flat_map(|_| {
             [
-                Ok(watcher::Event::Init),
+                Ok(watcher::Event::<EndpointSlice>::Init),
                 Err(watcher::Error::NoResourceVersion),
             ]
         });

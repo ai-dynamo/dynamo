@@ -117,7 +117,7 @@ func TestRelayStoredWithAnOlderClusterIDKeepsWorking(t *testing.T) {
 
 	t.Log("It cannot set globalDiscovery while its clusterId is outside the format")
 	withGlobalDiscovery := stored.DeepCopy()
-	withGlobalDiscovery.Spec.GlobalDiscovery = &v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1"}
+	withGlobalDiscovery.Spec.GlobalDiscovery = &v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/"}
 	if err := apiClient.Update(ctx, withGlobalDiscovery); !apierrors.IsInvalid(err) {
 		t.Fatalf("expected globalDiscovery with clusterId %q to be rejected, got %v", stored.Spec.ClusterID, err)
 	}

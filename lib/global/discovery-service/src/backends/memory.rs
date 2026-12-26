@@ -1,13 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The memory backend: one process keeps every registration. It needs no
-//! Kubernetes, so it suits tests and a first deployment. The MCS backend keeps
-//! its registrations here too. A restarted process starts empty and fills as
-//! PoolRelays register again, so its lists are `Estimated` until one lease has
-//! passed: by then every live pool has registered again. Router replicas come
-//! from configuration until routers register too. Run one replica: each keeps
-//! only the registrations it receives.
+//! The memory backend: each process keeps only the registrations it receives,
+//! so run one replica. It needs no Kubernetes, so it suits tests and a first
+//! deployment. A restarted process starts empty, and its lists are `Estimated`
+//! until one lease has passed, when every live pool has registered again.
+//! [`StaticReplicaDirectory`] lists router replicas from configuration.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -27,8 +25,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::stream::{EVENT_BUFFER, wake_at, watch_stream};
 
-/// The longest an expired registration waits for the sweep. Watchers, such
-/// as the MCS backend's join, drop a pool only when the sweep removes it.
+/// The longest an expired registration waits for the sweep. Watchers drop a
+/// pool only when the sweep removes it.
 pub const SWEEP_EVERY: Duration = Duration::from_secs(1);
 
 /// Pool registrations in memory. A pool expires the lease duration after its
@@ -185,7 +183,6 @@ pub(super) fn listing(registration: &PoolRegistration) -> PoolListing {
     PoolListing {
         key: registration.key.clone(),
         location: registration.location.clone(),
-        model: Some(registration.model.clone()),
         frontends: registration.frontends.clone(),
         relay_identities: Vec::new(),
     }
@@ -326,15 +323,15 @@ mod tests {
         PoolKey::new("west", "dynamo", dgd).unwrap()
     }
 
-    fn registration(dgd: &str, model: &str) -> PoolRegistration {
+    /// A registration whose region, `m<version>`, tells its versions apart.
+    fn registration(dgd: &str, version: &str) -> PoolRegistration {
         PoolRegistration {
             key: key(dgd),
             location: PoolLocation {
-                region: "us-west-2".to_owned(),
+                region: version.to_owned(),
                 availability_zone: None,
                 datacenter: None,
             },
-            model: model.to_owned(),
             frontends: vec![
                 Url::parse("http://10.43.1.3:8000/").unwrap(),
                 Url::parse("http://10.43.1.2:8000/").unwrap(),
@@ -394,7 +391,7 @@ mod tests {
         let Some(Ok(WatchEvent::Upserted(changed))) = watch.next().await else {
             panic!("expected the change");
         };
-        assert_eq!(changed.model.as_deref(), Some("m2"));
+        assert_eq!(changed.location.region, "m2");
     }
 
     #[tokio::test(start_paused = true)]
