@@ -2991,6 +2991,10 @@ impl ChoiceState {
         } else {
             self.parse_segment(&pending_qwen_opener)
         };
+        if self.failed {
+            self.append_pending_qwen_reasoning(&mut events);
+            return events;
+        }
         let finished = if confirmed_eos {
             self.parser.finish_at_eos()
         } else {
@@ -3976,6 +3980,7 @@ struct ChoiceRecord {
     /// Source envelopes for Qwen reasoning held until a split native opener resolves.
     deferred_qwen_xml_reasoning_responses: VecDeque<DeferredQwenXmlReasoningResponse>,
     tool_emitted: bool,
+    failed: bool,
     finished: bool,
     /// Whether an already-parsed chunk has EVER interrupted this choice. An
     /// already-parsed chunk implies the model has already emitted structured output
@@ -4259,6 +4264,7 @@ impl ChoiceRecord {
         self.pending_parsed_tool_calls
             .clone_from(&state.pending_parsed_tool_calls);
         self.tool_emitted |= state.tool_emitted();
+        self.failed |= state.failed;
     }
 }
 
@@ -4736,7 +4742,6 @@ where
     stream! {
         let mut undecided_guided_prefix: HashMap<u32, JsonPrefillProbe> = HashMap::new();
         let mut states: HashMap<u32, ChoiceState> = HashMap::new();
-        let mut failed_choices: HashSet<u32> = HashSet::new();
         // Per-choice bookkeeping that must outlive a single `ChoiceState`: a
         // `ChoiceState` is dropped whenever an already-parsed chunk interrupts a
         // choice (its buffered parser state would be wrong to keep across the
@@ -5176,7 +5181,7 @@ where
 
                 let mut detected_prefill = prefill;
                 if !states.contains_key(&original.index)
-                    && !failed_choices.contains(&original.index)
+                    && !records.get(&original.index).is_some_and(|record| record.failed)
                     && (prefill == UnifiedParserStartingState::Reasoning
                         || policy.structured_response && prefill == UnifiedParserStartingState::None)
                     && policy.inspects_json_prefill(&guided_tool_constraint)
@@ -5229,7 +5234,15 @@ where
                     original.delta.content = Some(ChatCompletionMessageContent::Text(probe.text));
                 }
 
-                if failed_choices.contains(&original.index) {
+                if !states.contains_key(&original.index)
+                    && let Some(record) = records.get_mut(&original.index)
+                    && record.failed
+                {
+                    if original.finish_reason.is_some() {
+                        original.finish_reason =
+                            record.normalize_finish_reason(original.finish_reason);
+                        record.finished = true;
+                    }
                     emitted.push(original);
                     continue;
                 }
@@ -5390,7 +5403,13 @@ where
                                 entry.insert(state)
                             }
                             Err(error) => {
-                                failed_choices.insert(original.index);
+                                let record = records.entry(original.index).or_default();
+                                record.failed = true;
+                                if original.finish_reason.is_some() {
+                                    original.finish_reason =
+                                        record.normalize_finish_reason(original.finish_reason);
+                                    record.finished = true;
+                                }
                                 record_unified_parser_failure(family);
                                 tracing::warn!(
                                     error = format!("{error:#}"),
@@ -18385,6 +18404,155 @@ pub(crate) mod tests {
         );
         assert!(logged.contains("parsing delta"), "{logged}");
         assert!(logged.contains("unexpected token state"), "{logged}");
+        assert_eq!(
+            dynamo_metrics::request::DYNAM_PARSER_FAILURES_TOTAL
+                .with_label_values(&["qwen3"])
+                .get(),
+            1
+        );
+        assert!(dynamo_parsers_v2::unregister_unified_parser("qwen3").is_some());
+    }
+
+    #[test]
+    fn unified_parser_push_failure_persists_across_detour_and_preserves_terminal_bookkeeping() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::unified_parser_push_failure_persists_across_detour_and_preserves_terminal_bookkeeping"
+            ),
+            &[],
+        ) {
+            return;
+        }
+        let _ = dynamo_parsers_v2::register_unified_parser("qwen3", failing_push_factory);
+
+        let mut detour = chunk("", false);
+        detour.data.as_mut().unwrap().inner.choices[0]
+            .delta
+            .reasoning_content = Some("already parsed".into());
+
+        let mut parsed_tool = chunk("", false);
+        parsed_tool.data.as_mut().unwrap().inner.choices[0]
+            .delta
+            .tool_calls = Some(vec![
+            dynamo_protocols::types::ChatCompletionMessageToolCallChunk {
+                custom: None,
+                index: 0,
+                id: Some("call_1".into()),
+                r#type: Some(dynamo_protocols::types::FunctionType::Function),
+                function: Some(dynamo_protocols::types::FunctionCallStream {
+                    name: Some("weather".into()),
+                    arguments: Some("{\"city\":\"Paris\"}".into()),
+                }),
+            },
+        ]);
+
+        let outputs = futures::executor::block_on(
+            apply_stream(
+                futures::stream::iter([
+                    chunk("first ", false),
+                    detour,
+                    parsed_tool,
+                    chunk("tail", true),
+                ]),
+                None,
+                None,
+                false,
+                UnifiedParserStartingState::None,
+                "qwen3",
+            )
+            .collect::<Vec<_>>(),
+        );
+
+        let choices = collect_choices(&outputs);
+        let text: String = choices
+            .iter()
+            .filter_map(|choice| match &choice.delta.content {
+                Some(ChatCompletionMessageContent::Text(s)) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "first tail");
+        assert_eq!(
+            choices.last().and_then(|choice| choice.finish_reason),
+            Some(FinishReason::ToolCalls),
+            "terminal normalization should reflect tool calls observed before/during detour"
+        );
+        assert_eq!(
+            dynamo_metrics::request::DYNAM_PARSER_FAILURES_TOTAL
+                .with_label_values(&["qwen3"])
+                .get(),
+            1,
+            "failed choice removed during detour must not reconstruct parser or double-count"
+        );
+        assert!(dynamo_parsers_v2::unregister_unified_parser("qwen3").is_some());
+    }
+
+    #[test]
+    fn finish_with_eos_stops_after_pending_qwen_opener_flush_failure() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::finish_with_eos_stops_after_pending_qwen_opener_flush_failure"
+            ),
+            &[],
+        ) {
+            return;
+        }
+        struct FailingFlushFinishGuard;
+        impl UnifiedParser for FailingFlushFinishGuard {
+            fn input_capabilities(&self) -> dynamo_parsers_v2::UnifiedParserInputCapabilities {
+                dynamo_parsers_v2::UnifiedParserInputCapabilities {
+                    text: true,
+                    token_ids: false,
+                }
+            }
+
+            fn parse_into(
+                &mut self,
+                _delta: &str,
+                _output: &mut UnifiedParserOutput,
+            ) -> anyhow::Result<()> {
+                Err(anyhow::anyhow!("unexpected token state").context("parsing pending opener"))
+            }
+
+            fn finish(&mut self) -> anyhow::Result<UnifiedParserOutput> {
+                panic!("finish() must not run after pending_qwen_opener flush failed");
+            }
+
+            fn finish_at_eos(&mut self) -> anyhow::Result<UnifiedParserOutput> {
+                panic!("finish_at_eos() must not run after pending_qwen_opener flush failed");
+            }
+        }
+        fn make_guard(_: &[dynamo_parsers_v2::Tool]) -> anyhow::Result<Box<dyn UnifiedParser>> {
+            Ok(Box::new(FailingFlushFinishGuard))
+        }
+
+        let _ = dynamo_parsers_v2::register_unified_parser("qwen3", make_guard);
+        let mut state = ChoiceState::new(
+            "qwen3",
+            &[],
+            UnifiedParserStartingState::None,
+            UnifiedToolOutputMode::Native,
+            true,
+            ArgumentFraming::default(),
+        )
+        .unwrap();
+        if let NativeGrammarState::QwenXml(qwen) = &mut state.native_grammar_state {
+            qwen.pending_opener = "<tool_call".into();
+            qwen.deferred_reasoning.push("thought".into());
+        } else {
+            panic!("expected QwenXml grammar state");
+        }
+
+        let events = state.finish_with_eos(false);
+        assert_eq!(
+            events,
+            vec![
+                UnifiedParserEvent::Text("<tool_call".into()),
+                UnifiedParserEvent::Reasoning("thought".into()),
+            ]
+        );
         assert_eq!(
             dynamo_metrics::request::DYNAM_PARSER_FAILURES_TOTAL
                 .with_label_values(&["qwen3"])
