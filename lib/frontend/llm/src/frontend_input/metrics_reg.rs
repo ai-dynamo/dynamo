@@ -11,7 +11,7 @@ use std::{
 };
 
 use axum::Router;
-use dynamo_discovery::ModelManager;
+use dynamo_discovery::{CommittedCatalog, ModelManager};
 use dynamo_metrics::request::{Metrics, Registry, ServingLoadCollector};
 use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
 use dynamo_model_card::model_card::ModelDeploymentCard;
@@ -69,12 +69,14 @@ pub(crate) fn model_ready_metric_name(metrics_prefix: Option<&str>) -> String {
     format!("{}_{}", prefix, frontend_service::MODEL_READY)
 }
 
-/// Collects current model readiness directly from the frontend's routing catalog.
-///
-/// This is evaluated at scrape time so worker registration and removal are
-/// reflected without maintaining a second, potentially stale readiness state.
+pub(crate) type ModelReadiness =
+    Box<dyn Fn(&CommittedCatalog) -> Vec<(String, bool)> + Send + Sync>;
+
+/// Evaluates model readiness at scrape time so worker registration and removal
+/// are reflected without maintaining a second readiness state.
 struct ModelReadyCollector {
     manager: Arc<ModelManager>,
+    readiness: Option<ModelReadiness>,
     desc: Desc,
     metric_name: String,
 }
@@ -83,6 +85,7 @@ impl ModelReadyCollector {
     fn new(
         manager: Arc<ModelManager>,
         metrics_prefix: Option<String>,
+        readiness: Option<ModelReadiness>,
     ) -> Result<Self, prometheus::Error> {
         let metric_name = model_ready_metric_name(metrics_prefix.as_deref());
         let desc = Desc::new(
@@ -93,6 +96,7 @@ impl ModelReadyCollector {
         )?;
         Ok(Self {
             manager,
+            readiness,
             desc,
             metric_name,
         })
@@ -105,7 +109,10 @@ impl Collector for ModelReadyCollector {
     }
 
     fn collect(&self) -> Vec<MetricFamily> {
-        let readiness = self.manager.registered_model_readiness();
+        let readiness = match &self.readiness {
+            Some(readiness) => readiness(&self.manager.catalog_snapshot()),
+            None => self.manager.registered_model_readiness(),
+        };
         if readiness.is_empty() {
             return Vec::new();
         }
@@ -139,7 +146,20 @@ pub fn register_model_ready_metric(
     manager: Arc<ModelManager>,
     metrics_prefix: Option<String>,
 ) -> Result<(), prometheus::Error> {
-    registry.register(Box::new(ModelReadyCollector::new(manager, metrics_prefix)?))
+    register_model_ready_metric_with(registry, manager, metrics_prefix, None)
+}
+
+pub(crate) fn register_model_ready_metric_with(
+    registry: &Registry,
+    manager: Arc<ModelManager>,
+    metrics_prefix: Option<String>,
+    readiness: Option<ModelReadiness>,
+) -> Result<(), prometheus::Error> {
+    registry.register(Box::new(ModelReadyCollector::new(
+        manager,
+        metrics_prefix,
+        readiness,
+    )?))
 }
 
 struct ModelServingLoadCollector {

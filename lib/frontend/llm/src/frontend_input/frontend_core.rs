@@ -189,6 +189,7 @@ impl LifecycleController {
 #[derive(Default)]
 pub(crate) struct FrontendCoreConfig {
     pub(crate) metrics_prefix: Option<String>,
+    pub(crate) model_readiness: Option<metrics_reg::ModelReadiness>,
     /// The core's liveness token follows this parent token.
     pub(crate) cancel_token: Option<CancellationToken>,
     /// Lists the live instances for `/health?instances=true`. When this is unset, an
@@ -242,10 +243,11 @@ impl FrontendCore {
         metrics_reg::register_frontend_metrics_start_time_metric(&registry)?;
         metrics_reg::register_with_model_manager(&request_metrics, &registry, catalog.clone())?;
         // Readiness is evaluated from the live routing catalog at scrape time.
-        metrics_reg::register_model_ready_metric(
+        metrics_reg::register_model_ready_metric_with(
             &registry,
             catalog.clone(),
             config.metrics_prefix,
+            config.model_readiness,
         )?;
         worker_metrics::register_worker_metrics(&registry, catalog.clone())?;
         // A failure to register one of the families below is logged and does not
