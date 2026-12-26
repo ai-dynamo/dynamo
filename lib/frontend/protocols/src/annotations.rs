@@ -21,11 +21,43 @@ pub const ANNOTATION_LLM_METRICS: &str = "llm_metrics";
 /// carry `usage` to the payload `DeltaAggregator` and is never sent to the client.
 pub const ANNOTATION_PAYLOAD_USAGE: &str = "payload_usage";
 
+/// In-process delivery of reasoning buffered behind a native Kimi tool call.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum ReasoningDelivery {
+    #[default]
+    Live,
+    /// Count the source tokens now, even if the stream is canceled before replay.
+    Deferred,
+    /// A completed call immediately followed by buffered thoughts and,
+    /// optionally, reasoning from the closing frame itself.
+    ToolBeforeReasoning {
+        following_thoughts: usize,
+        mixed: bool,
+        metered: bool,
+    },
+    /// Only this range of Chat scores belongs to the thought. Surrounding
+    /// entries belong to tool fragments buffered before or after it.
+    Replay {
+        source_scores: std::ops::Range<usize>,
+    },
+}
+
+impl LLMMetricAnnotation {
+    pub fn replay_scores(&self) -> Option<std::ops::Range<usize>> {
+        match &self.reasoning_delivery {
+            ReasoningDelivery::Replay { source_scores } => Some(source_scores.clone()),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct LLMMetricAnnotation {
     pub input_tokens: usize,
     pub output_tokens: usize,
     pub chunk_tokens: usize,
+    #[serde(skip)]
+    pub reasoning_delivery: ReasoningDelivery,
     /// Text following a standalone opening token in a multi-token chunk. Used
     /// only in-process to match the reasoning parser's output back to its tokens.
     #[serde(skip)]

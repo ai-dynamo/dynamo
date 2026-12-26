@@ -377,6 +377,7 @@ pub(super) fn monitor_for_responses_disconnects(
     context: Arc<dyn AsyncEngineContext>,
     inflight_guard: InflightGuard,
     stream_handle: ConnectionHandle,
+    activity_rx: Option<mpsc::UnboundedReceiver<()>>,
     error_signal: StreamErrorSignal,
 ) -> impl Stream<Item = Result<Event, axum::Error>> {
     monitor_for_disconnects_with_timeout_error_and_keep_alive(
@@ -389,7 +390,7 @@ pub(super) fn monitor_for_responses_disconnects(
         StreamMonitorOptions {
             error_signal: Some(error_signal),
             emit_done_sentinel: false,
-            ..Default::default()
+            activity_rx,
         },
     )
 }
@@ -647,6 +648,8 @@ fn monitor_for_disconnects_with_timeout_error_and_keep_alive(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dynamo_discovery::types::Annotated;
+    use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse;
     use dynamo_metrics::request::{Endpoint, ErrorType, RequestType, Status};
     use dynamo_runtime::pipeline::context::Controller;
     use futures::StreamExt;
@@ -763,7 +766,7 @@ mod tests {
             let expected = format!("event: {terminal}\ndata: {data}\n\n");
             let stream = futures::stream::iter([Ok(Event::default().event(terminal).data(data))]);
             let body = collect_sse_body(monitor_for_responses_disconnects(
-                stream, context, guard, handle, signal,
+                stream, context, guard, handle, None, signal,
             ))
             .await;
             assert_eq!(body, expected, "unexpected trailer after {terminal}");
@@ -805,6 +808,7 @@ mod tests {
             context,
             guard,
             handle,
+            None,
             StreamErrorSignal::default(),
         ))
         .await;
@@ -1081,6 +1085,7 @@ mod tests {
             engine_context,
             guard,
             stream_handle,
+            None,
             error_signal,
         ));
         assert!(monitored.next().await.is_some());
@@ -1565,6 +1570,153 @@ mod tests {
             0,
             "inactivity timeout should NOT be recorded as Cancelled"
         );
+    }
+
+    fn timed_kimi_stream()
+    -> impl Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send {
+        use dynamo_frontend_protocols::openai::{
+            GuidedToolConstraint,
+            chat_completions::unified_parser::{
+                apply_stream_with_kimi_native_tool_call_streaming, stream_prefill,
+            },
+        };
+        use dynamo_model_card::parser_family::KIMI_K3_UNIFIED_FAMILY;
+        use serde_json::json;
+
+        let input = async_stream::stream! {
+            let opening = concat!(
+                "<|open|>response<|sep|>Starting<|close|>response<|sep|>",
+                "<|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|>",
+                "<|open|>argument key=\"city\" type=\"string\"<|sep|>Pa",
+            );
+            let closing = concat!(
+                "ris<|close|>argument<|sep|><|close|>call<|sep|>",
+                "<|close|>tools<|sep|><|close|>message<|sep|>",
+            );
+            for (index, delta) in [
+                json!({"content": opening}),
+                json!({"reasoning_content": "first thought"}),
+                json!({"reasoning_content": "second thought"}),
+                json!({"content": closing}),
+            ].into_iter().enumerate() {
+                if index != 0 {
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                }
+                yield Annotated::from_data(serde_json::from_value(json!({
+                    "id": "chatcmpl-kimi", "object": "chat.completion.chunk",
+                    "created": 0, "model": "kimi",
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": (index == 3).then_some("stop")}],
+                })).unwrap());
+            }
+        };
+        apply_stream_with_kimi_native_tool_call_streaming(
+            input,
+            None,
+            GuidedToolConstraint::None,
+            stream_prefill(KIMI_K3_UNIFIED_FAMILY, false),
+            KIMI_K3_UNIFIED_FAMILY,
+            true,
+            false,
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deferred_kimi_reasoning_resets_responses_inactivity_timeout() {
+        use super::super::openai::append_responses_chunk_events;
+        use dynamo_frontend_protocols::openai::responses::{
+            ResponseParams, stream_converter::ResponseStreamConverter,
+        };
+        let mut converter = ResponseStreamConverter::new(
+            "kimi".into(),
+            ResponseParams {
+                reasoning: Some(
+                    serde_json::from_value(serde_json::json!({"summary":"auto"})).unwrap(),
+                ),
+                ..Default::default()
+            },
+        );
+        let (activity_tx, activity_rx) = mpsc::unbounded_channel();
+        let events = async_stream::stream! {
+            let parsed = timed_kimi_stream();
+            tokio::pin!(parsed);
+            let mut events = converter.emit_start_events();
+            for event in events.drain(..) {
+                yield event.map_err(axum::Error::new);
+            }
+            while let Some(response) = parsed.next().await {
+                let data = response.data.unwrap();
+                assert!(!append_responses_chunk_events(
+                    &mut converter, &data, &mut events, &activity_tx,
+                ));
+                for event in events.drain(..) {
+                    yield event.map_err(axum::Error::new);
+                }
+            }
+            for event in converter.emit_end_events() {
+                yield event.map_err(axum::Error::new);
+            }
+        };
+        let (_metrics, guard, context, handle) = setup_test("kimi", "req-kimi-responses");
+        let monitored = monitor_for_disconnects_with_timeout_error_and_keep_alive(
+            events,
+            context,
+            guard,
+            handle,
+            Some(Duration::from_secs(5)),
+            openai_stream_error,
+            StreamMonitorOptions {
+                activity_rx: Some(activity_rx),
+                emit_done_sentinel: false,
+                ..Default::default()
+            },
+        );
+        let body = tokio::time::timeout(Duration::from_secs(20), collect_sse_body(monitored))
+            .await
+            .unwrap();
+        let call = body.find("Paris").expect("the buffered call must complete");
+        assert!(call < body.find("first thought").unwrap());
+        assert!(body.find("first thought").unwrap() < body.find("second thought").unwrap());
+        assert!(body.contains("response.completed"));
+        assert!(!body.contains("[DONE]"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deferred_kimi_reasoning_resets_chat_inactivity_timeout() {
+        use super::super::openai::is_empty_stream_response;
+        let parsed = timed_kimi_stream();
+        let (activity_tx, activity_rx) = mpsc::unbounded_channel();
+        let events = async_stream::stream! {
+            tokio::pin!(parsed);
+            while let Some(response) = parsed.next().await {
+                let data = response.data.unwrap();
+                if is_empty_stream_response(&data) {
+                    activity_tx.send(()).unwrap();
+                } else {
+                    yield Ok(Event::default().json_data(data.inner).unwrap());
+                }
+            }
+        };
+        let (_metrics, guard, context, handle) = setup_test("kimi", "req-kimi");
+        let monitored = monitor_for_disconnects_with_timeout_error_and_keep_alive(
+            events,
+            context,
+            guard,
+            handle,
+            Some(Duration::from_secs(5)),
+            openai_stream_error,
+            StreamMonitorOptions {
+                activity_rx: Some(activity_rx),
+                ..Default::default()
+            },
+        );
+        let body = tokio::time::timeout(Duration::from_secs(20), collect_sse_body(monitored))
+            .await
+            .unwrap();
+        let call = body.find("Paris").expect("the buffered call must complete");
+        assert!(body.find("Starting").unwrap() < call);
+        assert!(call < body.find("first thought").unwrap());
+        assert!(body.find("first thought").unwrap() < body.find("second thought").unwrap());
+        assert!(body.contains("[DONE]"));
     }
 
     #[tokio::test(start_paused = true)]

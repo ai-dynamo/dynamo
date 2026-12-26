@@ -133,7 +133,9 @@ use dynamo_renderer::request_rules::{
 };
 use dynamo_renderer::{OAIChatLikeRequest, PromptFormatter, PromptInput, TextInput, TokenInput};
 
-use dynamo_frontend_protocols::annotations::{ANNOTATION_PAYLOAD_USAGE, LLMMetricAnnotation};
+use dynamo_frontend_protocols::annotations::{
+    ANNOTATION_PAYLOAD_USAGE, LLMMetricAnnotation, ReasoningDelivery,
+};
 use dynamo_frontend_protocols::worker::llm_backend::{
     BackendOutput, EmbeddingsEngineOutput, PreprocessedRequest,
 };
@@ -783,6 +785,7 @@ fn build_llm_metric_annotation(
         input_tokens,
         output_tokens,
         chunk_tokens,
+        reasoning_delivery: Default::default(),
         text_after_think_opener: None,
         cached_tokens,
         image_count: mm_counts.image,
@@ -852,7 +855,7 @@ struct ReasoningUsageEstimator {
 }
 
 impl ReasoningUsageEstimator {
-    fn observe(&mut self, chunk: &NvCreateChatCompletionStreamResponse) {
+    fn observe(&mut self, chunk: &NvCreateChatCompletionStreamResponse, reasoning_disabled: bool) {
         let token_count = chunk
             .llm_metrics
             .as_ref()
@@ -860,11 +863,32 @@ impl ReasoningUsageEstimator {
             .try_into()
             .unwrap_or(u32::MAX);
 
-        let has_reasoning = chunk
-            .inner
-            .choices
-            .iter()
-            .any(|choice| choice.delta.reasoning_content.is_some());
+        // Deferred thoughts count at generation time. Neither delivery step
+        // changes the phase of the surrounding tool call.
+        match chunk.llm_metrics.as_ref().map(|m| &m.reasoning_delivery) {
+            Some(ReasoningDelivery::Deferred) => {
+                if !reasoning_disabled {
+                    self.total = self.total.saturating_add(token_count);
+                }
+                return;
+            }
+            Some(ReasoningDelivery::Replay { .. }) => return,
+            _ => {}
+        }
+
+        // For mixed closing frames the call carries the token count before
+        // the reasoning child arrives. Keep the original usage classification.
+        let mixed = !reasoning_disabled
+            && matches!(
+                chunk.llm_metrics.as_ref().map(|m| &m.reasoning_delivery),
+                Some(ReasoningDelivery::ToolBeforeReasoning { mixed: true, .. })
+            );
+        let has_reasoning = mixed
+            || chunk
+                .inner
+                .choices
+                .iter()
+                .any(|choice| choice.delta.reasoning_content.is_some());
         let held_choice = chunk
             .inner
             .choices
@@ -980,6 +1004,7 @@ fn choice_has_visible_output(choice: &dynamo_protocols::types::ChatChoiceStream)
 
 fn annotate_reasoning_usage<S>(
     stream: S,
+    reasoning_disabled: bool,
 ) -> impl Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send
 where
     S: Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send + 'static,
@@ -987,7 +1012,7 @@ where
     let mut estimator = ReasoningUsageEstimator::default();
     stream.map(move |mut response| {
         if let Some(chunk) = response.data.as_mut() {
-            estimator.observe(chunk);
+            estimator.observe(chunk, reasoning_disabled);
             if let Some(usage) = chunk.inner.usage.as_mut() {
                 estimator.annotate(usage);
             }
@@ -5967,7 +5992,7 @@ impl OpenAIPreprocessor {
         // reasoning delta. The annotated usage trailer can still be held below until
         // every deferred recovery chunk has been emitted.
         let stream: Pin<Box<dyn Stream<Item = _> + Send>> =
-            Box::pin(annotate_reasoning_usage(stream));
+            Box::pin(annotate_reasoning_usage(stream, reasoning_disabled));
         let stream: Pin<Box<dyn Stream<Item = _> + Send>> = if defer_reasoning_for_nonempty_content
         {
             Box::pin(Self::defer_unified_reasoning_for_nonempty_content(stream))
@@ -6426,7 +6451,7 @@ impl OpenAIPreprocessor {
             stream
         };
         let stream: Pin<Box<dyn Stream<Item = _> + Send>> = if should_parse_reasoning {
-            Box::pin(annotate_reasoning_usage(stream))
+            Box::pin(annotate_reasoning_usage(stream, false))
         } else {
             stream
         };
@@ -13547,13 +13572,16 @@ mod tests {
 
     #[tokio::test]
     async fn reasoning_usage_estimator_stamps_shared_chat_usage() {
-        let output = annotate_reasoning_usage(stream::iter(vec![
-            reasoning_usage_chunk(Some("think"), None, 1),
-            reasoning_usage_chunk(Some(" more"), None, 1),
-            reasoning_usage_chunk(None, None, 1),
-            reasoning_usage_chunk(None, Some("answer"), 1),
-            reasoning_usage_trailer(4, None),
-        ]))
+        let output = annotate_reasoning_usage(
+            stream::iter(vec![
+                reasoning_usage_chunk(Some("think"), None, 1),
+                reasoning_usage_chunk(Some(" more"), None, 1),
+                reasoning_usage_chunk(None, None, 1),
+                reasoning_usage_chunk(None, Some("answer"), 1),
+                reasoning_usage_trailer(4, None),
+            ]),
+            false,
+        )
         .collect::<Vec<_>>()
         .await;
 
@@ -13573,10 +13601,13 @@ mod tests {
 
     #[tokio::test]
     async fn reasoning_usage_estimator_documents_mixed_chunk_overcount() {
-        let output = annotate_reasoning_usage(stream::iter(vec![
-            reasoning_usage_chunk(Some("think"), Some("answer"), 4),
-            reasoning_usage_trailer(4, None),
-        ]))
+        let output = annotate_reasoning_usage(
+            stream::iter(vec![
+                reasoning_usage_chunk(Some("think"), Some("answer"), 4),
+                reasoning_usage_trailer(4, None),
+            ]),
+            false,
+        )
         .collect::<Vec<_>>()
         .await;
 
@@ -13597,10 +13628,13 @@ mod tests {
 
     #[tokio::test]
     async fn reasoning_usage_estimator_preserves_positive_backend_count() {
-        let output = annotate_reasoning_usage(stream::iter(vec![
-            reasoning_usage_chunk(Some("two estimated tokens"), None, 2),
-            reasoning_usage_trailer(2, Some(1)),
-        ]))
+        let output = annotate_reasoning_usage(
+            stream::iter(vec![
+                reasoning_usage_chunk(Some("two estimated tokens"), None, 2),
+                reasoning_usage_trailer(2, Some(1)),
+            ]),
+            false,
+        )
         .collect::<Vec<_>>()
         .await;
 
@@ -13695,6 +13729,323 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn kimi_messages_suppressed_call_keeps_thinking_block_open() {
+        use dynamo_frontend_protocols::anthropic::stream_converter::{
+            AnthropicStreamConverter, test_fixtures::sse_values,
+        };
+        use dynamo_frontend_protocols::openai::{
+            GuidedToolConstraint, chat_completions::unified_parser,
+        };
+
+        let prefix = concat!(
+            r#"<|open|>tools<|sep|><|open|>call tool="get_weather" index="1"<|sep|>"#,
+            r#"<|open|>argument key="city" type="string"<|sep|>Pa"#,
+        );
+        let suffix = "ris<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>";
+        let mut stop = reasoning_usage_chunk(None, None, 1);
+        stop.data.as_mut().unwrap().inner.choices[0].finish_reason = Some(FinishReason::Stop);
+        let raw = unified_parser::apply_stream_with_kimi_native_tool_call_streaming(
+            stream::iter([
+                reasoning_usage_chunk(Some("initial"), None, 1),
+                reasoning_usage_chunk(None, Some(prefix), 1),
+                reasoning_usage_chunk(Some("deferred"), None, 1),
+                reasoning_usage_chunk(None, Some(suffix), 1),
+                reasoning_usage_chunk(Some("later"), None, 1),
+                stop,
+            ]),
+            None,
+            GuidedToolConstraint::None,
+            dynamo_parsers_v2::UnifiedParserStartingState::Response,
+            "kimi_k3",
+            true,
+            false,
+        );
+        // tool_choice: none suppresses the call after parsing.
+        let mut filtered =
+            OpenAIPreprocessor::apply_unified_response_policies(Box::pin(raw), false, false, false);
+        let mut converter = AnthropicStreamConverter::new("kimi".into(), 0);
+        let mut events = converter.emit_start_events();
+        let mut suppressed = false;
+        while let Some(response) = filtered.next().await {
+            let data = response.data.unwrap();
+            if matches!(
+                data.llm_metrics.as_ref().map(|m| &m.reasoning_delivery),
+                Some(ReasoningDelivery::ToolBeforeReasoning { .. })
+            ) {
+                assert!(
+                    data.inner
+                        .choices
+                        .iter()
+                        .all(|c| c.delta.tool_calls.is_none())
+                );
+                suppressed = true;
+            }
+            converter.append_chunk_events(&data, &mut events);
+        }
+        assert!(suppressed);
+        converter.append_end_events(&mut events);
+        let values = sse_values(events).await;
+        let order: Vec<_> = values
+            .iter()
+            .filter_map(|v| match v["type"].as_str()? {
+                "content_block_start" => v["content_block"]["type"].as_str(),
+                "content_block_delta" => v["delta"]["thinking"].as_str(),
+                "content_block_stop" => Some("stop"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order, ["thinking", "initial", "deferred", "later", "stop"]);
+    }
+
+    #[tokio::test]
+    async fn kimi_disabled_reasoning_keeps_tool_scores_out_of_visible_text() {
+        check_kimi_visible_scores(true).await;
+    }
+
+    #[tokio::test]
+    async fn kimi_disabled_reasoning_keeps_stripped_eos_hidden_after_call() {
+        check_kimi_visible_scores(false).await;
+    }
+
+    async fn check_kimi_visible_scores(with_answer: bool) {
+        use axum::response::IntoResponse;
+        use dynamo_frontend_protocols::openai::{
+            GuidedToolConstraint,
+            chat_completions::{DeltaAggregator, unified_parser},
+            responses::{
+                ResponseParams, chat_completion_to_response,
+                stream_converter::ResponseStreamConverter,
+            },
+        };
+        use dynamo_protocols::types::responses::IncludeEnum;
+        use serde_json::{Value, json};
+
+        let prefix = concat!(
+            "<|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|>",
+            "<|open|>argument key=\"city\" type=\"string\"<|sep|>Pa",
+        );
+        let suffix = if with_answer {
+            concat!(
+                "is<|close|>argument<|sep|><|close|>call<|sep|>",
+                "<|close|>tools<|sep|><|open|>response<|sep|>",
+            )
+        } else {
+            "is<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>"
+        };
+        let scored = |reasoning: Option<&str>, content: Option<&str>, tokens: &[&str]| {
+            let mut chunk = reasoning_usage_chunk(reasoning, content, tokens.len());
+            let entries: Vec<_> = tokens
+                .iter()
+                .map(|token| {
+                    json!({
+                        "token": token,
+                        "bytes": token.as_bytes(),
+                        "logprob": -0.5,
+                        "top_logprobs": []
+                    })
+                })
+                .collect();
+            chunk.data.as_mut().unwrap().inner.choices[0].logprobs =
+                Some(serde_json::from_value(json!({"content": entries})).unwrap());
+            chunk
+        };
+        let mut input = vec![
+            reasoning_usage_chunk(None, Some(prefix), 1),
+            scored(Some("thought"), None, &["thought"]),
+            scored(None, Some("r"), &["r"]),
+            scored(Some(" again"), None, &[" again"]),
+        ];
+        let mut tail = if with_answer {
+            scored(None, Some(&format!("{suffix}answer")), &[suffix, "answer"])
+        } else {
+            input.push(scored(None, Some(suffix), &[suffix]));
+            scored(None, None, &["<eos>"])
+        };
+        tail.data.as_mut().unwrap().inner.choices[0].finish_reason = Some(FinishReason::Stop);
+        input.push(tail);
+        input.push(reasoning_usage_trailer(6, None));
+        let raw = unified_parser::apply_stream_with_kimi_native_tool_call_streaming(
+            stream::iter(input),
+            None,
+            GuidedToolConstraint::None,
+            dynamo_parsers_v2::UnifiedParserStartingState::Response,
+            "kimi_k3",
+            true,
+            false,
+        );
+        let chunks =
+            OpenAIPreprocessor::apply_unified_response_policies(Box::pin(raw), true, false, true)
+                .collect::<Vec<_>>()
+                .await;
+        let usage = chunks
+            .last()
+            .unwrap()
+            .data
+            .as_ref()
+            .unwrap()
+            .inner
+            .usage
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            usage
+                .completion_tokens_details
+                .as_ref()
+                .and_then(|d| d.reasoning_tokens)
+                .unwrap_or(0),
+            0
+        );
+        let params = ResponseParams {
+            include: Some(vec![IncludeEnum::MessageOutputTextLogprobs]),
+            ..Default::default()
+        };
+        let mut converter = ResponseStreamConverter::new("kimi".into(), params.clone());
+        let mut events = converter.emit_start_events();
+        for chunk in &chunks {
+            events.extend(converter.process_chunk(chunk.data.as_ref().unwrap()));
+        }
+        events.extend(converter.emit_end_events());
+        let body = axum::response::Sse::new(stream::iter(events))
+            .into_response()
+            .into_body();
+        let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        let last = std::str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .rev()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap();
+        let completed: Value = serde_json::from_str(last).unwrap();
+
+        let chat = DeltaAggregator::apply(stream::iter(chunks), Default::default())
+            .await
+            .unwrap();
+        let tokens = |entries: &Value| {
+            entries
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry["token"].clone())
+                .collect::<Vec<_>>()
+        };
+        let scores = chat.inner.choices[0].logprobs.as_ref().unwrap();
+        assert_eq!(
+            tokens(&json!(scores.content)),
+            [
+                "thought",
+                "r",
+                " again",
+                suffix,
+                if with_answer { "answer" } else { "<eos>" }
+            ]
+        );
+        let unary = serde_json::to_value(chat_completion_to_response(chat, &params, None).unwrap())
+            .unwrap();
+        let mut projections = Vec::new();
+        for response in [&completed["response"], &unary] {
+            let message = response["output"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["type"] == "message")
+                .unwrap();
+            let text = &message["content"][0];
+            assert_eq!(
+                text["text"],
+                if with_answer {
+                    "thought againanswer"
+                } else {
+                    "thought again"
+                }
+            );
+            projections.push(tokens(&text["logprobs"]));
+        }
+        let mut expected = vec!["thought", " again"];
+        if with_answer {
+            expected.push("answer");
+        }
+        assert_eq!(projections, [expected.clone(), expected]);
+    }
+
+    #[tokio::test]
+    async fn kimi_replayed_reasoning_excludes_stripped_eos_from_usage() {
+        check_kimi_closing_usage(false, false, 2).await;
+    }
+
+    #[tokio::test]
+    async fn kimi_mixed_closing_frame_counts_reasoning_once() {
+        check_kimi_closing_usage(true, false, 3).await;
+        check_kimi_closing_usage(true, true, 0).await;
+    }
+
+    async fn check_kimi_closing_usage(mixed: bool, disabled: bool, expected: u32) {
+        use dynamo_frontend_protocols::openai::GuidedToolConstraint;
+        use dynamo_frontend_protocols::openai::chat_completions::unified_parser;
+
+        let prefix = concat!(
+            "<|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|>",
+            "<|open|>argument key=\"city\" type=\"string\"<|sep|>Pa",
+        );
+        let suffix = concat!(
+            "ris<|close|>argument<|sep|><|close|>call<|sep|>",
+            "<|close|>tools<|sep|><|close|>message<|sep|>",
+        );
+        let mut input = vec![
+            reasoning_usage_chunk(None, Some(prefix), 1),
+            reasoning_usage_chunk(Some("thought"), None, 2),
+        ];
+        let mut stop = if mixed {
+            reasoning_usage_chunk(Some("second"), Some(suffix), 1)
+        } else {
+            input.push(reasoning_usage_chunk(None, Some(suffix), 1));
+            reasoning_usage_chunk(None, None, 1)
+        };
+        stop.data.as_mut().unwrap().inner.choices[0].finish_reason = Some(FinishReason::Stop);
+        input.push(stop);
+        input.push(reasoning_usage_trailer(if mixed { 4 } else { 5 }, None));
+        let raw = unified_parser::apply_stream_with_kimi_native_tool_call_streaming(
+            stream::iter(input),
+            None,
+            GuidedToolConstraint::None,
+            dynamo_parsers_v2::UnifiedParserStartingState::Response,
+            "kimi_k3",
+            true,
+            false,
+        );
+        let output = OpenAIPreprocessor::apply_unified_response_policies(
+            Box::pin(raw),
+            true,
+            false,
+            disabled,
+        )
+        .collect::<Vec<_>>()
+        .await;
+        let mut choices = output
+            .iter()
+            .filter_map(|response| response.data.as_ref())
+            .flat_map(|chunk| &chunk.inner.choices);
+        assert!(choices.any(|choice| choice.delta.tool_calls.is_some()));
+        if !disabled {
+            assert!(
+                choices.any(|choice| choice.delta.reasoning_content.as_deref() == Some("thought"))
+            );
+        }
+        assert!(choices.any(|choice| choice.finish_reason == Some(FinishReason::ToolCalls)));
+        let usage = output
+            .last()
+            .and_then(|response| response.data.as_ref())
+            .and_then(|chunk| chunk.inner.usage.as_ref())
+            .unwrap();
+        assert_eq!(
+            usage
+                .completion_tokens_details
+                .as_ref()
+                .and_then(|details| details.reasoning_tokens),
+            Some(expected),
+        );
+    }
+
+    #[tokio::test]
     async fn reasoning_usage_settles_held_tokens_per_choice() {
         let on_choice = |index: u32, mut chunk: Annotated<NvCreateChatCompletionStreamResponse>| {
             chunk.data.as_mut().unwrap().inner.choices[0].index = index;
@@ -13715,14 +14066,17 @@ mod tests {
                 custom: None,
             },
         ]);
-        let output = annotate_reasoning_usage(stream::iter(vec![
-            on_choice(0, reasoning_usage_chunk(Some("a"), None, 1)),
-            on_choice(1, reasoning_usage_chunk(Some("b"), None, 1)),
-            on_choice(0, reasoning_usage_chunk(None, None, 1)),
-            on_choice(1, reasoning_usage_chunk(None, None, 1)),
-            tool_call,
-            reasoning_usage_trailer(5, None),
-        ]))
+        let output = annotate_reasoning_usage(
+            stream::iter(vec![
+                on_choice(0, reasoning_usage_chunk(Some("a"), None, 1)),
+                on_choice(1, reasoning_usage_chunk(Some("b"), None, 1)),
+                on_choice(0, reasoning_usage_chunk(None, None, 1)),
+                on_choice(1, reasoning_usage_chunk(None, None, 1)),
+                tool_call,
+                reasoning_usage_trailer(5, None),
+            ]),
+            false,
+        )
         .collect::<Vec<_>>()
         .await;
 

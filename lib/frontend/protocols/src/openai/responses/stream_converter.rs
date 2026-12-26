@@ -267,7 +267,12 @@ impl ResponseStreamConverter {
     /// content (buffered parser output, the hidden EOS) takes the class of the
     /// next content chunk, or of the last one when the stream ends, except on a
     /// message-end chunk, whose scores belong to the message that ends.
-    fn queue_choice_logprobs(&mut self, choice: &ChatChoiceStream, end_boundary: bool) {
+    fn queue_choice_logprobs(
+        &mut self,
+        choice: &ChatChoiceStream,
+        end_boundary: bool,
+        replay_scores: Option<std::ops::Range<usize>>,
+    ) {
         if !self.params.logprobs_requested() {
             return;
         }
@@ -290,14 +295,25 @@ impl ResponseStreamConverter {
             self.resolve_unclassified_logprobs(true);
             return;
         }
+        let replay = replay_scores.is_some();
         let own = choice
             .logprobs
             .as_ref()
             .and_then(|lp| lp.content.as_deref())
+            .map(|entries| match replay_scores {
+                Some(range) => entries.get(range).unwrap_or_default(),
+                None => entries,
+            })
             .map(chat_logprobs_to_output_text)
             .unwrap_or_default();
         if has_text {
-            self.resolve_unclassified_logprobs(false);
+            if replay {
+                // The buffered thought predates the call. Keep the call's
+                // classification for a later score-only EOS.
+                self.unclassified_logprobs.clear();
+            } else {
+                self.resolve_unclassified_logprobs(false);
+            }
             self.pending_logprobs.extend(own);
         } else if end_boundary {
             let unclassified = std::mem::take(&mut self.unclassified_logprobs);
@@ -765,7 +781,11 @@ impl ResponseStreamConverter {
                 self.close_current_message(events);
                 self.message_phase = phase;
             }
-            self.queue_choice_logprobs(choice, end_boundary);
+            self.queue_choice_logprobs(
+                choice,
+                end_boundary,
+                chunk.llm_metrics.as_ref().and_then(|m| m.replay_scores()),
+            );
 
             if let Some(reasoning) = reasoning {
                 self.append_reasoning_delta(reasoning, events);
@@ -2389,6 +2409,53 @@ mod tests {
             include: Some(vec![IncludeEnum::MessageOutputTextLogprobs]),
             top_logprobs: Some(1),
             ..default_params()
+        }
+    }
+
+    #[tokio::test]
+    async fn kimi_deferred_reasoning_keeps_tool_scores_out_of_output_text() {
+        use crate::openai::chat_completions::{
+            DeltaAggregator, unified_parser::tests::kimi_scored_tail,
+        };
+
+        for (split_argument, split_answer) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let (chunks, expected) = kimi_scored_tail(split_argument, split_answer).await;
+            let params = logprob_params();
+            let mut converter = ResponseStreamConverter::new("kimi".into(), params.clone());
+            let mut events = converter.emit_start_events();
+            for chunk in &chunks {
+                events.extend(converter.process_chunk(chunk.data.as_ref().unwrap()));
+            }
+            events.extend(converter.emit_end_events());
+            for kind in ["response.output_text.delta", "response.output_text.done"] {
+                let event = events.iter().find(|e| event_type(e) == kind).unwrap();
+                assert_eq!(logprob_tokens(&event_json(event)["logprobs"]), ["answer"]);
+            }
+
+            let chat = DeltaAggregator::apply(futures::stream::iter(chunks), Default::default())
+                .await
+                .unwrap();
+            let scores = chat.inner.choices[0].logprobs.as_ref().unwrap();
+            assert_eq!(
+                logprob_tokens(&serde_json::to_value(&scores.content).unwrap()),
+                expected
+            );
+            let unary = super::super::chat_completion_to_response(chat, &params, None).unwrap();
+            let unary = serde_json::to_value(unary).unwrap();
+            let completed = event_json(events.last().unwrap());
+            for response in [&completed["response"], &unary] {
+                let message = response["output"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|item| item["type"] == "message")
+                    .unwrap();
+                let text = &message["content"][0];
+                assert_eq!(text["text"], "answer");
+                assert_eq!(logprob_tokens(&text["logprobs"]), ["answer"]);
+            }
         }
     }
 

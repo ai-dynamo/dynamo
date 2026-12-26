@@ -92,6 +92,7 @@ use dynamo_frontend_protocols::openai::{
     responses::{
         NvCreateResponse, NvResponse, ResponseParams, ResponsesConversionError,
         chat_completion_to_response, request_compat::ResponseToolIndices,
+        stream_converter::ResponseStreamConverter,
     },
     videos::{NvCreateVideoRequest, NvVideosResponse},
 };
@@ -4122,7 +4123,7 @@ fn carries_generated_token(resp: &NvCreateChatCompletionStreamResponse) -> bool 
 }
 
 /// Empty stream chunk produced by multi-byte token assembly (e.g. emoji).
-fn is_empty_stream_response(resp: &NvCreateChatCompletionStreamResponse) -> bool {
+pub(super) fn is_empty_stream_response(resp: &NvCreateChatCompletionStreamResponse) -> bool {
     if resp.nvext.is_some() {
         return false;
     }
@@ -5576,6 +5577,21 @@ async fn handler_responses(
     response
 }
 
+pub(super) fn append_responses_chunk_events(
+    converter: &mut ResponseStreamConverter,
+    chunk: &NvCreateChatCompletionStreamResponse,
+    events: &mut Vec<Result<Event, anyhow::Error>>,
+    activity_tx: &tokio::sync::mpsc::UnboundedSender<()>,
+) -> bool {
+    let terminal_failure = converter.append_chunk_events(chunk, events);
+    // The monitor sees SSE events directly. Buffered output can still make
+    // progress without producing an event, including deferred Kimi reasoning.
+    if events.is_empty() {
+        let _ = activity_tx.send(());
+    }
+    terminal_failure
+}
+
 /// Serve Responses requests through Chat Completions, retaining request metadata
 /// and tool identities for unary and streaming response reconstruction.
 #[tracing::instrument(level = "debug", skip_all, fields(request_id = %request.id()))]
@@ -5908,8 +5924,6 @@ async fn responses(
         // Streaming path: convert chat completion stream chunks to Responses API SSE events.
         // The engine yields Annotated<NvCreateChatCompletionStreamResponse>. We extract the
         // inner stream response data and convert it to Responses API events.
-        use dynamo_frontend_protocols::openai::responses::stream_converter::ResponseStreamConverter;
-
         let mut converter = match responses_ctx {
             Some(ctx) => ResponseStreamConverter::with_context(model.clone(), response_params, ctx),
             None => ResponseStreamConverter::new(model.clone(), response_params),
@@ -5926,6 +5940,7 @@ async fn responses(
         let producer_error_signal = error_signal.clone();
         let producer_ctx = ctx.clone();
 
+        let (activity_tx, activity_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut engine_stream = Box::pin(engine_stream);
         let full_stream = async_stream::stream! {
             let mut events = Vec::with_capacity(4);
@@ -5970,7 +5985,9 @@ async fn responses(
                     continue;
                 };
 
-                let terminal_failure = converter.append_chunk_events(&stream_resp, &mut events);
+                let terminal_failure = append_responses_chunk_events(
+                    &mut converter, &stream_resp, &mut events, &activity_tx,
+                );
                 if terminal_failure {
                     producer_error_signal.set(ErrorType::Internal);
                     producer_ctx.kill();
@@ -6018,6 +6035,7 @@ async fn responses(
             ctx,
             inflight_guard,
             stream_handle,
+            Some(activity_rx),
             error_signal,
         );
 

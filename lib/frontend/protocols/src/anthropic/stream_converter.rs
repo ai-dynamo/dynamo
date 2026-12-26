@@ -18,6 +18,7 @@ use super::types::{
     AnthropicResponseContentBlock, AnthropicStopReason, AnthropicStreamEvent, AnthropicUsage,
     anthropic_stop_fields, backend_id_occurrence, completion_usage_to_anthropic, tool_use_id,
 };
+use crate::annotations::ReasoningDelivery;
 use crate::openai::chat_completions::NvCreateChatCompletionStreamResponse;
 use crate::unified::AnthropicContext;
 
@@ -31,6 +32,9 @@ pub struct AnthropicStreamConverter {
     thinking_block_started: bool,
     thinking_block_closed: bool,
     thinking_block_index: u32,
+    // Chat publishes a buffered Kimi call before replaying the thoughts that
+    // arrived during it. Messages must finish thinking before opening tool_use.
+    pending_thoughts: usize,
     // Text tracking
     text_block_started: bool,
     text_block_closed: bool,
@@ -105,6 +109,7 @@ impl AnthropicStreamConverter {
             thinking_block_started: false,
             thinking_block_closed: false,
             thinking_block_index: 0,
+            pending_thoughts: 0,
             text_block_started: false,
             text_block_closed: false,
             text_block_index: 0,
@@ -569,6 +574,24 @@ impl AnthropicStreamConverter {
         events: &mut Vec<Result<Event, anyhow::Error>>,
     ) {
         let mut has_completed_tool = false;
+        // tool_choice none can suppress the call after parsing. Its accounting
+        // marker alone must not close a thinking block.
+        if let Some(ReasoningDelivery::ToolBeforeReasoning {
+            following_thoughts, ..
+        }) = chunk.llm_metrics.as_ref().map(|m| &m.reasoning_delivery)
+            && chunk.inner.choices.iter().any(|choice| {
+                choice
+                    .delta
+                    .tool_calls
+                    .as_ref()
+                    .is_some_and(|calls| !calls.is_empty())
+            })
+        {
+            self.pending_thoughts = *following_thoughts;
+        } else if self.pending_thoughts > 0 {
+            self.pending_thoughts -= 1;
+            has_completed_tool = self.pending_thoughts == 0;
+        }
         if self.chat_id.is_empty() {
             self.chat_id.clone_from(&chunk.inner.id);
         }
@@ -712,9 +735,12 @@ impl AnthropicStreamConverter {
             }
 
             // Handle tool call deltas
-            if let Some(tool_calls) = &delta.tool_calls {
-                // Close thinking block before tool blocks (if text never appeared)
-                self.append_thinking_block_close(events);
+            if let Some(tool_calls) = &delta.tool_calls
+                && !tool_calls.is_empty()
+            {
+                if self.pending_thoughts == 0 {
+                    self.append_thinking_block_close(events);
+                }
 
                 // Close the text block before opening any tool blocks.
                 // Anthropic streaming spec requires each block to be closed
@@ -747,9 +773,12 @@ impl AnthropicStreamConverter {
                 has_completed_tool = true;
             }
         }
-        if has_completed_tool
-            || (self.tool_flush_requested && self.stop_reason == Some(AnthropicStopReason::ToolUse))
+        if self.pending_thoughts == 0
+            && (has_completed_tool
+                || (self.tool_flush_requested
+                    && self.stop_reason == Some(AnthropicStopReason::ToolUse)))
         {
+            self.append_thinking_block_close(events);
             self.append_buffered_tool_events(events, false);
         }
         // A held tool call, and text after it, emits no delta until the call

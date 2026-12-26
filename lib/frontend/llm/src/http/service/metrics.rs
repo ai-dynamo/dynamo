@@ -5,7 +5,7 @@ use axum::response::sse::Event;
 use serde::Serialize;
 
 use dynamo_frontend_protocols::{
-    annotations::{ANNOTATION_LLM_METRICS, LLMMetricAnnotation},
+    annotations::{ANNOTATION_LLM_METRICS, LLMMetricAnnotation, ReasoningDelivery},
     openai::chat_completions::NvCreateChatCompletionStreamResponse,
 };
 use dynamo_metrics::request::{HttpQueueGuard, ResponseMetricCollector};
@@ -121,6 +121,13 @@ fn observe_llm_metrics(
     response_collector: &mut ResponseMetricCollector,
     http_queue_guard: &mut Option<HttpQueueGuard>,
 ) {
+    if matches!(
+        metrics.reasoning_delivery,
+        ReasoningDelivery::Replay { .. }
+            | ReasoningDelivery::ToolBeforeReasoning { metered: false, .. }
+    ) {
+        return;
+    }
     response_collector.observe_current_osl(metrics.output_tokens);
     response_collector.observe_cached_tokens(metrics.cached_tokens);
     response_collector.observe_multimodal_metrics(
@@ -1804,6 +1811,166 @@ mod tests {
                 ttft_samples: histogram("dynamo_frontend_time_to_first_token_seconds").0,
                 itl_samples: histogram("dynamo_frontend_inter_token_latency_seconds").0,
             }
+        }
+
+        fn kimi_progress_stream(
+            legacy: bool,
+            tail: impl Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send + 'static,
+        ) -> impl Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send {
+            use dynamo_frontend_protocols::openai::{
+                GuidedToolConstraint,
+                chat_completions::unified_parser::{
+                    apply_stream_with_kimi_native_tool_call_streaming, stream_prefill,
+                },
+            };
+            use dynamo_model_card::parser_family::KIMI_K3_UNIFIED_FAMILY;
+
+            let prefix = concat!(
+                "<|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|>",
+                "<|open|>argument key=\"city\" type=\"string\"<|sep|>Pa",
+            );
+            let opening = chat_chunk(Some(prefix), None, Some(chunk_metrics(10, 10)));
+            let mut thought = chat_chunk(None, None, None);
+            thought.data.as_mut().unwrap().inner.choices[0]
+                .delta
+                .reasoning_content = Some("still thinking".into());
+            if legacy {
+                let annotation = chunk_metrics(2, 12).to_annotation::<()>().unwrap();
+                thought.event = annotation.event;
+                thought.comment = annotation.comment;
+            } else {
+                thought.data.as_mut().unwrap().llm_metrics = Some(chunk_metrics(2, 12));
+            }
+            let input = futures::stream::iter([opening, thought]).chain(tail);
+            apply_stream_with_kimi_native_tool_call_streaming(
+                input,
+                None,
+                GuidedToolConstraint::None,
+                stream_prefill(KIMI_K3_UNIFIED_FAMILY, false),
+                KIMI_K3_UNIFIED_FAMILY,
+                true,
+                false,
+            )
+        }
+
+        fn kimi_closing_chunk() -> Annotated<NvCreateChatCompletionStreamResponse> {
+            let close = "ris<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>";
+            chat_chunk(
+                Some(close),
+                Some(dynamo_protocols::types::FinishReason::Stop),
+                Some(chunk_metrics(3, 15)),
+            )
+        }
+
+        #[tokio::test]
+        async fn kimi_disconnect_after_call_counts_closing_tokens() {
+            for mixed in [false, true] {
+                let mut close = kimi_closing_chunk();
+                if mixed {
+                    close.data.as_mut().unwrap().inner.choices[0]
+                        .delta
+                        .reasoning_content = Some("second".into());
+                }
+                let mut parsed =
+                    Box::pin(kimi_progress_stream(false, futures::stream::iter([close])));
+                let metrics = Arc::new(Metrics::new_with_prefix(None));
+                let registry = Registry::new();
+                metrics.register(&registry).unwrap();
+                let mut collector = response_collector(&metrics, MODEL);
+                loop {
+                    let chunk = parsed.next().await.expect("expected a completed call");
+                    process_chat_response_and_observe_metrics(&chunk, &mut collector, &mut None);
+                    if chunk
+                        .data
+                        .unwrap()
+                        .inner
+                        .choices
+                        .iter()
+                        .any(|c| c.delta.tool_calls.is_some())
+                    {
+                        break;
+                    }
+                }
+                drop(parsed);
+                drop(collector);
+                let observed = signature(&registry);
+                assert_eq!((observed.output_tokens_total, observed.osl), (15, (1, 15)));
+            }
+        }
+
+        #[tokio::test]
+        async fn kimi_legacy_metrics_count_once_and_stay_off_chat_sse() {
+            use axum::response::{IntoResponse, Sse};
+            let tail = kimi_closing_chunk();
+            let mut parsed = Box::pin(kimi_progress_stream(true, futures::stream::iter([tail])));
+            let metrics = Arc::new(Metrics::new_with_prefix(None));
+            let registry = Registry::new();
+            metrics.register(&registry).unwrap();
+            let mut collector = response_collector(&metrics, MODEL);
+            let mut events = Vec::new();
+            while let Some(chunk) = parsed.next().await {
+                if chunk
+                    .data
+                    .as_ref()
+                    .is_some_and(crate::http::service::openai::is_empty_stream_response)
+                {
+                    process_chat_response_and_observe_metrics(&chunk, &mut collector, &mut None);
+                    continue;
+                }
+                if let Some(event) =
+                    process_chat_response_using_event_converter_and_observe_metrics(
+                        EventConverter::from(chunk),
+                        &mut collector,
+                        &mut None,
+                        ReasoningField::default(),
+                    )
+                    .unwrap()
+                {
+                    events.push(Ok::<_, std::convert::Infallible>(event));
+                }
+            }
+            drop(collector);
+            let body = Sse::new(futures::stream::iter(events))
+                .into_response()
+                .into_body();
+            let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            let wire = String::from_utf8_lossy(&bytes);
+            assert!(wire.contains("still thinking"));
+            let observed = signature(&registry);
+            assert!(!wire.contains("llm_metrics"));
+            assert!(!wire.contains("chunk_tokens"));
+            assert_eq!(observed.output_tokens_total, 15);
+            assert_eq!(observed.osl, (1, 15));
+        }
+
+        #[tokio::test]
+        async fn canceled_kimi_stream_counts_deferred_reasoning_progress() {
+            check_canceled_kimi_progress(false).await;
+            check_canceled_kimi_progress(true).await;
+        }
+
+        async fn check_canceled_kimi_progress(legacy: bool) {
+            let mut parsed = Box::pin(kimi_progress_stream(legacy, futures::stream::pending()));
+            let metrics = Arc::new(Metrics::new_with_prefix(None));
+            let registry = Registry::new();
+            metrics.register(&registry).unwrap();
+            let mut collector = response_collector(&metrics, MODEL);
+            for _ in 0..2 {
+                let progress = tokio::time::timeout(Duration::from_secs(1), parsed.next())
+                    .await
+                    .expect("expected progress before the call resolves")
+                    .unwrap();
+                let choice = &progress.data.as_ref().unwrap().inner.choices[0];
+                assert!(choice.delta.reasoning_content.is_none());
+                assert!(choice.delta.tool_calls.is_none());
+                process_chat_response_and_observe_metrics(&progress, &mut collector, &mut None);
+            }
+            // Disconnect before the parser can replay the thought or flush at EOF.
+            drop(parsed);
+            drop(collector);
+            let observed = signature(&registry);
+            assert_eq!(observed.output_tokens_total, 12);
+            assert_eq!(observed.osl, (1, 12));
         }
 
         /// Where the non-streaming handler chain rejected the stream, if it did.

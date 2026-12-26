@@ -556,7 +556,17 @@ impl DeltaAggregator {
                         let hidden = !has_text
                             && (choice.delta.reasoning_content.as_deref().is_some_and(|text| !text.is_empty())
                                 || choice.delta.tool_calls.as_ref().is_some_and(|calls| !calls.is_empty()));
-                        if has_text || hidden {
+                        if has_text && let Some(range) = delta.llm_metrics.as_ref().and_then(|m| m.replay_scores()) {
+                            // Reasoning disabled: expose the thought's scores only.
+                            let prefix = std::mem::take(&mut aggregator.unclassified_scores) + range.start;
+                            for (count, hidden) in [(prefix, true), (range.len(), false), (own.saturating_sub(range.end), true)] {
+                                if count > 0 {
+                                    push_score_event(&mut aggregator.response_events, count, hidden);
+                                }
+                            }
+                            // Replay predates the call. A trailing score-only EOS
+                            // still belongs to the most recent live output.
+                        } else if has_text || hidden {
                             aggregator.last_scores_hidden = hidden;
                             let count = std::mem::take(&mut aggregator.unclassified_scores) + own;
                             if count > 0 {
