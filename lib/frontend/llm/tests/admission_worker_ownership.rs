@@ -400,7 +400,7 @@ async fn each_worker_admits_through_its_own_gate_and_its_endpoints_share_it() {
         &gate_c,
         &handle.get_or_create(&second).unwrap()
     ));
-    assert_eq!(admission_families(&first), 7);
+    assert_eq!(admission_families(&first), 8);
     assert_eq!(admission_families(&second), 0);
     // Another gate created for that same component object finds the family
     // already registered there: it is still created, with its collectors kept
@@ -409,7 +409,7 @@ async fn each_worker_admits_through_its_own_gate_and_its_endpoints_share_it() {
         .get_or_create(&first)
         .unwrap();
     assert!(!Arc::ptr_eq(&gate_c, &duplicate_gate));
-    assert_eq!(admission_families(&first), 7);
+    assert_eq!(admission_families(&first), 8);
 
     // Each runtime exposes only its own worker's family, labelled with the
     // component the worker serves and its own `worker_id`.

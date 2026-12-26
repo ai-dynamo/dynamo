@@ -26,6 +26,13 @@ requires `ModelInput::Tokens`; `RawEngine` requires `Text`/`Tensor`.
 `endpoint_types` parses `images`/`videos`/`audios` (→ `ModelType`) for
 the raw path alongside the LLM `chat`/`completions`/`embedding`/etc.
 
+## Backend Admission Metrics
+
+The experimental `dynamo_backend_admission_request_queue_timeout_total{dp_rank}` counter
+records requests refused after waiting for the configured queue timeout, separately from
+`dynamo_backend_admission_rejection_total`. Sum over ranks for worker totals; compare the
+timeout rate with queue waits and burst patterns when tuning admission limits.
+
 ## Worker-Side Services
 
 Besides the engine contract and `Worker`, this crate owns `admission_gate`, `first_token`, and `kv_publisher` (including `worker_query_endpoint`). Read [`src/kv_publisher/AGENTS.md`](src/kv_publisher/AGENTS.md) before changing `kv_publisher/`; cross-process wire formats, subjects, and metrics follow the [N-2 rules](../../frontend/llm/AGENTS.md#n-2-worker--frontend-compatibility).
