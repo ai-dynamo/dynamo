@@ -21,7 +21,7 @@ Dynamo Global Router deployment. It has three binaries:
 - `mcs-admin`: inspects a store, deletes a cluster, and creates the
   DynamoDB table.
 
-The Global Discovery Service (`lib/global-discovery-service`) reads the
+The Global Discovery Service (`lib/global/discovery-service`) reads the
 EndpointSlices that `mcs-controller` imports; see
 [How the Global Discovery Service reads the imports](#how-the-global-discovery-service-reads-the-imports).
 
