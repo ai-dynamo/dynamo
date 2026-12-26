@@ -154,6 +154,48 @@ Example 4: Multiple component in a pipeline.
 
 In the P/D disaggregated setup you would have `deepseek-distill-llama8b.prefill.generate` (possibly multiple instances of this) and `deepseek-distill-llama8b.decode.generate`.
 
+## Send Binary Data Between Python Components
+
+A Python client can send a `bytes` field directly to a worker that advertises
+the default MessagePack codec. In both snippets below, `runtime` is the
+`DistributedRuntime` that `@dynamo_worker()` passes to your function, as in the
+example at the top of this page. For example, serve an echo endpoint in the
+worker process:
+
+```python
+async def echo(request, context):
+    yield {"data": request["data"]}
+
+
+async def serve(runtime):
+    endpoint = runtime.endpoint("example.binary.echo")
+    await endpoint.serve_endpoint(echo)
+```
+
+In another process using the same discovery backend and namespace, call the
+endpoint with the original bytes:
+
+```python
+async def round_trip(runtime, payload: bytes):
+    client = await runtime.endpoint("example.binary.echo").client()
+    await client.wait_for_instances()
+    stream = await client.generate({"data": payload})
+    async for response in stream:
+        yield response.data()["data"]
+```
+
+With MessagePack the worker receives `bytes` and the client receives `bytes`
+back. A worker started with `DYN_REQUEST_PLANE_CODEC=json`, or an older worker
+that advertises no codec, receives a list of integers for the same field.
+
+`DYN_TCP_MAX_MESSAGE_SIZE` limits the encoded frame, which includes the rest of
+the message as well as your payload, and the default is 32 MiB. For larger
+payloads, raise it in both processes before starting them. For example, to send
+a 50 MiB `bytes` field with MessagePack, set `DYN_TCP_MAX_MESSAGE_SIZE=67108864`
+(64 MiB). JSON encodes bytes as an array of integers, so the same 50 MiB of zero
+bytes takes over 100 MiB. See [Runtime Configuration](../../../reference/components/runtime-configuration.mdx)
+for frame limits and codec negotiation.
+
 ## Migrate Ongoing Requests
 
 A Python worker may need to be shut down promptly, for example when the node running the worker is to be reclaimed and there isn't enough time to complete all ongoing requests before the shutdown deadline.
