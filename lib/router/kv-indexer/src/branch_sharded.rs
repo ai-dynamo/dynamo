@@ -15,7 +15,7 @@
 use std::{
     collections::VecDeque,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -25,6 +25,7 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use dashmap::{DashMap, DashSet};
+use parking_lot::RwLock;
 use rustc_hash::{FxBuildHasher, FxHashSet};
 
 #[cfg(feature = "bench")]
@@ -38,15 +39,120 @@ use crate::prelude::*;
 type WorkerRoutingLookup = DashMap<ExternalSequenceBlockHash, BlockRoutingEntry, FxBuildHasher>;
 type DumpedBlockSet = FxHashSet<(WorkerWithDpRank, ExternalSequenceBlockHash)>;
 
+const SMALL_CHILDREN_CAP: usize = 8;
+
+/// Compact child table for routing nodes.
+///
+/// Most shallow routing nodes hold 0 or 1 child (`Empty`/`Single`, zero heap
+/// allocation) or a small fan-out (`Small`, linear scan). High-fanout nodes
+/// (such as a busy root) promote past [`SMALL_CHILDREN_CAP`] to a sharded
+/// `DashMap`, after which both reads and new child insertions proceed under a
+/// shared read lock on `RoutingNode::children` without blocking concurrent
+/// readers.
+#[derive(Default)]
+enum RoutingChildren {
+    #[default]
+    Empty,
+    Single(LocalBlockHash, Arc<RoutingNode>),
+    Small(Vec<(LocalBlockHash, Arc<RoutingNode>)>),
+    Sharded(Box<DashMap<LocalBlockHash, Arc<RoutingNode>, FxBuildHasher>>),
+}
+
+impl RoutingChildren {
+    #[inline]
+    fn get(&self, key: &LocalBlockHash) -> Option<Arc<RoutingNode>> {
+        match self {
+            Self::Empty => None,
+            Self::Single(k, v) => (k == key).then(|| Arc::clone(v)),
+            Self::Small(entries) => entries
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| Arc::clone(v)),
+            Self::Sharded(map) => map.get(key).map(|v| Arc::clone(v.value())),
+        }
+    }
+
+    /// Inserts a child whose key is not yet present (callers check absence
+    /// under the same exclusive lock before calling `insert`).
+    fn insert(&mut self, key: LocalBlockHash, value: Arc<RoutingNode>) {
+        match self {
+            Self::Empty => {
+                *self = Self::Single(key, value);
+            }
+            Self::Single(existing_key, _) => {
+                debug_assert_ne!(*existing_key, key, "caller must check key absence first");
+                let Self::Single(prev_key, prev_val) = std::mem::take(self) else {
+                    unreachable!();
+                };
+                *self = Self::Small(vec![(prev_key, prev_val), (key, value)]);
+            }
+            Self::Small(entries) => {
+                debug_assert!(
+                    entries.iter().all(|(k, _)| *k != key),
+                    "caller must check key absence first"
+                );
+                if entries.len() < SMALL_CHILDREN_CAP {
+                    entries.push((key, value));
+                } else {
+                    let map = DashMap::with_capacity_and_hasher_and_shard_amount(
+                        entries.len() + 1,
+                        FxBuildHasher,
+                        16,
+                    );
+                    for (k, v) in entries.drain(..) {
+                        map.insert(k, v);
+                    }
+                    map.insert(key, value);
+                    *self = Self::Sharded(Box::new(map));
+                }
+            }
+            Self::Sharded(map) => {
+                map.insert(key, value);
+            }
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::Single(_, _) => false,
+            Self::Small(entries) => entries.is_empty(),
+            Self::Sharded(map) => map.is_empty(),
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Single(_, _) => 1,
+            Self::Small(entries) => entries.len(),
+            Self::Sharded(map) => map.len(),
+        }
+    }
+
+    fn snapshot_values(&self) -> Vec<Arc<RoutingNode>> {
+        match self {
+            Self::Empty => Vec::new(),
+            Self::Single(_, v) => vec![Arc::clone(v)],
+            Self::Small(entries) => entries.iter().map(|(_, v)| Arc::clone(v)).collect(),
+            Self::Sharded(map) => map.iter().map(|entry| Arc::clone(entry.value())).collect(),
+        }
+    }
+}
+
 struct RoutingNode {
     key: Option<LocalBlockHash>,
     external_hash: Option<ExternalSequenceBlockHash>,
     depth: usize,
     shard: AtomicUsize,
-    children: DashMap<LocalBlockHash, Arc<RoutingNode>, FxBuildHasher>,
-    create_lock: Mutex<()>,
-    live_workers: DashSet<WorkerWithDpRank, FxBuildHasher>,
+    children: RwLock<RoutingChildren>,
+    live_workers: RwLock<FxHashSet<WorkerWithDpRank>>,
 }
+
+const _: () = assert!(std::mem::size_of::<RoutingChildren>() <= 32);
+const _: () = assert!(std::mem::size_of::<RoutingNode>() <= 128);
 
 impl RoutingNode {
     fn root() -> Self {
@@ -55,9 +161,8 @@ impl RoutingNode {
             external_hash: None,
             depth: 0,
             shard: AtomicUsize::new(0),
-            children: DashMap::with_hasher(FxBuildHasher),
-            create_lock: Mutex::new(()),
-            live_workers: DashSet::with_hasher(FxBuildHasher),
+            children: RwLock::new(RoutingChildren::Empty),
+            live_workers: RwLock::new(FxHashSet::default()),
         }
     }
 
@@ -72,9 +177,8 @@ impl RoutingNode {
             external_hash: Some(external_hash),
             depth,
             shard: AtomicUsize::new(shard),
-            children: DashMap::with_hasher(FxBuildHasher),
-            create_lock: Mutex::new(()),
-            live_workers: DashSet::with_hasher(FxBuildHasher),
+            children: RwLock::new(RoutingChildren::Empty),
+            live_workers: RwLock::new(FxHashSet::default()),
         }
     }
 
@@ -189,18 +293,41 @@ impl<S: AsyncShardHandle> BranchShardedIndexer<S> {
         parent: &Arc<RoutingNode>,
         block: &KvCacheStoredBlockData,
     ) -> Arc<RoutingNode> {
-        if let Some(child) = parent.children.get(&block.tokens_hash) {
-            return child.clone();
+        {
+            let children = parent.children.read();
+            if let Some(child) = children.get(&block.tokens_hash) {
+                return child;
+            }
+            // High-fanout nodes already promoted to `Sharded` are never empty,
+            // so concurrent sibling creation proceeds directly under the shared
+            // read lock using `DashMap`'s shard-level synchronization.
+            if let RoutingChildren::Sharded(map) = &*children {
+                return Arc::clone(
+                    map.entry(block.tokens_hash)
+                        .or_insert_with(|| {
+                            let shard = self.static_divergent_shard(parent.shard(), parent, block);
+                            Arc::new(RoutingNode::new(
+                                block.tokens_hash,
+                                block.block_hash,
+                                parent.depth + 1,
+                                shard,
+                            ))
+                        })
+                        .value(),
+                );
+            }
         }
 
-        let _guard = parent.create_lock.lock().unwrap();
+        let mut children = parent.children.write();
 
-        if let Some(child) = parent.children.get(&block.tokens_hash) {
-            return child.clone();
+        if let Some(child) = children.get(&block.tokens_hash) {
+            return child;
         }
 
         let parent_shard = parent.shard();
-        let shard = if parent.children.is_empty() {
+        // `static_divergent_shard` reads only immutable/atomic fields on `parent`
+        // and must never lock `parent.children`.
+        let shard = if children.is_empty() {
             parent_shard
         } else {
             self.static_divergent_shard(parent_shard, parent, block)
@@ -212,7 +339,7 @@ impl<S: AsyncShardHandle> BranchShardedIndexer<S> {
             parent.depth + 1,
             shard,
         ));
-        parent.children.insert(block.tokens_hash, child.clone());
+        children.insert(block.tokens_hash, Arc::clone(&child));
         child
     }
 
@@ -248,7 +375,9 @@ impl<S: AsyncShardHandle> BranchShardedIndexer<S> {
             let sequence_depth = start_depth + offset + 1;
             if node.depth < self.max_routing_depth {
                 node = self.get_or_create_child(&node, block);
-                node.live_workers.insert(worker);
+                if !node.live_workers.read().contains(&worker) {
+                    node.live_workers.write().insert(worker);
+                }
                 lookup.entry(block.block_hash).or_insert(BlockRoutingEntry {
                     shard_idx: node.shard(),
                     routing_node: node.clone(),
@@ -304,10 +433,10 @@ impl<S: AsyncShardHandle> BranchShardedIndexer<S> {
     }
 
     fn collect_live_workers(node: &RoutingNode) -> FxHashSet<WorkerWithDpRank> {
-        let mut active =
-            FxHashSet::with_capacity_and_hasher(node.live_workers.len(), FxBuildHasher);
-        active.extend(node.live_workers.iter().map(|worker| *worker));
-        active
+        let live = node.live_workers.read();
+        let mut snapshot = FxHashSet::with_capacity_and_hasher(live.len(), FxBuildHasher);
+        snapshot.extend(live.iter().copied());
+        snapshot
     }
 
     fn reconcile_active_workers(
@@ -316,25 +445,25 @@ impl<S: AsyncShardHandle> BranchShardedIndexer<S> {
         node: &RoutingNode,
         drop_depth: usize,
     ) {
-        if active
-            .iter()
-            .all(|worker| node.live_workers.contains(worker))
+        let mut dropped = Vec::new();
         {
+            let live = node.live_workers.read();
+            for &worker in active.iter() {
+                if !live.contains(&worker) {
+                    dropped.push(worker);
+                }
+            }
+        }
+        if dropped.is_empty() {
             return;
         }
         let score = drop_depth as u32;
-        scores
-            .scores
-            .reserve(active.len().saturating_sub(node.live_workers.len()));
-        active.retain(|worker| {
-            if node.live_workers.contains(worker) {
-                true
-            } else {
-                let entry = scores.scores.entry(*worker).or_insert(0);
-                *entry = (*entry).max(score);
-                false
-            }
-        });
+        scores.scores.reserve(dropped.len());
+        for worker in dropped {
+            active.remove(&worker);
+            let entry = scores.scores.entry(worker).or_insert(0);
+            *entry = (*entry).max(score);
+        }
     }
 
     async fn dispatch_read(
@@ -478,7 +607,7 @@ impl<S: AsyncShardHandle> BranchShardedIndexer<S> {
             if entry.affects_router_node {
                 let ptr = Arc::as_ptr(&entry.routing_node) as usize;
                 if seen_nodes.insert(ptr) {
-                    entry.routing_node.live_workers.remove(&worker);
+                    entry.routing_node.live_workers.write().remove(&worker);
                 }
             }
         }
@@ -494,8 +623,9 @@ impl<S: AsyncShardHandle> BranchShardedIndexer<S> {
         let mut event_id = 0u64;
         let mut queue = VecDeque::new();
 
-        for child in self.root.children.iter() {
-            queue.push_back((child.clone(), None, None::<FxHashSet<WorkerWithDpRank>>));
+        let root_children = self.root.children.read().snapshot_values();
+        for child in root_children {
+            queue.push_back((child, None, None::<FxHashSet<WorkerWithDpRank>>));
         }
 
         while let Some((node, parent_hash, parent_live_workers)) = queue.pop_front() {
@@ -538,8 +668,9 @@ impl<S: AsyncShardHandle> BranchShardedIndexer<S> {
                 event_id += 1;
             }
 
-            for child in node.children.iter() {
-                queue.push_back((child.clone(), Some(block_hash), Some(live_workers.clone())));
+            let node_children = node.children.read().snapshot_values();
+            for child in node_children {
+                queue.push_back((child, Some(block_hash), Some(live_workers.clone())));
             }
         }
 
@@ -631,7 +762,7 @@ impl<S: AsyncShardHandle> BranchShardedIndexer<S> {
                 };
 
                 if entry.affects_router_node {
-                    entry.routing_node.live_workers.remove(&worker);
+                    entry.routing_node.live_workers.write().remove(&worker);
                     lookup.remove(&block_hash);
                 } else {
                     shard_blocks[entry.shard_idx].push(block_hash);
@@ -738,7 +869,7 @@ impl<S: AsyncShardHandle> KvIndexerInterface for BranchShardedIndexer<S> {
                 return result;
             }
 
-            let child = node.children.get(hash).map(|child| child.clone());
+            let child = node.children.read().get(hash);
             match child {
                 Some(child) => {
                     node = child;
@@ -1072,9 +1203,9 @@ mod tests {
     fn child(parent: &Arc<RoutingNode>, key: u64) -> Arc<RoutingNode> {
         parent
             .children
+            .read()
             .get(&LocalBlockHash(key))
             .expect("expected routing child")
-            .clone()
     }
 
     fn worker(worker_id: u64) -> WorkerWithDpRank {
@@ -1118,7 +1249,7 @@ mod tests {
         assert_eq!(b.shard(), 0);
         assert_eq!(c.shard(), 0);
         assert_eq!(d.shard(), 0);
-        assert!(d.children.get(&LocalBlockHash(5)).is_none());
+        assert!(d.children.read().get(&LocalBlockHash(5)).is_none());
 
         let lookup = index.worker_block_index.get(&worker(0)).unwrap();
         let seq_hashes = compute_seq_hash_for_block(&local_hashes(&[1, 2, 3, 4, 5, 6]));
@@ -1143,8 +1274,8 @@ mod tests {
         index
             .apply_event(remove_hash_event(0, 0, &[1, 2, 3], 2))
             .await;
-        assert!(c.live_workers.is_empty());
-        assert!(b.children.get(&LocalBlockHash(3)).is_some());
+        assert!(c.live_workers.read().is_empty());
+        assert!(b.children.read().get(&LocalBlockHash(3)).is_some());
 
         index.apply_event(store_event(1, &[1, 2, 5])).await;
         let e = child(&b, 5);
@@ -1153,7 +1284,7 @@ mod tests {
         index.apply_event(store_event(2, &[1, 2, 6])).await;
         let f = child(&b, 6);
         assert_eq!(f.shard(), 1);
-        assert_eq!(b.children.len(), 3);
+        assert_eq!(b.children.read().len(), 3);
     }
 
     #[tokio::test]
@@ -1203,7 +1334,7 @@ mod tests {
             .count();
 
         assert_eq!(inherited_children, 1);
-        assert_eq!(b.children.len(), sibling_count);
+        assert_eq!(b.children.read().len(), sibling_count);
     }
 
     #[tokio::test]
@@ -1378,9 +1509,9 @@ mod tests {
 
         let b = child(&child(&index.root, 1), 2);
         let e = child(&b, 5);
-        assert_eq!(b.children.len(), 2);
+        assert_eq!(b.children.read().len(), 2);
         assert_eq!(e.shard(), 1);
-        assert_eq!(e.live_workers.len(), worker_count);
+        assert_eq!(e.live_workers.read().len(), worker_count);
         let total_anchors: usize = index
             .worker_anchor_index
             .iter()
@@ -1475,14 +1606,14 @@ mod tests {
         index.flush().await;
 
         let b = child(&child(&index.root, 1), 2);
-        assert!(b.live_workers.contains(&worker(0)));
+        assert!(b.live_workers.read().contains(&worker(0)));
 
         index
             .apply_event(remove_hash_event(0, 0, &[1, 2, 3, 4, 5], 4))
             .await;
         index.flush().await;
 
-        assert!(b.live_workers.contains(&worker(0)));
+        assert!(b.live_workers.read().contains(&worker(0)));
         #[cfg(feature = "bench")]
         {
             assert_eq!(
@@ -1548,7 +1679,7 @@ mod tests {
         index.apply_event(store_event(0, &[1, 2, 3])).await;
 
         let c = child(&child(&child(&index.root, 1), 2), 3);
-        assert_eq!(c.live_workers.len(), 1);
+        assert_eq!(c.live_workers.read().len(), 1);
     }
 
     #[tokio::test]
@@ -1719,5 +1850,127 @@ mod tests {
                 "dump replay changed scores for query {query:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn routing_children_transitions_empty_single_small_sharded_and_preserves_dump_replay() {
+        let index = make_indexer(4, 3);
+        let a = {
+            index.apply_event(store_event(0, &[1, 100, 200])).await;
+            child(&index.root, 1)
+        };
+        assert!(matches!(*a.children.read(), RoutingChildren::Single(_, _)));
+
+        for sibling in 1..SMALL_CHILDREN_CAP as u64 {
+            index
+                .apply_event(store_event(sibling % 4, &[1, 100 + sibling, 200 + sibling]))
+                .await;
+        }
+        assert_eq!(a.children.read().len(), SMALL_CHILDREN_CAP);
+        assert!(matches!(*a.children.read(), RoutingChildren::Small(_)));
+
+        let ninth = SMALL_CHILDREN_CAP as u64;
+        index
+            .apply_event(store_event(ninth % 4, &[1, 100 + ninth, 200 + ninth]))
+            .await;
+        assert_eq!(a.children.read().len(), SMALL_CHILDREN_CAP + 1);
+        assert!(matches!(*a.children.read(), RoutingChildren::Sharded(_)));
+
+        let total_siblings = (SMALL_CHILDREN_CAP + 4) as u64;
+        for sibling in (SMALL_CHILDREN_CAP + 1) as u64..total_siblings {
+            index
+                .apply_event(store_event(sibling % 4, &[1, 100 + sibling, 200 + sibling]))
+                .await;
+        }
+        index.flush().await;
+        assert_eq!(a.children.read().len(), total_siblings as usize);
+        assert!(matches!(*a.children.read(), RoutingChildren::Sharded(_)));
+
+        let dumped = index.dump_events().await.unwrap();
+        let restored = make_indexer(4, 3);
+        for event in dumped {
+            restored.apply_event(event).await;
+        }
+        restored.flush().await;
+
+        for sibling in 0..total_siblings {
+            let query = [1, 100 + sibling, 200 + sibling];
+            let expected = normalized_scores(&index, &query).await;
+            assert!(expected.contains(&(worker(sibling % 4), 3)));
+            assert_eq!(normalized_scores(&restored, &query).await, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn reconcile_active_workers_handles_equal_size_different_member_sets() {
+        let index = make_indexer(2, 5);
+        // Depth 2 holds {0, 1}; depth 3 holds {0, 2} (same size 2, different members).
+        index.apply_event(store_event(0, &[1, 2, 3])).await;
+        index.apply_event(store_event(1, &[1, 2])).await;
+        index.apply_event(store_event(2, &[1, 2, 3])).await;
+        index
+            .apply_event(remove_hash_event(2, 0, &[1, 2, 3], 1))
+            .await;
+
+        let scores = index.find_matches(local_hashes(&[1, 2, 3])).await.unwrap();
+        assert_eq!(score(&scores, worker(0)), Some(3));
+        assert_eq!(score(&scores, worker(1)), Some(2));
+        assert_eq!(score(&scores, worker(2)), Some(1));
+    }
+
+    #[test]
+    fn concurrent_high_fanout_child_creation_across_sharded_promotion() {
+        let index = Arc::new(make_indexer(4, 3));
+        let parent_node = index.get_or_create_child(&index.root, &stored_blocks(&[1])[0]);
+
+        let threads = 8usize;
+        let unique_per_thread = 16u64;
+        let shared_keys = [500u64, 501, 502, 503];
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::new();
+
+        for t in 0..threads as u64 {
+            let idx = Arc::clone(&index);
+            let bar = Arc::clone(&barrier);
+            let parent = Arc::clone(&parent_node);
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                let mut shared_nodes = Vec::with_capacity(shared_keys.len());
+                for &key in &shared_keys {
+                    let block = stored_blocks(&[1, key]).remove(1);
+                    shared_nodes.push(idx.get_or_create_child(&parent, &block));
+                }
+                for k in 0..unique_per_thread {
+                    let key = 1_000 + t * 100 + k;
+                    let block = stored_blocks(&[1, key]).remove(1);
+                    let child = idx.get_or_create_child(&parent, &block);
+                    assert_eq!(child.key, Some(LocalBlockHash(key)));
+                }
+                // Re-contend on a shared key after Sharded promotion
+                let post_shared =
+                    idx.get_or_create_child(&parent, &stored_blocks(&[1, 999]).remove(1));
+                (shared_nodes, post_shared)
+            }));
+        }
+
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for (i, _) in shared_keys.iter().enumerate() {
+            let first = &results[0].0[i];
+            for (nodes, _) in &results[1..] {
+                assert!(Arc::ptr_eq(first, &nodes[i]));
+            }
+        }
+        for (_, post_shared) in &results[1..] {
+            assert!(Arc::ptr_eq(&results[0].1, post_shared));
+        }
+
+        assert!(matches!(
+            *parent_node.children.read(),
+            RoutingChildren::Sharded(_)
+        ));
+        assert_eq!(
+            parent_node.children.read().len(),
+            threads * unique_per_thread as usize + shared_keys.len() + 1
+        );
     }
 }
