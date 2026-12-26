@@ -743,7 +743,7 @@ impl EntrypointArgs {
                         "The OpenAI relay cannot enforce media rejection",
                     ));
                 }
-                api.enable_native_websockets();
+                api.enable_openai_relay();
             }
             Some(DirectEngines {
                 backend: factory,

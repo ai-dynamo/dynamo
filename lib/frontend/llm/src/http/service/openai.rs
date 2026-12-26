@@ -363,7 +363,7 @@ fn not_found_error_type() -> String {
 }
 
 /// Classify an untyped error response for legacy request metrics by status code.
-fn classify_error_for_metrics(code: StatusCode) -> ErrorType {
+pub(super) fn classify_error_for_metrics(code: StatusCode) -> ErrorType {
     // Same reason as `map_error_code_to_error_type`: the configured overload
     // code goes first. A registered status such as 507 matches an arm below and
     // would otherwise be counted as `Internal`, so a load shed would look like a
@@ -3406,6 +3406,10 @@ pub(super) async fn read_json_request_body(
     body: Body,
 ) -> Result<Bytes, ErrorResponse> {
     ensure_json_content_type(headers)?;
+    read_request_body(body).await
+}
+
+pub(super) async fn read_request_body(body: Body) -> Result<Bytes, ErrorResponse> {
     axum::body::to_bytes(body, get_body_limit())
         .await
         .map_err(|error| {

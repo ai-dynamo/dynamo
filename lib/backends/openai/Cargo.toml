@@ -9,7 +9,7 @@ authors.workspace = true
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
-description = "OpenAI-compatible WebSocket engine for a direct-mode Dynamo frontend"
+description = "OpenAI-compatible HTTP and WebSocket engine for a direct-mode Dynamo frontend"
 
 [dependencies]
 anyhow.workspace = true
@@ -28,4 +28,5 @@ tokio-util.workspace = true
 webpki-roots = "1"
 
 [dev-dependencies]
+http.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

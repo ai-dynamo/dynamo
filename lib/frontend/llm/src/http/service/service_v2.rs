@@ -1871,21 +1871,15 @@ impl HttpServiceConfigBuilder {
         let (videos_docs, videos_route) = super::openai::videos_router(state.clone(), None);
         let (transcriptions_docs, transcriptions_route) =
             super::transcriptions::transcriptions_router(state.clone(), None);
-        let (audios, realtime) = if state.frontend_api_config.native_websockets() {
-            use super::websocket::native;
+        let audios = super::openai::audios_router(state.clone(), None);
+        let realtime = if state.frontend_api_config.native_websockets() {
             anyhow::ensure!(
                 !state.media_rejection().enabled(),
                 "Native WebSockets cannot enforce media rejection"
             );
-            (
-                native::speech_router(state.clone()),
-                native::realtime_router(state.clone()),
-            )
+            super::websocket::native::realtime_router(state.clone())
         } else {
-            (
-                super::openai::audios_router(state.clone(), None),
-                super::realtime::realtime_router(state.clone(), None),
-            )
+            super::realtime::realtime_router(state.clone(), None)
         };
         let (actions_docs, actions_route) = super::openpi::robot_openpi_router(state.clone());
         let (responses_docs, responses_route) = super::openai::responses_router(
@@ -1960,6 +1954,8 @@ impl HttpServiceConfigBuilder {
             }
             endpoint_routes.insert(EndpointType::Generate, (generate_docs, generate_route));
         }
+
+        super::finalize_endpoint_routes(&state.frontend_api_config, &state, &mut endpoint_routes)?;
 
         for endpoint_type in EndpointType::all() {
             let Some((docs, route)) = endpoint_routes.remove(&endpoint_type) else {

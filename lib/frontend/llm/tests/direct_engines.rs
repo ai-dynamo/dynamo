@@ -659,11 +659,21 @@ impl FrameEngine for EchoFrames {
         head: RequestHead,
         frames: ManyIn<Frame>,
     ) -> Result<(ResponseHead, ManyOut<FrameResponse>), DynamoError> {
-        let greeting = if self.0 == ModelType::Actions {
+        let reply = if head.websocket {
+            ResponseHead::switching_protocols()
+        } else {
+            assert_eq!(head.path, "/v1/chat/completions");
+            ResponseHead {
+                status: 200,
+                headers: vec![],
+            }
+        };
+        let greeting = if !head.websocket {
+            None
+        } else if self.0 == ModelType::Actions {
             assert_eq!(head, policy_head("policy"));
             None
         } else {
-            assert!(head.websocket);
             assert_eq!(head.model, "policy");
             let mut target = head.path;
             if let Some(query) = head.query {
@@ -677,7 +687,7 @@ impl FrameEngine for EchoFrames {
         let frames = frames.take().expect("a session's frames are taken once");
         let frames = futures::stream::iter(greeting).chain(frames);
         Ok((
-            ResponseHead::switching_protocols(),
+            reply,
             ResponseStream::new(Box::pin(frames.map(FrameResponse::from_data)), context),
         ))
     }
@@ -892,6 +902,106 @@ async fn openai_websockets_discover_one_worker_and_relay_text_and_binary() {
             panic!("unknown models must fail before upgrade");
         };
         assert_eq!(reply.status(), axum::http::StatusCode::NOT_FOUND);
+        drt.shutdown();
+        frontend.await.unwrap().unwrap();
+    })
+    .await
+    .expect("the relay must discover and serve the frame worker");
+}
+
+#[test]
+fn http_relay_preserves_routes_and_drops_only_replaced_schemas() {
+    use dynamo_llm::http::service::OpenApiRouteKind;
+    use dynamo_model_card::frontend_config::FrontendApiConfig;
+
+    let typed = HttpService::builder().build().unwrap();
+    let mut config = FrontendApiConfig::default();
+    config.enable_openai_relay();
+    let relay = HttpService::builder()
+        .frontend_api_config(config)
+        .build()
+        .unwrap();
+
+    assert_eq!(typed.route_docs().len() + 1, relay.route_docs().len());
+    assert!(relay.route_docs().iter().any(|doc| {
+        doc.method() == axum::http::Method::GET && doc.path() == "/v1/audio/speech/stream"
+    }));
+    for doc in typed.route_docs() {
+        let mounted = relay
+            .route_docs()
+            .iter()
+            .find(|other| other.method() == doc.method() && other.path() == doc.path())
+            .unwrap_or_else(|| panic!("missing route {doc}"));
+        match doc.openapi_kind() {
+            Some(OpenApiRouteKind::ChatCompletions | OpenApiRouteKind::Completions) => {
+                assert_eq!(mounted.openapi_kind(), None);
+            }
+            _ => assert_eq!(mounted, doc),
+        }
+    }
+}
+
+#[tokio::test]
+async fn http_relay_discovers_a_multi_endpoint_worker_and_preserves_chat_bytes() {
+    use dynamo_llm::entrypoint::{EngineConfig, HttpFrontend};
+    use dynamo_model_card::{frontend_config::FrontendApiConfig, local_model::LocalModelBuilder};
+
+    const NS: &str = "direct-relay";
+    let drt = host_frame_engines(NS, &[A], |_| {
+        Arc::new(EchoFrames(
+            ModelType::Chat
+                | ModelType::Completions
+                | ModelType::Audios
+                | ModelType::Realtime
+                | ModelType::Transcriptions,
+        ))
+    })
+    .await;
+    let port = ports::get_random_port().await;
+    let mut config = FrontendApiConfig::default();
+    config.enable_openai_relay();
+    let model = LocalModelBuilder::default()
+        .namespace(Some(NS.into()))
+        .http_host(Some("127.0.0.1".into()))
+        .http_port(port)
+        .frontend_api_config(config)
+        .build()
+        .await
+        .unwrap();
+    let frontend = tokio::spawn(HttpFrontend::default().run(
+        drt.clone(),
+        EngineConfig::Dynamic {
+            model: Box::new(model),
+            chat_engine_factory: None,
+            prefill_load_estimator: None,
+        },
+    ));
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let base = format!("http://127.0.0.1:{port}");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(response) = client
+                .get(format!("{base}/v1/models/policy/ready"))
+                .send()
+                .await
+                && response.status().is_success()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let body = r#"{ "model":"policy", "vendor_flag":42 }"#;
+        let response = client
+            .post(format!("{base}/v1/chat/completions"))
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(response.text().await.unwrap(), body);
         drt.shutdown();
         frontend.await.unwrap().unwrap();
     })

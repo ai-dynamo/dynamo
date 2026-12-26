@@ -224,6 +224,7 @@ pub struct FrontendApiConfig {
     native_websockets: bool,
     media_rejection: MediaRejectionConfig,
     chat_template_defaults: ChatTemplateDefaults,
+    openai_relay: bool,
 }
 
 impl FrontendApiConfig {
@@ -241,6 +242,7 @@ impl FrontendApiConfig {
             native_websockets: false,
             media_rejection: MediaRejectionConfig::default(),
             chat_template_defaults: ChatTemplateDefaults::default(),
+            openai_relay: false,
         }
     }
 
@@ -262,6 +264,7 @@ impl FrontendApiConfig {
             native_websockets: false,
             media_rejection: MediaRejectionConfig::default(),
             chat_template_defaults: ChatTemplateDefaults::default(),
+            openai_relay: false,
         }
     }
 
@@ -342,6 +345,15 @@ impl FrontendApiConfig {
         self.media_rejection = media_rejection;
     }
 
+    pub fn openai_relay(&self) -> bool {
+        self.openai_relay
+    }
+
+    pub fn enable_openai_relay(&mut self) {
+        self.enable_native_websockets();
+        self.openai_relay = true;
+    }
+
     pub fn chat_template_defaults(&self) -> &ChatTemplateDefaults {
         &self.chat_template_defaults
     }
@@ -361,6 +373,7 @@ impl Default for FrontendApiConfig {
             native_websockets: false,
             media_rejection: Default::default(),
             chat_template_defaults: ChatTemplateDefaults::default(),
+            openai_relay: false,
         }
     }
 }

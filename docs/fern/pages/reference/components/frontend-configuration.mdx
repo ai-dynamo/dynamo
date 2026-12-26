@@ -1215,6 +1215,16 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
   messages, the query string, and the `OpenAI-Beta` header. Keep secrets out of
   query strings. The relay does not negotiate subprotocols or migrate live sessions.
 
+  For HTTP, Dynamo buffers each request to read the model for routing and the streaming
+  mode for request metrics. It forwards the original JSON or multipart body for
+  chat, text completions, speech synthesis, and audio transcription.
+  The server validates the payload and controls streaming. Dynamo preserves
+  response bytes, including server-specific fields and error bodies.
+  It forwards the query string but omits client credentials from headers.
+
+  Dynamo records request counts and errors. The relay passes usage data through
+  to clients without reading response bodies to collect token metrics.
+
   Use replicas that support the same endpoints for a given model. The server
   reports unsupported endpoints at request time. Choose round-robin, random, or least-loaded
   routing. This plugin supports aggregated serving without KV-aware routing or
