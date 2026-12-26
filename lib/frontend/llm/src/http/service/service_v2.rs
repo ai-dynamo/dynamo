@@ -1609,6 +1609,7 @@ impl HttpServiceConfigBuilder {
         embedded_system: SystemRoutes,
     ) -> Result<BuiltHttpTransport, anyhow::Error> {
         super::image_edits::validate_config()?;
+        super::video_jobs::validate_config()?;
         LazyLock::force(&DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION);
         let runtime_lora_config = RuntimeLoraConfig::from_env()
             .map_err(|error| anyhow::anyhow!("Runtime LoRA configuration is invalid: {error}"))?;

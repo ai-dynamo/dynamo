@@ -1399,7 +1399,7 @@ The frontend exposes the following HTTP endpoints.
 | `POST` | `/v1/responses/input_tokens` | Estimated input token count for the Responses API |
 | `POST` | `/v1/images/generations` | Image generation; the response carries [image accounting](../../developer-guide/additional-resources/nvidia-request-extensions-nvext.md#image-accounting) |
 | `POST` | `/v1/images/edits` | Image editing; see [Image API Compatibility](#image-api-compatibility) |
-| `POST` | `/v1/videos` | Alias for `/v1/videos/sync` |
+| `POST` | `/v1/videos` | Alias for `/v1/videos/sync`; with `DYN_VIDEO_JOBS`, creates a [video job](#video-jobs) |
 | `POST` | `/v1/videos/sync` | Synchronous video generation with a single JSON response by default |
 | `POST` | `/v1/videos/stream` | Experimental Motion JPEG (MJPEG) streaming for workers that emit JPEG frames |
 | `GET` | `/v1/models` | List available models |
@@ -1425,6 +1425,34 @@ setting delegates prompt overflow to SGLang.
 Tool history, multimodal input, system or developer messages after the first
 user message, and assistant history with phase tags follow the model's existing
 overflow behavior.
+
+### Video jobs
+
+Set `DYN_VIDEO_JOBS=1` to serve `POST /v1/videos` as the OpenAI Videos API serves it: the
+request returns a job object with status `queued`, and the video is generated in the
+background. The `POST` first waits up to a second for the worker: a request the worker
+rejects in that time fails the `POST`, and a video it finishes in that time comes back as a
+`completed` job. Streaming requests and `POST /v1/videos/sync` are unchanged.
+
+| Method | Path | Description |
+|--------|------|-------------|
+| `GET` | `/v1/videos` | List jobs, newest first. `after`, `limit` (at most 100), and `order` (`asc` or `desc`) page the list |
+| `GET` | `/v1/videos/{id}` | The job object: `queued`, then `completed` or `failed` |
+| `GET` | `/v1/videos/{id}/content` | The finished video. HTTP 409 while the job runs |
+| `DELETE` | `/v1/videos/{id}` | Remove the job and its video. A running job's request is cancelled |
+
+Unless the request sets `response_format`, the frontend keeps the video and the job object
+carries no inline media. The store is in memory and belongs to one frontend: with more than
+one frontend replica, send a client's requests for a job to the frontend that created it.
+Jobs do not survive a frontend restart. Invalid values fail startup.
+
+| Variable | Default | Description |
+|---|---:|---|
+| `DYN_VIDEO_JOBS` | off | Serve `POST /v1/videos` as jobs |
+| `DYN_VIDEO_STATUS_WAIT_MS` | 0 | Hold `GET /v1/videos/{id}` on a running job for up to this many milliseconds (at most 25000) and answer as soon as the job ends, so a polling client sees the result without waiting for its next poll |
+| `DYN_VIDEO_JOBS_MAX_BYTES` | 8589934592 (8 GiB) | Video bytes the store keeps. The oldest finished jobs are evicted first |
+| `DYN_VIDEO_JOBS_MAX_JOBS` | 1024 | Jobs the store keeps |
+| `DYN_VIDEO_JOBS_FILE_ROOT` | unset | An existing directory on the frontend's host, such as `/dev/shm/dynamo-media`. Workers on the same host hand each video over as a file under it instead of base64, and `GET /v1/videos/{id}/content` streams that file. The file is removed when its job leaves the store |
 
 ### Request watermarking
 

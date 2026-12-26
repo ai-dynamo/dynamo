@@ -40,6 +40,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use dynamo_preprocessor::parsing_options::apply_request_tool_call_parsing_options;
 
+use super::video_jobs::{self, VideoJobs};
 use super::{
     RouteDoc,
     disconnect::{
@@ -6887,10 +6888,29 @@ pub fn images_router(
     (vec![doc, edits_doc], router)
 }
 
+/// `POST /v1/videos/sync`.
 async fn videos(
     State(state): State<Arc<service_v2::State>>,
     headers: HeaderMap,
     body: Body,
+) -> Result<Response, ErrorResponse> {
+    generate_videos(state, headers, body, None).await
+}
+
+/// `POST /v1/videos`: as `/v1/videos/sync`, or a stored job when `DYN_VIDEO_JOBS` is on.
+async fn videos_create(
+    State(state): State<Arc<service_v2::State>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response, ErrorResponse> {
+    generate_videos(state, headers, body, video_jobs::video_jobs()).await
+}
+
+async fn generate_videos(
+    state: Arc<service_v2::State>,
+    headers: HeaderMap,
+    body: Body,
+    jobs: Option<&'static VideoJobs>,
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let mut request: NvCreateVideoRequest = parse_json_request("videos", &body)?;
@@ -6901,6 +6921,20 @@ async fn videos(
     check_model_serving_ready(&state, &request.model)?;
 
     validate_request_fields_generic(&request, "videos")?;
+
+    // A job keeps its clip for GET .../content, so unless the client chose a delivery the
+    // worker hands it over as a same-host file or as base64.
+    let jobs = jobs.filter(|_| !request.stream.unwrap_or(false));
+    let inline_media = request.response_format.is_some();
+    if let Some(jobs) = jobs
+        && !inline_media
+    {
+        request.response_format = Some(if jobs.file_root.is_some() {
+            dynamo_frontend_protocols::openai::MediaDelivery::Url
+        } else {
+            dynamo_frontend_protocols::openai::MediaDelivery::B64Json
+        });
+    }
 
     request.nest_passthrough();
     let request_id = get_or_create_request_id(&headers);
@@ -6998,6 +7032,8 @@ async fn videos(
         connection_handle.disarm();
         Ok(sse_stream.into_response())
     } else {
+        // Stopped when the job is deleted while it runs (see `fold_video_job`).
+        let job_ctx = stream.context();
         let stream = stream.inspect(move |response| {
             process_response_and_observe_metrics(
                 response,
@@ -7005,6 +7041,54 @@ async fn videos(
                 &mut http_queue_guard,
             );
         });
+
+        if let Some(jobs) = jobs {
+            // Give the worker a second: a request it rejects at once fails this POST, and a
+            // clip it makes at once comes back completed.
+            let mut stream = Box::pin(stream);
+            if let Ok(first) =
+                tokio::time::timeout(video_jobs::ACCEPT_WAIT, next_video_item(&mut stream)).await
+            {
+                let stored = match first {
+                    Ok(first) => {
+                        let stream = stream::iter(first.map(Annotated::from_data)).chain(stream);
+                        fold_video_job(jobs, &request_id, stream, inline_media, false).await
+                    }
+                    Err(e) => Err(non_streaming_aggregation_error_response(
+                        e,
+                        "Failed to start video job",
+                    )),
+                };
+                return match stored {
+                    Ok(reply) => {
+                        inflight.mark_ok();
+                        Ok(Json(reply).into_response())
+                    }
+                    Err(err_response) => {
+                        inflight.mark_error(extract_error_type_from_response(&err_response));
+                        Err(err_response)
+                    }
+                };
+            }
+            let queued = video_job_object(&request_id, &model, "queued");
+            jobs.put(&request_id, video_jobs::JobState::new(queued.clone()));
+            tokio::spawn({
+                let job_id = request_id.clone();
+                async move {
+                    match fold_video_job(jobs, &job_id, stream, inline_media, true).await {
+                        Ok(_) => inflight.mark_ok(),
+                        Err(err_response) => {
+                            inflight.mark_error(extract_error_type_from_response(&err_response));
+                            let mut failed = video_job_object(&job_id, &model, "failed");
+                            failed.error = Some(err_response.1.message().to_string());
+                            jobs.update(&job_id, video_jobs::JobState::new(failed));
+                        }
+                    }
+                }
+            });
+            jobs.set_cancel(&request_id, move || job_ctx.stop_generating());
+            return Ok(Json(queued).into_response());
+        }
 
         let response = NvVideosResponse::from_annotated_stream(stream)
             .await
@@ -7018,6 +7102,302 @@ async fn videos(
         inflight.mark_ok();
         Ok(Json(response).into_response())
     }
+}
+
+/// The next response a video stream carries; items with only annotations are skipped.
+async fn next_video_item<S>(stream: &mut S) -> Result<Option<NvVideosResponse>, DynamoError>
+where
+    S: futures::Stream<Item = Annotated<NvVideosResponse>> + Unpin,
+{
+    while let Some(item) = stream.next().await {
+        if let Some(data) = item.into_data()? {
+            return Ok(Some(data));
+        }
+    }
+    Ok(None)
+}
+
+/// A job object with no media, as `POST` answers before the job finishes.
+fn video_job_object(job_id: &str, model: &str, status: &str) -> NvVideosResponse {
+    let created = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    NvVideosResponse {
+        id: job_id.to_string(),
+        object: "video".to_string(),
+        model: model.to_string(),
+        status: status.to_string(),
+        progress: if status == "completed" { 100 } else { 0 },
+        created,
+        data: vec![],
+        error: None,
+        inference_time_s: None,
+        peak_memory_mb: None,
+    }
+}
+
+/// Fold a worker's video stream and keep the result as the job's state.
+///
+/// A job deleted while it ran (`existing_only`) had its request stopped, so the worker may end
+/// the stream early, without a video: that ends the request as a client cancellation, not as an
+/// error. A clip that still arrives is stored and dropped as usual, which removes its hand-off
+/// file.
+async fn fold_video_job(
+    jobs: &VideoJobs,
+    job_id: &str,
+    stream: impl futures::Stream<Item = Annotated<NvVideosResponse>>,
+    inline_media: bool,
+    existing_only: bool,
+) -> Result<NvVideosResponse, ErrorResponse> {
+    // Only finished jobs are evicted, so a running job that is gone was deleted.
+    let deleted = || existing_only && !jobs.contains(job_id);
+    let response = match NvVideosResponse::from_annotated_stream(stream).await {
+        Ok(response) => response,
+        Err(_) if deleted() => return Err(ErrorMessage::client_disconnected()),
+        Err(e) => {
+            return Err(non_streaming_aggregation_error_response(
+                e,
+                "Failed to fold videos stream",
+            ));
+        }
+    };
+    store_video_job(jobs, job_id, response, inline_media, existing_only)
+        .await
+        .map_err(|message| {
+            if deleted() {
+                ErrorMessage::client_disconnected()
+            } else {
+                ErrorMessage::internal_server_error(&message)
+            }
+        })
+}
+
+/// Keep a finished job, with its clip decoded from base64 or its same-host hand-off file, and
+/// return the job object. The media stays inline in the returned object only when the client
+/// chose a delivery itself.
+async fn store_video_job(
+    jobs: &VideoJobs,
+    job_id: &str,
+    mut response: NvVideosResponse,
+    inline_media: bool,
+    existing_only: bool,
+) -> Result<NvVideosResponse, String> {
+    // A finished job has its clip, or the worker's own failure.
+    if response.data.is_empty() && response.status != "failed" {
+        return Err("worker ended the video stream without a video".to_string());
+    }
+    response.id = job_id.to_string();
+    let mut content = None;
+    let mut content_file = None;
+    let mut content_type = "video/mp4";
+    if let Some(item) = response.data.first_mut() {
+        content_type = video_jobs::content_type(&item.output_format);
+        let b64 = if inline_media {
+            item.b64_json.clone()
+        } else {
+            item.b64_json.take()
+        };
+        if let Some(b64) = b64 {
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(b64.as_bytes())
+                .map_err(|e| format!("worker returned invalid base64 media: {e}"))?;
+            content = Some(Bytes::from(decoded));
+        } else if !inline_media
+            && let Some(url) = item.url.as_deref().filter(|u| u.starts_with("file://"))
+        {
+            content_file = Some(Arc::new(jobs.adopt_local_file(url).await?));
+            item.url = None;
+        }
+    }
+    if response.status.is_empty() {
+        response.status = "completed".to_string();
+    }
+    let stored = if inline_media {
+        let mut copy = response.clone();
+        copy.data.iter_mut().for_each(|item| item.b64_json = None);
+        copy
+    } else {
+        response.clone()
+    };
+    tracing::debug!(
+        job_id,
+        bytes = content.as_ref().map_or(0, Bytes::len),
+        file_bytes = content_file
+            .as_ref()
+            .map_or(0, |f: &Arc<video_jobs::MediaFile>| f.len),
+        "stored video job"
+    );
+    let state = video_jobs::JobState {
+        response: stored,
+        content,
+        content_file,
+        content_type,
+    };
+    if !existing_only {
+        jobs.put(job_id, state);
+    } else if !jobs.update(job_id, state) {
+        tracing::debug!(job_id, "video job deleted while it ran; result dropped");
+    }
+    Ok(response)
+}
+
+fn video_job_error(code: StatusCode, message: String) -> ErrorResponse {
+    let error_type = if code == StatusCode::NOT_FOUND {
+        not_found_error_type()
+    } else {
+        bad_request_error_type()
+    };
+    (
+        code,
+        Json(ErrorMessage {
+            message,
+            error_type,
+            code: code.as_u16(),
+            details: None,
+            context_length: None,
+            metric_error_type: None,
+        }),
+    )
+}
+
+fn video_jobs_disabled() -> ErrorResponse {
+    video_job_error(
+        StatusCode::NOT_FOUND,
+        "video jobs are not kept by this frontend (set DYN_VIDEO_JOBS=1)".to_string(),
+    )
+}
+
+#[derive(Debug, Deserialize)]
+struct VideoJobListQuery {
+    after: Option<String>,
+    limit: Option<usize>,
+    order: Option<String>,
+}
+
+/// `GET {path}`: the jobs this frontend keeps, newest first unless `order=asc`, from after the
+/// `after` id, at most `limit` (0-100), in the list shape vLLM-Omni and OpenAI use.
+async fn video_job_list(
+    axum::extract::Query(query): axum::extract::Query<VideoJobListQuery>,
+) -> Result<Response, ErrorResponse> {
+    let jobs = video_jobs::video_jobs().ok_or_else(video_jobs_disabled)?;
+    let mut list = jobs.list();
+    match query.order.as_deref() {
+        None | Some("desc") => list.reverse(),
+        Some("asc") => {}
+        Some(other) => {
+            return Err(video_job_error(
+                StatusCode::BAD_REQUEST,
+                format!("order must be \"asc\" or \"desc\", not {other:?}"),
+            ));
+        }
+    }
+    if let Some(after) = query.after.as_deref() {
+        list = match list.iter().position(|s| s.response.id == after) {
+            Some(i) => list.split_off(i + 1),
+            None => Vec::new(),
+        };
+    }
+    let mut has_more = false;
+    if let Some(limit) = query.limit {
+        if limit > 100 {
+            return Err(video_job_error(
+                StatusCode::BAD_REQUEST,
+                format!("limit must be at most 100, not {limit}"),
+            ));
+        }
+        has_more = list.len() > limit;
+        list.truncate(limit);
+    }
+    let data: Vec<&NvVideosResponse> = list.iter().map(|s| &s.response).collect();
+    Ok(Json(serde_json::json!({
+        "object": "list",
+        "data": data,
+        "first_id": data.first().map(|r| r.id.as_str()),
+        "last_id": data.last().map(|r| r.id.as_str()),
+        "has_more": has_more,
+    }))
+    .into_response())
+}
+
+/// `GET {path}/{id}`: the job object. With `DYN_VIDEO_STATUS_WAIT_MS` an unfinished job is
+/// held until it turns terminal or the wait ends.
+async fn video_job_status(
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Response, ErrorResponse> {
+    let jobs = video_jobs::video_jobs().ok_or_else(video_jobs_disabled)?;
+    let state = jobs.status(&id).await.ok_or_else(|| {
+        video_job_error(StatusCode::NOT_FOUND, format!("video job {id:?} not found"))
+    })?;
+    Ok(Json(state.response.clone()).into_response())
+}
+
+/// `GET {path}/{id}/content`: the media bytes of a completed job.
+async fn video_job_content(
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Response, ErrorResponse> {
+    let jobs = video_jobs::video_jobs().ok_or_else(video_jobs_disabled)?;
+    let rx = jobs.watch(&id).ok_or_else(|| {
+        video_job_error(StatusCode::NOT_FOUND, format!("video job {id:?} not found"))
+    })?;
+    let state = rx.borrow().clone();
+    if let (None, Some(file)) = (&state.content, &state.content_file) {
+        // Stream the clip from the worker's file; the stream holds the file until it is done.
+        let handle = tokio::fs::File::open(&file.path).await.map_err(|e| {
+            video_job_error(
+                StatusCode::NOT_FOUND,
+                format!("video job {id:?} media file: {e}"),
+            )
+        })?;
+        let held = file.clone();
+        let body = Body::from_stream(
+            tokio_util::io::ReaderStream::with_capacity(handle, 1 << 20).map(move |chunk| {
+                let _held = &held;
+                chunk
+            }),
+        );
+        return Response::builder()
+            .header(axum::http::header::CONTENT_TYPE, state.content_type)
+            .header(axum::http::header::CONTENT_LENGTH, file.len)
+            .body(body)
+            .map_err(|e| {
+                video_job_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("video job {id:?}: {e}"),
+                )
+            });
+    }
+    match &state.content {
+        Some(bytes) => Ok((
+            [(axum::http::header::CONTENT_TYPE, state.content_type)],
+            bytes.clone(),
+        )
+            .into_response()),
+        None if state.is_terminal() => Err(video_job_error(
+            StatusCode::NOT_FOUND,
+            format!("video job {id:?} has no stored media"),
+        )),
+        None => Err(video_job_error(
+            StatusCode::CONFLICT,
+            format!("video job {id:?} has not completed"),
+        )),
+    }
+}
+
+/// `DELETE {path}/{id}`: forget a job and free its media.
+async fn video_job_delete(
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Response, ErrorResponse> {
+    let jobs = video_jobs::video_jobs().ok_or_else(video_jobs_disabled)?;
+    let state = jobs.remove(&id).ok_or_else(|| {
+        video_job_error(StatusCode::NOT_FOUND, format!("video job {id:?} not found"))
+    })?;
+    Ok(Json(serde_json::json!({
+        "id": state.response.id,
+        "object": "video.deleted",
+        "deleted": true,
+    }))
+    .into_response())
 }
 
 /// [EXPERIMENTAL] MJPEG streaming handler for `/v1/videos/stream`.
@@ -7197,10 +7577,14 @@ pub fn videos_router(
     let doc = RouteDoc::new(axum::http::Method::POST, &path);
     let sync_doc = RouteDoc::new(axum::http::Method::POST, &sync_path);
     let stream_doc = RouteDoc::new(axum::http::Method::POST, &stream_path);
+    let job_path = format!("{path}/{{id}}");
+    let content_path = format!("{path}/{{id}}/content");
     let router = Router::new()
-        .route(&path, post(videos))
+        .route(&path, post(videos_create).get(video_job_list))
         .route(&sync_path, post(videos))
         .route(&stream_path, post(video_stream))
+        .route(&job_path, get(video_job_status).delete(video_job_delete))
+        .route(&content_path, get(video_job_content))
         .layer(middleware::from_fn(smart_json_error_middleware))
         .layer(axum::extract::DefaultBodyLimit::max(get_body_limit()))
         .with_state(state);
