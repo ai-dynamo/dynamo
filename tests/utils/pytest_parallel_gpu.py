@@ -264,7 +264,9 @@ _RETRYABLE_INIT_MARKERS = [
     "Engine core initialization failed",  # engine init crash
     "exited with code 0 while waiting for health check",  # engine started but died during init
     "exited with code -15 while waiting for health check",  # SIGTERM during init
-    "exited with code -9 while waiting for health check",  # SIGKILL (OOM killer) during init
+    # SIGKILL during init: SGLang kills its own process tree after a child fails
+    # (for example a CUDA OOM), or the host OOM killer
+    "exited with code -9 while waiting for health check",
 ]
 _MAX_RETRIES = 3
 

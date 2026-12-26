@@ -58,7 +58,7 @@ echo ""
 echo "Phase 1: Generating vision embeddings from test image …"
 echo "         Image : ${TEST_IMAGE_URL}"
 echo "         Output: ${EMBEDDINGS_FILE}"
-echo "         Phase 1 GPU: CUDA_VISIBLE_DEVICES=0"
+echo "         Phase 1 GPU: CUDA_VISIBLE_DEVICES=${ENCODE_CUDA_VISIBLE_DEVICES}"
 
 # The test framework sets HF_HUB_OFFLINE=1 after predownloading models at the
 # default (main) revision.  Phase 1 needs a *specific* pinned revision, so we
@@ -67,7 +67,7 @@ echo "         Phase 1 GPU: CUDA_VISIBLE_DEVICES=0"
 _SAVED_HF_OFFLINE="${HF_HUB_OFFLINE:-}"
 unset HF_HUB_OFFLINE
 
-CUDA_VISIBLE_DEVICES=0 python3 - <<'PYEOF'
+CUDA_VISIBLE_DEVICES=$ENCODE_CUDA_VISIBLE_DEVICES python3 - <<'PYEOF'
 import torch, io, os, urllib.request
 from PIL import Image
 from huggingface_hub import snapshot_download
