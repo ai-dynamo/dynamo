@@ -755,7 +755,7 @@ def _dcp_server_args_stub(**overrides):
 
 
 @pytest.mark.asyncio
-async def test_parse_args_rejects_dcp_on_backend_without_dcp_support(
+async def test_dcp_check_rejects_backend_without_dcp_support(
     monkeypatch, mock_sglang_cli, tmp_path
 ):
     monkeypatch.setattr(
@@ -764,8 +764,9 @@ async def test_parse_args_rejects_dcp_on_backend_without_dcp_support(
     )
     mock_sglang_cli(model=str(tmp_path))
 
+    config = await parse_args(sys.argv[1:])
     with pytest.raises(ValueError) as excinfo:
-        await parse_args(sys.argv[1:])
+        config.validate_dcp_attention_backend(config.server_args)
 
     message = str(excinfo.value)
     assert "'fa3'" in message
@@ -794,7 +795,7 @@ async def test_parse_args_rejects_default_chat_template_kwargs(
 
 
 @pytest.mark.asyncio
-async def test_parse_args_rejects_dcp_on_decode_only_unsupported_backend(
+async def test_dcp_check_rejects_decode_only_unsupported_backend(
     monkeypatch, mock_sglang_cli, tmp_path
 ):
     monkeypatch.setattr(
@@ -807,8 +808,9 @@ async def test_parse_args_rejects_dcp_on_decode_only_unsupported_backend(
     )
     mock_sglang_cli(model=str(tmp_path))
 
+    config = await parse_args(sys.argv[1:])
     with pytest.raises(ValueError) as excinfo:
-        await parse_args(sys.argv[1:])
+        config.validate_dcp_attention_backend(config.server_args)
 
     message = str(excinfo.value)
     assert "decode attention backend 'fa3'" in message
@@ -816,7 +818,7 @@ async def test_parse_args_rejects_dcp_on_decode_only_unsupported_backend(
 
 
 @pytest.mark.asyncio
-async def test_parse_args_does_not_call_a_phase_flag_automatic(
+async def test_dcp_check_does_not_call_a_phase_flag_automatic(
     monkeypatch, mock_sglang_cli, tmp_path
 ):
     monkeypatch.setattr(
@@ -825,8 +827,9 @@ async def test_parse_args_does_not_call_a_phase_flag_automatic(
     )
     mock_sglang_cli(model=str(tmp_path), decode_attention_backend="fa3")
 
+    config = await parse_args(sys.argv[1:])
     with pytest.raises(ValueError) as excinfo:
-        await parse_args(sys.argv[1:])
+        config.validate_dcp_attention_backend(config.server_args)
 
     message = str(excinfo.value)
     assert "decode attention backend 'fa3'" in message
@@ -952,7 +955,7 @@ async def test_parse_args_accepts_supported_dcp_configurations(
     ],
     ids=["explicit-fa3", "decode-fa4", "explicit-flashmla", "hopper-default-fa3"],
 )
-async def test_parse_args_rejects_mla_dcp_on_backend_without_dcp_decode(
+async def test_dcp_check_rejects_mla_dcp_on_backend_without_dcp_decode(
     monkeypatch,
     mock_sglang_cli,
     tmp_path,
@@ -979,8 +982,9 @@ async def test_parse_args_rejects_mla_dcp_on_backend_without_dcp_decode(
     )
     mock_sglang_cli(model=str(tmp_path), **overrides)
 
+    config = await parse_args(sys.argv[1:])
     with pytest.raises(ValueError) as excinfo:
-        await parse_args(sys.argv[1:])
+        config.validate_dcp_attention_backend(config.server_args)
 
     message = str(excinfo.value)
     assert f"decode attention backend '{expected_backend}'" in message
@@ -995,7 +999,7 @@ async def test_parse_args_rejects_mla_dcp_on_backend_without_dcp_decode(
     [{}, {"attention_backend": "dsa"}],
     ids=["dsa-model-default", "explicit-dsa"],
 )
-async def test_parse_args_rejects_mla_dcp_on_dsa_backend(
+async def test_dcp_check_rejects_mla_dcp_on_dsa_backend(
     monkeypatch, mock_sglang_cli, tmp_path, overrides
 ):
     """Older SGLang builds must reject DSA decode without DCP support."""
@@ -1026,8 +1030,9 @@ async def test_parse_args_rejects_mla_dcp_on_dsa_backend(
     )
     mock_sglang_cli(model=str(tmp_path), **overrides)
 
+    config = await parse_args(sys.argv[1:])
     with pytest.raises(ValueError) as excinfo:
-        await parse_args(sys.argv[1:])
+        config.validate_dcp_attention_backend(config.server_args)
 
     message = str(excinfo.value)
     assert "decode attention backend 'dsa'" in message
@@ -1064,6 +1069,7 @@ async def test_kimi_k3_dcp_defers_automatic_backend_until_engine_resolution(
     mock_sglang_cli(model=str(tmp_path))
 
     config = await parse_args(sys.argv[1:])
+    config.validate_dcp_attention_backend(config.server_args)
 
     assert config.server_args is server_args
     assert server_args.decode_attention_backend is None
@@ -1217,8 +1223,9 @@ async def test_dsa_dcp_requires_supported_kernel_pair(
         assert resolved.dsa_prefill_backend == prefill
         assert resolved.dsa_decode_backend == decode
     else:
+        config = await parse_args(sys.argv[1:])
         with pytest.raises(ValueError, match="selected DSA kernels"):
-            await parse_args(sys.argv[1:])
+            config.validate_dcp_attention_backend(config.server_args)
 
 
 @pytest.mark.asyncio
@@ -1253,7 +1260,7 @@ def _raise_runtime_error(*_):
     ["flashinfer", None, _raise_runtime_error],
     ids=["dcp-capable-default", "unknown-default", "default-lookup-fails"],
 )
-async def test_parse_args_accepts_mla_dcp_when_default_backend_is_not_known_bad(
+async def test_dcp_check_accepts_mla_dcp_when_default_backend_is_not_known_bad(
     monkeypatch, mock_sglang_cli, tmp_path, default_backend, caplog
 ):
     """Keep valid or unknown MLA defaults usable, warning if prediction fails."""
@@ -1267,8 +1274,9 @@ async def test_parse_args_accepts_mla_dcp_when_default_backend_is_not_known_bad(
     )
     mock_sglang_cli(model=str(tmp_path))
 
+    config = await parse_args(sys.argv[1:])
     with caplog.at_level(logging.WARNING):
-        config = await parse_args(sys.argv[1:])
+        config.validate_dcp_attention_backend(config.server_args)
 
     assert config.server_args is server_args
     lookup_failed = default_backend is _raise_runtime_error
@@ -2180,10 +2188,10 @@ async def test_forward_pass_metrics_with_attention_cp(
 
     if explicit and effective_cp_size > 1:
         with pytest.raises(ValueError, match="attention context-parallel rank"):
-            main_mod._resolve_server_args_for_fpm(config)
+            main_mod._resolve_server_args(config)
         return
     with caplog.at_level(logging.WARNING):
-        main_mod._resolve_server_args_for_fpm(config)
+        main_mod._resolve_server_args(config)
     final_args = resolved_server_args(raw_args)
     assert final_args.attn_cp_size == effective_cp_size
     assert final_args.enable_forward_pass_metrics is (effective_cp_size == 1)
@@ -3854,13 +3862,25 @@ def _import_sglang_main_without_reconfiguring_logging(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_fpm_validates_dcp_after_quantization_resolution(monkeypatch, tmp_path):
-    monkeypatch.delenv(SNAPSHOT_CONTROL_DIR_ENV, raising=False)
+@pytest.mark.parametrize("mode", ["fpm", "no-fpm", "snapshot"])
+async def test_startup_validates_dcp_after_quantization_resolution(
+    monkeypatch, tmp_path, mode
+):
+    if mode == "snapshot":
+        monkeypatch.setenv(SNAPSHOT_CONTROL_DIR_ENV, str(tmp_path))
+        monkeypatch.setattr(sglang_args, "configure_snapshot_capture_env", lambda: None)
+    else:
+        monkeypatch.delenv(SNAPSHOT_CONTROL_DIR_ENV, raising=False)
+    monkeypatch.delenv("DYN_FORWARDPASS_METRIC_PORT", raising=False)
+    monkeypatch.delenv("DYN_FPM_TRACE", raising=False)
+    monkeypatch.delenv("DYN_GMS_USE_V1", raising=False)
     main_mod = _import_sglang_main_without_reconfiguring_logging(monkeypatch)
     monkeypatch.setattr(main_mod, "load_plugins", Mock())
 
     def resolve_once(server_args):
         assert server_args.quantization == "unquant"
+        # Snapshot mode sizes the KV cache with the memory saver already on.
+        assert server_args.enable_memory_saver is (mode == "snapshot")
         override_server_args(server_args, "test.unquant", quantization=None)
 
     def uses_mla(server_args):
@@ -3877,20 +3897,26 @@ async def test_fpm_validates_dcp_after_quantization_resolution(monkeypatch, tmp_
             "--dcp-size=2",
             "--quantization=unquant",
             "--attention-backend=fa3",
-            "--enable-forward-pass-metrics",
+            *(["--enable-forward-pass-metrics"] if mode == "fpm" else []),
         ]
     )
+    assert config.server_args.enable_forward_pass_metrics is (mode == "fpm")
     with pytest.raises(ValueError, match="decode attention backend 'fa3'"):
-        main_mod._resolve_server_args_for_fpm(config)
+        main_mod._resolve_server_args(config)
 
 
 @pytest.mark.timeout(5)
 @pytest.mark.asyncio
-async def test_fpm_resolution_runs_after_dump_plugins_and_gms(monkeypatch):
+@pytest.mark.parametrize("fpm", [True, False], ids=["fpm", "no-fpm"])
+async def test_resolution_runs_after_dump_plugins_and_gms(monkeypatch, fpm):
     monkeypatch.delenv(SNAPSHOT_CONTROL_DIR_ENV, raising=False)
     main_mod = _import_sglang_main_without_reconfiguring_logging(monkeypatch)
     monkeypatch.delenv("DYN_GMS_USE_V1", raising=False)
-    monkeypatch.setenv("DYN_FORWARDPASS_METRIC_PORT", "0")
+    monkeypatch.delenv("DYN_FPM_TRACE", raising=False)
+    if fpm:
+        monkeypatch.setenv("DYN_FORWARDPASS_METRIC_PORT", "0")
+    else:
+        monkeypatch.delenv("DYN_FORWARDPASS_METRIC_PORT", raising=False)
     monkeypatch.setattr(main_mod, "dump_config", Mock())
     monkeypatch.setattr(main_mod, "load_plugins", Mock())
     monkeypatch.setattr(main_mod, "install_scheduler_process_wrapper", Mock())
@@ -3906,6 +3932,8 @@ async def test_fpm_resolution_runs_after_dump_plugins_and_gms(monkeypatch):
         SimpleNamespace(setup_gms=setup_gms),
     )
 
+    resolved = []
+
     def resolve_once(server_args):
         main_mod.dump_config.assert_called_once()
         main_mod.load_plugins.assert_called_once()
@@ -3914,8 +3942,10 @@ async def test_fpm_resolution_runs_after_dump_plugins_and_gms(monkeypatch):
         override_server_args(
             server_args, "test.storage", load_format="runai_streamer", attn_cp_size=4
         )
+        resolved.append(server_args)
 
     def check_gateway(server_args, dynamo_args, count):
+        assert resolved == [server_args]
         assert resolved_server_args(server_args).load_format == "test_loader"
         validate_gateway_mode(server_args, dynamo_args, count)
         raise RuntimeError("stop after gateway validation")

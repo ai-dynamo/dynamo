@@ -6,6 +6,7 @@ import logging
 from typing import Awaitable, Callable
 
 import sglang as sgl
+from sglang.srt.plugins import load_plugins
 
 from dynamo import prometheus_names
 from dynamo.common.constants import DisaggregationMode
@@ -62,6 +63,9 @@ async def init_multimodal_encode_worker(
         cache_publisher = MultimodalEmbeddingCachePublisher()
         await cache_publisher.create_endpoint(generate_endpoint)
 
+    # MMEncoder skips the plugin load sgl.Engine does, and publishing resolves
+    # the arguments, so plugins must be registered first.
+    load_plugins()
     publish_server_args(server_args, role="encoder")
     handler = MultimodalEncodeWorkerHandler(
         config,
