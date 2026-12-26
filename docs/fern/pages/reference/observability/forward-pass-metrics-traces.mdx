@@ -38,6 +38,7 @@ precedence when set. It cannot add a missing Dynamo relay to an unsupported topo
 | SGLang (`python -m dynamo.sglang`) | Embedding or dedicated multimodal encoder | Not supported; Dynamo warns and does not auto-enable FPM |
 | SGLang (`python -m dynamo.sglang`) | Image diffusion, video generation, or snapshot mode | Not supported |
 | TensorRT-LLM (`python -m dynamo.trtllm`) | Aggregated, prefill, or decode | Supported; also enables the engine's `enable_iter_perf_stats`. `--publish-metrics` enables FPM too, since it turns the same statistics on |
+| TensorRT-LLM (`python -m dynamo.trtllm`) | Snapshot mode (`DYN_SNAPSHOT_CONTROL_DIR` set) | Not supported; the worker turns FPM, `--publish-metrics` and `--publish-per-request-metrics` off and logs a warning |
 | Mocker | Direct-publisher path | Persistence supported. The mocker always generates forward-pass metrics. |
 
 For vLLM, an explicit `DYN_FORWARDPASS_METRIC_PORT` wins; otherwise trace activation uses port

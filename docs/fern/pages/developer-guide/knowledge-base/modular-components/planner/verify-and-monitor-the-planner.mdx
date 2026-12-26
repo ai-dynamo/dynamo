@@ -12,7 +12,7 @@ To enable the Planner, see [Auto Deploy with DGDR](../../../../kubernetes/auto-d
 ## Before You Start
 
 - A running DGD with a Planner component, in namespace `$NAMESPACE`.
-- Workers that run in process: `python3 -m dynamo.vllm`, `dynamo.sglang`, `dynamo.trtllm` or `dynamo.mocker`. The operator sets `DYN_FORWARDPASS_METRIC_PORT` on every worker, which turns on the forward pass metrics (FPM) that load-based scaling reads. [Sidecar engines](../../concepts/system-architecture/sidecar-backends.mdx) do not support the Planner yet.
+- Workers that run in process: `python3 -m dynamo.vllm`, `dynamo.sglang`, `dynamo.trtllm` or `dynamo.mocker`. The operator sets `DYN_FORWARDPASS_METRIC_PORT` on every worker, which turns on the forward pass metrics (FPM) that load-based scaling reads. The exception is a `dynamo.trtllm` worker in Dynamo Snapshot mode, which turns FPM off. [Sidecar engines](../../concepts/system-architecture/sidecar-backends.mdx) do not support the Planner yet.
 - Each worker component you want scaled sets `scalingAdapter: {}`, so the Planner writes replica counts through a DynamoGraphDeploymentScalingAdapter (DGDSA). Without an adapter, the Planner patches `replicas` on the DGD. See [Scale Worker Replicas](../orchestration/scale-worker-replicas.mdx).
 - For `optimization_target: sla` with throughput-based scaling, a Prometheus server that scrapes the frontend. The other targets do not need Prometheus.
 
