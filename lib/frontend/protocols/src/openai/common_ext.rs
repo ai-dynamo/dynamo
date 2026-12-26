@@ -141,10 +141,17 @@ pub(crate) fn extract_guided_decoding_options(
     request: &impl CommonExtProvider,
 ) -> anyhow::Result<Option<GuidedDecodingOptions>> {
     let guided_whitespace_pattern = request.get_guided_whitespace_pattern();
+    let guided_choice = request.get_guided_choice();
+    if guided_choice
+        .as_ref()
+        .is_some_and(|choices| choices.is_empty())
+    {
+        anyhow::bail!("`guided_choice` must contain at least one choice");
+    }
     GuidedDecodingOptions::from_optional(
         request.get_guided_json(),
         request.get_guided_regex(),
-        request.get_guided_choice(),
+        guided_choice,
         request.get_guided_grammar(),
         request.get_guided_decoding_backend(),
         guided_whitespace_pattern.clone(),
