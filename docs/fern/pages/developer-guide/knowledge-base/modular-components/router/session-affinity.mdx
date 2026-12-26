@@ -39,7 +39,12 @@ An explicit worker target on a request always wins over a binding, in both modes
 
 ## Subagents
 
-**Experimental.** A request that carries a parent session ID, in `X-Dynamo-Parent-Session-ID` or a native parent header, binds under a key derived from the parent. The subagents of one parent share a binding, and the parent keeps its own. In hard mode the group stays on its first worker. When several subagents start at once, the others wait for the first sibling's dispatch to finish before they are placed.
+**Experimental.** A request that carries a session ID and a parent session ID, in `X-Dynamo-Parent-Session-ID` or a native parent header, binds by routing phase:
+
+- **Aggregated serving, and the decode hop of disaggregated serving.** The request binds under a key derived from the parent. The subagents of one parent share this group binding, and the parent keeps its own. In hard mode the group stays on its first worker.
+- **Prefill hop of disaggregated serving.** The request binds under the parent's own session ID, so it shares the parent's prefill binding.
+
+Separate bindings can still select the same worker. A request with an explicit worker target keeps its own session. When several requests that share a binding start at once, the others wait for the first request's dispatch to finish before they are placed.
 
 ## Multiple Router Replicas
 

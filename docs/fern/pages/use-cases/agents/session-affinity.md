@@ -78,10 +78,10 @@ Then run the filter above. With `hard` affinity, every row for the session shows
 
 ## Subagents
 
-A request that carries a parent session ID binds under a key derived from that parent, so the subagents of one parent share a binding while the parent keeps its own. This behavior is experimental. Dynamo reads the parent ID from `X-Dynamo-Parent-Session-ID` and from the native parent headers listed in [Identify agent sessions](session-ids.mdx#native-agent-headers).
+A request that carries a session ID and a parent session ID binds by routing phase. In aggregated serving and on the decode hop of disaggregated serving, it binds under a key derived from that parent, so the subagents of one parent share a group binding while the parent keeps its own. On the prefill hop of disaggregated serving, it binds under the parent's own session ID and shares the parent's prefill binding. This behavior is experimental. Dynamo reads the parent ID from `X-Dynamo-Parent-Session-ID` and from the native parent headers listed in [Identify agent sessions](session-ids.mdx#native-agent-headers).
 
-- Under `hard` mode, the group stays on its first worker and does not move because of load. The binding resets only when the worker becomes unusable or dispatch fails.
-- Siblings share one binding, so when several subagents start at once, the others wait for the first sibling's dispatch to finish before they are placed.
+- Under `hard` mode, the subagent group stays on its first worker and does not move because of load. The binding resets only when the worker becomes unusable, dispatch fails, or the binding expires after the idle TTL; a later request can then select a different worker.
+- When several subagents that share a binding start at once, the others wait for the first one's dispatch to finish before they are placed.
 - With TensorRT-LLM attention data parallelism and `kv_cache_routing_conversation_affinity` enabled, set `--conversation-affinity-dp-rank-source dynamo` so the rank Dynamo selects is the one the engine records.
 
 ## SGLang Session IDs
