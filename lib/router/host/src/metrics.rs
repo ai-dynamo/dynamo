@@ -334,7 +334,7 @@ pub fn register_router_queue_metrics(
 // Routing overhead metrics (histograms)
 // ---------------------------------------------------------------------------
 
-/// Per-request routing phase latency histograms (milliseconds).
+/// Per-request routing phase latency histograms in the units given by their names.
 pub struct RoutingOverheadMetrics {
     pub block_hashing: prometheus::Histogram,
     pub indexer_find_matches: prometheus::Histogram,
@@ -342,6 +342,7 @@ pub struct RoutingOverheadMetrics {
     pub scheduling: prometheus::Histogram,
     pub total: prometheus::Histogram,
     pub shared_cache_query: prometheus::Histogram,
+    pub shared_cache_match: prometheus::Histogram,
     pub shared_cache_errors_total: prometheus::IntCounter,
 }
 
@@ -405,6 +406,12 @@ impl RoutingOverheadMetrics {
                 async_buckets,
             )
             .expect("overhead_shared_cache_query_ms");
+            let shared_cache_match = make(
+                routing_overhead::SHARED_CACHE_MATCH_SECONDS,
+                "Time in seconds matching page hashes against the local HiCache index",
+                prometheus::exponential_buckets(1e-6, 3.0, 10).unwrap(),
+            )
+            .expect("overhead_shared_cache_match_seconds");
             let shared_cache_errors_total = {
                 let name = format!(
                     "{}_{}",
@@ -424,6 +431,7 @@ impl RoutingOverheadMetrics {
                 scheduling,
                 total,
                 shared_cache_query,
+                shared_cache_match,
                 shared_cache_errors_total,
             }
         });
@@ -433,6 +441,7 @@ impl RoutingOverheadMetrics {
         registry.register(Box::new(m.scheduling.clone()))?;
         registry.register(Box::new(m.total.clone()))?;
         registry.register(Box::new(m.shared_cache_query.clone()))?;
+        registry.register(Box::new(m.shared_cache_match.clone()))?;
         registry.register(Box::new(m.shared_cache_errors_total.clone()))?;
         Ok(())
     }
@@ -1158,6 +1167,7 @@ dynamo_frontend_router_queue_pending_requests{model=\"model\",policy_class=\"def
             scheduling: make("test_scheduling_ms"),
             total: make("test_total_ms"),
             shared_cache_query: make("test_shared_cache_query_ms"),
+            shared_cache_match: make("test_shared_cache_match_seconds"),
             shared_cache_errors_total: prometheus::IntCounter::new(
                 "test_shared_cache_errors_total",
                 "test",

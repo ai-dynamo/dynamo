@@ -506,7 +506,7 @@ vLLM, SGLang, and TensorRT-LLM workers report F4 on the final response chunk of 
 
 ### Per-Request Routing Overhead
 
-`dynamo_router_overhead_*` histograms (milliseconds) track time spent in each phase of the routing decision. Registered on the frontend port with only a `router_id` label (the frontend's discovery instance ID), without the `dynamo_namespace`, `dynamo_component`, and `worker_id` labels the router adds to its other metrics. Registered on every frontend and recorded only for KV routing decisions, so they stay at zero in non-KV modes. Not created on the standalone router.
+`dynamo_router_overhead_*` histograms track time spent in each phase of the routing decision. The suffix indicates milliseconds (`_ms`) or seconds (`_seconds`). Registered on the frontend port with only a `router_id` label (the frontend's discovery instance ID), without the `dynamo_namespace`, `dynamo_component`, and `worker_id` labels the router adds to its other metrics. Registered on every frontend and recorded only for KV routing decisions, so they stay at zero in non-KV modes. Not created on the standalone router.
 
 | Metric | Type | Labels | Description | Status |
 |---|---|---|---|---|
@@ -515,6 +515,7 @@ vLLM, SGLang, and TensorRT-LLM workers report F4 on the final response chunk of 
 | `dynamo_router_overhead_seq_hashing_ms` | histogram | — | Time computing sequence hashes. | |
 | `dynamo_router_overhead_scheduling_ms` | histogram | — | Time in scheduler worker selection, including time waiting in the router queue when queueing is enabled. | |
 | `dynamo_router_overhead_shared_cache_query_ms` | histogram | — | Time querying the shared KV cache. Recorded only with `--shared-cache-type hicache`. | |
+| `dynamo_router_overhead_shared_cache_match_seconds` | histogram | — | Seconds spent matching precomputed page hashes against the local HiCache index, including misses. Excludes page hashing and prefetch threshold handling. Queries skipped before matching produce no sample. | Experimental |
 | `dynamo_router_overhead_total_ms` | histogram | — | Total routing overhead per request, including time waiting in the router queue when queueing is enabled. | |
 
 ### Router Queue Metrics
@@ -556,6 +557,14 @@ Recorded only with `--shared-cache-type hicache`. These carry a `router_id` labe
 | `dynamo_component_router_shared_cache_hit_rate` | histogram | — | Fraction of request blocks found in the shared KV cache. | |
 | `dynamo_component_router_shared_cache_beyond_blocks` | histogram | — | Shared-cache blocks the selected worker can load past its local (device, host, and disk) prefix: the unbroken run, or zero below the engine's minimum load. | |
 | `dynamo_router_shared_cache_errors_total` | counter | — | Failed shared-cache queries and subscriber errors. Frontend only; carries only `router_id`, like the [routing overhead](#per-request-routing-overhead) metrics. | |
+| `dynamo_router_shared_cache_connected` | gauge | — | Active Mooncake subscriptions that completed the ZMTP handshake. | Experimental |
+| `dynamo_router_shared_cache_reconnects_total` | counter | — | Successful handshakes after the first for each subscriber, including endpoint changes. | Experimental |
+| `dynamo_router_shared_cache_events_received_total` | counter | — | Decoded Mooncake events before filtering. Malformed frames count as shared-cache errors. | Experimental |
+| `dynamo_router_shared_cache_events_filtered_total` | counter | `reason` | Events ignored for one reason each, either `duplicate` (repeated batch sequence), `wrong_tenant`, `missing_key`, or `unknown_type`. | Experimental |
+| `dynamo_router_shared_cache_index_entries` | gauge | — | Total object keys, linker page keys, and group records counted against the active indexes' capacity limits. One logical page can occupy several entries. | Experimental |
+| `dynamo_router_shared_cache_last_event_timestamp_seconds` | gauge | — | Unix time in seconds when the frontend last decoded a nonempty event batch, or 0 before the first event. | Experimental |
+
+A connected publisher can remain idle indefinitely. Check the connection count before interpreting a stale event timestamp. On disconnect, the subscriber discards its routing hints and resets its sequence cursor. It rebuilds the index from new events after reconnecting. ZeroMQ PUB/SUB does not replay missed events.
 
 ### Active Sequence Synchronization
 

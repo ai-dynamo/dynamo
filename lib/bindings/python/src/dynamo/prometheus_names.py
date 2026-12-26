@@ -366,6 +366,8 @@ class kvstats:
 class labels:
     """Automatically inserted Prometheus label names used across the metrics system"""
 
+    # Bounded reason for filtering an event.
+    REASON = "reason"
     # Label for component identification
     COMPONENT = "dynamo_component"
     # Label for namespace identification
@@ -525,8 +527,24 @@ class routing_overhead:
     TOTAL_MS = "overhead_total_ms"
     # Time spent querying the shared KV cache (Mooncake)
     SHARED_CACHE_QUERY_MS = "overhead_shared_cache_query_ms"
+    # Elapsed time matching precomputed page hashes against the local HiCache index.
+    SHARED_CACHE_MATCH_SECONDS = "overhead_shared_cache_match_seconds"
     # Total shared cache failures (query and subscriber failures)
     SHARED_CACHE_ERRORS_TOTAL = "shared_cache_errors_total"
+    # Mooncake subscriptions with a completed ZMTP handshake.
+    SHARED_CACHE_CONNECTED = "shared_cache_connected"
+    # Successful handshakes after the first per subscriber.
+    SHARED_CACHE_RECONNECTS_TOTAL = "shared_cache_reconnects_total"
+    # Decoded Mooncake events before filtering.
+    SHARED_CACHE_EVENTS_RECEIVED_TOTAL = "shared_cache_events_received_total"
+    # Ignored Mooncake events by reason.
+    SHARED_CACHE_EVENTS_FILTERED_TOTAL = "shared_cache_events_filtered_total"
+    # Entries counted against the Mooncake index limit.
+    SHARED_CACHE_INDEX_ENTRIES = "shared_cache_index_entries"
+    # Unix time in seconds of the latest decoded Mooncake event.
+    SHARED_CACHE_LAST_EVENT_TIMESTAMP_SECONDS = (
+        "shared_cache_last_event_timestamp_seconds"
+    )
 
 
 class task_tracker:
