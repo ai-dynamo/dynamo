@@ -78,6 +78,7 @@ from .args import Config, configure_rl_logprobs_mode, parse_args_with_model_fetc
 from .backend_args import _configured_artifact_router_profile
 from .cache_info import (
     DYNAMO_RECURRENT_KV_LAYOUT_KEY,
+    PREFILL_KV_ALLOCATION_KEY,
     get_configured_kv_event_block_size,
     recurrent_kv_layout,
 )
@@ -1178,6 +1179,13 @@ async def register_vllm_model(
     )
     runtime_config.max_num_seqs = runtime_values["max_num_seqs"]
     runtime_config.max_num_batched_tokens = runtime_values["max_num_batched_tokens"]
+    allocation = (getattr(vllm_config, "additional_config", None) or {}).get(
+        PREFILL_KV_ALLOCATION_KEY
+    )
+    if allocation is not None:
+        runtime_config.set_engine_specific(
+            PREFILL_KV_ALLOCATION_KEY, json.dumps(allocation)
+        )
     runtime_config.enable_local_indexer = config.enable_local_indexer
     runtime_config.kv_event_publishing_enabled = config.use_kv_events
     runtime_config.kv_state_endpoint = config.kv_state_endpoint
