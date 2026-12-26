@@ -214,7 +214,8 @@ type DynamoComponentDeploymentSharedSpec struct {
 	// replicas is the desired number of Pods for this component. When
 	// `scalingAdapter` is set on this component, this field is managed by
 	// the DynamoGraphDeploymentScalingAdapter and should not be modified
-	// directly.
+	// directly; a DynamoGraphDeployment update that omits it keeps the
+	// current count.
 	// +kubebuilder:validation:Minimum=0
 	// +optional
 	Replicas *int32 `json:"replicas,omitempty"`

@@ -4409,6 +4409,38 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			wantWebhookErrs: []string{"spec.components[1].replicas: Forbidden: cannot be modified directly when scaling adapter is enabled; scale or update the related DynamoGraphDeploymentScalingAdapter instead"},
 		},
 		{
+			name: "scaling adapter keeps the stored count when an update omits replicas",
+			oldDeployment: betaDGDWithWorker(func(worker *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
+				worker.ScalingAdapter = &nvidiacomv1beta1.ScalingAdapter{}
+				worker.Replicas = new(int32(9))
+			}),
+			deployment: betaDGDWithWorker(func(worker *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
+				worker.ScalingAdapter = &nvidiacomv1beta1.ScalingAdapter{}
+				worker.Replicas = nil
+			}),
+			username:     "system:serviceaccount:default:regular-user",
+			wantReplicas: map[string]*int32{dgdAdmissionWorkerName: new(int32(9))},
+		},
+		{
+			name: "creation defaults an omitted scaling-adapter count to 1",
+			deployment: betaDGDWithWorker(func(worker *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
+				worker.ScalingAdapter = &nvidiacomv1beta1.ScalingAdapter{}
+				worker.Replicas = nil
+			}),
+			wantReplicas: map[string]*int32{dgdAdmissionWorkerName: new(int32(1))},
+		},
+		{
+			name: "update without a scaling adapter defaults an omitted count to 1",
+			oldDeployment: betaDGDWithWorker(func(worker *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
+				worker.Replicas = new(int32(9))
+			}),
+			deployment: betaDGDWithWorker(func(worker *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
+				worker.Replicas = nil
+			}),
+			username:     "system:serviceaccount:default:regular-user",
+			wantReplicas: map[string]*int32{dgdAdmissionWorkerName: new(int32(1))},
+		},
+		{
 			name: "operator can change scaling-adapter-owned replicas",
 			oldDeployment: betaDGDWithWorker(func(worker *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
 				worker.ScalingAdapter = &nvidiacomv1beta1.ScalingAdapter{}

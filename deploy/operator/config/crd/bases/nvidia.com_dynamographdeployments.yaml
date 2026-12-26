@@ -12277,7 +12277,8 @@ spec:
                         description: |-
                           Replicas is the desired number of Pods for this component.
                           When scalingAdapter is enabled, this field is managed by the
-                          DynamoGraphDeploymentScalingAdapter and should not be modified directly.
+                          DynamoGraphDeploymentScalingAdapter and should not be modified directly;
+                          a DynamoGraphDeployment update that omits it keeps the current count.
                         format: int32
                         minimum: 0
                         type: integer
@@ -30704,7 +30705,8 @@ spec:
                           replicas is the desired number of Pods for this component. When
                           `scalingAdapter` is set on this component, this field is managed by
                           the DynamoGraphDeploymentScalingAdapter and should not be modified
-                          directly.
+                          directly; a DynamoGraphDeployment update that omits it keeps the
+                          current count.
                         format: int32
                         minimum: 0
                         type: integer

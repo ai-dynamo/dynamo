@@ -186,7 +186,8 @@ type DynamoComponentDeploymentSharedSpec struct {
 	ReadinessProbe *corev1.Probe `json:"readinessProbe,omitempty"`
 	// Replicas is the desired number of Pods for this component.
 	// When scalingAdapter is enabled, this field is managed by the
-	// DynamoGraphDeploymentScalingAdapter and should not be modified directly.
+	// DynamoGraphDeploymentScalingAdapter and should not be modified directly;
+	// a DynamoGraphDeployment update that omits it keeps the current count.
 	// +kubebuilder:validation:Minimum=0
 	// +optional
 	Replicas *int32 `json:"replicas,omitempty"`

@@ -164,7 +164,7 @@ Reason `GroveUpdatePending`: the operator waits until Grove has observed the lat
 </Accordion>
 <Accordion title="Editing replicas on the DGD is rejected">
 
-`cannot be modified directly when scaling adapter is enabled`: the component has `scalingAdapter`, so its DGDSA owns `replicas`. Scale the DGDSA instead: `kubectl scale dgdsa <dgd>-<component> --replicas=<n>`.
+`cannot be modified directly when scaling adapter is enabled`: the component has `scalingAdapter`, so its DGDSA owns `replicas`. Scale the DGDSA instead: `kubectl scale dgdsa <dgd>-<component> --replicas=<n>`. A client that applies the whole DGD, such as a Helm upgrade, can omit `replicas` on that component: an update without the field keeps the current count.
 
 </Accordion>
 <Accordion title="Scaling a PodClique or PodCliqueScalingGroup is undone">
