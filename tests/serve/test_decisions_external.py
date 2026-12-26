@@ -12,6 +12,7 @@ DYNAMO_DECISION_TEST_PROFILE selects sglang (default), vllm_causal, or canonical
 The canonical profile checks request-level usage totals and omits causal template
 overrides. It requires a worker that supports all three question types and
 reports cache reads for the OpenAI endpoint.
+Use DYNAMO_DECISION_TEST_PROFILE=vllm_nemotron for Nemotron concurrency checks.
 
 Use the server origin without /v1 and the exact registered model alias. The
 recorded client profile is openai==3.26.0 and typesafe-sdk==0.7.2 in an isolated
@@ -24,11 +25,13 @@ deployment without gateway authentication and do not qualify authenticated
 gateways, benchmark quality, throughput, or physical cancellation settlement.
 """
 
+import asyncio
 import importlib
 import importlib.util
 import os
 from urllib.parse import urlsplit
 
+import httpx
 import pytest
 import requests
 
@@ -246,3 +249,96 @@ def test_external_native_sglang_numeric_parity(external_decision_server):
         tokenizer_path or model, local_files_only=True
     )
     assert_native_sglang_parity(base_url, native_url.rstrip("/"), model, tokenizer)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dialect", ("oai", "systemone"))
+async def test_external_nemotron_concurrent_requests(external_decision_server, dialect):
+    base_url, model, profile = external_decision_server
+    if profile != "vllm_nemotron":
+        pytest.skip("Requires a concurrent vLLM Nemotron decision deployment")
+    concurrency = int(os.environ.get("DYNAMO_DECISION_TEST_CONCURRENCY", "4"))
+    assert concurrency > 1
+    route = "decisions" if dialect == "oai" else "systemone"
+    payloads = []
+    states = (
+        "A customer was charged twice and needs a refund today.",
+        "A software error prevents signing in; payments are correct.",
+        "A customer asks about next month's opening hours. No action is needed today.",
+        "A failed payment blocks an urgent order that must ship today.",
+    )
+    for count, state in zip((1, 2, 4, 7), states, strict=True):
+        payload = decision_payload(model, dialect, execution_profile=profile)
+        payload["input" if dialect == "oai" else "state"] = state
+        if dialect == "oai":
+            templates = payload["questions"]
+            payload["questions"] = [
+                {**templates[i % len(templates)], "name": f"question-{i}"}
+                for i in range(count)
+            ]
+        else:
+            templates = list(payload["questions"].values())
+            payload["questions"] = {
+                f"question-{i}": templates[i % len(templates)] for i in range(count)
+            }
+        payloads.append(payload)
+
+    def probabilities(body, payload):
+        assert body["model"] == model
+        questions = payload["questions"]
+        if dialect == "oai":
+            answers = body["answers"]
+            assert [a["name"] for a in answers] == [q["name"] for q in questions]
+            values = [
+                (
+                    [a["probability"], 1 - a["probability"]]
+                    if a["type"] == "predicate"
+                    else [p["probability"] for p in a["probabilities"]]
+                )
+                for a in answers
+            ]
+        else:
+            assert list(body["answers"]) == list(questions)
+            values = [
+                (
+                    [a["noul"], 1 - a["noul"]]
+                    if a["type"] == "noul"
+                    else list(a["probabilities"].values())
+                )
+                for a in body["answers"].values()
+            ]
+        assert_decision_usage(
+            body["usage"],
+            dialect,
+            expected_output_tokens=expected_decision_output_tokens(
+                profile, len(questions)
+            ),
+        )
+        for distribution in values:
+            assert_distribution(distribution)
+        return [value for distribution in values for value in distribution]
+
+    async with httpx.AsyncClient(
+        timeout=120, limits=httpx.Limits(max_connections=concurrency)
+    ) as client:
+
+        async def send(payload):
+            response = await client.post(f"{base_url}/v1/{route}", json=payload)
+            assert response.status_code == 200, response.text
+            assert_request_headers(response)
+            return probabilities(response.json(), payload)
+
+        baselines = [await send(payload) for payload in payloads]
+        start = asyncio.Event()
+
+        async def concurrent(index):
+            await start.wait()
+            values = await send(payloads[index % len(payloads)])
+            assert values == pytest.approx(
+                baselines[index % len(payloads)], abs=1e-3, rel=1e-3
+            )
+
+        tasks = [asyncio.create_task(concurrent(i)) for i in range(concurrency)]
+        start.set()
+        await asyncio.wait_for(asyncio.gather(*tasks), 150)
+        await send(payloads[0])

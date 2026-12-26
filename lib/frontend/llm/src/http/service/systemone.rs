@@ -236,6 +236,7 @@ async fn handle_request(
     state: Arc<service_v2::State>,
     request_id: String,
     mut request: CanonicalRequest,
+    read_kwargs: serde_json::Map<String, serde_json::Value>,
 ) -> Response {
     let dialect = request.dialect;
     if request.questions.is_empty() {
@@ -301,6 +302,14 @@ async fn handle_request(
         return decision_error(cause);
     }
 
+    if !read_kwargs.is_empty() && matches!(&selection.engine, DecisionEngine::DynamoFrontend { .. })
+    {
+        return decision_error(DecisionError::unsupported(
+            dialect,
+            "read_kwargs requires worker-owned decision execution",
+        ));
+    }
+
     let branch_count = u32::try_from(request.questions.len()).unwrap_or(u32::MAX);
     let admission_permit = match acquire_admission(
         state.systemone_admission(),
@@ -321,7 +330,11 @@ async fn handle_request(
     let preflight_started = Instant::now();
     let (branches, admission_permit) = match &selection.engine {
         DecisionEngine::WorkerCanonicalV1(_) => (
-            PreparedDecision::WorkerCanonicalV1(worker::prepare(request.clone(), max_input_tokens)),
+            PreparedDecision::WorkerCanonicalV1(worker::prepare(
+                request.clone(),
+                max_input_tokens,
+                read_kwargs,
+            )),
             admission_permit,
         ),
         DecisionEngine::DynamoFrontend { .. } => {

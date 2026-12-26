@@ -44,7 +44,8 @@ async fn empty_canonical_questions_are_rejected_before_admission() {
             questions: Vec::new(),
             ..canonical_request(1).as_ref().clone()
         };
-        let response = super::handle_request(state.clone(), "empty".into(), request).await;
+        let response =
+            super::handle_request(state.clone(), "empty".into(), request, Default::default()).await;
         assert_eq!(
             response.status().as_u16(),
             if dialect == dynamo_decisions::Dialect::Jev {
