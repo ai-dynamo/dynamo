@@ -8,6 +8,8 @@ use dynamo_trtllm::TrtllmEngineOptions;
 
 /// The shared media policy's variable. It has no flag.
 const ALLOW_REMOTE_URLS_ENV: &str = "DYN_MM_ALLOW_REMOTE_URLS";
+/// TensorRT-LLM's decode-only benchmark switch, which `dynamo.trtllm` honors.
+const GEN_ONLY_BENCHMARK_ENV: &str = "TRTLLM_DISAGG_BENCHMARK_GEN_ONLY";
 
 #[derive(clap::Parser, Clone, Debug)]
 #[command(
@@ -65,7 +67,12 @@ impl Args {
                 )));
             }
         };
-        self.engine_options_with(allow_remote_urls.as_deref())
+        let options = self.engine_options_with(allow_remote_urls.as_deref())?;
+        reject_gen_only_benchmark(
+            options.worker.disaggregation_mode.is_decode(),
+            std::env::var(GEN_ONLY_BENCHMARK_ENV).ok().as_deref(),
+        )?;
+        Ok(options)
     }
 
     /// [`Args::engine_options`], with the value of `DYN_MM_ALLOW_REMOTE_URLS`
@@ -89,6 +96,18 @@ impl Args {
             },
         })
     }
+}
+
+/// The engine skips the KV receive under this switch, but OpenEngine cannot carry the
+/// placeholder handoff, so every decode request would silently run its own prefill.
+fn reject_gen_only_benchmark(decode: bool, value: Option<&str>) -> Result<(), DynamoError> {
+    if decode && value == Some("1") {
+        return Err(invalid_argument(format!(
+            "{GEN_ONLY_BENCHMARK_ENV}=1 is not supported by the TensorRT-LLM sidecar; \
+             run the decode worker with `python3 -m dynamo.trtllm`"
+        )));
+    }
+    Ok(())
 }
 
 /// Match the shared media policy's enabled default, rejecting invalid startup configuration.
@@ -198,6 +217,22 @@ mod tests {
         // The engine's `validate()` rejects it; the flag still reaches the options.
         assert!(worker.route_to_encoder);
         assert!(worker.enable_rl);
+    }
+
+    #[test]
+    fn gen_only_benchmark_is_rejected_on_decode_only() {
+        assert!(
+            reject_gen_only_benchmark(true, Some("1"))
+                .unwrap_err()
+                .to_string()
+                .contains(GEN_ONLY_BENCHMARK_ENV)
+        );
+        for (decode, value) in [(true, None), (true, Some("0")), (false, Some("1"))] {
+            assert!(
+                reject_gen_only_benchmark(decode, value).is_ok(),
+                "{decode} {value:?}"
+            );
+        }
     }
 
     #[test]
