@@ -14,6 +14,7 @@ import (
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	v1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	v1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
+	controllerevents "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/events"
 	commoncontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
@@ -49,7 +50,7 @@ func Setup(mgr ctrl.Manager, config *configv1alpha1.OperatorConfiguration, runti
 	}
 
 	r := &graphReconciler{
-		recorder:              mgr.GetEventRecorder("lpxgraphdeployment"),
+		recorder:              controllerevents.NewRecorder(mgr.GetEventRecorder("lpxgraphdeployment")),
 		runtimeConfig:         runtimeConfig,
 		config:                config,
 		dockerSecretRetriever: secrets,

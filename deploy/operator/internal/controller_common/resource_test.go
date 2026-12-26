@@ -21,7 +21,9 @@ import (
 	"context"
 	stderrors "errors"
 	"reflect"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -30,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 
+	controllerevents "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/events"
 	"github.com/bsm/gomega"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/tools/events"
@@ -1299,4 +1302,45 @@ func TestSyncResourceDeleteUsesObservedPreconditions(t *testing.T) {
 	if deleteResourceVersion == nil || *deleteResourceVersion != observedResourceVersion {
 		t.Fatalf("delete ResourceVersion precondition = %v, want %q", deleteResourceVersion, observedResourceVersion)
 	}
+}
+
+func TestSyncResourceCapsEventNote(t *testing.T) {
+	t.Log("Set up a failed create with a long multibyte diagnostic and a wrapped fake recorder")
+	g := gomega.NewGomegaWithT(t)
+	scheme := runtime.NewScheme()
+	g.Expect(corev1.AddToScheme(scheme)).To(gomega.Succeed())
+	// The note prefix is 36 bytes, so the 1,024-byte cut falls inside a "€".
+	createErr := stderrors.New(strings.Repeat("€", 700))
+	kubeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
+				return createErr
+			},
+		}).
+		Build()
+	recorder := events.NewFakeRecorder(16)
+	r := syncResourceTestReconciler{Client: kubeClient, recorder: controllerevents.NewRecorder(recorder)}
+
+	t.Log("A failed create returns the full error and records a bounded note")
+	_, _, err := SyncResource(
+		context.Background(),
+		r,
+		syncResourceTestParent("parent-uid"),
+		func(context.Context) (*corev1.ConfigMap, bool, error) {
+			return syncResourceTestConfigMap("value"), false, nil
+		},
+	)
+	g.Expect(err).To(gomega.MatchError(createErr))
+
+	t.Log("The fake recorder note fits the byte limit and keeps whole characters")
+	g.Expect(recorder.Events).To(gomega.HaveLen(1))
+	note, found := strings.CutPrefix(<-recorder.Events, corev1.EventTypeWarning+" CreateConfigMap ")
+	g.Expect(found).To(gomega.BeTrue())
+	full := "Failed to create ConfigMap default: " + createErr.Error()
+	g.Expect(len(note)).To(gomega.BeNumerically("<=", 1024))
+	g.Expect(utf8.ValidString(note)).To(gomega.BeTrue())
+	g.Expect(strings.HasPrefix(full, note)).To(gomega.BeTrue())
+	g.Expect(note).To(gomega.HavePrefix("Failed to create "))
+	g.Expect(note).To(gomega.HaveLen(1023))
 }

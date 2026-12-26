@@ -17,6 +17,7 @@ import (
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	v1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	v1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
+	controllerevents "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/events"
 	commoncontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/multicluster"
 	corev1 "k8s.io/api/core/v1"
@@ -78,11 +79,8 @@ const (
 	reasonExportFailed       = "ExportFailed"
 )
 
-// Limits of the API server: an event's note, and a condition's message.
-const (
-	maxEventNote        = 1024
-	maxConditionMessage = 32768
-)
+// maxConditionMessage is the API server's limit on a condition's message.
+const maxConditionMessage = 32768
 
 // relayGroupKind is the kind that controls a pool's exports.
 var relayGroupKind = v1alpha1.GroupVersion.WithKind("DynamoPoolRelay").GroupKind()
@@ -131,7 +129,7 @@ func (r *reconciler) watchExports(
 ) (*builder.Builder, error) {
 	r.exports = &exportSettings{
 		cache:         mgr.GetCache(),
-		recorder:      mgr.GetEventRecorder("dynamo-pool-relay"),
+		recorder:      controllerevents.NewRecorder(mgr.GetEventRecorder("dynamo-pool-relay")),
 		config:        config,
 		runtimeConfig: runtimeConfig,
 	}
@@ -254,7 +252,7 @@ func (r *reconciler) setExported(
 	if changed {
 		for _, problem := range problems {
 			r.exports.recorder.Eventf(relay, problem.related, corev1.EventTypeWarning, problem.reason, "Export",
-				"%s", truncate(problem.message, maxEventNote))
+				"%s", problem.message)
 		}
 	}
 	return nil
