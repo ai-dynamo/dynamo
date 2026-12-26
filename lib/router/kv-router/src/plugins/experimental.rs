@@ -26,3 +26,6 @@ pub use dynamo_worker_selection::experimental::resident_blocks;
 
 /// Live frontend-local decode progress, read by a worker-selection picker.
 pub use dynamo_worker_selection::experimental::decode_progress;
+
+/// Compatible ranks and their Prefill inputs before transient overload filtering.
+pub use dynamo_worker_selection::experimental::prefill_ranks;

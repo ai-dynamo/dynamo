@@ -99,6 +99,13 @@ impl<'a> RoutingEligibility<'a> {
         self.reject.is_some()
     }
 
+    /// Preserve the request's placement constraints while ignoring transient load filtering.
+    pub(crate) fn without_overload(mut self) -> Self {
+        self.overloaded_worker_ids = None;
+        self.reject = None;
+        self
+    }
+
     #[inline]
     pub(crate) fn with_affinity_target(mut self, target: WorkerAffinityTarget) -> Self {
         self.affinity_target = Some(target);
@@ -264,14 +271,14 @@ impl<'a> RoutingEligibility<'a> {
         Ok(config)
     }
 
-    pub fn any_eligible_worker_rank<C, F>(
+    pub fn any_eligible_worker_rank<'w, C, F>(
         &self,
-        workers: &HashMap<WorkerId, C>,
+        workers: &'w HashMap<WorkerId, C>,
         mut predicate: F,
     ) -> bool
     where
         C: WorkerConfigLike,
-        F: FnMut(WorkerWithDpRank, &C) -> bool,
+        F: FnMut(WorkerWithDpRank, &'w C) -> bool,
     {
         if let Some(worker) = self.pinned_worker {
             let Ok(config) = self.validate_worker_rank(workers, worker) else {
@@ -336,15 +343,15 @@ impl<'a> RoutingEligibility<'a> {
     }
 
     /// `any_eligible_worker_rank` over the listed workers only.
-    fn any_listed_worker_rank<'i, C, F>(
+    fn any_listed_worker_rank<'i, 'w, C, F>(
         &self,
-        workers: &HashMap<WorkerId, C>,
+        workers: &'w HashMap<WorkerId, C>,
         worker_ids: impl IntoIterator<Item = &'i WorkerId>,
         predicate: &mut F,
     ) -> bool
     where
         C: WorkerConfigLike,
-        F: FnMut(WorkerWithDpRank, &C) -> bool,
+        F: FnMut(WorkerWithDpRank, &'w C) -> bool,
     {
         for &worker_id in worker_ids {
             let Some(config) = workers.get(&worker_id) else {
@@ -385,10 +392,13 @@ impl<'a> RoutingEligibility<'a> {
         })
     }
 
-    pub fn for_each_eligible_worker_rank<C, F>(&self, workers: &HashMap<WorkerId, C>, mut visit: F)
-    where
+    pub fn for_each_eligible_worker_rank<'w, C, F>(
+        &self,
+        workers: &'w HashMap<WorkerId, C>,
+        mut visit: F,
+    ) where
         C: WorkerConfigLike,
-        F: FnMut(WorkerWithDpRank, &C),
+        F: FnMut(WorkerWithDpRank, &'w C),
     {
         self.any_eligible_worker_rank(workers, |worker, config| {
             visit(worker, config);
@@ -413,10 +423,10 @@ impl<'a> RoutingEligibility<'a> {
 }
 
 #[inline]
-fn any_worker_rank<C, F>(worker_id: WorkerId, config: &C, predicate: &mut F) -> bool
+fn any_worker_rank<'w, C, F>(worker_id: WorkerId, config: &'w C, predicate: &mut F) -> bool
 where
     C: WorkerConfigLike,
-    F: FnMut(WorkerWithDpRank, &C) -> bool,
+    F: FnMut(WorkerWithDpRank, &'w C) -> bool,
 {
     let dp_start = config.data_parallel_start_rank();
     let dp_end = dp_start + config.data_parallel_size();

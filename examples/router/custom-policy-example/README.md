@@ -56,6 +56,25 @@ token budget then bounds the observed requests. Apply a freshness limit and
 account for the unknown requests in your policy. See the [API guide](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/developer-guide/knowledge-base/modular-components/router/custom-routing-api-reference.md#experimental-decode-progress)
 for field semantics.
 
+### Read Prefill Load Before Overload Filtering
+
+On the KV path, declare `WorkerInputs::PREFILL_RANKS | WorkerInputs::LOAD` in
+the picker to observe load across compatible ranks before overload filtering.
+Use the view to make policy decisions and select a row from `input.candidates()`.
+
+```rust
+use dynamo_kv_router::plugins::experimental::prefill_ranks::prefill_ranks;
+use dynamo_kv_router::plugins::worker_selection::WorkerInputView;
+
+fn peak_pool_load(input: WorkerInputView<'_>, pool_taint: &str) -> Option<usize> {
+    prefill_ranks(input)?
+        .values()
+        .filter(|rank| rank.taints().contains(pool_taint))
+        .filter_map(|rank| rank.load().map(|(active, _)| active))
+        .max()
+}
+```
+
 ## Pick a Starting Point
 
 | Crate | Use it for |
