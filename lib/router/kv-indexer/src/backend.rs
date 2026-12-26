@@ -1211,7 +1211,7 @@ impl Indexer {
         let mut merged = MatchDetails::new();
         merged.overlap_scores = primary;
         Ok(
-            merge_side_or_warn(Some(side), merged, HashInput::Owned(hashes))
+            merge_side_or_warn(Some(side), merged, HashInput::Owned(hashes), None)
                 .await
                 .overlap_scores,
         )
