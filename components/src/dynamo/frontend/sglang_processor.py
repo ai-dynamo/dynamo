@@ -1053,9 +1053,11 @@ class SglangProcessor:
                 # Tokens after a stop the processor matched are not reported. The
                 # token that completes the stop is.
                 dropped = post.post_stop_token_count() if post.locally_finished else 0
-                # IDs whose text the decoder still holds wait for a later step: a
-                # stop string found in that text drops the ones after it. The step
-                # that ends the choice reports what is left.
+                # IDs whose text is still held -- by the decoder, or by
+                # guided-framing lookahead -- wait for a later step: a
+                # stop string found when that text is released drops
+                # the ones after it. The step that ends the choice
+                # reports what is left.
                 undecoded = (
                     0
                     if finish_reason is not None or aborted or post.locally_finished
@@ -1093,8 +1095,13 @@ class SglangProcessor:
                     **engine_report,
                 }
                 if include_completion_ids:
-                    # IDs go out with the text they belong to.
-                    step["completion_token_ids"] = completion_ids if choice else []
+                    # IDs go out with the text they belong to; the held
+                    # tail waits with its text, like token_ids above.
+                    step["completion_token_ids"] = (
+                        completion_ids[: len(completion_ids) - undecoded]
+                        if choice
+                        else []
+                    )
                 if choice:
                     step["delta"] = choice["delta"]
                     step["logprobs"] = choice.get("logprobs")
@@ -1123,7 +1130,11 @@ class SglangProcessor:
                         if effective_stop_reason is not None:
                             step["stop_reason"] = effective_stop_reason
                     if include_completion_ids:
-                        completion_ids = []
+                        completion_ids = (
+                            completion_ids[len(completion_ids) - undecoded :]
+                            if undecoded
+                            else []
+                        )
 
                 pending_token_ids = []
                 pending_log_probs = None
