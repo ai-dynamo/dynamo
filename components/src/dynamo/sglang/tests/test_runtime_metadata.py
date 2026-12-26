@@ -483,6 +483,53 @@ async def test_hicache_publish_failure_preserves_core_capacity(
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("opt_in", "use_kv_events", "layout"),
+    [(True, True, {"recurrent_groups": [2]}), (False, True, None), (True, False, None)],
+)
+async def test_window_opt_in_advertises_the_window_group(
+    register, monkeypatch, opt_in, use_kv_events, layout
+):
+    monkeypatch.setenv("DYN_SGLANG_SWA_KV_EVENTS", "1" if opt_in else "0")
+    server_args = SimpleNamespace(
+        allow_auto_truncate=False,
+        context_length=4096,
+        disaggregation_mode=None,
+        hicache_write_policy="write_back",
+        max_prefill_tokens=None,
+        page_size=16,
+        speculative_algorithm="NONE",
+        speculative_num_steps=None,
+    )
+    dynamo_args = register.DynamoConfig()
+    dynamo_args.enable_local_indexer = True
+    dynamo_args.use_kv_events = use_kv_events
+    engine = SimpleNamespace(
+        _scheduler_init_result=SimpleNamespace(
+            scheduler_infos=[{"max_total_num_tokens": 1024}]
+        ),
+        tokenizer_manager=SimpleNamespace(
+            context_len=4096, validate_total_tokens=True, num_reserved_tokens=4
+        ),
+    )
+    capacity = SimpleNamespace(
+        max_num_seqs=None, max_num_batched_tokens=1024, total_kv_blocks=64
+    )
+    monkeypatch.setattr(register, "model_card_dp_rank_bounds", lambda _: (0, 1))
+    monkeypatch.setattr(register, "get_sglang_worker_group_id", lambda _: None)
+    monkeypatch.setattr(
+        register, "_get_bootstrap_info_for_config", lambda _: (None, None)
+    )
+    monkeypatch.setattr(register, "_get_mooncake_runtime_data", lambda _: None)
+    monkeypatch.setattr(register, "runtime_capacity", lambda *_: capacity)
+
+    runtime_config = await register.get_runtime_config(engine, server_args, dynamo_args)
+
+    advertised = runtime_config.runtime_data.get("kv_cache_group_layout_v1")
+    assert (json.loads(advertised) if advertised else None) == layout
+
+
 # Expected values follow SGLang MooncakeStore's `config_prefix`: backend tag (when
 # not None) then served model name with "/" -> "-", joined with "_".
 @pytest.mark.parametrize(
