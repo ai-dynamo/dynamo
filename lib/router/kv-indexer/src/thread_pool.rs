@@ -662,6 +662,9 @@ impl<T: SyncIndexer> ThreadPoolIndexer<T> {
 
     /// Each worker thread's per-rank block counts, or `None` for a thread that has exited.
     async fn lane_lookup_stats(&self) -> Vec<Option<WorkerLookupStats>> {
+        if self.backend.stats_span_every_lane() {
+            let _ = self.flush_and_wait().await;
+        }
         // Every request goes out before the first wait, so the threads answer in parallel and
         // the wait is the slowest lane's, not their sum.
         let pending: Vec<_> = self

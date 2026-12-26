@@ -220,6 +220,12 @@ pub trait SyncIndexer: Send + Sync + 'static {
         None
     }
 
+    /// Whether one lane's [`WorkerTask::Stats`] answer covers every lane's state. A stats read
+    /// then first waits for every lane's queued events, so the answer includes them.
+    fn stats_span_every_lane(&self) -> bool {
+        false
+    }
+
     /// Return a human-readable backend-specific timing or instrumentation report.
     fn timing_report(&self) -> String {
         String::new()

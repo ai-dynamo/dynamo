@@ -1382,6 +1382,10 @@ impl SyncIndexer for RattleIndexer {
         self.run_lane(lane, event_receiver, metrics)
     }
 
+    fn stats_span_every_lane(&self) -> bool {
+        true
+    }
+
     fn find_matches(&self, sequence: &[LocalBlockHash], early_exit: bool) -> OverlapScores {
         self.overlap_scores(sequence, early_exit)
     }
@@ -1589,7 +1593,8 @@ impl RattleIndexer {
                     let _ = sender.send(Ok(Vec::new()));
                 }
                 WorkerTask::Stats(sender) => {
-                    // Lane 0 answers for every tree, since the lanes' answers are summed.
+                    // Lane 0 answers for every tree, since the lanes' answers are summed; the
+                    // pool flushes every lane first (`stats_span_every_lane`).
                     let counts = if lane == 0 {
                         self.rank_blocks()
                     } else {
@@ -1836,6 +1841,21 @@ mod tests {
         for case in 0..8u64 {
             check_branch_sharded_case(case).await;
         }
+    }
+
+    #[tokio::test]
+    async fn worker_stats_include_events_queued_on_every_lane() {
+        use crate::{KvIndexerInterface, ThreadPoolIndexer};
+
+        let indexer = ThreadPoolIndexer::new(RattleIndexer::new(), 4, 32);
+        for worker_id in 0..16 {
+            indexer
+                .apply_event(crate::testing::make_store_event(worker_id, &[1, 2, 3]))
+                .await;
+        }
+        let mut workers = indexer.get_workers().await;
+        workers.sort_unstable();
+        assert_eq!(workers, (0..16).collect::<Vec<_>>());
     }
 
     async fn check_branch_sharded_case(case: u64) {
