@@ -17,7 +17,7 @@ flowchart LR
     pre[preprocessor] --> mig[migration] --> detok[detokenizer]
     detok --> enc["EncoderRouter<br/>(operator)"] --> pf["PrefillRouter<br/>(operator)"]
     pf --> host["RoutingHost<br/>decode or aggregated set"]
-    enc -. encode hop .-> epush["round-robin PushRouter<br/>encode workers"]
+    enc -. encode hop .-> epush["PushRouter with hosted picker<br/>encode workers"]
     pf -. prefill hop .-> phost["RoutingHost<br/>prefill set"]
     pf -. conditional-disagg preview .-> host
 ```
@@ -27,7 +27,12 @@ operators in front of it, not `RoutingHost`s. `PrefillRouter` holds a separate `
 the prefill worker set (built in `prefill_router/activation.rs`) and sends the prefill hop
 through it. It also keeps a handle to the decode `RoutingHost`, which it uses only to preview
 decode for conditional disaggregation. `EncoderRouter` sends the encode hop through its own
-round-robin `PushRouter`. `prefill_router/conditional_bypass.rs` plans conditional admission;
+`PushRouter`. Discovery resolves `worker_selection.encode` for each dedicated encoder generation.
+An advertised file takes precedence over the frontend file. A global KV override leaves this
+hop alone. Rust embedders can supply `RouterPlugins::with_dedicated_encoder(name, factory)`.
+A configured picker sees admitted workers and can request local active counts and registered
+devices. Pickers that read counts run under the endpoint admission lock and must never block.
+`prefill_router/conditional_bypass.rs` plans conditional admission;
 `prefill_router/mod.rs` handles the Prefill hop and Decode continuation.
 
 A `RoutingHost` serves one worker set. What it holds (composition, not call order):
@@ -121,7 +126,7 @@ Successful consumption adds no cleanup wait.
 | Aggregated | `RoutingHost` of the aggregated set | KV or builtin | Yes (KV) | Owns the request's classifier lifecycle. |
 | Decode | `RoutingHost` of the decode set | KV with the decode profile written by `PrefillRouter`; the queue is a pass-through | Yes (KV) | Selects, books and dispatches. `ModelWatcher` builds its `KvRouter` without the classifier, so it starts no classifier lifecycle: `PrefillRouter` drives `Responding` / `Completed` / `Aborted` from this stage's response stream. |
 | Prefill | `PrefillRouter` → prefill `RoutingHost` | KV or builtin; a prefill card that declares `router_config` overrides the decode set's mode | Yes (KV) | A KV-routed binding owns `RequestClassifier` + `DispatchGate`, and `PrefillRouter` owns the request's `RequestLifecycle`; see [Classifier ownership](#classifier-ownership-in-disaggregated-serving). A binding without the classifier starts no lifecycle; `PrefillRouter` still resumes one that a classified attempt parked. |
-| Encode | `EncoderRouter` | Round-robin `PushRouter`; no `KvRouter` | No | Optional consumers fall back inline; consumers declaring `requires_encoder_result` fail closed. |
+| Encode | `EncoderRouter` | Hosted picker, round-robin by default | Local occupancy for pickers that read active requests | Occupancy ends with the encode stream. Cleanup of unused results stays pinned to the producer. |
 
 ### Classifier ownership in disaggregated serving
 
@@ -339,7 +344,7 @@ exactly one prefill worker set and one decode worker set. The encoder target fol
 [`lib/frontend/discovery/src/AGENTS.md`](../../../frontend/discovery/src/AGENTS.md) for worker-set admission
 and succession.
 
-Encoder routing policy also comes from the committed consumer card. A consumer declaring
+The committed consumer card determines whether encoding is required. A consumer declaring
 `requires_encoder_result` cannot encode inline: media requests fail when the encoder is absent,
 activating, or returns an error. The encoder worker validates its supported modalities before
 allocation. Text requests bypass the encoder. Decode pipelines inherit this requirement from

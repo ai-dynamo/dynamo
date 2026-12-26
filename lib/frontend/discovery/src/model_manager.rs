@@ -2619,9 +2619,9 @@ impl ModelManager {
                 worker_set.card().worker_type == Some(WorkerType::Encode)
                     && worker_set.card().model_type.is_empty()
             })
-            .filter_map(|worker_set| worker_set.topology_target().cloned())
+            .filter_map(|set| Some((set.topology_target()?, set.encoder_selection.as_ref())))
             .collect::<Vec<_>>();
-        let unique_encode = (encode_providers.len() == 1).then(|| encode_providers[0].clone());
+        let unique_encode = (encode_providers.len() == 1).then(|| encode_providers[0]);
         let capable_prefill = (prefill_providers.len() == 1)
             && Self::supports_encoder_result_handoff(&prefill_providers[0].card);
         let required_prefill = (!prefill_providers.is_empty()).then(|| {
@@ -2650,12 +2650,14 @@ impl ModelManager {
                     Self::supports_encoder_result_handoff(worker_set.card())
                 }
             };
-            router.set_target(
-                routing_enabled
-                    .then(|| unique_encode.clone())
-                    .flatten()
-                    .map(WorkerSetTarget::Committed),
-            );
+            if let Some((target, selection)) = unique_encode.filter(|_| routing_enabled) {
+                router.set_target_with_selection(
+                    Some(WorkerSetTarget::Committed(target.clone())),
+                    selection.cloned(),
+                );
+            } else {
+                router.set_target(None);
+            }
         }
     }
 

@@ -31,6 +31,8 @@ use dynamo_router_protocol::WorkerType;
 #[derive(Clone, Default)]
 pub struct RouterPlugins {
     worker_selection: Option<WorkerSelectionPolicyFactory>,
+    dedicated_encoder: Option<(String, WorkerSelectionPolicyFactory)>,
+    encoder_registry: Option<Arc<RouterPluginRegistry>>,
     custom_worker_selection: bool,
     request_classifier: Option<RequestClassifierFactory>,
 }
@@ -42,13 +44,51 @@ impl RouterPlugins {
         self
     }
 
+    /// Opt a dedicated encoder into a hosted picker independently of the KV choosers.
+    pub fn with_dedicated_encoder(
+        mut self,
+        name: String,
+        factory: WorkerSelectionPolicyFactory,
+    ) -> Self {
+        self.dedicated_encoder = Some((name, factory));
+        self
+    }
+
+    /// Resolve only the dedicated hop. A worker-advertised file without a
+    /// startup bundle uses the host's linked registry.
+    pub fn resolve_dedicated_encoder(
+        &self,
+        file: Option<&WorkerSelectionConfig>,
+        linked: impl FnOnce() -> RouterPluginRegistry,
+    ) -> Result<Option<(String, WorkerSelectionPolicyFactory)>, WorkerSelectionPolicyRegistryError>
+    {
+        if let Some(selection) = &self.dedicated_encoder {
+            return Ok(Some(selection.clone()));
+        }
+        let Some(entry) = file
+            .and_then(WorkerSelectionConfig::encode)
+            .filter(|entry| !entry.is_default())
+        else {
+            return Ok(None);
+        };
+        let registry = self
+            .encoder_registry
+            .clone()
+            .unwrap_or_else(|| Arc::new(linked()));
+        Ok(registry
+            .resolve_selected(file, Some(entry))?
+            .map(|factory| (entry.label().to_owned(), factory)))
+    }
+
     pub fn with_request_classifier(mut self, factory: RequestClassifierFactory) -> Self {
         self.request_classifier = Some(factory);
         self
     }
 
     pub fn is_empty(&self) -> bool {
-        self.worker_selection.is_none() && self.request_classifier.is_none()
+        self.worker_selection.is_none()
+            && self.dedicated_encoder.is_none()
+            && self.request_classifier.is_none()
     }
 
     /// Whether worker selection was explicitly supplied, rather than filled by the host default.
@@ -59,7 +99,9 @@ impl RouterPlugins {
 
     /// Whether explicit policy or classifier choices require custom-plugin frontend support.
     pub fn has_custom_plugins(&self) -> bool {
-        self.custom_worker_selection || self.request_classifier.is_some()
+        self.custom_worker_selection
+            || self.dedicated_encoder.is_some()
+            || self.request_classifier.is_some()
     }
 
     pub fn worker_selection(&self) -> Option<&WorkerSelectionPolicyFactory> {
@@ -405,14 +447,37 @@ impl crate::plugins::host::RouterPluginRegistryHostExt for RouterPluginRegistry 
                 policy_type == "default" || self.providers.contains_key(policy_type)
             }
         })?;
-        Ok(RouterPlugins {
+        let mut plugins = RouterPlugins {
             worker_selection: self.resolve(config)?,
             custom_worker_selection: config
                 .selected_worker_selection_policy_instance()
                 .map_err(selection_error)?
                 .is_some(),
             request_classifier: self.resolve_request_classifier(config)?,
-        })
+            ..Default::default()
+        };
+        let file = config.worker_selection_config().map_err(|source| {
+            selection_error(WorkerSelectionPolicyConfigError::Config { source })
+        })?;
+        if let Some(entry) = file
+            .and_then(WorkerSelectionConfig::encode)
+            .filter(|entry| !entry.is_default())
+        {
+            let selected = config
+                .selected_worker_selection_policy_instances()
+                .map_err(selection_error)?;
+            if selected.encode.as_ref() == Some(entry) {
+                plugins.dedicated_encoder = plugins
+                    .worker_selection
+                    .clone()
+                    .map(|factory| (entry.label().to_owned(), factory));
+            } else {
+                // A KV override masked this entry. Defer it until discovery
+                // actually needs a dedicated encoder, retaining private providers.
+                plugins.encoder_registry = Some(Arc::new(self.clone()));
+            }
+        }
+        Ok(plugins)
     }
 
     fn resolve_request_classifier(

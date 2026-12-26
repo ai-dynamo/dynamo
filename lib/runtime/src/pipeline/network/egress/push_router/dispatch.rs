@@ -27,6 +27,15 @@ use crate::{
     routing_policy::OccupancyReservation,
 };
 
+// Preserve the existing Debug labels for stock modes. A named picker may
+// occupy a different mode's selector slot, which is private to dispatch.
+fn trace_mode(mode: RouterMode, policy_name: Option<&str>) -> impl std::fmt::Display {
+    std::fmt::from_fn(move |f| match policy_name {
+        Some(name) => f.write_str(name),
+        None => std::fmt::Debug::fmt(&mode, f),
+    })
+}
+
 #[derive(Clone, Copy)]
 enum OverloadCheck {
     Required,
@@ -78,14 +87,15 @@ where
     {
         let selected = self.select_by(mode, Some(request.content()))?;
         tracing::info!(
-            router_mode = mode.telemetry_label(),
+            router_mode = selected
+                .policy_name
+                .unwrap_or_else(|| mode.telemetry_label()),
             worker_id = selected.instance_id,
             candidate_count = selected.candidate_count,
             load = selected.load,
             "Selected worker"
         );
-        self.dispatch_selected(selected.instance_id, request, selected.reservation, prepare)
-            .await
+        self.dispatch_selected(selected, request, prepare).await
     }
 
     /// Issue a request to exactly one endpoint without transport fallback.
@@ -154,6 +164,7 @@ where
                 request,
                 fallback,
                 OverloadCheck::Required,
+                None,
                 |request, instance| {
                     let resolved_instance_id = instance.id();
                     prepare(request, resolved_instance_id)
@@ -193,6 +204,7 @@ where
             request,
             TransportFallback::Allow,
             OverloadCheck::Required,
+            None,
             |request, instance| prepare(request, instance.id()),
         )
         .await
@@ -288,22 +300,23 @@ where
         }
     }
 
-    pub(super) async fn dispatch_selected<M, F>(
+    async fn dispatch_selected<M, F>(
         &self,
-        instance_id: u64,
+        selected: super::selection::SelectedInstance<'_>,
         request: SingleIn<T>,
-        mut reservation: Option<OccupancyReservation>,
         prepare: F,
     ) -> anyhow::Result<(M, ManyOut<U>)>
     where
         F: FnOnce(&mut T, &Instance) -> anyhow::Result<M>,
     {
+        let mut reservation = selected.reservation;
         let (metadata, stream) = self
             .dispatch_with_fault_detection(
-                instance_id,
+                selected.instance_id,
                 request,
                 TransportFallback::Allow,
                 OverloadCheck::Required,
+                selected.policy_name,
                 |request, instance| {
                     if let Some(reservation) = reservation.as_mut() {
                         reservation.retarget(instance.id());
@@ -331,6 +344,7 @@ where
             request,
             fallback,
             overload_check,
+            None,
             |_, _| Ok(()),
         )
         .await
@@ -343,6 +357,7 @@ where
         mut request: SingleIn<T>,
         fallback: TransportFallback<'_>,
         overload_check: OverloadCheck,
+        policy_name: Option<&str>,
         prepare: F,
     ) -> anyhow::Result<(M, ManyOut<U>)>
     where
@@ -360,7 +375,7 @@ where
                 otel.kind = "client",
                 request_id = %request_id,
                 worker_id = tracing::field::Empty,
-                router_mode = ?self.router_mode,
+                router_mode = %trace_mode(self.router_mode, policy_name),
                 "request.attempt" = tracing::field::Empty,
                 "request.outcome" = tracing::field::Empty,
                 "migration.is_retry" = tracing::field::Empty,
@@ -426,6 +441,7 @@ where
         instance_id: u64,
         input: ManyIn<T>,
         mut reservation: Option<OccupancyReservation>,
+        policy_name: Option<&str>,
     ) -> anyhow::Result<ManyOut<U>> {
         let route_start = Instant::now();
         let request_id = input.context().id().to_string();
@@ -436,7 +452,7 @@ where
             otel.kind = "client",
             request_id = %request_id,
             worker_id = tracing::field::Empty,
-            router_mode = ?self.router_mode,
+            router_mode = %trace_mode(self.router_mode, policy_name),
             "request.attempt" = tracing::field::Empty,
             "request.outcome" = tracing::field::Empty,
             "migration.is_retry" = tracing::field::Empty,
@@ -547,14 +563,21 @@ where
         let selected = self.select_by(mode, None)?;
         // The route span that `bidirectional_dispatch` opens records the worker and the mode.
         tracing::debug!(
-            router_mode = mode.telemetry_label(),
+            router_mode = selected
+                .policy_name
+                .unwrap_or_else(|| mode.telemetry_label()),
             worker_id = selected.instance_id,
             candidate_count = selected.candidate_count,
             load = selected.load,
             "Selected worker"
         );
-        self.bidirectional_dispatch(selected.instance_id, input, selected.reservation)
-            .await
+        self.bidirectional_dispatch(
+            selected.instance_id,
+            input,
+            selected.reservation,
+            selected.policy_name,
+        )
+        .await
     }
 }
 
@@ -872,7 +895,7 @@ mod tests {
         let input: ManyIn<u64> =
             Context::new(RequestStream::new(Box::pin(tokio_stream::iter(vec![1u64]))));
         let session = router
-            .bidirectional_dispatch(stale_id, input, Some(reservation))
+            .bidirectional_dispatch(stale_id, input, Some(reservation), None)
             .await
             .unwrap();
 

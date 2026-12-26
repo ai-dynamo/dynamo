@@ -31,7 +31,9 @@ use dynamo_frontend_protocols::worker::{
 };
 
 mod cleanup;
+mod selection;
 use cleanup::EncoderResultCleanup;
+pub use selection::EncoderSelection;
 
 type EncodePushRouter = PushRouter<PreprocessedRequest, Annotated<LLMEngineOutput>>;
 
@@ -39,6 +41,12 @@ pub(crate) struct EncoderResultReleaseSupported(pub(crate) bool);
 
 pub(super) const INLINE_ENCODER_FALLBACK: &str = "inline_encoder_fallback";
 pub(super) struct InlineEncoderFallback;
+
+#[derive(Clone)]
+struct EncoderTarget {
+    workers: WorkerSetTarget,
+    selection: Option<EncoderSelection>,
+}
 
 struct EncoderBinding {
     target_id: WorkerSetTargetId,
@@ -68,12 +76,12 @@ impl EncoderLifecycleState {
 ///
 /// The router is present on every token pipeline but remains a passthrough
 /// until discovery supplies an Encode endpoint for the same model namespace.
-/// Encode workers are selected round-robin independently of the downstream
-/// token router mode; they do not participate in KV-aware routing.
+/// Encode uses its own hosted picker, independent of downstream KV routing.
+/// Without an explicit Encode selection it rotates over admitted workers.
 pub struct EncoderRouter {
     binding: ArcSwapOption<EncoderBinding>,
     target: Mutex<Option<WorkerSetTargetId>>,
-    target_tx: Option<watch::Sender<Option<WorkerSetTarget>>>,
+    target_tx: Option<watch::Sender<Option<EncoderTarget>>>,
     cancel_token: CancellationToken,
     lifecycle: AtomicU8,
     needs_encoder: AtomicBool,
@@ -99,7 +107,9 @@ impl EncoderRouter {
             return inspect(RouterTargetState::Pending);
         }
         match &self.target_tx {
-            Some(target_tx) => inspect(RouterTargetState::Active(target_tx.borrow().as_ref())),
+            Some(target_tx) => inspect(RouterTargetState::Active(
+                target_tx.borrow().as_ref().map(|target| &target.workers),
+            )),
             None => inspect(RouterTargetState::Active(None)),
         }
     }
@@ -120,7 +130,7 @@ impl EncoderRouter {
         });
         let target_matches = self.target_tx.as_ref().map(|target_tx| {
             target_tx.borrow().as_ref().is_some_and(|target| {
-                &target.endpoint().id() == endpoint
+                &target.workers.endpoint().id() == endpoint
                     && target_id
                         .as_ref()
                         .is_some_and(|id| id.matches_group(group_id, endpoint))
@@ -214,16 +224,18 @@ impl EncoderRouter {
 
     async fn build(
         target: WorkerSetTarget,
+        selection: Option<EncoderSelection>,
         cancel_token: CancellationToken,
     ) -> Result<EncoderBinding> {
         let target_id = target.id();
         let client = target.client(cancel_token).await?;
-        let router = EncodePushRouter::from_client_with_options(
-            client,
-            RouterMode::RoundRobin,
-            crate::plugins::push_router_options(),
-        )
-        .await?;
+        let mut options = crate::plugins::push_router_options();
+        if let Some(selection) = selection {
+            options.selectors = Some(selection.selectors());
+        }
+        let router =
+            EncodePushRouter::from_client_with_options(client, RouterMode::RoundRobin, options)
+                .await?;
         Ok(EncoderBinding {
             target_id,
             router: Arc::new(router),
@@ -232,12 +244,16 @@ impl EncoderRouter {
 
     async fn drive_target(
         router: std::sync::Weak<Self>,
-        mut target_rx: watch::Receiver<Option<WorkerSetTarget>>,
+        mut target_rx: watch::Receiver<Option<EncoderTarget>>,
         cancel_token: CancellationToken,
     ) {
         loop {
             let target = target_rx.borrow_and_update().clone();
-            let Some(target) = target else {
+            let Some(EncoderTarget {
+                workers: target,
+                selection,
+            }) = target
+            else {
                 tokio::select! {
                     biased;
                     _ = cancel_token.cancelled() => return,
@@ -270,7 +286,7 @@ impl EncoderRouter {
                 }
                 continue;
             }
-            let build = Self::build(target, cancel_token.child_token());
+            let build = Self::build(target, selection, cancel_token.child_token());
             tokio::pin!(build);
             let result = tokio::select! {
                 biased;
@@ -359,6 +375,16 @@ impl EncoderRouter {
     /// holding an older catalog snapshot stop using a removed endpoint before
     /// the new catalog is published.
     pub fn set_target(&self, target: Option<WorkerSetTarget>) {
+        self.set_target_with_selection(target, None);
+    }
+
+    /// Publish the admitted generation and its picker together. Membership changes
+    /// within a generation retain both the picker and its in-flight reservations.
+    pub fn set_target_with_selection(
+        &self,
+        target: Option<WorkerSetTarget>,
+        selection: Option<EncoderSelection>,
+    ) {
         let target_id = target.as_ref().map(WorkerSetTarget::id);
         let mut current = self.target.lock();
         if *current == target_id {
@@ -380,15 +406,17 @@ impl EncoderRouter {
         };
         self.lifecycle.store(lifecycle as u8, Ordering::Release);
         if let Some(target_tx) = &self.target_tx {
-            target_tx.send_replace(target);
+            target_tx.send_replace(target.map(|workers| EncoderTarget { workers, selection }));
         }
     }
 
     #[cfg(any(test, feature = "testing"))]
     pub fn target_endpoint_id(&self) -> Option<dynamo_runtime::protocols::EndpointId> {
-        self.target_tx
-            .as_ref()
-            .and_then(|tx| tx.borrow().as_ref().map(|target| target.endpoint().id()))
+        self.target_tx.as_ref().and_then(|tx| {
+            tx.borrow()
+                .as_ref()
+                .map(|target| target.workers.endpoint().id())
+        })
     }
 
     fn should_encode(&self, request: &PreprocessedRequest) -> bool {
@@ -943,6 +971,7 @@ mod tests {
         let binding = Arc::new(
             EncoderRouter::build(
                 WorkerSetTarget::Legacy(endpoint.clone()),
+                None,
                 CancellationToken::new(),
             )
             .await
@@ -995,6 +1024,7 @@ mod tests {
         let replacement = Arc::new(
             EncoderRouter::build(
                 WorkerSetTarget::Legacy(component.endpoint("replacement")),
+                None,
                 CancellationToken::new(),
             )
             .await
@@ -1004,6 +1034,7 @@ mod tests {
         let binding = Arc::new(
             EncoderRouter::build(
                 WorkerSetTarget::Legacy(original.clone()),
+                None,
                 CancellationToken::new(),
             )
             .await

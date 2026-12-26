@@ -60,8 +60,8 @@ use dynamo_model_card::{
 use dynamo_preprocessor::backend::Backend;
 use dynamo_preprocessor::{GenerateImageRouting, OpenAIPreprocessor};
 use dynamo_router_host::{
-    EncoderRouter, PrefillRouter, plugins::RouterPluginBuilder, role_routing,
-    worker_set_target::CommittedWorkerSetTarget,
+    EncoderRouter, PrefillRouter, encoder_router::EncoderSelection, plugins::RouterPluginBuilder,
+    role_routing, worker_set_target::CommittedWorkerSetTarget,
 };
 use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_state_sync::{
@@ -564,6 +564,23 @@ impl ModelWatcher {
                     card.model_input.as_str()
                 );
             }
+            // A policy advertised by this generation must resolve against its
+            // own file. Otherwise use the frontend's already resolved bundle.
+            let frontend = &self.router_config.kv_router_config;
+            let advertised = &router_config.kv_router_config;
+            let mut advertised_config;
+            let (config, plugins) = if advertised.router_policy_config.is_some()
+                && advertised.router_policy_config != frontend.router_policy_config
+            {
+                advertised_config = advertised.clone();
+                advertised_config
+                    .apply_policy_config()
+                    .map_err(anyhow::Error::msg)?;
+                (&advertised_config, &RouterPluginBuilder::default())
+            } else {
+                (frontend, &self.plugins)
+            };
+            worker_set.encoder_selection = EncoderSelection::resolve(card.name(), config, plugins)?;
             return Ok(PreparedWorkerSet::new(worker_set, card.clone()));
         }
 
@@ -4860,6 +4877,247 @@ request_classifier:
             );
         }
         drop(prepared_generations);
+        runtime.shutdown();
+    }
+
+    #[tokio::test]
+    async fn dedicated_encoder_publishes_the_selected_generation_policy() {
+        use dynamo_frontend_protocols::worker::preprocessor::{
+            MultimodalData, REQUIRES_ENCODER_RESULT,
+        };
+        use dynamo_kv_router::plugins::worker_selection::*;
+        use dynamo_router_host::plugins::install_router_plugin_registry;
+        use dynamo_worker_selection::SelectionFailure;
+
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::dedicated_encoder_publishes_the_selected_generation_policy"
+            ),
+            &[
+                (
+                    "DYN_ROUTER_WORKER_SELECTION_POLICY",
+                    "dynamo-default-cost-fn",
+                ),
+                ("RUST_MIN_STACK", "4194304"),
+            ],
+        ) {
+            return;
+        }
+        // Deliberately return an out-of-range row. The typed error proves which
+        // factory ran on the admitted set without needing a live model server.
+        #[derive(serde::Deserialize)]
+        struct Probe {
+            row: usize,
+        }
+        impl WorkerPicker for Probe {
+            fn pick(
+                &self,
+                _: &WorkerSelectionRequest<'_>,
+                _: WorkerInputView<'_>,
+            ) -> Result<usize, WorkerSelectionPolicyError> {
+                Ok(self.row)
+            }
+        }
+        struct NoFallback;
+        #[async_trait]
+        impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutput>>, Error>
+            for NoFallback
+        {
+            async fn generate(
+                &self,
+                _: SingleIn<PreprocessedRequest>,
+            ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+                panic!("required encoder cannot fall back inline")
+            }
+        }
+        let mut registry = dynamo_router_policies::default_registry();
+        dynamo_router_policies::register(&mut registry).unwrap();
+        registry
+            .register_worker_selection(
+                "probe",
+                Arc::new(|parameters| {
+                    let Probe { row } = parameters.deserialize()?;
+                    Ok(Arc::new(move |context| {
+                        assert_eq!(context.worker_type(), WorkerType::Encode);
+                        WorkerSelectionPolicy::new("probe", vec![], Box::new(Probe { row }))
+                    }))
+                }),
+            )
+            .unwrap();
+        let runtime = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let manager = Arc::new(ModelManager::new());
+        let policy = |entry: &str| {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(
+                file.path(),
+                format!("worker_selection:\n  encode: {entry}\n"),
+            )
+            .unwrap();
+            file
+        };
+        // A global KV override can mask a malformed picker in a deployment
+        // with only public endpoints. Reject it only on the dedicated hop.
+        let masked = policy("{type: probe, parameters: {row: invalid}}");
+        let mut kv = dynamo_kv_router::config::KvRouterConfig::default();
+        let plugins = RouterPluginBuilder::new(registry.resolve_plugins(&kv).unwrap());
+        assert!(
+            EncoderSelection::resolve("encoder-model", &kv, &plugins)
+                .unwrap()
+                .is_none()
+        );
+        kv.router_policy_config = Some(masked.path().display().to_string());
+        let plugins = RouterPluginBuilder::new(registry.resolve_plugins(&kv).unwrap());
+        let error = EncoderSelection::resolve("encoder-model", &kv, &plugins)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(error.downcast_ref::<WorkerSelectionPolicyRegistryError>(),
+                Some(WorkerSelectionPolicyRegistryError::Provider { policy_type, .. }) if policy_type == "probe"
+            ),
+            "{error:#}"
+        );
+        assert!(install_router_plugin_registry(registry.clone()));
+        let file = policy("{type: probe, parameters: {row: 7}}");
+        let advertised = policy("{type: probe, parameters: {row: 9}}");
+        let default = policy("default");
+        let mut config = RouterConfig::default();
+        config.kv_router_config.router_policy_config = Some(file.path().display().to_string());
+        config.router_mode = RouterMode::KV;
+        assert_eq!(
+            config
+                .kv_router_config
+                .selected_worker_selection_policy_instance_for(WorkerType::Encode)
+                .unwrap()
+                .as_deref(),
+            Some("dynamo-default-cost-fn")
+        );
+        let plugins = registry.resolve_plugins(&config.kv_router_config).unwrap();
+        let (events, task) = watch_test_watcher(ModelWatcher::new_with_plugins(
+            drt.clone(),
+            manager.clone(),
+            config,
+            0,
+            None,
+            None,
+            None,
+            Arc::new(Metrics::new()),
+            RouterPluginBuilder::new(plugins),
+        ));
+        let model_name = "encoder-model";
+        let namespace = "encoder-policy";
+        let endpoint = drt
+            .namespace(namespace)
+            .unwrap()
+            .component("workers")
+            .unwrap()
+            .endpoint("generate");
+        endpoint.register_endpoint_instance().await.unwrap();
+        let router = EncoderRouter::new(model_name.into(), namespace.into());
+        let mut consumer = ModelDeploymentCard::with_name_only(model_name);
+        consumer.worker_type = Some(WorkerType::Aggregated);
+        consumer.model_type = ModelType::Chat;
+        for flag in ["encoder_result_handoff", REQUIRES_ENCODER_RESULT] {
+            consumer
+                .runtime_config
+                .set_engine_specific(flag, true)
+                .unwrap();
+        }
+        let mut workers = WorkerSet::new(
+            namespace.into(),
+            consumer.mdcsum().to_string(),
+            consumer.clone(),
+        );
+        workers.encoder_router = Some(router.clone());
+        manager
+            .commit_discovery_group(
+                namespace,
+                namespace,
+                workers,
+                vec![(namespace.into(), consumer)],
+                vec![],
+            )
+            .unwrap();
+        assert!(router.needs_encoder());
+        let request = PreprocessedRequest::builder()
+            .model(model_name.to_string())
+            .token_ids(vec![1])
+            .multi_modal_data(Some(HashMap::from([(
+                "image_url".into(),
+                vec![MultimodalData::RawUrl(
+                    "data:image/png;base64,cGF5bG9hZA==".into(),
+                )],
+            )])))
+            .stop_conditions(Default::default())
+            .sampling_options(Default::default())
+            .output_options(Default::default())
+            .build()
+            .unwrap();
+        // A worker incarnation is immutable. Withdraw its card before
+        // advertising a new policy at the same endpoint.
+        for (override_file, expected) in [
+            (None, Some(7)),
+            (Some(&advertised), Some(9)),
+            (Some(&default), None),
+        ] {
+            let mut card = ModelDeploymentCard::with_name_only(model_name);
+            card.model_input = ModelInput::Tokens;
+            card.model_type = ModelType::empty();
+            card.worker_type = Some(WorkerType::Encode);
+            let mut routing = RouterConfig::default();
+            if let Some(file) = override_file {
+                routing.kv_router_config.router_policy_config =
+                    Some(file.path().display().to_string());
+            }
+            card.router_config = Some(routing);
+            let key = worker_set_key(&endpoint.id(), card.model_type, WorkerType::Encode);
+            let event = discovered_card(namespace, drt.discovery().instance_id(), &card);
+            let DiscoveryEvent::Added(instance) = &event else {
+                unreachable!()
+            };
+            let removal = DiscoveryEvent::Removed(instance.id());
+            apply_discovery_event(&events, event).await;
+            let model =
+                wait_for_model(&manager, model_name, |model| model.has_worker_set(&key)).await;
+            let set = model.get_worker_set(&key).unwrap();
+            let target = set.topology_target().unwrap();
+            let Some(expected) = expected else {
+                assert!(set.encoder_selection.is_none());
+                continue;
+            };
+
+            let error = tokio::time::timeout(Duration::from_secs(5), async {
+                while !router
+                    .available_worker_ids_for(&target.group, &endpoint.id())
+                    .is_some_and(|ids| ids.contains(&drt.discovery().instance_id()))
+                {
+                    tokio::task::yield_now().await;
+                }
+                router
+                    .generate(SingleIn::new(request.clone()), Arc::new(NoFallback))
+                    .await
+                    .unwrap_err()
+            })
+            .await
+            .expect("encoder must activate and invoke the selected picker");
+            assert!(
+                matches!(error.downcast_ref::<SelectionFailure>(),
+                    Some(SelectionFailure::Policy(WorkerSelectionPolicyError::InvalidPickerRow { row, candidate_count: 1 })) if *row == expected
+                ),
+                "{namespace}: {error:#}"
+            );
+            apply_discovery_event(&events, removal).await;
+            assert_eq!(router.target_endpoint_id(), None);
+        }
+        manager.remove_discovery_group(namespace).unwrap();
+        drop(events);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
         runtime.shutdown();
     }
 

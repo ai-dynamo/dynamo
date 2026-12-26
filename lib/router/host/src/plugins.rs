@@ -54,18 +54,37 @@ pub fn mode_selectors() -> ModeSelectors {
                 tracing::warn!(?mode, %error, "router-mode plugin unavailable");
             })
             .ok()?;
-        Some(Arc::new(HostedInstanceSelector(picker)) as Arc<dyn InstanceSelector>)
+        Some(Arc::new(HostedInstanceSelector { picker, name: None }) as Arc<dyn InstanceSelector>)
     })
 }
 
 /// Lets `PushRouter` run a hosted picker. Its callers carry no LLM request, so the selection
 /// sees a zero-token request. The runtime names no router crate, so the frontend host, which
 /// depends on both, carries the adapter.
-struct HostedInstanceSelector(HostedWorkerPicker);
+pub(crate) struct HostedInstanceSelector {
+    pub(crate) picker: HostedWorkerPicker,
+    pub(crate) name: Option<String>,
+}
 
 impl InstanceSelector for HostedInstanceSelector {
     fn reads_active_requests(&self) -> bool {
-        self.0.inputs().contains(WorkerInputs::ACTIVE_REQUESTS)
+        self.picker.inputs().contains(WorkerInputs::ACTIVE_REQUESTS)
+    }
+
+    fn policy_name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    fn try_select_instance(
+        &self,
+        ids: &[u64],
+        active: &dyn Fn(u64) -> u64,
+        device: &dyn Fn(u64) -> Option<DeviceType>,
+    ) -> anyhow::Result<Option<u64>> {
+        if self.name.is_none() {
+            return Ok(self.select_instance(ids, active, device, false));
+        }
+        self.pick(ids, active, device, false).map(Some)
     }
 
     fn select_instance(
@@ -75,12 +94,25 @@ impl InstanceSelector for HostedInstanceSelector {
         device_type: &dyn Fn(u64) -> Option<DeviceType>,
         preview: bool,
     ) -> Option<u64> {
+        self.pick(instance_ids, active_requests, device_type, preview)
+            .ok()
+    }
+}
+
+impl HostedInstanceSelector {
+    fn pick(
+        &self,
+        instance_ids: &[u64],
+        active_requests: &dyn Fn(u64) -> u64,
+        device_type: &dyn Fn(u64) -> Option<DeviceType>,
+        preview: bool,
+    ) -> anyhow::Result<u64> {
         let request = HostedSelectionRequest::new(0).with_preview(preview);
         let active_requests = self.reads_active_requests().then_some(active_requests);
         let devices = |instance_id| device_type(instance_id).map(worker_device);
-        self.0
+        self.picker
             .select_with_devices(instance_ids, active_requests, &devices, &request)
-            .ok()
+            .map_err(Into::into)
     }
 }
 
@@ -156,6 +188,15 @@ impl RouterPluginBuilder {
 
     pub fn has_custom_worker_selection(&self) -> bool {
         self.plugins.has_custom_worker_selection()
+    }
+
+    pub(crate) fn dedicated_encoder(
+        &self,
+        file: Option<&dynamo_kv_router::plugins::host::WorkerSelectionConfig>,
+    ) -> anyhow::Result<Option<(String, WorkerSelectionPolicyFactory)>> {
+        Ok(self
+            .plugins
+            .resolve_dedicated_encoder(file, router_plugin_registry)?)
     }
 
     pub fn selection_policy(&self) -> SelectionPolicySource {

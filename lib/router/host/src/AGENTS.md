@@ -76,7 +76,7 @@ The state these stages read is kept up to date by the crate `dynamo-state-sync`
 
 - `KvRouter` never dispatches. `RoutingHost` dispatches decode, aggregated, and prefill requests
   (the prefill hop through the prefill set's own `RoutingHost`); `EncoderRouter` dispatches
-  encode requests through a round-robin `PushRouter`.
+  encode requests through a `PushRouter` with a hosted picker (round-robin by default).
 - Each booking has exactly one owner at a time (`RoutePlan`, then `RequestGuard`, or a detached
   lease) and is released exactly once.
 - A preview never books capacity and never creates an affinity binding.
