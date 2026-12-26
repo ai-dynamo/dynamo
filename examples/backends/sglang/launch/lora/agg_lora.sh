@@ -51,7 +51,7 @@ python3 -m dynamo.frontend &
 # Worker
 # The LoRA target modules and rank match the example adapter. "all" would also
 # reserve embed_tokens and lm_head LoRA buffers, about 0.6 GiB more VRAM at startup.
-DYN_SYSTEM_ENABLED=true DYN_SYSTEM_PORT=${SYSTEM_PORT} \
+DYN_SYSTEM_PORT=${SYSTEM_PORT} \
 python3 -m dynamo.sglang \
   --model-path "$MODEL" \
   --served-model-name "$MODEL" \

@@ -163,7 +163,7 @@ echo "  kubectl port-forward svc/prometheus-kube-prometheus-prometheus 9090:9090
 echo "  Then visit: http://localhost:9090"
 echo ""
 echo "Next Steps:"
-echo "  1. Deploy or redeploy your DynamoGraphDeployment with DYN_SYSTEM_ENABLED=true"
+echo "  1. Deploy or redeploy your DynamoGraphDeployment; worker pods expose metrics on the system port the operator sets (DYN_SYSTEM_PORT)"
 echo "  2. The Dynamo operator will automatically create PodMonitors for metrics collection"
 echo "  3. View metrics in Grafana under Dashboards → General → Dynamo Disaggregated Analysis"
 echo ""

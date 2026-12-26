@@ -32,8 +32,8 @@
 #   * A mooncake-transfer-engine build whose torch ProcessGroup extension matches
 #     the image's exact torch. The worker checks this at startup and names the
 #     mismatch, rather than failing from inside engine code after model load.
-#   * DYN_SYSTEM_ENABLED=true so the leader exposes the :9090 system server that
-#     serves /engine/control/*.
+#   * The operator-injected DYN_SYSTEM_PORT=9090, so the leader exposes the
+#     :9090 system server that serves /engine/control/*.
 #   * BOTH the decode and the prefill CUDA graph disabled, passed explicitly
 #     below: SGLang asserts this for elastic-EP scale-up and exits on startup.
 #   * The three BF16 settings below (SGLANG_DEEPEP_BF16_DISPATCH,
@@ -80,9 +80,7 @@ spec:
           memory: "120Gi"
           gpu: "8"
       envs:
-        # Required: exposes the :9090 system server that serves the
-        # /engine/control/scale_elastic_ep and /engine/control/is_scaling_elastic_ep
-        # routes registered by the SGLang worker.
+        # Deprecated; has no effect on the system server.
         - name: DYN_SYSTEM_ENABLED
           value: "true"
         - name: HF_HUB_ENABLE_HF_TRANSFER

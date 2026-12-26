@@ -13,7 +13,7 @@ Before you add or change a metric, read the [metrics guidelines](https://github.
 
 All metrics created via the Dynamo metrics API are automatically exposed on the `/metrics` HTTP endpoint in Prometheus Exposition Format text when the following environment variable is set:
 
-- `DYN_SYSTEM_PORT=<port>` - Port for the metrics endpoint (set to positive value to enable, default: `-1` disabled)
+- `DYN_SYSTEM_PORT=<port>` - Port for the metrics endpoint (`0` for a random free port or a positive port to enable, default: `-1` disabled)
 
 Example:
 ```bash

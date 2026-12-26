@@ -113,7 +113,7 @@ pub struct RuntimeConfig {
     pub system_port: i16,
 
     /// Health and metrics System status server enabled (DEPRECATED)
-    /// This field is deprecated. Use system_port instead (set to positive value to enable)
+    /// This field is deprecated. Use system_port instead (set to 0 or a positive value to enable)
     /// Environment variable DYN_SYSTEM_ENABLED is deprecated
     #[deprecated(
         note = "Use system_port instead. Set DYN_SYSTEM_PORT to enable the system metrics server."
@@ -334,7 +334,7 @@ impl RuntimeConfig {
             tracing::warn!(
                 "DYN_SYSTEM_ENABLED is deprecated. \
                 System metrics server is now controlled solely by DYN_SYSTEM_PORT. \
-                Set DYN_SYSTEM_PORT to a positive value to enable the server, or set to -1 to disable (default)."
+                Set DYN_SYSTEM_PORT to 0 (random port) or a positive port to enable the server, or set to -1 to disable (default)."
             );
         }
 
