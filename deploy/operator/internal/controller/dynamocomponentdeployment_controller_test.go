@@ -3782,6 +3782,64 @@ func Test_generateDeployment_Strategy(t *testing.T) {
 	}
 }
 
+func Test_generateDeployment_SelectorLabel(t *testing.T) {
+	s := scheme.Scheme
+	require.NoError(t, v1alpha1.AddToScheme(s))
+	require.NoError(t, corev1.AddToScheme(s))
+	require.NoError(t, appsv1.AddToScheme(s))
+
+	for _, tt := range []struct {
+		name         string
+		dcdName      string
+		wantSelector string
+	}{
+		{name: "short name is unchanged", dcdName: "graph-frontend", wantSelector: "graph-frontend"},
+		{
+			name:         "name over 63 bytes is hashed",
+			dcdName:      "qa-longname-component-regression-check-97273-verylongprefillworkercomponentname-a7297f55",
+			wantSelector: "qa-longname-component-regression-check-97273-v-4bff954d3009296a",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dcd := betaDCD(t, &v1alpha1.DynamoComponentDeployment{
+				Name:      tt.dcdName,
+				Namespace: "default",
+				Spec: v1alpha1.DynamoComponentDeploymentSpec{
+					BackendFramework: string(dynamo.BackendFrameworkVLLM),
+					DynamoComponentDeploymentSharedSpec: v1alpha1.DynamoComponentDeploymentSharedSpec{
+						ServiceName:     "test-service",
+						DynamoNamespace: new("default"),
+						ComponentType:   string(commonconsts.ComponentTypeDecode),
+						Replicas:        new(int32(1)),
+						ExtraPodSpec:    &v1alpha1.ExtraPodSpec{MainContainer: &corev1.Container{Image: "test-image:latest"}},
+					},
+				},
+			})
+			reconciler := &DynamoComponentDeploymentReconciler{
+				Client:        fake.NewClientBuilder().WithScheme(s).WithObjects(dcd).Build(),
+				Recorder:      events.NewFakeRecorder(100),
+				Config:        &configv1alpha1.OperatorConfiguration{},
+				RuntimeConfig: &controller_common.RuntimeConfig{},
+				DockerSecretRetriever: &mockDockerSecretRetriever{
+					GetSecretsFunc: func(namespace, imageName string) ([]string, error) { return nil, nil },
+				},
+			}
+
+			deployment, toDelete, err := reconciler.generateDeployment(context.Background(), generateResourceOption{dynamoComponentDeployment: dcd})
+			require.NoError(t, err)
+			require.False(t, toDelete)
+
+			t.Log("The Deployment keeps the DCD name; the selector and Pod label share the bounded value")
+			assert.Equal(t, tt.dcdName, deployment.Name)
+			assert.Equal(t, map[string]string{commonconsts.KubeLabelDynamoSelector: tt.wantSelector}, deployment.Spec.Selector.MatchLabels)
+			for key, value := range deployment.Spec.Template.Labels {
+				assert.Empty(t, validation.IsValidLabelValue(value), "Pod template label %s=%q", key, value)
+			}
+			assert.Equal(t, tt.wantSelector, deployment.Spec.Template.Labels[commonconsts.KubeLabelDynamoSelector])
+		})
+	}
+}
+
 func TestGenerateWorkerPodTemplateSpecDoesNotRequireGPUResource(t *testing.T) {
 	s := scheme.Scheme
 	require.NoError(t, v1beta1.AddToScheme(s))

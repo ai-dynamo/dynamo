@@ -4039,6 +4039,8 @@ func TestOldWorkerPodsTerminated(t *testing.T) {
 	oldDCDs := []*nvidiacomv1beta1.DynamoComponentDeployment{
 		{Name: "old-worker-a", Labels: map[string]string{consts.KubeLabelDynamoWorkerHash: "old-hash"}},
 		{Name: "old-worker-b"},
+		// Longer than a label value, so its Pods carry a hashed selector value.
+		{Name: "qa-longname-component-regression-check-97273-verylongprefillworkercomponentname-a7297f55"},
 	}
 	newPod := func(name, selector string, phase corev1.PodPhase) corev1.Pod {
 		return corev1.Pod{
@@ -4089,6 +4091,11 @@ func TestOldWorkerPodsTerminated(t *testing.T) {
 				newPod("succeeded", "old-worker-b", corev1.PodSucceeded),
 			},
 			want: true,
+		},
+		{
+			name: "running old pod with a hashed selector value blocks",
+			pods: []corev1.Pod{newPod("running", "qa-longname-component-regression-check-97273-v-4bff954d3009296a", corev1.PodRunning)},
+			want: false,
 		},
 		{
 			name: "non-terminal new generation pod does not block",

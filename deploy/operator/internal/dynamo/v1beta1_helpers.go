@@ -6,17 +6,33 @@
 package dynamo
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"maps"
+	"strings"
 
 	v1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 )
+
+// SelectorLabelValue returns the nvidia.com/selector value for name. Short names stay
+// unchanged so workloads do not roll; longer names keep a prefix plus a SHA-256 suffix.
+func SelectorLabelValue(name string) string {
+	if len(name) <= validation.LabelValueMaxLength {
+		return name
+	}
+	sum := sha256.Sum256([]byte(name))
+	suffix := hex.EncodeToString(sum[:8])
+	prefix := strings.TrimRight(name[:validation.LabelValueMaxLength-len(suffix)-1], "-")
+	return prefix + "-" + suffix
+}
 
 // ComponentPodTemplates returns every authored complete PodTemplate source.
 // A valid component has either the component template or role templates, never
