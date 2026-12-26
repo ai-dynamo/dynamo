@@ -50,7 +50,7 @@ data:
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "description": "The percentage of all frontend requests that are not internal errors.",
+          "description": "The percentage of frontend requests not labeled with a server-side error type (internal, unavailable or response_timeout). Other error types, such as validation, not_found, cancelled and overload, do not count as failures.",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -107,7 +107,7 @@ data:
                 "uid": "${datasource}"
               },
               "editorMode": "code",
-              "expr": "(sum(increase(dynamo_frontend_requests_total{model=\"$model\"}[$__range])) - (sum(increase(dynamo_frontend_requests_total{model=\"$model\", error_type=\"internal\"}[$__range])) or vector(0))) / sum(increase(dynamo_frontend_requests_total{model=\"$model\"}[$__range])) * 100",
+              "expr": "(sum(increase(dynamo_frontend_requests_total{model=\"$model\"}[$__range])) - (sum(increase(dynamo_frontend_requests_total{model=\"$model\", status=\"error\", error_type=~\"internal|unavailable|response_timeout\"}[$__range])) or vector(0))) / sum(increase(dynamo_frontend_requests_total{model=\"$model\"}[$__range])) * 100",
               "legendFormat": "__auto",
               "range": true,
               "refId": "A"
@@ -948,66 +948,10 @@ data:
                 "uid": "${datasource}"
               },
               "editorMode": "code",
-              "expr": "sum(rate(dynamo_frontend_requests_total{model=\"$model\", status=\"error\", error_type=\"cancelled\"}[$__rate_interval]))",
-              "legendFormat": "cancelled",
+              "expr": "sum by (error_type) (rate(dynamo_frontend_requests_total{model=\"$model\", status=\"error\"}[$__rate_interval]))",
+              "legendFormat": "{{error_type}}",
               "range": true,
               "refId": "B"
-            },
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${datasource}"
-              },
-              "editorMode": "code",
-              "expr": "sum(rate(dynamo_frontend_requests_total{model=\"$model\", status=\"error\", error_type=\"validation\"}[$__rate_interval]))",
-              "legendFormat": "validation",
-              "range": true,
-              "refId": "C"
-            },
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${datasource}"
-              },
-              "editorMode": "code",
-              "expr": "sum(rate(dynamo_frontend_requests_total{model=\"$model\", status=\"error\", error_type=\"not_found\"}[$__rate_interval]))",
-              "legendFormat": "not_found",
-              "range": true,
-              "refId": "D"
-            },
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${datasource}"
-              },
-              "editorMode": "code",
-              "expr": "sum(rate(dynamo_frontend_requests_total{model=\"$model\", status=\"error\", error_type=\"not_implemented\"}[$__rate_interval]))",
-              "legendFormat": "not_implemented",
-              "range": true,
-              "refId": "E"
-            },
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${datasource}"
-              },
-              "editorMode": "code",
-              "expr": "sum(rate(dynamo_frontend_requests_total{model=\"$model\", status=\"error\", error_type=\"overload\"}[$__rate_interval]))",
-              "hide": false,
-              "legendFormat": "overload",
-              "range": true,
-              "refId": "F"
-            },
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${datasource}"
-              },
-              "editorMode": "code",
-              "expr": "sum(rate(dynamo_frontend_requests_total{model=\"$model\", status=\"error\", error_type=\"internal\"}[$__rate_interval]))",
-              "legendFormat": "internal",
-              "range": true,
-              "refId": "G"
             }
           ],
           "title": "Request Outcome Breakdown",
