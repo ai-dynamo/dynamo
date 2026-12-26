@@ -3441,13 +3441,16 @@ pub fn rattle_primary_selected() -> bool {
         Some(value) if value.eq_ignore_ascii_case("default") => false,
         Some(value) if !value.is_empty() && !value.eq_ignore_ascii_case("rattle") => {
             tracing::warn!(
-                "{DYN_ROUTER_KV_INDEXER_BACKEND}={value} is neither `rattle` nor `default`; using the build's default"
+                env = DYN_ROUTER_KV_INDEXER_BACKEND,
+                value,
+                "KV indexer backend is neither `rattle` nor `default`; using the build's default"
             );
             crate::rattle::LINKED
         }
         Some(value) if value.eq_ignore_ascii_case("rattle") && !crate::rattle::LINKED => {
             tracing::warn!(
-                "{DYN_ROUTER_KV_INDEXER_BACKEND}=rattle needs a build with the `rattle` feature; using the default indexer"
+                env = DYN_ROUTER_KV_INDEXER_BACKEND,
+                "KV indexer backend `rattle` needs a build with the `rattle` feature; using the default indexer"
             );
             false
         }

@@ -167,3 +167,27 @@ fn an_anchor_never_grows_as_a_leaf() {
     depths.sort_unstable();
     assert!(depths == vec![(1, 2), (2, 1)]);
 }
+
+#[test]
+fn a_forward_removal_of_a_run_succeeds() {
+    let mut tree = Tree::new();
+    assert!(tree.store(rank(1), None, &blocks(&[1, 2, 3])).is_ok());
+    assert!(tree.remove(rank(1), &[101, 102]).is_ok());
+    assert!(score(&tree, &[1, 2, 3], 1).is_none());
+}
+
+#[test]
+fn a_reverse_removal_of_a_run_succeeds() {
+    let mut tree = Tree::new();
+    assert!(tree.store(rank(1), None, &blocks(&[1, 2, 3])).is_ok());
+    assert!(tree.remove(rank(1), &[102, 101]).is_ok());
+    assert!(score(&tree, &[1, 2, 3], 1).is_none());
+}
+
+#[test]
+fn a_removal_still_reports_an_absent_block() {
+    let mut tree = Tree::new();
+    assert!(tree.store(rank(1), None, &blocks(&[1, 2, 3])).is_ok());
+    assert!(tree.remove(rank(1), &[103, 999]).is_err());
+    assert!(score(&tree, &[1, 2, 3], 1) == Some(2));
+}

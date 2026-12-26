@@ -1220,6 +1220,9 @@ mod tests {
         WorkerRegistry::new(1)
     }
 
+    // A Rattle primary has no mutation queue to saturate.
+
+    #[cfg(not(feature = "rattle"))]
     #[rstest::rstest]
     #[case("worker")]
     #[case("all_groups")]
@@ -1244,13 +1247,8 @@ mod tests {
             .await
             .unwrap();
         let indexer = registry.index().indexer(&key).unwrap();
-        // A Rattle primary's lanes are unbounded: it has no mutation queue to fill.
-        if matches!(indexer, Indexer::Rattle { .. }) {
-            registry.root_cancel_token.cancel();
-            return;
-        }
         let Indexer::Single { primary, .. } = indexer else {
-            unreachable!();
+            panic!("needs the Rust primary: set DYN_ROUTER_KV_INDEXER_BACKEND=default");
         };
         // Reserve the entire queue so removal must yield without blocking the executor.
         let permits = primary.saturate_mutation_queue_for_test().await;
@@ -2088,6 +2086,9 @@ mod tests {
         registry.root_cancel_token.cancel();
     }
 
+    // A Rattle primary has no mutation queue to saturate.
+
+    #[cfg(not(feature = "rattle"))]
     /// A re-registration of the worker waits until its removal call returns, so the removal
     /// cannot delete what the new listener indexes. Other workers register meanwhile.
     #[tokio::test]
@@ -2096,13 +2097,8 @@ mod tests {
         let key = RoutingPartitionId::new("test-model", "default");
         register_for_test(&registry, 1, 0, "tcp://127.0.0.1:15557", None).await;
         let indexer = registry.index().indexer(&key).unwrap();
-        // A Rattle primary's lanes are unbounded: it has no mutation queue to fill.
-        if matches!(indexer, Indexer::Rattle { .. }) {
-            registry.root_cancel_token.cancel();
-            return;
-        }
         let Indexer::Single { primary, .. } = indexer else {
-            unreachable!();
+            panic!("needs the Rust primary: set DYN_ROUTER_KV_INDEXER_BACKEND=default");
         };
         let permits = primary.saturate_mutation_queue_for_test().await;
 
@@ -2134,6 +2130,9 @@ mod tests {
         registry.root_cancel_token.cancel();
     }
 
+    // A Rattle primary has no mutation queue to saturate.
+
+    #[cfg(not(feature = "rattle"))]
     /// Removing the whole worker waits for a rank removal in flight, which no longer has
     /// that rank in the worker's entry to join.
     #[tokio::test]
@@ -2143,13 +2142,8 @@ mod tests {
         register_for_test(&registry, 1, 0, "tcp://127.0.0.1:15557", None).await;
         register_for_test(&registry, 1, 1, "tcp://127.0.0.1:15558", None).await;
         let indexer = registry.index().indexer(&key).unwrap();
-        // A Rattle primary's lanes are unbounded: it has no mutation queue to fill.
-        if matches!(indexer, Indexer::Rattle { .. }) {
-            registry.root_cancel_token.cancel();
-            return;
-        }
         let Indexer::Single { primary, .. } = indexer else {
-            unreachable!();
+            panic!("needs the Rust primary: set DYN_ROUTER_KV_INDEXER_BACKEND=default");
         };
         let permits = primary.saturate_mutation_queue_for_test().await;
 

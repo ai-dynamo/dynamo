@@ -1349,7 +1349,7 @@ impl RattleIndexer {
         let kind = crate::EventKind::of(&event.event.data);
         let result = tree.apply_logged(&event, behind);
         if let Err(error) = &result {
-            tracing::warn!("Failed to apply event: {error:?}");
+            tracing::warn!(?error, "Failed to apply event");
         }
         let applied = result.is_ok();
         if let Some(counters) = counters {
@@ -1612,12 +1612,16 @@ impl RattleIndexer {
                 }
                 WorkerTask::TrackResidentBlocks(counts) => {
                     // Every lane gets the same handle; the first one starts the shared tracker
-                    // with every rank the trees hold.
+                    // with every rank the trees hold. Another lane may have applied events
+                    // untracked until this task reached it, so each later lane recounts.
                     let mut resident_blocks = self.resident_blocks.lock();
-                    if resident_blocks.is_none() {
-                        *resident_blocks =
-                            Some(ResidentBlockTracker::new(counts, self.rank_blocks()));
-                        self.tracking.store(true, Ordering::Release);
+                    match resident_blocks.as_mut() {
+                        Some(tracker) => tracker.resync(&self.rank_blocks()),
+                        None => {
+                            *resident_blocks =
+                                Some(ResidentBlockTracker::new(counts, self.rank_blocks()));
+                            self.tracking.store(true, Ordering::Release);
+                        }
                     }
                 }
                 WorkerTask::Terminate => {

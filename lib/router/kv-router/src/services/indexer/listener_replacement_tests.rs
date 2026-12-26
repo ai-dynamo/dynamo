@@ -317,6 +317,9 @@ async fn scoped_registration_retires_orphaned_native_ranks(#[values(1, 2)] threa
     .expect("a scoped registration retires native peer rows before switching IDs");
 }
 
+// A Rattle primary has no mutation queue to saturate.
+
+#[cfg(not(feature = "rattle"))]
 #[tokio::test]
 async fn cancelling_registration_preserves_the_checkpoint_for_retry() {
     let (_publisher, endpoint, cancel) = setup();
@@ -328,13 +331,8 @@ async fn cancelling_registration_preserves_the_checkpoint_for_retry() {
     let state = recover(donor, 1, &cancel).await;
     let key = RoutingPartitionId::new("model", "default");
     let index = state.registry.index().indexer(&key).unwrap();
-    // A Rattle primary's lanes are unbounded: it has no mutation queue to fill.
-    if matches!(index, Indexer::Rattle { .. }) {
-        cancel.cancel();
-        return;
-    }
     let Indexer::Single { primary, .. } = &index else {
-        unreachable!()
+        panic!("needs the Rust primary: set DYN_ROUTER_KV_INDEXER_BACKEND=default")
     };
     let permits = primary.saturate_mutation_queue_for_test().await;
     {

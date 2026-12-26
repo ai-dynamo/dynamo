@@ -234,6 +234,10 @@ def validate_args(args):
         raise ValueError(
             f"--enable-rattle requires --platform linux/amd64, got '{args.platform}'"
         )
+    if args.enable_rattle and args.target in ("dev", "local-dev"):
+        raise ValueError(
+            f"--enable-rattle builds the Rattle wheel, which target '{args.target}' doesn't use"
+        )
 
     if args.framework in valid_inputs:
         cuda_version_valid = (

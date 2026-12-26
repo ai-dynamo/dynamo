@@ -223,6 +223,9 @@ async fn snapshot_finishes_before_source_removal(#[case] removal: &str) {
     .expect("snapshot and source removal complete");
 }
 
+// A Rattle primary has no mutation queue to saturate.
+
+#[cfg(not(feature = "rattle"))]
 /// `detach` drops the removal caller while cleanup still waits for queue capacity.
 #[rstest::rstest]
 #[case::worker_same_rank("worker", 0, false)]
@@ -247,13 +250,8 @@ async fn replacement_waits_for_queued_removal(
             .await
             .unwrap();
         assert_eq!(score(&previous.indexer, 1, 0, &[1; 4]).await, Some(1));
-        // A Rattle primary's lanes are unbounded: it has no mutation queue to fill.
-        if matches!(previous.indexer, Indexer::Rattle { .. }) {
-            cancel.cancel();
-            return;
-        }
         let Indexer::Single { primary, .. } = &previous.indexer else {
-            unreachable!();
+            panic!("needs the Rust primary: set DYN_ROUTER_KV_INDEXER_BACKEND=default");
         };
         let permits = primary.saturate_mutation_queue_for_test().await;
         let mut deregister = Some(Box::pin(async {
@@ -314,6 +312,9 @@ async fn replacement_waits_for_queued_removal(
     .expect("replacement starts after cleanup without blocking unrelated registration");
 }
 
+// A Rattle primary has no mutation queue to saturate.
+
+#[cfg(not(feature = "rattle"))]
 #[rstest::rstest]
 #[case::active(false)]
 #[case::cancelled(true)]
@@ -330,13 +331,8 @@ async fn peer_recovery_rejects_inflight_source_removal(#[case] cancel_removal: b
             .unwrap();
         let dump = registry.dump_with_normalization().await.unwrap();
         registry.signal_ready();
-        // A Rattle primary's lanes are unbounded: it has no mutation queue to fill.
-        if matches!(previous.indexer, Indexer::Rattle { .. }) {
-            cancel.cancel();
-            return;
-        }
         let Indexer::Single { primary, .. } = &previous.indexer else {
-            unreachable!();
+            panic!("needs the Rust primary: set DYN_ROUTER_KV_INDEXER_BACKEND=default");
         };
         let permits = primary.saturate_mutation_queue_for_test().await;
         let mut removal = Some(Box::pin(registry.deregister(1, "model", "default")));

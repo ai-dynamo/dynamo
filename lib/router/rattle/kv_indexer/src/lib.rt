@@ -1384,6 +1384,7 @@ impl Tree {
         let mut pending: Option<Spot> = None;
         for external in blocks {
             let mut joined = false;
+            let mut released_here = false;
             if let Some(last) = pending {
                 if last.pos > 0 {
                     let before = last.pos.saturating_sub(1);
@@ -1395,6 +1396,12 @@ impl Tree {
                     }
                 }
                 if !joined {
+                    // Releasing `last` also drops the blocks after it, which this batch may
+                    // name next: those are removed, not missing.
+                    released_here = match self.locate(r, *external) {
+                        Some(spot) => self.holds(r, spot),
+                        None => false,
+                    };
                     self.release_logged(r, last);
                     pending = None;
                     hint = Some(last);
@@ -1415,7 +1422,7 @@ impl Tree {
                 match found {
                     Some(spot) => pending = Some(spot),
                     None => {
-                        if result.is_ok() {
+                        if result.is_ok() && !released_here {
                             result = Err(EventError::BlockNotFound);
                         }
                     }

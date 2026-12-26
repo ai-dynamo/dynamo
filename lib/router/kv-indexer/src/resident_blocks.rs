@@ -194,6 +194,20 @@ impl ResidentBlockTracker {
         }
     }
 
+    /// Sets every count from `ranks`, the thread's full holdings; a counted rank missing from
+    /// them reads 0.
+    pub(crate) fn resync(&mut self, ranks: &[(WorkerWithDpRank, usize)]) {
+        let held: FxHashMap<_, _> = ranks.iter().copied().collect();
+        for (worker, counter) in &self.owned {
+            if !held.contains_key(worker) {
+                counter.store(0, Ordering::Relaxed);
+            }
+        }
+        for &(worker, blocks) in ranks {
+            self.update(worker, Some(blocks));
+        }
+    }
+
     /// Stops counting the ranks `removed` selects, once the indexer has removed them.
     pub(crate) fn remove(&mut self, removed: impl Fn(WorkerWithDpRank) -> bool) {
         let mut gone = Vec::new();
