@@ -242,6 +242,7 @@ fn generate_response_matches_vllm_null_metadata_shape() {
             token_ids: None,
             logprobs: None,
             finish_reason: None,
+            stop_reason: None,
             routed_experts: None,
             sampling_mask: None,
         }],
@@ -261,6 +262,7 @@ fn generate_response_matches_vllm_null_metadata_shape() {
     assert_eq!(value["choices"][0]["logprobs"], Value::Null);
     assert_eq!(value["choices"][0]["sampling_mask"], Value::Null);
     assert_eq!(value["choices"][0]["finish_reason"], Value::Null);
+    assert_eq!(value["choices"][0].get("stop_reason"), Some(&Value::Null));
     assert_eq!(value["choices"][0]["routed_experts"], Value::Null);
 
     let round: GenerateResponse = serde_json::from_value(value).expect("round-trip deserialize");
@@ -1103,4 +1105,38 @@ fn generate_response_reports_the_backend_usage() {
     .expect("aggregate engine deltas");
 
     assert_eq!(response.usage, Some(usage));
+}
+
+#[test]
+fn generate_response_reports_the_backend_stop_reason() {
+    let chunks = [
+        LLMEngineOutput {
+            token_ids: vec![100, 7],
+            index: Some(0),
+            finish_reason: Some(dynamo_frontend_protocols::worker::FinishReason::Stop),
+            stop_reason: Some(dynamo_protocols::types::StopReason::Int(7)),
+            ..Default::default()
+        },
+        LLMEngineOutput {
+            token_ids: vec![200],
+            index: Some(1),
+            finish_reason: Some(dynamo_frontend_protocols::worker::FinishReason::Stop),
+            stop_reason: Some(dynamo_protocols::types::StopReason::String(
+                "</s>".to_string(),
+            )),
+            ..Default::default()
+        },
+    ];
+
+    let response = aggregate(
+        chunks,
+        "req-stop".to_string(),
+        GenerateResponseOptions::default(),
+    )
+    .expect("aggregate engine deltas");
+
+    // vLLM's `stop_reason` is `int | str | None`: a bare token ID or stop string.
+    let wire = serde_json::to_value(&response).expect("serialize");
+    assert_eq!(wire["choices"][0]["stop_reason"], json!(7));
+    assert_eq!(wire["choices"][1]["stop_reason"], json!("</s>"));
 }

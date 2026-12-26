@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::{convert::ResponseState, proto, test_fixtures::sequence_response};
+use dynamo_backend_common::DisaggregationMode;
 
 fn routing_metadata(
     kv_cache_block_size: u32,
@@ -70,6 +72,47 @@ fn causal_scoring_request_survives_the_native_format_boundary() {
     );
     assert_eq!(envelope["sampling_params"]["max_tokens"], 1);
     assert_eq!(envelope["cache_salt"], "request-cache-scope");
+}
+
+#[test]
+fn generate_response_preserves_sidecar_stop_token_id() {
+    let body = serde_json::to_vec(&json!({
+        "token_ids": [1],
+        "sampling_params": {"stop_token_ids": [7]}
+    }))
+    .unwrap();
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    let opened = VllmFormat
+        .open(ClientRequest {
+            body: &body,
+            headers: &headers,
+            default_request_id: "stop-request",
+        })
+        .unwrap();
+    opened.validation.unwrap();
+    let mut bound = (opened.bind)(&routing_metadata(16, false, None)).unwrap();
+
+    let mut response = sequence_response(true, false, None);
+    response
+        .outputs
+        .as_mut()
+        .unwrap()
+        .finish_info
+        .as_mut()
+        .unwrap()
+        .stop_reason = Some(proto::finish_info::StopReason::StopTokenId(7));
+    let output = ResponseState::new(&bound.request, DisaggregationMode::Aggregated)
+        .convert(response)
+        .unwrap()
+        .unwrap();
+
+    bound.exchange.chunk(output, false, &mut |_| {}).unwrap();
+    let wire = bound.exchange.finish().unwrap().unwrap();
+    assert_eq!(wire["choices"][0]["stop_reason"], 7);
 }
 
 #[test]
@@ -635,7 +678,7 @@ fn generate_projects_training_text_controls() {
     assert_eq!(preprocessed.stop_conditions.max_tokens, Some(8));
     assert_eq!(preprocessed.stop_conditions.min_tokens, Some(2));
     assert_eq!(
-        preprocessed.stop_conditions.stop_token_ids_hidden,
+        preprocessed.stop_conditions.stop_token_ids,
         Some(vec![7, 8])
     );
     assert_eq!(preprocessed.stop_conditions.ignore_eos, Some(true));

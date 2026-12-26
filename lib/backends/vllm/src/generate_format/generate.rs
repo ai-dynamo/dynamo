@@ -14,7 +14,7 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 use base64::Engine as _;
-use dynamo_protocols::types::{ChatCompletionTokenLogprob, CompletionUsage};
+use dynamo_protocols::types::{ChatCompletionTokenLogprob, CompletionUsage, StopReason};
 use dynamo_runtime::error::{BackendError, DynamoError, ErrorType as DynamoErrorType};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
@@ -329,7 +329,7 @@ impl SamplingParams {
         StopConditions {
             max_tokens: self.max_tokens,
             min_tokens: self.min_tokens,
-            stop_token_ids_hidden: self.stop_token_ids.clone(),
+            stop_token_ids: self.stop_token_ids.clone(),
             ignore_eos: Some(self.ignore_eos),
             ..Default::default()
         }
@@ -420,6 +420,10 @@ pub struct GenerateResponseChoice {
 
     pub finish_reason: Option<String>,
 
+    /// The stop token ID or stop string that ended the choice, as vLLM's own
+    /// `/inference/v1/generate` reports it.
+    pub stop_reason: Option<StopReason>,
+
     pub routed_experts: Option<GenerateRoutedExperts>,
 
     pub sampling_mask: Option<Vec<Vec<u32>>>,
@@ -468,6 +472,7 @@ struct GenerateChoiceAcc {
     token_ids: Vec<dynamo_frontend_protocols::TokenIdType>,
     logprobs: Vec<ChatCompletionTokenLogprob>,
     finish_reason: Option<String>,
+    stop_reason: Option<StopReason>,
     routed_experts: Option<GenerateRoutedExperts>,
     sampling_mask: Option<Vec<Vec<u32>>>,
 }
@@ -512,6 +517,7 @@ impl GenerateChoiceAcc {
             token_ids,
             logprobs,
             finish_reason,
+            stop_reason,
             routed_experts,
             sampling_mask,
         } = self;
@@ -545,6 +551,7 @@ impl GenerateChoiceAcc {
             token_ids: Some(token_ids),
             logprobs,
             finish_reason,
+            stop_reason,
             routed_experts,
             sampling_mask,
         })
@@ -694,9 +701,13 @@ impl GenerateAggregator {
             token_ids: Vec::new(),
             logprobs: Vec::new(),
             finish_reason: None,
+            stop_reason: None,
             routed_experts: None,
             sampling_mask: None,
         });
+        if let Some(stop_reason) = output.stop_reason.take() {
+            choice.stop_reason = Some(stop_reason);
+        }
         if let Some(routed_experts) = engine_data.remove("routed_experts") {
             let routed_experts: GenerateRoutedExperts = serde_json::from_value(routed_experts)
                 .map_err(|error| {
