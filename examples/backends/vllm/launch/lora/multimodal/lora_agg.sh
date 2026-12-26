@@ -16,7 +16,6 @@
 set -euo pipefail
 SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
 source "$SCRIPT_DIR/../../../../../common/launch_utils.sh"
-trap dynamo_exit_trap EXIT
 
 # ── Configuration ────────────────────────────────────────────────────────
 
@@ -74,6 +73,10 @@ USAGE
             ;;
     esac
 done
+
+python -m dynamo.vllm._compat --model "$MODEL_NAME" "${EXTRA_ARGS[@]}"
+
+trap dynamo_exit_trap EXIT
 
 # ── Banner ───────────────────────────────────────────────────────────────
 
