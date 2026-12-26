@@ -626,8 +626,6 @@ def _build_reasoning_parser_metadata(
         )
     if chat_template_kwargs.get("enable_thinking") is False:
         return _ReasoningParserMetadata(True, True, parser_kwargs)
-    if getattr(request_for_sampling, "_grammar_from_tool_parser", False):
-        return _ReasoningParserMetadata(True, True, parser_kwargs)
 
     # Same construction as the other two sites. is_reasoning_end() does not read
     # model_config, but constructing this one differently is exactly the drift that
@@ -647,8 +645,11 @@ def _build_reasoning_parser_metadata(
     # the response parser must remain active until the generated tags are parsed.
     engine_reasoning_ended = (
         True
-        if not getattr(request_for_sampling, "include_reasoning", True)
-        and not (bare_json and backend_defers_grammar)
+        if getattr(request_for_sampling, "_grammar_from_parser", False)
+        or (
+            not getattr(request_for_sampling, "include_reasoning", True)
+            and not (bare_json and backend_defers_grammar)
+        )
         else response_reasoning_ended
     )
     return _ReasoningParserMetadata(
