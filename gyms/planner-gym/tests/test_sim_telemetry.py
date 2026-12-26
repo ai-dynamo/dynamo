@@ -17,6 +17,8 @@ from typing import Any
 
 import pytest
 
+pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
+
 
 def _canonical_engine_args(config):
     return {
@@ -47,12 +49,7 @@ def sims_module(monkeypatch: pytest.MonkeyPatch) -> Iterator[types.ModuleType]:
     replay_planner.performance_config = lambda args: args["engine"]["timing_model"].get(
         "config"
     )
-    replay_planner._generate_ais_decode_fpms = lambda *args, **kwargs: []
-    replay_planner._generate_ais_prefill_fpms = lambda *args, **kwargs: []
-    replay_planner._ais_performance_model_configs = lambda metadata, mode: {}
-    replay_planner._ais_session_kwargs = lambda config, args: None
-    replay_planner._ais_fpm_digest = lambda prefill, decode: ""
-    replay_planner.create_session = lambda **kwargs: object()
+    replay_planner.bootstrap_ais_regressions = lambda *args, **kwargs: None
     replay_report = types.ModuleType("dynamo.replay.report")
     planner = _package("dynamo.planner")
     planner_config_package = _package("dynamo.planner.config")
@@ -914,39 +911,70 @@ def test_ais_bootstrap_skips_rival_before_generating_fpms(
         install_regressions_from_fpms=lambda **kwargs: None,
     )
     adapter = types.SimpleNamespace(
+        set_bootstrap_metadata=lambda value: pytest.fail(
+            "rival must not record Planner bootstrap metadata"
+        ),
         install_benchmark_fpms=lambda **kwargs: pytest.fail(
             "rival must not receive Planner regression data"
-        )
-    )
-    config = types.SimpleNamespace(optimization_target="sla", mode="agg")
-    engine_args = types.SimpleNamespace(
-        ais_perf_config={
-            "backend": "backend",
-            "system": "system",
-            "model_path": "model",
-        }
+        ),
     )
     monkeypatch.setattr(
-        sims_module,
-        "_generate_ais_prefill_fpms",
-        lambda *args, **kwargs: pytest.fail("must be skipped"),
-    )
-    monkeypatch.setattr(
-        sims_module,
-        "_generate_ais_decode_fpms",
+        sims_module._replay_planner,
+        "bootstrap_ais_regressions",
         lambda *args, **kwargs: pytest.fail("must be skipped"),
     )
 
     sims_module._bootstrap_ais_regressions(
         adapter,
         engine,
-        config,
-        extra_engine_args=engine_args,
+        types.SimpleNamespace(optimization_target="sla", mode="agg"),
+        extra_engine_args=_canonical_engine_args({"backend": "vllm"}),
         prefill_engine_args=None,
         decode_engine_args=None,
         performance_model_metadata=None,
         benchmark_granularity=8,
     )
+
+
+def test_planner_bootstrap_delegates_to_shared_dynamo_bootstrap(
+    sims_module: types.ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    monkeypatch.setattr(
+        sims_module._replay_planner,
+        "bootstrap_ais_regressions",
+        lambda *args, **kwargs: calls.append((args, kwargs)),
+    )
+    adapter = object()
+    config = types.SimpleNamespace(optimization_target="sla", mode="disagg")
+    prefill_args = _canonical_engine_args({"worker_type": "prefill"})
+    decode_args = _canonical_engine_args({"worker_type": "decode"})
+    metadata = {"prefill": {"provider": "ais", "config": {}}}
+
+    sims_module._bootstrap_ais_regressions(
+        adapter,
+        types.SimpleNamespace(install_regressions_from_fpms=lambda **kwargs: None),
+        config,
+        extra_engine_args=None,
+        prefill_engine_args=prefill_args,
+        decode_engine_args=decode_args,
+        performance_model_metadata=metadata,
+        benchmark_granularity=4,
+    )
+
+    assert calls == [
+        (
+            (adapter, config),
+            {
+                "extra_engine_args": None,
+                "prefill_engine_args": prefill_args,
+                "decode_engine_args": decode_args,
+                "performance_model_metadata": metadata,
+                "benchmark_granularity": 4,
+            },
+        )
+    ]
 
 
 def test_planner_warmup_uses_current_dynamo_observation_contract(
@@ -1072,106 +1100,6 @@ def test_resolved_metadata_preserves_explicit_or_cross_backend_versions(
     assert resolved == metadata
 
 
-@pytest.mark.parametrize(
-    ("decode_identity", "expected_sessions"),
-    [("shared", 1), ("decode", 2)],
-)
-def test_planner_bootstrap_uses_metadata_and_canonical_session_sharing(
-    sims_module: types.ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-    decode_identity: str,
-    expected_sessions: int,
-) -> None:
-    metadata = {
-        "prefill": {"provider": "ais", "config": {"identity": "shared"}},
-        "decode": {
-            "provider": "ais",
-            "config": {"identity": decode_identity},
-        },
-    }
-    metadata_calls: list[tuple[dict[str, Any], str]] = []
-    session_calls: list[dict[str, Any]] = []
-    installed: list[dict[str, Any]] = []
-    bootstrap_metadata: list[dict[str, Any]] = []
-
-    class FakeAdapter:
-        def set_bootstrap_metadata(self, value: dict[str, Any]) -> None:
-            bootstrap_metadata.append(value)
-
-        def install_benchmark_fpms(self, **kwargs: Any) -> None:
-            installed.append(kwargs)
-
-    monkeypatch.setattr(
-        sims_module._replay_planner,
-        "_ais_performance_model_configs",
-        lambda received, mode: (
-            metadata_calls.append((received, mode))
-            or {
-                "prefill": {"identity": "shared"},
-                "decode": {"identity": decode_identity},
-            }
-        ),
-    )
-    monkeypatch.setattr(
-        sims_module._replay_planner,
-        "_ais_session_kwargs",
-        lambda config, args: {"identity": config["identity"]},
-    )
-    monkeypatch.setattr(
-        sims_module._replay_planner,
-        "create_session",
-        lambda **kwargs: session_calls.append(kwargs) or object(),
-    )
-    monkeypatch.setattr(
-        sims_module,
-        "_generate_ais_prefill_fpms",
-        lambda session, args, granularity: ["prefill-fpm"],
-    )
-    monkeypatch.setattr(
-        sims_module,
-        "_generate_ais_decode_fpms",
-        lambda session, args, granularity: ["decode-fpm"],
-    )
-    monkeypatch.setattr(
-        sims_module._replay_planner,
-        "_ais_fpm_digest",
-        lambda prefill, decode: "fpm-digest",
-    )
-
-    engine = types.SimpleNamespace(install_regressions_from_fpms=lambda **kwargs: None)
-    prefill_args = object()
-    decode_args = object()
-    sims_module._bootstrap_ais_regressions(
-        FakeAdapter(),
-        engine,
-        types.SimpleNamespace(mode="disagg", optimization_target="sla"),
-        extra_engine_args=None,
-        prefill_engine_args=prefill_args,
-        decode_engine_args=decode_args,
-        performance_model_metadata=metadata,
-        benchmark_granularity=4,
-    )
-
-    assert metadata_calls == [(metadata, "disagg")]
-    assert len(session_calls) == expected_sessions
-    assert installed == [
-        {
-            "prefill_fpms": ["prefill-fpm"],
-            "decode_fpms": ["decode-fpm"],
-        }
-    ]
-    assert bootstrap_metadata == [
-        {"status": "not_required"},
-        {
-            "status": "installed",
-            "benchmark_granularity": 4,
-            "prefill_fpm_count": 1,
-            "decode_fpm_count": 1,
-            "fpm_sha256": "fpm-digest",
-        },
-    ]
-
-
 @pytest.mark.parametrize("role", ["prefill", "decode", "aggregated"])
 def test_canonical_performance_config_is_bound_to_deployed_role(sims_module, role):
     raw = {
@@ -1290,32 +1218,6 @@ def test_canonical_launch_rejects_conflicting_role(sims_module, engine):
             expected="prefill",
             argument_name="prefill_engine_args",
         )
-
-
-def test_planner_bootstrap_without_metadata_reads_canonical_engine_dicts(
-    sims_module, monkeypatch
-):
-    calls = []
-    metadata = []
-    prefill = _canonical_engine_args({"backend": "vllm", "worker_type": "prefill"})
-    decode = _canonical_engine_args({"backend": "vllm", "worker_type": "decode"})
-    monkeypatch.setattr(
-        sims_module._replay_planner,
-        "_ais_session_kwargs",
-        lambda config, args: calls.append((config, args)),
-    )
-    sims_module._bootstrap_ais_regressions(
-        types.SimpleNamespace(set_bootstrap_metadata=metadata.append),
-        types.SimpleNamespace(install_regressions_from_fpms=lambda **kwargs: None),
-        types.SimpleNamespace(mode="disagg", optimization_target="sla"),
-        extra_engine_args=None,
-        prefill_engine_args=prefill,
-        decode_engine_args=decode,
-        performance_model_metadata=None,
-        benchmark_granularity=4,
-    )
-    assert calls == [(None, prefill), (None, decode)]
-    assert metadata[-1]["status"] == "not_configured_load_only"
 
 
 def test_telemetry_consumer_is_opt_in_and_pins_its_cadence(sims_module, monkeypatch):
