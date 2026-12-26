@@ -128,7 +128,7 @@ SGLANG_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
             "agg_router": TopologyConfig(
                 marks=[pytest.mark.post_merge],
                 timeout_s=500,
-                profiled_vram_gib=19.0,
+                profiled_vram_gib=20.5,
                 requested_sglang_kv_tokens=8192,
                 env={"SINGLE_GPU": "true"},
                 tests=[
