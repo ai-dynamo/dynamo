@@ -103,10 +103,12 @@ pub(crate) enum ThunderAgentError {
     RequestLimitExceeded { limit: usize },
 }
 
+type CachedCapacitySnapshot = Option<(Instant, Arc<WorkerCapacitySnapshot>)>;
+
 pub(crate) struct WorkerCapacityCache {
     provider: Arc<dyn WorkerCapacityProvider>,
     // The host keeps only a weak reference through its capacity-change callback.
-    cached: Arc<Mutex<Option<(Instant, Arc<WorkerCapacitySnapshot>)>>>,
+    cached: Arc<Mutex<CachedCapacitySnapshot>>,
 }
 
 impl WorkerCapacityCache {
