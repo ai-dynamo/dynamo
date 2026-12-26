@@ -27,7 +27,7 @@ python -m dynamo.frontend --http-port="$HTTP_PORT" &
 # 2. Speculative Main Worker
 # ---------------------------
 # This runs the main model with EAGLE as the draft model for speculative decoding
-DYN_SYSTEM_ENABLED=true DYN_SYSTEM_PORT=${DYN_SYSTEM_PORT:-8081} \
+DYN_SYSTEM_PORT=${DYN_SYSTEM_PORT:-8081} \
 python -m dynamo.vllm \
     --model "$MODEL" \
     --enforce-eager \
