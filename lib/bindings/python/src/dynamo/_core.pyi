@@ -2289,7 +2289,9 @@ class KvRouterConfig:
             prefill_load_scale, decode_active_request_weight,
             host_cache_hit_weight, disk_cache_hit_weight,
             shared_cache_multiplier and router_temperature. Plain decode workers
-            (decode without conditional disaggregation) report zero cache credits.
+            (decode without conditional disaggregation) report zero cache credits,
+            and a decode_active_request_weight of 200 when the configuration
+            leaves it at 0, which counts as unset.
 
         Raises:
             ValueError: worker_type is not one of the accepted values, or the

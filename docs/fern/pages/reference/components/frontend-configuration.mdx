@@ -485,6 +485,8 @@ Configure scoring through [default policy parameters](../../developer-guide/know
   a candidate worker; `32` makes four requests cost as much as 128 decode blocks. Tune this value only
   when decode step latency depends materially on active batch size, such as near a compute-bound
   roofline in some MLA or MTP setups; it can hurt when decode is memory-bound. Start small.
+  On plain disaggregated decode, `0` counts as unset and the weight is `200`; see
+  [Default policy parameters](#default-policy-parameters).
 
   Environment variable: `DYN_ROUTER_DECODE_ACTIVE_REQUEST_WEIGHT`
 </ParamField>
@@ -676,7 +678,7 @@ When a new block would exceed the limit, Duru keeps only the longest prefix of t
 | `overlap_score_credit` | `1.0` | `--router-kv-overlap-score-credit` |
 | `overlap_score_credit_decay` | `0.0` | `--router-kv-overlap-score-credit-decay` |
 | `prefill_load_scale` | `1.0` | `--router-prefill-load-scale` |
-| `decode_active_request_weight` | `0.0` | `--router-decode-active-request-weight` |
+| `decode_active_request_weight` | `200` on plain disaggregated decode, else `0.0` | `--router-decode-active-request-weight` |
 | `shared_cache_multiplier` | `0.5` with shared cache, else `0` | `--shared-cache-multiplier` |
 | `router_temperature` | `0.0` | `--router-temperature` |
 | `host_cache_hit_weight` | `0.75` | Changes only this policy's scoring |
@@ -685,6 +687,7 @@ When a new block would exceed the limit, Duru keeps only the longest prefix of t
 - An omitted parameter inherits the router configuration. When the resolved `overlap_score_credit` is zero, omitted host, disk and shared-cache weights resolve to zero.
 - Any nonzero cache-scoring weight needs cache inputs. An explicit nonzero host, disk or shared-cache weight therefore turns cache inputs on even with `overlap_score_credit: 0`, which changed startup for older YAML that used zero device credit to suppress them. Set all four weights to zero to keep a policy load-only.
 - Plain disaggregated decode resolves all four cache weights to zero and skips cache inputs.
+- Plain disaggregated decode (no conditional disaggregation) resolves an unset `decode_active_request_weight` to `200`. Block-only scoring there piles requests onto the ranks with the shortest contexts, and data-parallel decode ranks step at the pace of the rank with the most requests. To restore block-only scoring, set `decode_active_request_weight: 0` in the decode policy's `parameters`; the router logs a warning. A `0` from `--router-decode-active-request-weight`, its environment variable, or Planner retune counts as unset.
 - Per-request score and temperature overrides do not apply to this policy.
 
 #### Two-tier and sticky parameters

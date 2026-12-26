@@ -46,7 +46,7 @@ cost = (
 - `overlap_score_credit_decay_factor` is `1 / (1 + decay * normalized_excess_prefill)`. It is `1` when decay is off or the worker has no excess prefill load.
 - `fetchable_blocks` are prompt blocks a worker could fetch from a peer through a [KV fetch hint](topology-aware-kv-transfer.md#kv-fetch-hints), beyond what it holds. Only the `kvcr` policy credits them.
 - The combined cache credit is clamped, so adjusted prefill blocks never go below zero.
-- `decode_active_request_weight` defaults to `0`. Use a positive value only when decode step latency depends on batch size.
+- `decode_active_request_weight` defaults to `200` on disaggregated decode workers without conditional disaggregation, where it keeps request counts even across data-parallel ranks, and to `0` elsewhere. On the other roles, use a positive value only when decode step latency depends on batch size.
 - In experimental conditional disaggregation, a decode worker that does not track prefill tokens, with positive overlap credit, scores `max(0, potential_decode_blocks - overlap_credit_blocks) + active_request_blocks`, without the prefill term.
 
 The router picks the lowest-cost worker. With a nonzero `router_temperature`, it samples with softmax over the normalized costs instead, which spreads load. In the example above, with `overlap_score_credit = 1.0`, worker 2 costs `5 + 5 = 10` and wins over worker 3 (`2 + 9 = 11`) and worker 1 (`8 + 10 = 18`).

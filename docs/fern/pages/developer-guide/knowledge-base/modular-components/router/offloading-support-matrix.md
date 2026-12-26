@@ -122,7 +122,7 @@ adjusted_prefill_blocks = max(raw_prefill_blocks - overlap_credit_blocks, 0)
 
 logit = prefill_load_scale * adjusted_prefill_blocks   // default 1.0
       + decode_blocks                                    // active/projected KV load
-      + decode_active_request_weight * active_requests  // optional, default 0
+      + decode_active_request_weight * active_requests  // default 200 on plain disaggregated decode, 0 otherwise
 ```
 
 Before applying the device term, the router computes

@@ -76,6 +76,7 @@ from dynamo.planner.reconfiguration import (
     runtime_candidate_errors,
 )
 from dynamo.planner.retune.domains import (
+    DECODE_ACTIVE_REQUEST_WEIGHT,
     LOAD_SCALING_DOWN_SENSITIVITY,
     OVERLAP_SCORE_CREDIT,
     SCALING_POLICY_KEYS,
@@ -1274,6 +1275,18 @@ def startup_router_domain(
                     f"retune.router candidate {point.router} gives the "
                     f"{worker_type} router overlap_score_credit > 0, but its "
                     "startup credit is 0 (a live router rejects that update)"
+                )
+        # A router configuration cannot express an explicit zero request
+        # weight: plain decode resolves it as unset, to its nonzero default.
+        written = point.router.get(DECODE_ACTIVE_REQUEST_WEIGHT)
+        if written is not None and "decode" in maps:
+            resolved = maps["decode"][DECODE_ACTIVE_REQUEST_WEIGHT]
+            if resolved != written:
+                raise ValueError(
+                    f"retune.router candidate {point.router} gives the decode "
+                    f"router decode_active_request_weight {resolved}, not "
+                    f"{written}: disaggregated decode counts a zero weight in "
+                    "the router configuration as unset"
                 )
     return domain
 

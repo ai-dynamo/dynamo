@@ -285,9 +285,11 @@ impl KvRouterConfig {
     /// for `worker_type` (`"aggregated"`, `"prefill"` or `"decode"`).
     ///
     /// The keys are the `PATCH /router_policy` parameter names. Plain decode workers (decode
-    /// without conditional disaggregation) report zero cache credits. Raises `ValueError` when
-    /// the configuration (or `DYN_ROUTER_WORKER_SELECTION_POLICY`) selects a worker-selection
-    /// policy instance for `worker_type`: its own parameters are not resolved here.
+    /// without conditional disaggregation) report zero cache credits, and the plain-decode request
+    /// weight when the configuration leaves `decode_active_request_weight` at zero. Raises
+    /// `ValueError` when the configuration (or `DYN_ROUTER_WORKER_SELECTION_POLICY`) selects a
+    /// worker-selection policy instance for `worker_type`: its own parameters are not resolved
+    /// here.
     fn policy_parameters(&self, worker_type: &str) -> PyResult<BTreeMap<String, f64>> {
         let role = dynamo_mocker::replay::parse_router_worker_type(worker_type)
             .map_err(|e| PyValueError::new_err(format!("worker_type: {e}")))?;
