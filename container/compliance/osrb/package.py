@@ -54,6 +54,12 @@ from pathlib import Path
 
 import yaml
 
+if __package__:
+    from ..policy.validate import choose_license
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from policy.validate import choose_license
+
 logger = logging.getLogger(__name__)
 
 
@@ -133,6 +139,7 @@ def write_manifest_csv(
                 "linkage",
                 "came_from_base",
                 "source_url",
+                "chosen_license",
             ]
         )
         for row in sorted(
@@ -148,6 +155,7 @@ def write_manifest_csv(
                     linkage_for(row, linkage_map),
                     "yes" if key in base_keys else "no",
                     row.get("source_url", "") or "",
+                    choose_license(row.get("spdx", "")),
                 ]
             )
 
