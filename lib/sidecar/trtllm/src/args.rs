@@ -18,8 +18,9 @@ pub struct Args {
     #[command(flatten)]
     pub sidecar: SidecarArgs,
 
-    /// Hugging Face model ID or local path used for tokenization and templates.
-    #[arg(long)]
+    /// Override engine-discovered metadata with a Hugging Face ID or local path.
+    /// Required for engines that do not advertise model metadata sources.
+    #[arg(long, default_value = "")]
     pub model_path: String,
 
     /// Deployment-level default thinking mode advertised to the Dynamo

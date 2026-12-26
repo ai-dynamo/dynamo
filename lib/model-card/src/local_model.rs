@@ -988,6 +988,18 @@ fn system_status_base_url(info: &dynamo_runtime::SystemStatusServerInfo) -> Stri
     format!("http://{}", info.advertised_socket_addr())
 }
 
+/// Whether a local file is eligible for worker metadata registration.
+/// Excludes weights and ignored repository files; follows HF snapshot symlinks.
+/// Staging uses this same policy to preserve the registered model-card checksum.
+pub fn is_metadata_file(path: &Path) -> bool {
+    path.is_file()
+        && !is_weight_file(path)
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| !HuggingFaceProvider::is_ignored(name))
+}
+
 /// Scan `model_dir` for files to advertise alongside the typed MDC slots.
 /// Skips weights, dotfiles / README (`is_ignored`), already-typed
 /// filenames, and anything that isn't a regular file. Non-recursive.
@@ -1006,19 +1018,14 @@ fn harvest_extra_files(
     {
         let entry = entry?;
         let path = entry.path();
-        // `Path::is_file` uses `fs::metadata` which follows symlinks.
-        // `entry.file_type()` / `entry.metadata()` use lstat on Unix —
-        // they would skip the HF blob symlinks we need to harvest.
-        if !path.is_file() {
+        // Follow HF snapshot symlinks into the blob store.
+        if !is_metadata_file(&path) {
             continue;
         }
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if typed_filenames.contains(name)
-            || is_weight_file(&path)
-            || HuggingFaceProvider::is_ignored(name)
-        {
+        if typed_filenames.contains(name) {
             continue;
         }
         out.push(CheckedFile::from_disk(&path)?);
@@ -1206,6 +1213,7 @@ mod harvest_extra_files_tests {
         touch(".gitattributes");
         touch("README.md");
         // genuine extras (kept)
+        touch("LICENSE");
         touch("preprocessor_config.json");
         touch("special_tokens_map.json");
         // subdir (skipped — not a file)
@@ -1234,6 +1242,7 @@ mod harvest_extra_files_tests {
         assert_eq!(
             names,
             vec![
+                "LICENSE",
                 "added_tokens.json",
                 "preprocessor_config.json",
                 "special_tokens_map.json",

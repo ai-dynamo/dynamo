@@ -29,7 +29,8 @@ pub const ENGINE_TYPE: &str = "trtllm";
 pub struct TrtllmParameters {
     #[serde(default)]
     pub transport: GrpcTransportConfig,
-    /// Hugging Face model ID or local path for tokenization and templates.
+    /// Hugging Face model ID or local path override. Empty discovers engine metadata.
+    #[serde(default)]
     pub model_path: String,
     pub context_length: Option<u32>,
     /// Shared secret for signed parent-session routing hints.

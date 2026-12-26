@@ -109,6 +109,7 @@ pub(crate) struct ModelLimits {
 pub(crate) struct ModelInfo {
     pub(crate) limits: ModelLimits,
     pub(crate) served_model_name: String,
+    pub(crate) model_source: Option<prost_types::Value>,
     /// A complete advertisement also establishes which media are unsupported.
     pub(crate) has_complete_media_capability: bool,
 }
@@ -312,6 +313,11 @@ impl TrtllmClient {
                 supports_image_routing: supported_media.image && has_image_routing_v1(&info),
             },
             served_model_name: info.served_model_name,
+            model_source: info
+                .extra
+                .as_ref()
+                .and_then(|extra| extra.fields.get("trtllm_model_source"))
+                .cloned(),
             has_complete_media_capability,
         })
     }
