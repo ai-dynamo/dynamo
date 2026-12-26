@@ -4,6 +4,7 @@
 """Unit tests for AudioGenerationHandler."""
 
 import asyncio
+import base64
 import http.server
 import socket
 import threading
@@ -24,6 +25,7 @@ try:
         HttpConnectionError,
     )
     from dynamo.common.http.url_validator import UrlValidationError, UrlValidationPolicy
+    from dynamo.common.multimodal import media_source
     from dynamo.common.protocols import MEDIA_PASSTHROUGH_KEY
     from dynamo.common.protocols.audio_protocol import (
         AudioNvExt,
@@ -799,6 +801,35 @@ class TestResolveRefAudio:
         wav = self._wav_bytes()
         data, rate = asyncio.run(handler._resolve_ref_audio(self._data_uri(wav)))
         assert len(data) == 1600 and rate == 16000
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("samples", [1600, 40000], ids=["short", "long"])
+    async def test_data_uri_decode_thread_and_limits(self, samples, monkeypatch):
+        wav = self._wav_bytes(samples=samples)
+        uri = self._data_uri(wav)
+        handler = _make_audio_handler(tts_ref_audio_max_bytes=len(wav))
+        seen = []
+        real_decode = audio_handler_module.decode_data_uri
+
+        def record_decode(url):
+            seen.append(threading.current_thread().name)
+            return real_decode(url)
+
+        monkeypatch.setattr(audio_handler_module, "decode_data_uri", record_decode)
+        data, rate = await handler._resolve_ref_audio(uri)
+        assert len(data) == samples and rate == 16000
+        if len(uri) <= media_source._INLINE_DATA_URL_CHARS:
+            assert seen == [threading.current_thread().name]
+        else:
+            assert len(seen) == 1 and seen[0].startswith("mm-data-url")
+
+        with pytest.raises(
+            ValueError, match="Invalid data: ref_audio.*Malformed base64"
+        ):
+            await handler._resolve_ref_audio(uri + "!")
+        oversized = "data:audio/wav;base64," + base64.b64encode(wav + b"x").decode()
+        with pytest.raises(ValueError, match="ref_audio data URI too large"):
+            await handler._resolve_ref_audio(oversized)
 
     def test_downmixes_multichannel_audio_to_mono(self):
         import io

@@ -27,7 +27,7 @@ except ImportError:
 from dynamo.common.http import HttpStatusError, HttpTimeoutError, fetch_bytes
 from dynamo.common.http.url_validator import UrlValidationError, UrlValidationPolicy
 from dynamo.common.multimodal.codec_errors import SOUNDFILE_HOST_ERROR_CODES
-from dynamo.common.multimodal.media_source import decode_data_uri
+from dynamo.common.multimodal.media_source import decode_data_uri, off_loop_if_large
 from dynamo.common.protocols import sanitize_media_passthrough
 from dynamo.common.protocols.audio_protocol import NvCreateAudioSpeechRequest
 from dynamo.common.utils.output_modalities import RequestType
@@ -496,7 +496,7 @@ class AudioGenerationHandler:
                     f"ref_audio data URI too large (max {max_bytes} bytes decoded)"
                 )
             try:
-                audio_bytes = decode_data_uri(ref_audio_str)
+                audio_bytes = await off_loop_if_large(decode_data_uri, ref_audio_str)
             except UrlValidationError as exc:
                 raise ValueError(f"Invalid data: ref_audio ({exc})") from exc
             if len(audio_bytes) > max_bytes:

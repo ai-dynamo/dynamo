@@ -44,7 +44,11 @@ from dynamo.common.multimodal.image_loader import (
     ImageLoader,
     image_cache_scope_from_request,
 )
-from dynamo.common.multimodal.media_source import decode_data_uri, describe_media_source
+from dynamo.common.multimodal.media_source import (
+    decode_data_uri,
+    describe_media_source,
+    off_loop_if_large,
+)
 from dynamo.common.multimodal.nvdec_decoder import probe_video_codec, should_use_nvdec
 from dynamo.common.multimodal.video_loader import VideoLoader
 from dynamo.common.utils.token_ids import token_ids_to_list
@@ -757,9 +761,18 @@ class MultimodalRequestProcessor:
                     scheme = urlparse(normalized_url).scheme
                     if scheme in ("http", "https", "data"):
                         if scheme == "data":
-                            content = decode_data_uri(
-                                normalized_url, max_bytes=self.max_file_size_bytes
-                            )
+                            try:
+                                content = await off_loop_if_large(
+                                    decode_data_uri,
+                                    normalized_url,
+                                    max_bytes=self.max_file_size_bytes,
+                                )
+                            except (RuntimeError, OSError, MemoryError) as exc:
+                                raise HttpStatusError(
+                                    500,
+                                    f"Failed to decode video ({source}): {exc}",
+                                    source,
+                                ) from exc
                         else:
                             content = await fetch_bytes(
                                 normalized_url,
