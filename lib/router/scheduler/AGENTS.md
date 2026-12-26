@@ -28,7 +28,7 @@ prepared load is used in the turn that received the request. Don't add an await
 between receiving a request and admitting it; see the queue actor notes above.
 
 Affinity lanes wake on target capacity changes, matching arrivals, or a 100 ms
-`AFFINITY_RECHECK_INTERVAL` while affinity backlog exists. This is a recheck cadence,
+`BACKLOG_RECHECK_INTERVAL` while affinity backlog exists. This is a recheck cadence,
 not an admission-delay guarantee. Known fallback heads recheck on every dispatch
 pass. Ordinary requests retain `NoEndpoints` when no allowed endpoint is available.
 

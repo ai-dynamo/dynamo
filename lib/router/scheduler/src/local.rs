@@ -1833,21 +1833,60 @@ mod tests {
         cancel_token.cancel();
     }
 
+    struct DeadlineClassifier(Instant);
+    impl RequestClassifier for DeadlineClassifier {
+        fn classify(
+            &mut self,
+            mut request: ClassifyRequest,
+            _workers: WorkerCandidates<'_>,
+        ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
+            assert_eq!(request.ingress_at(), self.0);
+            request.set_due_at(self.0 + Duration::from_secs(1));
+            Ok(request)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn classifier_deadline_rechecks_decaying_capacity() {
+        let workers = HashMap::from([(
+            0,
+            SimpleWorkerConfig {
+                max_num_batched_tokens: Some(64),
+                ..Default::default()
+            },
+        )]);
+        let estimator = Arc::new(FixedPrefillLoadEstimator {
+            duration: Duration::from_secs(1),
+        });
+        let (scheduler, _slots, _cfg_tx, cancel) =
+            make_scheduler(workers, Some(0.5), true, Some(estimator));
+        scheduler.schedule_request(tracked("active")).await.unwrap();
+        let ingress = Instant::now();
+        assert!(
+            scheduler
+                .install_request_classifier(Box::new(DeadlineClassifier(ingress)), cancel.clone(),)
+        );
+        let waiting = submit(
+            &scheduler,
+            request(ScheduleMode::TrackedWithLifecycle {
+                request_id: "waiting".into(),
+            }),
+        )
+        .await;
+        assert_eq!(scheduler.pending_count(), 1);
+
+        // No completion or configuration update signals the falling prefill load.
+        tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .expect("the classifier deadline bounds admission")
+            .expect("the worker has room before the deadline");
+        assert!(ingress.elapsed() < Duration::from_secs(1));
+        assert_eq!(scheduler.pending_count(), 0);
+        cancel.cancel();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn booking_admission_applies_classifier_deadline_from_original_ingress() {
-        struct DeadlineClassifier(Instant);
-        impl RequestClassifier for DeadlineClassifier {
-            fn classify(
-                &mut self,
-                mut request: ClassifyRequest,
-                _workers: WorkerCandidates<'_>,
-            ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
-                assert_eq!(request.ingress_at(), self.0);
-                request.set_due_at(self.0 + Duration::from_secs(1));
-                Ok(request)
-            }
-        }
-
         let workers = HashMap::from([(0, SimpleWorkerConfig::default())]);
         let (scheduler, _slots, _cfg_tx, cancel_token) = make_scheduler(workers, None, true, None);
         let ingress_at = Instant::now();
