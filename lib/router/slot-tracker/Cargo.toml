@@ -35,6 +35,10 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }
+memmap2 = "0.9"
+
 [dev-dependencies]
 dynamo-kv-hashing = { workspace = true }
 dynamo-router-protocol = { workspace = true, features = ["testing"] }
