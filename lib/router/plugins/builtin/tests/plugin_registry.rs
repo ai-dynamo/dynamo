@@ -224,3 +224,43 @@ fn registering_named_policies_does_not_replace_the_hosts_default() {
         .unwrap();
     assert!(Arc::ptr_eq(&fallback, &resolved));
 }
+
+#[test]
+fn prefill_bucket_config_only_enables_the_prefill_picker() {
+    let yaml =
+        include_str!("../../../../../examples/router/custom-policy-example/prefill-buckets.yaml");
+    let mut registry = dynamo_router_policies::default_registry();
+    dynamo_router_policies::register(&mut registry).unwrap();
+    let (_file, configured) = config(yaml);
+    let factory = registry.resolve(&configured).unwrap().unwrap();
+    let selection_config = SelectionConfig::from(&configured);
+    let partition = RoutingPartitionRef::new("model", "default");
+    for role in [
+        WorkerType::Prefill,
+        WorkerType::Decode,
+        WorkerType::Aggregated,
+    ] {
+        let policy = factory(WorkerSelectionPolicyContext::new(
+            &selection_config,
+            role,
+            partition,
+        ));
+        assert_eq!(
+            policy
+                .required_worker_inputs()
+                .contains(WorkerInputs::PREFILL_RANKS),
+            role == WorkerType::Prefill,
+        );
+    }
+
+    let (_file, invalid) = config(&yaml.replace("0.25", "1.25"));
+    assert!(registry.resolve(&invalid).is_err());
+
+    let missing_threshold = yaml.replace("default_busy_threshold: 0.80", "# Threshold omitted");
+    let (_file, invalid) = config(&missing_threshold);
+    assert!(registry.resolve(&invalid).is_err());
+    let (_file, disabled) = config(&missing_threshold.replace("enabled: true", "enabled: false"));
+    assert!(registry.resolve(&disabled).is_ok());
+    let (_file, invalid) = config(&yaml.replace("0.80", "-0.80"));
+    assert!(registry.resolve(&invalid).is_err());
+}
