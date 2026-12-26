@@ -942,9 +942,20 @@ def test_kv_event_publisher_receives_video_token_id(monkeypatch):
         config, SimpleNamespace(), SimpleNamespace(num_hash_lookahead_tokens=0)
     )
 
-    assert publishers is not None and len(publishers) == 1
+    assert publishers is not None and list(publishers) == [0]
     assert publisher.call_args.kwargs["image_token_id"] == 100
     assert publisher.call_args.kwargs["video_token_id"] == 200
+
+    # An Elastic EP scale-up starts publishers for the ranks it added only.
+    publishers = vllm_main.setup_kv_event_publisher(
+        config,
+        SimpleNamespace(),
+        SimpleNamespace(num_hash_lookahead_tokens=0),
+        dp_ranks=[2, 3],
+    )
+
+    assert publishers is not None and list(publishers) == [2, 3]
+    assert [call.kwargs["dp_rank"] for call in publisher.call_args_list[-2:]] == [2, 3]
 
 
 @pytest.mark.parametrize(

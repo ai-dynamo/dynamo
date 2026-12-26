@@ -4,8 +4,9 @@
 """Unit tests for BaseWorkerHandler.scale_elastic_ep.
 
 Three concerns: input validation (the TP-derived EP-size floor), refreshing
-and publishing the worker's data-parallel range after a successful scale, and
-fail-fast handling of a failed grow. vLLM does no rollback on a failed scale, so the
+the worker's data-parallel range after a successful scale (its per-rank KV
+event publishers and FPM relays, then the published range), and fail-fast
+handling of a failed grow. vLLM does no rollback on a failed scale, so the
 handler restarts the worker instead of recovering in process; the fail-fast
 tests assert the restart is actually triggered (via ``_WorkerShutdown``), not
 just that a value was returned.
@@ -13,7 +14,7 @@ just that a value was returned.
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
@@ -63,6 +64,10 @@ def _make_handler(
     handler._scale_ep_in_progress = False
     handler.dp_range = (0, data_parallel_size)
     handler.generate_endpoint = None
+    handler.kv_publishers = None
+    handler.fpm_relays = None
+    handler.start_kv_publishers = None
+    handler.start_fpm_relays = None
     return handler
 
 
@@ -241,10 +246,43 @@ def _make_self(engine: _FakeVllmEngine, shutdown_log: list) -> SimpleNamespace:
         _shutdown_on_engine_dead=_shutdown_on_engine_dead,
         dp_range=(0, engine.vllm_config.parallel_config.data_parallel_size),
         generate_endpoint=_GENERATE_ENDPOINT,
+        kv_publishers=None,
+        fpm_relays=None,
+        start_kv_publishers=None,
+        start_fpm_relays=None,
     )
 
 
 _GENERATE_ENDPOINT = object()
+
+
+class _RankSource:
+    """A KV event publisher or FPM relay covering ``ranks``."""
+
+    def __init__(self, ranks):
+        self.ranks = ranks
+        self.stopped = False
+
+    def shutdown(self):
+        self.stopped = True
+
+
+def _add_rank_sources(handler: SimpleNamespace) -> None:
+    """Give ``handler`` a KV publisher per rank and one FPM relay, as the worker
+    factory does, with starters that cover the ranks of the config they get."""
+    ranks = range(handler.dp_range[0], sum(handler.dp_range))
+    handler.kv_publishers = {rank: _RankSource([rank]) for rank in ranks}
+    handler.start_kv_publishers = Mock(
+        side_effect=lambda _config, dp_ranks: {
+            rank: _RankSource([rank]) for rank in dp_ranks
+        }
+    )
+    handler.fpm_relays = [_RankSource(ranks)]
+    handler.start_fpm_relays = Mock(
+        side_effect=lambda config: [
+            _RankSource(range(config.parallel_config.data_parallel_size))
+        ]
+    )
 
 
 def _run(engine: _FakeVllmEngine, body: dict, fake_self=None, publish=None):
@@ -274,7 +312,17 @@ def test_scale_success(prev_dp, new_dp):
     engine = _FakeVllmEngine(prev_dp=prev_dp)
     shutdown: list[str] = []
     handler = _make_self(engine, shutdown)
-    publish = AsyncMock()
+    _add_rank_sources(handler)
+    launch_publishers = dict(handler.kv_publishers)
+    launch_relay = handler.fpm_relays[0]
+    published_with: list = []
+    # Routers and the FPM tracker follow the published range, so its sources
+    # must already be running when it is published.
+    publish = AsyncMock(
+        side_effect=lambda *_: published_with.append(
+            (sorted(handler.kv_publishers), list(handler.fpm_relays[0].ranks))
+        )
+    )
 
     result, _ = _run(
         engine, {"new_data_parallel_size": new_dp}, fake_self=handler, publish=publish
@@ -292,14 +340,33 @@ def test_scale_success(prev_dp, new_dp):
     for rank in range(max(prev_dp, new_dp)):
         local = BaseWorkerHandler._to_local_dp_rank(handler, rank)
         assert local == (rank if rank < new_dp else None)
+    # The FPM tracker expects every published rank and so reports a missing rank
+    # (and the planner drops the pool's metrics) unless one relay covers each.
+    assert published_with == [(list(range(new_dp)), list(range(new_dp)))]
+    assert launch_relay.stopped
+    # Surviving ranks keep their publishers; removed ranks' are shut down, and
+    # only added ranks get new ones.
+    for rank, publisher in launch_publishers.items():
+        assert publisher.stopped == (rank >= new_dp)
+        assert rank >= new_dp or handler.kv_publishers[rank] is publisher
+    added = list(range(prev_dp, new_dp))
+    if added:
+        handler.start_kv_publishers.assert_called_once_with(
+            engine.vllm_config, dp_ranks=added
+        )
+    else:
+        handler.start_kv_publishers.assert_not_called()
 
 
 def test_scale_success_survives_a_failed_dp_range_publish():
-    # The engine has already scaled, so a discovery failure must not turn the
-    # scale into an error or a restart.
+    # The engine has already scaled, so a failure to start a relay or to update
+    # discovery must not turn the scale into an error or a restart.
     engine = _FakeVllmEngine(prev_dp=2)
     shutdown: list[str] = []
     handler = _make_self(engine, shutdown)
+    _add_rank_sources(handler)
+    launch_relays = handler.fpm_relays
+    handler.start_fpm_relays.side_effect = RuntimeError("relay bind failed")
     publish = AsyncMock(side_effect=RuntimeError("discovery unavailable"))
 
     result, _ = _run(
@@ -309,7 +376,11 @@ def test_scale_success_survives_a_failed_dp_range_publish():
     assert shutdown == []
     assert result["status"] == "ok"
     assert "discovery unavailable" in result["warning"]
+    assert "relay bind failed" in result["warning"]
     assert handler.dp_range == (0, 3)
+    # The launch relay keeps relaying the ranks it covers.
+    assert handler.fpm_relays is launch_relays
+    assert not launch_relays[0].stopped
     publish.assert_awaited_once_with(_GENERATE_ENDPOINT, 0, 3)
 
 

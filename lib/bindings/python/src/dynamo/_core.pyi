@@ -2485,6 +2485,8 @@ async def update_model_data_parallel_range(
     base model, after the engine has changed the ranks it serves.
 
     Routers drop removed ranks and add new ones without unregistering the worker.
+    The worker's admission gate takes the new range first, so it holds even when
+    the discovery update fails.
     """
     ...
 

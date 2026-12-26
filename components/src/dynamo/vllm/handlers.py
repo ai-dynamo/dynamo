@@ -1111,6 +1111,54 @@ def _as_exact_int(value: object) -> Optional[int]:
     return None
 
 
+def _reconcile_dp_rank_sources(handler, dp_range: tuple[int, int]) -> list[str]:
+    """Match the worker's per-rank KV event publishers and FPM relays to ``dp_range``.
+
+    Startup builds both for the launch-time range. Routers and the FPM tracker
+    follow the published range, so every rank in it needs its sources before
+    the range is published. Returns one message per source that could not be
+    started; a source that is not enabled is left alone.
+    """
+    start, size = dp_range
+    ranks = range(start, start + size)
+    vllm_config = handler.engine_client.vllm_config
+    errors: list[str] = []
+
+    publishers = handler.kv_publishers
+    if publishers is not None and handler.start_kv_publishers is not None:
+        # A removed rank's engine core has exited. Shut its publisher down so a
+        # later scale that adds the rank back does not leave two subscribers on
+        # its port.
+        for rank in [rank for rank in publishers if rank not in ranks]:
+            publishers.pop(rank).shutdown()
+        added = [rank for rank in ranks if rank not in publishers]
+        if added:
+            try:
+                publishers.update(
+                    handler.start_kv_publishers(vllm_config, dp_ranks=added) or {}
+                )
+            except Exception as err:
+                errors.append(
+                    f"failed to start KV event publishers for DP ranks {added}: {err}"
+                )
+
+    if handler.fpm_relays is not None and handler.start_fpm_relays is not None:
+        # One relay samples a numbered pass across all of a worker's ranks, so
+        # replace it with one for the new range instead of adding a second.
+        try:
+            relays = handler.start_fpm_relays(vllm_config)
+        except Exception as err:
+            errors.append(
+                f"failed to start FPM relays for DP ranks {start}..{start + size}: {err}"
+            )
+        else:
+            for relay in handler.fpm_relays:
+                relay.shutdown()
+            handler.fpm_relays = relays
+
+    return errors
+
+
 class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
     """
     Request handler for the generate and clear_kv_blocks endpoints.
@@ -1173,8 +1221,13 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         self.runtime = runtime
         self.engine_client = engine
         self.default_sampling_params = default_sampling_params
-        self.kv_publishers: list[KvEventPublisher] | None = None
+        # Keyed by DP rank.
+        self.kv_publishers: dict[int, KvEventPublisher] | None = None
         self.fpm_relays: list | None = None
+        # Set by the worker factory with the publishers and relays, so an
+        # Elastic EP scale can start them for a new DP range.
+        self.start_kv_publishers: Callable[..., dict | None] | None = None
+        self.start_fpm_relays: Callable[..., list | None] | None = None
         self.generate_endpoint = generate_endpoint
         self.config = config
         self.engine_monitor = VllmEngineMonitor(runtime, engine, shutdown_event)
@@ -1613,25 +1666,27 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             # engine even when discovery cannot be updated.
             old_dp_range = self.dp_range
             self.dp_range = get_dp_range_for_worker(self.engine_client.vllm_config)
-            if self.dp_range != old_dp_range and self.generate_endpoint is not None:
+            if self.dp_range == old_dp_range:
+                return response
+            # The engine has already scaled, so a failure from here on is still
+            # a success, reported as a warning.
+            warnings = _reconcile_dp_rank_sources(self, self.dp_range)
+            if self.generate_endpoint is not None:
                 try:
                     await update_model_data_parallel_range(
                         self.generate_endpoint, *self.dp_range
                     )
                 except Exception as publish_err:
-                    # The engine has already scaled, so this is still a success;
-                    # routers keep the old range until the worker re-registers.
-                    logger.error(
-                        "[ElasticEP] Scaled to dp=%s but failed to publish the "
-                        "data-parallel range %s: %s",
-                        new_dp_size,
-                        self.dp_range,
-                        publish_err,
-                    )
-                    response["warning"] = (
+                    # Nothing republishes the base model card, so routers keep
+                    # the old range until the worker restarts.
+                    warnings.append(
                         f"failed to publish data-parallel range {self.dp_range}: "
                         f"{publish_err}"
                     )
+            for warning in warnings:
+                logger.error("[ElasticEP] Scaled to dp=%s but %s", new_dp_size, warning)
+            if warnings:
+                response["warning"] = "; ".join(warnings)
             return response
         except Exception as e:
             logger.error(f"[ElasticEP] Scaling failed: {e}")

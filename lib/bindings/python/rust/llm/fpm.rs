@@ -882,8 +882,7 @@ fn update_worker_model_card_runtime(
         ..update
             .data_parallel_start_rank
             .saturating_add(update.data_parallel_size);
-    if runtime_config.get("taints") == Some(&taints) && indexed.dp_ranks.as_ref() == Some(&ranks)
-    {
+    if runtime_config.get("taints") == Some(&taints) && indexed.dp_ranks.as_ref() == Some(&ranks) {
         return Ok(false);
     }
     runtime_config.insert("taints".to_string(), taints);

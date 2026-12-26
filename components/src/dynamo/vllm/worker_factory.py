@@ -5,6 +5,7 @@
 
 import asyncio
 import copy
+import functools
 import json
 import logging
 import math
@@ -2640,6 +2641,9 @@ class WorkerFactory:
         )
         if kv_publishers:
             handler.kv_publishers = kv_publishers
+            handler.start_kv_publishers = functools.partial(
+                self.setup_kv_event_publisher, config, generate_endpoint
+            )
 
         self.setup_metrics_collection(config, generate_endpoint, logger)
 
@@ -2679,6 +2683,9 @@ class WorkerFactory:
         fpm_relays = self.setup_fpm_relay(config, generate_endpoint, vllm_config)
         if fpm_relays:
             handler.fpm_relays = fpm_relays
+            handler.start_fpm_relays = functools.partial(
+                self.setup_fpm_relay, config, generate_endpoint
+            )
 
         # Wait for self-benchmark to complete before registering.
         bench_cfg = vllm_config.additional_config.get("benchmark")
@@ -2925,6 +2932,9 @@ class WorkerFactory:
         )
         if kv_publishers:
             handler.kv_publishers = kv_publishers
+            handler.start_kv_publishers = functools.partial(
+                self.setup_kv_event_publisher, config, generate_endpoint
+            )
 
         self.setup_metrics_collection(config, generate_endpoint, logger)
 
@@ -2949,6 +2959,9 @@ class WorkerFactory:
         fpm_relays = self.setup_fpm_relay(config, generate_endpoint, vllm_config)
         if fpm_relays:
             handler.fpm_relays = fpm_relays
+            handler.start_fpm_relays = functools.partial(
+                self.setup_fpm_relay, config, generate_endpoint
+            )
 
         # Wait for self-benchmark to complete before registering.
         bench_cfg = vllm_config.additional_config.get("benchmark")

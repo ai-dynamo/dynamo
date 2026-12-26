@@ -1239,6 +1239,13 @@ fn update_model_data_parallel_range<'p>(
     start_rank: u32,
     size: u32,
 ) -> PyResult<Bound<'p, PyAny>> {
+    // The engine already serves the new range, so the gate follows it even
+    // when the discovery update below fails.
+    endpoint
+        .admission_gate
+        .get()
+        .map_err(to_pyerr)?
+        .record_engine_capacity(None, start_rank, size);
     crate::future_into_py(py, async move {
         update_model_data_parallel_range_rs(&endpoint.inner, start_rank, size)
             .await
