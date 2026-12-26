@@ -1153,6 +1153,94 @@ func TestEvaluateGroveReadiness(t *testing.T) {
 			},
 		},
 		{
+			name: "multinode service not ready - PCSG has not observed the requested scale",
+			dgdSpec: v1alpha1.DynamoGraphDeploymentSpec{
+				Services: map[string]*v1alpha1.DynamoComponentDeploymentSharedSpec{
+					"decode": {
+						ServiceName:     "decode",
+						DynamoNamespace: new("default"),
+						ComponentType:   string(commonconsts.ComponentTypeDecode),
+						Replicas:        new(int32(3)),
+						Multinode: &v1alpha1.MultinodeSpec{
+							NodeCount: 2,
+						},
+					},
+				},
+			},
+			existingGroveResources: []client.Object{
+				&grovev1alpha1.PodCliqueScalingGroup{
+					Name:      "test-dgd-0-decode",
+					Namespace: "default",
+					Spec: grovev1alpha1.PodCliqueScalingGroupSpec{
+						Replicas: 2,
+					},
+					Status: grovev1alpha1.PodCliqueScalingGroupStatus{
+						Replicas:           2,
+						UpdatedReplicas:    2,
+						AvailableReplicas:  2,
+						ScheduledReplicas:  2,
+						ObservedGeneration: new(int64(1)),
+					},
+				},
+			},
+			wantReady:  false,
+			wantReason: "decode: desired replicas=3, PodCliqueScalingGroup spec replicas=2",
+			wantServiceStatuses: map[string]v1beta1.ComponentReplicaStatus{
+				"decode": {
+					ComponentKind:     v1beta1.ComponentKindPodCliqueScalingGroup,
+					ComponentNames:    []string{"test-dgd-0-decode"},
+					Replicas:          2,
+					UpdatedReplicas:   2,
+					AvailableReplicas: new(int32(2)),
+					ScheduledReplicas: new(int32(2)),
+				},
+			},
+		},
+		{
+			name: "multinode service not ready - PCSG has neither processed its spec nor observed the requested scale",
+			dgdSpec: v1alpha1.DynamoGraphDeploymentSpec{
+				Services: map[string]*v1alpha1.DynamoComponentDeploymentSharedSpec{
+					"decode": {
+						ServiceName:     "decode",
+						DynamoNamespace: new("default"),
+						ComponentType:   string(commonconsts.ComponentTypeDecode),
+						Replicas:        new(int32(3)),
+						Multinode: &v1alpha1.MultinodeSpec{
+							NodeCount: 2,
+						},
+					},
+				},
+			},
+			existingGroveResources: []client.Object{
+				&grovev1alpha1.PodCliqueScalingGroup{
+					Name:       "test-dgd-0-decode",
+					Namespace:  "default",
+					Generation: 2,
+					Spec: grovev1alpha1.PodCliqueScalingGroupSpec{
+						Replicas: 2,
+					},
+					Status: grovev1alpha1.PodCliqueScalingGroupStatus{
+						Replicas:           2,
+						UpdatedReplicas:    2,
+						AvailableReplicas:  2,
+						ScheduledReplicas:  2,
+						ObservedGeneration: new(int64(1)),
+					},
+				},
+			},
+			wantReady:  false,
+			wantReason: "decode: desired replicas=3, PodCliqueScalingGroup spec replicas=2",
+			wantServiceStatuses: map[string]v1beta1.ComponentReplicaStatus{
+				"decode": {
+					ComponentKind:     v1beta1.ComponentKindPodCliqueScalingGroup,
+					ComponentNames:    []string{"test-dgd-0-decode"},
+					Replicas:          2,
+					UpdatedReplicas:   2,
+					AvailableReplicas: new(int32(2)),
+				},
+			},
+		},
+		{
 			name: "all multinode services ready - all PCSGs ready",
 			dgdSpec: v1alpha1.DynamoGraphDeploymentSpec{
 				Services: map[string]*v1alpha1.DynamoComponentDeploymentSharedSpec{
