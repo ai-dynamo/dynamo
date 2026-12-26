@@ -46,6 +46,16 @@ pub trait WorkerLoadMonitor: Send + Sync {
 /// Query interface for routing against multimodal embedding cache state.
 pub trait MultimodalCacheIndex: Send + Sync {
     fn workers_with_cache_key_hits(&self, cache_keys: &[String]) -> Vec<(u64, usize)>;
+
+    /// Count distinct cached items for a request that carries an image cache scope.
+    fn workers_with_scoped_cache_key_hits(
+        &self,
+        cache_keys: &[String],
+        _scope: &str,
+    ) -> Vec<(u64, usize)> {
+        self.workers_with_cache_key_hits(cache_keys)
+    }
+
     fn remove_worker(&self, worker_id: u64);
 }
 
@@ -105,6 +115,7 @@ where
 
     /// Optional typed request extractor for multimodal embedding cache keys.
     multimodal_cache_key_extractor: Option<MultimodalCacheKeyExtractor<T>>,
+    multimodal_cache_scope: Option<fn(&T) -> Option<&str>>,
 
     /// An internal Rust type. This says that PushRouter is generic over the T and U types,
     /// which are the input and output types of it's `generate` function. It allows the
@@ -337,8 +348,15 @@ where
             occupancy_state,
             multimodal_cache_indexer,
             multimodal_cache_key_extractor,
+            multimodal_cache_scope: None,
             _phantom: PhantomData,
         })
+    }
+
+    /// Read the request scope used by workers that partition their image cache.
+    pub fn with_multimodal_cache_scope(mut self, scope: fn(&T) -> Option<&str>) -> Self {
+        self.multimodal_cache_scope = Some(scope);
+        self
     }
 }
 

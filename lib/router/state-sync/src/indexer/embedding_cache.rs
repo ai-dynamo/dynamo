@@ -15,6 +15,7 @@ use dynamo_runtime::{
     component::Endpoint, pipeline::MultimodalCacheIndex, traits::DistributedRuntimeProvider,
     transports::event_plane::EventSubscriber,
 };
+use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
 use dynamo_frontend_protocols::worker::{
@@ -135,6 +136,14 @@ impl EmbeddingCacheIndexer {
     where
         I: IntoIterator<Item = &'a str>,
     {
+        self.cache_key_hits(cache_keys, None)
+    }
+
+    fn cache_key_hits<'a>(
+        &self,
+        cache_keys: impl IntoIterator<Item = &'a str>,
+        scope: Option<&str>,
+    ) -> Vec<(WorkerId, usize)> {
         let requested = cache_keys.into_iter().collect::<HashSet<_>>();
         if requested.is_empty() {
             return Vec::new();
@@ -144,12 +153,31 @@ impl EmbeddingCacheIndexer {
         // a worker that already has some embeddings can still avoid work.
         // Count per-worker hits across the de-duplicated requested keys, then
         // prefer workers with more hits.
+        // Match the worker's scope_image_cache_key, including Python str.strip.
+        let scope_digest = scope
+            .map(|scope| {
+                scope.trim_matches(|c: char| c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}'))
+            })
+            .filter(|scope| !scope.is_empty())
+            .map(|scope| format!("{:x}", Sha256::digest(scope.as_bytes())));
         let mut worker_hits = HashMap::<WorkerId, usize>::with_capacity(requested.len());
+        let mut scoped_workers = HashSet::new();
         for key in requested {
+            if let Some(digest) = &scope_digest
+                && let Some(workers) = self.key_workers.get(&format!("{digest}:{key}"))
+            {
+                scoped_workers.extend(workers.iter().copied());
+            }
             if let Some(workers) = self.key_workers.get(key) {
                 for worker_id in workers.iter() {
-                    *worker_hits.entry(*worker_id).or_default() += 1;
+                    if !scoped_workers.contains(worker_id) {
+                        *worker_hits.entry(*worker_id).or_default() += 1;
+                    }
                 }
+            }
+            // A worker may advertise both representations of the same image.
+            for worker_id in scoped_workers.drain() {
+                *worker_hits.entry(worker_id).or_default() += 1;
             }
         }
 
@@ -314,6 +342,14 @@ impl EmbeddingCacheIndexer {
 impl MultimodalCacheIndex for EmbeddingCacheIndexer {
     fn workers_with_cache_key_hits(&self, cache_keys: &[String]) -> Vec<(WorkerId, usize)> {
         self.worker_cache_key_hits(cache_keys.iter().map(|key| key.as_str()))
+    }
+
+    fn workers_with_scoped_cache_key_hits(
+        &self,
+        cache_keys: &[String],
+        scope: &str,
+    ) -> Vec<(WorkerId, usize)> {
+        self.cache_key_hits(cache_keys.iter().map(String::as_str), Some(scope))
     }
 
     fn remove_worker(&self, worker_id: WorkerId) {
