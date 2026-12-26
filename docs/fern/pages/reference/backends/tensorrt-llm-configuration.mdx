@@ -20,28 +20,31 @@ Each field is both a CLI flag and an environment variable. The CLI flag takes pr
 <Card>
 <Tabs>
   <Tab title="Kubernetes">
-    Set flags in the worker container's `args` and environment variables in its `env`, under the TRT-LLM worker service of a [DynamoGraphDeployment](../kubernetes-api/dynamo-graph-deployment.mdx) (DGD). The operator passes both through to the process without validation.
+    Set flags in the worker container's `args` and environment variables in its `env`, under the TRT-LLM worker component of a [DynamoGraphDeployment](../kubernetes-api/dynamo-graph-deployment.mdx) (DGD). The operator passes both through to the process without validation.
 
     ```yaml
     spec:
-      services:
-        TrtllmDecodeWorker:
-          extraPodSpec:
-            mainContainer:
-              command:
-                - python3
-                - -m
-                - dynamo.trtllm
-              args:
-                - --model
-                - meta-llama/Llama-3.1-8B-Instruct
-                - --tensor-parallel-size
-                - "4"
-                - --disaggregation-mode
-                - decode
-              env:
-                - name: DYN_TRTLLM_FREE_GPU_MEMORY_FRACTION
-                  value: "0.85"
+      components:
+        - name: TrtllmDecodeWorker
+          type: decode
+          podTemplate:
+            spec:
+              containers:
+                - name: main
+                  command:
+                    - python3
+                    - -m
+                    - dynamo.trtllm
+                  args:
+                    - --model
+                    - meta-llama/Llama-3.1-8B-Instruct
+                    - --tensor-parallel-size
+                    - "4"
+                    - --disaggregation-mode
+                    - decode
+                  env:
+                    - name: DYN_TRTLLM_FREE_GPU_MEMORY_FRACTION
+                      value: "0.85"
     ```
   </Tab>
   <Tab title="Local">

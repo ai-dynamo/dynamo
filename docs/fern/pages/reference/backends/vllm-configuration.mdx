@@ -20,26 +20,29 @@ Each field is both a CLI flag and an environment variable. The CLI flag takes pr
 <Card>
 <Tabs>
   <Tab title="Kubernetes">
-    Set flags in the worker container's `args` and environment variables in its `env`, under the vLLM worker service of a [DynamoGraphDeployment](../kubernetes-api/dynamo-graph-deployment.mdx) (DGD). The operator passes both through to the process without validation.
+    Set flags in the worker container's `args` and environment variables in its `env`, under the vLLM worker component of a [DynamoGraphDeployment](../kubernetes-api/dynamo-graph-deployment.mdx) (DGD). The operator passes both through to the process without validation.
 
     ```yaml
     spec:
-      services:
-        decode:
-          extraPodSpec:
-            mainContainer:
-              command:
-                - python3
-                - -m
-                - dynamo.vllm
-              args:
-                - --model
-                - meta-llama/Llama-3.1-8B-Instruct
-                - --disaggregation-mode
-                - decode
-              env:
-                - name: DYN_VLLM_EMBEDDING_TRANSFER_MODE
-                  value: nixl-read
+      components:
+        - name: decode
+          type: decode
+          podTemplate:
+            spec:
+              containers:
+                - name: main
+                  command:
+                    - python3
+                    - -m
+                    - dynamo.vllm
+                  args:
+                    - --model
+                    - meta-llama/Llama-3.1-8B-Instruct
+                    - --disaggregation-mode
+                    - decode
+                  env:
+                    - name: DYN_VLLM_EMBEDDING_TRANSFER_MODE
+                      value: nixl-read
     ```
   </Tab>
   <Tab title="Local">
