@@ -151,7 +151,7 @@ class GMSClientMemoryManager:
             except Exception as exc:
                 raise self._latch("GMS mapping destruction failed", exc) from exc
 
-    def commit(self) -> None:
+    def commit(self, *, weight_layout: int | None = None) -> None:
         """Publish current mappings and downgrade the same socket from RW to RO."""
         with self._lock:
             self._check()
@@ -168,7 +168,7 @@ class GMSClientMemoryManager:
                         self._device,
                         GrantedLockType.RO,
                     )
-                session.commit()
+                session.commit(weight_layout=weight_layout)
             except Exception as exc:
                 raise self._latch("GMS commit failed", exc) from exc
 

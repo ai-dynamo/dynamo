@@ -7,6 +7,7 @@ import os
 import threading
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from _deps import HAS_GMS
@@ -266,11 +267,14 @@ def test_legacy_shard_writer_does_not_require_hash_support(tmp_path, monkeypatch
 
 
 @pytest.mark.timeout(10)
-@pytest.mark.parametrize("schema_version", [1, 2])
+@pytest.mark.parametrize(
+    "schema_version, restored_layout", [(1, None), (2, None), (2, 1), (2, 2)]
+)
 def test_weight_artifact_round_trip_preserves_exact_ids_and_bytes(
     tmp_path,
     monkeypatch,
     schema_version,
+    restored_layout,
 ) -> None:
     transfer_backend = TransferBackendKind.NIXL_GDS
     warnings: list[str] = []
@@ -302,7 +306,7 @@ def test_weight_artifact_round_trip_preserves_exact_ids_and_bytes(
             mapping = _map(writer, record, source_vmm, GrantedLockType.RW)
             source_vmm.write(mapping[0].base, expected[record.allocation_id])
             mappings.append(mapping)
-        writer.commit()
+        writer.commit(weight_layout=weight_artifact.WEIGHT_LAYOUT_REVISION)
         manifest = weight_artifact.save_weights(
             str(artifact),
             socket_path,
@@ -318,6 +322,11 @@ def test_weight_artifact_round_trip_preserves_exact_ids_and_bytes(
         for allocation in manifest.allocations
     ] == [(record.allocation_id, record.aligned_size) for record in records]
     assert manifest.version == 2
+    assert manifest.weight_layout == weight_artifact.WEIGHT_LAYOUT_REVISION
+    assert (
+        msgspec.json.decode((artifact / "manifest.json").read_bytes())["weight_layout"]
+        == weight_artifact.WEIGHT_LAYOUT_REVISION
+    )
     assert len(manifest.shards) == 2
     for shard in manifest.shards:
         shard_path = artifact / shard.path
@@ -330,6 +339,10 @@ def test_weight_artifact_round_trip_preserves_exact_ids_and_bytes(
             "allocations": msgspec.to_builtins(manifest.allocations),
         }
         (artifact / "manifest.json").write_bytes(msgspec.json.encode(legacy_manifest))
+    else:
+        saved_manifest = msgspec.to_builtins(manifest)
+        saved_manifest["weight_layout"] = restored_layout
+        (artifact / "manifest.json").write_bytes(msgspec.json.encode(saved_manifest))
 
     target_vmm = _ByteVMM()
     backends = []
@@ -349,9 +362,11 @@ def test_weight_artifact_round_trip_preserves_exact_ids_and_bytes(
         reader = _GMSClientSession(socket_path, RequestedLockType.RO)
         # A restarted loader must not wait for RW behind the reader's lease.
         weight_artifact.load_weights(
-            str(artifact), socket_path, 0, transfer_backend=transfer_backend.value
+            str(artifact), socket_path, 0, transfer_backend=TransferBackendKind.MX.value
         )
-        assert weight_artifact._list_allocations(reader) == records
+        allocation_state = weight_artifact._list_allocations(reader)
+        assert allocation_state.allocations == records
+        assert allocation_state.weight_layout == restored_layout
         restored = [
             _map(reader, record, target_vmm, GrantedLockType.RO) for record in records
         ]
@@ -361,9 +376,15 @@ def test_weight_artifact_round_trip_preserves_exact_ids_and_bytes(
         } == expected
         for mapping in reversed(restored):
             weight_artifact._release_mapping(target_vmm, mapping)
+        _Writer.vmm = target_vmm
+        recaptured = weight_artifact.save_weights(
+            str(tmp_path / "recaptured"), socket_path, 0, shard_size_bytes=64
+        )
+        assert recaptured.weight_layout == restored_layout
+        assert recaptured.allocations == manifest.allocations
         reader.close()
-    # The second load finds the weights committed: its backend restores nothing.
-    assert [backend.restores for backend in backends] == [1, 0]
+    # The restarted MX loader reuses committed weights without creating a backend.
+    assert [backend.restores for backend in backends] == [1]
     assert all(backend.closed for backend in backends)
     assert {name for name, _config in backend_calls} == {transfer_backend.value}
     assert {config.device for _name, config in backend_calls} == {0}
@@ -668,6 +689,67 @@ def test_legacy_artifact_warns_and_cannot_detect_same_length_corruption(
         for warning in warnings
     )
     assert all(str(artifact) in warning for warning in warnings)
+
+
+@pytest.mark.parametrize("layout", ["legacy-v1", "unrecorded", "unknown", "current"])
+def test_mx_restore_needs_the_checkpoint_weight_layout(
+    tmp_path, monkeypatch, layout
+) -> None:
+    artifact = tmp_path / "artifact"
+    legacy = layout == "legacy-v1"
+    _write_test_artifact(artifact, version=1 if legacy else 2, include_shard=not legacy)
+    weight_layout = {
+        "unknown": weight_artifact.WEIGHT_LAYOUT_REVISION + 1,
+        "current": weight_artifact.WEIGHT_LAYOUT_REVISION,
+    }.get(layout)
+    if weight_layout is not None:
+        manifest_path = artifact / "manifest.json"
+        manifest = msgspec.json.decode(manifest_path.read_bytes())
+        manifest["weight_layout"] = weight_layout
+        manifest_path.write_bytes(msgspec.json.encode(manifest))
+    _configure_device(monkeypatch, _ByteVMM())
+    backend_calls = []
+
+    class _Stop(Exception):
+        pass
+
+    def create_backend(name, config):
+        backend_calls.append((name, config.backend_config))
+        raise _Stop
+
+    closed = []
+    session = SimpleNamespace(
+        lock_type=GrantedLockType.RW,
+        close=lambda: closed.append(True),
+    )
+    monkeypatch.setattr(weight_artifact, "create_transfer_backend", create_backend)
+    monkeypatch.setattr(weight_artifact, "_GMSClientSession", lambda *_args: session)
+    monkeypatch.setattr(weight_artifact, "_verify_session_device", lambda *_args: None)
+
+    def load(transfer_backend):
+        weight_artifact.load_weights(
+            str(artifact),
+            str(tmp_path / "unused.sock"),
+            0,
+            transfer_backend=transfer_backend.value,
+        )
+
+    # Disk backends restore the checkpoint's own bytes, whatever its layout.
+    with pytest.raises(_Stop):
+        load(TransferBackendKind.NIXL)
+    assert backend_calls.pop()[0] == TransferBackendKind.NIXL.value
+
+    if layout == "current":
+        with pytest.raises(_Stop):
+            load(TransferBackendKind.MX)
+        name, config = backend_calls.pop()
+        assert name == TransferBackendKind.MX.value
+        assert config["mx_weight_layout"] == weight_artifact.WEIGHT_LAYOUT_REVISION
+    else:
+        with pytest.raises(RuntimeError, match="no known GMS weight layout"):
+            load(TransferBackendKind.MX)
+        assert not backend_calls
+    assert closed == [True, True]
 
 
 @pytest.mark.parametrize("version", [1, 2])

@@ -25,6 +25,7 @@ from gpu_memory_service.common.vmm import VMMDeviceType, get_vmm, init_vmm
 from gpu_memory_service.snapshot.backends.mx import byte_tensors, mx_load_context
 from gpu_memory_service.v1 import device as device_identity
 from gpu_memory_service.v1.client.session import _GMSClientSession
+from gpu_memory_service.v1.protocol import WEIGHT_LAYOUT_REVISION
 from gpu_memory_service.v1.snapshot.weight_artifact import (
     _Cleanup,
     _list_allocations,
@@ -56,7 +57,13 @@ def serve(
         session = _GMSClientSession(socket_path, RequestedLockType.RO)
         resources.callback(session.close)
         _verify_session_device(session, device)
-        records = _list_allocations(session)
+        allocation_state = _list_allocations(session)
+        if allocation_state.weight_layout != WEIGHT_LAYOUT_REVISION:
+            raise RuntimeError(
+                "GMS V1 weights server has no known GMS weight layout; "
+                "load a fresh model before publishing a ModelExpress source"
+            )
+        records = allocation_state.allocations
         if not records:
             raise RuntimeError("GMS V1 weights server has no committed allocations")
         extents = []
@@ -67,7 +74,10 @@ def serve(
             resources.callback(_release_mapping, vmm, mapping)
             extents.append((mapping[0].base, record.aligned_size))
         ctx = mx_load_context(
-            backend_config, rank, device, byte_tensors(extents, device)
+            {**backend_config, "mx_weight_layout": allocation_state.weight_layout},
+            rank,
+            device,
+            byte_tensors(extents, device),
         )
         register_tensors(None, ctx, reuse_discovered=True)
         if ctx.nixl_manager is None:
@@ -145,7 +155,10 @@ def main(argv: list[str] | None = None) -> None:
         device_identity.get_socket_path(gpu_uuid, "weights"),
         device_identity.cuda_ordinal(gpu_uuid),
         args.device,
-        {"mx_source_key": args.source_key, "mx_server_url": args.mx_server_url},
+        {
+            "mx_source_key": args.source_key,
+            "mx_server_url": args.mx_server_url,
+        },
         stop,
     )
 

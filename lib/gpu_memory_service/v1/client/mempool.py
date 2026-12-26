@@ -23,6 +23,7 @@ from gpu_memory_service.v1.client.parameter_storage import (
     copy_non_parameter_tensors_to_default_allocator,
     unused_live_blocks,
 )
+from gpu_memory_service.v1.protocol import WEIGHT_LAYOUT_REVISION
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
@@ -172,7 +173,7 @@ class TorchMempoolMemoryClient:
             self._warn_on_unused_weight_blocks(models)
             self._destroy_weights_pool()
             self._raise_if_allocator_failed()
-            self._weights.commit()
+            self._weights.commit(weight_layout=WEIGHT_LAYOUT_REVISION)
         except BaseException:
             self._fail()
             raise
