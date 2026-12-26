@@ -177,6 +177,9 @@ pub enum RawKvEvent {
         /// The one medium the clear resets. Map form only; absent, every tier is reset.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         medium: Option<String>,
+        /// Map form only. Narrows a clear that names a medium.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        locality: Option<Locality>,
     },
     Ignored,
 }
@@ -218,10 +221,16 @@ impl RawKvEvent {
     }
 
     /// Per-event locality, if present. Absent or `Local` is worker-local;
-    /// `Remote` or an unrecognized value is treated as non-local.
+    /// `Remote` or an unrecognized value is treated as non-local. A clear with
+    /// no medium resets every block, so its locality is not read.
     pub fn locality(&self) -> Option<Locality> {
         match self {
             Self::BlockStored { locality, .. } | Self::BlockRemoved { locality, .. } => *locality,
+            Self::AllBlocksCleared {
+                medium: Some(_),
+                locality,
+                ..
+            } => *locality,
             Self::AllBlocksCleared { .. } | Self::Ignored => None,
         }
     }

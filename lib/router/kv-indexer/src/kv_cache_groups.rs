@@ -4142,6 +4142,7 @@ mod tests {
                     RawKvEvent::AllBlocksCleared {
                         ownership: None,
                         medium: None,
+                        locality: None,
                     }
                 }
                 1..=185 => {

@@ -147,7 +147,7 @@ pub(super) async fn start_zmq_listener(
                 let (rank, _) = liveness.expect("deadline requires negotiated liveness");
                 let worker = WorkerWithDpRank::new(worker_id, rank);
                 let clear = normalizer.preprocess_with_reason(
-                    RawKvEvent::AllBlocksCleared { ownership: None, medium: None }, worker
+                    RawKvEvent::AllBlocksCleared { ownership: None, medium: None, locality: None, }, worker
                 ).expect("clear is accepted");
                 let clear = normalizer.normalize_preprocessed(
                     clear, next_event_id.fetch_add(1, Ordering::SeqCst), worker
@@ -213,7 +213,7 @@ pub(super) async fn start_zmq_listener(
                 let worker = WorkerWithDpRank::new(worker_id, dp_rank);
                 let mut events = Vec::with_capacity(batch.events.len() + usize::from(clear_on_gap));
                 if clear_on_gap {
-                    let raw_event = RawKvEvent::AllBlocksCleared { ownership: None, medium: None };
+                    let raw_event = RawKvEvent::AllBlocksCleared { ownership: None, medium: None, locality: None, };
                     let raw_event = normalizer
                         .preprocess_with_reason(raw_event, worker)
                         .expect("synthetic clear event is always accepted");

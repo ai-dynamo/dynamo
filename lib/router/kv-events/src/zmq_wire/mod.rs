@@ -96,7 +96,7 @@ pub struct ZmqEventNormalizer {
     cache_namespaces: FxHashMap<(WorkerWithDpRank, u64), CacheNamespaceState>,
     /// The tiers holding each `cache_namespaces` entry, one bit per `tier_slot`.
     /// An entry has none when it was restored from a snapshot written before
-    /// this field, or is an ambiguous marker whose recorded tiers all left.
+    /// this field.
     #[serde(default, skip_serializing_if = "FxHashMap::is_empty")]
     cache_namespace_tiers: FxHashMap<(WorkerWithDpRank, u64), u8>,
     /// Exclusion of multimodal values the request side cannot reproduce. See
@@ -879,8 +879,11 @@ impl ZmqEventNormalizer {
                         continue;
                     };
                     // Two blocks share an ambiguous hash and the removal does
-                    // not say which one left, so the marker waits for a clear.
-                    let ambiguous = matches!(state, CacheNamespaceState::Ambiguous);
+                    // not say which one left, so the marker and its tiers wait
+                    // for a clear.
+                    if matches!(state, CacheNamespaceState::Ambiguous) {
+                        continue;
+                    }
                     match self.cache_namespace_tiers.get_mut(&key) {
                         Some(tiers) => {
                             *tiers &= !tier_bit;
@@ -892,9 +895,7 @@ impl ZmqEventNormalizer {
                         None if skip_host_pinned_removal => continue,
                         None => {}
                     }
-                    if !ambiguous {
-                        self.cache_namespaces.remove(&key);
-                    }
+                    self.cache_namespaces.remove(&key);
                 }
             }
             RawKvEvent::AllBlocksCleared { .. } => match raw.clear_tier() {

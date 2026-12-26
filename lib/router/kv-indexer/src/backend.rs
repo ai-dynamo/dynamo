@@ -1069,6 +1069,7 @@ impl Indexer {
         }
         self.enqueue_session_update_and_wait(SessionMutation::Cleared {
             worker: WorkerWithDpRank::new(worker_id, dp_rank),
+            tier: None,
         })
         .await?;
         Ok(())
@@ -1191,6 +1192,7 @@ impl Indexer {
         if let Err(error) = self
             .enqueue_session_update_and_wait(SessionMutation::Cleared {
                 worker: WorkerWithDpRank::new(worker_id, dp_rank),
+                tier: None,
             })
             .await
         {
@@ -3888,6 +3890,50 @@ mod session_tests {
             };
             assert_eq!(lineage(StorageTier::Device), vec![block_hashes.clone()]);
             assert_eq!(lineage(StorageTier::HostPinned), vec![block_hashes.clone()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tier_scoped_clear_keeps_the_session_lineage_of_the_other_tier() {
+        let worker = WorkerWithDpRank::new(7, 0);
+        let owner = SessionResidencyOwner::Worker(worker);
+        let tiers = [StorageTier::Device, StorageTier::HostPinned];
+        for make_indexer in [
+            make_session_test_indexer,
+            make_concurrent_session_test_indexer,
+        ] {
+            for (cleared, kept) in [(tiers[0], tiers[1]), (tiers[1], tiers[0])] {
+                let (indexer, session_prefix_index) = make_indexer();
+                indexer
+                    .try_apply_event(
+                        store_event(7, 0, 1, &[], &[41], StorageTier::Device)
+                            .with_session_id("session-1"),
+                    )
+                    .await
+                    .unwrap();
+                indexer.flush_session_updates().await.unwrap();
+                // The host copy is still queued when the clear is admitted.
+                indexer
+                    .try_apply_event(store_event(7, 0, 2, &[], &[41], StorageTier::HostPinned))
+                    .await
+                    .unwrap();
+                let mut clear = clear_event(7, 0, 3);
+                clear.clear_tier = Some(cleared);
+                indexer.try_apply_event(clear).await.unwrap();
+                indexer.flush_session_updates().await.unwrap();
+
+                let lineage = |tier| {
+                    session_prefix_index
+                        .get_session_block_lineage_in_tier("session-1", owner, tier, None)
+                        .unwrap()
+                };
+                assert!(lineage(cleared).is_empty(), "clear of {cleared:?}");
+                assert_eq!(
+                    lineage(kept),
+                    vec![vec![ExternalSequenceBlockHash(41)]],
+                    "clear of {cleared:?}"
+                );
+            }
         }
     }
 

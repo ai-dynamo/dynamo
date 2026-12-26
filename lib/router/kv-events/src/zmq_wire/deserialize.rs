@@ -243,6 +243,7 @@ impl<'de> Visitor<'de> for RawKvEventVisitor {
             Some("AllBlocksCleared") => Ok(RawKvEvent::AllBlocksCleared {
                 ownership: ownership.unwrap_or(None),
                 medium: normalize_medium(medium.unwrap_or(None)),
+                locality: locality.unwrap_or(None),
             }),
             Some("Ignored") => Ok(RawKvEvent::Ignored),
             Some(other) => Err(de::Error::unknown_variant(
@@ -373,6 +374,7 @@ impl<'de> Visitor<'de> for RawKvEventVisitor {
                 Ok(RawKvEvent::AllBlocksCleared {
                     ownership,
                     medium: None,
+                    locality: None,
                 })
             }
             "Ignored" => {

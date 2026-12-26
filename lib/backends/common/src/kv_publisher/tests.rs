@@ -669,6 +669,7 @@ mod test_event_processing {
         let raw_evt = RawKvEvent::AllBlocksCleared {
             ownership: None,
             medium: None,
+            locality: None,
         };
         let out = convert_event(
             raw_evt,

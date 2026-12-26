@@ -1569,6 +1569,7 @@ fn recurrent_join_counts_the_stores_of_a_group() {
                 RawKvEvent::AllBlocksCleared {
                     ownership: None,
                     medium: None,
+                    locality: None,
                 },
                 worker
             )
@@ -1669,6 +1670,7 @@ fn all_blocks_cleared_restarts_the_recurrent_join_for_that_worker() {
                 RawKvEvent::AllBlocksCleared {
                     ownership: None,
                     medium: None,
+                    locality: None,
                 },
                 worker
             )
@@ -2386,6 +2388,7 @@ fn all_blocks_cleared_resets_partial_tail_filter_history() {
     let cleared = RawKvEvent::AllBlocksCleared {
         ownership: None,
         medium: None,
+        locality: None,
     };
     assert!(normalizer.preprocess_with_reason(cleared, worker).is_ok());
 
@@ -3308,6 +3311,33 @@ fn all_blocks_cleared_medium_scopes_the_clear_to_one_tier() {
 }
 
 #[test]
+fn a_clear_scoped_to_a_medium_elsewhere_is_filtered() {
+    let worker = WorkerWithDpRank::new(3, 0);
+    for (medium, locality, filtered) in [
+        (Some("CPU"), Some("REMOTE"), true),
+        (Some("CPU"), Some("somewhere"), true),
+        (Some("CPU"), Some("LOCAL"), false),
+        (Some("CPU"), None, false),
+        (None, Some("REMOTE"), false),
+    ] {
+        let mut fields = serde_json::json!({"type": "AllBlocksCleared"});
+        if let Some(medium) = medium {
+            fields["medium"] = medium.into();
+        }
+        if let Some(locality) = locality {
+            fields["locality"] = locality.into();
+        }
+        let raw: RawKvEvent = from_slice(&to_vec_named(&fields).unwrap()).unwrap();
+        let result = ZmqEventNormalizer::new(2).preprocess_with_reason(raw, worker);
+        assert_eq!(
+            result.err(),
+            filtered.then_some(ZmqEventFilterReason::NonLocalLocality),
+            "medium {medium:?}, locality {locality:?}"
+        );
+    }
+}
+
+#[test]
 fn tier_scoped_clear_restarts_the_recurrent_join_in_that_tier_only() {
     let worker = WorkerWithDpRank::new(3, 0);
     let mut normalizer = ZmqEventNormalizer::new(2).with_recurrent_groups(Some(vec![0, 1]));
@@ -3326,6 +3356,7 @@ fn tier_scoped_clear_restarts_the_recurrent_join_in_that_tier_only() {
                 RawKvEvent::AllBlocksCleared {
                     ownership: None,
                     medium: Some("GPU".to_string()),
+                    locality: None,
                 },
                 worker
             )
@@ -3419,6 +3450,7 @@ fn tier_scoped_clear_keeps_the_namespace_of_a_block_another_tier_holds() {
         let clear = RawKvEvent::AllBlocksCleared {
             ownership: ownership.map(str::to_string),
             medium: Some(clear_medium.to_string()),
+            locality: None,
         };
         assert!(
             normalizer
@@ -3500,6 +3532,7 @@ fn a_namespace_with_no_recorded_tiers_keeps_the_older_rules() {
     let clear = |medium: &str| RawKvEvent::AllBlocksCleared {
         ownership: None,
         medium: Some(medium.to_string()),
+        locality: None,
     };
     for event in [
         namespaced_block_stored(1, None, None, "CPU"),
@@ -3526,10 +3559,12 @@ fn an_ambiguous_namespace_outlives_a_removal_and_a_clear_of_another_tier() {
     let clear = |medium: &str| RawKvEvent::AllBlocksCleared {
         ownership: None,
         medium: Some(medium.to_string()),
+        locality: None,
     };
     for event in [
         namespaced_block_stored(1, None, Some("tenant-a"), "GPU"),
         namespaced_block_stored(1, None, None, "GPU"),
+        namespaced_block_stored(1, None, None, "CPU"),
         namespace_removal("GPU"),
         clear("CPU"),
     ] {
@@ -3547,41 +3582,39 @@ fn an_ambiguous_namespace_outlives_a_removal_and_a_clear_of_another_tier() {
     assert!(normalizer.cache_namespace_tiers.is_empty());
 }
 
-/// Each round leaves no tier holding the hash, so nothing may be left behind
-/// for a worker that only ever sends device clears.
 #[test]
-fn an_ambiguous_namespace_leaves_once_its_tiers_have() {
+fn an_ambiguous_namespace_waits_for_a_clear_of_each_recorded_tier() {
     let worker = WorkerWithDpRank::new(7, 0);
     let mut normalizer = ZmqEventNormalizer::new(2);
+    let clear = |medium: &str| RawKvEvent::AllBlocksCleared {
+        ownership: None,
+        medium: Some(medium.to_string()),
+        locality: None,
+    };
     for event in [
         namespaced_block_stored(1, None, Some("tenant-a"), "GPU"),
         namespaced_block_stored(1, None, None, "GPU"),
         namespaced_block_stored(1, None, None, "CPU"),
         namespace_removal("CPU"),
         namespace_removal("GPU"),
-        RawKvEvent::AllBlocksCleared {
-            ownership: None,
-            medium: Some("GPU".to_string()),
-        },
+        clear("GPU"),
     ] {
         assert!(normalizer.preprocess(event, worker).is_some());
     }
+    assert!(normalizer.cache_namespaces.contains_key(&(worker, 1)));
+    assert!(normalizer.preprocess(clear("CPU"), worker).is_some());
     assert!(normalizer.cache_namespaces.is_empty());
     assert!(normalizer.cache_namespace_tiers.is_empty());
 }
 
-/// A cache owner's marker with no recorded tiers follows host memory.
 #[test]
 fn a_cache_owner_marker_with_no_recorded_tiers_leaves_on_a_host_memory_clear() {
     let worker = WorkerWithDpRank::new(7, 0);
     let mut normalizer = ZmqEventNormalizer::new(2);
-    let mut removal = namespace_removal("CPU");
-    if let RawKvEvent::BlockRemoved { ownership, .. } = &mut removal {
-        *ownership = Some("kvcr".to_string());
-    }
     let clear = |medium: &str| RawKvEvent::AllBlocksCleared {
         ownership: Some("kvcr".to_string()),
         medium: Some(medium.to_string()),
+        locality: None,
     };
     for event in [
         owned_by(
@@ -3592,16 +3625,20 @@ fn a_cache_owner_marker_with_no_recorded_tiers_leaves_on_a_host_memory_clear() {
             namespaced_block_stored(1, None, Some("tenant-b"), "CPU"),
             Some("kvcr"),
         ),
-        removal,
-        clear("GPU"),
     ] {
         assert!(
             normalizer
                 .preprocess_residency_with_reason(event, worker)
                 .is_ok()
         );
-        assert!(normalizer.cache_namespaces.contains_key(&(worker, 1)));
     }
+    normalizer.cache_namespace_tiers.clear();
+    assert!(
+        normalizer
+            .preprocess_residency_with_reason(clear("GPU"), worker)
+            .is_ok()
+    );
+    assert!(normalizer.cache_namespaces.contains_key(&(worker, 1)));
     assert!(
         normalizer
             .preprocess_residency_with_reason(clear("CPU"), worker)
@@ -3648,6 +3685,7 @@ fn a_host_memory_clear_keeps_the_full_block_history() {
     let clear = |medium: &str| RawKvEvent::AllBlocksCleared {
         ownership: None,
         medium: Some(medium.to_string()),
+        locality: None,
     };
     let mut normalizer = ZmqEventNormalizer::new(4);
     let store = gpu_block_stored(&[1], &[10, 11, 12, 13], 4);

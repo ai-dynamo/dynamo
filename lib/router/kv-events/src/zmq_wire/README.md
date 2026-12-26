@@ -80,6 +80,11 @@ clear to that tier: `"GPU"` clears the device tier and leaves host memory and
 disk alone. A clear with no `medium`, or with one the parser does not know,
 clears every tier, as before.
 
+A map event that names a `medium` may also carry `locality`, as `BlockStored`
+does. A clear that names a medium and whose `locality` is present and not
+`"LOCAL"` is dropped, as a store or a removal there is. A clear with no
+`medium` resets every block, and its `locality` is not read.
+
 The positional event is the tag and an optional `ownership` slot. It has no
 `medium` slot and always clears every tier.
 
