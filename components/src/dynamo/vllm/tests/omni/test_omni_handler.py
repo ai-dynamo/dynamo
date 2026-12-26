@@ -61,6 +61,11 @@ pytestmark = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def _default_remote_url_policy(monkeypatch):
+    monkeypatch.delenv("DYN_MM_ALLOW_REMOTE_URLS", raising=False)
+
+
 def _live_context() -> MagicMock:
     """A request context whose client never disconnects."""
     context = MagicMock()
