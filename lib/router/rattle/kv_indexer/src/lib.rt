@@ -1,0 +1,2126 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! KV events in, prefix knowledge out: Dynamo's KV indexer, written in Rattle.
+//!
+//! A compressed radix tree over `LocalBlockHash`. Each node holds a run of blocks, its edge,
+//! and each rank that holds the node holds a prefix of that run: its cutoff. A rank that holds
+//! a block holds every block before it back to the root, so a rank is in a child only if it
+//! holds all of the parent. Each rank has a lookup from its `ExternalSequenceBlockHash`es to
+//! where they sit, so stores can name a parent and removals can name blocks. Removing a block
+//! also takes its rank off every block below it, which no longer follows a prefix it holds.
+
+#![targets("x86_64-linux")]
+
+use std::collections::{HashMap, VecDeque};
+
+/// A worker and one of its data-parallel ranks.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct Rank {
+    pub worker_id: u64,
+    pub dp_rank: u32,
+}
+
+/// Why an event was not fully applied.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EventError {
+    ParentBlockNotFound,
+    BlockNotFound,
+    InvalidBlockSequence,
+}
+
+/// One stored block: its sequence hash and the hash of its own tokens.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Block {
+    pub external: u64,
+    pub local: u64,
+}
+
+/// A rank's score for a query: how many leading blocks of the query it holds, and the
+/// sequence hash of the last of them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Score {
+    pub rank: Rank,
+    pub depth: usize,
+    pub last: u64,
+}
+
+/// Scratch for [`Tree::find_matches_into`], kept across queries so that a query
+/// allocates nothing once its buffers have grown.
+#[derive(Drop)]
+pub struct Matcher {
+    scores: Vec<Score>,
+    active: Vec<Owner>,
+    kept: Vec<Owner>,
+    walks: Vec<Walk>,
+}
+
+/// One tree's walk in [`Tree::find_matches_many`].
+#[derive(Drop)]
+struct Walk {
+    /// The node to visit next, or `NONE` once the walk is over.
+    next: u32,
+    depth: u32,
+    last: u64,
+    first: bool,
+    /// The active ranks, sorted, each with its cutoff at the node before `next`.
+    active: Vec<Owner>,
+    /// Folds in reads of `next` made ahead of its visit.
+    warmth: u64,
+}
+
+impl Walk {
+    fn new() -> Walk {
+        Walk { next: NONE, depth: 0, last: 0, first: true, active: Vec::new(), warmth: 0 }
+    }
+}
+
+impl Matcher {
+    pub fn new() -> Matcher {
+        Matcher { scores: Vec::new(), active: Vec::new(), kept: Vec::new(), walks: Vec::new() }
+    }
+
+    /// Forgets the scores gathered so far.
+    pub fn clear(&mut self) {
+        self.scores.clear();
+    }
+
+    /// The scores gathered since the last `clear`, from every tree searched.
+    pub fn scores(&self) -> &[Score] {
+        self.scores.as_slice()
+    }
+}
+
+/// One stored event of a dump. Its blocks are `Dump::blocks[start..end]`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DumpEvent {
+    pub rank: Rank,
+    pub parent: Option<u64>,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// The tree as stored events, parents before children.
+#[derive(Drop)]
+pub struct Dump {
+    pub events: Vec<DumpEvent>,
+    pub blocks: Vec<Block>,
+}
+
+impl Dump {
+    pub fn new() -> Dump {
+        Dump { events: Vec::new(), blocks: Vec::new() }
+    }
+}
+
+const ROOT: u32 = 0;
+/// How many blocks `Tree::map_all` reads ahead.
+const MAP_RUN: usize = 16;
+const NONE: u32 = 0xFFFF_FFFF;
+
+/// A rank that holds a node, and how many of the node's leading blocks it holds (at least 1).
+#[derive(Clone, Copy)]
+struct Owner {
+    rank: u32,
+    cutoff: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Child {
+    local: u64,
+    node: u32,
+}
+
+/// Where a held block sits: a node and a position on its edge. A split moves a node's tail
+/// to a new child, and an entry past the end of an edge continues there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Spot {
+    node: u32,
+    pos: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Slot {
+    key: u64,
+    spot: Spot,
+}
+
+const EMPTY_SLOT: Slot = Slot { key: 0, spot: Spot { node: NONE, pos: 0 } };
+
+/// A rank's blocks: an open-addressed table from sequence hash to `Spot`, with linear probing
+/// and backward-shift deletion. Key 0 marks an empty slot, so a block hashed to 0 is kept
+/// aside. The table is never more than three quarters full, so every probe ends.
+#[derive(Drop)]
+struct Lookup {
+    /// Empty, or a power of two long.
+    slots: Vec<Slot>,
+    len: usize,
+    zero: Option<Spot>,
+}
+
+impl Lookup {
+    fn new() -> Lookup {
+        Lookup { slots: Vec::new(), len: 0, zero: None }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the next new key makes the table grow.
+    fn full(&self) -> bool {
+        self.len.saturating_add(1).saturating_mul(2) > self.slots.len()
+    }
+
+    /// An empty table with room for `n` keys before it grows.
+    fn with_room(n: usize) -> Lookup {
+        let wanted = n.saturating_mul(2).saturating_add(2);
+        let mut size: usize = 16;
+        while size < wanted && size < 0x4000_0000_0000_0000 {
+            size = size.saturating_mul(2);
+        }
+        let mut slots: Vec<Slot> = Vec::new();
+        slots.resize(size, EMPTY_SLOT);
+        Lookup { slots, len: 0, zero: None }
+    }
+
+    /// Empties the table and gives it `size` slots, reusing its memory.
+    fn reset(&mut self, size: usize) {
+        self.slots.clear();
+        self.slots.resize(size, EMPTY_SLOT);
+        self.len = 0;
+        self.zero = None;
+    }
+
+    fn mask(&self) -> usize {
+        self.slots.len().wrapping_sub(1)
+    }
+
+    fn home(&self, key: u64) -> usize {
+        // A product's low bits only see the key's low bits, so fold the high half down
+        // before taking them: keys that differ only in high bits must not share a home.
+        let mixed = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let folded = (mixed ^ (mixed >> 32)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        ((folded >> 32) as usize) & self.mask()
+    }
+
+    fn get(&self, key: u64) -> Option<Spot> {
+        if key == 0 {
+            return self.zero;
+        }
+        if self.slots.is_empty() {
+            return None;
+        }
+        let mask = self.mask();
+        let mut at = self.home(key);
+        loop {
+            match self.slots.get(at) {
+                Some(slot) => {
+                    if slot.key == key {
+                        return Some(slot.spot);
+                    }
+                    if slot.key == 0 {
+                        return None;
+                    }
+                }
+                None => return None,
+            }
+            at = at.wrapping_add(1) & mask;
+        }
+    }
+
+    /// The key in the slot `key` hashes to, read only to bring that slot into cache.
+    fn peek(&self, key: u64) -> u64 {
+        match self.slots.get(self.home(key)) {
+            Some(slot) => slot.key,
+            None => 0,
+        }
+    }
+
+    fn contains(&self, key: u64) -> bool {
+        self.get(key).is_some()
+    }
+
+    fn grow(&mut self) {
+        let size = if self.slots.is_empty() { 16 } else { self.slots.len().saturating_mul(2) };
+        let mut slots: Vec<Slot> = Vec::new();
+        slots.resize(size, EMPTY_SLOT);
+        let old = std::mem::replace(&mut self.slots, slots);
+        let mask = self.mask();
+        for slot in old.iter() {
+            if slot.key == 0 {
+                continue;
+            }
+            let mut at = self.home(slot.key);
+            loop {
+                match self.slots.get_mut(at) {
+                    Some(target) => {
+                        if target.key == 0 {
+                            *target = *slot;
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+                at = at.wrapping_add(1) & mask;
+            }
+        }
+    }
+
+    /// Sets where `key` sits, and returns where it sat before.
+    fn insert(&mut self, key: u64, spot: Spot) -> Option<Spot> {
+        if key == 0 {
+            let old = self.zero;
+            if old.is_none() {
+                self.len = self.len.saturating_add(1);
+            }
+            self.zero = Some(spot);
+            return old;
+        }
+        if self.len.saturating_add(1).saturating_mul(2) > self.slots.len() {
+            self.grow();
+        }
+        let mask = self.mask();
+        let mut at = self.home(key);
+        loop {
+            match self.slots.get_mut(at) {
+                Some(slot) => {
+                    if slot.key == key {
+                        let old = slot.spot;
+                        slot.spot = spot;
+                        return Some(old);
+                    }
+                    if slot.key == 0 {
+                        slot.key = key;
+                        slot.spot = spot;
+                        self.len = self.len.saturating_add(1);
+                        return None;
+                    }
+                }
+                None => return None,
+            }
+            at = at.wrapping_add(1) & mask;
+        }
+    }
+
+    /// Puts `key` at `spot` unless it is there already, and returns where it sat.
+    fn insert_new(&mut self, key: u64, spot: Spot) -> Option<Spot> {
+        if key == 0 {
+            if let Some(old) = self.zero {
+                return Some(old);
+            }
+            self.len = self.len.saturating_add(1);
+            self.zero = Some(spot);
+            return None;
+        }
+        if self.len.saturating_add(1).saturating_mul(2) > self.slots.len() {
+            self.grow();
+        }
+        let mask = self.mask();
+        let mut at = self.home(key);
+        loop {
+            match self.slots.get_mut(at) {
+                Some(slot) => {
+                    if slot.key == key {
+                        return Some(slot.spot);
+                    }
+                    if slot.key == 0 {
+                        slot.key = key;
+                        slot.spot = spot;
+                        self.len = self.len.saturating_add(1);
+                        return None;
+                    }
+                }
+                None => return None,
+            }
+            at = at.wrapping_add(1) & mask;
+        }
+    }
+
+    fn remove(&mut self, key: u64) -> Option<Spot> {
+        if key == 0 {
+            let old = self.zero;
+            if old.is_some() {
+                self.len = self.len.saturating_sub(1);
+            }
+            self.zero = None;
+            return old;
+        }
+        if self.slots.is_empty() {
+            return None;
+        }
+        let mask = self.mask();
+        let mut hole = self.home(key);
+        let mut found = EMPTY_SLOT.spot;
+        loop {
+            match self.slots.get(hole) {
+                Some(slot) => {
+                    if slot.key == key {
+                        found = slot.spot;
+                        break;
+                    }
+                    if slot.key == 0 {
+                        return None;
+                    }
+                }
+                None => return None,
+            }
+            hole = hole.wrapping_add(1) & mask;
+        }
+        self.len = self.len.saturating_sub(1);
+        // Pull back each later entry of the run that may sit at the hole.
+        let mut next = hole;
+        loop {
+            next = next.wrapping_add(1) & mask;
+            let moved = match self.slots.get(next) {
+                Some(slot) => *slot,
+                None => break,
+            };
+            if moved.key == 0 {
+                break;
+            }
+            let home = self.home(moved.key);
+            if (next.wrapping_sub(home) & mask) >= (next.wrapping_sub(hole) & mask) {
+                if let Some(slot) = self.slots.get_mut(hole) {
+                    *slot = moved;
+                }
+                hole = next;
+            }
+        }
+        if let Some(slot) = self.slots.get_mut(hole) {
+            *slot = EMPTY_SLOT;
+        }
+        Some(found)
+    }
+
+    fn entries(&self) -> Vec<(u64, Spot)> {
+        let mut entries: Vec<(u64, Spot)> = Vec::new();
+        if let Some(spot) = self.zero {
+            entries.push((0, spot));
+        }
+        for slot in self.slots.iter() {
+            if slot.key != 0 {
+                entries.push((slot.key, slot.spot));
+            }
+        }
+        entries
+    }
+}
+
+#[derive(Drop)]
+struct Node {
+    locals: Vec<u64>,
+    externals: Vec<u64>,
+    /// Sorted by rank.
+    owners: Vec<Owner>,
+    /// Sorted by the first local hash of each child.
+    children: Vec<Child>,
+    parent: u32,
+    /// The node that took this node's tail when it last split, or `NONE`.
+    continuation: u32,
+}
+
+impl Node {
+    fn new(parent: u32) -> Node {
+        Node {
+            locals: Vec::new(),
+            externals: Vec::new(),
+            owners: Vec::new(),
+            children: Vec::new(),
+            parent,
+            continuation: NONE,
+        }
+    }
+
+    fn len(&self) -> u32 {
+        let len = self.locals.len();
+        if len > 0xFFFF_FFFE {
+            return 0xFFFF_FFFE;
+        }
+        len as u32
+    }
+
+    /// Where `rank` is in `owners`, or where it would go.
+    fn owner(&self, rank: u32) -> (bool, usize) {
+        let mut low: usize = 0;
+        let mut high: usize = self.owners.len();
+        while low < high {
+            let mid = low.saturating_add(high.saturating_sub(low) / 2);
+            match self.owners.get(mid) {
+                Some(owner) => {
+                    if owner.rank < rank {
+                        low = mid.saturating_add(1);
+                    } else {
+                        high = mid;
+                    }
+                }
+                None => break,
+            }
+        }
+        match self.owners.get(low) {
+            Some(owner) => (owner.rank == rank, low),
+            None => (false, low),
+        }
+    }
+
+    fn cutoff(&self, rank: u32) -> u32 {
+        let (found, at) = self.owner(rank);
+        if !found {
+            return 0;
+        }
+        match self.owners.get(at) {
+            Some(owner) => owner.cutoff,
+            None => 0,
+        }
+    }
+
+    /// Where the child that starts with `local` is in `children`, or where it would go.
+    fn child_at(&self, local: u64) -> (bool, usize) {
+        let mut low: usize = 0;
+        let mut high: usize = self.children.len();
+        while low < high {
+            let mid = low.saturating_add(high.saturating_sub(low) / 2);
+            match self.children.get(mid) {
+                Some(child) => {
+                    if child.local < local {
+                        low = mid.saturating_add(1);
+                    } else {
+                        high = mid;
+                    }
+                }
+                None => break,
+            }
+        }
+        match self.children.get(low) {
+            Some(child) => (child.local == local, low),
+            None => (false, low),
+        }
+    }
+
+    fn child(&self, local: u64) -> Option<u32> {
+        if self.children.len() <= 8 {
+            for child in self.children.iter() {
+                if child.local == local {
+                    return Some(child.node);
+                }
+            }
+            return None;
+        }
+        let (found, at) = self.child_at(local);
+        if !found {
+            return None;
+        }
+        match self.children.get(at) {
+            Some(child) => Some(child.node),
+            None => None,
+        }
+    }
+
+    fn max_cutoff(&self) -> u32 {
+        let mut max: u32 = 0;
+        for owner in self.owners.iter() {
+            if owner.cutoff > max {
+                max = owner.cutoff;
+            }
+        }
+        max
+    }
+
+    fn external(&self, pos: u32) -> u64 {
+        match self.externals.get(pos as usize) {
+            Some(external) => *external,
+            None => 0,
+        }
+    }
+}
+
+#[derive(Drop)]
+struct RankState {
+    rank: Rank,
+    live: bool,
+    /// How many blocks the rank holds.
+    count: usize,
+    /// The nodes the rank holds blocks on, keyed by index.
+    nodes: Lookup,
+    /// Where the rank holds blocks whose sequence hash `Tree::blocks` maps to another block.
+    extra: Lookup,
+}
+
+/// The index. Node 0 is the root, which holds no block.
+#[derive(Drop)]
+pub struct Tree {
+    nodes: Vec<Node>,
+    free: Vec<u32>,
+    ranks: Vec<RankState>,
+    free_ranks: Vec<u32>,
+    rank_ids: HashMap<Rank, u32>,
+    /// Each structural anchor's node, by its sequence hash. An anchor's node has no parent:
+    /// it heads a subtree whose prefix another index holds.
+    anchors: HashMap<u64, u32>,
+    /// Where each block's sequence hash sits. A block whose hash another block already has
+    /// is found through its owners' `extra` instead.
+    blocks: Lookup,
+    /// The table `purge` fills next, kept so that its pages stay mapped.
+    spare: Lookup,
+    /// How many `extra` entries the ranks have.
+    conflicts: usize,
+    /// How many blocks have left the tree since `blocks` last dropped its stale entries.
+    dead: usize,
+    /// What warming the lookup slots read; kept so the reads stay.
+    warmth: u64,
+    /// Whether the last `store` got past its checks, and the block it extended.
+    started: bool,
+    start: Spot,
+    /// The blocks the last `remove` released, as node and position pairs.
+    trail: Vec<u32>,
+    stack: Vec<u32>,
+    released: Vec<u32>,
+}
+
+impl Tree {
+    pub fn new() -> Tree {
+        let mut nodes = Vec::new();
+        nodes.push(Node::new(NONE));
+        Tree {
+            nodes,
+            free: Vec::new(),
+            ranks: Vec::new(),
+            free_ranks: Vec::new(),
+            rank_ids: HashMap::new(),
+            anchors: HashMap::new(),
+            blocks: Lookup::new(),
+            spare: Lookup::new(),
+            conflicts: 0,
+            dead: 0,
+            warmth: 0,
+            started: false,
+            start: Spot { node: ROOT, pos: 0 },
+            trail: Vec::new(),
+            stack: Vec::new(),
+            released: Vec::new(),
+        }
+    }
+
+    fn allocate(&mut self, parent: u32) -> u32 {
+        if let Some(index) = self.free.pop() {
+            if let Some(slot) = self.nodes.get_mut(index as usize) {
+                *slot = Node::new(parent);
+                return index;
+            }
+        }
+        let index = self.nodes.len();
+        if index >= 0xFFFF_FFFF {
+            panic!("the KV index has too many nodes");
+        }
+        self.nodes.push(Node::new(parent));
+        index as u32
+    }
+
+    fn node(&self, index: u32) -> Option<&Node> {
+        self.nodes.get(index as usize)
+    }
+
+    fn node_mut(&mut self, index: u32) -> Option<&mut Node> {
+        self.nodes.get_mut(index as usize)
+    }
+
+
+    /// Where `spot` names now, following splits, or `None` if it names nothing.
+    fn resolve(&self, spot: Spot, external: u64) -> Option<Spot> {
+        let mut node = spot.node;
+        let mut pos = spot.pos;
+        loop {
+            let current = match self.node(node) {
+                Some(current) => current,
+                None => return None,
+            };
+            let len = current.len();
+            if pos < len {
+                if current.external(pos) == external {
+                    return Some(Spot { node, pos });
+                }
+                return None;
+            }
+            if current.continuation == NONE {
+                return None;
+            }
+            pos = pos.saturating_sub(len);
+            node = current.continuation;
+        }
+    }
+
+
+    /// As `warm_keys`, for the blocks of `blocks` from `from` on.
+    fn warm_blocks(&mut self, blocks: &[Block], from: usize) {
+        let mut warmth = self.warmth;
+        let mut at = from;
+        while at < blocks.len() {
+            if let Some(block) = blocks.get(at) {
+                warmth = warmth ^ self.blocks.peek(block.external);
+            }
+            at = at.saturating_add(1);
+        }
+        self.warmth = warmth;
+    }
+
+    /// Whether `rank` holds the block at `spot`.
+    fn holds(&self, rank: u32, spot: Spot) -> bool {
+        match self.node(spot.node) {
+            Some(n) => n.cutoff(rank) > spot.pos,
+            None => false,
+        }
+    }
+
+    /// Where `rank` holds `external` through its own entry.
+    fn own(&self, rank: u32, external: u64) -> Option<Spot> {
+        let spot = match self.ranks.get(rank as usize) {
+            Some(state) => match state.extra.get(external) {
+                Some(spot) => spot,
+                None => return None,
+            },
+            None => return None,
+        };
+        match self.resolve(spot, external) {
+            Some(now) => {
+                if self.holds(rank, now) {
+                    Some(now)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        }
+    }
+
+    /// Where `external` sits for `rank`, which may not hold it.
+    fn find(&self, rank: u32, external: u64) -> Option<Spot> {
+        if self.conflicts > 0 {
+            if let Some(spot) = self.own(rank, external) {
+                return Some(spot);
+            }
+        }
+        match self.blocks.get(external) {
+            Some(spot) => self.resolve(spot, external),
+            None => None,
+        }
+    }
+
+    /// As `find`, repairing the shared entry if a split moved its block.
+    fn locate(&mut self, rank: u32, external: u64) -> Option<Spot> {
+        if self.conflicts > 0 {
+            if let Some(spot) = self.own(rank, external) {
+                return Some(spot);
+            }
+        }
+        let spot = match self.blocks.get(external) {
+            Some(spot) => spot,
+            None => return None,
+        };
+        let found = self.resolve(spot, external);
+        if let Some(now) = found {
+            if now != spot {
+                self.blocks.insert(external, now);
+            }
+        }
+        found
+    }
+
+    /// Makes `external` find the block at `here` for `rank`. Returns whether that is new.
+    fn map(&mut self, rank: u32, external: u64, here: Spot) -> bool {
+        if self.blocks.full() && self.dead.saturating_mul(2) >= self.blocks.len() {
+            self.purge();
+        }
+        let spot = match self.blocks.insert_new(external, here) {
+            Some(spot) => spot,
+            None => return true,
+        };
+        if spot == here {
+            return false;
+        }
+        match self.resolve(spot, external) {
+            None => {
+                self.blocks.insert(external, here);
+                true
+            }
+            Some(now) => {
+                if now == here {
+                    self.blocks.insert(external, here);
+                    return false;
+                }
+                let previous = match self.ranks.get_mut(rank as usize) {
+                    Some(state) => state.extra.insert(external, here),
+                    None => return false,
+                };
+                match previous {
+                    None => {
+                        self.conflicts = self.conflicts.saturating_add(1);
+                        true
+                    }
+                    Some(old) => old != here,
+                }
+            }
+        }
+    }
+
+    /// Drops the shared entries of blocks that left the tree. A block leaving keeps its
+    /// entry until then; `resolve` rejects it, since its spot no longer holds the hash.
+    fn purge(&mut self) {
+        let mut kept = std::mem::replace(&mut self.spare, Lookup::new());
+        kept.reset(self.blocks.slots.len());
+        if self.conflicts == 0 {
+            // No hash sits in two places, so the table is every block of the tree, each at
+            // its own place. Reading the tree in order avoids a lookup per entry.
+            self.map_all(&mut kept);
+            self.spare = std::mem::replace(&mut self.blocks, kept);
+            self.dead = 0;
+            return;
+        }
+        for slot in self.blocks.slots.iter() {
+            if slot.key != 0 {
+                if let Some(now) = self.resolve(slot.spot, slot.key) {
+                    kept.insert(slot.key, now);
+                }
+            }
+        }
+        if let Some(spot) = self.blocks.zero {
+            if let Some(now) = self.resolve(spot, 0) {
+                kept.insert(0, now);
+            }
+        }
+        self.spare = std::mem::replace(&mut self.blocks, kept);
+        self.dead = 0;
+    }
+
+    /// Puts every block of the tree in `table`, a run of a node's blocks at a time: first
+    /// reading each one's slot, so that the misses overlap, then filling them.
+    fn map_all(&mut self, table: &mut Lookup) {
+        let mut warmth = self.warmth;
+        let mut index: usize = 1;
+        while index < self.nodes.len() {
+            if let Some(n) = self.nodes.get(index) {
+                let len = n.externals.len();
+                let mut start: usize = 0;
+                while start < len {
+                    let mut end = start.saturating_add(MAP_RUN);
+                    if end > len {
+                        end = len;
+                    }
+                    let mut at = start;
+                    while at < end {
+                        if let Some(external) = n.externals.get(at) {
+                            warmth = warmth ^ table.peek(*external);
+                        }
+                        at = at.saturating_add(1);
+                    }
+                    at = start;
+                    while at < end {
+                        if let Some(external) = n.externals.get(at) {
+                            if index <= 0xFFFF_FFFF && at <= 0xFFFF_FFFF {
+                                let spot = Spot { node: index as u32, pos: at as u32 };
+                                table.insert(*external, spot);
+                            }
+                        }
+                        at = at.saturating_add(1);
+                    }
+                    start = end;
+                }
+            }
+            index = index.saturating_add(1);
+        }
+        self.warmth = warmth;
+    }
+
+    /// The block next to `spot` whose sequence hash is `external`, if `rank` holds it.
+    fn near(&self, rank: u32, spot: Spot, external: u64) -> Option<Spot> {
+        let n = match self.node(spot.node) {
+            Some(n) => n,
+            None => return None,
+        };
+        let next = spot.pos.saturating_add(1);
+        if next < n.len() && n.external(next) == external && n.cutoff(rank) > next {
+            return Some(Spot { node: spot.node, pos: next });
+        }
+        if spot.pos > 0 {
+            let before = spot.pos.saturating_sub(1);
+            if n.external(before) == external && n.cutoff(rank) > before {
+                return Some(Spot { node: spot.node, pos: before });
+            }
+            return None;
+        }
+        let parent = n.parent;
+        match self.node(parent) {
+            Some(above) => {
+                let len = above.len();
+                if len == 0 {
+                    return None;
+                }
+                let last = len.saturating_sub(1);
+                if above.external(last) == external && above.cutoff(rank) > last {
+                    Some(Spot { node: parent, pos: last })
+                } else {
+                    None
+                }
+            }
+            None => None,
+        }
+    }
+
+    /// Splits `node` before position `at`, which moves the tail and the children to a new
+    /// child. Returns the new child.
+    fn split(&mut self, node: u32, at: u32) -> u32 {
+        let suffix = self.allocate(node);
+        let mut tail = Node::new(node);
+        if let Some(head) = self.node_mut(node) {
+            tail.locals = head.locals.split_off(at as usize);
+            tail.externals = head.externals.split_off(at as usize);
+            tail.children = std::mem::take(&mut head.children);
+            tail.continuation = head.continuation;
+            for owner in head.owners.iter_mut() {
+                if owner.cutoff > at {
+                    tail.owners.push(Owner { rank: owner.rank, cutoff: owner.cutoff.saturating_sub(at) });
+                    owner.cutoff = at;
+                }
+            }
+            let first = match tail.locals.first() {
+                Some(local) => *local,
+                None => 0,
+            };
+            head.children.push(Child { local: first, node: suffix });
+            head.continuation = suffix;
+        }
+        for child in tail.children.iter() {
+            if let Some(moved) = self.nodes.get_mut(child.node as usize) {
+                moved.parent = suffix;
+            }
+        }
+        for owner in tail.owners.iter() {
+            if let Some(state) = self.ranks.get_mut(owner.rank as usize) {
+                state.nodes.insert(suffix as u64, Spot { node: suffix, pos: 0 });
+            }
+        }
+        if let Some(slot) = self.node_mut(suffix) {
+            *slot = tail;
+        }
+        suffix
+    }
+
+    fn add_child(&mut self, parent: u32, block: Block) -> u32 {
+        let child = self.allocate(parent);
+        if let Some(node) = self.node_mut(child) {
+            node.locals.push(block.local);
+            node.externals.push(block.external);
+        }
+        if let Some(node) = self.node_mut(parent) {
+            let (_, at) = node.child_at(block.local);
+            node.children.insert(at, Child { local: block.local, node: child });
+        }
+        child
+    }
+
+    /// Unlinks a node that holds no owner and no child, then its parent if it is now the
+    /// same. A childless node that its owners don't hold to the end gives up that tail.
+    fn settle(&mut self, index: u32) {
+        let mut current = index;
+        while current != ROOT {
+            let (parent, first, from, len) = match self.node(current) {
+                Some(node) => {
+                    // A live node other than the root has a block, and a freed one has none.
+                    if node.locals.is_empty() || !node.children.is_empty() {
+                        return;
+                    }
+                    let max = node.max_cutoff();
+                    if max >= node.len() {
+                        return;
+                    }
+                    let first = match node.locals.first() {
+                        Some(local) => *local,
+                        None => 0,
+                    };
+                    (node.parent, first, max, node.len())
+                }
+                None => return,
+            };
+            self.dead = self.dead.saturating_add(len.saturating_sub(from) as usize);
+            match self.node_mut(current) {
+                Some(node) => {
+                    node.continuation = NONE;
+                    if from > 0 {
+                        node.locals.truncate(from as usize);
+                        node.externals.truncate(from as usize);
+                        return;
+                    }
+                    node.locals = Vec::new();
+                    node.externals = Vec::new();
+                    node.owners = Vec::new();
+                }
+                None => return,
+            }
+            if let Some(above) = self.node_mut(parent) {
+                let (found, at) = above.child_at(first);
+                if found && at < above.children.len() {
+                    above.children.remove(at);
+                }
+                if above.continuation == current {
+                    above.continuation = NONE;
+                }
+            }
+            self.free.push(current);
+            current = parent;
+        }
+    }
+
+    /// Takes away the cutoff of `rank` on `node` from `from` on. Returns its old cutoff,
+    /// or `None` if it held nothing there.
+    fn cut(&mut self, rank: u32, node: u32, from: u32) -> Option<u32> {
+        let old = match self.node_mut(node) {
+            Some(current) => {
+                let (found, at) = current.owner(rank);
+                if !found {
+                    return None;
+                }
+                let old = match current.owners.get(at) {
+                    Some(owner) => owner.cutoff,
+                    None => return None,
+                };
+                if old <= from {
+                    return None;
+                }
+                if from == 0 {
+                    if at < current.owners.len() {
+                        current.owners.remove(at);
+                    }
+                } else if let Some(owner) = current.owners.get_mut(at) {
+                    owner.cutoff = from;
+                }
+                old
+            }
+            None => return None,
+        };
+        if let Some(state) = self.ranks.get_mut(rank as usize) {
+            state.count = state.count.saturating_sub(old.saturating_sub(from) as usize);
+            if from == 0 {
+                state.nodes.remove(node as u64);
+            }
+        }
+        Some(old)
+    }
+
+    /// Takes from `rank` the blocks of `node` from `pos` on, and every block below them.
+    fn release(&mut self, rank: u32, node: u32, pos: u32) {
+        let mut stack = std::mem::take(&mut self.stack);
+        let mut released = std::mem::take(&mut self.released);
+        stack.clear();
+        released.clear();
+        stack.push(node);
+        let mut from = pos;
+        while let Some(current) = stack.pop() {
+            if let Some(old) = self.cut(rank, current, from) {
+                if let Some(n) = self.nodes.get(current as usize) {
+                    if old == n.len() {
+                        for child in n.children.iter() {
+                            stack.push(child.node);
+                        }
+                    }
+                }
+                released.push(current);
+            }
+            from = 0;
+        }
+        // A node released after its parent is deeper, so it settles first.
+        while let Some(current) = released.pop() {
+            self.settle(current);
+        }
+        self.stack = stack;
+        self.released = released;
+    }
+
+    fn rank_id(&self, rank: Rank) -> Option<u32> {
+        match self.rank_ids.get(&rank) {
+            Some(id) => Some(*id),
+            None => None,
+        }
+    }
+
+    /// Registers a rank, as every event does before it is applied.
+    pub fn touch(&mut self, rank: Rank) -> u32 {
+        if let Some(id) = self.rank_ids.get(&rank) {
+            return *id;
+        }
+        let state = RankState {
+            rank,
+            live: true,
+            count: 0,
+            nodes: Lookup::new(),
+            extra: Lookup::new(),
+        };
+        if let Some(id) = self.free_ranks.pop() {
+            if let Some(slot) = self.ranks.get_mut(id as usize) {
+                *slot = state;
+                self.rank_ids.insert(rank, id);
+                return id;
+            }
+        }
+        let id = self.ranks.len();
+        if id >= 0xFFFF_FFFF {
+            panic!("the KV index has too many ranks");
+        }
+        self.ranks.push(state);
+        self.rank_ids.insert(rank, id as u32);
+        id as u32
+    }
+
+    /// Notes that `rank` holds `node` through `pos`. Returns whether that is new.
+    fn cover(&mut self, rank: u32, node: u32, pos: u32) -> bool {
+        let wanted = pos.saturating_add(1);
+        let (added, fresh) = match self.node_mut(node) {
+            Some(current) => {
+                let (found, at) = current.owner(rank);
+                if found {
+                    match current.owners.get_mut(at) {
+                        Some(owner) => {
+                            if owner.cutoff >= wanted {
+                                return false;
+                            }
+                            let added = wanted.saturating_sub(owner.cutoff);
+                            owner.cutoff = wanted;
+                            (added, false)
+                        }
+                        None => return false,
+                    }
+                } else {
+                    current.owners.insert(at, Owner { rank, cutoff: wanted });
+                    (wanted, true)
+                }
+            }
+            None => return false,
+        };
+        if let Some(state) = self.ranks.get_mut(rank as usize) {
+            state.count = state.count.saturating_add(added as usize);
+            if fresh {
+                state.nodes.insert(node as u64, Spot { node, pos: 0 });
+            }
+        }
+        true
+    }
+
+    /// Whether `index` is an anchor's node, which heads a subtree and never grows.
+    fn anchored(&self, index: u32) -> bool {
+        if index == ROOT {
+            return false;
+        }
+        match self.node(index) {
+            Some(n) => n.parent == NONE,
+            None => false,
+        }
+    }
+
+    /// The live node of the anchor `id`, if it has one.
+    fn anchor_node(&self, id: u64) -> Option<u32> {
+        let index = match self.anchors.get(&id) {
+            Some(index) => *index,
+            None => return None,
+        };
+        if !self.anchored(index) {
+            return None;
+        }
+        match self.node(index) {
+            Some(n) => {
+                if n.len() == 1 && n.external(0) == id {
+                    Some(index)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        }
+    }
+
+    /// Installs the structural anchor `id`, a block whose prefix another index holds, and
+    /// gives it to `rank`, so that stores can name it as their parent. `mapped` keeps the
+    /// block lookups up to date. Installing an anchor twice reuses its node.
+    pub fn anchor(&mut self, rank: Rank, id: u64, local: u64, mapped: bool) {
+        let r = self.touch(rank);
+        let node = match self.anchor_node(id) {
+            Some(node) => node,
+            None => {
+                let node = self.allocate(NONE);
+                if let Some(fresh) = self.node_mut(node) {
+                    fresh.locals.push(local);
+                    fresh.externals.push(id);
+                }
+                self.anchors.insert(id, node);
+                node
+            }
+        };
+        if mapped {
+            self.map(r, id, Spot { node, pos: 0 });
+        }
+        self.cover(r, node, 0);
+    }
+
+    /// Applies a stored event: `blocks` extend the block that `parent` names, or the root.
+    /// Returns whether the tree changed.
+    pub fn store(&mut self, rank: Rank, parent: Option<u64>, blocks: &[Block]) -> Result<bool, EventError> {
+        let r = self.touch(rank);
+        self.started = false;
+        let mut node = ROOT;
+        let mut pos: u32 = 0;
+        if let Some(parent_hash) = parent {
+            for block in blocks {
+                if block.external == parent_hash {
+                    return Err(EventError::InvalidBlockSequence);
+                }
+            }
+            match self.locate(r, parent_hash) {
+                Some(spot) => {
+                    let cutoff = match self.node(spot.node) {
+                        Some(n) => n.cutoff(r),
+                        None => 0,
+                    };
+                    if cutoff <= spot.pos {
+                        return Err(EventError::ParentBlockNotFound);
+                    }
+                    node = spot.node;
+                    pos = spot.pos;
+                }
+                None => return Err(EventError::ParentBlockNotFound),
+            }
+        }
+        self.started = true;
+        self.start = Spot { node, pos };
+        self.store_from(r, node, pos, blocks, true)
+    }
+
+    /// Whether the last `store` got past its checks.
+    pub fn started(&self) -> bool {
+        self.started
+    }
+
+    /// The node of the block the last `store` extended.
+    pub fn start_node(&self) -> u32 {
+        self.start.node
+    }
+
+    /// The position of the block the last `store` extended.
+    pub fn start_pos(&self) -> u32 {
+        self.start.pos
+    }
+
+    /// The blocks the last `remove` released, as node and position pairs.
+    pub fn trail(&self) -> &[u32] {
+        self.trail.as_slice()
+    }
+
+    /// Replays, on a copy of this tree that has seen the same changes, a `store` that
+    /// extended the block at `node` and `pos`, or that stopped at its checks if `started`
+    /// is false. The copy keeps no block lookups: it answers matches only.
+    pub fn replay_store(
+        &mut self,
+        rank: Rank,
+        started: bool,
+        node: u32,
+        pos: u32,
+        blocks: &[Block],
+    ) -> Result<bool, EventError> {
+        let r = self.touch(rank);
+        if !started {
+            return Ok(false);
+        }
+        self.store_from(r, node, pos, blocks, false)
+    }
+
+    /// Replays, on a copy as for `replay_store`, a `remove` that released `trail`.
+    pub fn replay_remove(&mut self, rank: Rank, trail: &[u32]) {
+        let r = self.touch(rank);
+        let mut at: usize = 0;
+        while at.saturating_add(1) < trail.len() {
+            let node = match trail.get(at) {
+                Some(node) => *node,
+                None => return,
+            };
+            let pos = match trail.get(at.saturating_add(1)) {
+                Some(pos) => *pos,
+                None => return,
+            };
+            self.release(r, node, pos);
+            at = at.saturating_add(2);
+        }
+    }
+
+    /// Extends the block at `node` and `pos` with `blocks` for rank `r`. `mapped` keeps
+    /// the block lookups up to date.
+    fn store_from(
+        &mut self,
+        r: u32,
+        node: u32,
+        pos: u32,
+        blocks: &[Block],
+        mapped: bool,
+    ) -> Result<bool, EventError> {
+        let mut node = node;
+        let mut pos = pos;
+        let mut changed = false;
+        let mut index: usize = 0;
+        let mut warmed = false;
+        // Whether the rank must still be given (node, pos). A walk only ever covers a run of
+        // a node's blocks that starts at one it holds, so covering the last one, as it
+        // leaves the node, covers the run.
+        let mut owed = false;
+        // Whether (node, pos) ends a leaf that this walk made or grew: every later block is
+        // new, and goes on its end.
+        let mut appending = false;
+        for block in blocks {
+            index = index.saturating_add(1);
+            if appending {
+                if let Some(n) = self.node_mut(node) {
+                    n.locals.push(block.local);
+                    n.externals.push(block.external);
+                    n.continuation = NONE;
+                }
+                pos = pos.saturating_add(1);
+                if mapped && self.map(r, block.external, Spot { node, pos }) {
+                    changed = true;
+                }
+                continue;
+            }
+            let mut created = false;
+            // Step to the block after (node, pos) along `block.local`.
+            let (len, inside, next_local, step_child, leaf) = match self.node(node) {
+                Some(n) => {
+                    let len = n.len();
+                    let inside = node != ROOT && pos.saturating_add(1) < len;
+                    let next_local = match n.locals.get(pos.saturating_add(1) as usize) {
+                        Some(local) => *local,
+                        None => 0,
+                    };
+                    let step_child = if inside { None } else { n.child(block.local) };
+                    (len, inside, next_local, step_child, n.children.is_empty())
+                }
+                None => return Err(EventError::InvalidBlockSequence),
+            };
+            if inside {
+                if next_local == block.local {
+                    pos = pos.saturating_add(1);
+                } else {
+                    if owed && self.cover(r, node, pos) {
+                        changed = true;
+                    }
+                    self.split(node, pos.saturating_add(1));
+                    node = self.add_child(node, *block);
+                    pos = 0;
+                    changed = true;
+                    created = true;
+                }
+            } else {
+                match step_child {
+                    Some(child) => {
+                        if owed && self.cover(r, node, pos) {
+                            changed = true;
+                        }
+                        node = child;
+                        pos = 0;
+                    }
+                    None => {
+                        if node != ROOT && leaf && !self.anchored(node) {
+                            if let Some(n) = self.node_mut(node) {
+                                n.locals.push(block.local);
+                                n.externals.push(block.external);
+                                n.continuation = NONE;
+                            }
+                            pos = len;
+                        } else {
+                            if owed && self.cover(r, node, pos) {
+                                changed = true;
+                            }
+                            node = self.add_child(node, *block);
+                            pos = 0;
+                        }
+                        changed = true;
+                        created = true;
+                    }
+                }
+            }
+            owed = true;
+            // A block that was already in the tree is mapped already, unless its sequence hash
+            // may be another block's too.
+            if mapped && created && !warmed {
+                // Every block after a new one is new too, so each will be mapped.
+                warmed = true;
+                self.warm_blocks(blocks, index);
+            }
+            if mapped && (created || self.conflicts > 0) {
+                let external = match self.node(node) {
+                    Some(n) => n.external(pos),
+                    None => block.external,
+                };
+                if self.map(r, external, Spot { node, pos }) {
+                    changed = true;
+                }
+            }
+            appending = created;
+        }
+        if owed && self.cover(r, node, pos) {
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    /// Releases the block at `spot` for rank `r`, and logs it in `trail`.
+    fn release_logged(&mut self, r: u32, spot: Spot) {
+        self.release(r, spot.node, spot.pos);
+        self.trail.push(spot.node);
+        self.trail.push(spot.pos);
+    }
+
+    /// Applies a removed event. Every block is tried, and the first miss is reported.
+    pub fn remove(&mut self, rank: Rank, blocks: &[u64]) -> Result<(), EventError> {
+        let r = self.touch(rank);
+        self.trail.clear();
+        let mut result = Ok(());
+        // A removal usually names neighbouring blocks, which `near` finds without a lookup.
+        let mut hint: Option<Spot> = None;
+        // A found block whose release waits: a run of blocks each just before the last,
+        // releases once, at the first block of the run.
+        let mut pending: Option<Spot> = None;
+        for external in blocks {
+            let mut joined = false;
+            if let Some(last) = pending {
+                if last.pos > 0 {
+                    let before = last.pos.saturating_sub(1);
+                    if let Some(n) = self.node(last.node) {
+                        if n.external(before) == *external && n.cutoff(r) > before {
+                            pending = Some(Spot { node: last.node, pos: before });
+                            joined = true;
+                        }
+                    }
+                }
+                if !joined {
+                    self.release_logged(r, last);
+                    pending = None;
+                    hint = Some(last);
+                }
+            }
+            if !joined {
+                let mut found = match hint {
+                    Some(last) => self.near(r, last, *external),
+                    None => None,
+                };
+                if found.is_none() {
+                    if let Some(spot) = self.locate(r, *external) {
+                        if self.holds(r, spot) {
+                            found = Some(spot);
+                        }
+                    }
+                }
+                match found {
+                    Some(spot) => pending = Some(spot),
+                    None => {
+                        if result.is_ok() {
+                            result = Err(EventError::BlockNotFound);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(last) = pending {
+            self.release_logged(r, last);
+        }
+        result
+    }
+
+    /// Drops every block of `rank` and forgets the rank.
+    pub fn drop_rank(&mut self, rank: Rank) {
+        let r = match self.rank_ids.remove(&rank) {
+            Some(r) => r,
+            None => return,
+        };
+        let (owned, extra) = match self.ranks.get_mut(r as usize) {
+            Some(state) => {
+                state.live = false;
+                state.count = 0;
+                (
+                    std::mem::replace(&mut state.nodes, Lookup::new()),
+                    std::mem::replace(&mut state.extra, Lookup::new()),
+                )
+            }
+            None => return,
+        };
+        self.conflicts = self.conflicts.saturating_sub(extra.len());
+        self.free_ranks.push(r);
+        let mut nodes: Vec<u32> = Vec::new();
+        for (key, _) in owned.entries() {
+            if key <= 0xFFFF_FFFE {
+                nodes.push(key as u32);
+            }
+        }
+        for node in nodes.iter() {
+            if let Some(n) = self.node_mut(*node) {
+                let (found, at) = n.owner(r);
+                if found && at < n.owners.len() {
+                    n.owners.remove(at);
+                }
+            }
+        }
+        for node in nodes.iter() {
+            self.settle(*node);
+        }
+    }
+
+    /// Applies a cleared event, which leaves the rank unregistered.
+    pub fn clear(&mut self, rank: Rank) {
+        self.touch(rank);
+        self.drop_rank(rank);
+    }
+
+    fn ranks_of(&self, worker_id: u64) -> Vec<Rank> {
+        let mut ranks: Vec<Rank> = Vec::new();
+        for rank in self.rank_ids.keys() {
+            if rank.worker_id == worker_id {
+                ranks.push(*rank);
+            }
+        }
+        ranks
+    }
+
+    /// Forgets every rank of a worker.
+    pub fn remove_worker(&mut self, worker_id: u64) {
+        for rank in self.ranks_of(worker_id) {
+            self.drop_rank(rank);
+        }
+    }
+
+    /// Forgets one rank of a worker.
+    pub fn remove_worker_dp_rank(&mut self, worker_id: u64, dp_rank: u32) {
+        self.drop_rank(Rank { worker_id, dp_rank });
+    }
+
+    /// Drops every block of a worker but keeps its ranks registered.
+    pub fn clear_all_blocks(&mut self, worker_id: u64) {
+        for rank in self.ranks_of(worker_id) {
+            self.drop_rank(rank);
+            self.touch(rank);
+        }
+    }
+
+    fn score(&self, rank: u32, depth: u32, last: u64) -> Score {
+        let found = match self.ranks.get(rank as usize) {
+            Some(state) => state.rank,
+            None => Rank { worker_id: 0, dp_rank: 0 },
+        };
+        Score { rank: found, depth: depth as usize, last }
+    }
+
+    /// For each rank that holds the query's first block, how many leading blocks it holds.
+    /// With `early_exit`, the walk stops once a single rank is left.
+    pub fn find_matches(&self, sequence: &[u64], early_exit: bool) -> Vec<Score> {
+        let mut matcher = Matcher::new();
+        self.find_matches_into(sequence, early_exit, &mut matcher);
+        std::mem::take(&mut matcher.scores)
+    }
+
+    /// [`Tree::find_matches`], adding the scores to `matcher`'s.
+    pub fn find_matches_into(&self, sequence: &[u64], early_exit: bool, matcher: &mut Matcher) {
+        let mut scores = std::mem::take(&mut matcher.scores);
+        let mut active = std::mem::take(&mut matcher.active);
+        let mut kept = std::mem::take(&mut matcher.kept);
+        self.walk_matches(None, sequence, early_exit, &mut scores, &mut active, &mut kept);
+        matcher.scores = scores;
+        matcher.active = active;
+        matcher.kept = kept;
+    }
+
+    fn walk_matches(
+        &self,
+        start: Option<u32>,
+        sequence: &[u64],
+        early_exit: bool,
+        scores: &mut Vec<Score>,
+        active: &mut Vec<Owner>,
+        kept: &mut Vec<Owner>,
+    ) {
+        active.clear();
+        kept.clear();
+        let first_local = match sequence.first() {
+            Some(local) => *local,
+            None => return,
+        };
+        let mut next = match start {
+            Some(head) => match self.node(head) {
+                Some(n) => {
+                    if n.locals.first() == Some(&first_local) {
+                        Some(head)
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            },
+            None => match self.node(ROOT) {
+                Some(root) => root.child(first_local),
+                None => None,
+            },
+        };
+        // `active` holds the active ranks, sorted, each with its cutoff at the current node.
+        let mut depth: u32 = 0;
+        let mut last: u64 = 0;
+        let mut first = true;
+        while let Some(index) = next {
+            let node = match self.node(index) {
+                Some(node) => node,
+                None => break,
+            };
+            let len = node.len();
+            let mut matched: u32 = 1;
+            loop {
+                if matched >= len {
+                    break;
+                }
+                let wanted = match sequence.get((depth as usize).saturating_add(matched as usize)) {
+                    Some(local) => *local,
+                    None => break,
+                };
+                match node.locals.get(matched as usize) {
+                    Some(local) => {
+                        if *local != wanted {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+                matched = matched.saturating_add(1);
+            }
+            kept.clear();
+            if first {
+                for owner in node.owners.iter() {
+                    kept.push(*owner);
+                }
+                first = false;
+            } else {
+                let mut o: usize = 0;
+                for held in active.iter() {
+                    loop {
+                        match node.owners.get(o) {
+                            Some(owner) => {
+                                if owner.rank < held.rank {
+                                    o = o.saturating_add(1);
+                                } else {
+                                    break;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                    let mut present = false;
+                    if let Some(owner) = node.owners.get(o) {
+                        if owner.rank == held.rank {
+                            kept.push(*owner);
+                            present = true;
+                            o = o.saturating_add(1);
+                        }
+                    }
+                    if !present {
+                        scores.push(self.score(held.rank, depth, last));
+                    }
+                }
+            }
+            if kept.is_empty() {
+                return;
+            }
+            // How far the walk goes in this node: to the match's end, or with an early exit
+            // to the first block after which a single rank is left.
+            let mut stop = matched;
+            let mut exited = false;
+            if early_exit {
+                if kept.len() == 1 {
+                    stop = 1;
+                    exited = true;
+                } else {
+                    // All but one rank have dropped past the second-largest cutoff.
+                    let mut top: u32 = 0;
+                    let mut second: u32 = 0;
+                    for owner in kept.iter() {
+                        if owner.cutoff > top {
+                            second = top;
+                            top = owner.cutoff;
+                        } else if owner.cutoff > second {
+                            second = owner.cutoff;
+                        }
+                    }
+                    if second < matched && top > second {
+                        stop = second.saturating_add(1);
+                        exited = true;
+                    }
+                }
+            }
+            active.clear();
+            for owner in kept.iter() {
+                if owner.cutoff < stop {
+                    let c = owner.cutoff;
+                    scores.push(self.score(owner.rank, depth.saturating_add(c), node.external(c.saturating_sub(1))));
+                } else {
+                    active.push(*owner);
+                }
+            }
+            depth = depth.saturating_add(stop);
+            last = node.external(stop.saturating_sub(1));
+            if exited || stop < len || active.is_empty() {
+                break;
+            }
+            next = match sequence.get(depth as usize) {
+                Some(local) => node.child(*local),
+                None => None,
+            };
+        }
+        for owner in active.iter() {
+            scores.push(self.score(owner.rank, depth, last));
+        }
+    }
+
+    /// [`Tree::find_matches_into`] for a query whose first block is the anchor `id`: the
+    /// walk starts at the anchor's node instead of under the root.
+    pub fn find_anchored_into(&self, id: u64, sequence: &[u64], early_exit: bool, matcher: &mut Matcher) {
+        let head = match self.anchor_node(id) {
+            Some(head) => head,
+            None => return,
+        };
+        let mut scores = std::mem::take(&mut matcher.scores);
+        let mut active = std::mem::take(&mut matcher.active);
+        let mut kept = std::mem::take(&mut matcher.kept);
+        self.walk_matches(Some(head), sequence, early_exit, &mut scores, &mut active, &mut kept);
+        matcher.scores = scores;
+        matcher.active = active;
+        matcher.kept = kept;
+    }
+
+    /// [`Tree::find_matches_into`] over several trees at once, adding every tree's scores to
+    /// `matcher`'s. The walks take turns a node at a time, so each tree's next node is read
+    /// ahead while the others' are visited.
+    pub fn find_matches_many(
+        trees: &[&Tree],
+        sequence: &[u64],
+        early_exit: bool,
+        matcher: &mut Matcher,
+    ) {
+        let first_local = match sequence.first() {
+            Some(local) => *local,
+            None => return,
+        };
+        let mut scores = std::mem::take(&mut matcher.scores);
+        let mut kept = std::mem::take(&mut matcher.kept);
+        let mut walks = std::mem::take(&mut matcher.walks);
+        while walks.len() < trees.len() {
+            walks.push(Walk::new());
+        }
+        let mut live: usize = 0;
+        let mut t: usize = 0;
+        for tree in trees.iter() {
+            if let Some(walk) = walks.get_mut(t) {
+                walk.active.clear();
+                walk.depth = 0;
+                walk.last = 0;
+                walk.first = true;
+                walk.next = match tree.node(ROOT) {
+                    Some(root) => match root.child(first_local) {
+                        Some(child) => child,
+                        None => NONE,
+                    },
+                    None => NONE,
+                };
+                if walk.next != NONE {
+                    live = live.saturating_add(1);
+                }
+            }
+            t = t.saturating_add(1);
+        }
+        while live > 0 {
+            // Reads every walk's next node before visiting any, so that the misses overlap.
+            let mut t: usize = 0;
+            for tree in trees.iter() {
+                if let Some(walk) = walks.get_mut(t) {
+                    if walk.next != NONE {
+                        walk.warmth = walk.warmth ^ tree.peek_node(walk.next);
+                    }
+                }
+                t = t.saturating_add(1);
+            }
+            live = 0;
+            let mut t: usize = 0;
+            for tree in trees.iter() {
+                if let Some(walk) = walks.get_mut(t) {
+                    if walk.next != NONE {
+                        tree.walk_step(sequence, early_exit, walk, &mut scores, &mut kept);
+                        if walk.next != NONE {
+                            live = live.saturating_add(1);
+                        }
+                    }
+                }
+                t = t.saturating_add(1);
+            }
+        }
+        matcher.scores = scores;
+        matcher.kept = kept;
+        matcher.walks = walks;
+    }
+
+    /// Reads the parts of node `index` that visiting it reads first.
+    fn peek_node(&self, index: u32) -> u64 {
+        match self.node(index) {
+            Some(node) => {
+                let mut warmth = node.children.len() as u64;
+                if let Some(local) = node.locals.get(1) {
+                    warmth = warmth ^ *local;
+                }
+                if let Some(owner) = node.owners.first() {
+                    warmth = warmth ^ (owner.cutoff as u64);
+                }
+                warmth
+            }
+            None => 0,
+        }
+    }
+
+    /// Scores the ranks still active when `walk` ends, and ends it.
+    fn walk_end(&self, walk: &mut Walk, scores: &mut Vec<Score>) {
+        for owner in walk.active.iter() {
+            scores.push(self.score(owner.rank, walk.depth, walk.last));
+        }
+        walk.active.clear();
+        walk.next = NONE;
+    }
+
+    /// Visits `walk`'s next node, as one turn of `walk_matches`'s loop.
+    fn walk_step(
+        &self,
+        sequence: &[u64],
+        early_exit: bool,
+        walk: &mut Walk,
+        scores: &mut Vec<Score>,
+        kept: &mut Vec<Owner>,
+    ) {
+        let node = match self.node(walk.next) {
+            Some(node) => node,
+            None => {
+                self.walk_end(walk, scores);
+                return;
+            }
+        };
+        let depth = walk.depth;
+        let last = walk.last;
+        let len = node.len();
+        let mut matched: u32 = 1;
+        if len > 2 {
+            let start = (depth as usize).saturating_add(1);
+            let stop = (depth as usize).saturating_add(len as usize);
+            if let (Some(wanted), Some(held)) =
+                (sequence.get(start..stop), node.locals.get(1..(len as usize)))
+            {
+                if wanted == held {
+                    matched = len;
+                }
+            }
+        }
+        loop {
+            if matched >= len {
+                break;
+            }
+            let wanted = match sequence.get((depth as usize).saturating_add(matched as usize)) {
+                Some(local) => *local,
+                None => break,
+            };
+            match node.locals.get(matched as usize) {
+                Some(local) => {
+                    if *local != wanted {
+                        break;
+                    }
+                }
+                None => break,
+            }
+            matched = matched.saturating_add(1);
+        }
+        kept.clear();
+        if walk.first {
+            for owner in node.owners.iter() {
+                kept.push(*owner);
+            }
+            walk.first = false;
+        } else {
+            let mut o: usize = 0;
+            for held in walk.active.iter() {
+                loop {
+                    match node.owners.get(o) {
+                        Some(owner) => {
+                            if owner.rank < held.rank {
+                                o = o.saturating_add(1);
+                            } else {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                let mut present = false;
+                if let Some(owner) = node.owners.get(o) {
+                    if owner.rank == held.rank {
+                        kept.push(*owner);
+                        present = true;
+                        o = o.saturating_add(1);
+                    }
+                }
+                if !present {
+                    scores.push(self.score(held.rank, depth, last));
+                }
+            }
+        }
+        if kept.is_empty() {
+            walk.active.clear();
+            walk.next = NONE;
+            return;
+        }
+        let mut stop = matched;
+        let mut exited = false;
+        if early_exit {
+            if kept.len() == 1 {
+                stop = 1;
+                exited = true;
+            } else {
+                let mut top: u32 = 0;
+                let mut second: u32 = 0;
+                for owner in kept.iter() {
+                    if owner.cutoff > top {
+                        second = top;
+                        top = owner.cutoff;
+                    } else if owner.cutoff > second {
+                        second = owner.cutoff;
+                    }
+                }
+                if second < matched && top > second {
+                    stop = second.saturating_add(1);
+                    exited = true;
+                }
+            }
+        }
+        walk.active.clear();
+        for owner in kept.iter() {
+            if owner.cutoff < stop {
+                let c = owner.cutoff;
+                scores.push(self.score(owner.rank, depth.saturating_add(c), node.external(c.saturating_sub(1))));
+            } else {
+                walk.active.push(*owner);
+            }
+        }
+        walk.depth = depth.saturating_add(stop);
+        walk.last = node.external(stop.saturating_sub(1));
+        if exited || stop < len || walk.active.is_empty() {
+            self.walk_end(walk, scores);
+            return;
+        }
+        walk.next = match sequence.get(walk.depth as usize) {
+            Some(local) => match node.child(*local) {
+                Some(child) => child,
+                None => NONE,
+            },
+            None => NONE,
+        };
+        if walk.next == NONE {
+            self.walk_end(walk, scores);
+        }
+    }
+
+    /// The external hashes of the longest prefix of `sequence` that some rank holds, which
+    /// is the path that `find_matches` walks without an early exit.
+    pub fn match_path(&self, sequence: &[u64]) -> Vec<u64> {
+        let mut longest: usize = 0;
+        for score in self.find_matches(sequence, false).iter() {
+            if score.depth > longest {
+                longest = score.depth;
+            }
+        }
+        let mut path: Vec<u64> = Vec::with_capacity(longest);
+        let mut next = if longest == 0 {
+            None
+        } else {
+            match (self.node(ROOT), sequence.first()) {
+                (Some(root), Some(local)) => root.child(*local),
+                _ => None,
+            }
+        };
+        while let Some(index) = next {
+            let node = match self.node(index) {
+                Some(node) => node,
+                None => break,
+            };
+            for external in node.externals.iter() {
+                if path.len() >= longest {
+                    break;
+                }
+                path.push(*external);
+            }
+            if path.len() >= longest {
+                break;
+            }
+            next = match sequence.get(path.len()) {
+                Some(local) => node.child(*local),
+                None => None,
+            };
+        }
+        path
+    }
+
+    fn rank_of(&self, id: u32) -> Rank {
+        match self.ranks.get(id as usize) {
+            Some(state) => state.rank,
+            None => Rank { worker_id: 0, dp_rank: 0 },
+        }
+    }
+
+    /// The tree as stored events that rebuild it, parents before children. Each event is a
+    /// longest run of blocks that the same ranks hold, with one event for each of those ranks,
+    /// so a dump doesn't depend on where the edges happen to split.
+    pub fn dump(&self) -> Dump {
+        let mut dump = Dump::new();
+        let mut queue: VecDeque<(u32, u32, Option<u64>)> = VecDeque::new();
+        if let Some(root) = self.node(ROOT) {
+            for child in root.children.iter() {
+                queue.push_back((child.node, 0, None));
+            }
+        }
+        for (id, _) in self.anchors.iter() {
+            if let Some(head) = self.anchor_node(*id) {
+                if let Some(n) = self.node(head) {
+                    for child in n.children.iter() {
+                        queue.push_back((child.node, 0, Some(*id)));
+                    }
+                }
+            }
+        }
+        while let Some((first, from, parent)) = queue.pop_front() {
+            let start = dump.blocks.len();
+            let mut index = first;
+            let mut pos = from;
+            loop {
+                let node = match self.node(index) {
+                    Some(node) => node,
+                    None => break,
+                };
+                let local = match node.locals.get(pos as usize) {
+                    Some(local) => *local,
+                    None => break,
+                };
+                dump.blocks.push(Block { external: node.external(pos), local });
+                let next = pos.saturating_add(1);
+                let mut ends_here = 0usize;
+                for owner in node.owners.iter() {
+                    if owner.cutoff == next {
+                        ends_here = ends_here.saturating_add(1);
+                    }
+                }
+                if next < node.len() {
+                    if ends_here > 0 {
+                        queue.push_back((index, next, Some(node.external(pos))));
+                        break;
+                    }
+                    pos = next;
+                    continue;
+                }
+                let mut only: Option<u32> = None;
+                if node.children.len() == 1 {
+                    if let Some(child) = node.children.first() {
+                        if let Some(below) = self.node(child.node) {
+                            if below.owners.len() == ends_here {
+                                only = Some(child.node);
+                            }
+                        }
+                    }
+                }
+                match only {
+                    Some(child) => {
+                        index = child;
+                        pos = 0;
+                    }
+                    None => {
+                        for child in node.children.iter() {
+                            queue.push_back((child.node, 0, Some(node.external(pos))));
+                        }
+                        break;
+                    }
+                }
+            }
+            let end = dump.blocks.len();
+            let mut holders: Vec<Rank> = Vec::new();
+            if let Some(node) = self.node(index) {
+                for owner in node.owners.iter() {
+                    if owner.cutoff > pos {
+                        holders.push(self.rank_of(owner.rank));
+                    }
+                }
+            }
+            holders.sort_unstable();
+            for rank in holders {
+                dump.events.push(DumpEvent { rank, parent, start, end });
+            }
+        }
+        dump
+    }
+
+    /// Every registered worker id, ascending and without repeats.
+    pub fn workers(&self) -> Vec<u64> {
+        let mut workers: Vec<u64> = Vec::new();
+        for rank in self.rank_ids.keys() {
+            workers.push(rank.worker_id);
+        }
+        workers.sort_unstable();
+        workers.dedup();
+        workers
+    }
+
+    /// Every registered rank and how many blocks it holds, by rank.
+    pub fn rank_blocks(&self) -> Vec<(Rank, usize)> {
+        let mut counts: Vec<(Rank, usize)> = Vec::new();
+        for state in self.ranks.iter() {
+            if state.live {
+                counts.push((state.rank, state.count));
+            }
+        }
+        counts.sort_unstable();
+        counts
+    }
+
+    pub fn rank_count(&self) -> usize {
+        self.rank_ids.len()
+    }
+
+    /// How many (rank, block) entries the index holds.
+    pub fn current_size(&self) -> usize {
+        let mut total: usize = 0;
+        for state in self.ranks.iter() {
+            total = total.saturating_add(state.count);
+        }
+        total
+    }
+
+    /// How many blocks `rank` holds, or `None` for a rank the index doesn't know.
+    pub fn rank_len(&self, rank: Rank) -> Option<usize> {
+        let id = match self.rank_id(rank) {
+            Some(id) => id,
+            None => return None,
+        };
+        match self.ranks.get(id as usize) {
+            Some(state) => Some(state.count),
+            None => None,
+        }
+    }
+
+    pub fn contains(&self, rank: Rank, external: u64) -> bool {
+        let id = match self.rank_id(rank) {
+            Some(id) => id,
+            None => return false,
+        };
+        match self.find(id, external) {
+            Some(spot) => self.holds(id, spot),
+            None => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

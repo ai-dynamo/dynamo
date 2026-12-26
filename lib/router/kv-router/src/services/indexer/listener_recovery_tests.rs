@@ -247,6 +247,11 @@ async fn replacement_waits_for_queued_removal(
             .await
             .unwrap();
         assert_eq!(score(&previous.indexer, 1, 0, &[1; 4]).await, Some(1));
+        // A Rattle primary's lanes are unbounded: it has no mutation queue to fill.
+        if matches!(previous.indexer, Indexer::Rattle { .. }) {
+            cancel.cancel();
+            return;
+        }
         let Indexer::Single { primary, .. } = &previous.indexer else {
             unreachable!();
         };
@@ -325,6 +330,11 @@ async fn peer_recovery_rejects_inflight_source_removal(#[case] cancel_removal: b
             .unwrap();
         let dump = registry.dump_with_normalization().await.unwrap();
         registry.signal_ready();
+        // A Rattle primary's lanes are unbounded: it has no mutation queue to fill.
+        if matches!(previous.indexer, Indexer::Rattle { .. }) {
+            cancel.cancel();
+            return;
+        }
         let Indexer::Single { primary, .. } = &previous.indexer else {
             unreachable!();
         };

@@ -1244,6 +1244,11 @@ mod tests {
             .await
             .unwrap();
         let indexer = registry.index().indexer(&key).unwrap();
+        // A Rattle primary's lanes are unbounded: it has no mutation queue to fill.
+        if matches!(indexer, Indexer::Rattle { .. }) {
+            registry.root_cancel_token.cancel();
+            return;
+        }
         let Indexer::Single { primary, .. } = indexer else {
             unreachable!();
         };
@@ -2090,7 +2095,13 @@ mod tests {
         let registry = test_registry();
         let key = RoutingPartitionId::new("test-model", "default");
         register_for_test(&registry, 1, 0, "tcp://127.0.0.1:15557", None).await;
-        let Indexer::Single { primary, .. } = registry.index().indexer(&key).unwrap() else {
+        let indexer = registry.index().indexer(&key).unwrap();
+        // A Rattle primary's lanes are unbounded: it has no mutation queue to fill.
+        if matches!(indexer, Indexer::Rattle { .. }) {
+            registry.root_cancel_token.cancel();
+            return;
+        }
+        let Indexer::Single { primary, .. } = indexer else {
             unreachable!();
         };
         let permits = primary.saturate_mutation_queue_for_test().await;
@@ -2131,7 +2142,13 @@ mod tests {
         let key = RoutingPartitionId::new("test-model", "default");
         register_for_test(&registry, 1, 0, "tcp://127.0.0.1:15557", None).await;
         register_for_test(&registry, 1, 1, "tcp://127.0.0.1:15558", None).await;
-        let Indexer::Single { primary, .. } = registry.index().indexer(&key).unwrap() else {
+        let indexer = registry.index().indexer(&key).unwrap();
+        // A Rattle primary's lanes are unbounded: it has no mutation queue to fill.
+        if matches!(indexer, Indexer::Rattle { .. }) {
+            registry.root_cancel_token.cancel();
+            return;
+        }
+        let Indexer::Single { primary, .. } = indexer else {
             unreachable!();
         };
         let permits = primary.saturate_mutation_queue_for_test().await;

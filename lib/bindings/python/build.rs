@@ -8,6 +8,23 @@
 //! linker since libc++ is already linked.
 
 fn main() {
+    // fang, the Rattle KV indexer (lib/router/rattle), is a shared object: look for it next to
+    // the extension, then where it was linked from, unless that is the extension's own folder,
+    // as in a wheel build, which must not carry the build machine's path.
+    println!("cargo:rerun-if-env-changed=DYNAMO_RATTLE_KV_INDEXER_DIR");
+    if std::env::var_os("CARGO_FEATURE_RATTLE").is_some() {
+        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN");
+        if let Some(dir) = std::env::var_os("DYNAMO_RATTLE_KV_INDEXER_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            let dir = dir.canonicalize().unwrap_or(dir);
+            let package = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap())
+                .join("src/dynamo");
+            if package.canonicalize().ok().as_ref() != Some(&dir) {
+                println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dir.display());
+            }
+        }
+    }
+
     #[cfg(target_os = "macos")]
     {
         let out_dir = std::env::var("OUT_DIR").unwrap();

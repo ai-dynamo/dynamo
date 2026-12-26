@@ -2519,6 +2519,7 @@ dependencies = [
  "dashmap",
  "dynamo-kv-events",
  "dynamo-kv-hashing",
+ "dynamo-rattle-sys",
  "dynamo-router-protocol",
  "dynamo-tokens",
  "fastrand",
@@ -3181,6 +3182,10 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
 ]
+
+[[package]]
+name = "dynamo-rattle-sys"
+version = "1.9.0"
 
 [[package]]
 name = "dynamo-renderer"

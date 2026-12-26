@@ -328,6 +328,11 @@ async fn cancelling_registration_preserves_the_checkpoint_for_retry() {
     let state = recover(donor, 1, &cancel).await;
     let key = RoutingPartitionId::new("model", "default");
     let index = state.registry.index().indexer(&key).unwrap();
+    // A Rattle primary's lanes are unbounded: it has no mutation queue to fill.
+    if matches!(index, Indexer::Rattle { .. }) {
+        cancel.cancel();
+        return;
+    }
     let Indexer::Single { primary, .. } = &index else {
         unreachable!()
     };

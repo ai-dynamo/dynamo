@@ -111,6 +111,15 @@ def parse_args():
     )
     parser.add_argument("--make-efa", action="store_true", help="Enable AWS EFA")
     parser.add_argument(
+        "--enable-rattle",
+        action="store_true",
+        help=(
+            "Build ai-dynamo-runtime with fang, the Rattle KV indexer (lib/router/rattle).\n"
+            "Needs --build-context rattle=<anthropics/rattle checkout with rattle/build/rattle>.\n"
+            "linux/amd64 only."
+        ),
+    )
+    parser.add_argument(
         "--variant",
         type=str,
         default="",
@@ -220,6 +229,12 @@ def validate_args(args):
             "--target runtime without --make-efa"
         )
 
+    # The Rattle compiler and its crates target x86_64 Linux only.
+    if args.enable_rattle and args.platform != "amd64":
+        raise ValueError(
+            f"--enable-rattle requires --platform linux/amd64, got '{args.platform}'"
+        )
+
     if args.framework in valid_inputs:
         cuda_version_valid = (
             args.device != "cuda"
@@ -310,6 +325,7 @@ def _render_context(args, context=None):
         platform=args.platform,
         cuda_version=args.cuda_version,
         make_efa=args.make_efa,
+        enable_rattle=args.enable_rattle,
         variant=args.variant,
         compliance_base_stage=compliance_base_stage,
         compliance_baseline_sbom=compliance_baseline_sbom,

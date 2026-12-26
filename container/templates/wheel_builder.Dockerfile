@@ -413,6 +413,25 @@ COPY pyproject.toml README.md LICENSE Cargo.toml Cargo.lock rust-toolchain.toml 
 COPY lib/ /opt/dynamo/lib/
 COPY components/ /opt/dynamo/components/
 
+{% if enable_rattle %}
+# fang, the Rattle KV indexer (lib/router/rattle), proved and linked here so that it needs only
+# this image's glibc. The `rattle` build context is an anthropics/rattle checkout whose compiler
+# is built (rattle/build/rattle). The runtime wheel carries the library beside _core.abi3.so.
+ARG BAZELISK_VERSION=v1.27.0
+ARG BAZELISK_SHA256=e1508323f347ad1465a887bc5d2bfb91cffc232d11e8e997b623227c6b32fb76
+RUN --mount=type=bind,from=rattle,target=/opt/rattle \
+    --mount=type=cache,target=/root/.cache/bazel,sharing=locked \
+    --mount=type=cache,target=/root/.cache/bazelisk,sharing=locked \
+    curl -fsSL -o /usr/local/bin/bazel \
+        https://github.com/bazelbuild/bazelisk/releases/download/${BAZELISK_VERSION}/bazelisk-linux-amd64 && \
+    echo "${BAZELISK_SHA256}  /usr/local/bin/bazel" | sha256sum -c - && \
+    chmod +x /usr/local/bin/bazel && \
+    RATTLE_DIR=/opt/rattle/rattle OUT_DIR=/opt/dynamo/lib/bindings/python/src/dynamo \
+        /opt/dynamo/lib/router/rattle/build.sh && \
+    (cd /opt/dynamo/lib/router/rattle && bazel shutdown)
+ENV DYNAMO_RATTLE_KV_INDEXER_DIR=/opt/dynamo/lib/bindings/python/src/dynamo
+{% endif %}
+{% set rattle_feature = ",rattle" if enable_rattle else "" %}
 # Build ai-dynamo (pure Python) and ai-dynamo-runtime (maturin) wheels
 ARG USE_SCCACHE
 ARG TARGETARCH
@@ -433,11 +452,13 @@ RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token 
     cd /opt/dynamo && \
     uv build --wheel --out-dir /opt/dynamo/dist && \
     cd /opt/dynamo/lib/bindings/python && \
-    if [ "$ENABLE_MEDIA_FFMPEG" = "true" ]; then \
+    if [ "$ENABLE_MEDIA_FFMPEG" = "true" ] || [ "{{ enable_rattle | lower }}" = "true" ]; then \
     # Skip maturin's built-in repair: it would graft the in-tree libav* into the
     # wheel, which the codec gate rejects. Repair with those sonames excluded so
     # they stay external and resolve to the image's /usr/local/lib copies. This
     # media-enabled wheel is intentionally image-only and non-self-contained.
+    # A Rattle build excludes librattle_kv_indexer.so the same way, so that it stays
+    # beside _core.abi3.so instead of going to ai_dynamo_runtime.libs/.
     #
     # The exclusions name the _dynamo-suffixed sonames, because that is what the
     # wheel's DT_NEEDED entries carry. auditwheel globs these against the soname
@@ -453,9 +474,12 @@ RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token 
         esac && \
     MANYLINUX_POLICY=manylinux_{{ "2_35" if device == "cpu" else "2_28" }}_${ARCH_ALT} && \
 {% endif %}
-        maturin build --release --features "media-ffmpeg,kv-indexer,slot-tracker,select-service,mm-routing,ais-forward-pass,request-trace-s3,nvtx" --auditwheel skip --out target/wheels && \
+        MEDIA_FEATURE= && \
+        if [ "$ENABLE_MEDIA_FFMPEG" = "true" ]; then MEDIA_FEATURE=media-ffmpeg,; fi && \
+        maturin build --release --features "${MEDIA_FEATURE}kv-indexer,slot-tracker,select-service,mm-routing,ais-forward-pass,request-trace-s3,nvtx{{ rattle_feature }}" --auditwheel skip --out target/wheels && \
         auditwheel repair \
-            --exclude 'libavcodec_dynamo.so.*' \
+{% if enable_rattle %}            --exclude 'librattle_kv_indexer.so' \
+{% endif %}            --exclude 'libavcodec_dynamo.so.*' \
             --exclude 'libavdevice_dynamo.so.*' \
             --exclude 'libavfilter_dynamo.so.*' \
             --exclude 'libavformat_dynamo.so.*' \

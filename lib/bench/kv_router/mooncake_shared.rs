@@ -27,6 +27,7 @@ pub enum MooncakeIndexerKind {
     NestedMap,
     ConcurrentRadixTreeCompressed,
     BranchShardedCrtc,
+    Rattle,
 }
 
 #[derive(Clone, Debug)]
@@ -69,6 +70,14 @@ impl MooncakeIndexerConfig {
         }
     }
 
+    pub fn rattle(num_event_workers: usize) -> Self {
+        Self {
+            kind: MooncakeIndexerKind::Rattle,
+            num_event_workers,
+            ..Self::radix_tree()
+        }
+    }
+
     pub fn branch_sharded_crtc(
         num_shards: usize,
         num_event_workers_per_shard: usize,
@@ -91,6 +100,7 @@ impl MooncakeIndexerConfig {
                 "concurrent-radix-tree-compressed"
             }
             MooncakeIndexerKind::BranchShardedCrtc => "branch-sharded-crtc",
+            MooncakeIndexerKind::Rattle => "rattle",
         }
     }
 
@@ -102,8 +112,9 @@ impl MooncakeIndexerConfig {
                 Self::concurrent_radix_tree_compressed(num_event_workers)
             }
             "branch-sharded-crtc" => Self::branch_sharded_crtc(2, num_event_workers, 2),
+            "rattle" => Self::rattle(num_event_workers),
             _ => anyhow::bail!(
-                "Unknown indexer '{}'. Valid names: radix-tree, nested-map, concurrent-radix-tree-compressed, branch-sharded-crtc",
+                "Unknown indexer '{}'. Valid names: radix-tree, nested-map, concurrent-radix-tree-compressed, branch-sharded-crtc, rattle",
                 name
             ),
         };
@@ -152,6 +163,12 @@ impl MooncakeIndexerConfig {
                     block_size,
                 ))
             }
+            MooncakeIndexerKind::Rattle => Arc::new(ThreadPoolIndexer::new_with_metrics(
+                dynamo_kv_indexer::rattle::RattleIndexer::new(),
+                self.num_event_workers,
+                block_size,
+                Some(metrics),
+            )),
         };
         Ok(indexer)
     }
@@ -189,6 +206,9 @@ impl MooncakeIndexerConfig {
             }
             MooncakeIndexerKind::BranchShardedCrtc => {
                 anyhow::bail!("branch-sharded-crtc does not support approximate pruning")
+            }
+            MooncakeIndexerKind::Rattle => {
+                anyhow::bail!("rattle does not support approximate pruning")
             }
         };
         Ok(indexer)

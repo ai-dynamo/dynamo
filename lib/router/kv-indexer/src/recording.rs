@@ -93,6 +93,7 @@ enum RouteRecordingTarget<'a> {
     Disabled,
     PrimaryLocal(&'a KvIndexer),
     PrimaryConcurrent(&'a ThreadPoolIndexer<ConcurrentRadixTreeCompressed>),
+    PrimaryRattle(&'a ThreadPoolIndexer<crate::rattle::RattleIndexer>),
     PrimaryRemote(&'a dyn RemotePrimary),
     SideOverlay(&'a SideIndexer),
 }
@@ -109,6 +110,9 @@ impl Indexer {
                 primary.begin_approximate_lru_request(worker, incarnation, attempt_id)?
             }
             Self::Concurrent { primary, .. } => {
+                primary.begin_approximate_lru_request(worker, incarnation, attempt_id)?
+            }
+            Self::Rattle { primary, .. } => {
                 primary.begin_approximate_lru_request(worker, incarnation, attempt_id)?
             }
             Self::Remote { .. } | Self::None => return None,
@@ -129,6 +133,9 @@ impl Indexer {
                 approx: Some(side), ..
             }
             | Self::Concurrent {
+                approx: Some(side), ..
+            }
+            | Self::Rattle {
                 approx: Some(side), ..
             } => RouteRecordingTarget::SideOverlay(side),
             Self::Remote {
@@ -152,14 +159,21 @@ impl Indexer {
                 primary_records_routing_decisions: true,
                 ..
             } => RouteRecordingTarget::PrimaryConcurrent(primary.as_ref()),
+            Self::Rattle {
+                primary,
+                primary_records_routing_decisions: true,
+                ..
+            } => RouteRecordingTarget::PrimaryRattle(primary.as_ref()),
             Self::Remote {
                 primary,
                 primary_records_routing_decisions: true,
                 ..
             } => RouteRecordingTarget::PrimaryRemote(primary.as_ref()),
-            Self::Single { .. } | Self::Concurrent { .. } | Self::Remote { .. } | Self::None => {
-                RouteRecordingTarget::Disabled
-            }
+            Self::Single { .. }
+            | Self::Concurrent { .. }
+            | Self::Rattle { .. }
+            | Self::Remote { .. }
+            | Self::None => RouteRecordingTarget::Disabled,
         }
     }
 
@@ -185,6 +199,11 @@ impl Indexer {
             ..
         }
         | Self::Concurrent {
+            lower_tier,
+            approx: Some(side),
+            ..
+        }
+        | Self::Rattle {
             lower_tier,
             approx: Some(side),
             ..
@@ -248,6 +267,11 @@ impl Indexer {
                 .process_routing_decision_for_request(tokens_with_hashes, worker)
                 .await;
         }
+        if let RouteRecordingTarget::PrimaryRattle(primary) = target {
+            return primary
+                .process_routing_decision_for_request(tokens_with_hashes, worker)
+                .await;
+        }
         if matches!(target, RouteRecordingTarget::Disabled) {
             return Ok(());
         }
@@ -294,6 +318,15 @@ impl<'a> RouteRecordingTarget<'a> {
                     .await
             }
             Self::PrimaryConcurrent(primary) => {
+                primary
+                    .process_routing_decision_hash_slices(
+                        worker,
+                        &hashes.local_hashes,
+                        &hashes.sequence_hashes,
+                    )
+                    .await
+            }
+            Self::PrimaryRattle(primary) => {
                 primary
                     .process_routing_decision_hash_slices(
                         worker,

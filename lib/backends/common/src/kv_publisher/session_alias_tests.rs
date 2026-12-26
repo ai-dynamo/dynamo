@@ -45,6 +45,18 @@ async fn canonical_session_stores_survive_dedup_and_final_eviction() {
                         lower_tier.clone(),
                     ));
                 }
+                Indexer::Rattle {
+                    primary,
+                    lower_tier,
+                    session_updates,
+                    ..
+                } => {
+                    *session_updates = Some(SessionUpdateSender::for_rattle(
+                        sessions.clone(),
+                        primary.clone(),
+                        lower_tier.clone(),
+                    ));
+                }
                 _ => unreachable!(),
             }
             let worker = WorkerWithDpRank::new(7, 0);

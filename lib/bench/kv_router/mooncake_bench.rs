@@ -63,6 +63,13 @@ enum IndexerArgs {
         #[clap(long, default_value = "16")]
         num_event_workers: usize,
     },
+
+    /// The Rattle radix tree (`lib/router/rattle`); needs the `rattle` feature to link it.
+    Rattle {
+        /// Number of OS threads that consume and apply KV cache events.
+        #[clap(long, default_value = "16")]
+        num_event_workers: usize,
+    },
 }
 
 impl IndexerArgs {
@@ -74,6 +81,9 @@ impl IndexerArgs {
             } => MooncakeIndexerConfig::nested_map(*jump_size, *num_event_workers),
             IndexerArgs::ConcurrentRadixTreeCompressed { num_event_workers } => {
                 MooncakeIndexerConfig::concurrent_radix_tree_compressed(*num_event_workers)
+            }
+            IndexerArgs::Rattle { num_event_workers } => {
+                MooncakeIndexerConfig::rattle(*num_event_workers)
             }
         }
     }
@@ -270,10 +280,12 @@ fn validate_args(args: &Args) -> anyhow::Result<()> {
         };
         if !matches!(
             config.kind,
-            MooncakeIndexerKind::NestedMap | MooncakeIndexerKind::ConcurrentRadixTreeCompressed
+            MooncakeIndexerKind::NestedMap
+                | MooncakeIndexerKind::ConcurrentRadixTreeCompressed
+                | MooncakeIndexerKind::Rattle
         ) {
             anyhow::bail!(
-                "corrected Mooncake replay supports only nested-map and concurrent-radix-tree-compressed; got {name}"
+                "corrected Mooncake replay supports only nested-map, concurrent-radix-tree-compressed and rattle; got {name}"
             );
         }
         if args.lower_tier.num_host_blocks.is_some()
@@ -478,6 +490,18 @@ async fn run_open_loop_for_config(
                     .map_err(|_| anyhow::anyhow!("resident block reader panicked"))?;
             }
             result
+        }
+        MooncakeIndexerKind::Rattle => {
+            if !dynamo_kv_indexer::rattle::LINKED {
+                anyhow::bail!("rattle needs the `rattle` feature");
+            }
+            let indexer = Arc::new(ThreadPoolIndexer::new_with_metrics(
+                dynamo_kv_indexer::rattle::RattleIndexer::new(),
+                config.num_event_workers,
+                args.common.block_size,
+                Some(metrics),
+            ));
+            run_backend(config.short_name(), indexer, None, None, trial, open_config).await
         }
         MooncakeIndexerKind::RadixTree | MooncakeIndexerKind::BranchShardedCrtc => {
             anyhow::bail!(

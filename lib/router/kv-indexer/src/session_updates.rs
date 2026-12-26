@@ -301,6 +301,7 @@ impl SessionMutation {
 enum PrimaryBarrier {
     Legacy(KvIndexer),
     Concurrent(Arc<ThreadPoolIndexer<ConcurrentRadixTreeCompressed>>),
+    Rattle(Arc<ThreadPoolIndexer<crate::rattle::RattleIndexer>>),
 }
 
 impl PrimaryBarrier {
@@ -310,6 +311,15 @@ impl PrimaryBarrier {
                 primary.flush_and_wait().await?;
             }
             Self::Concurrent(primary) => {
+                let workers: HashSet<_> = mutations
+                    .iter()
+                    .filter_map(SessionMutation::worker)
+                    .collect();
+                for worker in workers {
+                    primary.flush_worker_lane_and_wait(worker).await?;
+                }
+            }
+            Self::Rattle(primary) => {
                 let workers: HashSet<_> = mutations
                     .iter()
                     .filter_map(SessionMutation::worker)
@@ -330,6 +340,7 @@ impl PrimaryBarrier {
         match self {
             Self::Legacy(primary) => primary.contains_worker_block(worker, block_hash).await,
             Self::Concurrent(primary) => primary.contains_worker_block(worker, block_hash).await,
+            Self::Rattle(primary) => primary.contains_worker_block(worker, block_hash).await,
         }
     }
 }
@@ -374,6 +385,14 @@ impl SessionUpdateSender {
         lower_tier: LowerTierIndexers,
     ) -> Self {
         Self::spawn(index, PrimaryBarrier::Concurrent(primary), lower_tier)
+    }
+
+    pub fn for_rattle(
+        index: Arc<SessionPrefixIndexer>,
+        primary: Arc<ThreadPoolIndexer<crate::rattle::RattleIndexer>>,
+        lower_tier: LowerTierIndexers,
+    ) -> Self {
+        Self::spawn(index, PrimaryBarrier::Rattle(primary), lower_tier)
     }
 
     fn spawn(
