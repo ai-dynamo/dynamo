@@ -98,7 +98,9 @@ mod tests {
     #[serial_test::serial(request_trace_lifecycle)]
     async fn metrics_bind_failure_shuts_down_dynamic_and_in_process_runtimes() {
         for dynamic in [true, false] {
-            let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            // Match the server's address: macOS lets a wildcard bind share a
+            // port that is only taken on loopback.
+            let occupied = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
             let model = Box::new(
                 LocalModelBuilder::default()
                     .model_name(Some("bind-failure".to_string()))

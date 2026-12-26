@@ -108,6 +108,8 @@ pub(crate) struct ReusablePreciseTimer {
     timerfd_create_attempts: usize,
 }
 
+// Every field is Linux-only, so elsewhere this looks derivable.
+#[cfg_attr(not(target_os = "linux"), allow(clippy::derivable_impls))]
 impl Default for ReusablePreciseTimer {
     fn default() -> Self {
         Self {

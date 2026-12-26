@@ -62,7 +62,8 @@ fn model_card_tokenizer_cache_reuses_only_matching_identities() -> anyhow::Resul
         assert_ne!(card.mdcsum(), changed.mdcsum());
         check(&changed, false)?;
 
-        #[cfg(unix)]
+        // macOS filesystems reject file names that are not valid UTF-8.
+        #[cfg(target_os = "linux")]
         {
             use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
