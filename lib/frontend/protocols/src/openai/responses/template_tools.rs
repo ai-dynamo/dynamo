@@ -1013,6 +1013,7 @@ pub(super) fn normalize_template_input(item: &InputItem) -> anyhow::Result<Input
 pub(super) fn convert_input_items_with_phases(
     items: &[InputItem],
     names: &ToolNameMap,
+    preserve_image_references: bool,
 ) -> anyhow::Result<(
     Vec<ChatCompletionRequestMessage>,
     HashMap<usize, MessagePhase>,
@@ -1029,9 +1030,17 @@ pub(super) fn convert_input_items_with_phases(
             _ => None,
         };
         if let Some(phase) = phase {
-            messages.extend(convert_input_items_to_messages(&pending, names)?);
+            messages.extend(convert_input_items_to_messages(
+                &pending,
+                names,
+                preserve_image_references,
+            )?);
             pending.clear();
-            let current = convert_input_items_to_messages(std::slice::from_ref(item), names)?;
+            let current = convert_input_items_to_messages(
+                std::slice::from_ref(item),
+                names,
+                preserve_image_references,
+            )?;
             for (offset, message) in current.iter().enumerate() {
                 if matches!(message, ChatCompletionRequestMessage::Assistant(_)) {
                     phases.insert(messages.len() + offset, phase);
@@ -1042,6 +1051,10 @@ pub(super) fn convert_input_items_with_phases(
             pending.push(normalize_template_input(item)?);
         }
     }
-    messages.extend(convert_input_items_to_messages(&pending, names)?);
+    messages.extend(convert_input_items_to_messages(
+        &pending,
+        names,
+        preserve_image_references,
+    )?);
     Ok((messages, phases))
 }

@@ -491,6 +491,16 @@ async fn handler_anthropic_messages(
     let mut request = request.into_request(&headers).map_err(|error| {
         AnthropicHandlerError::validation(error).into_marked_response(&mut inflight_guard)
     })?;
+    let payload_request = if engine_selection
+        .as_ref()
+        .is_ok_and(|(_, selected)| selected.omit_images)
+        && dynamo_telemetry::request_trace::payload::capture_active()
+    {
+        // Keep the client images until NvExt admission finishes.
+        Some(request.clone())
+    } else {
+        None
+    };
     if engine_selection
         .as_ref()
         .is_ok_and(|(_, selected)| selected.omit_images)
@@ -517,6 +527,21 @@ async fn handler_anthropic_messages(
         AnthropicHandlerError::validation(error.to_string())
             .into_marked_response(&mut inflight_guard)
     })?;
+    let payload_handle = payload_request.and_then(|mut snapshot_request| {
+        snapshot_request.nvext = request.nvext.clone();
+        NvCreateChatCompletionRequest::from_anthropic_for_trace(snapshot_request)
+            .ok()
+            .and_then(|mut snapshot| {
+                snapshot.inner.model = canonical_model.clone();
+                apply_anthropic_nvext_policy(&mut snapshot, &headers, state.nvext_enabled());
+                dynamo_telemetry::request_trace::payload::create_handle(
+                    &snapshot,
+                    &request_id,
+                    dynamo_telemetry::request_trace::payload::capture_http_headers(&headers)
+                        .map(Arc::new),
+                )
+            })
+    });
 
     // Create request context
     let cancellation_labels = CancellationLabels {
@@ -535,6 +560,12 @@ async fn handler_anthropic_messages(
         .into_marked_response(&mut inflight_guard)
     })?;
     let mut request = Context::with_id_and_metadata(request, request_id, metadata);
+    if let Some(payload) = payload_handle {
+        request.insert_unique(
+            dynamo_telemetry::request_trace::payload::HANDLE_CONTEXT_KEY,
+            payload,
+        );
+    }
     attach_x_request_id(&mut request, &headers);
     if let Some(mut agent_context) = agent_context_from_headers(&headers) {
         agent_context.input_trigger = Some(classify_anthropic_request(request.content()));
