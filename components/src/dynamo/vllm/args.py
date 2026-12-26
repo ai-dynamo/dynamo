@@ -140,9 +140,8 @@ class Config(DynamoRuntimeConfig, DynamoVllmConfig):
             types = [t for t in types if t and t != "realtime"]
         elif self.realtime:
             types = []
-        else:
-            return
-        self.endpoint_types = ",".join(types) or "none"
+        if self.realtime:
+            self.endpoint_types = ",".join(types) or "none"
         parse_endpoint_types(self.endpoint_types)
 
 
