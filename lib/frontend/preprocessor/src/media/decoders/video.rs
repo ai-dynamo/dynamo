@@ -128,9 +128,16 @@ fn get_num_requested_frames(
     duration_secs: f64,
     frame_rate: f64,
     mut total_frames: u64,
+    time_base: Rational,
 ) -> Result<u64> {
+    // Stream durations can fall one clock tick short of a whole frame.
+    // Preserve fractional-frame truncation outside that clock precision.
+    let frames_at_rate = |fps: f64| {
+        let tolerance_frames = (f64::from(time_base) * fps).min(0.5);
+        (duration_secs * fps + tolerance_frames) as u64
+    };
     if total_frames == 0 && duration_secs > 0.0 && frame_rate > 0.0 {
-        total_frames = (duration_secs * frame_rate) as u64;
+        total_frames = frames_at_rate(frame_rate);
     }
 
     anyhow::ensure!(total_frames > 0, "Cannot determine the video frame count");
@@ -138,7 +145,7 @@ fn get_num_requested_frames(
     let requested_frames = if let Some(target_fps) = config.fps {
         // fps based sampling
         anyhow::ensure!(duration_secs > 0.0, "Cannot determine the video duration");
-        (duration_secs * target_fps) as u64
+        frames_at_rate(target_fps)
     } else {
         // frame count based sampling; the last fallback is to decode all frames
         config.num_frames.unwrap_or(total_frames)
@@ -186,18 +193,20 @@ fn get_target_times(
     anyhow::ensure!(frame_rate > 0.0, "Invalid frame rate {frame_rate}");
 
     let frame_duration = 1.0 / frame_rate;
-    // Add small buffer to avoid edge cases
-    // Variable frame rate might not work well here
-    let last_frame_time = (duration_secs - frame_duration - FRAME_TIME_BUFFER_SECS).max(0.0);
-
+    let last_frame_time = (duration_secs - frame_duration).max(0.0);
     if requested_frames == 1 {
-        return Ok(vec![Time::from_secs(last_frame_time as f32 / 2.0)]);
+        let buffered_end = (last_frame_time - FRAME_TIME_BUFFER_SECS).max(0.0);
+        return Ok(vec![Time::from_secs(buffered_end as f32 / 2.0)]);
     }
 
+    // A millisecond time base can round any frame's PTS down, including the
+    // first interior frame. Apply the allowance to each target after spacing
+    // the samples, keeping it below a frame interval for high-rate streams.
+    let tolerance = FRAME_TIME_BUFFER_SECS.min(frame_duration / 2.0);
     Ok((0..requested_frames)
         .map(|i| {
-            let time_secs = (i as f64 * last_frame_time) / (requested_frames as f64 - 1.0);
-            Time::from_secs(time_secs.max(0.0) as f32)
+            let target = (i as f64 * last_frame_time) / (requested_frames - 1) as f64;
+            Time::from_secs((target - tolerance).max(0.0) as f32)
         })
         .collect())
 }
@@ -382,6 +391,7 @@ fn decode_video(config: &VideoDecoder, bytes: Vec<u8>) -> Result<DecodedMediaDat
         source_timing.duration_secs,
         source_fps,
         total_frames,
+        stream_time_base,
     )?;
     let mut decoder_context = Context::new();
     decoder_context.set_time_base(stream_time_base);
@@ -422,53 +432,35 @@ fn decode_video(config: &VideoDecoder, bytes: Vec<u8>) -> Result<DecodedMediaDat
         Flags::AREA,
     )?;
 
+    // A declared duration may extend slightly beyond the final decoded PTS.
+    // Prefer the normal target, but retain the last frame within the original
+    // endpoint allowance in case the decoder reaches EOF before that target.
+    let earliest_final_time =
+        (source_timing.duration_secs - 1.0 / source_fps - FRAME_TIME_BUFFER_SECS).max(0.0);
+    // When the stream declares its frame count, preserve enough frames to
+    // fill the request even if the duration pushes later targets past them.
+    // Streams without a count still sample by timestamp alone.
+    let mut skippable_frames = total_frames
+        .checked_sub(requested_frames)
+        .unwrap_or(u64::MAX);
+    let mut final_candidate = None;
     let mut receive_frames = |decoder: &mut ffmpeg_next::decoder::Video,
                               target_index: &mut usize,
                               sampled_timestamps: &mut Vec<f64>|
      -> Result<bool> {
         loop {
-            match decoder.receive_frame(&mut decoded_frame) {
-                Ok(()) => {
-                    let timestamp =
-                        match get_sample_timestamp(config, &decoded_frame, decoder_time_base)? {
-                            Some(timestamp) => timestamp - source_timing.start_time_secs,
-                            None => continue,
-                        };
-                    if timestamp < target_times[*target_index].as_secs() as f64 {
-                        continue;
-                    }
-
-                    let offset = sampled_timestamps.len() * frame_size;
-                    if let Err(error) = convert_ffmpeg_frame_to_rgb(
-                        &mut scaler,
-                        &decoded_frame,
-                        &mut rgb_frame,
-                        &mut all_frames[offset..offset + frame_size],
-                    ) {
-                        if let Some(ffmpeg_error) = error.downcast_ref::<ffmpeg_next::Error>()
-                            && let Some(error) =
-                                ffmpeg_host_fault("convert a frame to RGB", ffmpeg_error)
-                        {
-                            return Err(error);
-                        }
-                        let error = anyhow::anyhow!(
-                            "FFmpeg RGB conversion error at timestamp {timestamp:.3}s: {error:?}"
-                        );
-                        if handle_sample_error(config, target_index, target_times.len(), error)? {
-                            return Ok(true);
-                        }
-                        continue;
-                    }
-                    sampled_timestamps.push(timestamp);
-                    *target_index += 1;
-                    if *target_index == target_times.len() {
-                        return Ok(true);
-                    }
+            let at_eof = match decoder.receive_frame(&mut decoded_frame) {
+                Ok(()) => false,
+                Err(ffmpeg_next::Error::Eof) => {
+                    let Some(candidate) = final_candidate.take() else {
+                        return Ok(false);
+                    };
+                    decoded_frame = candidate;
+                    true
                 }
                 Err(ffmpeg_next::Error::Other {
                     errno: ffmpeg_next::error::EAGAIN,
-                })
-                | Err(ffmpeg_next::Error::Eof) => return Ok(false),
+                }) => return Ok(false),
                 Err(error) => {
                     if let Some(error) = ffmpeg_host_fault("decode a frame", &error) {
                         return Err(error);
@@ -479,6 +471,52 @@ fn decode_video(config: &VideoDecoder, bytes: Vec<u8>) -> Result<DecodedMediaDat
                     }
                     return Ok(false);
                 }
+            };
+            let timestamp = match get_sample_timestamp(config, &decoded_frame, decoder_time_base)? {
+                Some(timestamp) => timestamp - source_timing.start_time_secs,
+                None => continue,
+            };
+            if !at_eof
+                && skippable_frames > 0
+                && timestamp < target_times[*target_index].as_secs() as f64
+            {
+                skippable_frames -= 1;
+                if target_times.len() > 1
+                    && *target_index + 1 == target_times.len()
+                    && timestamp >= earliest_final_time
+                {
+                    final_candidate = Some(std::mem::replace(
+                        &mut decoded_frame,
+                        ffmpeg_next::frame::Video::empty(),
+                    ));
+                }
+                continue;
+            }
+
+            let offset = sampled_timestamps.len() * frame_size;
+            if let Err(error) = convert_ffmpeg_frame_to_rgb(
+                &mut scaler,
+                &decoded_frame,
+                &mut rgb_frame,
+                &mut all_frames[offset..offset + frame_size],
+            ) {
+                if let Some(ffmpeg_error) = error.downcast_ref::<ffmpeg_next::Error>()
+                    && let Some(error) = ffmpeg_host_fault("convert a frame to RGB", ffmpeg_error)
+                {
+                    return Err(error);
+                }
+                let error = anyhow::anyhow!(
+                    "FFmpeg RGB conversion error at timestamp {timestamp:.3}s: {error:?}"
+                );
+                if handle_sample_error(config, target_index, target_times.len(), error)? {
+                    return Ok(true);
+                }
+                continue;
+            }
+            sampled_timestamps.push(timestamp);
+            *target_index += 1;
+            if *target_index == target_times.len() {
+                return Ok(true);
             }
         }
     };
@@ -733,6 +771,114 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn samples_frames_on_a_millisecond_webm_time_base() {
+        // Eight 7 fps VP9 frames on WebM's 1 ms clock. The first nonzero PTS
+        // is 142 ms, slightly earlier than its nominal 1/7-s target.
+        let bytes = include_bytes!("../../../../llm/tests/data/media/webm_7fps_8.webm");
+        let timestamps_ms = [0, 142, 285, 428, 571, 714, 857, 1000];
+        for (count, expected) in [
+            (8, &timestamps_ms[..]),
+            (4, &[0, 428, 714, 1000][..]),
+            (1, &[571][..]),
+        ] {
+            let decoder = VideoDecoder {
+                num_frames: Some(count),
+                strict: true,
+                ..Default::default()
+            };
+            let decoded = decoder
+                .decode(EncodedMediaData::from_bytes(bytes.to_vec()))
+                .unwrap();
+            let Some(DecodedMediaMetadata::Video(metadata)) = decoded.tensor_info.metadata else {
+                panic!("expected video metadata");
+            };
+            let actual: Vec<_> = metadata
+                .sampled_timestamps
+                .iter()
+                .map(|time| (time * 1000.0).round() as u64)
+                .collect();
+            assert_eq!(actual, expected);
+            assert_eq!(decoded.tensor_info.shape, [count as usize, 16, 16, 3]);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn counts_frames_when_the_final_timestamp_rounds_down() {
+        // The final frame of this 3 fps WebM is at 3333 ms. Its duration
+        // implies just under eleven frames on the stream's millisecond clock.
+        let bytes = include_bytes!("../../../../llm/tests/data/media/webm_3fps_11.webm");
+        for (count, fps, expected) in [
+            (Some(11), None, 11),
+            (None, None, 11),
+            (None, Some(3.0), 11),
+            (None, Some(1.0), 3),
+        ] {
+            let decoder = VideoDecoder {
+                num_frames: count,
+                fps,
+                strict: true,
+                ..Default::default()
+            };
+            let decoded = decoder
+                .decode(EncodedMediaData::from_bytes(bytes.to_vec()))
+                .unwrap();
+            assert_eq!(decoded.tensor_info.shape, [expected, 16, 16, 3]);
+        }
+
+        let decoder = VideoDecoder {
+            num_frames: Some(12),
+            strict: true,
+            ..Default::default()
+        };
+        let error = decoder
+            .decode(EncodedMediaData::from_bytes(bytes.to_vec()))
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Cannot decode 12 frames from 11 total frames")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn samples_the_last_high_rate_frame_if_the_duration_extends_past_it() {
+        // Eight frames at 800 fps have PTS 0 through 70 on an 8 kHz clock.
+        // The stream duration ends at tick 86 instead of the nominal tick 80.
+        let bytes =
+            include_bytes!("../../../../llm/tests/data/media/vp9_800fps_long_final_sample.mp4");
+        for (count, expected) in [
+            (3, &[0, 40, 70][..]),
+            (7, &[0, 10, 30, 40, 50, 60, 70]),
+            (8, &[0, 10, 20, 30, 40, 50, 60, 70]),
+        ] {
+            for strict in [true, false] {
+                let decoder = VideoDecoder {
+                    num_frames: Some(count),
+                    strict,
+                    ..Default::default()
+                };
+                let decoded = decoder
+                    .decode(EncodedMediaData::from_bytes(bytes.to_vec()))
+                    .unwrap();
+                assert_eq!(decoded.tensor_info.shape, [count as usize, 16, 16, 3]);
+                let Some(DecodedMediaMetadata::Video(metadata)) = decoded.tensor_info.metadata
+                else {
+                    panic!("expected video metadata");
+                };
+                let ticks: Vec<_> = metadata
+                    .sampled_timestamps
+                    .iter()
+                    .map(|t| (t * 8000.0).round() as u64)
+                    .collect();
+                assert_eq!(ticks, expected);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn test_decode_video_samples_relative_to_nonzero_stream_start() {
         let path = format!(
             "{}/../llm/tests/data/media/webm_nonzero_start_6.webm",
@@ -979,6 +1125,16 @@ mod tests {
     }
 
     // Unit tests for get_target_times
+
+    #[test]
+    fn high_frame_rate_targets_stay_after_the_preceding_frame() {
+        let fps = 4_000.0;
+        let times = get_target_times(5, 5.0 / fps, fps).unwrap();
+        for (index, target) in times.iter().enumerate().skip(1) {
+            let time = f64::from(target.as_secs());
+            assert!(time > (index - 1) as f64 / fps && time <= index as f64 / fps);
+        }
+    }
 
     #[test]
     fn test_get_target_times() {
