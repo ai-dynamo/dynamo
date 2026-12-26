@@ -53,7 +53,7 @@ The table assumes the reader knows the request seed and how the sender maps iden
 | SGLang with Dynamo pads | Padded token IDs | Padded only. The full media hash and row are absent. |
 | SGLang with engine-owned wide pads | Optional `mm_routing_spans` give a start, length and label within each block | With `mm_request_cache_scope`, the router translates labeled spans to pads. Otherwise it excludes blocks with wide pads. Spans give no starting row. |
 | TensorRT-LLM, Python polling | The [worker](../../../components/src/dynamo/trtllm/workers/llm_worker.py) requires cache manager v1 for multimodal polling. The [publisher](../../../components/src/dynamo/trtllm/publisher.py) sends integer token IDs and hashes with empty `offsets`, dropping `start_offset`. | Sorted hashes, or pads for matching runs. No starting row. As a safeguard the publisher suppresses a v2 digest block and its descendants. |
-| TensorRT-LLM, native v2 ZMQ streaming | A digest at item position zero, then `token_id_offset + position`. Each block's `mm_keys` carry `hash`, `start_offset` and an optional `uuid` per segment. | A Dynamo UUID label permits pads. With no framing tokens it also permits universal hashes. Neither needs the placeholder ID. Sorted hashes require both conditions and the placeholder ID. |
+| TensorRT-LLM, native v2 ZMQ streaming with image routing | A digest at item position zero, then `token_id_offset + position`. Each block's `mm_keys` carry `hash`, `start_offset` and an optional `uuid` per segment. | All three forms require a Dynamo UUID label and no replaced framing tokens. Only sorted hashes also require the placeholder ID. |
 | KVBM consolidator, removed in [`7bcffacf95`](https://github.com/ai-dynamo/dynamo/commit/7bcffacf956d3d22396f47706222fa4218c3727c) | It skipped worker stores with image metadata and used `Request::into_blocks` for text. | It emitted no image block from those stores. |
 | An engine that publishes finished block hashes | Hashes without token IDs or image IDs | Compare only. The engine must produce the agreed form itself. |
 
@@ -65,9 +65,13 @@ Today the [marker parser](src/multimodal/extra_key.rs) accepts 16 hex digits fol
 
 ### Reading TensorRT-LLM v2 streams
 
-IDs above `trtllm_image_routing.token_id_offset` continue the item. Subtract that offset to get the item position. With an offset of 1000, IDs `[1003, 1004]` give positions 3 and 4, even if the block starts mid-image. These positions count framing tokens such as Mistral's `image_break`. The stream replaces their IDs too, so a reader cannot always recover the embedding row.
+IDs above `trtllm_image_routing.token_id_offset` continue the item. Subtract that offset to get the item position. With an offset of 1000, IDs `[1003, 1004]` give positions 3 and 4, even if the block starts mid-image.
 
-The [adapter](../../backends/trtllm/src/convert.rs) writes a UUID label of `dynamo-image-v1:` followed by 16 hex digits only in aggregated mode on an engine that advertises image routing. The request must supply routing tokens and hashes, with no encoder result or caller-supplied image UUIDs. The [decoder](../kv-events/src/zmq_wire/trtllm.rs) uses the label for pads today. It skips the image event if a label is missing.
+Item positions count framing tokens such as Mistral's `image_break`. Suppose the placeholder is 10 and the break is 12. The engine replaces `[10, 10, 12, 10]` with `[digest, 1001, 1002, 1003]`. The event loses the break's ID and position, so a reader cannot tell that position 3 holds embedding row 2. Markers outside the engine's `get_mm_token_ids` set stay literal on both sides.
+
+The [adapter](../../backends/trtllm/src/convert.rs) writes a UUID label of `dynamo-image-v1:` followed by 16 hex digits only in aggregated mode on an engine that advertises image routing. The request must supply routing tokens and hashes, with no encoder result or caller-supplied image UUIDs. The [decoder](../kv-events/src/zmq_wire/trtllm.rs) skips the image event if a label is missing.
+
+Today the decoder uses the label to pad every item slot. In the example it produces `[pad, pad, pad, pad]`. The [frontend](../../frontend/preprocessor/src/lib.rs) keeps the break ID and produces `[pad, pad, 12, pad]`. The router sees no prefix overlap from the block with the replaced break onward.
 
 ## Proposed rule
 
