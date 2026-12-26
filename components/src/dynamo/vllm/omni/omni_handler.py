@@ -37,6 +37,7 @@ from dynamo.common.protocols.audio_protocol import NvCreateAudioSpeechRequest
 from dynamo.common.protocols.image_protocol import ImageNvExt, NvCreateImageRequest
 from dynamo.common.protocols.video_protocol import NvCreateVideoRequest, VideoNvExt
 from dynamo.common.rl import RLAdminValidationError
+from dynamo.common.utils.cmaf_video import is_cmaf_request
 from dynamo.common.utils.output_modalities import (
     RequestType,
     get_output_modalities,
@@ -412,6 +413,22 @@ class OmniHandler(BaseOmniHandler):
             parsed_request_raw,
         )
 
+        # Set by the frontend's CMAF route only: nothing a client sends can
+        # select CMAF output on another route.
+        cmaf = request_type == RequestType.VIDEO_GENERATION and is_cmaf_request(
+            getattr(parsed_request, "extra_args", None)
+        )
+        if cmaf:
+            # A worker that cannot encode the stream says so here, not after
+            # the engine has generated a clip nobody can be sent.
+            try:
+                self.output_formatter.check_cmaf_ready()
+            except RuntimeError as error:
+                logger.error(
+                    "CMAF request %s refused before generation: %s", request_id, error
+                )
+                raise
+
         async def preload_inputs() -> EngineInputs:
             """Load request media and build the inputs before generation starts."""
             # Pre-load input image for I2V requests (async I/O before sync build)
@@ -493,8 +510,46 @@ class OmniHandler(BaseOmniHandler):
                     # LLM path: set top-level lora_request for text generation
                     per_request_kwargs["lora_request"] = admitted_lora_request
 
+            cmaf_streamed = False
             streamed_response = False
             async for stage_output in self.engine_client.generate(**per_request_kwargs):
+                if cmaf:
+                    if self.output_formatter.streams_cmaf(stage_output):
+                        # One encoder session is one stream. A second one would
+                        # send the client another init segment and restart the
+                        # segment numbers.
+                        if cmaf_streamed:
+                            raise RuntimeError(
+                                "CMAF streaming carries one video per request, but "
+                                "the engine returned a second video output"
+                            )
+                        cmaf_streamed = True
+                    # The formatter streams a diffusion stage, whichever way the
+                    # runtime labels it, and yields nothing for any other stage.
+                    # A failure raises: the frontend reports it in the stream's
+                    # terminal error frame.
+                    async with aclosing(
+                        self.output_formatter.stream_cmaf(
+                            stage_output,
+                            request_id,
+                            fps=inputs.fps,
+                            # Generation is over, so the abort monitor has
+                            # nothing left to stop: the encode session watches
+                            # the request itself.
+                            cancelled=(
+                                context.async_killed_or_stopped
+                                if context is not None
+                                else None
+                            ),
+                        )
+                    ) as frames:
+                        async for frame in frames:
+                            yield {
+                                "stage_output": stage_output,
+                                "formatted_chunk": frame,
+                            }
+                    continue
+
                 chunk = await self.output_formatter.format(
                     stage_output,
                     request_id,
