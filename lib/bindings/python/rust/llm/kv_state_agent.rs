@@ -106,12 +106,14 @@ struct AttachmentDescriptorInput {
     video_token_id: Option<u32>,
     #[serde(default)]
     engine_owned_mm_identity: bool,
+    // Decode through a JSON value so Python strings cannot be read as sequences
+    // of characters in the nested protocol lists.
     #[serde(default)]
     mm_request_cache_scope: bool,
     #[serde(default)]
     process_local_inventory: bool,
     #[serde(default)]
-    router_hint_source: Option<dynamo_kv_indexer::host::RouterHintSourceMetadata>,
+    router_hint_source: Option<serde_json::Value>,
 }
 
 #[pyclass]
@@ -150,7 +152,10 @@ impl KvStateAttachmentOwner {
                     engine_owned_mm_identity: input.engine_owned_mm_identity,
                     mm_request_cache_scope: input.mm_request_cache_scope,
                     process_local_inventory: input.process_local_inventory,
-                    router_hint_source: input.router_hint_source,
+                    router_hint_source: input
+                        .router_hint_source
+                        .map(serde_json::from_value)
+                        .transpose()?,
                 })
             })
             .collect::<anyhow::Result<Vec<_>>>()

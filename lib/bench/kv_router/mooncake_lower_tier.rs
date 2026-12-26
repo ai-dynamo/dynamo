@@ -71,6 +71,7 @@ pub(crate) fn routing_snapshot(
                     source_control_endpoint: format!("tcp://worker-{}:9000", worker.worker_id),
                     worker_type: "decode".to_string(),
                     topology_domains: Default::default(),
+                    remote_fetch_capabilities: Default::default(),
                 },
                 Some(worker),
             )
@@ -231,6 +232,7 @@ impl LowerTierRun<ConcurrentRadixTreeCompressed> {
             indexers,
             options: LowerTierQueryOptions {
                 retain_kv_transfer_chain: kvcr,
+                retain_disk_kv_transfer_chain: false,
             },
             device_details: |crtc, sequence, retain| {
                 crtc.find_match_details_impl_with_options(sequence, false, retain)

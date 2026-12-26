@@ -109,6 +109,7 @@ impl RouterSettings {
         apply_fields!(
             host_cache_hit_weight,
             disk_cache_hit_weight,
+            disk_kv_transfer_hints,
             use_kv_events,
             router_replica_sync,
             router_track_active_blocks,

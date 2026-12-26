@@ -752,6 +752,7 @@ async fn reconcile_owner(
             producer_instance: intent.producer_instance.clone(),
             intent_incarnation: intent.intent_incarnation,
             worker: intent.worker,
+            router_hint_source: intent.router_hint_source.metadata().cloned(),
             vllm_source: KvStateAgentVllmSource {
                 endpoint: intent.raw_zmq_endpoint.clone(),
                 topic: intent.raw_topic.clone(),
@@ -1168,6 +1169,7 @@ mod tests {
                 source_control_endpoint: "tcp://persistent-owner:23280".to_string(),
                 worker_type: "prefill".to_string(),
                 topology_domains: Default::default(),
+                remote_fetch_capabilities: Default::default(),
             }),
             false,
         );
@@ -1212,6 +1214,7 @@ mod tests {
                     source_control_endpoint: format!("tcp://{host}:23280"),
                     worker_type: "aggregated".to_string(),
                     topology_domains: Default::default(),
+                    remote_fetch_capabilities: Default::default(),
                 }),
                 canonical,
             )

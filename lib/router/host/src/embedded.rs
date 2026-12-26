@@ -489,11 +489,15 @@ pub(crate) fn worker_request_from_runtime_config(
     let dp_size = config.data_parallel_size();
     let mut router_hint_worker_type = None;
     let mut router_hint_source_control_endpoints = HashMap::new();
+    let mut router_hint_remote_fetch_capabilities = HashMap::new();
     for dp_rank in dp_start..dp_start.saturating_add(dp_size) {
         if let Some(metadata) = config.kv_hint_transfer_metadata_for_dp_rank(dp_rank) {
             router_hint_worker_type.get_or_insert_with(|| metadata.worker_type.to_string());
             if let Some(endpoint) = metadata.source_control_endpoint {
                 router_hint_source_control_endpoints.insert(dp_rank, endpoint.to_string());
+            }
+            if let Some(capabilities) = config.remote_fetch_capabilities_for_dp_rank(dp_rank) {
+                router_hint_remote_fetch_capabilities.insert(dp_rank, capabilities.into_owned());
             }
         }
     }
@@ -550,6 +554,7 @@ pub(crate) fn worker_request_from_runtime_config(
         },
         router_hint_worker_type,
         router_hint_source_control_endpoints,
+        router_hint_remote_fetch_capabilities,
         kv_event_source_mode: config.kv_event_source_mode.clone(),
         ..WorkerRequest::default()
     }
@@ -632,6 +637,14 @@ mod tests {
             dynamo_kv_hints::KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY.to_string(),
             serde_json::json!({"2": "tcp://w:9002", "3": "tcp://w:9003"}),
         );
+        config.runtime_data.insert(
+            dynamo_kv_hints::KV_HINT_TRANSFER_REMOTE_FETCH_CAPABILITIES_RUNTIME_KEY.to_string(),
+            serde_json::json!({
+                "1": {"disk": ["storage.v1"]},
+                "2": {"disk": ["storage.v1"]},
+                "3": {"disk": "malformed"}
+            }),
+        );
         let key = RoutingPartitionId::new("model", DEFAULT_ROUTING_GROUP);
         let request = worker_request_from_runtime_config(7, &config, &key, 16, 0);
         assert_eq!(request.worker_id, 7);
@@ -653,6 +666,12 @@ mod tests {
                 (2, "tcp://w:9002".to_string()),
                 (3, "tcp://w:9003".to_string())
             ])
+        );
+        assert_eq!(request.router_hint_remote_fetch_capabilities.len(), 1);
+        assert!(
+            request.router_hint_remote_fetch_capabilities[&2]
+                .disk
+                .contains("storage.v1")
         );
     }
 

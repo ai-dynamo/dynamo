@@ -75,6 +75,8 @@ pub struct RouterConfig {
     pub conditional_disagg: ConditionalDisaggConfig,
     /// Whether partitions listen for worker KV events (as opposed to approximate tracking).
     pub use_kv_events: bool,
+    /// Permit compatible Disk sources for retained transfer hints.
+    pub disk_kv_transfer_hints: bool,
     /// Whether requests count toward prefill load unless the request says otherwise.
     pub track_prefill_tokens: bool,
     /// Whether a request's blocks are assumed reused by the worker it was routed to, unless
@@ -92,6 +94,7 @@ impl std::fmt::Debug for RouterConfig {
             .field("selection", &self.selection)
             .field("conditional_disagg", &self.conditional_disagg)
             .field("use_kv_events", &self.use_kv_events)
+            .field("disk_kv_transfer_hints", &self.disk_kv_transfer_hints)
             .field("track_prefill_tokens", &self.track_prefill_tokens)
             .field("assume_kv_reuse", &self.assume_kv_reuse)
             .field("queue_recheck_interval", &self.queue_recheck_interval)

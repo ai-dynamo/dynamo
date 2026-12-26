@@ -43,6 +43,7 @@
 //!   `dropped_book_selection_during_routing_record_frees_booking_and_claim`).
 
 use super::hint::{BookingHint, booking_hint};
+use crate::disk_hint_diagnostics::{self, Rejection};
 use dynamo_kv_indexer::max_reusable_blocks;
 use dynamo_session_affinity::{SessionAffinityMode, validate_dispatch_target};
 
@@ -357,7 +358,8 @@ impl SelectionCore {
             entry.copy_sources_warning.call_once(|| {
                 tracing::warn!(
                     partition = %key,
-                    "KV copy sources need a local, event-driven KV index with no approximate side index; this partition's workers advertise router_hint, but the router computes no copy sources for them"
+                    disk_kv_transfer_hints = self.config.disk_kv_transfer_hints,
+                    "KV copy sources need a local, event-driven KV index with no approximate side index; this partition cannot retain transfer chains"
                 );
             });
         }
@@ -387,6 +389,29 @@ impl SelectionCore {
                 lookup,
             )
             .await?;
+        if disk_hint_diagnostics::enabled() {
+            let blocked = if !self.config.disk_kv_transfer_hints {
+                Some(Rejection::Disabled)
+            } else if !retain_kv_transfer_chain {
+                if hint_capable_workers {
+                    Some(Rejection::UnsupportedLookup)
+                } else if !entry.hint_capable_workers.load(Ordering::Relaxed) {
+                    Some(Rejection::UnsupportedReceiver)
+                } else {
+                    Some(Rejection::Policy)
+                }
+            } else {
+                None
+            };
+            disk_hint_diagnostics::lookup(
+                "lookup",
+                admission.request_id(),
+                &overlap.tier_overlap_blocks,
+                kv_transfer_candidates.as_ref(),
+                blocked,
+                || entry.indexer.residency_routing_snapshot(),
+            );
+        }
         if tracing::enabled!(tracing::Level::DEBUG) {
             let local_hashes: Vec<u64> = block_hashes.iter().map(|hash| hash.0).collect();
             tracing::debug!(
@@ -805,6 +830,8 @@ impl SelectionCore {
                         &normalized.block_hashes,
                         LowerTierQueryOptions {
                             retain_kv_transfer_chain,
+                            retain_disk_kv_transfer_chain: retain_kv_transfer_chain
+                                && self.config.disk_kv_transfer_hints,
                         },
                         Some(max_reusable_blocks(normalized.isl_tokens, entry.block_size)),
                     )

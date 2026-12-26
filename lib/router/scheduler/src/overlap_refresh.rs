@@ -24,14 +24,16 @@
 //! dispatch with the (stale) original scores rather than dropping the request. A refresh that
 //! outlasts [`OVERLAP_REFRESH_TIMEOUT`] ends the same way; see [`OverlapScoresRefresh`].
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 
 use super::config::CacheHitWeights;
+use crate::disk_hint_diagnostics::{self, Rejection};
 use crate::kv_hints::KvTransferCandidates;
 use dynamo_kv_hashing::LocalBlockHash;
-use dynamo_kv_indexer::{LowerTierQueryOptions, TieredMatchProvider};
+use dynamo_kv_indexer::{LowerTierQueryOptions, ResidencyRoutingSnapshot, TieredMatchProvider};
 
 use super::overlap::{OverlapAnalysis, OverlapSignals};
 
@@ -78,12 +80,18 @@ pub trait OverlapScoresRefresh: Send + Sync {
     ) -> Option<RefreshedOverlap> {
         self.refresh(block_hashes, retain_kv_transfer_chain).await
     }
+
+    /// Read the current Disk publications for final copy scoring, when enabled.
+    fn current_disk_snapshot(&self) -> Option<Arc<ResidencyRoutingSnapshot>> {
+        None
+    }
 }
 
 pub struct TieredOverlapRefresher<P> {
     provider: P,
     weights: CacheHitWeights,
     block_size: u32,
+    disk_kv_transfer_hints: bool,
 }
 
 impl<P> TieredOverlapRefresher<P> {
@@ -92,12 +100,24 @@ impl<P> TieredOverlapRefresher<P> {
             provider,
             weights,
             block_size,
+            disk_kv_transfer_hints: false,
         }
+    }
+
+    pub(crate) fn with_disk_kv_transfer_hints(mut self, enabled: bool) -> Self {
+        self.disk_kv_transfer_hints = enabled;
+        self
     }
 }
 
 #[async_trait]
 impl<P: TieredMatchProvider> OverlapScoresRefresh for TieredOverlapRefresher<P> {
+    fn current_disk_snapshot(&self) -> Option<Arc<ResidencyRoutingSnapshot>> {
+        self.disk_kv_transfer_hints
+            .then(|| self.provider.residency_routing_snapshot())
+            .flatten()
+    }
+
     async fn refresh(
         &self,
         block_hashes: &[LocalBlockHash],
@@ -122,6 +142,8 @@ impl<P: TieredMatchProvider> OverlapScoresRefresh for TieredOverlapRefresher<P> 
                 block_hashes,
                 LowerTierQueryOptions {
                     retain_kv_transfer_chain,
+                    retain_disk_kv_transfer_chain: retain_kv_transfer_chain
+                        && self.disk_kv_transfer_hints,
                 },
                 max_reusable_blocks,
             )
@@ -137,6 +159,23 @@ impl<P: TieredMatchProvider> OverlapScoresRefresh for TieredOverlapRefresher<P> 
         let kv_transfer_candidates = retain_kv_transfer_chain
             .then(|| tiered.into_kv_transfer_candidates())
             .flatten();
+        if disk_hint_diagnostics::enabled() {
+            let blocked = if !self.disk_kv_transfer_hints {
+                Some(Rejection::Disabled)
+            } else if !retain_kv_transfer_chain {
+                Some(Rejection::Policy)
+            } else {
+                None
+            };
+            disk_hint_diagnostics::lookup(
+                "refresh",
+                None,
+                &overlap.tier_overlap_blocks,
+                kv_transfer_candidates.as_ref(),
+                blocked,
+                || self.provider.residency_routing_snapshot(),
+            );
+        }
         Some(RefreshedOverlap {
             overlap,
             kv_transfer_candidates,
@@ -314,6 +353,55 @@ mod tests {
             enqueue_at,
             now,
         ));
+    }
+
+    #[tokio::test]
+    async fn disk_refresh_respects_both_the_partition_flag_and_request_retention() {
+        #[derive(Default)]
+        struct OptionsProvider(std::sync::Mutex<Vec<(bool, bool)>>);
+
+        #[async_trait]
+        impl TieredMatchProvider for OptionsProvider {
+            async fn find_tiered_matches(
+                &self,
+                _sequence: &[LocalBlockHash],
+            ) -> Result<TieredMatchDetails, KvRouterError> {
+                panic!("overlap refresh must forward lookup options");
+            }
+
+            async fn find_tiered_matches_with_options(
+                &self,
+                _sequence: &[LocalBlockHash],
+                options: LowerTierQueryOptions,
+            ) -> Result<TieredMatchDetails, KvRouterError> {
+                self.0.lock().unwrap().push((
+                    options.retain_kv_transfer_chain,
+                    options.retain_disk_kv_transfer_chain,
+                ));
+                Ok(TieredMatchDetails::default())
+            }
+        }
+
+        for disk_enabled in [false, true] {
+            let refresher = TieredOverlapRefresher::new(
+                OptionsProvider::default(),
+                CacheHitWeights::default(),
+                16,
+            )
+            .with_disk_kv_transfer_hints(disk_enabled);
+            for retain in [false, true] {
+                assert!(
+                    refresher
+                        .refresh(&[LocalBlockHash(1)], retain)
+                        .await
+                        .is_some()
+                );
+            }
+            assert_eq!(
+                *refresher.provider.0.lock().unwrap(),
+                [(false, false), (true, disk_enabled)]
+            );
+        }
     }
 
     #[tokio::test]

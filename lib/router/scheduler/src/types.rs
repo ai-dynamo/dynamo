@@ -12,7 +12,9 @@ use serde::{Deserialize, Serialize};
 use super::config::RouterConfigOverride;
 use super::filter::RoutingEligibility;
 use super::overlap::{OverlapSignals, SelectedWorkerTierSnapshot};
-use crate::kv_hints::{KvCopySource, KvTransferCandidates, KvTransferSourceChoice};
+use crate::kv_hints::{
+    KvCopySource, KvTransferCandidateSource, KvTransferCandidates, KvTransferSourceChoice,
+};
 pub use crate::protocols::PotentialLoad;
 use crate::protocols::{RoutingConstraints, SelectionLogFields, WorkerConfigLike};
 use dynamo_admission::QueueRejection;
@@ -476,7 +478,11 @@ impl SchedulingRequest {
             KvCopySource::new(
                 worker,
                 choice,
-                self.transfer_local_prefix_blocks_for(worker),
+                if matches!(choice.source, KvTransferCandidateSource::DiskCacheOwner(_)) {
+                    self.disk_transfer_local_prefix_blocks_for(worker)
+                } else {
+                    self.transfer_local_prefix_blocks_for(worker)
+                },
             )
         })
     }
@@ -526,6 +532,13 @@ impl SchedulingRequest {
         let device = tiers.device.get(&worker).copied().unwrap_or(0);
         let host_pinned = tiers.host_pinned.get(&worker).copied().unwrap_or(0);
         device.saturating_add(host_pinned)
+    }
+
+    pub(crate) fn disk_transfer_local_prefix_blocks_for(&self, worker: WorkerWithDpRank) -> usize {
+        self.kv_transfer_candidates
+            .as_ref()
+            .and_then(|candidates| candidates.local_disk_prefix_blocks.get(&worker).copied())
+            .unwrap_or_else(|| self.transfer_local_prefix_blocks_for(worker))
     }
 
     /// Whether any rank reported per-tier overlap, so device overlap is read from the

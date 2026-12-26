@@ -20,6 +20,7 @@ async fn matched_chain(index: &Indexer, tokens: &[u32]) -> Vec<ExternalSequenceB
             &hashes,
             LowerTierQueryOptions {
                 retain_kv_transfer_chain: true,
+                ..Default::default()
             },
         )
         .await

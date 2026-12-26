@@ -4,8 +4,11 @@
 //! The booking-time call into the hint stage, shared by selections and replayed reservations.
 
 use super::*;
+use crate::disk_hint_diagnostics::{self, Rejection};
 use crate::hint_policy::runtime::{BookedCopy, HintInputs, compose_kv_hint};
-use crate::kv_hints::{KvCopySource, kv_copy_locations};
+use crate::kv_hints::{
+    KvCopySource, KvTransferCandidateSource, disk_copy_locations, kv_copy_locations,
+};
 
 /// One booking's facts the hint stage reads.
 pub(super) struct BookingHint<'a> {
@@ -33,8 +36,18 @@ pub(super) fn booking_hint(
     booking: BookingHint<'_>,
 ) -> Result<Option<KvHint>, SelectionError> {
     let committed = entry.responsibilities.commit_kv_copy && booking.kv_copy_source.is_some();
+    let requires_disk = booking
+        .kv_copy_source
+        .is_some_and(|copy| matches!(copy.source(), KvTransferCandidateSource::DiskCacheOwner(_)));
     // No worker in the partition advertises `router_hint`, so the booked worker takes no hint.
     if !entry.hint_capable_workers.load(Ordering::Relaxed) {
+        if requires_disk {
+            disk_hint_diagnostics::rejected(
+                "booking",
+                Rejection::UnsupportedReceiver,
+                Some(booking.request_id),
+            );
+        }
         if committed {
             warn_dropped_copy(
                 booking.request_id,
@@ -46,6 +59,9 @@ pub(super) fn booking_hint(
     }
     let policies = &entry.responsibilities.run_hint_policies;
     if policies.is_empty() {
+        if requires_disk {
+            disk_hint_diagnostics::rejected("booking", Rejection::Policy, Some(booking.request_id));
+        }
         return Ok(None);
     }
     // Read the worker snapshot here and release its lock before any hint policy runs, so a slow
@@ -60,8 +76,26 @@ pub(super) fn booking_hint(
             .kv_copy_source
             .filter(|_| worker_accepts_hints)
             .map(|copy| {
-                let locations = booking.kv_transfer_candidates.and_then(|candidates| {
-                    let locations = kv_copy_locations(&*workers, candidates, &copy)?;
+                let locations =
+                    if let KvTransferCandidateSource::DiskCacheOwner(owner) = copy.source() {
+                        let live = entry.indexer.residency_routing_snapshot();
+                        let candidates = booking
+                            .kv_transfer_candidates
+                            .ok_or(Rejection::MissingChain)?;
+                        Some(disk_copy_locations(
+                            &*workers,
+                            candidates,
+                            &copy,
+                            owner,
+                            live.as_deref(),
+                        )?)
+                    } else {
+                        booking.kv_transfer_candidates.and_then(|candidates| {
+                            kv_copy_locations(&*workers, candidates, &copy, None)
+                        })
+                    };
+                let locations = locations.and_then(|locations| {
+                    let candidates = booking.kv_transfer_candidates?;
                     let local_sources = [
                         Some(dynamo_kv_indexer::KvTransferCandidateSource::Worker(
                             booking.worker,
@@ -82,11 +116,27 @@ pub(super) fn booking_hint(
                     )?;
                     Some(locations.with_native_chain(chain))
                 });
-                BookedCopy::new(copy, locations)
-            });
+                Ok(BookedCopy::new(copy, locations))
+            })
+            .transpose();
         (worker_accepts_hints, booked_copy)
     };
+    let booked_copy = match booked_copy {
+        Ok(copy) => copy,
+        Err(reason) => {
+            // A stale Disk offer is not visible to hint policies, including best effort.
+            disk_hint_diagnostics::rejected("booking", reason, Some(booking.request_id));
+            None
+        }
+    };
     if !worker_accepts_hints {
+        if requires_disk {
+            disk_hint_diagnostics::rejected(
+                "booking",
+                Rejection::UnsupportedReceiver,
+                Some(booking.request_id),
+            );
+        }
         if committed {
             warn_dropped_copy(
                 booking.request_id,
@@ -121,7 +171,22 @@ pub(super) fn booking_hint(
         committed_kv_copy,
         kv_copy_source,
     };
-    compose_kv_hint(policies, &inputs).map_err(|error| SelectionError::Internal(error.to_string()))
+    let hint = compose_kv_hint(policies, &inputs);
+    if requires_disk
+        && disk_hint_diagnostics::enabled()
+        && let Some(locations) = inputs
+            .committed_kv_copy
+            .as_ref()
+            .or(inputs.kv_copy_source.as_ref())
+            .and_then(BookedCopy::locations)
+    {
+        disk_hint_diagnostics::booking(
+            booking.request_id,
+            hint.as_ref().ok().and_then(Option::as_ref),
+            locations,
+        );
+    }
+    hint.map_err(|error| SelectionError::Internal(error.to_string()))
 }
 
 /// Log a committed copy that a booking proceeds without.

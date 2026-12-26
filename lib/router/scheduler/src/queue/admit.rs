@@ -103,11 +103,25 @@ impl<
     /// probes never do, so they do not pay for capture.
     fn select_worker_for_request(
         &self,
-        request: &SchedulingRequest,
+        request: &mut SchedulingRequest,
         admitted: bool,
-        prepared: Option<Box<PreparedAdmission>>,
+        mut prepared: Option<Box<PreparedAdmission>>,
         eligibility_refresh: Option<&crate::types::RequestEligibilityRefresh>,
     ) -> Result<SelectedWorkerForRequest, KvSchedulerError> {
+        if let Some(candidates) = request.kv_transfer_candidates.as_mut()
+            && let Some(live) = self
+                .overlap_scores_refresh
+                .as_deref()
+                .and_then(OverlapScoresRefresh::current_disk_snapshot)
+            && retain_current_disk_offers(candidates, &live)
+        {
+            prepared = None;
+            disk_hint_diagnostics::rejected(
+                "selection",
+                Rejection::StaleOwner,
+                request.mode.request_id(),
+            );
+        }
         self.eligibility.with_refresh(
             request,
             request.affinity_target,
@@ -148,6 +162,24 @@ impl<
                         trace,
                     )
                     .map(|(mut selection, selection_trace)| {
+                        if admitted
+                            && disk_hint_diagnostics::enabled()
+                            && let Some(candidates) = request.kv_transfer_candidates.as_ref()
+                            && !selection.kv_transfer_source.is_some_and(|choice| {
+                                matches!(
+                                    choice.source,
+                                    KvTransferCandidateSource::DiskCacheOwner(_)
+                                )
+                            })
+                        {
+                            disk_hint_diagnostics::selection(
+                                workers,
+                                candidates,
+                                selection.worker,
+                                request.disk_transfer_local_prefix_blocks_for(selection.worker),
+                                request.mode.request_id(),
+                            );
+                        }
                         // A projection without overlap counts none of the request's blocks as
                         // new on any rank. Count them for the selected rank alone.
                         if !self.projects_overlap()

@@ -32,6 +32,7 @@ async fn transfer_chain(
 ) -> Vec<ExternalSequenceBlockHash> {
     let options = LowerTierQueryOptions {
         retain_kv_transfer_chain: true,
+        ..Default::default()
     };
     let details = indexer.find_tiered_matches_ref_with_options(hashes, options);
     let details = details.await.unwrap();

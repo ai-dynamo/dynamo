@@ -394,6 +394,12 @@ impl Indexer {
         hashes: &[ExternalSequenceBlockHash],
         translated: &mut Option<Vec<Option<ExternalSequenceBlockHash>>>,
     ) -> bool {
+        let source = match source {
+            crate::KvTransferCandidateSource::DiskCacheOwner(owner) => {
+                crate::KvTransferCandidateSource::CacheOwner(owner)
+            }
+            source => source,
+        };
         let Some((primary, lower_tier)) = self.block_id_tables() else {
             return false;
         };
@@ -513,6 +519,16 @@ impl Indexer {
                 lower_tier.set_residency_routing_snapshot(snapshot)
             }
             Self::Remote { .. } | Self::None => {}
+        }
+    }
+
+    /// Read the latest local residency state independently of a retained lookup snapshot.
+    pub fn residency_routing_snapshot(&self) -> Option<Arc<ResidencyRoutingSnapshot>> {
+        match self {
+            Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } => {
+                Some(lower_tier.routing_snapshot())
+            }
+            Self::Remote { .. } | Self::None => None,
         }
     }
 
@@ -1267,6 +1283,7 @@ impl Indexer {
         let options = LowerTierQueryOptions {
             retain_kv_transfer_chain: options.retain_kv_transfer_chain
                 && self.supports_kv_transfer_chain_retention(),
+            ..options
         };
         self.find_matches_by_tier_with_limit(sequence, options, max_reusable_blocks)
             .await
@@ -1292,6 +1309,7 @@ impl Indexer {
         let options = LowerTierQueryOptions {
             retain_kv_transfer_chain: options.retain_kv_transfer_chain
                 && self.supports_kv_transfer_chain_retention(),
+            ..options
         };
         self.find_matches_by_tier_ref_with_limit(sequence, options, max_reusable_blocks)
             .await
@@ -1424,6 +1442,10 @@ impl Indexer {
 
 #[async_trait]
 impl TieredMatchProvider for Indexer {
+    fn residency_routing_snapshot(&self) -> Option<Arc<ResidencyRoutingSnapshot>> {
+        Indexer::residency_routing_snapshot(self)
+    }
+
     async fn find_tiered_matches(
         &self,
         sequence: &[LocalBlockHash],
@@ -1870,6 +1892,7 @@ mod tests {
                 sequence.clone(),
                 LowerTierQueryOptions {
                     retain_kv_transfer_chain: true,
+                    ..Default::default()
                 },
             )
             .await
@@ -1993,6 +2016,7 @@ mod tests {
                     sequence,
                     LowerTierQueryOptions {
                         retain_kv_transfer_chain: true,
+                        ..Default::default()
                     },
                 )
                 .await

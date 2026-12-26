@@ -20,6 +20,7 @@ use crate::types::{PotentialLoad, SessionContext, WorkerSelectionInputTrigger};
 pub use crate::{OverlapScoresResponse, SharedCacheOverlapScore, WorkerOverlapScore};
 use dynamo_kv_hashing::multimodal::BlockExtraInfo;
 use dynamo_kv_hints::{KvHintTransferWorkerMetadata, KvTransferEnforcement};
+use dynamo_kv_indexer::RemoteFetchCapabilities;
 use dynamo_router_protocol::worker::{DpRank, WorkerId, WorkerWithDpRank};
 use dynamo_session_affinity::WorkerAffinityTarget;
 
@@ -70,6 +71,8 @@ pub struct SelectionWorkerConfig {
     /// Per-global-DP-rank KV control endpoints a hint target fetches from.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub router_hint_source_control_endpoints: HashMap<u32, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub router_hint_remote_fetch_capabilities: HashMap<u32, RemoteFetchCapabilities>,
     /// How the worker publishes KV events; a `state_agent_v2` worker is never
     /// a router-hint source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -141,6 +144,15 @@ impl WorkerConfigLike for SelectionWorkerConfig {
         })
     }
 
+    fn remote_fetch_capabilities_for_dp_rank(
+        &self,
+        dp_rank: DpRank,
+    ) -> Option<Cow<'_, RemoteFetchCapabilities>> {
+        self.router_hint_remote_fetch_capabilities
+            .get(&dp_rank)
+            .map(Cow::Borrowed)
+    }
+
     fn kv_transfer_keys(&self) -> Cow<'_, WorkerKvTransferKeys> {
         Cow::Borrowed(
             self.kv_transfer_keys
@@ -185,6 +197,8 @@ pub struct WorkerCatalogRecord {
     pub router_hint_native_ids_worker_type: Option<String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub router_hint_source_control_endpoints: HashMap<u32, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub router_hint_remote_fetch_capabilities: HashMap<u32, RemoteFetchCapabilities>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_event_source_mode: Option<String>,
     /// The KV event source derives multimodal pad values from engine identities
@@ -229,6 +243,7 @@ impl WorkerCatalogRecord {
             router_hint_worker_type: req.router_hint_worker_type,
             router_hint_native_ids_worker_type: req.router_hint_native_ids_worker_type,
             router_hint_source_control_endpoints: req.router_hint_source_control_endpoints,
+            router_hint_remote_fetch_capabilities: req.router_hint_remote_fetch_capabilities,
             kv_event_source_mode: req.kv_event_source_mode,
             engine_owned_mm_identity: req.engine_owned_mm_identity,
             mm_request_cache_scope: req.mm_request_cache_scope,
@@ -277,6 +292,9 @@ impl WorkerCatalogRecord {
                 .or(self.router_hint_worker_type.as_ref())
                 .cloned(),
             router_hint_source_control_endpoints: self.router_hint_source_control_endpoints.clone(),
+            router_hint_remote_fetch_capabilities: self
+                .router_hint_remote_fetch_capabilities
+                .clone(),
             kv_event_source_mode: self.kv_event_source_mode.clone(),
             kv_transfer_keys: Default::default(),
         })
@@ -342,6 +360,7 @@ impl Default for WorkerRequest {
             router_hint_worker_type: None,
             router_hint_native_ids_worker_type: None,
             router_hint_source_control_endpoints: HashMap::new(),
+            router_hint_remote_fetch_capabilities: HashMap::new(),
             kv_event_source_mode: None,
             engine_owned_mm_identity: None,
             mm_request_cache_scope: None,
@@ -391,6 +410,8 @@ pub struct WorkerRequest {
     #[serde(default)]
     pub router_hint_source_control_endpoints: HashMap<u32, String>,
     #[serde(default)]
+    pub router_hint_remote_fetch_capabilities: HashMap<u32, RemoteFetchCapabilities>,
+    #[serde(default)]
     pub kv_event_source_mode: Option<String>,
     /// The KV event source derives multimodal pad values from engine identities
     /// (SGLang after sgl-project/sglang#43043). Unset means a legacy source.
@@ -432,6 +453,8 @@ pub struct WorkerPatchRequest {
     #[serde(default)]
     pub router_hint_source_control_endpoints: Option<HashMap<u32, String>>,
     #[serde(default)]
+    pub router_hint_remote_fetch_capabilities: Option<HashMap<u32, RemoteFetchCapabilities>>,
+    #[serde(default)]
     pub kv_event_source_mode: Option<String>,
     #[serde(default, deserialize_with = "strict_bool")]
     pub engine_owned_mm_identity: Option<bool>,
@@ -460,6 +483,15 @@ impl WorkerCatalogRecord {
         }
         if patch.block_size.is_some() {
             self.block_size = patch.block_size;
+        }
+        if patch
+            .data_parallel_start_rank
+            .is_some_and(|start| start != self.dp_start())
+            || patch
+                .data_parallel_size
+                .is_some_and(|size| size != self.dp_size())
+        {
+            self.router_hint_remote_fetch_capabilities.clear();
         }
         if patch.data_parallel_start_rank.is_some() {
             self.data_parallel_start_rank = patch.data_parallel_start_rank;
@@ -505,6 +537,9 @@ impl WorkerCatalogRecord {
         }
         if let Some(endpoints) = patch.router_hint_source_control_endpoints {
             self.router_hint_source_control_endpoints = endpoints;
+        }
+        if let Some(capabilities) = patch.router_hint_remote_fetch_capabilities {
+            self.router_hint_remote_fetch_capabilities = capabilities;
         }
         if patch.kv_event_source_mode.is_some() {
             self.kv_event_source_mode = patch.kv_event_source_mode;
@@ -998,6 +1033,107 @@ mod tests {
         let wire = serde_json::to_value(&record).unwrap();
         assert_eq!(wire["router_hint_worker_type"], "decode");
         assert!(wire.get("router_hint_native_ids_worker_type").is_none());
+    }
+
+    #[test]
+    fn remote_fetch_protocols_are_rank_specific_and_reset_by_catalog_updates() {
+        use dynamo_kv_indexer::{
+            DiskHintSourceIdentity, ResolvedDiskHintSource, RouterHintSourceMetadata,
+        };
+        use dynamo_router_protocol::identity::{
+            CacheOwnerId, CacheSemanticsId, ClusterId, IdentitySource, IndexerDomainId, PoolId,
+            RoutingScopeId, StableDpSlotId,
+        };
+        use serde_json::{from_value, json};
+
+        let owner = CacheOwnerId::new(
+            PoolId::new(
+                IndexerDomainId::new(
+                    CacheSemanticsId::new([1; 16], IdentitySource::Explicit),
+                    RoutingScopeId::new([2; 16], IdentitySource::Explicit),
+                ),
+                ClusterId::new(3),
+            ),
+            StableDpSlotId::new([4; 16], IdentitySource::Explicit),
+        );
+        let source_identity = DiskHintSourceIdentity {
+            cache_owner_id: owner,
+            publisher_id: 1,
+            attachment_generation: 2,
+            readiness_epoch: 3,
+        };
+        let metadata = |capabilities| {
+            from_value::<RouterHintSourceMetadata>(json!({
+                "source_control_endpoint": "tcp://owner:23280",
+                "worker_type": "prefill",
+                "remote_fetch_capabilities": capabilities,
+            }))
+            .unwrap()
+        };
+        let source = ResolvedDiskHintSource::new(
+            source_identity,
+            WorkerWithDpRank::new(11, 4),
+            metadata(json!({"disk": ["storage.v1"]})),
+        )
+        .unwrap();
+        assert!(
+            ResolvedDiskHintSource::new(
+                source_identity,
+                source.worker,
+                metadata(json!({"future_tier": ["storage.v1"]})),
+            )
+            .is_none()
+        );
+
+        let old_advertisement: WorkerRequest = from_value(json!({
+            "worker_id": 12,
+            "endpoint": "dyn://12",
+            "data_parallel_start_rank": 4,
+            "data_parallel_size": 3,
+            "router_hint_worker_type": "prefill",
+        }))
+        .unwrap();
+        let mut catalog = WorkerCatalogRecord::new(old_advertisement);
+        let old = catalog.scheduler_config().unwrap();
+        assert!(
+            !old.kv_transfer_keys()
+                .supports_disk_protocol_from(4, &source)
+        );
+        assert!(old.kv_transfer_keys().target().is_some());
+
+        catalog.apply_patch(
+            from_value(json!({
+                "router_hint_remote_fetch_capabilities": {
+                    "4": {"disk": ["storage.v1"]},
+                    "5": {"disk": ["storage.V1"]},
+                    "6": {"future_tier": ["storage.v1"]},
+                    "7": {"disk": ["storage.v1"]}
+                }
+            }))
+            .unwrap(),
+        );
+        let upgraded = catalog.scheduler_config().unwrap();
+        let keys = upgraded.kv_transfer_keys();
+        assert!(keys.supports_disk_protocol_from(4, &source));
+        assert!(!keys.supports_disk_protocol_from(5, &source));
+        assert!(!keys.supports_disk_protocol_from(6, &source));
+        assert!(!keys.supports_disk_protocol_from(7, &source));
+        assert_ne!(old, upgraded);
+
+        catalog.apply_patch(
+            from_value(json!({
+                "router_hint_remote_fetch_capabilities": {}
+            }))
+            .unwrap(),
+        );
+        let downgraded = catalog.scheduler_config().unwrap();
+        assert_eq!(old, downgraded);
+        assert!(
+            !downgraded
+                .kv_transfer_keys()
+                .supports_disk_protocol_from(4, &source)
+        );
+        assert!(keys.supports_disk_protocol_from(4, &source));
     }
 
     #[test]

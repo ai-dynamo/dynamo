@@ -40,6 +40,7 @@ use dynamo_kv_events::zmq_wire::{
 use dynamo_kv_indexer::host::{
     CanonicalIdentityMaterial, ExplicitIdentityMap, KvIndexerMetrics, KvStateAgentIdentity,
     KvStateAgentStatus, KvStateAttachmentStatus, KvStateProtocolVersion, LocalKvIndexer,
+    RouterHintSourceMetadata,
 };
 use dynamo_router_protocol::identity::{CacheOwnerId, StableDpSlotId};
 use dynamo_router_protocol::worker::WorkerWithDpRank;
@@ -130,6 +131,7 @@ pub struct KvStateAgentAttachmentConfig {
     pub intent_incarnation: u64,
     pub worker: WorkerWithDpRank,
     pub vllm_source: KvStateAgentVllmSource,
+    pub router_hint_source: Option<RouterHintSourceMetadata>,
 }
 
 #[derive(Clone)]
@@ -166,6 +168,7 @@ struct Attachment {
     ingress_protocol: KvStateIngressProtocol,
     ready: bool,
     ready_at_outbound_cursor: u64,
+    router_hint_source: Option<RouterHintSourceMetadata>,
 }
 
 impl Attachment {
@@ -231,7 +234,7 @@ impl SourceCursorState {
 
 enum ControlCommand {
     Attach {
-        attachment: Attachment,
+        attachment: Box<Attachment>,
         response: oneshot::Sender<Result<Attachment>>,
     },
     BeginDetach {
@@ -306,7 +309,7 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
                 mut attachment,
                 response,
             } => {
-                let result = self.attach(&mut attachment).await.map(|()| attachment);
+                let result = self.attach(&mut attachment).await.map(|()| *attachment);
                 let _ = response.send(result);
                 false
             }
@@ -940,7 +943,10 @@ impl KvStateAgent {
             protocol_version: identity.protocol_version,
             event_topic: KV_STATE_EVENT_TOPIC_V2.to_string(),
             recovery_control_target: recovery_target.clone(),
-            router_hint_source: config.slot.router_hint_source.clone(),
+            router_hint_source: RouterHintAdvertisement::new(
+                persistent_hint_metadata(config.slot.router_hint_source.metadata().cloned()),
+                config.slot.router_hint_source.requires_native_ids(),
+            ),
         };
         let persistent_source = match register_advertisement(
             &component,
@@ -1080,6 +1086,7 @@ impl KvStateAgent {
             intent_incarnation,
             worker,
             vllm_source,
+            router_hint_source,
         } = config;
         if worker.dp_rank != self.slot_dp_rank {
             anyhow::bail!("attachment DP rank does not match the stable state-agent slot");
@@ -1106,6 +1113,7 @@ impl KvStateAgent {
                 ingress_protocol: vllm_source.ingress_protocol,
                 ready: false,
                 ready_at_outbound_cursor: 0,
+                router_hint_source,
             },
         )
         .await?;
@@ -1362,7 +1370,7 @@ async fn send_attach(
     let (response, received) = oneshot::channel();
     control_tx
         .send(ControlCommand::Attach {
-            attachment,
+            attachment: Box::new(attachment),
             response,
         })
         .await
@@ -1420,6 +1428,17 @@ async fn rollback_started_attach(
     Ok(())
 }
 
+fn persistent_hint_metadata(
+    metadata: Option<RouterHintSourceMetadata>,
+) -> Option<RouterHintSourceMetadata> {
+    metadata.map(|mut metadata| {
+        // A persistent slot outlives producer attachments. Disk capabilities
+        // are announced only for the current attachment generation.
+        metadata.remote_fetch_capabilities = Default::default();
+        metadata
+    })
+}
+
 fn attachment_advertisement(
     identity: &KvStateAgentIdentity,
     recovery_target: &dynamo_runtime::component::Instance,
@@ -1438,6 +1457,11 @@ fn attachment_advertisement(
         raw_zmq_endpoint: attachment.vllm_zmq_endpoint.clone(),
         raw_topic: attachment.raw_topic.clone(),
         ready_at_outbound_cursor: attachment.ready_at_outbound_cursor,
+        router_hint_source: attachment
+            .router_hint_source
+            .as_ref()
+            .filter(|source| !source.remote_fetch_capabilities.is_empty())
+            .cloned(),
     }
 }
 
@@ -2024,7 +2048,45 @@ mod tests {
             ingress_protocol: KvStateIngressProtocol::VllmResidencyV1,
             ready: false,
             ready_at_outbound_cursor: 0,
+            router_hint_source: None,
         }
+    }
+
+    #[test]
+    fn remote_fetch_capability_is_published_only_on_the_attachment_generation() {
+        let worker = WorkerWithDpRank::new(7, 3);
+        let identity = KvStateAgentIdentity {
+            cache_owner_id: cache_owner_id(),
+            publisher_id: 41,
+            protocol_version: KvStateProtocolVersion::V2,
+        };
+        let mut attachment = test_attachment(worker, "tcp://worker:5557");
+        attachment.generation = 7;
+        let metadata: RouterHintSourceMetadata = serde_json::from_value(serde_json::json!({
+            "source_control_endpoint": "tcp://owner:9000",
+            "worker_type": "prefill",
+            "remote_fetch_capabilities": {"disk": ["storage.v1"]},
+        }))
+        .unwrap();
+        attachment.router_hint_source = Some(metadata.clone());
+        let persistent = persistent_hint_metadata(Some(metadata.clone())).unwrap();
+        assert!(persistent.remote_fetch_capabilities.is_empty());
+        assert_eq!(
+            persistent.source_control_endpoint,
+            metadata.source_control_endpoint
+        );
+
+        let advertised =
+            attachment_advertisement(&identity, &attachment.producer_instance, &attachment);
+        assert_eq!(advertised.router_hint_source, Some(metadata));
+        assert_eq!(advertised.attachment_generation, 7);
+
+        attachment.generation += 1;
+        attachment.router_hint_source = Some(persistent);
+        let downgraded =
+            attachment_advertisement(&identity, &attachment.producer_instance, &attachment);
+        assert!(downgraded.router_hint_source.is_none());
+        assert_eq!(downgraded.attachment_generation, 8);
     }
 
     fn store(

@@ -14,9 +14,12 @@ pub use dynamo_kv_indexer::{KvTransferCandidateSource, KvTransferCandidates};
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::Arc;
 
+use crate::disk_hint_diagnostics::Rejection;
 use crate::protocols::WorkerConfigLike;
 use dynamo_kv_hashing::ExternalSequenceBlockHash;
+use dynamo_kv_indexer::{ResidencyOwnerKey, ResidencyRoutingSnapshot};
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
 
 /// Derives a worker's hashed hint identity from its runtime config. Lives beside
@@ -29,10 +32,11 @@ pub trait WorkerKvTransferKeysExt: Sized {
 
 impl WorkerKvTransferKeysExt for WorkerKvTransferKeys {
     fn of<C: WorkerConfigLike + ?Sized>(config: &C) -> Self {
-        WorkerKvTransferKeys::from_worker(
+        WorkerKvTransferKeys::from_worker_with_remote_fetch(
             config.data_parallel_start_rank(),
             config.data_parallel_size(),
             |rank| config.kv_hint_transfer_metadata_for_dp_rank(rank),
+            |rank| config.remote_fetch_capabilities_for_dp_rank(rank),
             config.topology_domains(),
             config.kv_transfer_domain(),
             config.kv_transfer_enforcement(),
@@ -89,6 +93,22 @@ pub fn resolve_transfer_sources<C: WorkerConfigLike>(
                 }
                 (worker_type, Some(worker), keys.topology().to_vec())
             }
+            KvTransferCandidateSource::DiskCacheOwner(owner) => {
+                let Some(owner) = snapshot.and_then(|snapshot| snapshot.disk_hint_source(owner))
+                else {
+                    continue;
+                };
+                let keys = &owner.kv_transfer_keys;
+                let topology = if keys.topology.is_empty() && needs_islands {
+                    workers
+                        .get(&owner.worker.worker_id)
+                        .map(|config| config.kv_transfer_keys().topology().to_vec())
+                        .unwrap_or_default()
+                } else {
+                    keys.topology.clone()
+                };
+                (keys.worker_type, Some(owner.worker), topology)
+            }
             KvTransferCandidateSource::CacheOwner(owner) => {
                 let Some(owner) = snapshot.and_then(|snapshot| snapshot.router_hint_source(owner))
                 else {
@@ -121,6 +141,45 @@ pub fn resolve_transfer_sources<C: WorkerConfigLike>(
         });
     }
     resolved
+}
+
+/// Drop stale Disk offers and invalidate local Disk prefixes whose owners changed.
+pub(crate) fn retain_current_disk_offers(
+    candidates: &mut KvTransferCandidates,
+    live: &Arc<ResidencyRoutingSnapshot>,
+) -> bool {
+    let retained = candidates.routing_snapshot.as_ref();
+    if retained.is_some_and(|retained| Arc::ptr_eq(retained, live)) {
+        return false;
+    }
+    let mut dropped = false;
+    if !candidates.local_disk_prefix_blocks.is_empty()
+        && let Some(retained) = retained
+    {
+        for worker in retained.workers_with_changed_disk_owners(live) {
+            dropped |= candidates
+                .local_disk_prefix_blocks
+                .remove(&worker)
+                .is_some();
+        }
+    }
+    let mut keep = |source| {
+        if let KvTransferCandidateSource::DiskCacheOwner(owner) = source {
+            let original = retained.and_then(|snapshot| snapshot.disk_hint_source(owner));
+            if original.is_none() || original != live.disk_hint_source(owner) {
+                dropped = true;
+                return false;
+            }
+        }
+        true
+    };
+    candidates
+        .owner_prefix_blocks
+        .retain(|&(source, _)| keep(source));
+    candidates
+        .source_intervals
+        .retain(|interval| keep(interval.source));
+    dropped
 }
 
 /// Whether any worker in the published partition snapshot can receive router hints (worker-level
@@ -171,7 +230,7 @@ impl KvCopySource {
         self.choice.prefix_blocks
     }
 
-    /// Blocks the copy adds beyond the target's device and host-pinned prefix; at least one.
+    /// Blocks the copy adds beyond the target's local prefix; at least one.
     pub fn additional_blocks(&self) -> usize {
         self.choice
             .prefix_blocks
@@ -188,9 +247,15 @@ pub struct KvCopyLocations<'a> {
     chain: Cow<'a, [ExternalSequenceBlockHash]>,
     local_prefix_blocks: usize,
     source_prefix_blocks: usize,
+    source_tier: Option<&'static str>,
 }
 
 impl<'a> KvCopyLocations<'a> {
+    /// Preferred source tier for this selected route, if known.
+    pub fn source_tier(&self) -> Option<&'static str> {
+        self.source_tier
+    }
+
     /// The source's KV control endpoint, from the router's current worker and cache-owner
     /// snapshots. Never empty.
     pub fn source_address(&self) -> &str {
@@ -203,7 +268,7 @@ impl<'a> KvCopyLocations<'a> {
         &self.chain
     }
 
-    /// The target's device and host-pinned prefix, in blocks, when the router found the source.
+    /// The target's local prefix used to qualify this source, in blocks.
     pub fn local_prefix_blocks(&self) -> usize {
         self.local_prefix_blocks
     }
@@ -220,13 +285,13 @@ impl<'a> KvCopyLocations<'a> {
     }
 }
 
-/// The locations of `copy`, read from the current snapshots: `workers` for a worker source and
-/// the candidates' routing snapshot for a cache owner. `None` when the source no longer advertises
-/// a control endpoint, or `candidates` no longer covers its prefix.
+/// Resolve a selected copy to an endpoint and its retained chain. Disk copies require the
+/// same readable owner publication in the live snapshot and a compatible current receiver rank.
 pub(crate) fn kv_copy_locations<'a, C: WorkerConfigLike>(
     workers: &HashMap<WorkerId, C>,
     candidates: &'a KvTransferCandidates,
     copy: &KvCopySource,
+    live_snapshot: Option<&ResidencyRoutingSnapshot>,
 ) -> Option<KvCopyLocations<'a>> {
     let choice = copy.choice;
     let source_address = match choice.source {
@@ -243,10 +308,21 @@ pub(crate) fn kv_copy_locations<'a, C: WorkerConfigLike>(
             .metadata
             .source_control_endpoint
             .as_str(),
+        KvTransferCandidateSource::DiskCacheOwner(owner) => {
+            return disk_copy_locations(workers, candidates, copy, owner, live_snapshot).ok();
+        }
     };
+    copy_locations(candidates, copy, source_address)
+}
+
+fn copy_locations<'a>(
+    candidates: &'a KvTransferCandidates,
+    copy: &KvCopySource,
+    source_address: &str,
+) -> Option<KvCopyLocations<'a>> {
     if source_address.is_empty()
-        || choice.prefix_blocks == 0
-        || choice.prefix_blocks > candidates.block_hashes.len()
+        || copy.choice.prefix_blocks == 0
+        || copy.choice.prefix_blocks > candidates.block_hashes.len()
     {
         return None;
     }
@@ -254,8 +330,149 @@ pub(crate) fn kv_copy_locations<'a, C: WorkerConfigLike>(
         source_address: source_address.to_string(),
         chain: Cow::Borrowed(&candidates.block_hashes),
         local_prefix_blocks: copy.local_prefix_blocks,
-        source_prefix_blocks: choice.prefix_blocks,
+        source_prefix_blocks: copy.choice.prefix_blocks,
+        source_tier: match copy.choice.source {
+            KvTransferCandidateSource::Worker(_) | KvTransferCandidateSource::CacheOwner(_) => {
+                Some("dram")
+            }
+            KvTransferCandidateSource::DiskCacheOwner(_) => Some("ssd"),
+        },
     })
+}
+
+pub(crate) fn disk_copy_locations<'a, C: WorkerConfigLike>(
+    workers: &HashMap<WorkerId, C>,
+    candidates: &'a KvTransferCandidates,
+    copy: &KvCopySource,
+    owner: ResidencyOwnerKey,
+    live_snapshot: Option<&ResidencyRoutingSnapshot>,
+) -> Result<KvCopyLocations<'a>, Rejection> {
+    let address = disk_source_endpoint(
+        workers,
+        owner,
+        copy.target,
+        candidates.routing_snapshot.as_deref(),
+        live_snapshot,
+    )?;
+    if candidates
+        .local_disk_prefix_blocks
+        .contains_key(&copy.target)
+        && let Some((retained, live)) = candidates.routing_snapshot.as_deref().zip(live_snapshot)
+        && !std::ptr::eq(retained, live)
+        && retained
+            .workers_with_changed_disk_owners(live)
+            .any(|worker| worker == copy.target)
+    {
+        return Err(Rejection::StaleOwner);
+    }
+    copy_locations(candidates, copy, address).ok_or(Rejection::MissingChain)
+}
+
+pub(crate) fn disk_source_endpoint<'a, C: WorkerConfigLike>(
+    workers: &HashMap<WorkerId, C>,
+    owner: ResidencyOwnerKey,
+    target: WorkerWithDpRank,
+    retained_snapshot: Option<&ResidencyRoutingSnapshot>,
+    live_snapshot: Option<&'a ResidencyRoutingSnapshot>,
+) -> Result<&'a str, Rejection> {
+    let retained = retained_snapshot
+        .and_then(|snapshot| snapshot.disk_hint_source(owner))
+        .ok_or(Rejection::UnsupportedSource)?;
+    let live = live_snapshot
+        .and_then(|snapshot| snapshot.disk_hint_source(owner))
+        .ok_or(Rejection::StaleOwner)?;
+    if live.identity != retained.identity || live.worker != retained.worker {
+        return Err(Rejection::StaleOwner);
+    }
+    if live.worker == target {
+        return Err(Rejection::NotSelected);
+    }
+    let config = workers
+        .get(&target.worker_id)
+        .ok_or(Rejection::UnsupportedReceiver)?;
+    let receiver = config.kv_transfer_keys();
+    let hint_target = receiver.target().ok_or(Rejection::UnsupportedReceiver)?;
+    if !receiver.supports_disk_protocol_from(target.dp_rank, live) {
+        return Err(
+            if config
+                .remote_fetch_capabilities_for_dp_rank(target.dp_rank)
+                .is_some_and(|capabilities| !capabilities.is_empty())
+            {
+                Rejection::IncompatibleProtocol
+            } else {
+                Rejection::UnsupportedReceiver
+            },
+        );
+    }
+    let topology = &live.kv_transfer_keys.topology;
+    let attached_keys = if topology.is_empty() {
+        workers
+            .get(&live.worker.worker_id)
+            .map(WorkerConfigLike::kv_transfer_keys)
+    } else {
+        None
+    };
+    let topology = attached_keys
+        .as_ref()
+        .map_or(topology.as_slice(), |keys| keys.topology());
+    if !hint_target.allows_source(live.kv_transfer_keys.worker_type, topology) {
+        return Err(Rejection::IncompatibleTopology);
+    }
+    Ok(&live.metadata.source_control_endpoint)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disk_diagnostics_require_the_composed_fetch_action() {
+        use crate::disk_hint_diagnostics::{self, capture::Capture};
+        use dynamo_kv_hints::KvHintAction;
+
+        let capture = Capture::default();
+        let _subscriber = tracing::subscriber::set_default(capture.clone());
+        let chain = [ExternalSequenceBlockHash(9), ExternalSequenceBlockHash(10)];
+        let endpoint = "tcp://disk:9001";
+        let locations = KvCopyLocations {
+            source_address: endpoint.to_string(),
+            chain: Cow::Borrowed(&chain),
+            local_prefix_blocks: 1,
+            source_prefix_blocks: 2,
+            source_tier: None,
+        };
+        let hint = |kind, source, hashes| {
+            KvHint::new(
+                "diagnostic-test",
+                vec![KvHintAction::unnumbered(
+                    kind,
+                    "1.0",
+                    [
+                        ("source_control_endpoint".into(), serde_json::json!(source)),
+                        ("block_hashes".into(), serde_json::json!(hashes)),
+                    ]
+                    .into(),
+                )],
+            )
+        };
+        for suppressed in [
+            None,
+            Some(hint("plugin.action", endpoint, vec![9, 10])),
+            Some(hint("kv.fetch", "tcp://legacy:9001", vec![9, 10])),
+            Some(hint("kv.fetch", endpoint, vec![10])),
+        ] {
+            capture.clear();
+            disk_hint_diagnostics::booking("diagnostic-test", suppressed.as_ref(), &locations);
+            capture.assert_decision("booking", "rejected", "policy");
+        }
+        capture.clear();
+        disk_hint_diagnostics::booking(
+            "diagnostic-test",
+            Some(&hint("kv.fetch", endpoint, vec![9, 10])),
+            &locations,
+        );
+        capture.assert_decision("booking", "emitted", "");
+    }
 }
 
 #[cfg(test)]
@@ -322,6 +539,7 @@ mod summary_tests {
             block_hashes: (101..=104).map(ExternalSequenceBlockHash).collect(),
             owner_prefix_blocks: sources,
             source_intervals: Vec::new(),
+            local_disk_prefix_blocks: Default::default(),
             routing_snapshot: None,
         }
     }
@@ -470,6 +688,7 @@ mod summary_tests {
             source_control_endpoint: "tcp://owner:23280".to_string(),
             worker_type: "prefill".to_string(),
             topology_domains: HashMap::new(),
+            remote_fetch_capabilities: Default::default(),
         };
         // The two longest sources both belong to the target.
         let mut candidates = candidates(vec![

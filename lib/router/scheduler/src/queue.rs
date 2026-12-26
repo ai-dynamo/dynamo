@@ -45,6 +45,8 @@ use super::types::{
     NonMaxOverlapSelectionObserver, OverloadedWorkerProvider, SchedulingContext, SchedulingRequest,
     SchedulingResponse, WorkerAvailabilityProvider, WorkerIdSet,
 };
+use crate::disk_hint_diagnostics::{self, Rejection};
+use crate::kv_hints::{KvTransferCandidateSource, retain_current_disk_offers};
 use crate::protocols::{WorkerConfigLike, WorkerSelectionResult};
 use crate::selector::WorkerCapacityExt;
 use crate::types::RejectThresholdsProvider;
@@ -533,6 +535,7 @@ struct SchedulerQueueActor<P: SequencePublisher, C: WorkerConfigLike, Sel: Worke
     /// Refreshes the overlap scores of heads that waited long; `None` when the queue has no
     /// refresher or the refresh is disabled.
     head_refresher: Option<HeadRefresher>,
+    overlap_scores_refresh: Option<Arc<dyn OverlapScoresRefresh>>,
     eligibility: QueueEligibility,
     non_max_overlap_selection_observer: Arc<OnceLock<NonMaxOverlapSelectionObserver>>,
     /// Per-candidate cost capture for admitted selections, installed once by the host.
@@ -781,6 +784,9 @@ impl<
             block_size,
             selector,
             prefill_load_estimator,
+            overlap_scores_refresh: overlap_scores_refresh
+                .clone()
+                .map(|refresh| refresh as Arc<dyn OverlapScoresRefresh>),
             head_refresher: overlap_scores_refresh.zip(overlap_refresh_after).map(
                 |(refresher, after)| {
                     HeadRefresher::new(refresher, after, Arc::clone(&actor_wake), block_size)
@@ -1989,10 +1995,17 @@ mod tests {
         calls: AtomicUsize,
         last_retain_kv_transfer_chain: AtomicBool,
         response: RefreshedOverlap,
+        current_disk_snapshot: Option<Arc<dynamo_kv_indexer::ResidencyRoutingSnapshot>>,
     }
 
     #[async_trait]
     impl OverlapScoresRefresh for CountingRefresher {
+        fn current_disk_snapshot(
+            &self,
+        ) -> Option<Arc<dynamo_kv_indexer::ResidencyRoutingSnapshot>> {
+            self.current_disk_snapshot.clone()
+        }
+
         async fn refresh(
             &self,
             _block_hashes: &[LocalBlockHash],
@@ -3726,6 +3739,7 @@ mod tests {
             selector,
             prefill_load_estimator: None,
             head_refresher: None,
+            overlap_scores_refresh: None,
             eligibility: queue.eligibility.clone(),
             non_max_overlap_selection_observer: Arc::clone(
                 &queue.non_max_overlap_selection_observer,
@@ -6812,20 +6826,66 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn update_refresh_can_change_selected_worker_after_queue_wait() {
+        use crate::kv_hints::KvTransferCandidateSource;
+        use dynamo_kv_events::residency::ResidencyOwner;
+        use dynamo_kv_indexer::{
+            DiskHintSourceIdentity, RemoteFetchCapabilities, ResidencyOwnerKeyExt,
+            ResidencyRoutingSnapshot, ResolvedDiskHintSource, RouterHintSourceMetadata,
+        };
+        use dynamo_router_protocol::identity::CacheOwnerId;
+
+        let owner: CacheOwnerId = format!(
+            "{}:{}/0000000000000003/{}",
+            "01".repeat(16),
+            "02".repeat(16),
+            "04".repeat(16),
+        )
+        .parse()
+        .unwrap();
+        let disk_source = KvTransferCandidateSource::DiskCacheOwner(
+            ResidencyOwner::cache_owner(owner).compact_key(),
+        );
+        let publication = |readiness_epoch| {
+            Arc::new(ResidencyRoutingSnapshot::default().with_disk_hint_sources(
+                ResolvedDiskHintSource::new(
+                    DiskHintSourceIdentity {
+                        cache_owner_id: owner,
+                        publisher_id: 1,
+                        attachment_generation: 1,
+                        readiness_epoch,
+                    },
+                    WorkerWithDpRank::new(3, 0),
+                    RouterHintSourceMetadata {
+                        source_control_endpoint: "tcp://disk:9001".to_string(),
+                        worker_type: "decode".to_string(),
+                        topology_domains: HashMap::new(),
+                        remote_fetch_capabilities: RemoteFetchCapabilities {
+                            disk: ["adapter.v1".to_string()].into_iter().collect(),
+                        },
+                    },
+                ),
+            ))
+        };
         let block_size = 16u32;
         let isl = 64usize;
         let refresher = Arc::new(CountingRefresher {
             calls: AtomicUsize::new(0),
             last_retain_kv_transfer_chain: AtomicBool::new(false),
+            // Recovery republished the same attachment after the refresh lookup.
+            current_disk_snapshot: Some(publication(2)),
             response: RefreshedOverlap {
                 kv_transfer_candidates: Some(KvTransferCandidates {
                     block_hashes: vec![
                         ExternalSequenceBlockHash(101),
                         ExternalSequenceBlockHash(102),
                     ],
-                    owner_prefix_blocks: vec![(WorkerWithDpRank::new(1, 0).into(), 2)],
+                    owner_prefix_blocks: vec![
+                        (disk_source, 2),
+                        (WorkerWithDpRank::new(1, 0).into(), 2),
+                    ],
                     source_intervals: Vec::new(),
-                    routing_snapshot: None,
+                    local_disk_prefix_blocks: Default::default(),
+                    routing_snapshot: Some(publication(1)),
                 }),
                 overlap: OverlapSignals {
                     tier_overlap_blocks: Default::default(),
@@ -6920,11 +6980,13 @@ mod tests {
         let refresher = Arc::new(CountingRefresher {
             calls: AtomicUsize::new(0),
             last_retain_kv_transfer_chain: AtomicBool::new(true),
+            current_disk_snapshot: None,
             response: RefreshedOverlap {
                 kv_transfer_candidates: Some(KvTransferCandidates {
                     block_hashes: vec![ExternalSequenceBlockHash(101)],
                     owner_prefix_blocks: vec![(worker.into(), 1)],
                     source_intervals: Vec::new(),
+                    local_disk_prefix_blocks: Default::default(),
                     routing_snapshot: None,
                 }),
                 overlap: OverlapSignals {
@@ -8311,6 +8373,7 @@ mod tests {
             calls: AtomicUsize::new(0),
             last_retain_kv_transfer_chain: AtomicBool::new(false),
             response: RefreshedOverlap::default(),
+            current_disk_snapshot: None,
         });
         actor.head_refresher = Some(HeadRefresher::new(
             Arc::clone(&refresher) as Arc<dyn OverlapScoresRefresh>,
