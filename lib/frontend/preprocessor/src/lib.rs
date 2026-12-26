@@ -6624,6 +6624,34 @@ impl OpenAIPreprocessor {
             runtime_lora: bool,
         }
 
+        impl<S, Resp> Drop for State<S, Resp>
+        where
+            Resp: Send + Sync + Clone + 'static + std::fmt::Debug,
+        {
+            fn drop(&mut self) {
+                // A stream that ends without its usage chunk (client cancellation, a
+                // stop string) still records the cached count a backend reported
+                // early. Not on every chunk: the tracker keeps the first count, and a
+                // backend may correct it on a later chunk.
+                if !self.trace_tokens_enabled || self.usage_chunk_sent {
+                    return;
+                }
+                let usage = self.response_generator.get_usage();
+                let cached_tokens = usage
+                    .prompt_tokens_details
+                    .and_then(|details| details.cached_tokens)
+                    .map(|tokens| tokens as usize);
+                if cached_tokens.is_some() {
+                    dynamo_telemetry::request_trace::record_llm_metric_tokens(
+                        self.detokenize_metrics.tracker(),
+                        Some(usage.prompt_tokens as usize),
+                        self.cumulative_output_tokens,
+                        cached_tokens,
+                    );
+                }
+            }
+        }
+
         let tracker = generator.tracker();
         let state = State {
             response_stream: stream,

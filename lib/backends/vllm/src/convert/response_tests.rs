@@ -567,7 +567,67 @@ fn decode_reports_prefill_cached_tokens_instead_of_transferred_kv() {
                 .and_then(|details| details.cached_tokens),
             prefill_cached
         );
+
+        // A stream that the client or a stop string ends never reaches the
+        // terminal, so the first token chunk carries the count.
+        let mut state = ResponseState::new(&request, DisaggregationMode::Decode);
+        let first = state
+            .convert(sequence_response(false, false, None))
+            .unwrap()
+            .unwrap();
+        let usage = first.completion_usage.as_ref();
+        assert_eq!(
+            usage.map(|usage| (usage.prompt_tokens, usage.completion_tokens)),
+            prefill_cached.map(|_| (3, 1))
+        );
+        assert_eq!(
+            usage
+                .and_then(|usage| usage.prompt_tokens_details.as_ref())
+                .and_then(|details| details.cached_tokens),
+            prefill_cached
+        );
+        let second = state
+            .convert(sequence_response(false, false, None))
+            .unwrap()
+            .unwrap();
+        assert!(second.completion_usage.is_none());
     }
+}
+
+#[test]
+fn aggregated_first_token_chunk_reports_the_prompt_info_cached_count() {
+    let prompt_frame = || pb::GenerateResponse {
+        prompt_info: Some(pb::PromptInfo {
+            num_prompt_tokens: 3,
+            num_cached_tokens: Some(2),
+            ..Default::default()
+        }),
+        outputs: None,
+    };
+    let first_two = |mode| {
+        let mut request = minimal_request();
+        if mode == DisaggregationMode::Decode {
+            request.prefill_result = Some(PrefillResult {
+                prompt_tokens_details: None,
+                ..decode_request().prefill_result.unwrap()
+            });
+        }
+        let mut state = ResponseState::new(&request, mode);
+        assert!(state.convert(prompt_frame()).unwrap().is_none());
+        let mut next = || {
+            state
+                .convert(sequence_response(false, false, None))
+                .unwrap()
+                .unwrap()
+                .completion_usage
+                .and_then(|usage| usage.prompt_tokens_details)
+                .and_then(|details| details.cached_tokens)
+        };
+        (next(), next())
+    };
+    assert_eq!(first_two(DisaggregationMode::Aggregated), (Some(2), None));
+    // A decode engine's own count is the transferred KV, never reported.
+    assert_eq!(first_two(DisaggregationMode::Decode), (None, None));
 }
 
 #[test]
