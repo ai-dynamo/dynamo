@@ -161,6 +161,120 @@ pub(crate) fn sglang_eagle_enabled(speculative_algorithm: Option<&str>) -> bool 
         })
 }
 
+/// HF `model_type`s whose SGLang prefix tree keeps recurrent (Mamba or linear
+/// attention) state, mirroring `mambaish_config` in SGLang's
+/// `configs/hybrid_arch.py`. Families that are hybrid only for some
+/// checkpoints are decided by their layer layout instead.
+const RECURRENT_STATE_MODEL_TYPES: &[&str] = &[
+    "qwen3_next",
+    "qwen3_5",
+    "qwen3_5_text",
+    "qwen3_5_moe",
+    "qwen3_5_moe_text",
+    "interns2_preview",
+    "jet_nemotron",
+    "jet_vlm",
+    "falcon_h1",
+    "nemotron_h",
+    "lfm2",
+    "lfm2_moe",
+    "lfm2_vl",
+    "zaya",
+    "mamba",
+    "mamba2",
+    "falcon_mamba",
+    "kimi_linear",
+    "glm5_next",
+    // Short-convolution state on every checkpoint (`mamba2_config`).
+    "inkling_model",
+    "inkling_mm_model",
+];
+
+/// Per-layer kinds that carry recurrent state rather than a KV cache.
+const RECURRENT_LAYER_TYPES: &[&str] = &[
+    "linear_attention",
+    "mamba",
+    "mamba2",
+    "conv",
+    "short_conv",
+    "kda",
+    "lightning",
+];
+
+/// MiniCPM-SALA names its per-layer mixers in `mixer_types`; SGLang treats the
+/// lightning-attention spellings as linear-attention layers.
+const LIGHTNING_MIXER_TYPES: &[&str] = &["lightning", "lightning_attn", "lightning-attn"];
+
+/// Whether SGLang's prefix tree for this model holds recurrent state.
+///
+/// SGLang keys such a tree by single tokens even under EAGLE
+/// (`UnifiedTreeCore.is_eagle = is_eagle and TREE_STATE not in families`), so
+/// its KV events stay unigram and the router must not hash bigrams for it.
+pub(crate) fn config_has_recurrent_state(config: &serde_json::Value) -> bool {
+    let nested = ["text_config", "llm_config", "language_config"]
+        .iter()
+        .filter_map(|key| config.get(*key));
+    std::iter::once(config).chain(nested).any(|config| {
+        let model_type = config.get("model_type").and_then(|v| v.as_str());
+        let layer_types = config
+            .get("layer_types")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str());
+        let mixer_types = config
+            .get("mixer_types")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str());
+        let hybrid_pattern = config
+            .get("hybrid_override_pattern")
+            .and_then(|v| v.as_str());
+        model_type.is_some_and(|t| RECURRENT_STATE_MODEL_TYPES.contains(&t))
+            || layer_types
+                .into_iter()
+                .any(|kind| RECURRENT_LAYER_TYPES.contains(&kind))
+            || mixer_types
+                .into_iter()
+                .any(|kind| LIGHTNING_MIXER_TYPES.contains(&kind))
+            || hybrid_pattern.is_some_and(|pattern| pattern.contains('M'))
+            || bailing_has_linear_layers(config)
+            || granite_defaults_to_mamba(model_type, config)
+    })
+}
+
+/// SGLang derives Bailing's `linear_layer_ids` from `layer_group_size`: an
+/// integer `g` puts full attention on every `g`-th layer and linear attention
+/// on the rest, and a list marks linear-attention layers with 1.
+fn bailing_has_linear_layers(config: &serde_json::Value) -> bool {
+    if let Some(ids) = config.get("linear_layer_ids").and_then(|v| v.as_array()) {
+        return !ids.is_empty();
+    }
+    match config.get("layer_group_size") {
+        Some(serde_json::Value::Number(size)) => size.as_u64().is_some_and(|size| size > 1),
+        Some(serde_json::Value::Array(schedule)) => {
+            schedule.iter().any(|layer| layer.as_u64() == Some(1))
+        }
+        _ => false,
+    }
+}
+
+/// Granite hybrid without `layer_types` gets SGLang's default layout, which is
+/// mostly Mamba; an explicit list is classified by its entries.
+fn granite_defaults_to_mamba(model_type: Option<&str>, config: &serde_json::Value) -> bool {
+    model_type == Some("granitemoehybrid") && config.get("layer_types").is_none_or(|v| v.is_null())
+}
+
+/// Reads `config.json` from the model directory (or the tokenizer directory),
+/// `None` when neither is a readable local checkpoint.
+pub(crate) fn read_model_config(paths: &[&str]) -> Option<serde_json::Value> {
+    paths.iter().find_map(|dir| {
+        let text = std::fs::read_to_string(std::path::Path::new(dir).join("config.json")).ok()?;
+        serde_json::from_str(&text).ok()
+    })
+}
+
 pub(crate) fn is_deepseek_v4_architecture(architecture: &str) -> bool {
     matches!(
         architecture,
@@ -380,6 +494,49 @@ mod tests {
     use dynamo_backend_common::{BackendError, DisaggregationMode, ErrorType};
 
     use super::*;
+
+    #[test]
+    fn recurrent_state_is_detected_like_sglang_mambaish_config() {
+        use serde_json::json;
+        let recurrent = [
+            json!({"model_type": "qwen3_next"}),
+            json!({"model_type": "qwen3_5_moe", "text_config": {"model_type": "qwen3_5_moe_text"}}),
+            json!({"text_config": {"layer_types": ["full_attention", "linear_attention"]}}),
+            json!({"model_type": "nemotron_h", "hybrid_override_pattern": "M-M*"}),
+            json!({"model_type": "granitemoehybrid", "layer_types": ["mamba", "attention"]}),
+            json!({"llm_config": {"hybrid_override_pattern": "MEM*"}}),
+            json!({"model_type": "bailing_hybrid", "linear_layer_ids": [0, 1]}),
+            // Published Bailing checkpoints carry only `layer_group_size`.
+            json!({"model_type": "bailing_hybrid", "layer_group_size": 8}),
+            json!({"model_type": "bailing_hybrid", "layer_group_size": [1, 0, 1, 0]}),
+            // Granite without `layer_types` takes SGLang's mostly-Mamba default.
+            json!({"model_type": "granitemoehybrid"}),
+            json!({"model_type": "granitemoehybrid", "layer_types": null}),
+            // Inkling keeps short-convolution state; its fields name neither layer kind.
+            json!({"model_type": "inkling_mm_model", "text_config": {"model_type": "inkling_model", "use_sconv": true}}),
+            json!({"model_type": "inkling_model"}),
+            // MiniCPM-SALA lists its linear layers under `mixer_types`.
+            json!({"model_type": "minicpm_sala", "mixer_types": ["minicpm4", "lightning-attn"]}),
+            json!({"model_type": "minicpm_sala", "mixer_types": ["lightning"]}),
+        ];
+        for config in recurrent {
+            assert!(config_has_recurrent_state(&config), "{config}");
+        }
+        let attention_only = [
+            json!({"model_type": "llama"}),
+            json!({"model_type": "gemma4", "text_config": {"layer_types": ["sliding_attention", "full_attention"]}}),
+            json!({"model_type": "granitemoehybrid", "layer_types": ["attention"]}),
+            json!({"model_type": "bailing_hybrid", "linear_layer_ids": []}),
+            json!({"model_type": "bailing_hybrid", "layer_group_size": 1}),
+            json!({"model_type": "bailing_hybrid", "layer_group_size": [0, 0]}),
+            json!({"model_type": "minicpm_sala"}),
+            json!({"model_type": "minicpm_sala", "mixer_types": ["minicpm4"]}),
+            json!({"model_type": "deepseek_v3"}),
+        ];
+        for config in attention_only {
+            assert!(!config_has_recurrent_state(&config), "{config}");
+        }
+    }
 
     fn server_info() -> pb::GetServerInfoResponse {
         pb::GetServerInfoResponse {
