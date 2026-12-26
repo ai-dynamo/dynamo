@@ -88,12 +88,20 @@ async def correctness(sender, receiver, tensors=None):
     requests = await asyncio.gather(*sender_tasks)
     for idx, request in enumerate(requests):
         tensor_id, received_tensor = await receiver.receive_embeddings(request[0])
+        assert received_tensor.dtype == tensors[idx].dtype
         assert torch.equal(received_tensor, tensors[idx])
         receiver.release_tensor(tensor_id)
         await request[1]
 
 
 class TestLocalEmbeddingTransfer:
+    @pytest.mark.asyncio
+    @pytest.mark.gpu_0
+    async def test_strided_local_save(self):
+        source = torch.arange(128, dtype=torch.bfloat16).reshape(8, 16).T
+        assert not source.is_contiguous()
+        await correctness(LocalEmbeddingSender(), LocalEmbeddingReceiver(), [source])
+
     @pytest.mark.asyncio
     @pytest.mark.gpu_0  # Echo tensor worker is CPU-only (no GPU required)
     async def test_correctness(self):
