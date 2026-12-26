@@ -60,14 +60,15 @@ pub fn kvcr_policy(config: SelectionConfig, worker_label: &'static str) -> Worke
 ///
 /// This is the map that `default_factory` exposes through `runtime_config()` at revision 0 and
 /// that `PATCH /router_policy` patches: the startup values resolved from `config`, with cache
-/// credits forced to zero on plain decode workers (decode without conditional disaggregation).
+/// credits forced to zero on plain decode workers (decode without conditional disaggregation)
+/// and the router-wide `decode_active_request_weight` not inherited by prefill workers.
 /// Keys are the policy parameter names, and every value is a JSON number. A selected policy
 /// instance's own `parameters` are not applied: this describes the factory with no instance.
 pub fn startup_policy_parameters(
     config: &SelectionConfig,
     role: WorkerType,
 ) -> serde_json::Map<String, serde_json::Value> {
-    role_parameters(config, role, PolicyParameters::from(config)).snapshot()
+    role_parameters(config, role, PolicyParameters::for_role(config, role)).snapshot()
 }
 
 /// Build a runtime-configurable policy. A rebuild from patched parameters keeps `rng`, so a
@@ -115,7 +116,7 @@ pub fn default_factory() -> WorkerSelectionPolicyFactory {
         policy_for_role(
             context.selection_config().clone(),
             context.worker_type(),
-            PolicyParameters::from(context.selection_config()),
+            PolicyParameters::for_role(context.selection_config(), context.worker_type()),
             Preset::Default,
         )
     })

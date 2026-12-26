@@ -442,6 +442,10 @@ pub(in crate::replay) fn derive_prefill_router_config(
 ) -> KvRouterConfig {
     let mut config = base_router_config(args, router_config);
     config.router_track_active_blocks = false;
+    // As a live prefill router: a prefill-only worker runs no decode, so the default policy does
+    // not inherit the router-wide `decode_active_request_weight`. A prefill policy instance that
+    // sets the weight in its own parameters keeps it.
+    config.decode_active_request_weight = 0.0;
     config
 }
 
