@@ -39,6 +39,31 @@ pub(crate) struct NativeRequest {
     keep_prefill_output: bool,
 }
 
+fn check_native_media(
+    value: &Value,
+    policy: &dynamo_model_card::media_config::MediaFetcher,
+) -> Result<(), DynamoError> {
+    match value {
+        Value::String(source)
+            if source
+                .get(..7)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+                || source
+                    .get(..8)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://")) =>
+        {
+            crate::encoder::check_media_source(source, policy)
+        }
+        Value::Array(items) => {
+            for item in items {
+                check_native_media(item, policy)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Rebuild the installed SGLang version's request from the opaque frontend
 /// envelope, replacing only fields owned by Dynamo routing.
 pub(crate) fn request(
@@ -46,6 +71,16 @@ pub(crate) fn request(
     rid: &str,
     mode: DisaggregationMode,
     target: Target<'_>,
+) -> Result<Option<NativeRequest>, DynamoError> {
+    request_with_policy(request, rid, mode, target, &crate::encoder::MEDIA_POLICY)
+}
+
+fn request_with_policy(
+    request: &PreprocessedRequest,
+    rid: &str,
+    mode: DisaggregationMode,
+    target: Target<'_>,
+    policy: &dynamo_model_card::media_config::MediaFetcher,
 ) -> Result<Option<NativeRequest>, DynamoError> {
     let Some(payload) = request
         .extra_args
@@ -76,6 +111,11 @@ pub(crate) fn request(
             body.remove(key);
         }
         body.insert("encoder_handoff".into(), crate::encoder::handoff(result)?);
+    }
+    for key in ["image_data", "video_data", "audio_data"] {
+        if let Some(value) = body.get(key) {
+            check_native_media(value, policy)?;
+        }
     }
     let rid = rid.to_string();
     body.insert("input_ids".into(), serde_json::json!(request.token_ids));
@@ -341,7 +381,8 @@ impl NativeHttp {
     /// Checks the engine's `--language-only` against the sidecar's `--route-to-encoder`. An
     /// engine takes an encoder handoff only when it is language-only, and a language-only engine
     /// is served no other way: SGLang's Rust server (through v1.0.0) never calls its encoder
-    /// (sgl-project/sglang#48705). Warns and continues if `/server_info` is unreadable.
+    /// (sgl-project/sglang#48705). If `/server_info` is unreadable, refuses with
+    /// `--route-to-encoder` and otherwise warns and continues.
     pub(crate) async fn check_language_only(
         &self,
         route_to_encoder: bool,
@@ -358,14 +399,34 @@ impl NativeHttp {
                 .json::<Value>()
                 .await
         };
-        let info = match tokio::time::timeout_at(deadline, info).await {
-            Ok(Ok(info)) => info,
-            Ok(Err(error)) => {
-                tracing::warn!(%endpoint, %error, "could not read SGLang /server_info; not checking for --language-only");
-                return Ok(());
+        let probe = match tokio::time::timeout_at(deadline, info).await {
+            Ok(Ok(info)) => Ok(info),
+            Ok(Err(error)) => Err(DynamoError::builder()
+                .error_type(if error.is_timeout() {
+                    dynamo_backend_common::ErrorType::ResponseTimeout
+                } else if error.is_connect() {
+                    dynamo_backend_common::ErrorType::CannotConnect
+                } else {
+                    dynamo_backend_common::ErrorType::BackendProtocol
+                })
+                .message(format!("could not read SGLang {endpoint}: {error}"))
+                .build()),
+            Err(_) => Err(DynamoError::builder()
+                .error_type(dynamo_backend_common::ErrorType::ResponseTimeout)
+                .message(format!("SGLang {endpoint} probe timed out"))
+                .build()),
+        };
+        let info = match probe {
+            Ok(info) => info,
+            Err(failure) if route_to_encoder => {
+                return Err(DynamoError::builder()
+                    .error_type(failure.error_type())
+                    .message("--route-to-encoder requires checking that the SGLang engine runs with --language-only")
+                    .cause(failure)
+                    .build());
             }
-            Err(_) => {
-                tracing::warn!(%endpoint, "SGLang /server_info probe timed out; not checking for --language-only");
+            Err(failure) => {
+                tracing::warn!(%failure, "not checking SGLang for --language-only");
                 return Ok(());
             }
         };
@@ -702,6 +763,51 @@ mod tests {
             .stop_conditions(StopConditions::default())
             .build()
             .unwrap()
+    }
+
+    #[test]
+    fn native_media_obeys_the_worker_policy() {
+        let policy = dynamo_model_card::media_config::MediaFetcher {
+            allow_remote_urls: false,
+            ..Default::default()
+        };
+        let inline = json!(["data:image/png;base64,AA==", "AA=="]);
+        super::check_native_media(&inline, &policy).unwrap();
+        let mixed = json!(["data:image/png;base64,AA==", "https://example.test/a.png"]);
+        let error = super::check_native_media(&mixed, &policy).unwrap_err();
+        assert_eq!(
+            error.public_message(),
+            Some(crate::encoder::MEDIA_POLICY_REFUSAL)
+        );
+        let mut req = canonical_request();
+        req.extra_args = Some(
+            json!({crate::generate_format::PAYLOAD_KEY: {"image_data": "http://127.0.0.1/a.png"}}),
+        );
+        let error = super::request_with_policy(
+            &req,
+            "rid",
+            DisaggregationMode::Aggregated,
+            target(None, None),
+            &policy,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(
+            error.public_message(),
+            Some(crate::encoder::MEDIA_POLICY_REFUSAL)
+        );
+        req.extra_args = Some(json!({crate::generate_format::PAYLOAD_KEY: {"image_data": inline}}));
+        assert!(
+            super::request_with_policy(
+                &req,
+                "rid",
+                DisaggregationMode::Aggregated,
+                target(None, None),
+                &policy,
+            )
+            .unwrap()
+            .is_some()
+        );
     }
 
     /// Discovery of an engine that reports HTTP `port`.
@@ -1096,14 +1202,39 @@ mod tests {
 
     #[tokio::test]
     async fn startup_checks_language_only_against_route_to_encoder() {
-        for (language_only, route_to_encoder, refusal) in [
-            (false, false, None),
-            (true, true, None),
-            (true, false, Some("was started with --language-only")),
-            (false, true, Some("--route-to-encoder requires")),
+        let info = |language_only: bool| json!({"language_only": language_only}).to_string();
+        let unreadable = "not json".to_string();
+        for (body, status, route_to_encoder, refusal) in [
+            (info(false), "200 OK", false, None),
+            (info(true), "200 OK", true, None),
+            (
+                info(true),
+                "200 OK",
+                false,
+                Some("was started with --language-only"),
+            ),
+            (
+                info(false),
+                "200 OK",
+                true,
+                Some("--route-to-encoder requires"),
+            ),
+            (unreadable.clone(), "200 OK", false, None),
+            (info(true), "500 Internal Server Error", false, None),
+            (
+                unreadable,
+                "200 OK",
+                true,
+                Some("--route-to-encoder requires checking"),
+            ),
+            (
+                info(true),
+                "500 Internal Server Error",
+                true,
+                Some("--route-to-encoder requires checking"),
+            ),
         ] {
-            let body = json!({"language_only": language_only}).to_string();
-            let (port, server) = serve_once(body, "200 OK").await;
+            let (port, server) = serve_once(body, status).await;
             let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
             let result = native_http(port)
                 .check_language_only(route_to_encoder, deadline)
@@ -1116,9 +1247,32 @@ mod tests {
             let error = result.unwrap_err();
             assert_eq!(
                 error.error_type(),
-                ErrorType::Backend(BackendError::InvalidArgument)
+                if refusal.contains("checking") {
+                    ErrorType::BackendProtocol
+                } else {
+                    ErrorType::Backend(BackendError::InvalidArgument)
+                }
             );
             assert!(error.to_string().contains(refusal), "{error}");
+        }
+
+        // A /server_info that never answers times out the same way.
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = silent.local_addr().unwrap().port();
+        for route_to_encoder in [false, true] {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+            let result = native_http(port)
+                .check_language_only(route_to_encoder, deadline)
+                .await;
+            if route_to_encoder {
+                let error = result.unwrap_err();
+                assert_eq!(error.error_type(), ErrorType::ResponseTimeout);
+                assert!(error.message().contains("--route-to-encoder requires"));
+                let cause = std::error::Error::source(&error).unwrap();
+                assert!(cause.to_string().contains("timed out"), "{cause}");
+            } else {
+                result.unwrap();
+            }
         }
     }
 

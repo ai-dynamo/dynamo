@@ -443,7 +443,10 @@ impl ErrorReason {
             | "backend.cannot_connect"
             | "backend.disconnected"
             | "backend.engine_shutdown"
-            | "backend.stream_incomplete" => Some(ErrorClass::Unavailable),
+            | "backend.stream_incomplete"
+            // A language worker that takes media only through an encoder
+            // received none: a healthy worker refusing one request.
+            | "backend.encoder_result_missing" => Some(ErrorClass::Unavailable),
             "transport.connection_timeout"
             | "backend.response_timeout"
             | "backend.connection_timeout"
@@ -896,6 +899,23 @@ impl DynamoError {
             .class(ErrorClass::Internal)
             .reason(ErrorReason::from_static("runtime.unclassified"))
             .diagnostic(message)
+            .build()
+    }
+
+    /// A healthy worker received media without the encoder handoff it requires.
+    /// The outer reason remains readable by older frontends.
+    pub fn encoder_result_missing(message: impl Into<String>) -> Self {
+        let message = message.into();
+        Self::builder()
+            .class(ErrorClass::Unavailable)
+            .message(message.clone())
+            .cause(
+                Self::builder()
+                    .class(ErrorClass::Unavailable)
+                    .reason(ErrorReason::from_static("backend.encoder_result_missing"))
+                    .message(message)
+                    .build(),
+            )
             .build()
     }
 
@@ -1481,6 +1501,32 @@ mod tests {
 
         assert_eq!(dynamo_err.class(), ErrorClass::Internal);
         assert_eq!(dynamo_err.message(), "original");
+    }
+
+    #[test]
+    fn missing_encoder_result_keeps_a_compatible_outer_error() {
+        let error = DynamoError::encoder_result_missing("missing encoder result");
+        let mut wire = serde_json::to_value(&error).unwrap();
+        assert_eq!(wire["reason"], "backend.unavailable");
+        assert_eq!(
+            wire["caused_by"]["reason"],
+            "backend.encoder_result_missing"
+        );
+        let decoded: DynamoError = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(decoded.class(), ErrorClass::Unavailable);
+        assert_eq!(
+            std::error::Error::source(&decoded)
+                .unwrap()
+                .downcast_ref::<DynamoError>()
+                .unwrap()
+                .reason()
+                .as_str(),
+            "backend.encoder_result_missing"
+        );
+        wire["caused_by"]["reason"] = serde_json::json!("backend.unknown_to_older_reader");
+        let older: DynamoError = serde_json::from_value(wire).unwrap();
+        assert_eq!(older.class(), ErrorClass::Unavailable);
+        assert_eq!(older.reason().as_str(), "backend.unavailable");
     }
 
     #[test]

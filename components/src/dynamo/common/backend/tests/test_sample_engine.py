@@ -14,6 +14,7 @@ pytest.importorskip(
     reason="dynamo._core.backend not built — run `maturin develop` first",
 )
 
+from dynamo._core import EncoderResultMissing  # noqa: E402
 from dynamo.common.backend.publisher import PushSource  # noqa: E402
 from dynamo.common.backend.sample_engine import SampleLLMEngine  # noqa: E402
 from dynamo.common.constants import DisaggregationMode  # noqa: E402
@@ -232,7 +233,7 @@ async def test_encoder_routed_worker_requires_encoder_result():
         "multi_modal_data": {"image": [{"url": "data:image/png;base64,AA=="}]},
     }
 
-    with pytest.raises(ValueError, match="no encoder_result"):
+    with pytest.raises(EncoderResultMissing, match="no encoder_result"):
         await _collect(engine, request)
 
 

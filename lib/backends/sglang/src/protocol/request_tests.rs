@@ -1240,3 +1240,34 @@ fn encoder_result_becomes_the_handoff_without_source_media() {
             .is_none()
     );
 }
+
+#[test]
+fn direct_media_obeys_the_worker_policy() {
+    let policy = dynamo_model_card::media_config::MediaFetcher {
+        allow_remote_urls: false,
+        ..Default::default()
+    };
+    let mut req = request();
+    let remote = "https://example.test/a.png";
+    let inline = "data:image/png;base64,AA==";
+    for (source, refused) in [(remote, true), (inline, false)] {
+        req.multi_modal_data = Some(Arc::new(HashMap::from([(
+            "image_url".into(),
+            vec![MultimodalData::RawUrl(source.into())],
+        )])));
+        let result = media_data(&req, &policy);
+        if refused {
+            let error = result.unwrap_err();
+            assert_eq!(
+                error.error_type(),
+                ErrorType::Backend(BackendError::InvalidArgument)
+            );
+            assert_eq!(
+                error.public_message(),
+                Some(crate::encoder::MEDIA_POLICY_REFUSAL)
+            );
+        } else {
+            assert_eq!(result.unwrap()[0], many(&[inline]));
+        }
+    }
+}

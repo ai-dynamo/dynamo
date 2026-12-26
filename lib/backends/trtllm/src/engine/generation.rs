@@ -66,6 +66,23 @@ fn cancelled(state: &ResponseState) -> LLMEngineOutput {
     LLMEngineOutput::cancelled().with_usage(usage(state.prompt_tokens(), state.completion_tokens()))
 }
 
+fn require_encoder_result(
+    request: &PreprocessedRequest,
+    required: bool,
+    mode: dynamo_backend_common::DisaggregationMode,
+) -> Result<(), DynamoError> {
+    if required
+        && crate::convert::has_media(request)
+        && request.encoder_result.is_none()
+        && !(mode.is_decode() && request.prefill_result.is_some())
+    {
+        return Err(DynamoError::encoder_result_missing(
+            "multimodal request requires a successful Dynamo encoder_result",
+        ));
+    }
+    Ok(())
+}
+
 impl TrtllmEngine {
     pub(super) async fn generate_request(
         &self,
@@ -232,6 +249,7 @@ impl TrtllmEngine {
             _ = &mut shutdown_cancellation => None,
             result = async {
                 validate_remote_media_urls(&request, self.allow_remote_media_urls)?;
+                require_encoder_result(&request, self.route_to_encoder, self.mode)?;
                 let proto_request = build_generate_request_with_routing(
                     request,
                     &request_id,
@@ -300,5 +318,40 @@ impl TrtllmEngine {
                 }
             }
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dynamo_backend_common::{DisaggregationMode, ErrorType, MultimodalData};
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    #[test]
+    fn encoder_required_worker_refuses_only_a_missing_handoff() {
+        let mut request = crate::test_fixtures::request();
+        require_encoder_result(&request, true, DisaggregationMode::Aggregated).unwrap();
+        request.multi_modal_data = Some(Arc::new(HashMap::from([(
+            "image_url".into(),
+            vec![MultimodalData::RawUrl("data:image/png;base64,AA==".into())],
+        )])));
+        let error =
+            require_encoder_result(&request, true, DisaggregationMode::Aggregated).unwrap_err();
+        assert_eq!(error.error_type(), ErrorType::Unavailable);
+        require_encoder_result(&request, false, DisaggregationMode::Aggregated).unwrap();
+        request.encoder_result = Some(json!({}));
+        require_encoder_result(&request, true, DisaggregationMode::Aggregated).unwrap();
+        assert!(
+            build_generate_request_with_routing(
+                request,
+                "rid",
+                "model",
+                None,
+                DisaggregationMode::Aggregated,
+                false
+            )
+            .is_err()
+        );
     }
 }

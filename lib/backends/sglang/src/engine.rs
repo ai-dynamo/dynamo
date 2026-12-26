@@ -451,7 +451,8 @@ impl SglangEngine {
 
     /// Each listener's native HTTP, when every listener's is ready; native
     /// `/generate` then reaches the request's own listener. Otherwise the
-    /// sidecar serves gRPC only and warns.
+    /// sidecar serves gRPC only and warns, unless `--route-to-encoder` needs
+    /// native HTTP to check the engine's `--language-only`.
     async fn native_http(
         &self,
         started: &[(Pool, EngineInfo)],
@@ -468,6 +469,12 @@ impl SglangEngine {
                 self.native_http_max_event_bytes,
             )?
             else {
+                if self.route_to_encoder {
+                    return Err(client::invalid_argument(
+                        "--route-to-encoder requires the SGLang engine's native HTTP server to \
+                         check --language-only, and this engine reports no HTTP port",
+                    ));
+                }
                 return Ok(None);
             };
             native.push(http);
@@ -476,6 +483,15 @@ impl SglangEngine {
             .iter()
             .map(|http| http.await_ready(deadline, self.transport.retry_interval));
         if let Err(error) = futures::future::try_join_all(ready).await {
+            if self.route_to_encoder {
+                return Err(DynamoError::builder()
+                    .error_type(error.error_type())
+                    .message(format!(
+                        "--route-to-encoder requires the SGLang engine's native HTTP server to \
+                         check --language-only: {error}"
+                    ))
+                    .build());
+            }
             tracing::warn!(
                 %error,
                 "SGLang native HTTP generation is unavailable; continuing with gRPC"

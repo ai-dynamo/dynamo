@@ -653,6 +653,9 @@ pub(crate) fn map_python_exception(error: PyErr) -> DynamoError {
 
 /// Classifies a Python exception, logging one no mapping recognizes.
 pub(crate) fn python_exception_to_dynamo(py: Python<'_>, error: &PyErr) -> DynamoError {
+    if error.is_instance_of::<super::errors::EncoderResultMissing>(py) {
+        return DynamoError::encoder_result_missing(error.to_string());
+    }
     // Checked before the backend mapping, whose `DynamoException` fallback
     // would otherwise classify it as `Unknown`.
     if let Some(error) = worker_unavailable_to_dynamo(py, error) {

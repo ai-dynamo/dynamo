@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import pytest
 
+from dynamo._core import EncoderResultMissing
 from dynamo.common.backend.multimodal import (
     encoder_terminal_chunk,
     extract_multimodal_kwargs,
@@ -115,9 +116,9 @@ def test_require_encoder_result_raises_with_mode_name_when_missing():
     the sibling ``require_prefill_result``) so operators can tell which
     worker received the malformed request."""
     request = {"token_ids": [1]}
-    with pytest.raises(ValueError, match="agg worker received request"):
+    with pytest.raises(EncoderResultMissing, match="agg worker received request"):
         require_encoder_result(request, DisaggregationMode.AGGREGATED)
-    with pytest.raises(ValueError, match="prefill worker received request"):
+    with pytest.raises(EncoderResultMissing, match="prefill worker received request"):
         require_encoder_result(request, DisaggregationMode.PREFILL)
 
 

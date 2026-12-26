@@ -119,6 +119,7 @@ fn is_migration_eligible(reason: &ErrorReason) -> bool {
             | "backend.engine_shutdown"
             | "backend.stream_incomplete"
             | "backend.worker_unavailable"
+            | "backend.encoder_result_missing"
             | "capacity.worker_overloaded"
     )
 }
@@ -2193,6 +2194,11 @@ mod tests {
             ),
             (ErrorClass::Unavailable, "transport.disconnected", true),
             (ErrorClass::Unavailable, "backend.unavailable", false),
+            (
+                ErrorClass::Unavailable,
+                "backend.encoder_result_missing",
+                true,
+            ),
         ];
 
         for (class, reason, expected) in cases {
