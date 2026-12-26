@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Generator, Optional
 
 import pytest
-from filelock import FileLock
+from filelock import FileLock, Timeout
 
 from tests.hf_cache import (
     _apply_models_dir_env,
@@ -533,7 +533,11 @@ def download_models(model_list=None, ignore_weights=False):
         )
 
 
+_TOKENIZER_LOCK_TIMEOUT_SECONDS = 600
 _download_lock_path = os.path.join(tempfile.gettempdir(), "pytest_model_download.lock")
+_tokenizer_lock_path = os.path.join(
+    tempfile.gettempdir(), "pytest_tokenizer_download.lock"
+)
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -610,7 +614,15 @@ def predownload_tokenizers(pytestconfig, _models_dir_env):
         return
 
     models = getattr(pytestconfig, "models_to_download", None)
-    with FileLock(_download_lock_path):
+    lock = FileLock(_tokenizer_lock_path)
+    try:
+        acquired = lock.acquire(timeout=_TOKENIZER_LOCK_TIMEOUT_SECONDS)
+    except Timeout as exc:
+        raise TimeoutError(
+            f"predownload_tokenizers waited {_TOKENIZER_LOCK_TIMEOUT_SECONDS}s "
+            f"for the download lock at {lock.lock_file}"
+        ) from exc
+    with acquired:
         if models:
             logging.info(
                 f"Downloading tokenizers for {len(models)} models needed for collected tests\nModels: {models}"
