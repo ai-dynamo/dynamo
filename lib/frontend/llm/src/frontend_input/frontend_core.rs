@@ -237,6 +237,9 @@ impl FrontendCore {
         // Installed here, once for every transport, so that no input has to
         // remember it: the hook belongs to the request metrics this core owns.
         metrics_reg::install_nvtx_first_token_hook();
+        dynamo_metrics::request::seed_parser_failure_families(
+            dynamo_frontend_protocols::openai::chat_completions::unified_parser::metric_families(),
+        );
 
         let registry = Registry::new();
         metrics_reg::register_frontend_metrics_start_time_metric(&registry)?;

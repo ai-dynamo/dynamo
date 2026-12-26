@@ -223,6 +223,9 @@ pub mod frontend_service {
     /// Total number of terminal semantic request failures.
     pub const FAILURES_TOTAL: &str = "failures_total";
 
+    /// Total number of frontend parser failures that fell back to unparsed output.
+    pub const PARSER_FAILURES_TOTAL: &str = "parser_failures_total";
+
     /// Number of requests waiting in HTTP queue before receiving the first response (gauge)
     pub const QUEUED_REQUESTS: &str = "queued_requests";
 

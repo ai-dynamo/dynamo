@@ -121,6 +121,8 @@ class frontend_service:
     SYSTEMONE_PHASE_SECONDS = "systemone_phase_seconds"
     # Total number of terminal semantic request failures.
     FAILURES_TOTAL = "failures_total"
+    # Total number of frontend parser failures that fell back to unparsed output.
+    PARSER_FAILURES_TOTAL = "parser_failures_total"
     # Number of requests waiting in HTTP queue before receiving the first response (gauge)
     QUEUED_REQUESTS = "queued_requests"
     # Number of inflight/concurrent requests going to the engine (vLLM, SGLang, ...)

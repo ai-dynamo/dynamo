@@ -182,6 +182,26 @@ pub fn parsers_v2_selected() -> bool {
     super::tool_parser_v2::enabled()
 }
 
+fn metric_parser_family(family: &str) -> &'static str {
+    dynamo_parsers_v2::canonical_unified_family(family).unwrap_or("unknown")
+}
+
+pub(crate) fn record_unified_parser_failure(family: &str) {
+    dynamo_metrics::request::record_parser_failure(metric_parser_family(family));
+}
+
+/// Canonical unified parser family names seeded in `dynamo_frontend_parser_failures_total`.
+pub fn metric_families() -> Vec<&'static str> {
+    let mut families: Vec<&'static str> = dynamo_parsers_v2::builtin_unified_families()
+        .iter()
+        .filter_map(|family| dynamo_parsers_v2::canonical_unified_family(family))
+        .chain(std::iter::once("ergo"))
+        .collect();
+    families.sort_unstable();
+    families.dedup();
+    families
+}
+
 /// A vocabulary token a unified family's call format needs.
 struct RequiredToken {
     family: &'static str,
@@ -2823,8 +2843,9 @@ impl ChoiceState {
                 Vec::new()
             }
             Err(error) => {
+                record_unified_parser_failure(&self.family);
                 tracing::warn!(
-                    error = %error,
+                    error = format!("{error:#}"),
                     family = self.family,
                     "unified parser push failed; falling back to plain text for this choice"
                 );
@@ -2985,8 +3006,9 @@ impl ChoiceState {
                 Vec::new()
             }
             Err(error) => {
+                record_unified_parser_failure(&self.family);
                 tracing::warn!(
-                    error = %error,
+                    error = format!("{error:#}"),
                     family = self.family,
                     "unified parser finish failed; recovering buffered text"
                 );
@@ -3010,7 +3032,7 @@ impl ChoiceState {
                 Ok(false) => return None,
                 Err(error) => {
                     tracing::warn!(
-                        error = %error,
+                        error = format!("{error:#}"),
                         family = self.family,
                         "GLM open-call check failed; using the parser's finish"
                     );
@@ -3045,8 +3067,9 @@ impl ChoiceState {
             Err(error) => Err(error),
         };
         Some(resolved.unwrap_or_else(|error| {
+            record_unified_parser_failure(&self.family);
             tracing::warn!(
-                error = %error,
+                error = format!("{error:#}"),
                 family = self.family,
                 "GLM end-of-stream resolution failed; recovering buffered text"
             );
@@ -4713,6 +4736,7 @@ where
     stream! {
         let mut undecided_guided_prefix: HashMap<u32, JsonPrefillProbe> = HashMap::new();
         let mut states: HashMap<u32, ChoiceState> = HashMap::new();
+        let mut failed_choices: HashSet<u32> = HashSet::new();
         // Per-choice bookkeeping that must outlive a single `ChoiceState`: a
         // `ChoiceState` is dropped whenever an already-parsed chunk interrupts a
         // choice (its buffered parser state would be wrong to keep across the
@@ -5152,6 +5176,7 @@ where
 
                 let mut detected_prefill = prefill;
                 if !states.contains_key(&original.index)
+                    && !failed_choices.contains(&original.index)
                     && (prefill == UnifiedParserStartingState::Reasoning
                         || policy.structured_response && prefill == UnifiedParserStartingState::None)
                     && policy.inspects_json_prefill(&guided_tool_constraint)
@@ -5173,7 +5198,7 @@ where
                             Ok(decision) => decision,
                             Err(error) => {
                                 tracing::warn!(
-                                    error = %error,
+                                    error = format!("{error:#}"),
                                     family,
                                     choice = original.index,
                                     "structured response prefill detection failed; treating buffered output as reasoning"
@@ -5202,6 +5227,11 @@ where
                         detected_prefill = UnifiedParserStartingState::Response;
                     }
                     original.delta.content = Some(ChatCompletionMessageContent::Text(probe.text));
+                }
+
+                if failed_choices.contains(&original.index) {
+                    emitted.push(original);
+                    continue;
                 }
 
                 let state = match states.entry(original.index) {
@@ -5240,7 +5270,7 @@ where
                                         Ok(None) => UnifiedParserStartingState::Reasoning,
                                         Err(error) => {
                                             tracing::warn!(
-                                                error = %error,
+                                                error = format!("{error:#}"),
                                                 family,
                                                 choice = original.index,
                                                 "structured response prefill detection failed; treating output as reasoning"
@@ -5360,8 +5390,10 @@ where
                                 entry.insert(state)
                             }
                             Err(error) => {
+                                failed_choices.insert(original.index);
+                                record_unified_parser_failure(family);
                                 tracing::warn!(
-                                    error = %error,
+                                    error = format!("{error:#}"),
                                     family,
                                     choice = original.index,
                                     "unified parser construction failed; passing choice through"
@@ -18133,6 +18165,242 @@ pub(crate) mod tests {
             choices.last().and_then(|c| c.finish_reason),
             Some(FinishReason::Length)
         );
+    }
+
+    #[derive(Clone)]
+    pub(crate) struct SharedLogWriter(pub(crate) std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for SharedLogWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedLogWriter {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    pub(crate) struct FailingVendorParser {
+        pub(crate) fail_init: bool,
+        pub(crate) fail_push: bool,
+    }
+
+    impl UnifiedParser for FailingVendorParser {
+        fn input_capabilities(&self) -> dynamo_parsers_v2::UnifiedParserInputCapabilities {
+            dynamo_parsers_v2::UnifiedParserInputCapabilities {
+                text: true,
+                token_ids: false,
+            }
+        }
+
+        fn initialize_request(&mut self, _init: UnifiedParserInit) -> anyhow::Result<()> {
+            if self.fail_init {
+                return Err(anyhow::anyhow!("DNS lookup timed out")
+                    .context("loading GPT-OSS Harmony encoding"));
+            }
+            Ok(())
+        }
+
+        fn parse_into(
+            &mut self,
+            _delta: &str,
+            _output: &mut UnifiedParserOutput,
+        ) -> anyhow::Result<()> {
+            if self.fail_push {
+                return Err(anyhow::anyhow!("unexpected token state").context("parsing delta"));
+            }
+            Ok(())
+        }
+
+        fn finish(&mut self) -> anyhow::Result<UnifiedParserOutput> {
+            Ok(UnifiedParserOutput::default())
+        }
+
+        fn reset(&mut self) -> String {
+            String::new()
+        }
+    }
+
+    fn failing_init_factory(
+        _: &[dynamo_parsers_v2::Tool],
+    ) -> anyhow::Result<Box<dyn UnifiedParser>> {
+        Ok(Box::new(FailingVendorParser {
+            fail_init: true,
+            fail_push: false,
+        }))
+    }
+
+    fn failing_push_factory(
+        _: &[dynamo_parsers_v2::Tool],
+    ) -> anyhow::Result<Box<dyn UnifiedParser>> {
+        Ok(Box::new(FailingVendorParser {
+            fail_init: false,
+            fail_push: true,
+        }))
+    }
+
+    #[test]
+    fn unified_parser_construction_failure_logs_full_cause_and_records_metric() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::unified_parser_construction_failure_logs_full_cause_and_records_metric"
+            ),
+            &[],
+        ) {
+            return;
+        }
+        let _ = dynamo_parsers_v2::register_unified_parser("gpt_oss", failing_init_factory);
+
+        let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _interest_guard = crate::test_utils::tracing_interest_guard();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(SharedLogWriter(logs.clone()))
+            .finish();
+
+        let outputs = tracing::subscriber::with_default(subscriber, || {
+            let source = futures::stream::iter([
+                chunk(
+                    "<|channel|>analysis<|message|>thought<|end|><|start|>assistant<|channel|>final<|message|>",
+                    false,
+                ),
+                chunk("answer", false),
+                chunk("", true),
+            ]);
+            futures::executor::block_on(
+                apply_stream(
+                    source,
+                    None,
+                    None,
+                    false,
+                    UnifiedParserStartingState::None,
+                    "harmony",
+                )
+                .collect::<Vec<_>>(),
+            )
+        });
+
+        let text: String = outputs
+            .iter()
+            .filter_map(|item| item.data.as_ref())
+            .flat_map(|data| &data.inner.choices)
+            .filter_map(|choice| match &choice.delta.content {
+                Some(ChatCompletionMessageContent::Text(s)) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            text.contains("<|channel|>analysis<|message|>thought"),
+            "{text}"
+        );
+        assert!(text.contains("answer"), "{text}");
+
+        let logged = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(
+            logged.contains("unified parser construction failed; passing choice through"),
+            "{logged}"
+        );
+        assert!(
+            logged.contains("loading GPT-OSS Harmony encoding"),
+            "{logged}"
+        );
+        assert!(logged.contains("DNS lookup timed out"), "{logged}");
+        assert_eq!(
+            dynamo_metrics::request::DYNAM_PARSER_FAILURES_TOTAL
+                .with_label_values(&["gpt_oss"])
+                .get(),
+            1,
+            "failed choice should increment parser failure counter once across chunks"
+        );
+        assert!(dynamo_parsers_v2::unregister_unified_parser("gpt_oss").is_some());
+    }
+
+    #[test]
+    fn unified_parser_push_failure_logs_full_cause_and_records_metric_once() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::unified_parser_push_failure_logs_full_cause_and_records_metric_once"
+            ),
+            &[],
+        ) {
+            return;
+        }
+        let _ = dynamo_parsers_v2::register_unified_parser("qwen3", failing_push_factory);
+
+        let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _interest_guard = crate::test_utils::tracing_interest_guard();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(SharedLogWriter(logs.clone()))
+            .finish();
+
+        let outputs = tracing::subscriber::with_default(subscriber, || {
+            let source = futures::stream::iter([
+                chunk("first ", false),
+                chunk("second", false),
+                chunk("", true),
+            ]);
+            futures::executor::block_on(
+                apply_stream(
+                    source,
+                    None,
+                    None,
+                    false,
+                    UnifiedParserStartingState::None,
+                    "qwen3",
+                )
+                .collect::<Vec<_>>(),
+            )
+        });
+
+        let text: String = outputs
+            .iter()
+            .filter_map(|item| item.data.as_ref())
+            .flat_map(|data| &data.inner.choices)
+            .filter_map(|choice| match &choice.delta.content {
+                Some(ChatCompletionMessageContent::Text(s)) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "first second");
+
+        let logged = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(
+            logged
+                .contains("unified parser push failed; falling back to plain text for this choice"),
+            "{logged}"
+        );
+        assert!(logged.contains("parsing delta"), "{logged}");
+        assert!(logged.contains("unexpected token state"), "{logged}");
+        assert_eq!(
+            dynamo_metrics::request::DYNAM_PARSER_FAILURES_TOTAL
+                .with_label_values(&["qwen3"])
+                .get(),
+            1
+        );
+        assert!(dynamo_parsers_v2::unregister_unified_parser("qwen3").is_some());
+    }
+
+    #[test]
+    fn metric_families_are_canonical_and_include_gpt_oss() {
+        let families = metric_families();
+        assert!(families.contains(&"gpt_oss"));
+        assert!(families.contains(&"qwen3"));
+        assert!(families.contains(&"ergo"));
+        assert!(!families.contains(&"harmony"));
     }
 }
 
