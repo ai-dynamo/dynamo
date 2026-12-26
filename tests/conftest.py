@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
 import importlib.util
 import logging
 import os
@@ -1154,30 +1155,43 @@ def event_plane(request, monkeypatch):
 
 
 @pytest.fixture()
-def runtime_services(request, discovery_backend, request_plane):
+def runtime_services(
+    request, discovery_backend, request_plane, event_plane, monkeypatch
+):
     """
     Start runtime services (NATS and/or etcd) based on discovery_backend and request_plane.
 
     - If discovery_backend != "etcd", etcd is not started (returns None)
     - If request_plane != "nats", NATS is not started (returns None)
     - The event plane follows the runtime default (ZMQ); set DYN_EVENT_PLANE=nats
-      for tests that need the NATS event plane.
+      (or parametrize the event_plane fixture) for tests that need the NATS event plane.
+    - Updates NATS_SERVER / ETCD_ENDPOINTS for started services and clears stale
+      session values for unstarted services (keeping NATS_SERVER when
+      event_plane="nats" or DYN_EVENT_PLANE=nats) so child processes target the
+      active instances.
 
     Returns a tuple of (nats_process, etcd_process) where each has a .port attribute.
     """
     # Port cleanup is now handled in NatsServer and EtcdServer __exit__ methods
-    if request_plane == "nats" and discovery_backend == "etcd":
-        with NatsServer(request) as nats_process:
-            with EtcdServer(request) as etcd_process:
-                yield nats_process, etcd_process
-    elif request_plane == "nats":
-        with NatsServer(request) as nats_process:
-            yield nats_process, None
-    elif discovery_backend == "etcd":
-        with EtcdServer(request) as etcd_process:
-            yield None, etcd_process
-    else:
-        yield None, None
+    with contextlib.ExitStack() as stack:
+        if request_plane == "nats":
+            nats_process = stack.enter_context(NatsServer(request))
+            monkeypatch.setenv("NATS_SERVER", f"nats://localhost:{nats_process.port}")
+        else:
+            nats_process = None
+            if event_plane != "nats" and os.environ.get("DYN_EVENT_PLANE") != "nats":
+                monkeypatch.delenv("NATS_SERVER", raising=False)
+
+        if discovery_backend == "etcd":
+            etcd_process = stack.enter_context(EtcdServer(request))
+            monkeypatch.setenv(
+                "ETCD_ENDPOINTS", f"http://localhost:{etcd_process.port}"
+            )
+        else:
+            etcd_process = None
+            monkeypatch.delenv("ETCD_ENDPOINTS", raising=False)
+
+        yield nats_process, etcd_process
 
 
 @pytest.fixture()
