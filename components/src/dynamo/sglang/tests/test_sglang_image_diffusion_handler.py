@@ -462,6 +462,20 @@ class TestImageDiffusionWorkerHandler:
         assert isinstance(images[0], bytes)
 
     @pytest.mark.asyncio
+    async def test_generate_returns_every_layer(self, handler, mock_context):
+        """A layered model returns one GenerationResult per layer."""
+        layers = [b"layer-0", b"layer-1", b"layer-2", b"layer-3"]
+        handler.generator.generate = Mock(
+            return_value=[SimpleNamespace(frames=[layer]) for layer in layers]
+        )
+
+        request = {"prompt": "Decompose into 4 layers", "response_format": "b64_json"}
+        (response,) = [r async for r in handler.generate(request, mock_context)]
+
+        data = response["data"]
+        assert [base64.b64decode(item["b64_json"]) for item in data] == layers
+
+    @pytest.mark.asyncio
     async def test_generate_images_with_bytes(self, handler):
         """Test _generate_images handles bytes directly."""
         img_bytes = b"raw image bytes"
