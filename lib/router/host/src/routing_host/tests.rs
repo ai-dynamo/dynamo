@@ -185,7 +185,7 @@ async fn builtin_host_constructs_only_declared_capabilities() {
         .hosted_occupancy
         .as_ref()
         .unwrap()
-        .select_and_reserve(&host.inner, picker, &request(), Some(1))
+        .select_and_reserve(&host.inner, picker, &request(), Some(1), None)
         .unwrap();
     assert_eq!(selection.worker_id, 1);
     assert_eq!(selection.occupancy, 1);
@@ -305,10 +305,10 @@ async fn builtin_occupancy_selection_uses_all_selectable_workers() {
     };
     let occupancy = host.hosted_occupancy.as_ref().unwrap();
     let first = occupancy
-        .select_and_reserve(&host.inner, picker, &request(), Some(1))
+        .select_and_reserve(&host.inner, picker, &request(), Some(1), None)
         .unwrap();
     let second = occupancy
-        .select_and_reserve(&host.inner, picker, &request(), None)
+        .select_and_reserve(&host.inner, picker, &request(), None, None)
         .unwrap();
 
     assert_eq!(first.worker_id, 1);
@@ -510,6 +510,100 @@ async fn builtin_hard_affinity_ignores_local_inhibition() {
     assert_eq!(dispatch.dp_ranks.lock().unwrap().as_slice(), &[Some(1)]);
     drop(host);
     runtime.shutdown();
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn builtin_explicit_pin_ignores_local_inhibition_while_soft_affinity_falls_back() {
+    for (namespace, mode) in [
+        ("builtin-pin-inhibited-rr", RouterMode::RoundRobin),
+        ("builtin-pin-inhibited-rand", RouterMode::Random),
+        ("builtin-pin-inhibited-ll", RouterMode::LeastLoaded),
+        ("builtin-pin-inhibited-daw", RouterMode::DeviceAwareWeighted),
+    ] {
+        let runtime = Runtime::from_current().unwrap();
+        let distributed =
+            DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+                .await
+                .unwrap();
+        let endpoint = distributed
+            .namespace(namespace.to_string())
+            .unwrap()
+            .component("workers".to_string())
+            .unwrap()
+            .endpoint("generate".to_string());
+        let client = endpoint.client().await.unwrap();
+        let load_context = test_load_context(&client).await;
+        endpoint.register_endpoint_instance().await.unwrap();
+        let inhibited_worker = client.wait_for_instances().await.unwrap()[0].id();
+        let healthy_worker = inhibited_worker.wrapping_add(100);
+        client.override_discovered_instances(vec![inhibited_worker, healthy_worker]);
+
+        let dispatch = Arc::new(CompletedBuiltinDispatch::default());
+        let host = RoutingHost::builder(client.clone(), mode)
+            .load_context(load_context)
+            .dispatch(Arc::clone(&dispatch) as Arc<dyn StreamingDispatch<_, _>>)
+            .build()
+            .await
+            .unwrap();
+
+        client.override_instance_avail(vec![healthy_worker]);
+        assert!(client.is_instance_discovered(inhibited_worker));
+        assert!(!client.instance_ids_avail().contains(&inhibited_worker));
+        assert!(client.instance_ids_avail().contains(&healthy_worker));
+
+        let unpinned = host
+            .select_hosted_worker(&Context::new(request()), None, None)
+            .unwrap_or_else(|e| panic!("{mode:?}: unpinned selection failed: {e:#}"));
+        assert_eq!(unpinned.initial_worker, healthy_worker, "{mode:?}");
+        drop(unpinned);
+
+        let soft = host
+            .select_hosted_worker(
+                &Context::new(request()),
+                None,
+                Some(AffinityTarget::worker(inhibited_worker)),
+            )
+            .unwrap_or_else(|e| panic!("{mode:?}: soft affinity fallback failed: {e:#}"));
+        assert_eq!(soft.initial_worker, healthy_worker, "{mode:?}");
+        drop(soft);
+
+        let mut prefill_pin = request();
+        prefill_pin.routing_mut().prefill_worker_id = Some(inhibited_worker);
+        let mut dispatched = host
+            .select_and_dispatch_prefill(Context::new(prefill_pin), |_, target| Ok(target))
+            .await
+            .unwrap_or_else(|e| panic!("{mode:?}: inhibited prefill pin rejected: {e:#}"));
+        while dispatched.stream.next().await.is_some() {}
+        assert_eq!(dispatched.metadata.worker_id, inhibited_worker, "{mode:?}");
+
+        let mut decode_pin = request();
+        decode_pin.routing_mut().decode_worker_id = Some(inhibited_worker);
+        let mut decode_stream = host
+            .generate(Context::new(decode_pin))
+            .await
+            .unwrap_or_else(|e| panic!("{mode:?}: inhibited decode pin rejected: {e:#}"));
+        while decode_stream.next().await.is_some() {}
+
+        let mut backend_pin = request();
+        backend_pin.routing_mut().backend_instance_id = Some(inhibited_worker);
+        let mut backend_stream = host
+            .generate(Context::new(backend_pin))
+            .await
+            .unwrap_or_else(|e| panic!("{mode:?}: inhibited backend pin rejected: {e:#}"));
+        while backend_stream.next().await.is_some() {}
+
+        assert_eq!(
+            dispatch.worker_ids.lock().unwrap().as_slice(),
+            &[inhibited_worker, inhibited_worker, inhibited_worker],
+            "{mode:?}"
+        );
+        // Pinning does not clear local inhibition.
+        assert!(!client.instance_ids_avail().contains(&inhibited_worker));
+
+        drop(host);
+        runtime.shutdown();
+    }
 }
 
 #[tokio::test]
