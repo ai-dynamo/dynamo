@@ -3,9 +3,12 @@
 
 //! Edge and coverage state of one node, kept behind the node's state lock.
 
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::FxHashMap;
 
 use super::worker_set::WorkerSet;
+#[cfg(test)]
+use crate::compressed_radix::leaf_edge_capacity;
+use crate::compressed_radix::{reserve_leaf_edge, shrink_split_prefix};
 use crate::edge_index::EdgeIndex;
 use crate::prelude::*;
 
@@ -222,6 +225,7 @@ impl CrtcNodeState {
         }
         self.promote_to_full(worker);
 
+        reserve_leaf_edge(&mut self.edge, blocks.len());
         self.edge.extend(
             blocks
                 .iter()
@@ -242,11 +246,11 @@ impl CrtcNodeState {
         );
 
         let suffix_edge = self.edge.split_off(pos);
+        shrink_split_prefix(&mut self.edge);
         self.edge_index.truncate(&self.edge);
 
         let suffix_full = self.full_edge_workers.clone();
-        let mut suffix_cutoffs =
-            FxHashMap::with_capacity_and_hasher(self.worker_cutoffs.len(), FxBuildHasher);
+        let mut suffix_cutoffs = FxHashMap::default();
         let mut to_promote: Vec<WorkerWithDpRank> = Vec::new();
         for (&worker, &cutoff) in &self.worker_cutoffs {
             if cutoff >= pos {
@@ -260,6 +264,9 @@ impl CrtcNodeState {
         for worker in to_promote {
             self.worker_cutoffs.remove(&worker);
             self.full_edge_workers.insert(worker);
+        }
+        if self.worker_cutoffs.is_empty() && self.worker_cutoffs.capacity() > 0 {
+            self.worker_cutoffs = FxHashMap::default();
         }
 
         Self {
@@ -470,6 +477,80 @@ mod tests {
         );
         assert_eq!(suffix.position(ExternalSequenceBlockHash(4)), Some(0));
         assert_eq!(suffix.position(ExternalSequenceBlockHash(3)), None);
+    }
+
+    #[test]
+    fn split_sizes_prefix_and_suffix_exactly_and_frees_empty_cutoffs() {
+        let full = worker(0);
+        let at_split = worker(1);
+        let mut state = CrtcNodeState::for_blocks(&blocks(&(1..=100).collect::<Vec<_>>()), full);
+        // Append to give the leaf slack (cap=126) before splitting.
+        state.append_blocks_to_leaf(full, &blocks(&[101]));
+        state.worker_cutoffs.insert(at_split, 80);
+
+        // Split above half the original length (the case where mimalloc realloc
+        // would keep the old capacity on shrink_to_fit) with >25% excess cap.
+        let suffix = state.split_off_suffix(80);
+
+        assert_eq!(state.edge.len(), 80);
+        assert_eq!(state.edge.capacity(), 80);
+        assert_eq!(suffix.edge.len(), 21);
+        assert_eq!(suffix.edge.capacity(), 21);
+        assert!(state.full_edge_workers.contains(&at_split));
+        assert!(!suffix.full_edge_workers.contains(&at_split));
+        assert!(state.worker_cutoffs.is_empty());
+        assert_eq!(state.worker_cutoffs.capacity(), 0);
+        assert!(suffix.worker_cutoffs.is_empty());
+        assert_eq!(suffix.worker_cutoffs.capacity(), 0);
+
+        // Repeated near-tail splits keep prefix slack bounded at <= 25% without
+        // copying on every split (cap stays 80 for 79..=64, shrinks to 63 at 63).
+        let mut shrinks = 0usize;
+        let mut prev_cap = state.edge.capacity();
+        for next_pos in (1..80).rev() {
+            let _ = state.split_off_suffix(next_pos);
+            let cap = state.edge.capacity();
+            if next_pos >= 64 {
+                assert_eq!(cap, 80, "must not reallocate before >25% slack threshold");
+            } else if next_pos == 63 {
+                assert_eq!(cap, 63, "must shrink via alloc+copy once cap > 1.25 * len");
+            }
+            if cap < prev_cap {
+                shrinks += 1;
+                prev_cap = cap;
+            }
+            assert!(
+                cap <= next_pos.saturating_add(next_pos / 4),
+                "prefix len={next_pos} exceeded 25% slack with cap={cap}"
+            );
+        }
+        assert!(
+            shrinks <= 20,
+            "shrink count must be O(log n), got {shrinks}"
+        );
+    }
+
+    #[test]
+    fn leaf_append_caps_edge_capacity_slack() {
+        let w = worker(0);
+        let mut state = CrtcNodeState::for_blocks(&blocks(&[1]), w);
+        for hash in 2..=512u64 {
+            state.append_blocks_to_leaf(w, &blocks(&[hash]));
+            let len = state.edge.len();
+            let cap = state.edge.capacity();
+            assert!(cap >= len);
+            assert!(
+                cap <= leaf_edge_capacity(len),
+                "leaf edge len={len} exceeded bounded slack with cap={cap}"
+            );
+        }
+
+        // Large batch jump (> 2x old_cap) reserves exact new_len without 1.25x bloat.
+        let mut batch_state = CrtcNodeState::for_blocks(&blocks(&[1]), w);
+        let big_batch: Vec<u64> = (2..=4096).collect();
+        batch_state.append_blocks_to_leaf(w, &blocks(&big_batch));
+        assert_eq!(batch_state.edge.len(), 4096);
+        assert_eq!(batch_state.edge.capacity(), 4096);
     }
 
     fn edge_entry(block: &KvCacheStoredBlockData) -> (LocalBlockHash, ExternalSequenceBlockHash) {
