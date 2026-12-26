@@ -31,7 +31,7 @@ for attempt in 1 2 3; do
         exit "$status"
     fi
     if [ "$attempt" -eq 3 ] || ! printf '%s\n' "$error" | grep -Eiq \
-        '(Unavailable:.*error reading from server: (unexpected )?EOF|connection reset by peer|transport is closing|unexpected status.*(502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout))'; then
+        '(Unavailable.*error reading from server: (unexpected )?EOF|connection reset by peer|transport is closing|unexpected status.*(502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout))'; then
         exit "$status"
     fi
     delay=10

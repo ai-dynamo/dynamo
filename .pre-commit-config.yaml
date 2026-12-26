@@ -241,6 +241,12 @@ repos:
       language: python
       pass_filenames: false
       files: ^(\.github/actions/compliance-extract/|\.pre-commit-config\.yaml$)
+    - id: docker-remote-build-selftest
+      name: Test image build retries
+      entry: python3 .github/actions/docker-remote-build/test_build_with_retry.py
+      language: python
+      pass_filenames: false
+      files: ^(\.github/actions/docker-remote-build/|\.pre-commit-config\.yaml$)
     - id: check-action-pins-selftest
       name: Self-test the action-pin matcher
       entry: python3 scripts/check_action_pins.py --test
