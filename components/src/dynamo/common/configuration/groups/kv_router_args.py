@@ -55,6 +55,7 @@ _ROUTER_SETTINGS = (
     "enable_session_prefix_index",
     "shared_cache_type",
     "router_predicted_ttl_secs",
+    "router_predicted_gate",
 )
 
 # Authoritative field list — used by kv_router_kwargs() to extract values.
@@ -108,6 +109,7 @@ _LOAD_AWARE_KWARG_OVERRIDES = {
     "shared_cache_multiplier": 0.0,
     "shared_cache_type": "none",
     "router_predicted_ttl_secs": None,
+    "router_predicted_gate": None,
 }
 
 
@@ -214,6 +216,7 @@ class KvRouterConfigBase(ConfigBase):
     conditional_disagg_prefill_busy_threshold: Optional[float] = None
     conditional_disagg_decode_busy_threshold: Optional[float] = None
     router_predicted_ttl_secs: Optional[float] = None
+    router_predicted_gate: Optional[str] = None
     load_aware: bool = False
 
     @cached_property
@@ -823,5 +826,22 @@ class KvRouterArgGroup(ArgGroup):
                 "Independent of --router-ttl-secs, which covers pure approximate mode."
             ),
             arg_type=float,
+            env=self.env,
+        )
+        add_argument(
+            g,
+            flag_name="--router-predicted-gate",
+            env_var="DYN_ROUTER_PREDICTED_GATE",
+            default=None,
+            choices=["contested", "strict"],
+            help=(
+                "[EXPERIMENTAL] KV Router: Check predict-on-route matches against the "
+                "KV events. 'contested' drops a predicted match when the events place "
+                "strictly more of the prefix on another worker; 'strict' keeps it only "
+                "while the events show the predicted worker holding the most. A "
+                "prediction younger than the event lag, or on a worker whose events "
+                "have gone quiet, stands. Requires --router-predicted-ttl-secs; omit "
+                "to merge predictions unchecked. Applies to this router process only."
+            ),
             env=self.env,
         )

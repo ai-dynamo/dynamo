@@ -340,6 +340,13 @@ the request to. The flag implies `--router-lookup`.
 - The lookup merges the side indexer's scores into the device match. With
   `--recurrent-checkpoints` it then takes the general evaluator, with or
   without host tiers, and credits a hybrid worker up to a predicted checkpoint.
+- `--router-predicted-gate contested|strict` keeps only the predictions the
+  event view does not refute, as the frontend's flag of the same name does,
+  in every lookup without `--recurrent-checkpoints`. The check costs
+  `query_service`; the route it notes for each decision costs lane throughput,
+  and the arrival it notes for each event (`Indexer::note_kv_event_arrival`)
+  costs the event issuers. For its cost, compare with a run of the same `SECS`
+  and no gate.
 - `SECS` is wall-clock time and the replay compresses the trace. With a
   lifetime longer than the replay no prediction expires; a worker still keeps
   only its 64 newest.

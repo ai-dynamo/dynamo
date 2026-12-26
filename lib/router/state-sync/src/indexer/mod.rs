@@ -17,7 +17,7 @@ use std::{sync::Arc, time::Duration};
 use anyhow::Result;
 
 pub(crate) use dynamo_kv_indexer::host::TieredMatchDetails;
-pub use dynamo_kv_indexer::host::{Indexer, RemotePrimary, SideIndexer};
+pub use dynamo_kv_indexer::host::{Indexer, RemotePrimary, SideIndex, SideIndexer};
 use dynamo_runtime::component::Component;
 use dynamo_runtime::pipeline::ModeSelectors;
 pub use ingress::{RuntimeIngress, RuntimeIngressArgs};
@@ -257,17 +257,22 @@ fn predict_on_route_side_indexer(
     cancellation_token: CancellationToken,
 ) -> Option<SideIndexer> {
     let ttl_secs = kv_router_config.router_predicted_ttl_secs?;
+    let gate = kv_router_config.router_predicted_gate;
     tracing::info!(
         ttl_secs,
+        predicted_gate = ?gate,
         "Starting predict-on-route side indexer (short-TTL approximate)"
     );
-    Some(SideIndexer::new(
-        Duration::from_secs_f64(ttl_secs),
-        block_size,
-        kv_router_config.router_event_threads as usize,
-        KvIndexerMetrics::from_component(component),
-        cancellation_token,
-    ))
+    Some(
+        SideIndexer::new(
+            Duration::from_secs_f64(ttl_secs),
+            block_size,
+            kv_router_config.router_event_threads as usize,
+            KvIndexerMetrics::from_component(component),
+            cancellation_token,
+        )
+        .with_predicted_gate(gate),
+    )
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -397,11 +402,15 @@ mod tests {
             else {
                 panic!("the frontend builds a local index here");
             };
-            match approx.as_ref().expect("predict-on-route side indexer") {
-                SideIndexer::KvIndexer(side) => {
+            match approx
+                .as_ref()
+                .expect("predict-on-route side indexer")
+                .index()
+            {
+                SideIndex::KvIndexer(side) => {
                     let _ = side.flush().await;
                 }
-                SideIndexer::Concurrent(side) => {
+                SideIndex::Concurrent(side) => {
                     let _ = side.flush().await;
                 }
             }

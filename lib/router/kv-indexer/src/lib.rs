@@ -100,6 +100,7 @@ mod resident_blocks;
 mod session_prefix_index;
 mod session_updates;
 mod shard_handle;
+mod side_gate;
 #[cfg(any(test, feature = "testing", feature = "bench"))]
 pub mod testing;
 mod thread_pool;
@@ -148,15 +149,15 @@ pub use approximate_lru::{
     ApproximateLruTask, ApproximateRetentionConfig,
 };
 pub use backend::{
-    Indexer, IndexerPolicy, PrimaryRetention, RemotePrimary, SideIndexer, create_indexer,
-    create_indexer_with_metrics, create_indexer_with_policy,
+    Indexer, IndexerPolicy, PrimaryRetention, RemotePrimary, SideIndex, SideIndexer,
+    create_indexer, create_indexer_with_metrics, create_indexer_with_policy,
 };
 // The deprecated alias stays exported for the pre-split paths in `dynamo-kv-router`'s compat list.
 #[allow(deprecated)]
 pub use branch_sharded::AnchorAwareBranchShardedIndexer;
 pub use branch_sharded::BranchShardedIndexer;
 pub use concurrent_radix_tree_compressed::ConcurrentRadixTreeCompressed;
-pub use config::{ApproximateCachePolicyKind, IndexerConfig};
+pub use config::{ApproximateCachePolicyKind, IndexerConfig, PredictedGateMode};
 pub use identity::{
     CanonicalIdentityMaterial, ExplicitIdentityMap, IdentitySpecError, IndexerIdentitySpec,
     MAX_EXPLICIT_IDENTITY_ENTRIES, MAX_EXPLICIT_IDENTITY_KEY_BYTES,

@@ -409,6 +409,41 @@ def test_load_aware_clears_predicted_ttl() -> None:
     assert kwargs["router_predicted_ttl_secs"] is None
 
 
+def test_predicted_gate_flows_to_kwargs_and_load_aware_clears_it() -> None:
+    parser = argparse.ArgumentParser()
+    KvRouterArgGroup().add_arguments(parser)
+
+    args = parser.parse_args(
+        ["--router-predicted-ttl-secs", "3600", "--router-predicted-gate", "contested"]
+    )
+    kwargs = KvRouterConfigBase.from_cli_args(args).kv_router_kwargs()
+    assert kwargs["router_predicted_ttl_secs"] == 3600.0
+    assert kwargs["router_predicted_gate"] == "contested"
+    assert (
+        KvRouterConfigBase.from_cli_args(parser.parse_args([])).kv_router_kwargs()[
+            "router_predicted_gate"
+        ]
+        is None
+    )
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--router-predicted-gate", "always"])
+
+    with pytest.warns(FutureWarning, match="deprecated"):
+        args = parser.parse_args(
+            [
+                "--load-aware",
+                "--router-predicted-ttl-secs",
+                "5",
+                "--router-predicted-gate",
+                "strict",
+            ]
+        )
+    kwargs = KvRouterConfigBase.from_cli_args(args).kv_router_kwargs()
+    assert kwargs["router_predicted_ttl_secs"] is None
+    assert kwargs["router_predicted_gate"] is None
+
+
 def test_load_aware_preserves_deprecated_overlap_score_weight_env(monkeypatch) -> None:
     monkeypatch.setenv("DYN_ROUTER_KV_OVERLAP_SCORE_WEIGHT", "2.5")
 

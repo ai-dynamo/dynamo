@@ -127,6 +127,7 @@ impl RouterSettings {
             enable_session_prefix_index,
             shared_cache_type,
             router_predicted_ttl_secs,
+            router_predicted_gate,
         );
         Ok(())
     }

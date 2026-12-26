@@ -12,9 +12,14 @@ use crate::{
     query_lower_tiers_with_options,
 };
 
-use super::backend::{Indexer, RemotePrimary, SideIndexer};
+use super::backend::{Indexer, RemotePrimary, SideIndex, SideIndexer};
+use crate::LowerTierMatchDetails;
 use crate::forward_prefix::ForwardDeviceEvaluator;
 use crate::hybrid_prefix::HybridPrefixEvaluator;
+use crate::prelude::StorageTier;
+use crate::side_gate::{EventSource, GateInput, RequestBlocks, merge_predictions};
+use std::collections::HashMap;
+use std::time::Instant;
 
 /// Block hashes for one lookup, borrowed when the caller keeps them and owned
 /// when it does not, so a borrowed query is copied only at the one boundary
@@ -259,35 +264,87 @@ impl<'a> LookupPipeline<'a> {
         }
     }
 
-    /// Merge the side indexer's scores into a match that no evaluator caps
-    /// afterwards: a remote primary's, or a local one's with no hybrid
-    /// worker. A hybrid worker keeps the score the primary confirmed. The
-    /// side indexer does not know its checkpoints, so its score neither
-    /// raises that worker nor adds it.
+    /// Merge the side indexer's scores into a device-only match that no
+    /// evaluator caps afterwards, unchecked by the gate: routing looks up by
+    /// tier ([`Self::merge_side_tiered`]). A hybrid worker keeps the score the
+    /// primary confirmed. The side indexer does not know its checkpoints, so
+    /// its score neither raises that worker nor adds it.
     async fn merge_side(&self, primary: MatchDetails, sequence: HashInput<'_>) -> MatchDetails {
         let Some(side) = self.side else {
             return primary;
         };
-        match side.find_matches_input(sequence).await {
-            Ok(side_scores) => {
-                // One registry load for the whole merge.
-                let hybrid = self
-                    .group_residency()
-                    .map(KvCacheGroupResidency::known_worker_read);
-                merge_overlap_scores(primary, side_scores, |worker| {
-                    hybrid
-                        .as_ref()
-                        .is_some_and(|known| known.filter_bit(worker).is_some())
-                })
+        let Some(side_scores) = query_side(side, sequence).await else {
+            return primary;
+        };
+        // One registry load for the whole merge.
+        let hybrid = self
+            .group_residency()
+            .map(KvCacheGroupResidency::known_worker_read);
+        merge_overlap_scores(primary, side_scores, |worker| {
+            hybrid
+                .as_ref()
+                .is_some_and(|known| known.filter_bit(worker).is_some())
+        })
+    }
+
+    /// Merge the side indexer's predictions into a tiered match, through its gate if it has one;
+    /// see [`merge_predictions`]. `events` says whether this process applies the workers' KV
+    /// events, as a local primary does, or not, as with a remote one.
+    async fn merge_side_tiered(
+        &self,
+        device: &mut MatchDetails,
+        lower: &mut HashMap<StorageTier, LowerTierMatchDetails>,
+        sequence: HashInput<'_>,
+        events: EventSource,
+    ) {
+        let Some(side) = self.side else {
+            return;
+        };
+        // Without a gate the side query is the last reader of the hashes: it takes the vector.
+        // The gate reads a few of them after the query. A single-thread side index takes the
+        // hashes by value, so an owned vector still moves into its query and the gate keeps
+        // only the hashes it reads; a borrowed one is copied for that query anyway.
+        let gate = side.gate();
+        let (side_scores, blocks) = match sequence {
+            sequence if gate.is_none() => (query_side(side, sequence).await, None),
+            HashInput::Owned(hashes) if matches!(side.index(), SideIndex::KvIndexer(_)) => {
+                let blocks = RequestBlocks::sample(&hashes);
+                (
+                    query_side(side, HashInput::Owned(hashes)).await,
+                    Some(blocks),
+                )
             }
-            Err(error) => {
-                tracing::warn!(
-                    error = %error,
-                    "predict-on-route side indexer query failed; using primary only"
-                );
-                primary
-            }
-        }
+            ref sequence => (
+                query_side(side, HashInput::Borrowed(sequence.as_slice())).await,
+                Some(RequestBlocks::All(sequence.as_slice())),
+            ),
+        };
+        let Some(side_scores) = side_scores else {
+            return;
+        };
+        // One registry load for the whole merge, after the wait. A hybrid worker keeps the score
+        // the primary confirmed: the side indexer does not know its checkpoints.
+        let hybrid = self
+            .group_residency()
+            .map(KvCacheGroupResidency::known_worker_read);
+        let keeps_confirmed = |worker: WorkerWithDpRank| {
+            hybrid
+                .as_ref()
+                .is_some_and(|known| known.filter_bit(worker).is_some())
+        };
+        let gate = gate.zip(blocks).map(|(gate, blocks)| GateInput {
+            gate,
+            blocks,
+            events,
+            now: Instant::now(),
+        });
+        merge_predictions(
+            &mut device.overlap_scores,
+            lower,
+            side_scores,
+            keeps_confirmed,
+            gate,
+        );
     }
 
     /// Merge the side indexer's scores while `evaluator` still holds its
@@ -299,7 +356,10 @@ impl<'a> LookupPipeline<'a> {
         sequence: &[LocalBlockHash],
         evaluator: &mut HybridPrefixEvaluator,
     ) -> MatchDetails {
-        if matches!(self.side, Some(SideIndexer::KvIndexer(_))) {
+        if matches!(
+            self.side.map(SideIndexer::index),
+            Some(SideIndex::KvIndexer(_))
+        ) {
             evaluator.release_guard();
         }
         merge_side_or_warn(self.side, raw, HashInput::Borrowed(sequence)).await
@@ -448,6 +508,11 @@ impl<'a> LookupPipeline<'a> {
                 (lower, Some(snapshot))
             };
             if with_side {
+                // The gate reads an event view that the evaluator's caps have yet to change, so
+                // it leaves a lookup with hybrid workers alone.
+                if let Some(gate) = self.side.and_then(SideIndexer::gate) {
+                    gate.warn_unchecked_hybrid_lookup();
+                }
                 raw = self
                     .merge_side_before_caps(raw, sequence.as_slice(), &mut evaluator)
                     .await;
@@ -468,11 +533,11 @@ impl<'a> LookupPipeline<'a> {
                     max_blocks,
                 )
                 .await?;
-            let lower =
+            let mut lower =
                 query_lower_tiers_with_options(lower_tier, sequence.as_slice(), &raw, options);
             if with_side {
-                // The side merge is the last reader: it takes the vector.
-                raw = self.merge_side(raw, sequence).await;
+                self.merge_side_tiered(&mut raw, &mut lower, sequence, EventSource::Local)
+                    .await;
             }
             (raw, lower)
         };
@@ -510,7 +575,9 @@ impl<'a> LookupPipeline<'a> {
                         KvRouterError::IndexerOffline
                     })?;
                 if let Some(sequence) = kept {
-                    tiered.device = self.merge_side(tiered.device, sequence).await;
+                    let TieredMatchDetails { device, lower_tier } = &mut tiered;
+                    self.merge_side_tiered(device, lower_tier, sequence, EventSource::Remote)
+                        .await;
                 }
                 Ok(tiered)
             }
@@ -677,6 +744,21 @@ impl<'a> PrimaryLookup<'a> {
     }
 }
 
+/// Query the side indexer; on error, log a warning and return `None`, so the
+/// lookup keeps the primary's match.
+async fn query_side(side: &SideIndexer, sequence: HashInput<'_>) -> Option<OverlapScores> {
+    match side.find_matches_input(sequence).await {
+        Ok(side_scores) => Some(side_scores),
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                "predict-on-route side indexer query failed; using primary only"
+            );
+            None
+        }
+    }
+}
+
 /// Merge a side-indexer's `OverlapScores` into the primary's `MatchDetails`
 /// by taking the per-worker max overlap. The side indexer covers the window
 /// before the engine's first KV event arrives; for workers it knows about,
@@ -722,12 +804,11 @@ fn merge_overlap_scores(
 /// unchanged so the caller still has a usable scheduling signal. See
 /// [`merge_overlap_scores`] for the lockstep caveat on the returned shape.
 ///
-/// NOTE: when this merged `MatchDetails` is combined with lower-tier hits
-/// seeded from the primary-only anchor (e.g. in `find_matches_by_tier`), the
-/// total cached-token signal can in theory overcount: the device score is
-/// raised by the side indexer but the lower-tier walk used the lower primary
-/// depth. Accepted as edge for now since side scores are short-TTL
-/// approximations and the overcount is bounded and rare in practice.
+/// NOTE: this merge leaves lower-tier hits alone. Where it is combined with
+/// lower-tier hits seeded from the primary-only anchor (a lookup with hybrid
+/// workers), a worker the side indexer raises can be credited twice for the
+/// blocks between its event depth and its predicted depth. The tiered merge
+/// without hybrid workers ([`merge_predictions`]) drops those hits.
 pub(super) async fn merge_side_or_warn(
     side: Option<&SideIndexer>,
     primary: MatchDetails,
@@ -736,15 +817,9 @@ pub(super) async fn merge_side_or_warn(
     let Some(side) = side else {
         return primary;
     };
-    match side.find_matches_input(sequence).await {
-        Ok(side_scores) => merge_overlap_scores(primary, side_scores, |_| false),
-        Err(error) => {
-            tracing::warn!(
-                error = %error,
-                "predict-on-route side indexer query failed; using primary only"
-            );
-            primary
-        }
+    match query_side(side, sequence).await {
+        Some(side_scores) => merge_overlap_scores(primary, side_scores, |_| false),
+        None => primary,
     }
 }
 
@@ -1612,7 +1687,7 @@ mod tests {
             let indexer = Indexer::Concurrent {
                 primary,
                 lower_tier: LowerTierIndexers::new(2, 4),
-                approx: Some(super::SideIndexer::Concurrent(side.clone())),
+                approx: Some(super::SideIndex::Concurrent(side.clone()).into()),
                 primary_records_routing_decisions: false,
                 session_updates: None,
             };
@@ -1675,7 +1750,7 @@ mod tests {
         let indexer = Indexer::Concurrent {
             primary,
             lower_tier,
-            approx: Some(super::SideIndexer::Concurrent(side.clone())),
+            approx: Some(super::SideIndex::Concurrent(side.clone()).into()),
             primary_records_routing_decisions: false,
             session_updates: None,
         };
@@ -2018,7 +2093,7 @@ mod tests {
         let indexer = Indexer::Concurrent {
             primary,
             lower_tier: LowerTierIndexers::new(2, 4),
-            approx: Some(super::SideIndexer::Concurrent(side)),
+            approx: Some(super::SideIndex::Concurrent(side).into()),
             primary_records_routing_decisions: false,
             session_updates: None,
         };
@@ -2153,7 +2228,7 @@ mod tests {
         let indexer = Indexer::Concurrent {
             primary,
             lower_tier: LowerTierIndexers::new(2, 4),
-            approx: Some(super::SideIndexer::Concurrent(side)),
+            approx: Some(super::SideIndex::Concurrent(side).into()),
             primary_records_routing_decisions: false,
             session_updates: None,
         };
@@ -2233,7 +2308,7 @@ mod tests {
 
     #[tokio::test]
     async fn declared_hybrid_workers_keep_a_remote_primary_s_score_through_the_side_merge() {
-        use super::super::backend::{RemotePrimary, SideIndexer};
+        use super::super::backend::{RemotePrimary, SideIndex, SideIndexer};
         use crate::prelude::ResidencyOwner;
         use crate::{
             KvCacheGroupResidency, LowerTierMatchDetails, MatchDetails, TieredMatchDetails,
@@ -2339,9 +2414,9 @@ mod tests {
                 .unwrap();
         }
         if let Indexer::Remote {
-            approx: Some(SideIndexer::KvIndexer(side)),
-            ..
+            approx: Some(side), ..
         } = &indexer
+            && let SideIndex::KvIndexer(side) = side.index()
         {
             side.flush().await;
         }

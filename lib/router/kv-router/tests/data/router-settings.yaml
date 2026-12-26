@@ -22,3 +22,4 @@ router:
   enable_session_prefix_index: true
   shared_cache_type: none
   router_predicted_ttl_secs: null
+  router_predicted_gate: null

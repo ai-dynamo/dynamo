@@ -577,7 +577,7 @@ fn service_key(component: &Component) -> ServiceKey {
 mod tests {
     use super::*;
     use crate::indexer::test_util::store_event;
-    use crate::indexer::{LowerTierIndexers, SideIndexer};
+    use crate::indexer::{LowerTierIndexers, SideIndex};
     use std::time::Duration;
 
     use dynamo_kv_events::residency::StorageTier;
@@ -714,7 +714,7 @@ mod tests {
                 Arc::new(KvIndexerMetrics::new_unregistered()),
             ),
             lower_tier: LowerTierIndexers::new(1, 4),
-            approx: Some(SideIndexer::KvIndexer(side)),
+            approx: Some(SideIndex::KvIndexer(side).into()),
             primary_records_routing_decisions: false,
             session_updates: None,
         };

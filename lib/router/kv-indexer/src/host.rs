@@ -12,10 +12,10 @@ pub use crate::approximate_lru::{
     ApproximateAcquireMode, ApproximateLruBlock, ApproximateLruLease, ApproximateLruStats,
     ApproximateRetentionConfig,
 };
-pub use crate::backend::{Indexer, IndexerPolicy, RemotePrimary, SideIndexer};
+pub use crate::backend::{Indexer, IndexerPolicy, RemotePrimary, SideIndex, SideIndexer};
 pub use crate::branch_sharded::BranchShardedIndexer;
 pub use crate::concurrent_radix_tree_compressed::ConcurrentRadixTreeCompressed;
-pub use crate::config::ApproximateCachePolicyKind;
+pub use crate::config::{ApproximateCachePolicyKind, PredictedGateMode};
 pub use crate::kv_hints::{KvTransferCandidateSource, KvTransferCandidates};
 pub use crate::kv_indexer::{KvIndexer, apply_prune_removes, apply_routing_decision};
 pub use crate::local::LocalKvIndexer;
