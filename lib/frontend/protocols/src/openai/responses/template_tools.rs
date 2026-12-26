@@ -675,9 +675,7 @@ impl NvCreateChatCompletionRequest {
                     .normalize_responses_tools(true)
                     .map_err(serde::ser::Error::custom)?;
                 let native = serde_json::to_value(native)?;
-                // Match the production Rust preprocessor's Spark-only policy.
-                // Other families retain the full native catalog for named choices.
-                let render_named_tool_eagerly = parsers.family() == Some("muse_spark");
+                let render_named_tool_eagerly = parsers.renders_named_tool_eagerly();
                 value["responses_native_tools"] = serde_json::json!({
                     "render_named_tool_eagerly": render_named_tool_eagerly,
                     "template_tools": template_tools,

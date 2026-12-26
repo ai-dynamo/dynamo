@@ -7,7 +7,7 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
 };
 
 use async_trait::async_trait;
@@ -33,7 +33,10 @@ use crate::types::{
     },
 };
 use crate::{allocator::AllocatorTrimOnDrop, chat_input::ChatInputPolicy};
-use dynamo_model_card::{decision::DecisionExecution, model_card::ModelDeploymentCard};
+use dynamo_model_card::{
+    decision::DecisionExecution, local_model::runtime_config::ModelRuntimeConfig,
+    model_card::ModelDeploymentCard,
+};
 use dynamo_preprocessor::{GenerateImageRouting, OpenAIPreprocessor};
 use dynamo_router_host::{
     EncoderRouter,
@@ -186,6 +189,16 @@ fn published_max_logprobs(card: &ModelDeploymentCard) -> u8 {
         .unwrap_or(dynamo_frontend_protocols::openai::validate::MAX_TOP_LOGPROBS)
 }
 
+pub(super) fn published_backend_structural_tag_support(config: &ModelRuntimeConfig) -> bool {
+    config
+        .get_engine_specific::<bool>(
+            dynamo_model_card::local_model::runtime_config::TOOL_CALL_STRUCTURAL_TAG_SUPPORTED_RUNTIME_KEY,
+        )
+        .ok()
+        .flatten()
+        .unwrap_or(true)
+}
+
 /// A set of workers from the same namespace/configuration with their own pipeline.
 pub struct WorkerSet {
     /// Full namespace (e.g., "ns-abc12345")
@@ -269,6 +282,7 @@ pub struct WorkerSet {
     /// Smallest `max_logprobs` published by the set's admitted workers. The
     /// watcher refreshes it when membership changes; adapter views share it.
     max_logprobs: Arc<AtomicU8>,
+    backend_structural_tag_support: Arc<AtomicBool>,
 }
 
 impl WorkerSet {
@@ -276,6 +290,9 @@ impl WorkerSet {
     pub fn new(namespace: String, mdcsum: String, card: ModelDeploymentCard) -> Self {
         let excludes_images = card_excludes_images(&card);
         let max_logprobs = Arc::new(AtomicU8::new(published_max_logprobs(&card)));
+        let backend_structural_tag_support = Arc::new(AtomicBool::new(
+            published_backend_structural_tag_support(&card.runtime_config),
+        ));
         let decision_profile = card.decision_profile();
         Self {
             namespace,
@@ -316,6 +333,7 @@ impl WorkerSet {
             chat_engine_parses_output: false,
             input_policy: ChatInputPolicy::default(),
             max_logprobs,
+            backend_structural_tag_support,
         }
     }
 
@@ -456,6 +474,24 @@ impl WorkerSet {
     ) {
         if let Some(limit) = cards.map(published_max_logprobs).min() {
             self.max_logprobs.store(limit, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn backend_structural_tag_support(&self) -> Arc<AtomicBool> {
+        self.backend_structural_tag_support.clone()
+    }
+
+    /// Forced tool choices require every admitted backend to enforce structural tags.
+    pub(crate) fn update_backend_structural_tag_support<'a>(
+        &self,
+        configs: impl Iterator<Item = &'a ModelRuntimeConfig>,
+    ) {
+        if let Some(supported) = configs
+            .map(published_backend_structural_tag_support)
+            .reduce(|left, right| left && right)
+        {
+            self.backend_structural_tag_support
+                .store(supported, Ordering::Relaxed);
         }
     }
 
@@ -802,6 +838,7 @@ impl WorkerSet {
             input_policy: self.input_policy.clone(),
             // An adapter runs on the base set's engines, so it has their limit.
             max_logprobs: self.max_logprobs.clone(),
+            backend_structural_tag_support: self.backend_structural_tag_support.clone(),
         };
         if self.allocator_trim.is_some() {
             view.enable_allocator_trim_on_teardown();

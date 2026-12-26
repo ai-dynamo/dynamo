@@ -20,8 +20,11 @@ pub(crate) struct StructuralTagBuilder(&'static InnerBuilder);
 
 impl StructuralTagBuilder {
     pub(super) fn for_parser(parser_name: &str) -> Option<Self> {
-        let family = dynamo_model_card::parser_family::canonical_family(parser_name)?;
-        dynamo_parsers_v2::structural_tag_builder_for_family(family).map(Self)
+        use dynamo_frontend_protocols::openai::chat_completions::unified_parser;
+        unified_parser::registration(parser_name)?
+            .descriptor
+            .structural_tag_builder
+            .map(Self)
     }
 
     pub(super) fn build(
