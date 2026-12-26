@@ -1829,6 +1829,12 @@ class HttpService:
         """
         ...
 
+    def run_on_ephemeral_port(
+        self, runtime: DistributedRuntime
+    ) -> tuple[int, Awaitable[None]]:
+        """Bind to IPv4 loopback on an OS-assigned port and return the port and serving awaitable."""
+        ...
+
     def shutdown(self) -> None:
         """
         Shutdown the HTTP service by cancelling its internal token.

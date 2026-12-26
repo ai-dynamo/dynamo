@@ -19,6 +19,7 @@ import asyncio
 import base64
 import contextlib
 import json
+import os
 import re
 import time
 from http import HTTPStatus
@@ -249,34 +250,27 @@ def test_batch_endpoint_cannot_be_changed_at_runtime():
 
 
 @pytest.fixture(scope="function", autouse=False)
-async def http_server(
-    request, unused_tcp_port: int, runtime: DistributedRuntime, monkeypatch
-):
-    async for server in _serve_mock_http(
-        request, unused_tcp_port, runtime, monkeypatch
-    ):
+async def http_server(request, runtime: DistributedRuntime, monkeypatch):
+    async with _serve_mock_http(request, runtime, monkeypatch) as server:
         yield server
 
 
 @pytest_asyncio.fixture
-async def pixel_limit_http_server(request, unused_tcp_port, tmp_path, monkeypatch):
+async def pixel_limit_http_server(request, tmp_path, monkeypatch):
     monkeypatch.setenv("DYN_FILE_KV", str(tmp_path))
     runtime = DistributedRuntime(
         asyncio.get_running_loop(), "file", "tcp", event_plane="zmq"
     )
     try:
-        async for server in _serve_mock_http(
-            request, unused_tcp_port, runtime, monkeypatch
-        ):
+        async with _serve_mock_http(request, runtime, monkeypatch) as server:
             yield server
     finally:
         runtime.shutdown()
 
 
-async def _serve_mock_http(
-    request, unused_tcp_port: int, runtime: DistributedRuntime, monkeypatch
-):
-    """Fixture to start a mock HTTP server using HttpService, contributed by Baseten.
+@contextlib.asynccontextmanager
+async def _serve_mock_http(request, runtime: DistributedRuntime, monkeypatch):
+    """Start a mock HTTP server using HttpService, contributed by Baseten.
 
     Parametrize indirectly with ``wait_for_first_item`` or ``peek_ms`` settings.
     """
@@ -287,75 +281,53 @@ async def _serve_mock_http(
         )
     else:
         monkeypatch.delenv("DYN_HTTP_PRE_COMMIT_ERROR_PEEK_MS", raising=False)
-    wait_for_first_item = settings.get("wait_for_first_item", False)
-    port = unused_tcp_port
+
+    monkeypatch.delenv("DYN_ENABLE_FRONTEND_ADMIN_API", raising=False)
+
+    host = "127.0.0.1"
     model_name = "test_model"
-    start_done = asyncio.Event()
-    checksum = "abc123"  # Checksum of ModelDeplomentCard for that model
-    # Create service outside worker so we can shutdown
-    service = HttpService(port=port, wait_for_first_item=wait_for_first_item)
+    service = HttpService(
+        wait_for_first_item=settings.get("wait_for_first_item", False)
+    )
+    python_engine = MockHttpEngine(model_name)
+    engine = HttpAsyncEngine(python_engine.generate, asyncio.get_running_loop())
+    service.add_chat_completions_model(model_name, "abc123", engine)
+    service.enable_endpoint("chat", True)
 
-    async def worker():
-        """The server worker task."""
-        try:
-            loop = asyncio.get_running_loop()
-            python_engine = MockHttpEngine(model_name)
-            engine = HttpAsyncEngine(python_engine.generate, loop)
-
-            service.add_chat_completions_model(model_name, checksum, engine)
-            service.enable_endpoint("chat", True)
-
-            shutdown_signal = service.run(runtime)
-            print("Starting service on port", port)
-            start_done.set()
-            await shutdown_signal
-        except Exception as e:
-            print("Server encountered an error:", e)
-            start_done.set()
-            raise ValueError(f"Server failed to start: {e}")
-
-    server_task = asyncio.create_task(worker())
+    port, serving = service.run_on_ephemeral_port(runtime)
+    base_url = f"http://{host}:{port}"
+    live_path = os.environ.get("DYN_HTTP_SVC_LIVE_PATH", "/live")
+    server = asyncio.ensure_future(serving)
 
     def raise_if_server_exited():
-        # A finished startup task means the server never came up.
-        if server_task.done():
+        if server.done():
             raise ValueError(
                 "HTTP server exited during startup"
-            ) from server_task.exception()
+            ) from server.exception()
 
-    async def wait_until_accepting():
-        # start_done fires when service.run() returns, but the socket is bound
-        # later on the runtime's background threads; wait until it accepts.
-        while True:
-            try:
-                _, writer = await asyncio.open_connection("localhost", port)
-                writer.close()
-            except OSError:
-                # open_connection raises a bare OSError, not ConnectionError,
-                # when every resolved address is refused; don't narrow this.
+    async def wait_until_live():
+        timeout = aiohttp.ClientTimeout(total=1.0)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            while True:
+                raise_if_server_exited()
+                try:
+                    async with session.get(f"{base_url}{live_path}") as response:
+                        if response.status == HTTPStatus.OK:
+                            raise_if_server_exited()
+                            return
+                except (aiohttp.ClientError, asyncio.TimeoutError):
+                    pass
                 raise_if_server_exited()
                 await asyncio.sleep(0.1)
-                continue
-            raise_if_server_exited()  # a stale listener may answer; confirm ours bound
-            return
-
-    async def stop_server():
-        service.shutdown()
-        server_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError, Exception):
-            await asyncio.wait_for(server_task, timeout=10.0)
 
     try:
-        await asyncio.wait_for(start_done.wait(), timeout=30.0)
-        raise_if_server_exited()
-        await asyncio.wait_for(wait_until_accepting(), timeout=10.0)
-    except BaseException:
-        await stop_server()  # teardown past the yield won't run on setup failure
-        raise
-
-    yield f"http://localhost:{port}", model_name
-
-    await stop_server()
+        await asyncio.wait_for(wait_until_live(), timeout=10.0)
+        yield base_url, model_name
+    finally:
+        service.shutdown()
+        server.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await asyncio.wait_for(server, timeout=10.0)
 
 
 WAIT_FOR_FIRST_ITEM = pytest.param(

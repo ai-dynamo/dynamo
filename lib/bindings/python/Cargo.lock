@@ -3130,6 +3130,7 @@ dependencies = [
  "dynamo-frontend-protocols",
  "dynamo-generate-format",
  "dynamo-generate-format-catalog",
+ "dynamo-http-server",
  "dynamo-kv-events",
  "dynamo-kv-hashing",
  "dynamo-kv-indexer",
