@@ -779,7 +779,8 @@ class DiffusionFormatter:
         """Encode generated images for chat or image-generation responses.
 
         Args:
-            images: Generated image objects to encode.
+            images: Generated image objects to encode, or one list of them per
+                sample for layered models.
             request_id: Identifier included in the response and storage path.
             request_type: Request kind selecting the response schema.
             response_format: ``"url"`` or ``"b64_json"`` output representation.
@@ -798,6 +799,11 @@ class DiffusionFormatter:
             OSError: If an image cannot be encoded or uploaded.
         """
         image_format = _normalize_image_output_options(output_format, response_format)
+        images = [
+            image
+            for item in images
+            for image in (item if isinstance(item, list) else [item])
+        ]
         if is_empty_payload(images):
             return _error_chunk(request_id, self._model_name, "No images generated")
 
