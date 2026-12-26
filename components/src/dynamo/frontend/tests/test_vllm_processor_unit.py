@@ -989,6 +989,28 @@ class TestReasoningParserMetadata:
             "chat_template_kwargs": {"reasoning_effort": "high"}
         }
 
+    def test_parser_grammar_ends_reasoning(self):
+        from dynamo.frontend.vllm_processor import _build_reasoning_parser_metadata
+
+        class FakeReasoningParser:
+            def __init__(self, tokenizer, *, chat_template_kwargs, model_config=None):
+                pass
+
+            def is_reasoning_end(self, prompt_token_ids):
+                return False
+
+        request = prepost_module.ChatCompletionRequest(
+            model="m", messages=[{"role": "user", "content": "hi"}]
+        )
+        request._grammar_from_parser = True
+
+        metadata = _build_reasoning_parser_metadata(
+            FakeReasoningParser, object(), {}, request, [1, 2, 3]
+        )
+
+        assert metadata.engine_reasoning_ended is True
+        assert metadata.response_reasoning_ended is False
+
     @staticmethod
     def _glm_metadata(
         tokenizer,
