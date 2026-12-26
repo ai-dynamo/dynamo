@@ -73,6 +73,8 @@ If you're running a single model on a single GPU, your inference engine alone is
 
 > **[Full Feature Matrix →](https://docs.nvidia.com/dynamo/resources/feature-matrix)** — LoRA, request migration, speculative decoding, and feature interactions.
 
+An experimental [GCPU chat backend](examples/backends/gcpu/README.md) connects to a separately managed GCPU server for aggregated text chat serving.
+
 ## Key Results
 
 | Result | Context |
