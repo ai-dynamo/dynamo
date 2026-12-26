@@ -295,6 +295,11 @@ def cross_validate_config(
             engine_config.stream_interval,
         )
 
+    if (dynamo_config.cuda_graph_archive or dynamo_config.cuda_graph_archive_save) and (
+        dynamo_config.headless or dynamo_config.embedding_worker
+    ):
+        raise ValueError("Graph archives require a single-node generation worker")
+
     # Validate --gms-shadow-mode requires --load-format gms
     if dynamo_config.gms_shadow_mode and engine_config.load_format != "gms":
         raise ValueError(

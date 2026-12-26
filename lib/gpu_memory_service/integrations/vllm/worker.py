@@ -158,6 +158,8 @@ def _get_dp_adjusted_local_rank(local_rank: int, parallel_config) -> int:
 class GMSWorker(_BaseWorker):
     """vLLM Worker subclass with GMS integration."""
 
+    gms_graph_archive = False
+
     def init_device(self) -> None:
         """Initialize device with early GMS connection.
 
@@ -181,13 +183,18 @@ class GMSWorker(_BaseWorker):
         )
         mode = get_gms_lock_mode(extra)
         self.gms_ro_connect_timeout_ms = get_gms_ro_connect_timeout_ms(extra)
-        get_or_create_gms_client_memory_manager(
+        weights = get_or_create_gms_client_memory_manager(
             get_socket_path(device, "weights"),
             device,
             mode=mode,
             tag="weights",
             timeout_ms=self.gms_ro_connect_timeout_ms,
         )
+        # An RW_OR_RO engine can become a writer after a server restart.
+        # Writer allocations cannot replay an archive saved by a reader.
+        self.gms_graph_archive = bool(extra.get("gms_graph_archive"))
+        if self.gms_graph_archive and weights.granted_lock_type != GrantedLockType.RO:
+            raise RuntimeError("A GMS graph archive requires a read-only weight attach")
         # Parent will set device again (harmless) and do memory checks
         super().init_device()
 
@@ -284,7 +291,18 @@ class GMSWorker(_BaseWorker):
             cudagraph_memory_estimate_applied / (1 << 30),
         )
 
-        return int(projected_available)
+        if self.gms_graph_archive:
+            # Scratch KV uses our own profiler instead of vLLM's. Finish the
+            # same persistence step as Worker.determine_available_memory so
+            # LOAD maps the graph's live allocations before the first replay.
+            from vllm.v1.worker.gpu.cudagraph_persistence import (
+                get_cuda_graph_persistence,
+            )
+
+            return get_cuda_graph_persistence().record_kv_budget(
+                self.available_kv_cache_memory_bytes
+            )
+        return self.available_kv_cache_memory_bytes
 
     def extensible_kv_cache_unsupported_reason(self) -> Optional[str]:
         # vLLM maps an extensible KV cache itself, outside the GMS KV pool.

@@ -104,6 +104,7 @@ from .engine_generate import (
     publish_engine_generate_capability,
     publish_json_multimodal_capability,
 )
+from .graph_archive import ArchiveExists, archive_start
 from .handlers import apply_data_parallel_runtime_config
 from .headless import run_dynamo_headless
 from .instrumented_scheduler import ENV_FPM_BENCHMARK_OUTPUT_PATH, ENV_FPM_WORKER_ID
@@ -357,11 +358,34 @@ async def worker(argv: list[str] | None = None) -> None:
     elif not embedding_process_child and should_prefetch_model(config):
         await fetch_model(config.model)
 
+    # Keep the archive options on the factory shared by capture and serving.
+    # GMS selects its weight lock inside setup_vllm_engine, before we choose
+    # whether to save or load.
+    setup_engine = functools.partial(
+        setup_vllm_engine,
+        archive_dir=config.cuda_graph_archive,
+        archive_save=config.cuda_graph_archive_save,
+    )
+
+    # Capture Jobs never register a worker or start a serving runtime.
+    if config.cuda_graph_archive_save:
+        try:
+            engine, _, _, cleanup, _ = setup_engine(config)
+        except ArchiveExists:
+            logger.info("CUDA graph archive already complete")
+            return
+        try:
+            engine.shutdown()
+        finally:
+            if cleanup is not None:
+                cleanup.cleanup()
+        return
+
     # Snapshot mode: load engine before runtime creation so there are no
     # runtime connections when CRIU captures GPU state.
     snapshot_controller = await prepare_snapshot_engine(
         config,
-        setup_vllm_engine,
+        setup_engine,
     )
 
     snapshot_engine = None
@@ -414,7 +438,7 @@ async def worker(argv: list[str] | None = None) -> None:
     # Use WorkerFactory to appropriate initialize worker based on config flags
     try:
         factory = WorkerFactory(
-            setup_vllm_engine_fn=setup_vllm_engine,
+            setup_vllm_engine_fn=setup_engine,
             setup_kv_event_publisher_fn=setup_kv_event_publisher,
             setup_kv_state_attachment_owner_fn=setup_kv_state_attachment_owner,
             register_vllm_model_fn=register_vllm_model,
@@ -836,6 +860,9 @@ def setup_vllm_engine(
     config: Config,
     stat_logger: Optional[StatLoggerFactory] = None,
     fpm_worker_id: Optional[str] = None,
+    *,
+    archive_dir: str | None = None,
+    archive_save: bool = False,
 ) -> tuple[AsyncLLM, VllmConfig, Any, Any, Optional[LLMBackendMetrics]]:
     # vLLM v0.11.0 bug: vllm/v1.metrics/prometheus.py:79 passes TemporaryDirectory object
     # instead of .name string, causing false error on exit. Set PROMETHEUS_MULTIPROC_DIR
@@ -921,6 +948,85 @@ def setup_vllm_engine(
         model_name=get_metrics_model_name(config),
     )
 
+    # Plan after GMS chooses its lock and before vLLM resolves compilation.
+    engine_client = None
+    try:
+        with archive_start(
+            engine_args,
+            archive_dir,
+            save=archive_save,
+            shadow=config.gms_shadow_mode,
+        ):
+            (
+                engine_client,
+                vllm_config,
+                default_sampling_params,
+                embedding_process_group,
+                load_time,
+            ) = _start_configured_engine(config, stat_logger, fpm_worker_id)
+    except BaseException:
+        # Publication can fail after a capture Job starts its engine.
+        if engine_client is not None:
+            engine_client.shutdown()
+        raise
+
+    # Record model load time. ``component_gauges`` is None on the
+    # embedding-worker path -- pooling engines have no chat-shaped gauges
+    # registered, so model_load_time has no collector to publish to.
+    # Skip rather than fabricating a zero-valued sample.
+    if component_gauges is not None:
+        component_gauges.set_model_load_time(load_time)
+
+    logger.info(f"worker for {config.served_model_name} has been initialized")
+
+    embedding_cleanup_resource: EmbeddingEngineCleanupResource | None = None
+    if embedding_process_group is not None:
+        embedding_cleanup_resource = EmbeddingEngineCleanupResource(
+            embedding_process_group,
+            prometheus_temp_dir,
+        )
+    engine_cleanup_resource = (
+        embedding_cleanup_resource
+        if embedding_cleanup_resource is not None
+        else prometheus_temp_dir
+    )
+
+    # The shared embedding EngineCore is already running at this point, so make
+    # startup failure transactional and do not leave child endpoints behind.
+    try:
+        runtime_values = get_engine_cache_info(engine_client)
+    except BaseException:
+        if embedding_cleanup_resource is not None:
+            try:
+                engine_client.shutdown()
+            except Exception:
+                logger.exception(
+                    "Failed to shut down parent embedding client after startup error"
+                )
+            try:
+                embedding_cleanup_resource.cleanup()
+            except Exception:
+                logger.exception(
+                    "Failed to clean up shared embedding EngineCore after startup error"
+                )
+        raise
+    vllm_config.cache_config.block_size = runtime_values["block_size"]
+
+    return (
+        engine_client,
+        vllm_config,
+        default_sampling_params,
+        engine_cleanup_resource,
+        component_gauges,
+    )
+
+
+def _start_configured_engine(
+    config: Config,
+    stat_logger: Optional[StatLoggerFactory],
+    fpm_worker_id: Optional[str],
+) -> tuple[AsyncLLM, VllmConfig, Any, Any, float]:
+    engine_args = config.engine_args
     # Taken from build_async_engine_client_from_engine_args()
     usage_context = UsageContext.OPENAI_API_SERVER
     vllm_config = engine_args.create_engine_config(usage_context=usage_context)
@@ -990,56 +1096,12 @@ def setup_vllm_engine(
             enable_log_requests=engine_args.enable_log_requests,
             disable_log_stats=engine_args.disable_log_stats,
         )
-    load_time = time.time() - start_time
-
-    # Record model load time. ``component_gauges`` is None on the
-    # embedding-worker path -- pooling engines have no chat-shaped gauges
-    # registered, so model_load_time has no collector to publish to.
-    # Skip rather than fabricating a zero-valued sample.
-    if component_gauges is not None:
-        component_gauges.set_model_load_time(load_time)
-
-    logger.info(f"worker for {config.served_model_name} has been initialized")
-
-    embedding_cleanup_resource: EmbeddingEngineCleanupResource | None = None
-    if embedding_process_group is not None:
-        embedding_cleanup_resource = EmbeddingEngineCleanupResource(
-            embedding_process_group,
-            prometheus_temp_dir,
-        )
-    engine_cleanup_resource = (
-        embedding_cleanup_resource
-        if embedding_cleanup_resource is not None
-        else prometheus_temp_dir
-    )
-
-    # The shared embedding EngineCore is already running at this point, so make
-    # startup failure transactional and do not leave child endpoints behind.
-    try:
-        runtime_values = get_engine_cache_info(engine_client)
-    except BaseException:
-        if embedding_cleanup_resource is not None:
-            try:
-                engine_client.shutdown()
-            except Exception:
-                logger.exception(
-                    "Failed to shut down parent embedding client after startup error"
-                )
-            try:
-                embedding_cleanup_resource.cleanup()
-            except Exception:
-                logger.exception(
-                    "Failed to clean up shared embedding EngineCore after startup error"
-                )
-        raise
-    vllm_config.cache_config.block_size = runtime_values["block_size"]
-
     return (
         engine_client,
         vllm_config,
         default_sampling_params,
-        engine_cleanup_resource,
-        component_gauges,
+        embedding_process_group,
+        time.time() - start_time,
     )
 
 

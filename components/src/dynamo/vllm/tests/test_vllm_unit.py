@@ -660,6 +660,21 @@ def test_rl_logprobs_rejects_logits_modes():
         configure_rl_logprobs_mode(config)
 
 
+@pytest.mark.parametrize("save", [False, True])
+def test_parse_args_cuda_graph_archive_environment(
+    mock_vllm_cli, monkeypatch, tmp_path, save
+):
+    mock_vllm_cli("--model", str(tmp_path))
+    monkeypatch.setenv("DYN_VLLM_CUDA_GRAPH_ARCHIVE", "/graphs")
+    if save:
+        monkeypatch.setenv("DYN_VLLM_CUDA_GRAPH_ARCHIVE_SAVE", "true")
+    else:
+        monkeypatch.delenv("DYN_VLLM_CUDA_GRAPH_ARCHIVE_SAVE", raising=False)
+    config = parse_args()
+    assert config.cuda_graph_archive == "/graphs"
+    assert config.cuda_graph_archive_save is save
+
+
 def test_parse_args_does_not_track_logprobs_mode_presence(mock_vllm_cli):
     mock_vllm_cli("--model", "Qwen/Qwen3-0.6B")
     config = parse_args()
