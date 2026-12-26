@@ -165,12 +165,15 @@ def determine_request_receiving_worker(
         try:
             with open(worker.log_path, "rb") as log_file:
                 log_file.seek(log_offset)
-                return request_re.findall(log_file.read().decode(errors="ignore"))
+                content = log_file.read()
         except FileNotFoundError:
             return []
         except OSError as error:
             logger.warning("Could not read log file %s: %s", worker.log_path, error)
             return []
+        # Skip a half-written last line, which can hold a truncated request ID.
+        complete = content[: content.rfind(b"\n") + 1]
+        return request_re.findall(complete.decode(errors="ignore"))
 
     deadline = time.monotonic() + max_wait_s
     last_worker1_ids: list[str] = []
