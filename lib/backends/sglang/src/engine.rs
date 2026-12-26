@@ -640,6 +640,9 @@ impl LLMEngine for SglangEngine {
                     "native SGLang Generate is unavailable because no ready incremental HTTP endpoint was discovered",
                 )
             })?;
+            // The stream submits on its first poll; name SGLang's rid for first_output, which
+            // the framework opens at that poll.
+            ctx.nvtx_stages().end_prepare(Some(dispatched.rid()));
             let stream = native_http.generate(native_request, ctx, self.cancel.child_token());
             return Ok(dispatched.attach(stream));
         }
@@ -669,6 +672,8 @@ impl LLMEngine for SglangEngine {
             request.stop_conditions,
             prompt_tokens,
         );
+        // As above: the gRPC call below runs on the stream's first poll.
+        ctx.nvtx_stages().end_prepare(Some(dispatched.rid()));
 
         Ok(dispatched.attach(Box::pin(async_stream::stream! {
             if ctx.is_stopped() || cancel.is_cancelled() {

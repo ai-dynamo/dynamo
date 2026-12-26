@@ -36,3 +36,6 @@ temp-env = { version = "0.3.6", features = ["async_closure"] }
 [features]
 # `jemalloc_global_allocator!` for the sidecar binaries (src/allocator.rs).
 jemalloc = ["dep:tikv-jemallocator"]
+# NVTX ranges for Nsight Systems, switched on at run time by DYN_NVTX (see
+# lib/runtime/src/nvtx.rs). Needs libclang to build.
+nvtx = ["dynamo-runtime/nvtx"]
