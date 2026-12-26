@@ -23,5 +23,5 @@ func openDynamoDB(ctx context.Context, cfg *config.Config) (store.Store, error) 
 	if err != nil {
 		return nil, err
 	}
-	return dynamodb.New(dynamodb.Options{Client: client, TableName: cfg.DynamoDBTable})
+	return dynamodb.New(dynamodb.Options{Client: client, TableName: cfg.DynamoDBTable, LeaseSkew: cfg.LeaseSkew})
 }

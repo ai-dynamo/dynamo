@@ -533,9 +533,13 @@ func (x *HeartbeatClusterResponse) GetServerTime() *timestamppb.Timestamp {
 }
 
 type DeregisterClusterRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Clusterset    string                 `protobuf:"bytes,1,opt,name=clusterset,proto3" json:"clusterset,omitempty"`
-	Cluster       string                 `protobuf:"bytes,2,opt,name=cluster,proto3" json:"cluster,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	Clusterset string                 `protobuf:"bytes,1,opt,name=clusterset,proto3" json:"clusterset,omitempty"`
+	Cluster    string                 `protobuf:"bytes,2,opt,name=cluster,proto3" json:"cluster,omitempty"`
+	// The instance_id the caller registered with. When both it and the stored
+	// registration's are set and differ, the registration belongs to another
+	// cluster instance and is kept. Empty skips the check.
+	InstanceId    string `protobuf:"bytes,3,opt,name=instance_id,json=instanceId,proto3" json:"instance_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -580,6 +584,13 @@ func (x *DeregisterClusterRequest) GetClusterset() string {
 func (x *DeregisterClusterRequest) GetCluster() string {
 	if x != nil {
 		return x.Cluster
+	}
+	return ""
+}
+
+func (x *DeregisterClusterRequest) GetInstanceId() string {
+	if x != nil {
+		return x.InstanceId
 	}
 	return ""
 }
@@ -1093,12 +1104,14 @@ const file_dynamo_mcs_v1_cluster_proto_rawDesc = "" +
 	"\x18HeartbeatClusterResponse\x12*\n" +
 	"\x05lease\x18\x01 \x01(\v2\x14.dynamo.mcs.v1.LeaseR\x05lease\x12;\n" +
 	"\vserver_time\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
-	"serverTime\"T\n" +
+	"serverTime\"u\n" +
 	"\x18DeregisterClusterRequest\x12\x1e\n" +
 	"\n" +
 	"clusterset\x18\x01 \x01(\tR\n" +
 	"clusterset\x12\x18\n" +
-	"\acluster\x18\x02 \x01(\tR\acluster\"\x1b\n" +
+	"\acluster\x18\x02 \x01(\tR\acluster\x12\x1f\n" +
+	"\vinstance_id\x18\x03 \x01(\tR\n" +
+	"instanceId\"\x1b\n" +
 	"\x19DeregisterClusterResponse\"M\n" +
 	"\x11GetClusterRequest\x12\x1e\n" +
 	"\n" +

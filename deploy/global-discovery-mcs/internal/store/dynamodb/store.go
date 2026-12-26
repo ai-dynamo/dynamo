@@ -20,8 +20,9 @@
 //
 //   - PutCluster: attribute_not_exists(pk) OR (lease_epoch < :new AND
 //     gen = :seen), retried with the item returned on a failed condition.
-//     The instance check of store.ClusterIDInUse runs on the item read, so
-//     the generation condition makes it atomic.
+//     The instance check of store.ClusterIDInUse runs on the item read; the
+//     generation and lease_renewed_at conditions make it atomic, since a
+//     heartbeat changes only the renewal time.
 //   - Heartbeats: lease_epoch = :epoch; the item returned on a failed
 //     condition tells an unknown record (ErrNotFound) from another epoch
 //     (ErrLeaseEpochMismatch).
@@ -116,6 +117,9 @@ type Options struct {
 	// this duration. Zero means DefaultExpiryAfter; a negative
 	// value disables expiry.
 	ExpiryAfter time.Duration
+	// LeaseSkew is the clock skew allowance of the registration takeover
+	// check (store.ClusterIDInUse).
+	LeaseSkew time.Duration
 }
 
 // Store is a store.Store backed by one DynamoDB table. It is safe for
@@ -127,6 +131,7 @@ type Store struct {
 	concurrency int
 	clock       func() time.Time
 	expiryAfter time.Duration
+	leaseSkew   time.Duration
 	closed      atomic.Bool
 
 	// clusterSets caches the clustersets whose index item this Store has
@@ -155,6 +160,7 @@ func New(opts Options) (*Store, error) {
 		concurrency: cmp.Or(opts.QueryConcurrency, DefaultQueryConcurrency),
 		clock:       opts.Clock,
 		expiryAfter: cmp.Or(opts.ExpiryAfter, DefaultExpiryAfter),
+		leaseSkew:   opts.LeaseSkew,
 		marks:       map[store.ClusterKey]time.Time{},
 	}
 	if s.concurrency < 1 {
@@ -287,7 +293,7 @@ func (s *Store) PutCluster(ctx context.Context, rec store.ClusterRecord, now tim
 				return store.ClusterRecord{}, err
 			}
 		}
-		if store.ClusterIDInUse(prev, found, rec, now) {
+		if store.ClusterIDInUse(prev, found, rec, now, s.leaseSkew) {
 			return store.ClusterRecord{}, store.ErrClusterIDInUse
 		}
 		out := rec.Clone()
@@ -314,10 +320,13 @@ func (s *Store) PutCluster(ctx context.Context, rec store.ClusterRecord, now tim
 		// The designed condition, lease_epoch < :new, plus the generation
 		// that was read: RegisteredAt and the generation are derived from
 		// the stored item, so a concurrent registration must make this one
-		// start over.
+		// start over. The renewal time that was read is part of it too: a
+		// heartbeat changes nothing else, and the takeover check above
+		// depends on it.
 		var e expr
-		cond := fmt.Sprintf("%s OR (%s < %s AND %s)",
-			notExists(&e, attrPK), e.name(attrLeaseEpoch), e.value("new_epoch", numU(out.Lease.Epoch)), genIs(&e, prev.Generation))
+		cond := fmt.Sprintf("%s OR (%s < %s AND %s AND %s)",
+			notExists(&e, attrPK), e.name(attrLeaseEpoch), e.value("new_epoch", numU(out.Lease.Epoch)), genIs(&e, prev.Generation),
+			renewedAtIs(&e, prev.Lease.RenewedAt))
 		_, err = s.client.PutItem(ctx, &ddb.PutItemInput{
 			TableName:                           &s.table,
 			Item:                                av,
@@ -408,10 +417,20 @@ func (s *Store) GetCluster(ctx context.Context, k store.ClusterKey) (store.Clust
 // leaves the cluster findable and running it again finishes the job. Records
 // the cluster writes while the deletion runs may survive it; running it
 // again removes them.
-func (s *Store) DeleteCluster(ctx context.Context, k store.ClusterKey) error {
+func (s *Store) DeleteCluster(ctx context.Context, k store.ClusterKey, instanceID string) error {
 	const op = "DeleteCluster"
 	if err := s.begin(ctx); err != nil {
 		return err
+	}
+	// With an instance id the registration goes first, under a condition;
+	// the exports and endpoint sets follow, and a registration another
+	// instance makes after that point is kept.
+	last := []key{endpointMarkKey(k.ClusterSet, k.Cluster), clusterKey(k)}
+	if instanceID != "" {
+		if err := s.deleteRegistrationOf(ctx, op, k, instanceID); err != nil {
+			return err
+		}
+		last = last[:1]
 	}
 	var keys []key
 	collect := func(it item) error {
@@ -428,11 +447,55 @@ func (s *Store) DeleteCluster(ctx context.Context, k store.ClusterKey) error {
 	if err := s.deleteKeys(ctx, op, keys); err != nil {
 		return err
 	}
-	if err := s.deleteKeys(ctx, op, []key{endpointMarkKey(k.ClusterSet, k.Cluster), clusterKey(k)}); err != nil {
+	if err := s.deleteKeys(ctx, op, last); err != nil {
 		return err
 	}
 	s.forgetEndpointMark(k)
 	return nil
+}
+
+// deleteRegistrationOf deletes the registration of k unless another
+// instance registered it (store.OtherInstance). The instance id is in the
+// item body, so the delete is conditioned on the generation that was read:
+// a registration in between changes it and the check runs again.
+func (s *Store) deleteRegistrationOf(ctx context.Context, op string, k store.ClusterKey, instanceID string) error {
+	stored, found, err := s.getItem(ctx, op, clusterKey(k))
+	if err != nil {
+		return err
+	}
+	for range maxAttempts {
+		if !found {
+			return nil
+		}
+		prev, err := decodeCluster(stored)
+		if err != nil {
+			return err
+		}
+		if store.OtherInstance(prev, instanceID) {
+			return store.ErrClusterIDInUse
+		}
+		var e expr
+		cond := genIs(&e, prev.Generation)
+		_, err = s.client.DeleteItem(ctx, &ddb.DeleteItemInput{
+			TableName:                           &s.table,
+			Key:                                 clusterKey(k).attributes(),
+			ConditionExpression:                 &cond,
+			ExpressionAttributeNames:            e.names,
+			ExpressionAttributeValues:           e.values,
+			ReturnValuesOnConditionCheckFailure: ddbtypes.ReturnValuesOnConditionCheckFailureAllOld,
+		})
+		if err == nil {
+			return nil
+		}
+		old, ok := conditionFailed(err)
+		if !ok {
+			return mapError(op, err)
+		}
+		if stored, found, err = parseOptionalItem(old); err != nil {
+			return err
+		}
+	}
+	return fmt.Errorf("dynamodb: %s: %w", op, errContention)
 }
 
 // Exports and endpoint sets.

@@ -162,7 +162,7 @@ func TestMultiReplica(t *testing.T) {
 	})
 
 	t.Run("delete on one replica", func(t *testing.T) {
-		require.NoError(t, b.DeleteCluster(ctx, store.ClusterKey{ClusterSet: cs, Cluster: "c1"}))
+		require.NoError(t, b.DeleteCluster(ctx, store.ClusterKey{ClusterSet: cs, Cluster: "c1"}, ""))
 		snap, err := a.LoadClusterSet(ctx, cs)
 		require.NoError(t, err)
 		for _, r := range snap.Clusters {

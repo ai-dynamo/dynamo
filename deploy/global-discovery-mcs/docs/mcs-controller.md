@@ -101,7 +101,9 @@ lease expires or `mcs-admin delete-cluster` removes it.
 controller stops, which deletes its exports in the registry. It does so only
 while the controller holds an unexpired lease, so a controller refused with
 `CLUSTER_ID_IN_USE` never deletes the registration of the instance that holds
-the cluster id. Leave it off for normal restarts and upgrades; the lease
+the cluster id. The request also carries the instance id, and the registry
+refuses it when another instance registered the cluster id, which covers a
+registry clock that runs ahead of the controller's. Leave it off for normal restarts and upgrades; the lease
 covers a short absence.
 
 ## Exports
