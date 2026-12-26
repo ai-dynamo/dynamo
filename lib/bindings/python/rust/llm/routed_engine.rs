@@ -244,6 +244,11 @@ mod tests {
             crate::context::Context::new(source.context(), None, None, Default::default())
                 .with_session_affinity_from(&source)
                 .expect("pipeline context converts to Python binding context");
+        // What Python reads as `Context.session_affinity_id`.
+        assert_eq!(
+            python_context.session_affinity_id().as_deref(),
+            Some("session-123")
+        );
         let mut routed_context = SingleIn::new(preprocessed_request());
         copy_session_affinity(&python_context, &mut routed_context);
 

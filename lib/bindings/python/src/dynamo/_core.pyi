@@ -727,6 +727,19 @@ class Context:
         """
         ...
 
+    @property
+    def session_affinity_id(self) -> Optional[str]:
+        """
+        Get the session identity the HTTP frontend resolved from the request's
+        session headers (``x-dynamo-session-id``, a supported coding agent's
+        session header or ``x-session-affinity``), the one the router uses for
+        session affinity.
+
+        Returns:
+            The session ID string, or None if the request has no session.
+        """
+        ...
+
     def trace_headers(self) -> Optional[dict[str, str]]:
         """
         Build W3C trace headers for propagating to downstream inference engines.
