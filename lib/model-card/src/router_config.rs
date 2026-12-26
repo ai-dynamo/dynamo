@@ -6,7 +6,7 @@
 
 use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_runtime::pipeline::RouterMode;
-use dynamo_session_affinity::host::SessionAffinityMode;
+use dynamo_session_affinity::host::{DecodeSessionAffinityMode, SessionAffinityMode};
 use dynamo_slot_tracker::host::{BusyThresholds, BusyThresholdsHostExt};
 use serde::{Deserialize, Serialize};
 
@@ -91,6 +91,8 @@ pub struct RouterConfig {
     pub session_affinity_ttl_secs: Option<u64>,
     #[serde(default)]
     pub session_affinity_mode: SessionAffinityMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_session_affinity_mode: Option<DecodeSessionAffinityMode>,
 }
 
 impl RouterConfig {
@@ -102,6 +104,7 @@ impl RouterConfig {
             enforce_disagg: false,
             session_affinity_ttl_secs: None,
             session_affinity_mode: SessionAffinityMode::Hard,
+            decode_session_affinity_mode: None,
         }
     }
 

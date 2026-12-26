@@ -43,6 +43,7 @@ _ROUTER_FIELDS: tuple[str, ...] = (
     "active_prefill_tokens_threshold_frac",
     "session_affinity_ttl_secs",
     "session_affinity_mode",
+    "decode_session_affinity_mode",
 )
 
 # Matches MAX_SESSION_AFFINITY_ENTRIES in lib/router/session-affinity.
@@ -100,6 +101,7 @@ class RouterConfigBase(ConfigBase):
     enforce_disagg: bool
     session_affinity_ttl_secs: Optional[int]
     session_affinity_mode: str
+    decode_session_affinity_mode: Optional[str]
     session_affinity_max_entries: int
     active_decode_blocks_threshold: Optional[float]
     active_prefill_tokens_threshold: Optional[int]
@@ -325,6 +327,22 @@ class RouterArgGroup(ArgGroup):
                 dest="session_affinity_max_entries",
                 env=self.env,
             )
+            add_argument(
+                g,
+                flag_name="--router-decode-session-affinity-mode",
+                env_var="DYN_ROUTER_DECODE_SESSION_AFFINITY_MODE",
+                default=None,
+                help=(
+                    "Optional decode-role override for session affinity in disaggregated serving. "
+                    "When unset, decode inherits --router-session-affinity-mode. "
+                    "none disables session affinity on decode workers while preserving prefill "
+                    "session affinity; hard or soft overrides decode session binding mode "
+                    "(has no effect unless --router-session-affinity-ttl-secs is set)."
+                ),
+                choices=("none", "hard", "soft"),
+                dest="decode_session_affinity_mode",
+                env=self.env,
+            )
         add_argument(
             g,
             flag_name="--router-session-affinity-mode",
@@ -436,6 +454,7 @@ class WorkerRouterConfig(RouterConfigBase, KvRouterConfigBase):
     min_initial_workers: int = 0
     enforce_disagg: bool = False
     session_affinity_max_entries: int = DEFAULT_SESSION_AFFINITY_MAX_ENTRIES
+    decode_session_affinity_mode: Optional[str] = None
 
 
 def add_worker_router_arguments(

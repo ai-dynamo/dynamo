@@ -2098,6 +2098,7 @@ class RouterConfig:
         enforce_disagg: bool = False,
         session_affinity_ttl_secs: Optional[int] = None,
         session_affinity_mode: str = "hard",
+        decode_session_affinity_mode: Optional[str] = None,
     ) -> None:
         """
         Create a RouterConfig.
@@ -2111,6 +2112,7 @@ class RouterConfig:
             enforce_disagg: Deprecated and ignored. Routing topology and readiness come from registered worker types.
             session_affinity_ttl_secs: Router-local session-affinity idle TTL in seconds.
             session_affinity_mode: Session binding behavior: ``hard`` or ``soft``.
+            decode_session_affinity_mode: Optional decode-role session affinity override: ``none``, ``hard``, or ``soft``.
         """
         ...
 
