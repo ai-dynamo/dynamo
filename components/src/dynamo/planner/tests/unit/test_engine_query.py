@@ -492,3 +492,58 @@ def test_aggregated_capacity_rejects_duration_overflow():
                 osl=(1 << 32) - 1,
             )
         )
+
+
+# AISimulate clamps a fit that extrapolates to zero or below to this value.
+_AIS_FLOOR_MS = 1e-6
+
+
+@pytest.mark.parametrize("accept_length", [1.0, 2.0])
+def test_capacity_search_returns_none_when_fit_crosses_zero(accept_length):
+    # Linear in prefill tokens and crossing zero at 8 tokens: smaller batches get
+    # the floor, and the next ones get a near-zero estimate.
+    def estimate(metrics):
+        return max(_AIS_FLOOR_MS, _sum_prefill_ms(metrics) - 8.0)
+
+    model, _forward_pass_model = _model(worker_type="aggregated", estimate=estimate)
+
+    capacity = model.find_engine_capacity_rps(
+        EngineCapacityRequest(isl=10, osl=10, accept_length=accept_length)
+    )
+
+    assert capacity is None
+
+
+@pytest.mark.parametrize(
+    "worker_type,expected_rps",
+    [("aggregated", 160.0), ("decode", 160.0), ("prefill", 1000.0)],
+)
+def test_capacity_search_returns_none_until_estimates_are_reliable(
+    worker_type, expected_rps
+):
+    model, forward_pass_model = _model(
+        worker_type=worker_type, estimate=lambda _metrics: _AIS_FLOOR_MS
+    )
+    request = EngineCapacityRequest(isl=10, osl=10)
+
+    assert model.find_engine_capacity_rps(request) is None
+
+    # Later observations fix the fit.
+    forward_pass_model._estimate = lambda _metrics: 10.0
+    capacity = model.find_engine_capacity_rps(request)
+
+    assert capacity is not None
+    assert capacity.rps == pytest.approx(expected_rps)
+
+
+def test_prefill_capacity_rejects_many_chunks_at_the_floor():
+    # 2000 chunks of 1 ns sum to 2 us, which would pass a check on the total.
+    model, _forward_pass_model = _model(
+        worker_type="prefill", estimate=lambda _metrics: _AIS_FLOOR_MS
+    )
+
+    capacity = model.find_engine_capacity_rps(
+        EngineCapacityRequest(isl=200_000, osl=10)
+    )
+
+    assert capacity is None
