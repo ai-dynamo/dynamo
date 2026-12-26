@@ -580,6 +580,13 @@ ready; it returns `404` before the frontend knows the model. Kubernetes keeps th
 Ready Service endpoints while those probes fail. It does not gate inference requests arriving over
 existing connections.
 
+<Warning>
+Keep `<model>/ready` unregistered as a model ID when you use this probe. If
+`foo/ready` is a registered model, `GET /v1/models/foo/ready` resolves to its
+metadata. Kubernetes checks only the HTTP status, so a `200 OK` for that
+metadata can mark the frontend Ready even when `foo` cannot serve.
+</Warning>
+
 To inspect the endpoint manually, retain the response body on non-success statuses:
 
 ```bash
