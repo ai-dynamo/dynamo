@@ -126,6 +126,13 @@ Contains the OpenAI `/v1/chat/completions` client request and, when available, i
 emits one row per eligible request. Canceled or failed requests omit `payload.response`. Oversized
 OTLP bodies use `payload_complete=false` and `payload_drop_reason`.
 
+For a request with an `allowed_tools` tool choice, `payload.request` keeps the client's full `tools`
+catalog and an `allowed_tools` choice with the client's mode and selected functions, in catalog
+order. If the response calls a tool outside that selection, the row omits `payload.response` and
+sets `payload_complete=false`. For a non-streaming request, `payload_drop_reason` starts with
+`invalid_tool_call_output`. A streaming request ends at the rejected call, so its
+`payload_drop_reason` is `response_stream_dropped`.
+
 Set `DYN_REQUEST_TRACE_PAYLOAD_SAMPLE_RATIO` to keep payload rows for only a fraction of requests.
 The ratio applies whenever `request_payload` capture is enabled, including through the legacy
 `DYN_AUDIT_FORCE_LOGGING` alias. A request that is not kept is not copied or serialized, and its
