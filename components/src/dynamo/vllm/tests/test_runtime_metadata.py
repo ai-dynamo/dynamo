@@ -115,6 +115,47 @@ def test_vllm_max_logprobs_matches_engine_limit(engine_max_logprobs, expected):
     )
 
 
+@pytest.mark.parametrize(
+    ("is_prefill", "max_words", "max_tokens", "expected"),
+    [
+        (False, 4, 4, [[3], [4], [5], [6]]),
+        (False, 3, 4, None),
+        (False, 4, 3, None),
+        (True, 4, 4, None),
+    ],
+)
+def test_tool_exclusions_respect_worker_limits(
+    monkeypatch, is_prefill, max_words, max_tokens, expected
+):
+    from dynamo.vllm import handlers
+
+    monkeypatch.setattr(
+        handlers,
+        "vllm_envs",
+        SimpleNamespace(
+            VLLM_MAX_NUM_BAD_WORDS=max_words,
+            VLLM_MAX_BAD_WORDS_TOTAL_TOKENS=max_tokens,
+        ),
+    )
+    request = {"token_ids": [1], "tool_token_exclusions": [3, 4, 5, 6]}
+    params = handlers.build_sampling_params(request, {}, is_prefill=is_prefill)
+    assert params.bad_words_token_ids == expected
+
+    # Caller-provided exclusions still follow the regular path on both legs.
+    request["extra_args"] = {"sampling_options": {"bad_words_token_ids": [[7]]}}
+    params = handlers.build_sampling_params(request, {}, is_prefill=is_prefill)
+    assert params.bad_words_token_ids == [[7]]
+
+
+def test_tool_exclusions_require_known_sampler_limits(monkeypatch):
+    from dynamo.vllm import handlers
+
+    monkeypatch.setattr(handlers, "vllm_envs", SimpleNamespace())
+    request = {"token_ids": [1], "tool_token_exclusions": [3, 4, 5, 6]}
+    params = handlers.build_sampling_params(request, {})
+    assert getattr(params, "_bad_words_token_ids", None) is None
+
+
 def test_build_sampling_params_caps_oversized_max_tokens():
     from dynamo.vllm.handlers import build_sampling_params
 
@@ -152,6 +193,20 @@ def test_build_sampling_params_rejects_max_tokens_above_model_length():
     [
         (ModelInput.Tokens, ModelType.Prefill, WorkerType.Prefill, False, False),
         (ModelInput.Tokens, ModelType.Chat, WorkerType.Decode, True, True),
+        (
+            ModelInput.Tokens,
+            ModelType.Chat | ModelType.Completions,
+            WorkerType.Aggregated,
+            False,
+            True,
+        ),
+        (
+            ModelInput.Tokens,
+            ModelType.Chat | ModelType.Completions,
+            WorkerType.Decode,
+            True,
+            True,
+        ),
         (
             ModelInput.Tokens,
             ModelType.Completions,

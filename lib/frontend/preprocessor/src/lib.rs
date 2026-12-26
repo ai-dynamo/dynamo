@@ -1265,7 +1265,6 @@ enum RoutingImageDimensionPolicy {
     ExifTransposed,
 }
 
-#[cfg(feature = "mm-routing")]
 fn runtime_has_vllm_generate_capability(
     runtime_config: &dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig,
 ) -> bool {
@@ -2362,6 +2361,8 @@ pub struct OpenAIPreprocessor {
     envelope: RequestEnvelope,
     /// Vocabulary ID of a standalone reasoning opener, when the model has one.
     think_opener_id: Option<TokenIdType>,
+    /// Single-token exclusions for Gemma 4 requests without tools.
+    gemma4_tool_markers: Option<[TokenIdType; 4]>,
     formatter: Arc<dyn OAIPromptFormatter>,
     chat_pipeline: bool,
     prompt_tool_history: PromptToolHistory,
@@ -3220,6 +3221,14 @@ impl OpenAIPreprocessor {
                 tool_call_parser.as_deref(),
                 mdc.runtime_config.reasoning_parser.as_deref(),
             )?;
+        let gemma4_tool_markers = if validate_chat_parsers
+            && unified_family == Some(dynamo_model_card::parser_family::GEMMA4_UNIFIED_FAMILY)
+            && runtime_has_vllm_generate_capability(&mdc.runtime_config)
+        {
+            tool_choice::gemma4_tool_markers(tokenizer.as_ref())
+        } else {
+            None
+        };
         let mistral_tool_call_grammar = if mdc.model_type.supports_chat()
             && unified_family == Some(dynamo_model_card::parser_family::MISTRAL_UNIFIED_FAMILY)
         {
@@ -3530,6 +3539,7 @@ impl OpenAIPreprocessor {
         Ok(Arc::new(Self {
             envelope,
             think_opener_id: tokenizer.token_to_id("<think>").ok().flatten(),
+            gemma4_tool_markers,
             formatter,
             chat_pipeline,
             prompt_tool_history,
@@ -18043,6 +18053,148 @@ mod tests {
             assert_eq!(progress.reply_tool_call(), Some(tool_call));
             assert_eq!(progress.reply_single_choice_stop(), Some(!tool_call));
         }
+    }
+
+    #[tokio::test]
+    async fn gemma4_no_tools_excludes_only_special_tool_markers() {
+        use dynamo_model_card::local_model::runtime_config::VLLM_INFERENCE_V1_GENERATE_CAPABILITY;
+        use serde_json::json;
+
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::gemma4_no_tools_excludes_only_special_tool_markers"
+            ),
+            &[(env_llm::DYN_PARSER_VERSION, "auto")],
+        ) {
+            return;
+        }
+
+        let markers = [
+            "<|tool_call>",
+            "<tool_call|>",
+            "<|tool_response>",
+            "<tool_response|>",
+        ];
+        let added: Vec<_> = markers
+            .iter()
+            .enumerate()
+            .map(|(i, marker)| {
+                json!({
+                    "id": i + 3, "content": marker, "special": true,
+                    "single_word": false, "lstrip": false, "rstrip": false, "normalized": false
+                })
+            })
+            .collect();
+        let mut tokenizer = json!({
+            "version":"1.0", "added_tokens":added,
+            "model":{"type":"WordLevel","vocab":{"<unk>":0,"hi":1,"</s>":2},"unk_token":"<unk>"}
+        });
+        let model = |tokenizer: &serde_json::Value, parser: &str, supported: bool| {
+            let (mut card, _dir) = token_data_tests::tinyllama_card_with_template(
+                &tokenizer.to_string(),
+                "{{ messages[-1].content }}",
+            );
+            card.model_type = dynamo_model_card::model_type::ModelType::Chat;
+            if supported {
+                card.runtime_config
+                    .set_engine_specific(VLLM_INFERENCE_V1_GENERATE_CAPABILITY, true)
+                    .unwrap();
+            }
+            // Discovery groups worker cards before applying frontend overrides.
+            let _ = card.mdcsum();
+            dynamo_model_card::local_model::NativeParserOverrides {
+                tool_call_parser: Some(parser.into()),
+                reasoning_parser: Some(parser.into()),
+            }
+            .apply_parser_names(&mut card.runtime_config);
+            OpenAIPreprocessor::new(card).unwrap()
+        };
+        let sampling = async |pre: &OpenAIPreprocessor, mut body: serde_json::Value| {
+            body["model"] = json!("test-model");
+            body["messages"] = json!([{"role":"user","content":"hi"}]);
+            body["max_completion_tokens"] = json!(8);
+            let request: NvCreateChatCompletionRequest = serde_json::from_value(body).unwrap();
+            let backend = Arc::new(PromptRecordingBackend::default());
+            let result =
+                Operator::generate(pre, PipelineContext::new(request), backend.clone()).await;
+            let Err(error) = result else {
+                panic!("expected recording backend")
+            };
+            assert_eq!(error.to_string(), "stop before any output", "{error:#}");
+            let sent = backend.requests.lock().unwrap().pop().unwrap();
+            assert_eq!(sent.stop_conditions.max_tokens, Some(8));
+            (
+                sent.tool_token_exclusions,
+                sent.extra_args.unwrap_or_default()["sampling_options"].take(),
+            )
+        };
+        let pre = model(&tokenizer, "gemma4", true);
+        assert_eq!(pre.unified_family(), Some("gemma4"));
+        let expected = Some([3, 4, 5, 6]);
+        for body in [
+            json!({"stream":true}),
+            json!({"stream":false}),
+            json!({"stop_token_ids":[1], "stop":"END"}),
+            json!({"stop":["終了", "a<|tool_b"]}),
+        ] {
+            let (hint, sampling_options) = sampling(&pre, body).await;
+            assert_eq!(hint, expected);
+            assert!(sampling_options.is_null());
+        }
+        let (hint, extra) = sampling(&pre, json!({"logprob_token_ids":[1]})).await;
+        assert_eq!(hint, expected);
+        assert_eq!(extra, json!({"logprob_token_ids":[1]}));
+
+        let tools = json!([{"type":"function","function":{"name":"weather","parameters":{"type":"object"}}}]);
+        for body in [
+            json!({"tools":tools}),
+            json!({"stop_token_ids":[3]}),
+            json!({"stop":[5]}),
+            json!({"stop_token_ids":[1], "stop":[6]}),
+            json!({"stop":"tool_call"}),
+            json!({"stop":"end<|tool_response>"}),
+            json!({"stop":"<|tool_call>"}),
+            json!({"stop":["<tool_response|>", "end"]}),
+            // A stop may end inside a marker or continue into the next token.
+            json!({"stream":true, "stop":"\n<|tool_"}),
+            json!({"stream":false, "stop":"call|>end"}),
+            json!({"stop":["END", "終了<|tool_res"]}),
+            json!({"stop":"response|>終了"}),
+            json!({"allowed_token_ids":[3]}),
+            json!({"bad_words_token_ids":[[1,2]]}),
+            json!({"bad_words_token_ids":[]}),
+            json!({"skip_special_tokens":false}),
+            json!({"logit_bias":{"3":10.0}}),
+            json!({"nvext":{"token_data":[1]}}),
+            json!({"response_format":{"type":"json_object"}}),
+            json!({"guided_choice":["yes","no"]}),
+        ] {
+            let (hint, sent) = sampling(&pre, body.clone()).await;
+            assert_eq!(hint, None, "{body}");
+            assert_eq!(
+                sent["bad_words_token_ids"], body["bad_words_token_ids"],
+                "{body}"
+            );
+            assert_eq!(sent["allowed_token_ids"], body["allowed_token_ids"]);
+        }
+        for other in [
+            model(&tokenizer, "gemma4", false),
+            model(&tokenizer, "glm47", true),
+        ] {
+            assert!(sampling(&other, json!({})).await.0.is_none());
+        }
+
+        tokenizer["added_tokens"][3]["special"] = json!(false);
+        let ordinary = model(&tokenizer, "gemma4", true);
+        assert!(sampling(&ordinary, json!({})).await.0.is_none());
+
+        tokenizer["added_tokens"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(3);
+        let missing = model(&tokenizer, "gemma4", true);
+        assert!(sampling(&missing, json!({})).await.0.is_none());
     }
 
     /// Records dispatched requests, then fails before any output.

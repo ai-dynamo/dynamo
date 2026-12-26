@@ -1167,6 +1167,64 @@ async fn thinking_budget_requires_engine_reasoning_parser() {
     }
 }
 
+#[tokio::test]
+async fn tool_exclusions_require_remote_sampler_capacity() {
+    use DisaggregationMode::{Aggregated, Decode, Prefill};
+    // Proto 0.6 establishes field support, but even current servers can have
+    // a three-word or three-token limit that discovery does not report.
+    for (mode, version) in [
+        (Aggregated, ""),
+        (Aggregated, "0.5.0"),
+        (Aggregated, "0.6.0"),
+        (Aggregated, pb::VERSION),
+        (Decode, pb::VERSION),
+        (Prefill, pb::VERSION),
+    ] {
+        let mut server = server_info();
+        server.proto_version = version.into();
+        let fake = FakeServer::start(FakeVllm::default()).await;
+        *fake.service.server_info_override.lock().await = Some(server.clone());
+        let engine = engine_with_server_info(&fake.endpoint, mode, 1, model_info(), server);
+        engine.start(0).await.unwrap();
+        let mut request = minimal_request();
+        if mode == Decode {
+            request.prefill_result = decode_request().prefill_result;
+        }
+        request.tool_token_exclusions = Some([3, 4, 5, 6]);
+        collect_result(&engine, request).await.unwrap();
+        let requests = fake.service.requests.lock().await;
+        let decoding = requests[0].decoding.as_ref().unwrap();
+        assert!(
+            decoding.bad_words_token_ids.is_empty(),
+            "{mode:?} {version}"
+        );
+        drop(requests);
+
+        // Caller-supplied restrictions still use the ordinary protocol checks.
+        if mode == Aggregated && version == pb::VERSION {
+            for (options, expected) in [
+                (
+                    json!({"bad_words_token_ids": [[7]]}),
+                    vec![pb::TokenIds { ids: vec![7] }],
+                ),
+                (json!({"allowed_token_ids": [3]}), vec![]),
+            ] {
+                let mut explicit = minimal_request();
+                explicit.tool_token_exclusions = Some([3, 4, 5, 6]);
+                explicit.extra_args = Some(json!({"sampling_options": options}));
+                collect_result(&engine, explicit).await.unwrap();
+                let requests = fake.service.requests.lock().await;
+                let decoding = requests.last().unwrap().decoding.as_ref().unwrap();
+                assert_eq!(decoding.bad_words_token_ids, expected);
+                if expected.is_empty() {
+                    assert_eq!(decoding.allowed_token_ids, [3]);
+                }
+            }
+        }
+        engine.cleanup().await.unwrap();
+    }
+}
+
 // Regression: servers before vllm-proto 0.6.0 drop the 0.5 generation controls
 // and read explicit sampling zeros as "use the model default". Requests that
 // rely on them must fail instead of silently generating without them.
