@@ -5,7 +5,7 @@ use dynamo_router_protocol::session::SessionContext;
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 use dynamo_session_affinity::WorkerAffinityTarget;
 
-use super::inputs::{CacheSnapshot, ResidentBlockSource};
+use super::inputs::{CacheSnapshot, ResidentBlockSource, WorkerLoadInput};
 use super::shared_cache::SharedCacheHits;
 
 /// What is true about a request at every stage, read by a request classifier, a dispatch
@@ -136,6 +136,7 @@ pub struct WorkerSelectionRequest<'a> {
     pub(crate) decode_progress: Option<&'a dyn super::host::DecodeProgressSource>,
     pub(crate) info: RequestInfo<'a>,
     pub(crate) request_blocks: u64,
+    pub(crate) untracked_request_blocks: u64,
     pub(crate) block_size: u32,
     pub(crate) track_prefill_tokens: bool,
     pub(crate) router_temperature_override: Option<f64>,
@@ -169,6 +170,26 @@ impl<'a> WorkerSelectionRequest<'a> {
     #[inline]
     pub fn request_blocks(&self) -> u64 {
         self.request_blocks
+    }
+
+    /// Return the projected post-admission active decode footprint for `load`, in KV blocks.
+    ///
+    /// Combines `load`'s slot-tracker decode projection (`active_decode_blocks` plus this
+    /// request's tracked prompt blocks not already active on the rank) with any blocks of
+    /// [`request_blocks`](Self::request_blocks) the slot tracker did not hash — such as a
+    /// trailing partial prompt block, blocks excluded by a lookahead window, or all blocks of
+    /// an untracked request. Matches the scheduler's post-admission `potential_decode_blocks`
+    /// accounting in integer arithmetic: unweighted, saturating, and not clamped to
+    /// `total_kv_blocks()`.
+    ///
+    /// Snapshot freshness matches [`WorkerLoadInput`]. For an unobserved rank
+    /// (`!load.is_available()`), the host populates `load` with the request's tracked blocks,
+    /// so this returns [`request_blocks`](Self::request_blocks) (or the tracked count if
+    /// larger). When [`block_size`](Self::block_size) is `0`, `request_blocks` is `0`, so this
+    /// returns `load`'s decode projection (`0` for an unobserved rank).
+    #[inline]
+    pub fn potential_decode_blocks(&self, load: &WorkerLoadInput) -> u64 {
+        (load.decode_cost_blocks as u64).saturating_add(self.untracked_request_blocks)
     }
 
     /// Return the number of tokens in one KV block.
@@ -213,13 +234,15 @@ impl<'a> WorkerSelectionRequest<'a> {
 impl<'a> crate::host::WorkerSelectionRequestHostExt<'a> for WorkerSelectionRequest<'a> {
     #[inline]
     fn new(info: RequestInfo<'a>, block_size: u32) -> Self {
+        let request_blocks = match block_size {
+            0 => 0,
+            block_size => info.isl_tokens().div_ceil(block_size as usize) as u64,
+        };
         Self {
             decode_progress: None,
             info,
-            request_blocks: match block_size {
-                0 => 0,
-                block_size => info.isl_tokens().div_ceil(block_size as usize) as u64,
-            },
+            request_blocks,
+            untracked_request_blocks: request_blocks,
             block_size,
             track_prefill_tokens: false,
             router_temperature_override: None,
@@ -229,6 +252,14 @@ impl<'a> crate::host::WorkerSelectionRequestHostExt<'a> for WorkerSelectionReque
             resident_blocks: None,
             preview: false,
         }
+    }
+
+    #[inline]
+    fn with_tracked_request_blocks(mut self, tracked_request_blocks: usize) -> Self {
+        self.untracked_request_blocks = self
+            .request_blocks
+            .saturating_sub(tracked_request_blocks as u64);
+        self
     }
 
     #[inline]
@@ -283,5 +314,104 @@ impl<'a> crate::host::WorkerSelectionRequestHostExt<'a> for WorkerSelectionReque
     ) -> Self {
         self.decode_progress = progress;
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dynamo_slot_tracker::WorkerLoadProjection;
+
+    use crate::host::{
+        CallerHints, WorkerSelectionRequestHostExt, request_info, worker_load_input,
+    };
+    use crate::request::WorkerSelectionRequest;
+
+    #[test]
+    fn potential_decode_blocks_adds_untracked_blocks_exactly() {
+        let info = request_info(None, 32, None, None, &CallerHints::NONE);
+        let load = worker_load_input(
+            WorkerLoadProjection {
+                active_decode_blocks: 100,
+                additional_active_blocks: 1,
+                ..Default::default()
+            },
+            true,
+        );
+        // Untracked by default (2 blocks), lookahead (1 tracked -> 1 untracked), fully tracked (0).
+        assert_eq!(
+            WorkerSelectionRequest::new(info, 16).potential_decode_blocks(&load),
+            103
+        );
+        assert_eq!(
+            WorkerSelectionRequest::new(info, 16)
+                .with_tracked_request_blocks(1)
+                .potential_decode_blocks(&load),
+            102
+        );
+        assert_eq!(
+            WorkerSelectionRequest::new(info, 16)
+                .with_tracked_request_blocks(2)
+                .potential_decode_blocks(&load),
+            101
+        );
+        // Block size 0 (hosted path) yields 0 request blocks and no panic.
+        assert_eq!(
+            WorkerSelectionRequest::new(info, 0)
+                .with_tracked_request_blocks(1)
+                .potential_decode_blocks(&load),
+            101
+        );
+        // Exact precision above 2^53 and saturating addition near u64::MAX.
+        let high = worker_load_input(
+            WorkerLoadProjection {
+                active_decode_blocks: (1usize << 53) + 1,
+                ..Default::default()
+            },
+            true,
+        );
+        assert_eq!(
+            WorkerSelectionRequest::new(info, 16)
+                .with_tracked_request_blocks(2)
+                .potential_decode_blocks(&high),
+            (1u64 << 53) + 1
+        );
+        let saturated_stage_one = worker_load_input(
+            WorkerLoadProjection {
+                active_decode_blocks: usize::MAX,
+                additional_active_blocks: 1,
+                ..Default::default()
+            },
+            true,
+        );
+        assert_eq!(
+            WorkerSelectionRequest::new(info, 16)
+                .with_tracked_request_blocks(2)
+                .potential_decode_blocks(&saturated_stage_one),
+            u64::MAX
+        );
+        let saturated_stage_two = worker_load_input(
+            WorkerLoadProjection {
+                active_decode_blocks: usize::MAX,
+                additional_active_blocks: 0,
+                ..Default::default()
+            },
+            true,
+        );
+        assert_eq!(
+            WorkerSelectionRequest::new(info, 16).potential_decode_blocks(&saturated_stage_two),
+            u64::MAX
+        );
+        let saturated_both = worker_load_input(
+            WorkerLoadProjection {
+                active_decode_blocks: usize::MAX,
+                additional_active_blocks: 5,
+                ..Default::default()
+            },
+            true,
+        );
+        assert_eq!(
+            WorkerSelectionRequest::new(info, 16).potential_decode_blocks(&saturated_both),
+            u64::MAX
+        );
     }
 }

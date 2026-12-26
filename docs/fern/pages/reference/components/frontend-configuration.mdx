@@ -656,6 +656,7 @@ Steps 1 and 2 exist only for prefill and decode. An override value is a policy t
 | `duru` | Duru supports one policy class per profile, including model overrides. Set any per-worker queue limits to positive values because zero bypasses the dispatch gate. Duru fairness scheduling on top of ThunderAgent's capacity ledger and worker selector: tracks each agent root's normalized slowdown (`U = E / W`), admits the waiting request with the highest `U` first, and backfills spare capacity. A request whose `U` reaches `alpha` (default `1.0`; `null` turns this off) may bypass the capacity check. Other parameters: `calibration_path`, `prefill_budget` (default `512`), `capacity_override`, `root_header`, `backend_priority_scale` with `backend_priority_min`/`backend_priority_max` (project `U` onto backend priority; off by default), and ThunderAgent's own parameters under `thunderagent`. Enable both the `request_classifier` and `worker_selection` roles. |
 | `dynamo-two-tier-cost-fn` | Picks the least-loaded worker when active requests are badly imbalanced; otherwise the least-loaded worker with the most weighted prefix overlap, on the device and in host-pinned (CPU offload) memory, if that overlap passes `cache_threshold`; otherwise the least-loaded worker. Host-pinned blocks count at the router-wide `--router-host-cache-hit-weight` (default `0.75`; set `0.0` for device-only ranking); the policy rejects `host_cache_hit_weight` in its own `parameters`. Ported from the experimental SGLang router's `cache_aware_zmq` policy; the defaults reproduce its thresholds. |
 | `dynamo-sticky-min-load` | Binds a session's first request to the least-loaded worker and keeps later requests with the same `X-Dynamo-Session-ID` there, ignoring cache and load, until the worker leaves the candidate set or the session has been idle for longer than `max_idle_secs`. After such a timeout, the session's next request selects a worker as a new session would. "Least loaded" means the fewest active requests, or with `balance_by: bound_sessions` the fewest live sessions bound to the worker. Requests without a session ID go to the worker with the fewest active requests. Inspired by SMG's `manual` policy with `assignment_mode: min_load`. |
+| `dynamo-kv-capacity-aware` | **Experimental.** For decode pools. Skips the ranks this request would overfill (blocks already booked plus this request's, against the rank's advertised `total_kv_blocks`), then prefers the fewest active requests, then the lowest decode cost. When no rank has room it takes the rank with the smallest footprint, so it never queues or rejects a request. |
 
 #### Duru prefix history
 
@@ -703,6 +704,36 @@ Both two-tier load gates must hold before load wins over cache. The sticky polic
 Under `bound_sessions`, a binding leaves the counts as soon as it has been idle for `max_idle_secs`, so a worker whose sessions timed out takes new sessions at once. The idle time runs from the session's last routed request, not from the end of its response, so a request that runs longer than `max_idle_secs` outlives its binding. The counts cover only the sessions that this router bound; they are not shared between router replicas and are separate from the `--router-session-affinity-ttl-secs` table.
 
 A selection that only previews a worker, such as the prefill-load probe of conditional disaggregation, creates, moves, and refreshes no binding. A query-only selection does bind the session to the worker it returns: a request annotated `query_instance_id`, or a `POST /select` to the standalone selection service without `"advisory": true`. A later `POST /reservations` books that worker without running the policy again, so the query is the only selection the policy sees for that request. If the client never sends the request, the binding still counts toward the worker under `bound_sessions` until it has been idle for `max_idle_secs`.
+
+#### KV-capacity-aware parameters
+
+**Experimental.** Available since v1.9. `dynamo-kv-capacity-aware` places a decode request only on a rank it fits on. For each rank it reads `D`, the KV blocks booked on the rank plus this request's (`decode_cost_blocks`); `N`, the rank's active requests; and the rank's capacity, the `total_kv_blocks` it advertises:
+
+```yaml
+worker_selection:
+  decode:
+    type: dynamo-kv-capacity-aware
+    parameters:
+      capacity_fraction: 1.0
+      count_priority: true
+      decode_active_request_weight: 0
+      capacity_blocks: 20000
+```
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `capacity_fraction` | `1.0` | Share of a rank's capacity that the post-admission block footprint (`D` plus any prompt blocks the slot tracker did not hash, such as a trailing partial block, blocks excluded by a lookahead window, or an untracked request) may fill. A rank fits when `footprint <= capacity_fraction × capacity`, rounded to six decimal places and compared exactly. `null` turns the filter off. Must be at least `0.000001`. |
+| `count_priority` | `true` | Among the ranks that fit, prefer fewer active requests before the block cost. |
+| `decode_active_request_weight` | `0` | `W` in the cost `D + W·N`. Must be at least `0`. `--router-decode-active-request-weight` does not set it. |
+| `capacity_blocks` | unset | Capacity for ranks that do not advertise `total_kv_blocks`, or advertise `0`. Must be greater than `0`. |
+
+Among the ranks the request fits on, the policy picks the fewest active requests, then the lowest `(D + W·N) × multiplier`, where the multiplier comes from the request's preferred taints as in the default policy. When no rank fits, it picks the smallest post-admission footprint and ignores preferred taints, so every request lands on a rank. A rank with no known capacity is never filtered; the router logs a warning the first time it needs that rank's capacity (up to 16,384 ranks per pool, followed by one pool-level warning suppressing further missing-capacity warnings). Session-affinity targets bind as they do with the default policy. With `capacity_fraction: null` and `count_priority: false`, the policy picks from the same tied ranks as the default plain-decode cost.
+
+Use it to keep decode ranks within their KV capacity when one `W` cannot balance both request counts and KV blocks, typically with data-parallel attention. [Policy classes](#policy-classes) with `decode_busy_threshold_frac` hold a request while every worker is busy; this policy instead chooses among the ranks eligible now, and counts the incoming request's own blocks.
+
+- It is meant for decode pools. Selected for a prefill or aggregated pool, it logs a warning at startup: it ignores cache overlap and prefill load, and on a prefill pool every rank's `D` is 0 (though untracked prompt blocks still count toward capacity).
+- `D` counts prompt blocks only unless the router runs with `--router-track-output-blocks`, and it needs active-block tracking (`--router-track-active-blocks`, on by default).
+- Some backends advertise an aggregate or representative-rank `total_kv_blocks` instead of each rank's own value, so treat the capacity as an estimate when you set `capacity_fraction`.
 
 ### Shared router settings
 
