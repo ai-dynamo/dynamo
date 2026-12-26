@@ -7,7 +7,6 @@ import json
 import logging
 import random
 import re
-import threading
 from abc import ABC, abstractmethod
 from typing import Any, AsyncIterator, Dict, Generic, Optional, Tuple, TypeVar
 
@@ -17,6 +16,7 @@ from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
 
 from dynamo._core import Context
 from dynamo.common.constants import DisaggregationMode
+from dynamo.common.lora.locks import NamedLockRegistry
 from dynamo.common.lora.manager import get_lora_manager
 from dynamo.common.model_taints import MODEL_TAINT_ROUTE, register_model_taint_route
 from dynamo.common.utils.endpoint_types import parse_endpoint_types
@@ -130,18 +130,11 @@ class LoraMixin:
         self.lora_id_for_name: dict[str, int] = {}
         self.lora_name_to_path: dict[str, str] = {}
         # Per-LoRA locks to prevent concurrent load/unload for the same adapter.
-        # Matches the vLLM pattern (handlers.py) for cross-backend consistency.
-        self._lora_load_locks: dict[str, asyncio.Lock] = {}
-        self._lora_load_locks_guard = threading.Lock()
+        self._lora_load_locks = NamedLockRegistry()
 
     def _get_lora_lock(self, lora_name: str) -> asyncio.Lock:
-        """Get/create the per-LoRA lock without eagerly allocating a new lock each call."""
-        with self._lora_load_locks_guard:
-            lock = self._lora_load_locks.get(lora_name)
-            if lock is None:
-                lock = asyncio.Lock()
-                self._lora_load_locks[lora_name] = lock
-            return lock
+        """Get or create the per-LoRA lock."""
+        return self._lora_load_locks.get(lora_name)
 
     def _resolve_lora(self, request: Dict[str, Any]) -> Optional[str]:
         """Return the LoRA name to pass as ``lora_path`` to SGLang, or *None*.
@@ -213,195 +206,174 @@ class LoraMixin:
             # Serialize load/unload operations per lora_name.
             lock = self._get_lora_lock(lora_name)
             async with lock:
-                try:
-                    # Idempotency check after acquiring lock — another concurrent
-                    # request may have loaded this LoRA while we waited.
-                    if lora_name in self.lora_id_for_name:
-                        lora_id = self.lora_id_for_name[lora_name]
-                        logger.info(
-                            f"LoRA adapter already loaded (concurrent request completed): "
-                            f"{lora_name} with ID {lora_id}"
-                        )
-                        yield {
-                            "status": "success",
-                            "message": f"LoRA adapter '{lora_name}' already loaded",
-                            "lora_name": lora_name,
-                            "lora_id": lora_id,
-                        }
-                        return
-
+                # Idempotency check after acquiring lock — another concurrent
+                # request may have loaded this LoRA while we waited.
+                if lora_name in self.lora_id_for_name:
+                    lora_id = self.lora_id_for_name[lora_name]
                     logger.info(
-                        f"Downloading LoRA adapter: {lora_name} from {lora_uri}"
+                        f"LoRA adapter already loaded (concurrent request completed): "
+                        f"{lora_name} with ID {lora_id}"
                     )
-                    download_result = await lora_manager.download_lora(lora_uri)
-
-                    if download_result["status"] != "success":
-                        yield {
-                            "status": "error",
-                            "message": f"Failed to download LoRA: {download_result.get('message', 'Unknown error')}",
-                        }
-                        return
-
-                    lora_path = download_result["local_path"]
-
-                    # Generate deterministic ID from lora_name
-                    lora_id = lora_name_to_id(lora_name)
-
-                    # Add the LoRA to the SGLang engine via tokenizer_manager
-                    if (
-                        hasattr(self.engine, "tokenizer_manager")
-                        and self.engine.tokenizer_manager
-                    ):
-                        from sglang.srt.managers.io_struct import (
-                            LoadLoRAAdapterReqInput,
-                        )
-
-                        load_req = LoadLoRAAdapterReqInput(
-                            lora_name=lora_name,
-                            lora_path=lora_path,
-                        )
-                        load_result = (
-                            await self.engine.tokenizer_manager.load_lora_adapter(
-                                load_req
-                            )
-                        )
-                        if not load_result.success:
-                            yield {
-                                "status": "error",
-                                "message": f"SGLang failed to load LoRA adapter '{lora_name}': {load_result.error_message}",
-                            }
-                            return
-                    else:
-                        yield {
-                            "status": "error",
-                            "message": "SGLang engine does not support LoRA loading (tokenizer_manager not available)",
-                        }
-                        return
-
-                    # Track the LoRA
-                    self.lora_id_for_name[lora_name] = lora_id
-                    self.lora_name_to_path[lora_name] = lora_path
-                    logger.info(
-                        f"Successfully loaded LoRA adapter: {lora_name} with ID {lora_id}"
-                    )
-
-                    # Publish LoRA as a ModelDeploymentCard
-                    if self.generate_endpoint is not None and self.config is not None:
-                        try:
-                            user_data = {
-                                "lora_adapter": True,
-                                "lora_id": lora_id,
-                            }
-
-                            # Match the base-model registration topology so the
-                            # prefill router activates for the LoRA model name
-                            # the same way it does for the base model. The prefill
-                            # role is carried by `worker_type=Prefill`; we register
-                            # the legacy `ModelType.Prefill` marker bit (not a
-                            # surface) so an old frontend still detects it during
-                            # the cross-version rollout. Non-prefill workers honor
-                            # --endpoint-types so the LoRA is exposed on the same
-                            # endpoints as the base model.
-                            if self.config.serving_mode == DisaggregationMode.PREFILL:
-                                lora_model_type = ModelType.Prefill
-                                lora_worker_type = WorkerType.Prefill
-                                lora_needs: list[list[WorkerType]] = [
-                                    [WorkerType.Decode]
-                                ]
-                            else:
-                                lora_model_type = parse_endpoint_types(
-                                    self.config.dynamo_args.endpoint_types
-                                )
-                                if (
-                                    self.config.serving_mode
-                                    == DisaggregationMode.DECODE
-                                ):
-                                    lora_worker_type = WorkerType.Decode
-                                    lora_needs = [[WorkerType.Prefill]]
-                                else:
-                                    lora_worker_type = WorkerType.Aggregated
-                                    lora_needs = []
-
-                            # Reuse the base-model metadata builder so LoRA
-                            # cards advertise the same token-overflow policy,
-                            # parser configuration, and routing capabilities.
-                            # Lazy import: static test collection lacks parts of SGLang.
-                            from dynamo.sglang.register import get_runtime_config
-
-                            runtime_config = await get_runtime_config(
-                                self.engine,
-                                self.config.server_args,
-                                self.config.dynamo_args,
-                            )
-                            await register_llm(
-                                model_input=ModelInput.Tokens,
-                                model_type=lora_model_type,
-                                endpoint=self.generate_endpoint,
-                                model_path=self.config.server_args.model_path,
-                                kv_cache_block_size=kv_event_block_size(
-                                    self.config.server_args
-                                ),
-                                user_data=user_data,
-                                lora_name=lora_name,
-                                base_model_path=self.config.server_args.model_path,
-                                worker_type=lora_worker_type,
-                                needs=lora_needs,
-                                # LoRA cards need base-model metadata, not weights.
-                                ignore_weights=True,
-                                runtime_config=runtime_config,
-                                # Publish the worker's per-worker LoRA slot budget so the frontend
-                                # allocator sizes placement against real capacity instead of the
-                                # hard-coded default.
-                                max_gpu_lora_count=getattr(
-                                    self.config.server_args, "max_loras_per_batch", None
-                                ),
-                            )
-                            logger.info(
-                                f"Successfully published LoRA '{lora_name}' ModelDeploymentCard"
-                            )
-                        except Exception as e:
-                            logger.exception(
-                                f"Failed to publish LoRA {lora_name} ModelDeploymentCard"
-                            )
-                            # Rollback: remove the LoRA from the engine
-                            try:
-                                from sglang.srt.managers.io_struct import (
-                                    UnloadLoRAAdapterReqInput,
-                                )
-
-                                rollback_req = UnloadLoRAAdapterReqInput(
-                                    lora_name=lora_name
-                                )
-                                await self.engine.tokenizer_manager.unload_lora_adapter(
-                                    rollback_req
-                                )
-                                self.lora_id_for_name.pop(lora_name, None)
-                                self.lora_name_to_path.pop(lora_name, None)
-                            except Exception:
-                                logger.exception(f"Failed to rollback LoRA {lora_name}")
-
-                            yield {
-                                "status": "error",
-                                "message": f"Failed to register LoRA '{lora_name}' in discovery registry: {str(e)}",
-                                "lora_name": lora_name,
-                            }
-                            return
-
                     yield {
                         "status": "success",
-                        "message": f"LoRA adapter '{lora_name}' loaded successfully",
+                        "message": f"LoRA adapter '{lora_name}' already loaded",
                         "lora_name": lora_name,
                         "lora_id": lora_id,
                     }
-                finally:
-                    # Avoid lock-map growth on failed loads: if this attempt did
-                    # not leave the LoRA loaded, remove the lock entry.
-                    with self._lora_load_locks_guard:
-                        if (
-                            lora_name not in self.lora_id_for_name
-                            and self._lora_load_locks.get(lora_name) is lock
-                        ):
-                            self._lora_load_locks.pop(lora_name, None)
+                    return
+
+                logger.info(f"Downloading LoRA adapter: {lora_name} from {lora_uri}")
+                download_result = await lora_manager.download_lora(lora_uri)
+
+                if download_result["status"] != "success":
+                    yield {
+                        "status": "error",
+                        "message": f"Failed to download LoRA: {download_result.get('message', 'Unknown error')}",
+                    }
+                    return
+
+                lora_path = download_result["local_path"]
+
+                # Generate deterministic ID from lora_name
+                lora_id = lora_name_to_id(lora_name)
+
+                # Add the LoRA to the SGLang engine via tokenizer_manager
+                if (
+                    hasattr(self.engine, "tokenizer_manager")
+                    and self.engine.tokenizer_manager
+                ):
+                    from sglang.srt.managers.io_struct import LoadLoRAAdapterReqInput
+
+                    load_req = LoadLoRAAdapterReqInput(
+                        lora_name=lora_name,
+                        lora_path=lora_path,
+                    )
+                    load_result = await self.engine.tokenizer_manager.load_lora_adapter(
+                        load_req
+                    )
+                    if not load_result.success:
+                        yield {
+                            "status": "error",
+                            "message": f"SGLang failed to load LoRA adapter '{lora_name}': {load_result.error_message}",
+                        }
+                        return
+                else:
+                    yield {
+                        "status": "error",
+                        "message": "SGLang engine does not support LoRA loading (tokenizer_manager not available)",
+                    }
+                    return
+
+                # Track the LoRA
+                self.lora_id_for_name[lora_name] = lora_id
+                self.lora_name_to_path[lora_name] = lora_path
+                logger.info(
+                    f"Successfully loaded LoRA adapter: {lora_name} with ID {lora_id}"
+                )
+
+                # Publish LoRA as a ModelDeploymentCard
+                if self.generate_endpoint is not None and self.config is not None:
+                    try:
+                        user_data = {
+                            "lora_adapter": True,
+                            "lora_id": lora_id,
+                        }
+
+                        # Match the base-model registration topology so the
+                        # prefill router activates for the LoRA model name
+                        # the same way it does for the base model. The prefill
+                        # role is carried by `worker_type=Prefill`; we register
+                        # the legacy `ModelType.Prefill` marker bit (not a
+                        # surface) so an old frontend still detects it during
+                        # the cross-version rollout. Non-prefill workers honor
+                        # --endpoint-types so the LoRA is exposed on the same
+                        # endpoints as the base model.
+                        if self.config.serving_mode == DisaggregationMode.PREFILL:
+                            lora_model_type = ModelType.Prefill
+                            lora_worker_type = WorkerType.Prefill
+                            lora_needs: list[list[WorkerType]] = [[WorkerType.Decode]]
+                        else:
+                            lora_model_type = parse_endpoint_types(
+                                self.config.dynamo_args.endpoint_types
+                            )
+                            if self.config.serving_mode == DisaggregationMode.DECODE:
+                                lora_worker_type = WorkerType.Decode
+                                lora_needs = [[WorkerType.Prefill]]
+                            else:
+                                lora_worker_type = WorkerType.Aggregated
+                                lora_needs = []
+
+                        # Reuse the base-model metadata builder so LoRA
+                        # cards advertise the same token-overflow policy,
+                        # parser configuration, and routing capabilities.
+                        # Lazy import: static test collection lacks parts of SGLang.
+                        from dynamo.sglang.register import get_runtime_config
+
+                        runtime_config = await get_runtime_config(
+                            self.engine,
+                            self.config.server_args,
+                            self.config.dynamo_args,
+                        )
+                        await register_llm(
+                            model_input=ModelInput.Tokens,
+                            model_type=lora_model_type,
+                            endpoint=self.generate_endpoint,
+                            model_path=self.config.server_args.model_path,
+                            kv_cache_block_size=kv_event_block_size(
+                                self.config.server_args
+                            ),
+                            user_data=user_data,
+                            lora_name=lora_name,
+                            base_model_path=self.config.server_args.model_path,
+                            worker_type=lora_worker_type,
+                            needs=lora_needs,
+                            # LoRA cards need base-model metadata, not weights.
+                            ignore_weights=True,
+                            runtime_config=runtime_config,
+                            # Publish the worker's per-worker LoRA slot budget so the frontend
+                            # allocator sizes placement against real capacity instead of the
+                            # hard-coded default.
+                            max_gpu_lora_count=getattr(
+                                self.config.server_args, "max_loras_per_batch", None
+                            ),
+                        )
+                        logger.info(
+                            f"Successfully published LoRA '{lora_name}' ModelDeploymentCard"
+                        )
+                    except Exception as e:
+                        logger.exception(
+                            f"Failed to publish LoRA {lora_name} ModelDeploymentCard"
+                        )
+                        # Rollback: remove the LoRA from the engine
+                        try:
+                            from sglang.srt.managers.io_struct import (
+                                UnloadLoRAAdapterReqInput,
+                            )
+
+                            rollback_req = UnloadLoRAAdapterReqInput(
+                                lora_name=lora_name
+                            )
+                            await self.engine.tokenizer_manager.unload_lora_adapter(
+                                rollback_req
+                            )
+                            self.lora_id_for_name.pop(lora_name, None)
+                            self.lora_name_to_path.pop(lora_name, None)
+                        except Exception:
+                            logger.exception(f"Failed to rollback LoRA {lora_name}")
+
+                        yield {
+                            "status": "error",
+                            "message": f"Failed to register LoRA '{lora_name}' in discovery registry: {str(e)}",
+                            "lora_name": lora_name,
+                        }
+                        return
+
+                yield {
+                    "status": "success",
+                    "message": f"LoRA adapter '{lora_name}' loaded successfully",
+                    "lora_name": lora_name,
+                    "lora_id": lora_id,
+                }
         except Exception as e:
             logger.exception("Failed to load LoRA adapter")
             yield {"status": "error", "message": str(e)}
@@ -433,108 +405,97 @@ class LoraMixin:
             # Serialize load/unload operations per lora_name.
             lock = self._get_lora_lock(lora_name)
             async with lock:
-                try:
-                    # Check after acquiring lock — a concurrent unload may have
-                    # already removed this LoRA while we waited.
-                    if lora_name not in self.lora_id_for_name:
-                        yield {
-                            "status": "error",
-                            "message": f"LoRA adapter '{lora_name}' not found. Available LoRAs: {list(self.lora_id_for_name.keys())}",
-                        }
-                        return
-
-                    lora_id = self.lora_id_for_name[lora_name]
-                    lora_path = self.lora_name_to_path.get(lora_name)
-
-                    # Unload from SGLang engine
-                    if (
-                        hasattr(self.engine, "tokenizer_manager")
-                        and self.engine.tokenizer_manager
-                    ):
-                        from sglang.srt.managers.io_struct import (
-                            UnloadLoRAAdapterReqInput,
-                        )
-
-                        unload_req = UnloadLoRAAdapterReqInput(lora_name=lora_name)
-                        unload_result = (
-                            await self.engine.tokenizer_manager.unload_lora_adapter(
-                                unload_req
-                            )
-                        )
-                        if not unload_result.success:
-                            yield {
-                                "status": "error",
-                                "message": f"SGLang failed to unload LoRA adapter '{lora_name}': {unload_result.error_message}",
-                            }
-                            return
-                    else:
-                        yield {
-                            "status": "error",
-                            "message": "SGLang engine does not support LoRA unloading (tokenizer_manager not available)",
-                        }
-                        return
-
-                    # Remove from tracking
-                    del self.lora_id_for_name[lora_name]
-                    self.lora_name_to_path.pop(lora_name, None)
-
-                    # Unregister from discovery
-                    if self.generate_endpoint is not None:
-                        try:
-                            await unregister_llm(
-                                endpoint=self.generate_endpoint,
-                                lora_name=lora_name,
-                            )
-                            logger.info(
-                                f"Successfully unregistered LoRA '{lora_name}' ModelDeploymentCard"
-                            )
-                        except Exception as e:
-                            logger.exception(
-                                f"Failed to unregister LoRA {lora_name} ModelDeploymentCard"
-                            )
-                            # Rollback: re-add the LoRA to engine
-                            try:
-                                from sglang.srt.managers.io_struct import (
-                                    LoadLoRAAdapterReqInput,
-                                )
-
-                                rollback_req = LoadLoRAAdapterReqInput(
-                                    lora_name=lora_name,
-                                    lora_path=lora_path,
-                                )
-                                await self.engine.tokenizer_manager.load_lora_adapter(
-                                    rollback_req
-                                )
-                                self.lora_id_for_name[lora_name] = lora_id
-                                if lora_path:
-                                    self.lora_name_to_path[lora_name] = lora_path
-                            except Exception:
-                                logger.exception(f"Failed to rollback LoRA {lora_name}")
-
-                            yield {
-                                "status": "error",
-                                "message": f"Failed to unregister LoRA '{lora_name}' from discovery registry: {str(e)}",
-                                "lora_name": lora_name,
-                            }
-                            return
-
-                    logger.info(
-                        f"Successfully unloaded LoRA adapter: {lora_name} with ID {lora_id}"
-                    )
+                # Check after acquiring lock — a concurrent unload may have
+                # already removed this LoRA while we waited.
+                if lora_name not in self.lora_id_for_name:
                     yield {
-                        "status": "success",
-                        "message": f"LoRA adapter '{lora_name}' unloaded successfully",
-                        "lora_name": lora_name,
-                        "lora_id": lora_id,
+                        "status": "error",
+                        "message": f"LoRA adapter '{lora_name}' not found. Available LoRAs: {list(self.lora_id_for_name.keys())}",
                     }
-                finally:
-                    # Remove lock entry once the LoRA is not loaded (or never was).
-                    with self._lora_load_locks_guard:
-                        if (
-                            lora_name not in self.lora_id_for_name
-                            and self._lora_load_locks.get(lora_name) is lock
-                        ):
-                            self._lora_load_locks.pop(lora_name, None)
+                    return
+
+                lora_id = self.lora_id_for_name[lora_name]
+                lora_path = self.lora_name_to_path.get(lora_name)
+
+                # Unload from SGLang engine
+                if (
+                    hasattr(self.engine, "tokenizer_manager")
+                    and self.engine.tokenizer_manager
+                ):
+                    from sglang.srt.managers.io_struct import UnloadLoRAAdapterReqInput
+
+                    unload_req = UnloadLoRAAdapterReqInput(lora_name=lora_name)
+                    unload_result = (
+                        await self.engine.tokenizer_manager.unload_lora_adapter(
+                            unload_req
+                        )
+                    )
+                    if not unload_result.success:
+                        yield {
+                            "status": "error",
+                            "message": f"SGLang failed to unload LoRA adapter '{lora_name}': {unload_result.error_message}",
+                        }
+                        return
+                else:
+                    yield {
+                        "status": "error",
+                        "message": "SGLang engine does not support LoRA unloading (tokenizer_manager not available)",
+                    }
+                    return
+
+                # Remove from tracking
+                del self.lora_id_for_name[lora_name]
+                self.lora_name_to_path.pop(lora_name, None)
+
+                # Unregister from discovery
+                if self.generate_endpoint is not None:
+                    try:
+                        await unregister_llm(
+                            endpoint=self.generate_endpoint,
+                            lora_name=lora_name,
+                        )
+                        logger.info(
+                            f"Successfully unregistered LoRA '{lora_name}' ModelDeploymentCard"
+                        )
+                    except Exception as e:
+                        logger.exception(
+                            f"Failed to unregister LoRA {lora_name} ModelDeploymentCard"
+                        )
+                        # Rollback: re-add the LoRA to engine
+                        try:
+                            from sglang.srt.managers.io_struct import (
+                                LoadLoRAAdapterReqInput,
+                            )
+
+                            rollback_req = LoadLoRAAdapterReqInput(
+                                lora_name=lora_name,
+                                lora_path=lora_path,
+                            )
+                            await self.engine.tokenizer_manager.load_lora_adapter(
+                                rollback_req
+                            )
+                            self.lora_id_for_name[lora_name] = lora_id
+                            if lora_path:
+                                self.lora_name_to_path[lora_name] = lora_path
+                        except Exception:
+                            logger.exception(f"Failed to rollback LoRA {lora_name}")
+
+                        yield {
+                            "status": "error",
+                            "message": f"Failed to unregister LoRA '{lora_name}' from discovery registry: {str(e)}",
+                            "lora_name": lora_name,
+                        }
+                        return
+
+                logger.info(
+                    f"Successfully unloaded LoRA adapter: {lora_name} with ID {lora_id}"
+                )
+                yield {
+                    "status": "success",
+                    "message": f"LoRA adapter '{lora_name}' unloaded successfully",
+                    "lora_name": lora_name,
+                    "lora_id": lora_id,
+                }
         except Exception as e:
             logger.exception("Failed to unload LoRA adapter")
             yield {"status": "error", "message": str(e)}

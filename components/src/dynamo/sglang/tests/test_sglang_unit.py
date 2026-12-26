@@ -13,7 +13,7 @@ import sys
 import tomllib
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 import torch
@@ -73,7 +73,8 @@ from dynamo.sglang.publisher import (
     finish_worker_teardown,
     set_forward_pass_metrics_worker_id,
 )
-from dynamo.sglang.request_handlers.handler_base import BaseWorkerHandler
+from dynamo.sglang.request_handlers import handler_base
+from dynamo.sglang.request_handlers.handler_base import BaseWorkerHandler, LoraMixin
 from dynamo.sglang.request_handlers.llm.decode_handler import DecodeWorkerHandler
 from dynamo.sglang.tests.conftest import make_cli_args_fixture
 
@@ -3054,6 +3055,118 @@ async def test_lora_registration_model_type_gate(
     assert captured["kv_cache_block_size"] == 32
     assert captured["runtime_config"] is lora_runtime_config
     assert "token_budget" in captured["runtime_config"].runtime_data
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("first_op", ["failed_load", "unload"])
+async def test_lora_lock_survives_first_op_with_queued_waiter(
+    monkeypatch, tmp_path, first_op
+):
+    """A failed load or an unload must not drop the adapter lock while another
+    operation is queued on it, or a later operation would run concurrently with
+    the queued one."""
+    lora_path = str(tmp_path / "fake_lora")
+    fake_lora_manager = MagicMock()
+    fake_lora_manager.download_lora = AsyncMock(
+        return_value={"status": "success", "local_path": lora_path}
+    )
+    monkeypatch.setattr(handler_base, "get_lora_manager", lambda: fake_lora_manager)
+
+    # Every engine call parks on its own gate so the test decides when it ends.
+    gates: list[asyncio.Event] = []
+    active = 0
+    max_active = 0
+    load_outcomes = [first_op != "failed_load", True]
+
+    async def engine_call(success: bool):
+        nonlocal active, max_active
+        gate = asyncio.Event()
+        gates.append(gate)
+        active += 1
+        max_active = max(max_active, active)
+        await gate.wait()
+        active -= 1
+        return SimpleNamespace(success=success, error_message="boom")
+
+    async def load_adapter(_req):
+        return await engine_call(load_outcomes.pop(0))
+
+    async def unload_adapter(_req):
+        return await engine_call(True)
+
+    fake_engine = MagicMock()
+    fake_engine.tokenizer_manager.load_lora_adapter = load_adapter
+    fake_engine.tokenizer_manager.unload_lora_adapter = unload_adapter
+
+    class _Host(LoraMixin):
+        pass
+
+    handler = _Host()
+    handler.engine = fake_engine
+    handler.generate_endpoint = None
+    handler.config = None
+    handler._init_lora_tracking()
+
+    name = "test_lora"
+    load_request = {"lora_name": name, "source": {"uri": "s3://x/y"}}
+    if first_op == "unload":
+        handler.lora_id_for_name[name] = 1
+        handler.lora_name_to_path[name] = lora_path
+
+    async def drain(gen):
+        return [chunk async for chunk in gen]
+
+    async def join(task, label):
+        try:
+            return await asyncio.wait_for(task, timeout=2)
+        except asyncio.TimeoutError:
+            raise AssertionError(f"operation {label} did not finish") from None
+
+    async def until(predicate):
+        for _ in range(100):
+            if predicate():
+                return
+            await asyncio.sleep(0)
+        raise AssertionError("condition not reached")
+
+    # A holds the lock inside its engine call.
+    if first_op == "unload":
+        op_a = asyncio.create_task(drain(handler.unload_lora({"lora_name": name})))
+    else:
+        op_a = asyncio.create_task(drain(handler.load_lora(load_request)))
+    await until(lambda: len(gates) == 1)
+    lock = handler._get_lora_lock(name)
+    assert lock.locked()
+
+    # B queues on the same lock.
+    op_b = asyncio.create_task(drain(handler.load_lora(load_request)))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert len(gates) == 1
+
+    # A finishes without leaving the adapter loaded; B takes the lock.
+    gates[0].set()
+    a_results = await join(op_a, "A")
+    expected_a = "error" if first_op == "failed_load" else "success"
+    assert a_results[-1]["status"] == expected_a, a_results
+    await until(lambda: len(gates) == 2)
+    assert handler._get_lora_lock(name) is lock
+
+    # C must wait for B to leave the lock, then find the adapter already loaded.
+    op_c = asyncio.create_task(drain(handler.load_lora(load_request)))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert len(gates) == 2
+
+    gates[1].set()
+    b_results = await join(op_b, "B")
+    assert b_results[-1]["status"] == "success", b_results
+    c_results = await join(op_c, "C")
+    assert c_results[-1]["status"] == "success", c_results
+    assert "already loaded" in c_results[-1]["message"]
+    assert len(gates) == 2
+    assert max_active == 1
 
 
 async def _real_shaped_metrics_task() -> asyncio.Task:

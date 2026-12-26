@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import time
 from dataclasses import dataclass, field
 from typing import Optional
@@ -770,7 +771,8 @@ async def test_two_cancelled_admissions_of_new_program_leave_no_trace():
 
     assert "shared" not in router._table.programs
     assert "shared" not in router._table.paused
-    assert "shared" not in router._admission_gates
+    gc.collect()
+    assert len(router._admission_locks) == 0
 
 
 @pytest.mark.fault_tolerance
