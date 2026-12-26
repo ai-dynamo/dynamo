@@ -31,6 +31,10 @@ spec:
           - --tp
           - "1"
           - --trust-remote-code
+          # Qwen3-Embedding supports Matryoshka but does not declare it. Drop this
+          # override for a model that is not trained for Matryoshka.
+          - --json-model-override-args
+          - '{"is_matryoshka": true}'
           command:
           - python3
           - -m

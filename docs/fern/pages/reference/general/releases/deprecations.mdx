@@ -85,6 +85,10 @@ Upgrading? Pick the version you run today to see the dependency migration and th
 
   > **Migrate (Rust):** For engine aliases such as `OpenAIChatCompletionsStreamingEngine` and `OpenAICompletionsUnaryEngine`, depend on `dynamo-discovery` and import from `dynamo_discovery::types`, for example `dynamo_discovery::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine`.
 
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **SGLang embedding workers apply `dimensions` on `/v1/embeddings` and require a Matryoshka model** ([#20768](https://github.com/ai-dynamo/dynamo/pull/20768)). SGLang now cuts the vector before it normalizes, so a model whose pooler normalizes returns a unit vector. A model whose config does not declare Matryoshka support now gets HTTP 400 for any `dimensions` value, including its native size.
+
+  > **Migrate:** If clients send `dimensions`, check that the model declares Matryoshka support. For a model trained for Matryoshka that doesn't declare it in its config, such as Qwen3-Embedding, launch the SGLang embedding worker with `--json-model-override-args '{"is_matryoshka": true}'`. For any other model, stop sending `dimensions`.
+
 <a id="v180"></a>
 
 ## v1.8.0 - Dec 17, 2026

@@ -112,9 +112,48 @@ async def test_text_inputs_use_async_encode(embedding_input, expected_request_id
             "prompt": embedding_input,
             "external_trace_header": {"traceparent": "00-test"},
             "rid": expected_request_id,
+            "dimensions": None,
         }
     ]
     assert handler.engine.tokenizer_manager.requests == []
+
+
+# SGLang's pooler cuts the vector to ``dimensions`` before it normalizes, so
+# ``dimensions`` must reach the engine for the result to keep unit norm.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("embedding_input", ["hello", ["hello", "world"]])
+async def test_text_inputs_send_dimensions_to_the_engine(embedding_input):
+    handler = _handler()
+
+    outputs = [
+        output
+        async for output in handler.generate(
+            {"model": "embedding-model", "input": embedding_input, "dimensions": 2},
+            _Context(),
+        )
+    ]
+
+    assert len(outputs) == 1
+    [call] = handler.engine.async_encode_calls
+    assert call["dimensions"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("embedding_input", [[11, 22, 33], [[11, 22], [33, 44]]])
+async def test_tokenized_inputs_send_dimensions_to_the_engine(embedding_input):
+    handler = _handler()
+
+    outputs = [
+        output
+        async for output in handler.generate(
+            {"model": "embedding-model", "input": embedding_input, "dimensions": 2},
+            _Context(),
+        )
+    ]
+
+    assert len(outputs) == 1
+    [(request, _)] = handler.engine.tokenizer_manager.requests
+    assert request.dimensions == 2
 
 
 @pytest.mark.asyncio
