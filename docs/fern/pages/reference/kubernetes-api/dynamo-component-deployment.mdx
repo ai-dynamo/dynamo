@@ -392,7 +392,7 @@ In Kubernetes discovery mode, Planner associates `DynamoWorkerMetadata` registra
 
 The operator leaves native sidecar `servedModelName` and `runtimeComponentName` status absent. Kubernetes Planner obtains those identities from registration, including positional engine models and custom aggregated component names. Without Kubernetes registrations, Planner retains its existing defaults and model-status fallback; discovery of custom native identity through etcd is not implemented by this change.
 
-This mode supports `worker`, `prefill`, and `decode` components. Multinode sidecars support SGLang, vLLM, and TensorRT-LLM. Checkpoint, GPU memory service, and failover cannot be enabled in sidecar mode. Other component types cannot declare `spec.podTemplate.spec.initContainers[name=runtime]`.
+This mode supports `worker`, `prefill`, and `decode` components. Multinode sidecars support SGLang, vLLM, and TensorRT-LLM. Single-node vLLM workers support automatic checkpointing in sidecar mode. GPU memory service and failover are unsupported in sidecar mode. Other component types cannot declare `spec.podTemplate.spec.initContainers[name=runtime]`.
 
 LPX components may declare it in a role template instead, as described under `roles[].podTemplate`.
 
@@ -409,6 +409,42 @@ podTemplate:
         image: <dynamo-sidecar-image>
         restartPolicy: Always
 ```
+
+For automatic capture, set the DGD's `spec.backendFramework` to `vllm` and use a single-node `worker` with `experimental.checkpoint.enabled: true`. Standalone DCDs and explicit `checkpointRef` values are unsupported for sidecar workers.
+
+Enable the operator's Checkpoint feature. Schedule restored Pods only on nodes running containerd 2.2 or newer with Snapshot's NRI restore proxy enabled. Use the following worker configuration.
+
+```yaml
+experimental:
+  checkpoint:
+    enabled: true
+    startupPolicy: WaitForCheckpoint
+podTemplate:
+  spec:
+    initContainers:
+      - name: runtime
+        image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:1.7.0
+        restartPolicy: Always
+        command: [dynamo-vllm-sidecar]
+        args: [--grpc-endpoint, "127.0.0.1:30001"]
+    containers:
+      - name: main
+        image: vllm/vllm-openai:v0.34.0
+        command: [vllm]
+        args: [serve, Qwen/Qwen3-0.6B, --host, "0.0.0.0", --port, "8100", --grpc-port, "30001"]
+        env:
+          - {name: VLLM_USE_RUST_FRONTEND, value: "1"}
+        ports:
+          - {name: http, containerPort: 8100}
+        readinessProbe:
+          grpc: {port: 30001, service: readiness}
+        resources:
+          limits: {nvidia.com/gpu: "1"}
+```
+
+The `http` port must match the engine's HTTP listener on both capture and restore and be reachable from the Snapshot agent. Use the gRPC port for inference. The operator adds sleep mode and preparation on startup to the capture command, removes the runtime sidecar from the capture Pod, and waits for `GET /checkpoint/status`. On restore, Snapshot calls `POST /checkpoint/restore`, and a fresh runtime connects to the engine. Leave preparation on startup out of the serving command so that an `Immediate` cold start can serve.
+
+Keep the same engine image, command, arguments, and HTTP port in any capture job overrides. The gRPC `readiness` service signals when the engine can serve requests after restore. Snapshot restores each Pod once. If the restored engine fails, replace the Pod to restore again.
 
 Multinode sidecar deployments require complete `leader` and `worker` `roles[].podTemplate` definitions instead of a shared `podTemplate`. Set `backendFramework` explicitly, as the examples do; without it the operator applies no backend defaults and no provider startup ordering. The leader must declare a runtime init container. The worker may omit it when its engine ranks do not publish KV events or serve requests. Each role's template supplies the engine command and topology arguments. The operator does not inject executor or coordination flags in sidecar mode, and it does not apply the TensorRT-LLM SSH key mount, `mpirun` wrapper, or worker probe rewrite.
 
@@ -556,7 +592,7 @@ Groups opt-in preview features for a component. Referenced by `experimental`. Ne
 
   Set `enabled: true` without `checkpointRef` for DGD-managed capture through a `SnapshotJob`. Set `checkpointRef` to restore an existing compatible `PodSnapshot` in the same namespace. Omit the deprecated `mode` and `identity` fields.
 
-  Restore admission accepts a worker container only if it directly runs `python -m <module>`. Enabling checkpointing makes the module responsible for calling `maybe_run_restore_standby_mode()` before importing runtime or backend code; no additional annotation is needed. Shell wrappers and non-Python launchers are rejected. See [Use a Custom Worker Entrypoint](../../kubernetes/model-deployment/model-loading/snapshot.mdx#use-a-custom-worker-entrypoint).
+  For workers using the Dynamo Python entrypoint, restore admission requires that the container directly run `python -m <module>`. Enabling checkpointing makes the module responsible for calling `maybe_run_restore_standby_mode()` before importing runtime or backend code; no additional annotation is needed. The native vLLM sidecar path uses the Snapshot restore proxy described under [Dynamo Sidecar Mode](#dynamo-sidecar-mode). See [Use a Custom Worker Entrypoint](../../kubernetes/model-deployment/model-loading/snapshot.mdx#use-a-custom-worker-entrypoint).
 </ParamField>
 
 <Warning>

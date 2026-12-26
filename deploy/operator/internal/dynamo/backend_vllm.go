@@ -22,6 +22,8 @@ const (
 	dataParallelSizeLocalFlag = "--data-parallel-size-local"
 	distributedExecutorFlag   = "--distributed-executor-backend"
 	enableElasticEPFlag       = "--enable-elastic-ep"
+	enableSleepModeFlag       = "--enable-sleep-mode"
+	checkpointPrepareFlag     = "--checkpoint-prepare-on-startup"
 	dataParallelBackendFlag   = "--data-parallel-backend"
 	// dataParallelBackendShortFlag is vLLM's documented short alias for
 	// --data-parallel-backend (see the v0.26.0 `vllm serve` CLI reference).
@@ -687,6 +689,8 @@ var vllmNormalizedFlags = map[string]bool{
 	dataParallelSizeLocalFlag: true,
 	dataParallelBackendFlag:   true,
 	enableElasticEPFlag:       true,
+	enableSleepModeFlag:       true,
+	checkpointPrepareFlag:     true,
 	distributedExecutorFlag:   true,
 }
 

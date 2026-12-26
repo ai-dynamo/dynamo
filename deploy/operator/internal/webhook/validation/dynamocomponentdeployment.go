@@ -65,7 +65,7 @@ func (v *DynamoComponentDeploymentValidator) validate(
 	}
 
 	allErrs := validation.validateDynamoComponentDeployment(dcd, nil)
-	allErrs = append(allErrs, validation.validateWorkerClassCheckpointRefOwnership(dcd)...)
+	allErrs = append(allErrs, validation.validateWorkerClassCheckpointOwnership(dcd)...)
 	alpha, err := alphaDynamoComponentDeploymentForValidation(dcd)
 	if err != nil {
 		return nil, fmt.Errorf("cannot validate preserved v1alpha1 DynamoComponentDeployment fields: %w", err)
@@ -94,7 +94,7 @@ func (v *DynamoComponentDeploymentValidator) ValidateUpdate(
 	}
 
 	allErrs := validation.validateDynamoComponentDeployment(newDCD, oldDCD)
-	allErrs = append(allErrs, validation.validateWorkerClassCheckpointRefOwnership(newDCD)...)
+	allErrs = append(allErrs, validation.validateWorkerClassCheckpointOwnership(newDCD)...)
 	newAlpha, err := alphaDynamoComponentDeploymentForValidation(newDCD)
 	if err != nil {
 		return nil, fmt.Errorf("cannot validate preserved v1alpha1 DynamoComponentDeployment fields: %w", err)
@@ -113,11 +113,11 @@ func (v *DynamoComponentDeploymentValidator) ValidateUpdate(
 	return validation.warnings, invalidDynamoComponentDeploymentError(newDCD, allErrs)
 }
 
-// validateWorkerClassCheckpointRefOwnership limits worker checkpointRef to
+// validateWorkerClassCheckpointOwnership limits worker checkpointRef and native sidecar checkpointing to
 // DCDs marked as DGD-controller-owned, the supported source for worker
 // compatibility. The owner reference selects behavior; it is not an
 // authorization boundary for Snapshot access.
-func (v *dynamoComponentDeploymentValidation) validateWorkerClassCheckpointRefOwnership(
+func (v *dynamoComponentDeploymentValidation) validateWorkerClassCheckpointOwnership(
 	dcd *nvidiacomv1beta1.DynamoComponentDeployment,
 ) field.ErrorList {
 	switch dcd.Spec.ComponentType {
@@ -127,23 +127,23 @@ func (v *dynamoComponentDeploymentValidation) validateWorkerClassCheckpointRefOw
 	default:
 		return nil
 	}
-	if dcd.Spec.Experimental == nil ||
-		dcd.Spec.Experimental.Checkpoint == nil ||
-		dcd.Spec.Experimental.Checkpoint.CheckpointRef == nil ||
-		strings.TrimSpace(*dcd.Spec.Experimental.Checkpoint.CheckpointRef) == "" {
+	component := &dcd.Spec.DynamoComponentDeploymentSharedSpec
+	if component.Experimental == nil || component.Experimental.Checkpoint == nil || dcd.GetGraphDeploymentController() != nil {
 		return nil
 	}
-
-	if dcd.GetGraphDeploymentController() != nil {
-		return nil
-	}
-
-	checkpointRefPath := field.NewPath("spec", "experimental", "checkpoint", "checkpointRef")
+	cfg := component.Experimental.Checkpoint
+	checkpointPath := field.NewPath("spec", "experimental", "checkpoint")
 	if v.runtimeVersionSource == runtimeVersionSourceV1Alpha1 {
-		checkpointRefPath = field.NewPath("spec", "checkpoint", "checkpointRef")
+		checkpointPath = field.NewPath("spec", "checkpoint")
+	}
+	if cfg.Enabled && dynamo.GetComponentDynamoSidecar(component) != nil {
+		return field.ErrorList{field.Forbidden(checkpointPath.Child("enabled"), "native sidecar checkpointing requires a DynamoGraphDeployment-managed component")}
+	}
+	if cfg.CheckpointRef == nil || strings.TrimSpace(*cfg.CheckpointRef) == "" {
+		return nil
 	}
 	return field.ErrorList{field.Forbidden(
-		checkpointRefPath,
+		checkpointPath.Child("checkpointRef"),
 		"worker-class checkpointRef is supported only on DynamoGraphDeployment-managed components",
 	)}
 }

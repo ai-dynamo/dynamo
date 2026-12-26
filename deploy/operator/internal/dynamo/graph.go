@@ -1658,7 +1658,7 @@ func GenerateBasePodSpec(
 	generalEnvironment := opts.GeneralEnvironment
 
 	// Validate the complete component before selecting its authored role template.
-	component, roleLaunchOwnership, nativeSidecar, err := lowerComponentForRole(component, role)
+	component, roleLaunchOwnership, nativeSidecar, err := lowerComponentForRole(component, role, backendFramework)
 	if err != nil {
 		return nil, err
 	}
@@ -1713,7 +1713,7 @@ func generateBasePodSpecWithDefaults(
 	options GenerateBasePodSpecOptions,
 ) (*corev1.PodSpec, *semanticenv.ContainerLayers, error) {
 	// Stored objects must satisfy admission invariants before defaults are applied.
-	if errs := ValidateComponentSidecarConfiguration(component, field.NewPath("spec")); len(errs) > 0 {
+	if errs := ValidateSidecarForRender(component, backendFramework, field.NewPath("spec")); len(errs) > 0 {
 		return nil, nil, errs.ToAggregate()
 	}
 
@@ -2399,7 +2399,7 @@ func GeneratePodSpecForComponentStaged(
 	overrides map[string]semanticenv.Layer,
 ) (*corev1.PodSpec, *semanticenv.ContainerLayers, error) {
 	// Validate the complete component before selecting its authored role template.
-	component, ownership, nativeSidecar, err := lowerComponentForRole(component, role)
+	component, ownership, nativeSidecar, err := lowerComponentForRole(component, role, backendFramework)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -2839,7 +2839,7 @@ func buildCliqueForRole(p cliqueParams) (*grovev1alpha1.PodCliqueTemplateSpec, e
 			templateRole = RoleLeader
 		}
 	}
-	effectiveComponent, roleLaunchOwnership, nativeSidecar, err := lowerComponentForRole(p.component, templateRole)
+	effectiveComponent, roleLaunchOwnership, nativeSidecar, err := lowerComponentForRole(p.component, templateRole, p.backendFramework)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve component for role %s: %w", p.r.Name, err)
 	}

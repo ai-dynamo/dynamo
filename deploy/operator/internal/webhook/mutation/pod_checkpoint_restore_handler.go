@@ -26,7 +26,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/checkpoint"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
 	internalwebhook "github.com/ai-dynamo/dynamo/deploy/operator/internal/webhook"
 )
@@ -298,15 +300,25 @@ func (h *PodCheckpointRestoreMutator) shapeNativeRestorePod(
 		SourceContainer: resolved.SourceContainer,
 		Mappings:        mappings,
 	}
+	// Snapshot's node proxy holds the engine entrypoint until it can follow
+	// the restored process. The runtime sidecar starts a fresh Dynamo worker.
+	sidecar := common.FindContainerByName(pod.Spec.InitContainers, consts.RuntimeContainerName)
+	enginePrimary := sidecar != nil && sidecar.RestartPolicy != nil && *sidecar.RestartPolicy == corev1.ContainerRestartPolicyAlways &&
+		pod.Annotations[consts.RestoreCandidateSourceKindAnnotation] == consts.RestoreCandidateSourceSnapshotJob &&
+		resolved.SourceContainer == consts.MainContainerName && len(targets) == 1 && targets[0] == consts.MainContainerName &&
+		dynamo.IsVLLMServe(dynamo.GetMainContainerFromPodSpec(&pod.Spec))
 	options := podcontract.Options{
-		SeccompProfile: h.config.Checkpoint.EffectiveSeccompProfile(),
+		SeccompProfile:    h.config.Checkpoint.EffectiveSeccompProfile(),
+		EnableStartupGate: enginePrimary,
 	}
 	shaped, err := podcontract.Build(pod, request, options)
 	if err != nil {
 		return nil, fmt.Errorf("shape native restore Pod: %w", err)
 	}
-	if err := applyDynamoRestorePolicy(shaped, mappings); err != nil {
-		return nil, err
+	if !enginePrimary {
+		if err := applyDynamoRestorePolicy(shaped, mappings); err != nil {
+			return nil, err
+		}
 	}
 
 	// Candidate-only annotations must not survive onto the restore target. The

@@ -230,6 +230,12 @@ func TestDynamoComponentDeploymentValidator_Validate(t *testing.T) {
 		{name: "native sidecar beta update", oldDeployment: nativeDCDForAdmission(t, false, nil), deployment: nativeDCDForAdmission(t, false, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
 			c.PodTemplate.Spec.InitContainers[0].Image = updatedSidecarImage
 		})},
+		{name: "native sidecar managed DCD receives automatic snapshot reference", deployment: func() runtime.Object {
+			dcd := nativeDCDForAdmission(t, false, nativeCheckpointWorker).(*nvidiacomv1beta1.DynamoComponentDeployment)
+			dcd.OwnerReferences = []metav1.OwnerReference{{APIVersion: nvidiacomv1beta1.GroupVersion.String(), Kind: "DynamoGraphDeployment", Name: "graph", UID: "graph-uid", Controller: new(true)}}
+			dcd.Spec.Experimental.Checkpoint.CheckpointRef = new("capture")
+			return dcd
+		}()},
 		{name: "native sidecar beta disabled checkpoint", deployment: nativeDCDForAdmission(t, false, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
 			c.Experimental = &nvidiacomv1beta1.ExperimentalSpec{Checkpoint: &nvidiacomv1beta1.ComponentCheckpointConfig{Enabled: false}}
 		})},
@@ -241,9 +247,9 @@ func TestDynamoComponentDeploymentValidator_Validate(t *testing.T) {
 		},
 		{name: "native sidecar beta rejects checkpoint create",
 			deployment: nativeDCDForAdmission(t, false, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
-				c.Experimental = &nvidiacomv1beta1.ExperimentalSpec{Checkpoint: &nvidiacomv1beta1.ComponentCheckpointConfig{Enabled: true}}
+				nativeCheckpointWorker(c)
 			}),
-			wantWebhookErrs: []string{`spec.experimental.checkpoint.enabled: Forbidden: is not currently supported for component "worker" with a runtime init container; support is planned for a future release`},
+			wantWebhookErrs: []string{`spec.experimental.checkpoint.enabled: Forbidden: native sidecar checkpointing requires a DynamoGraphDeployment-managed component`},
 		},
 		{name: "native sidecar beta rejects nonrestartable init update", oldDeployment: nativeDCDForAdmission(t, false, nil),
 			deployment: nativeDCDForAdmission(t, false, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
@@ -253,9 +259,9 @@ func TestDynamoComponentDeploymentValidator_Validate(t *testing.T) {
 		},
 		{name: "native sidecar beta rejects checkpoint update", oldDeployment: nativeDCDForAdmission(t, false, nil),
 			deployment: nativeDCDForAdmission(t, false, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
-				c.Experimental = &nvidiacomv1beta1.ExperimentalSpec{Checkpoint: &nvidiacomv1beta1.ComponentCheckpointConfig{Enabled: true}}
+				nativeCheckpointWorker(c)
 			}),
-			wantWebhookErrs: []string{`spec.experimental.checkpoint.enabled: Forbidden: is not currently supported for component "worker" with a runtime init container; support is planned for a future release`},
+			wantWebhookErrs: []string{`spec.experimental.checkpoint.enabled: Forbidden: native sidecar checkpointing requires a DynamoGraphDeployment-managed component`},
 		},
 		{name: "native sidecar alpha create", deployment: nativeDCDForAdmission(t, true, nil)},
 		{name: "native sidecar alpha update", oldDeployment: nativeDCDForAdmission(t, true, nil), deployment: nativeDCDForAdmission(t, true, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
@@ -272,9 +278,9 @@ func TestDynamoComponentDeploymentValidator_Validate(t *testing.T) {
 		},
 		{name: "native sidecar alpha rejects checkpoint create",
 			deployment: nativeDCDForAdmission(t, true, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
-				c.Experimental = &nvidiacomv1beta1.ExperimentalSpec{Checkpoint: &nvidiacomv1beta1.ComponentCheckpointConfig{Enabled: true}}
+				nativeCheckpointWorker(c)
 			}),
-			wantWebhookErrs: []string{`spec.experimental.checkpoint.enabled: Forbidden: is not currently supported for component "worker" with a runtime init container; support is planned for a future release`},
+			wantWebhookErrs: []string{`spec.checkpoint.enabled: Forbidden: native sidecar checkpointing requires a DynamoGraphDeployment-managed component`},
 		},
 		{name: "native sidecar alpha rejects nonrestartable init update", oldDeployment: nativeDCDForAdmission(t, true, nil),
 			deployment: nativeDCDForAdmission(t, true, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
@@ -284,9 +290,9 @@ func TestDynamoComponentDeploymentValidator_Validate(t *testing.T) {
 		},
 		{name: "native sidecar alpha rejects checkpoint update", oldDeployment: nativeDCDForAdmission(t, true, nil),
 			deployment: nativeDCDForAdmission(t, true, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
-				c.Experimental = &nvidiacomv1beta1.ExperimentalSpec{Checkpoint: &nvidiacomv1beta1.ComponentCheckpointConfig{Enabled: true}}
+				nativeCheckpointWorker(c)
 			}),
-			wantWebhookErrs: []string{`spec.experimental.checkpoint.enabled: Forbidden: is not currently supported for component "worker" with a runtime init container; support is planned for a future release`},
+			wantWebhookErrs: []string{`spec.checkpoint.enabled: Forbidden: native sidecar checkpointing requires a DynamoGraphDeployment-managed component`},
 		},
 		{name: "native sidecar with regular frontend", deployment: nativeDCDForAdmission(t, false, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
 			c.FrontendSidecar = new("http-frontend")
@@ -613,6 +619,18 @@ func TestDynamoComponentDeploymentValidator_Validate(t *testing.T) {
 				dcd.Spec.Experimental = &nvidiacomv1beta1.ExperimentalSpec{
 					Checkpoint: &nvidiacomv1beta1.ComponentCheckpointConfig{
 						Enabled:       true,
+						CheckpointRef: new("worker-snapshot"),
+					},
+				}
+			}),
+			wantWebhookErrs: []string{"spec.experimental.checkpoint.checkpointRef: Forbidden: worker-class checkpointRef is supported only on DynamoGraphDeployment-managed components"},
+		},
+		{
+			name: "v1beta1 standalone worker checkpointRef is rejected even with checkpointing disabled",
+			deployment: betaDCDForAdmission(func(dcd *nvidiacomv1beta1.DynamoComponentDeployment) {
+				dcd.Spec.Experimental = &nvidiacomv1beta1.ExperimentalSpec{
+					Checkpoint: &nvidiacomv1beta1.ComponentCheckpointConfig{
+						Enabled:       false,
 						CheckpointRef: new("worker-snapshot"),
 					},
 				}
