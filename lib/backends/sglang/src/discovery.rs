@@ -115,6 +115,7 @@ pub(crate) struct EngineInfo {
     pub dp_rank: u32,
     /// Every DP rank of the deployment, at least one.
     pub dp_size: u32,
+    pub enable_dp_attention: bool,
     /// The node's listeners, as this listener reports them.
     pub table: NodeTable,
     pub page_size: Option<u32>,
@@ -269,6 +270,7 @@ pub(crate) fn engine_info(discovery: Discovery) -> Result<EngineInfo, DynamoErro
         http_port: http_port(server_info.port),
         dp_rank: deployment.dp_rank.unwrap_or(0),
         dp_size: deployment.dp_size.max(1),
+        enable_dp_attention: deployment.enable_dp_attention,
         table,
         page_size: deployment.page_size,
         dcp_size: deployment.dcp_size.max(1),

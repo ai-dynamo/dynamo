@@ -2059,3 +2059,163 @@ async fn lpx_visible_stop_tokens_preserve_tool_delimiters() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn sglang_worker_weight_checksums_use_one_native_check_for_all_ranks() {
+    use dynamo_runtime::{
+        DistributedRuntime, Runtime,
+        config::environment_names::runtime::system::DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN,
+        distributed::DistributedConfig,
+        pipeline::network::ResponsePlaneMode,
+        system_status_server::{SystemProbePolicy, spawn_system_status_server},
+    };
+    use std::{sync::Arc, time::Duration};
+
+    let mut fixture =
+        sglang_fixture::Fixture::start_http(Controller::default(), FixtureConfig::default()).await;
+    let engine = start_http_engine(&fixture).await;
+    fixture.http().require_weight_check_auth();
+    let runtime = DistributedRuntime::new(
+        Runtime::from_current().unwrap(),
+        DistributedConfig {
+            response_plane: Some(ResponsePlaneMode::Tcp),
+            ..DistributedConfig::process_local()
+        },
+    )
+    .await
+    .unwrap();
+    let (address, server) = spawn_system_status_server(
+        "127.0.0.1",
+        0,
+        runtime.primary_token(),
+        Arc::new(runtime.clone()),
+        None,
+        SystemProbePolicy::RuntimeOnly,
+    )
+    .await
+    .unwrap();
+    let endpoint = runtime
+        .namespace("checksum")
+        .unwrap()
+        .component("backend")
+        .unwrap()
+        .endpoint("generate");
+    const TOKEN: &str = "test-operator-token";
+    for token in [None, Some("test-operator-token\n")] {
+        temp_env::async_with_vars([(DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN, token)], async {
+            engine.on_endpoint_ready(endpoint.clone()).await.unwrap();
+        })
+        .await;
+        assert!(
+            !runtime
+                .engine_routes()
+                .routes()
+                .iter()
+                .any(|route| route == "control/weights_checker")
+        );
+    }
+
+    temp_env::async_with_vars(
+        [
+            (DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN, Some(TOKEN)),
+            ("SGLANG_ADMIN_API_KEY", Some("native-admin")),
+            ("SGLANG_API_KEY", Some("native-api")),
+        ],
+        async { engine.on_endpoint_ready(endpoint).await.unwrap() },
+    )
+    .await;
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let url = format!("http://{address}/engine/control/weights_checker");
+    let requested = json!({"action":"raw_checksum","selector":"target","names":["model.w"]});
+    for credential in [None, Some("wrong-operator-token")] {
+        let mut request = client.post(&url).json(&requested);
+        if let Some(token) = credential {
+            request = request.bearer_auth(token);
+        }
+        let reply = request.send().await.unwrap();
+        assert_eq!(reply.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+    assert!(fixture.http().weight_checks().is_empty());
+
+    let check = || client.post(&url).bearer_auth(TOKEN);
+    let bad_method = client.get(&url).bearer_auth(TOKEN).send().await.unwrap();
+    assert_eq!(bad_method.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
+    let invalid = check()
+        .json(&json!({"action": "reset_tensors"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let reply = client
+        .post(&url)
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer  {TOKEN}"))
+        .json(&requested)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), reqwest::StatusCode::OK);
+    let report: serde_json::Value = reply.json().await.unwrap();
+    assert_eq!(report["per_engine_checksum"], "engine-digest");
+    assert_eq!(report["ranks"].as_array().unwrap().len(), 1);
+    assert_eq!(report["ranks"][0]["checksums"]["model.w"], "a");
+
+    fixture.http().set_tp_size(2);
+    let sharded = check().json(&requested).send().await.unwrap();
+    assert_eq!(sharded.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let checksum = json!({"action":"checksum"});
+    let multi_tp = check().json(&checksum).send().await.unwrap();
+    assert_eq!(multi_tp.status(), reqwest::StatusCode::OK);
+    let report: serde_json::Value = multi_tp.json().await.unwrap();
+    assert_eq!(report["ranks"].as_array().unwrap().len(), 2);
+
+    fixture.http().set_pp_size(2);
+    let partial = check().json(&checksum).send().await.unwrap();
+    assert_eq!(partial.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+    let report: serde_json::Value = partial.json().await.unwrap();
+    assert_eq!(report["success"], false);
+    assert!(report.get("per_engine_checksum").is_none());
+
+    fixture.http().set_pp_size(1);
+    fixture.http().set_duplicate_weight_ranks();
+    let duplicate = check().json(&checksum).send().await.unwrap();
+    assert_eq!(
+        duplicate.status(),
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let report: serde_json::Value = duplicate.json().await.unwrap();
+    assert_eq!(report["success"], false);
+    assert!(report.get("per_engine_checksum").is_none());
+
+    let draft = json!({"selector":"draft"});
+    let failed = check().json(&draft).send().await.unwrap();
+    assert_eq!(failed.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+    let report: serde_json::Value = failed.json().await.unwrap();
+    assert_eq!(report, json!({"success":false,"message":"no draft runner"}));
+
+    runtime.runtime().mark_shutting_down();
+    assert!(!runtime.primary_token().is_cancelled());
+    let draining = check().send().await.unwrap();
+    assert_eq!(draining.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    engine.cleanup().await.unwrap();
+    assert_eq!(
+        fixture.http().weight_checks(),
+        vec![
+            requested,
+            checksum.clone(),
+            checksum.clone(),
+            checksum,
+            draft
+        ]
+    );
+
+    runtime.primary_token().cancel();
+    bounded("system server shutdown", server).await.unwrap();
+    fixture.shutdown().await;
+}

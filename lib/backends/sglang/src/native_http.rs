@@ -157,6 +157,7 @@ pub(crate) fn request(
 #[derive(Clone)]
 pub(crate) struct NativeHttp {
     client: reqwest::Client,
+    api_key: Option<header::HeaderValue>,
     endpoint: HttpEndpoint,
     abort: AbortRpc,
     max_event_bytes: usize,
@@ -246,18 +247,94 @@ impl Drop for AbortGuard<'_> {
     }
 }
 
-pub(crate) fn build_http_client(connect_timeout: Duration) -> Result<reqwest::Client, DynamoError> {
-    reqwest::Client::builder()
+fn http_client_builder(
+    endpoint: &HttpEndpoint,
+    connect_timeout: Duration,
+) -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder()
         .connect_timeout(connect_timeout)
         // Retire idle connections before SGLang's default 5s keep-alive closes them.
-        .pool_idle_timeout(Duration::from_secs(2))
+        .pool_idle_timeout(Duration::from_secs(2));
+    let loopback = match endpoint.with_path("/").host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(name)) => {
+            name.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+        }
+        None => false,
+    };
+    if loopback {
+        builder.no_proxy()
+    } else {
+        builder
+    }
+}
+
+pub(crate) fn build_http_client(
+    endpoint: &HttpEndpoint,
+    connect_timeout: Duration,
+) -> Result<reqwest::Client, DynamoError> {
+    http_client_builder(endpoint, connect_timeout)
         .build()
-        .map_err(|error| {
-            client::invalid_argument(format!("could not configure SGLang HTTP client: {error}"))
-        })
+        .map_err(http_client_error)
+}
+
+fn http_client_error(error: reqwest::Error) -> DynamoError {
+    client::invalid_argument(format!("could not configure SGLang HTTP client: {error}"))
+}
+
+fn build_native_http_client(
+    endpoint: &HttpEndpoint,
+    connect_timeout: Duration,
+    authenticated: bool,
+) -> Result<reqwest::Client, DynamoError> {
+    let mut builder =
+        http_client_builder(endpoint, connect_timeout).redirect(reqwest::redirect::Policy::none());
+    if authenticated {
+        builder = builder.no_proxy();
+    }
+    builder.build().map_err(http_client_error)
+}
+
+pub(crate) fn credential(name: &str) -> anyhow::Result<Option<header::HeaderValue>> {
+    match std::env::var(name) {
+        Ok(key) if !key.is_empty() => {
+            let mut value = header::HeaderValue::from_str(&format!("Bearer {key}"))
+                .map_err(|_| anyhow::anyhow!("invalid bearer key in {name}"))?;
+            value.set_sensitive(true);
+            Ok(Some(value))
+        }
+        Ok(_) | Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => anyhow::bail!("invalid bearer key in {name}"),
+    }
 }
 
 impl NativeHttp {
+    pub(crate) fn register_weight_checksums(
+        &self,
+        routes: &dynamo_runtime::engine_routes::EngineRouteRegistry,
+        token: &str,
+        replica_dp: bool,
+        shutdown: CancellationToken,
+        engine_cleanup: CancellationToken,
+        engine_lost: CancellationToken,
+    ) -> anyhow::Result<()> {
+        // Send control requests only to the engine discovered over gRPC.
+        let client = reqwest::Client::builder()
+            .connect_timeout(self.abort_timeout)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        crate::weight_checksums::register(
+            routes,
+            client,
+            self.endpoint.clone(),
+            token,
+            replica_dp,
+            [shutdown, engine_cleanup, engine_lost],
+        )
+    }
+
     pub(crate) fn discover(
         grpc_endpoint: &GrpcEndpoint,
         discovery: &EngineInfo,
@@ -272,9 +349,12 @@ impl NativeHttp {
         let endpoint = HttpEndpoint::from_grpc(grpc_endpoint, port).map_err(|error| {
             client::protocol_error(format!("invalid SGLang HTTP endpoint: {error}"))
         })?;
-        let client = build_http_client(connect_timeout)?;
+        let api_key = credential("SGLANG_API_KEY")
+            .map_err(|error| client::invalid_argument(error.to_string()))?;
+        let client = build_native_http_client(&endpoint, connect_timeout, api_key.is_some())?;
         Ok(Some(Self {
             client,
+            api_key,
             endpoint,
             abort,
             max_event_bytes,
@@ -350,16 +430,25 @@ impl NativeHttp {
         let deadline = deadline.min(Instant::now() + Duration::from_secs(5));
         let endpoint = self.endpoint.with_path("/server_info");
         let info = async {
-            self.client
-                .get(endpoint.clone())
+            let response = self
+                .authorized(self.client.get(endpoint.clone()))
                 .send()
-                .await?
-                .error_for_status()?
-                .json::<Value>()
-                .await
+                .await?;
+            let status = response.status();
+            if !status.is_success() {
+                return Ok(Err(status));
+            }
+            response.json::<Value>().await.map(Ok)
         };
         let info = match tokio::time::timeout_at(deadline, info).await {
-            Ok(Ok(info)) => info,
+            Ok(Ok(Ok(info))) => info,
+            Ok(Ok(Err(status @ (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)))) => {
+                return Err(authentication_error("/server_info", status));
+            }
+            Ok(Ok(Err(status))) => {
+                tracing::warn!(%endpoint, %status, "could not read SGLang /server_info; not checking for --language-only");
+                return Ok(());
+            }
             Ok(Err(error)) => {
                 tracing::warn!(%endpoint, %error, "could not read SGLang /server_info; not checking for --language-only");
                 return Ok(());
@@ -389,10 +478,16 @@ impl NativeHttp {
         }
     }
 
+    fn authorized(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match &self.api_key {
+            Some(key) => request.header(header::AUTHORIZATION, key.clone()),
+            None => request,
+        }
+    }
+
     async fn open(self, body: Value) -> Result<Response, DynamoError> {
         let response = self
-            .client
-            .post(self.endpoint.with_path("/generate"))
+            .authorized(self.client.post(self.endpoint.with_path("/generate")))
             .header(header::ACCEPT, "text/event-stream")
             .json(&body)
             .send()
@@ -647,7 +742,7 @@ fn request_error(error: reqwest::Error) -> DynamoError {
 
 fn authentication_error(operation: &str, status: StatusCode) -> DynamoError {
     client::protocol_error(format!(
-        "SGLang HTTP {operation} returned HTTP {status}; the sidecar does not have backend authentication configured"
+        "SGLang HTTP {operation} returned HTTP {status}; check SGLANG_API_KEY on the sidecar"
     ))
 }
 
@@ -683,7 +778,8 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        NativeHttp, NativeRequest, authentication_error, build_http_client, request, response_error,
+        NativeHttp, NativeRequest, authentication_error, build_native_http_client, request,
+        response_error,
     };
     use crate::client::{AbortRpc, client_from_channel};
     use crate::discovery::{EngineInfo, engine_info, parse_discovery};
@@ -727,9 +823,11 @@ mod tests {
     /// Native HTTP on `port`; aborting through it fails without a gRPC server.
     fn native_http(port: u16) -> NativeHttp {
         let grpc = GrpcEndpoint::parse("127.0.0.1:30001", "test").unwrap();
+        let endpoint = HttpEndpoint::from_grpc(&grpc, port).unwrap();
         NativeHttp {
-            client: build_http_client(Duration::from_secs(1)).unwrap(),
-            endpoint: HttpEndpoint::from_grpc(&grpc, port).unwrap(),
+            client: build_native_http_client(&endpoint, Duration::from_secs(1), false).unwrap(),
+            api_key: None,
+            endpoint,
             abort: AbortRpc::unreachable(),
             max_event_bytes: MAX_EVENT_BYTES,
             abort_timeout: Duration::from_secs(1),
@@ -761,13 +859,32 @@ mod tests {
     }
 
     async fn serve_once(body: String, status: &str) -> (u16, tokio::task::JoinHandle<()>) {
+        serve_checked_once(body, status, None).await
+    }
+
+    async fn serve_checked_once(
+        body: String,
+        status: &str,
+        auth_path: Option<&'static str>,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let status = status.to_string();
         let task = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = [0_u8; 4096];
-            let _ = socket.read(&mut request).await.unwrap();
+            let mut request = Vec::new();
+            while !request.windows(4).any(|chunk| chunk == b"\r\n\r\n") {
+                assert!(socket.read_buf(&mut request).await.unwrap() > 0);
+            }
+            if let Some(path) = auth_path {
+                let request = String::from_utf8_lossy(&request);
+                assert!(request.lines().next().unwrap().contains(path));
+                assert!(
+                    request
+                        .lines()
+                        .any(|line| line.eq_ignore_ascii_case("authorization: Bearer native-api"))
+                );
+            }
             let response = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -1091,6 +1208,45 @@ mod tests {
             )
             .await
             .unwrap_err();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_api_key_authenticates_server_info_and_generate() {
+        let (port, server) = serve_checked_once(
+            json!({"language_only": false}).to_string(),
+            "200 OK",
+            Some("GET /server_info "),
+        )
+        .await;
+        let mut native = native_http(port);
+        native.api_key = Some(reqwest::header::HeaderValue::from_static(
+            "Bearer native-api",
+        ));
+        native
+            .check_language_only(false, tokio::time::Instant::now() + Duration::from_secs(1))
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        let (port, server) =
+            serve_checked_once(String::new(), "200 OK", Some("POST /generate ")).await;
+        let mut native = native_http(port);
+        native.api_key = Some(reqwest::header::HeaderValue::from_static(
+            "Bearer native-api",
+        ));
+        assert!(native.open(json!({})).await.unwrap().status().is_success());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn server_info_authentication_failure_is_not_ignored() {
+        let (port, server) = serve_once(String::new(), "401 Unauthorized").await;
+        let error = native_http(port)
+            .check_language_only(false, tokio::time::Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("check SGLANG_API_KEY"));
         server.await.unwrap();
     }
 
