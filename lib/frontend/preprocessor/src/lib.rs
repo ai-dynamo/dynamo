@@ -9213,7 +9213,22 @@ impl
         // forward the common completion request to the next operator
         check_cancelled()?;
         let common_request = context.map(|_| common_request);
-        let response_stream = next.generate(common_request).await?;
+        let response_stream = match next.generate(common_request).await {
+            Ok(stream) => stream,
+            Err(error) => {
+                if !dynamo_runtime::error::request_was_cancelled(error.as_ref())
+                    && error.chain().any(|cause| cause.is::<DynamoError>())
+                {
+                    if let Some(trace_state) = trace_state {
+                        trace_state.finish_before_stream();
+                    }
+                    if let Some(payload) = payload_handle {
+                        payload.emit(None, Some("error_before_stream".into()));
+                    }
+                }
+                return Err(error);
+            }
+        };
         // Extract context once
         let context = response_stream.context();
 
@@ -17488,6 +17503,188 @@ mod tests {
         ) -> Result<ManyOut<Annotated<BackendOutput>>, Error> {
             panic!("request must be rejected before backend dispatch")
         }
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("prefill failed")]
+    struct TestPrefillError {
+        #[source]
+        source: DynamoError,
+    }
+
+    struct RejectBackendRequest {
+        error_type: ErrorType,
+        backend_input: Option<usize>,
+        in_stream: bool,
+        rendered_input: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<BackendOutput>>, Error>
+        for RejectBackendRequest
+    {
+        async fn generate(
+            &self,
+            request: SingleIn<PreprocessedRequest>,
+        ) -> Result<ManyOut<Annotated<BackendOutput>>, Error> {
+            let (request, context) = request.transfer(());
+            self.rendered_input.store(
+                request.token_ids.len(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            if let Some(input) = self.backend_input {
+                request.tracker.as_ref().unwrap().record_isl(input, None);
+            }
+            let error = DynamoError::builder()
+                .error_type(self.error_type)
+                .message("test rejection")
+                .build();
+            if self.in_stream {
+                use dynamo_error::MaybeError;
+                let item = Annotated::<BackendOutput>::from_err(error);
+                assert!(item.data.is_none());
+                Ok(ResponseStream::new(
+                    Box::pin(stream::iter([item])),
+                    context.context(),
+                ))
+            } else {
+                Err(TestPrefillError { source: error }.into())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_backend_rejection_emits_trace_and_incomplete_payload() {
+        use dynamo_telemetry::request_trace;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::chat_backend_rejection_emits_trace_and_incomplete_payload"
+            ),
+            &[
+                ("DYN_REQUEST_TRACE", "1"),
+                ("DYN_REQUEST_TRACE_RECORDS", "request_end,request_payload"),
+                ("DYN_REQUEST_TRACE_SINKS", "stderr"),
+            ],
+        ) {
+            return;
+        }
+
+        let shutdown = CancellationToken::new();
+        request_trace::init_from_env_with_shutdown(shutdown.clone())
+            .await
+            .unwrap();
+        let mut receiver = request_trace::subscribe();
+        let (mut card, _model_dir) = token_data_tests::tinyllama_card_with_template(
+            r#"{"version":"1.0","pre_tokenizer":{"type":"WhitespaceSplit"},
+                "model":{"type":"WordLevel","unk_token":"[UNK]",
+                         "vocab":{"[UNK]":0,"hello":1}}}"#,
+            "{% for m in messages %}{{ m.content }} {% endfor %}",
+        );
+        card.kv_cache_block_size = 2;
+        let preprocessor = OpenAIPreprocessor::new(card).unwrap();
+        for (error_type, backend_input, in_stream) in [
+            (ErrorType::InvalidArgument, None, true),
+            (ErrorType::InvalidArgument, Some(47), true),
+            (ErrorType::InvalidArgument, None, false),
+            (ErrorType::InvalidArgument, Some(47), false),
+            (ErrorType::Cancelled, None, false),
+            (
+                ErrorType::Backend(dynamo_error::BackendError::Cancelled),
+                None,
+                false,
+            ),
+        ] {
+            let input = Arc::new(AtomicUsize::new(0));
+            let request: NvCreateChatCompletionRequest =
+                serde_json::from_value(serde_json::json!({
+                    "model": "test-model",
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "stream": true
+                }))
+                .unwrap();
+            let context = PipelineContext::new(request);
+            let request_id = context.id().to_string();
+            let result = Operator::generate(
+                preprocessor.as_ref(),
+                context,
+                Arc::new(RejectBackendRequest {
+                    error_type,
+                    backend_input,
+                    in_stream,
+                    rendered_input: input.clone(),
+                }),
+            )
+            .await;
+            let observed_error = if in_stream {
+                use dynamo_error::MaybeError;
+                let responses = result.unwrap().collect::<Vec<_>>().await;
+                let errors = responses
+                    .iter()
+                    .filter_map(|response| response.err())
+                    .collect::<Vec<_>>();
+                assert_eq!(errors.len(), 1, "typed stream error must reach the client");
+                errors[0].error_type()
+            } else {
+                let error = match result {
+                    Ok(_) => panic!("expected the backend error before a stream"),
+                    Err(error) => error,
+                };
+                let wrapped = error.downcast_ref::<TestPrefillError>().unwrap();
+                wrapped.source.error_type()
+            };
+            assert_eq!(observed_error, error_type);
+            let rendered_input = input.load(Ordering::Relaxed);
+            assert_ne!(
+                rendered_input, 0,
+                "the real frontend must reach the backend"
+            );
+            if matches!(
+                error_type,
+                ErrorType::Cancelled | ErrorType::Backend(dynamo_error::BackendError::Cancelled)
+            ) {
+                assert!(matches!(
+                    receiver.try_recv(),
+                    Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+                ));
+                continue;
+            }
+
+            let mut trace_count = 0;
+            let mut payload_count = 0;
+            for _ in 0..2 {
+                let record = tokio::time::timeout(Duration::from_secs(3), receiver.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if let Some(trace) = record.request {
+                    assert_eq!(trace.request_id, request_id);
+                    assert_eq!(
+                        trace.input_tokens,
+                        Some(backend_input.unwrap_or(rendered_input) as u64)
+                    );
+                    trace_count += 1;
+                }
+                if let Some(payload) = record.payload {
+                    assert_eq!(payload.request_id, request_id);
+                    assert!(!payload.payload_complete);
+                    assert!(payload.response.is_none());
+                    if !in_stream {
+                        assert_eq!(
+                            payload.payload_drop_reason.as_deref(),
+                            Some("error_before_stream")
+                        );
+                    }
+                    payload_count += 1;
+                }
+            }
+            assert_eq!((trace_count, payload_count), (1, 1));
+            assert!(receiver.try_recv().is_err());
+        }
+        shutdown.cancel();
     }
 
     #[tokio::test]

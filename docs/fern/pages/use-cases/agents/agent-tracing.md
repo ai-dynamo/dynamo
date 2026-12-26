@@ -132,7 +132,7 @@ Optional `tool` fields are `output_tokens`, `output_bytes`, `tool_name_hash`, an
 
 ## What a Trace Contains
 
-Dynamo emits `request_end` after an eligible response stream finishes or is dropped. The record can contain agent context, request timing and token metrics, worker information, finish metadata, and replay hashes.
+Dynamo emits `request_end` after an eligible response stream finishes or is dropped, or when an eligible chat request is rejected before a stream starts. The record can contain agent context, request timing and token metrics, worker information, finish metadata, and replay hashes.
 
 <details>
 <summary>Full agent-enriched <code>request_end</code> example</summary>
