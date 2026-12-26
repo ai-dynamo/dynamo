@@ -2874,8 +2874,11 @@ dependencies = [
  "futures",
  "prometheus",
  "serde_json",
+ "tempfile",
  "tokio",
  "tower 0.5.3",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 

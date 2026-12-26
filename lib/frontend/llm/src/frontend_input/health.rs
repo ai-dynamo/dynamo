@@ -53,6 +53,7 @@ async fn live_handler(
     axum::extract::State(cancel_token): axum::extract::State<Arc<CancellationToken>>,
 ) -> impl IntoResponse {
     if cancel_token.is_cancelled() {
+        tracing::warn!(status = %StatusCode::SERVICE_UNAVAILABLE.as_u16(), "Service is shutting down");
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
@@ -82,11 +83,13 @@ async fn health_handler(
     axum::extract::Query(query): axum::extract::Query<HealthQuery>,
 ) -> impl IntoResponse {
     if !state.lifecycle.is_ready() {
+        let stage = state.lifecycle.stage().to_string();
+        tracing::warn!(status = %StatusCode::SERVICE_UNAVAILABLE.as_u16(), %stage, "Service is not ready");
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
                 "status": "not_ready",
-                "stage": state.lifecycle.stage().to_string(),
+                "stage": stage,
                 "message": "Service is not ready"
             })),
         );

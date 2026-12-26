@@ -32,7 +32,7 @@ use dynamo_http_server::disconnect::{
 };
 #[cfg(test)]
 use dynamo_metrics::request::{CancellationLabels, Metrics};
-use dynamo_metrics::request::{ErrorType, InflightGuard};
+use dynamo_metrics::request::{ErrorType, InflightGuard, RequestFailure};
 use dynamo_runtime::error::{DynamoError, ErrorClass};
 
 use dynamo_runtime::config::environment_names::llm::DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS as BACKEND_STREAM_TIMEOUT_ENV;
@@ -163,6 +163,18 @@ impl SignaledInflightGuard {
             .and_then(StreamErrorSignal::get)
             .cloned()
     }
+    fn mark_signaled_failure(&mut self, error_type: ErrorType) {
+        let failure = self
+            .error_signal
+            .as_ref()
+            .and_then(StreamErrorSignal::semantic_error)
+            .map(RequestFailure::from_error);
+        if let Some(failure) = failure {
+            self.guard.mark_failure(error_type, failure);
+        } else {
+            self.guard.mark_error(error_type);
+        }
+    }
 }
 
 impl Deref for SignaledInflightGuard {
@@ -185,10 +197,8 @@ impl Drop for SignaledInflightGuard {
             && error_signal.terminal_event_emitted()
         {
             error_signal.record_delivered_failure();
-            if self.guard.error_type() == &ErrorType::Cancelled
-                && let Some(error_type) = self.signaled_error_type()
-            {
-                self.guard.mark_error(error_type);
+            if let Some(error_type) = self.signaled_error_type() {
+                self.mark_signaled_failure(error_type);
             }
         }
     }
@@ -239,6 +249,13 @@ impl Default for StreamMonitorOptions {
             error_signal: None,
             emit_done_sentinel: true,
         }
+    }
+}
+
+pub(super) fn log_stream_failure(error_type: &ErrorType, error: &impl std::fmt::Display) {
+    match dynamo_metrics::request::error_log_level_for_metric(error_type) {
+        tracing::Level::WARN => tracing::warn!(%error_type, %error, "Streaming failure"),
+        _ => tracing::debug!(%error_type, %error, "Streaming failure"),
     }
 }
 
@@ -331,6 +348,7 @@ pub fn monitor_for_disconnects(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn monitor_for_disconnects_with_error(
     stream: impl Stream<Item = Result<Event, axum::Error>>,
     context: Arc<dyn AsyncEngineContext>,
@@ -346,6 +364,28 @@ pub(crate) fn monitor_for_disconnects_with_error(
         backend_stream_timeout(),
         error_formatter,
         StreamMonitorOptions::default(),
+    )
+}
+
+pub(super) fn monitor_for_disconnects_with_formatter_and_error_signal(
+    stream: impl Stream<Item = Result<Event, axum::Error>>,
+    context: Arc<dyn AsyncEngineContext>,
+    inflight_guard: InflightGuard,
+    stream_handle: ConnectionHandle,
+    error_formatter: impl Fn(&(dyn std::error::Error + 'static)) -> (ErrorType, String),
+    error_signal: StreamErrorSignal,
+) -> impl Stream<Item = Result<Event, axum::Error>> {
+    monitor_for_disconnects_with_timeout_error_and_keep_alive(
+        stream,
+        context,
+        inflight_guard,
+        stream_handle,
+        backend_stream_timeout(),
+        error_formatter,
+        StreamMonitorOptions {
+            error_signal: Some(error_signal),
+            ..Default::default()
+        },
     )
 }
 
@@ -521,7 +561,7 @@ fn monitor_for_disconnects_with_timeout_error_and_keep_alive(
                                 .and_then(StreamErrorSignal::get)
                                 .cloned()
                                 .unwrap_or(error_type);
-                            inflight_guard.mark_error(error_type.clone());
+                            inflight_guard.mark_signaled_failure(error_type.clone());
                             if let Some(error_signal) = &error_signal {
                                 error_signal.set(error_type.clone());
                             }
@@ -532,30 +572,17 @@ fn monitor_for_disconnects_with_timeout_error_and_keep_alive(
                             if let Some(error_signal) = &inflight_guard.error_signal {
                                 error_signal.mark_terminal_event_emitted();
                                 if let Some(error) = error_signal.semantic_error() {
-                                    if matches!(
-                                        error.class(),
-                                        dynamo_runtime::error::ErrorClass::Internal
-                                            | dynamo_runtime::error::ErrorClass::BackendProtocol
-                                    ) {
-                                        tracing::error!(
-                                            class = %error.class(),
-                                            reason = %error.reason(),
-                                            diagnostic = ?error.diagnostic().map(dynamo_runtime::error::Diagnostic::as_str),
-                                            "Semantic streaming failure"
-                                        );
-                                    } else {
-                                        tracing::debug!(
-                                            class = %error.class(),
-                                            reason = %error.reason(),
-                                            diagnostic = ?error.diagnostic().map(dynamo_runtime::error::Diagnostic::as_str),
-                                            "Semantic streaming failure"
-                                        );
-                                    }
+                                    tracing::debug!(
+                                        class = %error.class(),
+                                        reason = %error.reason(),
+                                        diagnostic = ?error.diagnostic().map(dynamo_runtime::error::Diagnostic::as_str),
+                                        "Semantic streaming failure"
+                                    );
                                 } else {
-                                    tracing::error!(%error_type, %err, "Streaming failure");
+                                    log_stream_failure(&error_type, &err);
                                 }
                             } else {
-                                tracing::error!(%error_type, %err, "Streaming failure");
+                                log_stream_failure(&error_type, &err);
                             }
                             yield Event::default().data(error_body);
                             if emit_done_sentinel {
@@ -566,7 +593,7 @@ fn monitor_for_disconnects_with_timeout_error_and_keep_alive(
                         }
                         None => {
                             if let Some(error_type) = inflight_guard.signaled_error_type() {
-                                inflight_guard.mark_error(error_type);
+                                inflight_guard.mark_signaled_failure(error_type);
                             } else {
                                 inflight_guard.mark_ok();
                             }
@@ -1745,6 +1772,62 @@ mod tests {
             ),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn stream_rejections_log_below_error() {
+        use std::io::{Read, Seek, SeekFrom};
+        use tracing::instrument::WithSubscriber;
+
+        let _interest_guard = crate::test_utils::tracing_interest_guard();
+        for (error_type, level) in [
+            (ErrorType::Overload, "WARN"),
+            (ErrorType::Cancelled, "DEBUG"),
+            (ErrorType::Internal, "DEBUG"),
+        ] {
+            let (_, guard, ctx, handle) = setup_test("stream-log-model", "stream-log-request");
+            let stream = simulate_mid_stream_error(0, "stream-log-probe");
+            let expected_type = error_type.clone();
+            let monitored =
+                monitor_for_disconnects_with_error(stream, ctx, guard, handle, move |_| {
+                    (error_type.clone(), "stream error".to_string())
+                });
+            let mut output = tempfile::tempfile().unwrap();
+            let subscriber = tracing_subscriber::fmt()
+                .json()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_writer(output.try_clone().unwrap())
+                .finish();
+            let _body = tokio::time::timeout(
+                Duration::from_secs(5),
+                collect_sse_body(monitored).with_subscriber(subscriber),
+            )
+            .await
+            .expect("stream failure did not finish");
+            output.seek(SeekFrom::Start(0)).unwrap();
+            let mut logs = String::new();
+            output.read_to_string(&mut logs).unwrap();
+            let record = logs
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .find(|record| record["fields"]["message"] == "Streaming failure")
+                .unwrap_or_else(|| panic!("missing stream cause: {logs}"));
+            assert_eq!(record["level"], level);
+            assert_eq!(record["fields"]["error_type"], expected_type.as_str());
+            let completion = logs
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .find(|record| record["fields"]["message"] == "request completed")
+                .expect("failure must have a final completion record");
+            let completion_level = if expected_type == ErrorType::Internal {
+                "ERROR"
+            } else {
+                level
+            };
+            assert_eq!(completion["level"], completion_level);
+            assert_eq!(completion["fields"]["request_id"], "stream-log-request");
+            assert_eq!(completion["fields"]["error_type"], expected_type.as_str());
+        }
     }
 
     /// A backend error carrying sensitive internals (file paths, panic text,

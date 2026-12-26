@@ -322,7 +322,6 @@ async fn dispatch_audio_transcription(
     let response = NvAudioTranscriptionResponse::from_annotated_stream(stream)
         .await
         .map_err(|error| {
-            tracing::error!(request_id, %error, "Failed to fold transcription response");
             let is_validation = error_is_invalid_argument(&error);
             let response = ErrorMessage::from_anyhow(
                 anyhow::Error::new(error),

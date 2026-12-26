@@ -9,6 +9,7 @@ use crate::metrics::prometheus_names::work_handler;
 use crate::metrics::work_handler_perf::{
     WORK_HANDLER_NETWORK_TRANSIT_SECONDS, WORK_HANDLER_TIME_TO_FIRST_RESPONSE_SECONDS,
 };
+use crate::pipeline::network::egress::route_span::error_type_name;
 use crate::pipeline::network::{StreamPrologueError, velo_response};
 use crate::pipeline::{ManyIn, RequestStream};
 use crate::telemetry::{LifecycleStage, LifecycleTrace};
@@ -886,14 +887,43 @@ where
             }
             Err(error) => {
                 let error_string = error.to_string();
+                let typed_error = typed_error_from_pipeline_error(&error);
+                let error_type = typed_error.error_type();
+                let error_type_name = error_type_name(error_type);
 
                 #[cfg(debug_assertions)]
-                tracing::debug!(
-                    "Failed to generate response stream (with debug backtrace): {:?}",
-                    error
-                );
+                let detail = format!("{error:?}");
                 #[cfg(not(debug_assertions))]
-                tracing::error!("Failed to generate response stream: {error_string}");
+                let detail = &error_string;
+
+                // Admission rejections and cancellations are expected per-request
+                // outcomes; keep ERROR for worker faults.
+                match dynamo_metrics::request::error_log_level(typed_error.class()) {
+                    tracing::Level::DEBUG => tracing::debug!(
+                        class = %typed_error.class(),
+                        reason = %typed_error.reason(),
+                        failure_scope = "attempt",
+                        error_type = error_type_name,
+                        error = %detail,
+                        "Failed to generate response stream"
+                    ),
+                    tracing::Level::WARN => tracing::warn!(
+                        class = %typed_error.class(),
+                        reason = %typed_error.reason(),
+                        failure_scope = "attempt",
+                        error_type = error_type_name,
+                        error = %detail,
+                        "Failed to generate response stream"
+                    ),
+                    _ => tracing::error!(
+                        class = %typed_error.class(),
+                        reason = %typed_error.reason(),
+                        failure_scope = "attempt",
+                        error_type = error_type_name,
+                        error = %detail,
+                        "Failed to generate response stream"
+                    ),
+                }
 
                 if publisher.reset_on_stop()
                     && request_context.is_stopped()
@@ -904,10 +934,7 @@ where
                     // Send the worker's error type with the display text, so a
                     // frontend can tell a request the backend cannot serve from
                     // a transport failure.
-                    let prologue_error = StreamPrologueError::new(
-                        error_string,
-                        typed_error_from_pipeline_error(&error),
-                    );
+                    let prologue_error = StreamPrologueError::new(error_string, typed_error);
                     let _ = publisher.send_prologue_typed(Some(prologue_error)).await;
                 }
                 return Err(error);
@@ -1535,6 +1562,119 @@ mod tests {
             .await
             .expect("the worker sent no chunk over tcp")
             .unwrap();
+    }
+
+    struct FailingEngine(ErrorType);
+
+    #[async_trait]
+    impl crate::engine::AsyncEngine<SingleIn<TestRequest>, ManyOut<TestResponse>, anyhow::Error>
+        for FailingEngine
+    {
+        async fn generate(
+            &self,
+            _request: SingleIn<TestRequest>,
+        ) -> anyhow::Result<ManyOut<TestResponse>> {
+            Err(DynamoError::builder()
+                .error_type(self.0)
+                .message("generate refused")
+                .build()
+                .into())
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct GenerateFailureLevels(Arc<std::sync::Mutex<Vec<tracing::Level>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for GenerateFailureLevels {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Message(String);
+            impl tracing::field::Visit for Message {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "message" {
+                        self.0 = format!("{value:?}");
+                    }
+                }
+            }
+            let mut message = Message(String::new());
+            event.record(&mut message);
+            if message.0.starts_with("Failed to generate response stream") {
+                self.0.lock().unwrap().push(*event.metadata().level());
+            }
+        }
+    }
+
+    /// Admission rejections and cancellations are expected per-request
+    /// outcomes and must not log at ERROR; worker faults still do.
+    #[tokio::test]
+    async fn generate_failure_log_level_follows_error_type() {
+        use tracing::instrument::WithSubscriber;
+        use tracing_subscriber::prelude::*;
+
+        for (error_type, expected) in [
+            (ErrorType::WorkerOverloaded, tracing::Level::WARN),
+            (ErrorType::InvalidArgument, tracing::Level::DEBUG),
+            (ErrorType::Cancelled, tracing::Level::DEBUG),
+            (ErrorType::DeadlineExceeded, tracing::Level::DEBUG),
+            (ErrorType::Internal, tracing::Level::ERROR),
+        ] {
+            let levels = GenerateFailureLevels::default();
+            let _interest_guard = crate::test_utils::tracing_interest_guard();
+            let subscriber = tracing_subscriber::registry().with(levels.clone());
+            async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap().to_string();
+                let peer = tokio::spawn(async move {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let _ = tokio::io::copy(&mut socket, &mut tokio::io::sink()).await;
+                });
+                let ingress = TestIngress::for_engine(Arc::new(FailingEngine(error_type))).unwrap();
+                ingress.response_plane.set(ResponsePlaneMode::Tcp).unwrap();
+                let connection: ConnectionInfo = tcp::TcpStreamConnectionInfo {
+                    address,
+                    subject: "generate-failure".to_string(),
+                    context: "generate-failure".to_string(),
+                    stream_type: crate::pipeline::network::StreamType::Response,
+                }
+                .into();
+                let header = serde_json::to_vec(&serde_json::json!({
+                    "id": "generate-failure",
+                    "request_type": "single_in",
+                    "response_type": "many_out",
+                    "connection_info": connection,
+                }))
+                .unwrap();
+                let payload = TwoPartCodec::default()
+                    .encode_message(TwoPartMessage::from_parts(
+                        header.into(),
+                        Bytes::from_static(b"{}"),
+                    ))
+                    .unwrap();
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    ingress.handle_payload_shared(payload, Some("generate-failure".to_string())),
+                )
+                .await
+                .expect("generate failure timed out")
+                .unwrap_err();
+                peer.abort();
+                let _ = peer.await;
+            }
+            .with_subscriber(subscriber)
+            .await;
+            assert_eq!(
+                *levels.0.lock().unwrap(),
+                vec![expected],
+                "{error_type:?} logged at the wrong level"
+            );
+        }
     }
 
     /// Standalone metrics, not bound to an `Endpoint`, so the test needs no DRT.

@@ -9,7 +9,7 @@ use crate::load::{
 use crate::prometheus_names::{
     clamp_u64_to_i64, frontend_service, name_prefix, sanitize_frontend_prometheus_prefix,
 };
-use dynamo_error::DynamoError;
+use dynamo_error::{DynamoError, ErrorClass, ErrorReason};
 use prometheus::{
     GaugeVec, HistogramOpts, HistogramVec, IntCounterVec, IntGaugeVec, Opts,
     core::{Collector, Desc},
@@ -530,6 +530,7 @@ pub struct InflightGuard {
     request_type: RequestType,
     status: Status,
     error_type: ErrorType,
+    failure: Option<RequestFailure>,
     timer: Instant,
     request_id: String,
     span: tracing::Span,
@@ -854,6 +855,90 @@ pub enum ErrorType {
     /// Media refused by a text-only frontend (`--reject-media`), labeled apart
     /// from validation and capacity errors whatever status it is sent with
     UnsupportedModality,
+}
+
+/// Convert semantic failures into the existing request metric buckets.
+pub fn metric_error_type_for_class(class: ErrorClass) -> ErrorType {
+    match class.normalized() {
+        ErrorClass::InvalidRequest
+        | ErrorClass::Unauthenticated
+        | ErrorClass::PermissionDenied
+        | ErrorClass::Conflict
+        | ErrorClass::PayloadTooLarge
+        | ErrorClass::UnsupportedMedia => ErrorType::Validation,
+        ErrorClass::NotFound => ErrorType::NotFound,
+        ErrorClass::RateLimited | ErrorClass::CapacityExhausted => ErrorType::Overload,
+        ErrorClass::Unavailable => ErrorType::Unavailable,
+        ErrorClass::Cancelled => ErrorType::Cancelled,
+        ErrorClass::NotImplemented => ErrorType::NotImplemented,
+        ErrorClass::BackendProtocol | ErrorClass::DeadlineExceeded | ErrorClass::Internal => {
+            ErrorType::Internal
+        }
+        _ => ErrorType::Internal,
+    }
+}
+
+/// Shared severity for a validated semantic failure, independent of its transport status.
+pub fn error_log_level(class: ErrorClass) -> tracing::Level {
+    match class.normalized() {
+        ErrorClass::CapacityExhausted
+        | ErrorClass::RateLimited
+        | ErrorClass::Unavailable
+        | ErrorClass::NotImplemented => tracing::Level::WARN,
+        ErrorClass::Cancelled
+        | ErrorClass::DeadlineExceeded
+        | ErrorClass::InvalidRequest
+        | ErrorClass::Unauthenticated
+        | ErrorClass::PermissionDenied
+        | ErrorClass::NotFound
+        | ErrorClass::Conflict
+        | ErrorClass::PayloadTooLarge
+        | ErrorClass::UnsupportedMedia => tracing::Level::DEBUG,
+        _ => tracing::Level::ERROR,
+    }
+}
+
+/// Validated cause retained for the final request record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestFailure {
+    class: ErrorClass,
+    reason: ErrorReason,
+}
+
+impl RequestFailure {
+    pub fn from_error(error: &DynamoError) -> Self {
+        Self {
+            class: error.class(),
+            reason: error.reason().clone(),
+        }
+    }
+
+    pub fn class(&self) -> ErrorClass {
+        self.class
+    }
+
+    pub fn reason(&self) -> &ErrorReason {
+        &self.reason
+    }
+}
+
+/// Apply the shared severity when only a legacy request metric bucket remains.
+pub fn error_log_level_for_metric(error_type: &ErrorType) -> tracing::Level {
+    error_log_level(error_class_for_metric(error_type))
+}
+
+fn error_class_for_metric(error_type: &ErrorType) -> ErrorClass {
+    match error_type {
+        ErrorType::Validation => ErrorClass::InvalidRequest,
+        ErrorType::NotFound => ErrorClass::NotFound,
+        ErrorType::Overload => ErrorClass::CapacityExhausted,
+        ErrorType::Unavailable => ErrorClass::Unavailable,
+        ErrorType::Cancelled => ErrorClass::Cancelled,
+        ErrorType::ResponseTimeout => ErrorClass::DeadlineExceeded,
+        ErrorType::NotImplemented => ErrorClass::NotImplemented,
+        ErrorType::UnsupportedModality => ErrorClass::UnsupportedMedia,
+        ErrorType::None | ErrorType::Internal => ErrorClass::Internal,
+    }
 }
 
 /// Called with the request id when a request's first output token is observed.
@@ -2026,6 +2111,7 @@ impl InflightGuard {
             request_type,
             status: Status::Error,
             error_type: ErrorType::Internal,
+            failure: None,
             timer,
             request_id,
             span: tracing::Span::current(),
@@ -2071,11 +2157,19 @@ impl InflightGuard {
     pub fn mark_ok(&mut self) {
         self.status = Status::Success;
         self.error_type = ErrorType::None;
+        self.failure = None;
     }
 
     pub fn mark_error(&mut self, error_type: ErrorType) {
         self.status = Status::Error;
         self.error_type = error_type;
+        self.failure = None;
+    }
+
+    pub fn mark_failure(&mut self, error_type: ErrorType, failure: RequestFailure) {
+        self.status = Status::Error;
+        self.error_type = error_type;
+        self.failure = Some(failure);
     }
 
     fn request_completion(&self) -> RequestCompletion {
@@ -2108,7 +2202,7 @@ impl Drop for InflightGuard {
         let status_str = self.status.as_str();
         let finish_reason = self.request.finish_reason();
         match completion {
-            RequestCompletion::Error => {
+            RequestCompletion::Error | RequestCompletion::Cancelled => {
                 let detail = match self.error_type {
                     ErrorType::ResponseTimeout => "backend stream inactivity timeout",
                     ErrorType::Internal => "internal server error during processing",
@@ -2118,38 +2212,50 @@ impl Drop for InflightGuard {
                     ErrorType::Unavailable => "no backend worker available",
                     ErrorType::NotImplemented => "requested feature not implemented",
                     ErrorType::UnsupportedModality => "unsupported input modality",
-                    // `request_completion()` routes `(Error, Cancelled)` to
-                    // `RequestCompletion::Cancelled`, so only `None` reaches
-                    // here. `Cancelled` is listed to keep the match total
-                    // without a panic in a `Drop` impl.
-                    ErrorType::None | ErrorType::Cancelled => "unknown error",
+                    ErrorType::Cancelled => "cancelled before completion",
+                    ErrorType::None => "unknown error",
                 };
-                tracing::error!(
-                    request_id = %self.request_id,
-                    model = %self.model,
-                    endpoint = %self.endpoint,
-                    request_type = %self.request_type,
-                    status = %status_str,
-                    error_type = %self.error_type,
-                    error_detail = %detail,
-                    finish_reason = finish_reason.as_deref(),
-                    elapsed_ms = %elapsed_ms,
-                    "request completed"
+                let status = if completion == RequestCompletion::Cancelled {
+                    completion.as_str()
+                } else {
+                    status_str
+                };
+                let class = self
+                    .failure
+                    .as_ref()
+                    .map(|failure| failure.class().as_str());
+                let reason = self
+                    .failure
+                    .as_ref()
+                    .map(|failure| failure.reason().as_str());
+                let level = self.failure.as_ref().map_or_else(
+                    || error_log_level_for_metric(&self.error_type),
+                    |failure| error_log_level(failure.class()),
                 );
-            }
-            RequestCompletion::Cancelled => {
-                tracing::info!(
-                    request_id = %self.request_id,
-                    model = %self.model,
-                    endpoint = %self.endpoint,
-                    request_type = %self.request_type,
-                    status = %completion.as_str(),
-                    error_type = %self.error_type,
-                    error_detail = "cancelled before completion",
-                    finish_reason = finish_reason.as_deref(),
-                    elapsed_ms = %elapsed_ms,
-                    "request completed"
-                );
+                macro_rules! log_completion {
+                    ($level:expr) => {
+                        tracing::event!(
+                            $level,
+                            request_id = %self.request_id,
+                            model = %self.model,
+                            endpoint = %self.endpoint,
+                            request_type = %self.request_type,
+                            status,
+                            error_type = %self.error_type,
+                            error_detail = detail,
+                            class,
+                            reason,
+                            finish_reason = finish_reason.as_deref(),
+                            elapsed_ms = %elapsed_ms,
+                            "request completed"
+                        )
+                    };
+                }
+                match level {
+                    tracing::Level::DEBUG => log_completion!(tracing::Level::DEBUG),
+                    tracing::Level::WARN => log_completion!(tracing::Level::WARN),
+                    _ => log_completion!(tracing::Level::ERROR),
+                }
             }
             RequestCompletion::Success => {
                 tracing::info!(
@@ -4055,6 +4161,119 @@ mod tests {
                 "model label was modified; expected original casing to be preserved"
             );
         }
+    }
+
+    #[test]
+    fn semantic_severity_preserves_deadline_metric_classification() {
+        assert_eq!(
+            metric_error_type_for_class(ErrorClass::DeadlineExceeded),
+            ErrorType::Internal
+        );
+        assert_eq!(
+            error_log_level(ErrorClass::DeadlineExceeded),
+            tracing::Level::DEBUG
+        );
+        assert_eq!(
+            error_log_level(ErrorClass::RateLimited),
+            tracing::Level::WARN
+        );
+        assert_eq!(
+            error_log_level(ErrorClass::WorkerUnavailable),
+            tracing::Level::WARN
+        );
+        assert_eq!(error_log_level(ErrorClass::Internal), tracing::Level::ERROR);
+        assert_eq!(
+            error_log_level(ErrorClass::BackendProtocol),
+            tracing::Level::ERROR
+        );
+        assert_eq!(
+            error_log_level_for_metric(&ErrorType::Cancelled),
+            tracing::Level::DEBUG
+        );
+        assert_eq!(
+            error_log_level_for_metric(&ErrorType::Validation),
+            tracing::Level::DEBUG
+        );
+    }
+
+    #[test]
+    fn request_completion_retains_semantic_cause_and_metric_bucket() {
+        let metrics = Arc::new(Metrics::new());
+        let error = DynamoError::builder()
+            .class(ErrorClass::WorkerUnavailable)
+            .build();
+        let failure = RequestFailure::from_error(&error);
+        let mut guard = metrics.clone().create_inflight_guard(
+            "model",
+            Endpoint::Tensor,
+            false,
+            "unavailable-request",
+        );
+        guard.mark_failure(ErrorType::Unavailable, failure.clone());
+        assert_eq!(guard.failure.as_ref(), Some(&failure));
+        assert_eq!(
+            guard.failure.as_ref().unwrap().class(),
+            ErrorClass::Unavailable
+        );
+        assert_eq!(
+            guard.failure.as_ref().unwrap().reason().as_str(),
+            "backend.worker_unavailable"
+        );
+        assert_eq!(guard.request_completion(), RequestCompletion::Error);
+        drop(guard);
+        assert_eq!(
+            metrics
+                .request_counter
+                .with_label_values(&["model", "tensor", "unary", "error", "unavailable",])
+                .get(),
+            1
+        );
+    }
+
+    #[test]
+    fn successful_retry_clears_failed_attempt_cause() {
+        let metrics = Arc::new(Metrics::new());
+        let error = DynamoError::builder()
+            .class(ErrorClass::WorkerOverloaded)
+            .build();
+        let mut guard = metrics.clone().create_inflight_guard(
+            "model",
+            Endpoint::Completions,
+            false,
+            "retried-request",
+        );
+        guard.mark_failure(ErrorType::Overload, RequestFailure::from_error(&error));
+        guard.mark_ok();
+        assert!(guard.failure.is_none());
+        assert_eq!(guard.request_completion(), RequestCompletion::Success);
+        drop(guard);
+        assert_eq!(
+            metrics
+                .request_counter
+                .with_label_values(&[
+                    "model",
+                    "completions",
+                    "unary",
+                    "success",
+                    ErrorType::None.as_str()
+                ])
+                .get(),
+            1
+        );
+    }
+
+    #[test]
+    fn explicit_error_replaces_semantic_cause() {
+        let metrics = Arc::new(Metrics::new());
+        let error = DynamoError::builder()
+            .class(ErrorClass::WorkerOverloaded)
+            .build();
+        let mut guard =
+            metrics.create_inflight_guard("model", Endpoint::Tensor, false, "conversion-failure");
+        guard.mark_failure(ErrorType::Overload, RequestFailure::from_error(&error));
+        guard.mark_error(ErrorType::Internal);
+        assert!(guard.failure.is_none());
+        assert_eq!(guard.error_type(), &ErrorType::Internal);
     }
 
     #[test]

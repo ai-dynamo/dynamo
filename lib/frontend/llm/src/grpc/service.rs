@@ -14,7 +14,7 @@ use tonic::Status;
 use dynamo_error::{ErrorClass, http::SanitizedError, match_error_chain, request_was_unavailable};
 use dynamo_frontend_protocols::types::Annotated;
 use dynamo_http_server::disconnect::ConnectionHandle;
-use dynamo_metrics::request::InflightGuard;
+use dynamo_metrics::request::{InflightGuard, RequestFailure, metric_error_type_for_class};
 
 /// Match tonic's inbound size rejection when a downstream hop has a lower limit.
 /// Only internal errors include dispatch context.
@@ -29,6 +29,11 @@ pub(crate) fn dispatch_error_status(
         return Status::unavailable(SanitizedError::Unavailable.to_string());
     }
     Status::internal(format!("{internal_context}: {error}"))
+}
+
+pub(super) fn log_fold_error(error: &(dyn std::error::Error + 'static)) {
+    let failure = dynamo_error::DynamoError::from(error);
+    tracing::debug!(class = %failure.class(), reason = %failure.reason(), error = ?error, "Failed to fold completions stream");
 }
 
 /// This method will consume an AsyncEngineStream and monitor for disconnects or context cancellation.
@@ -46,18 +51,31 @@ pub fn grpc_monitor_for_disconnects<T>(
     mut stream_handle: ConnectionHandle,
 ) -> impl Stream<Item = Annotated<T>> {
     stream_handle.arm();
+    inflight_guard
+        .borrow_mut()
+        .mark_error(dynamo_metrics::request::ErrorType::Cancelled);
     async_stream::stream! {
+        let mut failed = false;
         tokio::pin!(stream);
         loop {
             tokio::select! {
                 event = stream.next() => {
                     match event {
                         Some(response) => {
+                            if let Some(error) = &response.error {
+                                inflight_guard.borrow_mut().mark_failure(
+                                    metric_error_type_for_class(error.class()),
+                                    RequestFailure::from_error(error),
+                                );
+                                failed = true;
+                            }
                             yield response;
                         }
                         None => {
                             // Stream ended normally
-                            inflight_guard.borrow_mut().mark_ok();
+                            if !failed {
+                                inflight_guard.borrow_mut().mark_ok();
+                            }
                             stream_handle.disarm();
                             break;
                         }
@@ -172,7 +190,7 @@ mod monitor_tests {
                 ok
             );
             assert_eq!(
-                self.request_count(RequestStatus::Error, ErrorType::Internal),
+                self.request_count(RequestStatus::Error, ErrorType::Cancelled),
                 err
             );
         }
@@ -275,6 +293,59 @@ mod monitor_tests {
         context_stop::<T>(endpoint).await;
         drop_unconsumed::<T>(endpoint).await;
         drop_partly_consumed::<T>(endpoint).await;
+    }
+
+    #[tokio::test]
+    async fn annotated_failure_survives_eof_and_keeps_its_completion_cause() {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let _interest_guard = crate::test_utils::tracing_interest_guard();
+        let mut output = tempfile::tempfile().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_max_level(tracing::Level::DEBUG)
+            .without_time()
+            .with_writer(output.try_clone().unwrap())
+            .finish();
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let (fixture, mut guard, handle) = setup(Endpoint::Tensor).await;
+        let error = dynamo_error::DynamoError::builder()
+            .class(dynamo_error::ErrorClass::WorkerUnavailable)
+            .build();
+        let stream = futures::stream::iter([Annotated::<()> {
+            data: None,
+            id: None,
+            event: Some("error".into()),
+            comment: None,
+            error: Some(error),
+        }]);
+        let items: Vec<_> =
+            grpc_monitor_for_disconnects(stream, fixture.context.clone(), &mut guard, handle)
+                .collect()
+                .await;
+        assert_eq!(items.len(), 1);
+        assert_eq!(guard.error_type(), &ErrorType::Unavailable);
+        drop(guard);
+        assert_eq!(
+            fixture.request_count(RequestStatus::Error, ErrorType::Unavailable),
+            1
+        );
+        assert_eq!(
+            fixture.request_count(RequestStatus::Success, ErrorType::None),
+            0
+        );
+        output.seek(SeekFrom::Start(0)).unwrap();
+        let mut logs = String::new();
+        output.read_to_string(&mut logs).unwrap();
+        let completed = logs
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|event| event["fields"]["message"] == "request completed")
+            .unwrap();
+        assert_eq!(completed["level"], "WARN");
+        assert_eq!(completed["fields"]["class"], "Unavailable");
+        assert_eq!(completed["fields"]["reason"], "backend.worker_unavailable");
+        assert_eq!(completed["fields"]["request_id"], "req");
     }
 
     #[tokio::test]

@@ -19,6 +19,10 @@ use futures::StreamExt;
 use serde_json::Value;
 use std::sync::Arc;
 use tower::ServiceExt;
+
+#[path = "../../../transports/src/test_utils.rs"]
+mod test_utils;
+
 type Input = SingleIn<PreprocessedRequest>;
 type Output = ManyOut<Annotated<LLMEngineOutput>>;
 const CANCELLED: StatusCode = match StatusCode::from_u16(499) {

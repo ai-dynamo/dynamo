@@ -227,11 +227,11 @@ impl SanitizedError {
         }
     }
 
-    /// Whether to log this category at `error!` (true) or `debug!` (false).
-    /// Cancellations are client-driven and routinely fire on disconnect, so
-    /// they stay at debug to avoid drowning real errors.
+    /// Whether to log this category at `error!`. Cancellations are
+    /// client-driven and overload rejections are expected under load, so
+    /// callers log them below `error!` to keep it for real faults.
     pub fn log_as_error(self) -> bool {
-        !matches!(self, SanitizedError::Cancelled)
+        !matches!(self, SanitizedError::Cancelled | SanitizedError::Overloaded)
     }
 }
 

@@ -708,6 +708,8 @@ fn dispatch_error(
     parent_context.kill();
     if cause.status.as_u16() == 499 {
         tracing::debug!(%request_id, "System One request cancelled");
+    } else if cause.is_capacity_exhausted {
+        tracing::warn!(%request_id, error = %cause.detail, "System One scoring failed");
     } else {
         tracing::error!(%request_id, error = %cause.detail, "System One scoring failed");
     }
