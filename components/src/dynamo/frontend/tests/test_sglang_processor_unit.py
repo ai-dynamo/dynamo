@@ -105,6 +105,7 @@ from dynamo.llm.exceptions import (
     Unknown,
     WorkerUnavailable,
 )
+from dynamo.sglang.request_handlers.llm.decode_handler import DecodeWorkerHandler
 from dynamo.sglang.thinking_budget import apply_thinking_budget
 
 # Needs sglang packages (gpu_1 container), but does not allocate GPU VRAM.
@@ -207,7 +208,7 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
             assert build_sglang_logprob_kwargs(result["output_options"]) == {}
 
     def test_defaults(self):
-        """Default sampling options when request has minimal fields."""
+        """Omitted sampling fields stay unset for the worker to fill."""
         result = _build_dynamo_preproc(
             {"model": "test", "messages": []},
             prompt_token_ids=[1, 2, 3],
@@ -218,16 +219,41 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
         assert result["token_ids"] == [1, 2, 3]
         sampling = result["sampling_options"]
         assert sampling["n"] == 1
-        assert sampling["temperature"] == 1.0
-        assert sampling["top_p"] == 1.0
-        assert sampling["top_k"] == -1  # 0 -> -1 for SGLang
-        assert sampling["min_p"] == 0.0
+        assert sampling["temperature"] is None
+        assert sampling["top_p"] is None
+        assert sampling["top_k"] is None
+        assert sampling["min_p"] is None
         assert sampling["presence_penalty"] == 0.0
         assert sampling["frequency_penalty"] == 0.0
-        assert sampling["repetition_penalty"] == 1.0
+        assert sampling["repetition_penalty"] is None
         assert sampling["seed"] is None
         assert sampling["logit_bias"] is None
         assert "watermarking" not in sampling
+
+    @pytest.mark.core
+    def test_omitted_sampling_fields_get_model_defaults_on_worker(self):
+        """The SGLang worker fills omitted fields from generation_config.json."""
+        handler = object.__new__(DecodeWorkerHandler)
+        handler.use_sglang_tokenizer = False
+        handler.config = types.SimpleNamespace(
+            server_args=types.SimpleNamespace(),
+            dynamo_args=types.SimpleNamespace(enable_rl=False),
+        )
+        defaults = {
+            "temperature": 0.6,
+            "top_p": 0.95,
+            "top_k": 20,
+            "min_p": 0.05,
+            "repetition_penalty": 1.05,
+        }
+        handler._default_sampling_params = defaults
+        preproc = _build_dynamo_preproc(
+            {"model": MODEL, "messages": []}, [1], MODEL, None
+        )
+
+        params = handler._build_sampling_params(preproc)
+
+        assert {key: params.get(key) for key in defaults} == defaults
 
     @pytest.mark.core
     @pytest.mark.parametrize(

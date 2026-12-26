@@ -37,6 +37,8 @@ CUDA_VISIBLE_DEVICES=0 python -m dynamo.sglang \
   --kv-events-config '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:5557"}'
 ```
 
+When the request omits `temperature`, `top_p`, `top_k`, `min_p` or `repetition_penalty`, the worker fills it from the model's `generation_config.json`, as `sglang.launch_server` does. To use SGLang's built-in defaults instead, start the worker with `--sampling-defaults openai`.
+
 ## DeepSeek Prompt Encoding
 
 For DeepSeek V4 and V4.1 checkpoints identified by checkpoint metadata, the processor prefers SGLang's recipe renderer when that module is available, including when the tokenizer has a chat template. An explicit `--chat-template` override takes precedence over checkpoint encoding. If SGLang lacks the recipe renderer and the tokenizer supplies a chat template, Dynamo uses the tokenizer's template.
