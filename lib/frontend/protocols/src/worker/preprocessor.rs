@@ -528,10 +528,11 @@ pub struct PreprocessedRequest {
     pub migration_link: Option<TraceLink>,
 
     /// Decoder state from the previous attempt, carried into a migration retry so the
-    /// fresh decoder can restore withheld stop-filter text and replay any token IDs still
-    /// buffered by incremental detokenization. `RetryManager` sets it and `Backend`
-    /// consumes it in the same frontend process; `#[serde(skip)]` prevents it from reaching
-    /// a remote worker.
+    /// fresh decoder can restore withheld stop-filter text, replay any token IDs still
+    /// buffered by incremental detokenization, and resume the inline-reasoning exemption
+    /// phase where it actually stands. `RetryManager` sets it and `Backend` consumes it
+    /// in the same frontend process; `#[serde(skip)]` prevents it from reaching a remote
+    /// worker.
     #[builder(default)]
     #[serde(skip)]
     pub jail_seed: Option<DecoderCheckpoint>,

@@ -3745,6 +3745,7 @@ dependencies = [
  "dynamo-memory",
  "dynamo-metrics",
  "dynamo-model-card",
+ "dynamo-model-card-types",
  "dynamo-multimodal",
  "dynamo-parsers",
  "dynamo-parsers-v2",

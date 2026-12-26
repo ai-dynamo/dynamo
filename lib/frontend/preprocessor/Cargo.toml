@@ -54,6 +54,7 @@ dynamo-lora = { workspace = true }
 dynamo-memory = { workspace = true }
 dynamo-metrics = { workspace = true }
 dynamo-model-card = { workspace = true }
+dynamo-model-card-types = { workspace = true }
 dynamo-runtime = { workspace = true }
 dynamo-telemetry = { workspace = true }
 

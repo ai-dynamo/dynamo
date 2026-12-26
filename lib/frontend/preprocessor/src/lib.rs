@@ -3988,9 +3988,6 @@ impl OpenAIPreprocessor {
                 "thinking_token_budget is not supported with GPT-OSS structured output on SGLang",
             ));
         }
-        builder.stop_conditions(stop_conditions);
-        builder.sampling_options(request.extract_sampling_options()?);
-
         // Some parsers rely on `<|tool_call>`, `<|channel>`, etc. being
         // visible in the decoded text. The default `skip_special_tokens=true`
         // strips them and silently bypasses parsing. Mirror upstream's
@@ -4028,6 +4025,32 @@ impl OpenAIPreprocessor {
                 );
             });
         }
+
+        // kimi_k3 emits reasoning inline: a stop string quoted in reasoning must not end
+        // generation, so the decoder ignores user stop strings until the reasoning closer
+        // passes. Enabled only when it protects real stop strings and can exit: a chat
+        // pipeline (raw completions carry no markers), a non-empty stop list (otherwise
+        // pure overhead), decoding that preserves markers, and thinking on (off opens
+        // the response channel in the prompt). Whether a bare-JSON grammar suppresses
+        // markers depends on the selected decode worker and is resolved in
+        // Backend::generate.
+        if self.chat_pipeline
+            && stop_conditions
+                .stop
+                .as_ref()
+                .is_some_and(|stop| !stop.is_empty())
+            && dynamo_frontend_protocols::openai::chat_completions::unified_parser::selected_family(
+                self.tool_call_parser.as_deref(),
+                self.runtime_config.reasoning_parser.as_deref(),
+            ) == Some(dynamo_model_card_types::parser_family::KIMI_K3_UNIFIED_FAMILY)
+            && !output_options.skip_special_tokens.unwrap_or(true)
+            && dynamo_renderer::thinking_bool_from_args(request.chat_template_args()) != Some(false)
+        {
+            stop_conditions.stop_exempt_until = Some("<|close|>think".to_string());
+        }
+
+        builder.stop_conditions(stop_conditions);
+        builder.sampling_options(request.extract_sampling_options()?);
         builder.output_options(output_options);
         builder.annotations(request.annotations().unwrap_or_default());
         builder.mdc_sum(Some(self.envelope.mdcsum.clone()));
@@ -12146,6 +12169,301 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn kimi_k3_stop_exemption_requires_resolved_marker_preservation() {
+        let mut card = ModelDeploymentCard::load_from_disk(
+            "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
+            None,
+        )
+        .unwrap();
+        card.model_type = dynamo_model_card::model_type::ModelType::empty();
+        card.runtime_config.tool_call_parser = Some("kimi_k3".into());
+        card.runtime_config.reasoning_parser = Some("kimi_k3".into());
+        let preprocessor = OpenAIPreprocessor::new(card).unwrap();
+
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "answer"}],
+            "stop": ["</block>"]
+        }))
+        .unwrap();
+        let (preprocessed, _, _) = preprocessor
+            .preprocess_request(&request, None)
+            .await
+            .unwrap();
+        assert_eq!(preprocessed.stop_conditions.stop_exempt_until, None);
+
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "answer"}],
+            "stop": ["</block>"],
+            "skip_special_tokens": false
+        }))
+        .unwrap();
+        let (preprocessed, _, _) = preprocessor
+            .preprocess_request(&request, None)
+            .await
+            .unwrap();
+        assert!(preprocessed.stop_conditions.stop_exempt_until.is_some());
+    }
+
+    #[tokio::test]
+    async fn kimi_k3_stop_exemption_requires_preserved_markers() {
+        let mut card = ModelDeploymentCard::load_from_disk(
+            "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
+            None,
+        )
+        .unwrap();
+        card.model_type = dynamo_model_card::model_type::ModelType::Chat;
+        card.runtime_config.tool_call_parser = Some("kimi_k3".into());
+        card.runtime_config.reasoning_parser = Some("kimi_k3".into());
+        let preprocessor = OpenAIPreprocessor::new(card).unwrap();
+
+        // Unset and explicit false keep the exemption (decoding preserves the markers);
+        // explicit true strips them, so the exemption could never exit and must not start.
+        for (skip_special_tokens, expected_exempt) in
+            [(None, true), (Some(false), true), (Some(true), false)]
+        {
+            let mut value = serde_json::json!({
+                "model": "test",
+                "messages": [{"role": "user", "content": "answer"}],
+                "stop": ["</block>"]
+            });
+            if let Some(skip) = skip_special_tokens {
+                value["skip_special_tokens"] = serde_json::json!(skip);
+            }
+            let request: NvCreateChatCompletionRequest = serde_json::from_value(value).unwrap();
+            let (preprocessed, _, _) = preprocessor
+                .preprocess_request(&request, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                preprocessed.stop_conditions.stop_exempt_until.is_some(),
+                expected_exempt,
+                "skip_special_tokens={skip_special_tokens:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn kimi_k3_stop_exemption_skipped_when_thinking_off() {
+        let mut card = ModelDeploymentCard::load_from_disk(
+            "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
+            None,
+        )
+        .unwrap();
+        card.model_type = dynamo_model_card::model_type::ModelType::Chat;
+        card.runtime_config.tool_call_parser = Some("kimi_k3".into());
+        card.runtime_config.reasoning_parser = Some("kimi_k3".into());
+        let preprocessor = OpenAIPreprocessor::new(card).unwrap();
+        let mut cases: Vec<(&str, NvCreateChatCompletionRequest)> = vec![
+            (
+                "thinking: false",
+                serde_json::from_value(serde_json::json!({
+                    "model": "test",
+                    "messages": [{"role": "user", "content": "answer"}],
+                    "stop": ["</block>"],
+                    "chat_template_args": {"thinking": false}
+                }))
+                .unwrap(),
+            ),
+            (
+                "enable_thinking: false",
+                serde_json::from_value(serde_json::json!({
+                    "model": "test",
+                    "messages": [{"role": "user", "content": "answer"}],
+                    "stop": ["</block>"],
+                    "chat_template_args": {"enable_thinking": false}
+                }))
+                .unwrap(),
+            ),
+            (
+                "named tool choice",
+                serde_json::from_value(serde_json::json!({
+                    "model": "test",
+                    "messages": [{"role": "user", "content": "answer"}],
+                    "stop": ["</block>"],
+                    "tools": [{"type": "function", "function": {"name": "f", "description": "", "parameters": {}}}],
+                    "tool_choice": {"type": "function", "function": {"name": "f"}}
+                }))
+                .unwrap(),
+            ),
+        ];
+        OpenAIPreprocessor::normalize_kimi_k3_named_tool_choice(&mut cases[2].1, Some("kimi_k3"));
+        for (label, request) in cases {
+            let (preprocessed, _, _) = preprocessor
+                .preprocess_request(&request, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                preprocessed.stop_conditions.stop_exempt_until, None,
+                "{label}: exemption must not start when thinking is off"
+            );
+        }
+
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "answer"}],
+            "stop": ["</block>"],
+            "chat_template_args": {"thinking": true}
+        }))
+        .unwrap();
+        let (preprocessed, _, _) = preprocessor
+            .preprocess_request(&request, None)
+            .await
+            .unwrap();
+        assert!(preprocessed.stop_conditions.stop_exempt_until.is_some());
+    }
+
+    #[tokio::test]
+    async fn kimi_k3_stop_exemption_requires_stop_strings() {
+        let mut card = ModelDeploymentCard::load_from_disk(
+            "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
+            None,
+        )
+        .unwrap();
+        card.model_type = dynamo_model_card::model_type::ModelType::Chat;
+        card.runtime_config.tool_call_parser = Some("kimi_k3".into());
+        card.runtime_config.reasoning_parser = Some("kimi_k3".into());
+        let preprocessor = OpenAIPreprocessor::new(card).unwrap();
+
+        for (label, stop) in [
+            ("unset", serde_json::Value::Null),
+            ("empty list", serde_json::json!([])),
+        ] {
+            let mut value = serde_json::json!({
+                "model": "test",
+                "messages": [{"role": "user", "content": "answer"}]
+            });
+            if !stop.is_null() {
+                value["stop"] = stop;
+            }
+            let request: NvCreateChatCompletionRequest = serde_json::from_value(value).unwrap();
+            let (preprocessed, _, _) = preprocessor
+                .preprocess_request(&request, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                preprocessed.stop_conditions.stop_exempt_until, None,
+                "{label}: no stop strings, no exemption"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn kimi_k3_stop_exemption_skipped_for_raw_completions() {
+        let mut card = ModelDeploymentCard::load_from_disk(
+            "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
+            None,
+        )
+        .unwrap();
+        card.runtime_config.tool_call_parser = Some("kimi_k3".into());
+        card.runtime_config.reasoning_parser = Some("kimi_k3".into());
+        let tokenizer = card.tokenizer().unwrap();
+        let completions = OpenAIPreprocessor::new_for_completions(card, tokenizer).unwrap();
+
+        let request: NvCreateCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test-model",
+            "prompt": "prefix",
+            "stop": ["</block>"]
+        }))
+        .unwrap();
+        let (preprocessed, _, _) = completions
+            .preprocess_request(&request, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            preprocessed.stop_conditions.stop_exempt_until, None,
+            "raw completions must keep normal stop matching"
+        );
+    }
+
+    #[tokio::test]
+    async fn kimi_k3_builder_gate_is_grammar_timing_agnostic() {
+        use dynamo_model_card::local_model::runtime_config::{
+            StructuralTagConfig, TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
+            TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY,
+        };
+
+        // (label, published EXCLUDES_REASONING, published REASONING_GATE,
+        //  structural tags configured, exemption expected)
+        for (label, excludes_reasoning, reasoning_gate, structural_tags, expect_exempt) in [
+            (
+                "vLLM grammar owns output from token 0",
+                Some(false),
+                None,
+                false,
+                true,
+            ),
+            (
+                "unknown worker contract keeps exemption",
+                None,
+                None,
+                false,
+                true,
+            ),
+            (
+                "engine reasoning parser holds grammar back",
+                Some(true),
+                None,
+                false,
+                true,
+            ),
+            (
+                "SGLang request gate waits for reasoning",
+                None,
+                Some(true),
+                false,
+                true,
+            ),
+            ("structural tags frame the answer", None, None, true, true),
+        ] {
+            let mut card = ModelDeploymentCard::load_from_disk(
+                "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
+                None,
+            )
+            .unwrap();
+            card.model_type = dynamo_model_card::model_type::ModelType::Chat;
+            card.runtime_config.tool_call_parser = Some("kimi_k3".into());
+            card.runtime_config.reasoning_parser = Some("kimi_k3".into());
+            if let Some(value) = excludes_reasoning {
+                card.runtime_config
+                    .set_engine_specific(
+                        TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
+                        value,
+                    )
+                    .unwrap();
+            }
+            if let Some(value) = reasoning_gate {
+                card.runtime_config
+                    .set_engine_specific(TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY, value)
+                    .unwrap();
+            }
+            if structural_tags {
+                card.runtime_config.structural_tag = Some(StructuralTagConfig::default());
+            }
+            let preprocessor = OpenAIPreprocessor::new(card).unwrap();
+
+            let request: NvCreateChatCompletionRequest =
+                serde_json::from_value(serde_json::json!({
+                    "model": "test",
+                    "messages": [{"role": "user", "content": "answer"}],
+                    "response_format": {"type": "json_object"},
+                    "stop": ["</block>"]
+                }))
+                .unwrap();
+            let (preprocessed, _, _) = preprocessor
+                .preprocess_request(&request, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                preprocessed.stop_conditions.stop_exempt_until.is_some(),
+                expect_exempt,
+                "{label}"
+            );
         }
     }
 
