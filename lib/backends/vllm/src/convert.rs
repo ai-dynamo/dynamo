@@ -248,6 +248,28 @@ pub(crate) fn build_generate_request(
     } = take_sampling_extensions(&mut extra_args)?;
     let kv = build_kv_parameters(extra_args, prefill_result, encoder_result, cache_salt, mode)?;
 
+    let raw_video = media.iter().any(|item| {
+        item.modality() == pb::Modality::Video
+            && matches!(
+                item.source,
+                Some(pb::media_item::Source::Url(_) | pb::media_item::Source::DataUri(_))
+            )
+    });
+    let media_io_kwargs = request
+        .media_io_kwargs
+        .filter(|_| mode == DisaggregationMode::Aggregated)
+        .and_then(|kwargs| {
+            if raw_video {
+                kwargs
+                    .pointer("/video/fps")
+                    .map(|fps| serde_json::json!({"video": {"fps": fps}}))
+            } else {
+                Some(kwargs)
+            }
+        })
+        .map(|kwargs| json_to_struct_v14(kwargs, "media_io_kwargs"))
+        .transpose()?;
+
     Ok(pb::GenerateRequest {
         request_id,
         model: String::new(),
@@ -308,7 +330,7 @@ pub(crate) fn build_generate_request(
         lora_name,
         watermarking: sampling.watermarking,
         engine_reasoning_gate,
-        media_io_kwargs: None,
+        media_io_kwargs,
         stream_interval: None,
         kv_hints,
         extra_args_json: None,
@@ -1551,6 +1573,12 @@ impl ResponseState {
             // the frontend matches a stop string it cancels the stream, and vLLM's
             // terminal response never arrives.
             self.attach_prompt_data(&mut mapped);
+            if self.has_media && self.completion_tokens == num_tokens {
+                mapped.completion_usage = Some(self.completion_usage(
+                    self.reported_completion_tokens(),
+                    self.prompt_cached_tokens,
+                ));
+            }
             return Ok(Some(mapped));
         };
         if finish.num_output_tokens != self.completion_tokens {

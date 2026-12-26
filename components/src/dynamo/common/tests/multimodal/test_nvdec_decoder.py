@@ -25,7 +25,11 @@ def _clear_cache():
 
 
 def _fake_pynv(
-    num_frames: int = 10, h: int = 4, w: int = 6, reuse_buffer: bool = False
+    num_frames: int = 10,
+    h: int = 4,
+    w: int = 6,
+    reuse_buffer: bool = False,
+    reads: list[int] | None = None,
 ):
     """A stand-in PyNvVideoCodec module returning deterministic HWC uint8 frames."""
     mod = types.ModuleType("PyNvVideoCodec")
@@ -44,6 +48,8 @@ def _fake_pynv(
             return self._n
 
         def __getitem__(self, i):
+            if reads is not None:
+                reads.append(i)
             if reuse_buffer:
                 self._frame.fill(i % 256)
                 return self._frame
@@ -222,6 +228,7 @@ def test_decode_preserves_frames_when_decoder_reuses_host_buffer(
         "fps": 30.0,
         "frames_indices": expected_indices,
         "total_num_frames": total,
+        "duration": total / 30.0,
         "do_sample_frames": len(expected_indices) == total,
     }
 
@@ -252,6 +259,79 @@ def test_decode_samples_uniformly(monkeypatch):
     _, meta = nd.decode_video_nvdec(b"x", num_frames=10)
     assert meta["frames_indices"][0] == 0
     assert meta["frames_indices"][-1] == 99
+
+
+def test_decode_uses_the_given_frame_selector(monkeypatch):
+    monkeypatch.setitem(sys.modules, "PyNvVideoCodec", _fake_pynv(num_frames=100))
+    monkeypatch.setattr(
+        nd, "_frame_to_rgb_hwc", lambda f: np.asarray(f, dtype=np.uint8)
+    )
+    frames, meta = nd.decode_video_nvdec(
+        b"x", num_frames=32, select_indices=lambda total, fps: [50, 0, 99, 99]
+    )
+    assert meta["frames_indices"] == [0, 50, 99]
+    assert [int(f[0, 0, 0]) for f in frames] == [0, 50, 99]
+
+    # GLM-GA's even count: the last frame repeats, the indices do not.
+    frames, meta = nd.decode_video_nvdec(
+        b"x", num_frames=32, select_indices=lambda t, f: [0, 50, 99], pad_to_even=True
+    )
+    assert meta["frames_indices"] == [0, 50, 99]
+    assert [int(f[0, 0, 0]) for f in frames] == [0, 50, 99, 99]
+    _, padded_meta = nd.decode_video_nvdec(
+        b"x",
+        num_frames=32,
+        select_indices=lambda t, f: [0, 50, 99],
+        pad_to_even=True,
+        pad_indices=True,
+    )
+    assert padded_meta["frames_indices"] == [0, 50, 99, 99]
+
+    with pytest.raises(RuntimeError, match="outside"):
+        nd.decode_video_nvdec(b"x", num_frames=32, select_indices=lambda t, f: [100])
+
+
+def _no_frames(total, fps):
+    return []
+
+
+def test_decode_rejects_an_empty_model_sample(monkeypatch):
+    monkeypatch.setitem(sys.modules, "PyNvVideoCodec", _fake_pynv(num_frames=3))
+    monkeypatch.setattr(
+        nd, "_frame_to_rgb_hwc", lambda f: np.asarray(f, dtype=np.uint8)
+    )
+    with pytest.raises(nd.VideoSamplingError, match="selected no frames"):
+        nd.decode_video_nvdec(b"x", num_frames=32, select_indices=_no_frames)
+
+
+def test_decode_rejects_frames_over_the_byte_limit(monkeypatch):
+    """The limit is checked after one frame, before the rest are decoded."""
+    read = []
+    monkeypatch.setitem(
+        sys.modules, "PyNvVideoCodec", _fake_pynv(num_frames=100, reads=read)
+    )
+
+    def _to_rgb(frame):
+        return np.asarray(frame, dtype=np.uint8)
+
+    monkeypatch.setattr(nd, "_frame_to_rgb_hwc", _to_rgb)
+    # Each fake frame is 4 x 6 RGB: 72 bytes.
+    with pytest.raises(nd.DecodedVideoTooLargeError, match="216 bytes"):
+        nd.decode_video_nvdec(
+            b"x",
+            num_frames=32,
+            select_indices=lambda t, f: [0, 50, 99],
+            max_decoded_bytes=215,
+        )
+    assert read == [0]
+
+    frames, _ = nd.decode_video_nvdec(
+        b"x",
+        num_frames=32,
+        select_indices=lambda t, f: [0, 50, 99],
+        max_decoded_bytes=216,
+    )
+    assert frames.nbytes == 216
 
 
 def test_decode_caps_at_total_frames(monkeypatch):
@@ -394,3 +474,17 @@ def test_decode_metadata_fps_is_nonzero(monkeypatch):
     monkeypatch.setitem(sys.modules, "PyNvVideoCodec", _fake_pynv(num_frames=10))
     _, metadata = nd.decode_video_nvdec(b"x", num_frames=4)
     assert metadata["fps"] > 0
+
+
+@pytest.mark.parametrize(
+    "error",
+    [ValueError("video is longer than 384 seconds"), ZeroDivisionError("invalid fps")],
+)
+def test_decode_preserves_sampler_validation_errors(monkeypatch, error):
+    monkeypatch.setitem(sys.modules, "PyNvVideoCodec", _fake_pynv(num_frames=100))
+
+    def select(total, fps):
+        raise error
+
+    with pytest.raises(nd.VideoSamplingError, match=str(error)):
+        nd.decode_video_nvdec(b"x", num_frames=32, select_indices=select)

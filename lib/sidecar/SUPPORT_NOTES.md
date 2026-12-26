@@ -24,7 +24,7 @@ uv run examples/common/large_multimodal_request.py
 
 ## vLLM
 
-The standard generation path requires one completion per request (`n=1`). It accepts image, video, and audio input. It does not accept prompt embeddings or per-request `mm_processor_kwargs`. The sidecar provides basic structured output. It supports fewer constraint controls than the in-process backend.
+The standard generation path requires one completion per request (`n=1`). It accepts image, video, and audio input. In aggregated mode, it forwards per-request `media_io_kwargs` to vLLM; for video URL and data-URI input, it forwards only `video.fps`. Disaggregated modes omit these options so prefill and decode keep the same sampling policy during an upgrade. It does not accept prompt embeddings or per-request `mm_processor_kwargs`. The sidecar provides basic structured output. It supports fewer constraint controls than the in-process backend.
 
 The sidecar forwards the router's KV hint to aggregated and prefill requests. The vLLM gRPC API carries each hint action's payload as a `google.protobuf.Struct`, whose numbers are doubles. A 64-bit block hash in `kv.fetch` is an example of an integer above 2^53. If a payload holds such an integer, the sidecar drops that action with a warning. The request runs without the action.
 

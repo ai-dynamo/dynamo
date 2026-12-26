@@ -39,7 +39,12 @@ from dynamo.common.multimodal.routing_utils import (
     build_mm_routing_info_from_features,
     mm_content_hash_hex,
 )
+from dynamo.common.multimodal.video_loader import (
+    portable_video_io_defaults,
+    uniform_video_backend,
+)
 from dynamo.common.utils import nvtx_utils as _nvtx
+from dynamo.common.utils.media_decoder import configured_video_num_frames
 from dynamo.frontend.frontend_args import FrontendConfig
 from dynamo.llm import ModelCardInstanceId, PythonAsyncEngine, RoutedEngine
 from dynamo.llm.exceptions import (
@@ -770,6 +775,7 @@ class VllmProcessor:
         structural_tag_backend: str | None = None,
     ):
         self.tokenizer = tokenizer
+        self.video_num_frames = configured_video_num_frames()
         self.input_processor = input_processor
         self.routed_engine = routed_engine
         self.output_processor = output_processor
@@ -1033,6 +1039,7 @@ class VllmProcessor:
                 backend_defers_grammar=self.backend_defers_grammar,
                 structural_tag_backend=self.structural_tag_backend,
                 request_id=context.id() if context is not None else request_id,
+                video_num_frames=self.video_num_frames,
             )
 
         request_for_sampling = pre.request_for_sampling
@@ -1218,6 +1225,15 @@ class VllmProcessor:
             if not all_transferred:
                 if mm_data:
                     dynamo_preproc["multi_modal_data"] = mm_data
+                    if mm_data.get("video_url"):
+                        mm_routing_info = None
+                        extra_args = dynamo_preproc.get("extra_args") or {}
+                        extra_args.pop("mm_hashes", None)
+                        extra_args.pop("mm_hashes_by_modality", None)
+                    if request_for_sampling.media_io_kwargs is not None:
+                        dynamo_preproc[
+                            "media_io_kwargs"
+                        ] = request_for_sampling.media_io_kwargs
 
             # Forward mm_processor_kwargs (e.g. use_audio_in_video) to the backend.
             if request_for_sampling.mm_processor_kwargs is not None:
@@ -1721,6 +1737,14 @@ class EngineFactory:
             value = getattr(self.flags, name, None)
             if value is not None:
                 model_config_kwargs[name] = value
+        video_io_defaults = (
+            mdc.runtime_config().get("runtime_data", {}).get("vllm_video_io_defaults")
+        )
+        if video_io_defaults is not None:
+            video_io_defaults = portable_video_io_defaults(video_io_defaults)
+            if video_io_defaults.pop("uniform_sampling", False):
+                video_io_defaults["video_backend"] = uniform_video_backend({})
+            model_config_kwargs["media_io_kwargs"] = {"video": video_io_defaults}
         model_config = ModelConfig(**model_config_kwargs)
         # Use processor_only cache so tensor data persists across requests.
         # The default "lru" sender cache drops tensor data on cache hits

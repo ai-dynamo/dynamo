@@ -21,31 +21,26 @@ def build_frontend_image_decoder_options(
     return {"limits": {"max_alloc": max_alloc}}
 
 
-def _video_num_frames() -> int:
+def configured_video_num_frames() -> int | None:
+    """A positive ``DYN_MM_VIDEO_NUM_FRAMES``; ``None`` when unset or invalid."""
     raw = os.getenv(DYN_MM_VIDEO_NUM_FRAMES, "").strip()
     if not raw:
-        return DEFAULT_FRONTEND_VIDEO_NUM_FRAMES
+        return None
 
     try:
         value = int(raw)
     except ValueError:
-        logger.warning(
-            "Ignoring invalid %s=%r; using %s",
-            DYN_MM_VIDEO_NUM_FRAMES,
-            raw,
-            DEFAULT_FRONTEND_VIDEO_NUM_FRAMES,
-        )
-        return DEFAULT_FRONTEND_VIDEO_NUM_FRAMES
+        logger.warning("Ignoring invalid %s=%r", DYN_MM_VIDEO_NUM_FRAMES, raw)
+        return None
 
     if value <= 0:
-        logger.warning(
-            "Ignoring non-positive %s=%r; using %s",
-            DYN_MM_VIDEO_NUM_FRAMES,
-            raw,
-            DEFAULT_FRONTEND_VIDEO_NUM_FRAMES,
-        )
-        return DEFAULT_FRONTEND_VIDEO_NUM_FRAMES
+        logger.warning("Ignoring non-positive %s=%r", DYN_MM_VIDEO_NUM_FRAMES, raw)
+        return None
     return value
+
+
+def _video_num_frames() -> int:
+    return configured_video_num_frames() or DEFAULT_FRONTEND_VIDEO_NUM_FRAMES
 
 
 def enable_frontend_video_decoding(media_decoder: Any) -> None:

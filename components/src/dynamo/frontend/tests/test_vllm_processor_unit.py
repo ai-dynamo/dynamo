@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+import vllm.envs as vllm_envs
 from _routed_engine_fakes import FakeRoutedEngine as _FakeRoutedEngine
 from _routed_engine_fakes import FakeRoutedItem
 from _routed_engine_fakes import reported_tokens as _reported_tokens
@@ -1522,6 +1523,41 @@ async def test_generator_cache_salt_survives_multimodal_metadata(
 @pytest.mark.asyncio
 @pytest.mark.multimodal
 @pytest.mark.parametrize(
+    "video_io_defaults,expected_video_defaults",
+    [
+        (None, None),
+        ({}, {}),
+        ({"fps": 1, "max_frames": 32}, {"fps": 1, "max_frames": 32}),
+        (
+            {
+                "fps": 1,
+                "max_frames": 32,
+                "uniform_sampling": True,
+                "video_backend": "pynvvideocodec",
+                "device": "cuda",
+                "pool_size": 2,
+                "seek_mode": "approximate",
+            },
+            {"fps": 1, "max_frames": 32, "video_backend": "opencv"},
+        ),
+        (
+            {"fps": 1, "uniform_sampling": True},
+            {"fps": 1, "video_backend": "opencv"},
+        ),
+        ({"uniform_sampling": True}, {"video_backend": "opencv"}),
+        ({"video_backend": "opencv"}, {"video_backend": "opencv"}),
+    ],
+    ids=[
+        "old-worker",
+        "empty-defaults",
+        "configured-defaults",
+        "remote-gpu-decoder",
+        "uniform-sampler-with-fps",
+        "portable-uniform-sampler",
+        "legacy-uniform-reader",
+    ],
+)
+@pytest.mark.parametrize(
     ("frontend_flags", "expected_options"),
     [
         pytest.param({}, {}, id="omitted"),
@@ -1563,15 +1599,27 @@ async def test_chat_factory_forwards_renderer_and_mm_cache_options(
     tmp_path,
     frontend_flags,
     expected_options,
+    video_io_defaults,
+    expected_video_defaults,
 ):
     # Stop at the configuration boundary: this test needs no model or renderer.
     config_error = ValueError("model configuration boundary")
     model_config = Mock(side_effect=config_error)
     monkeypatch.setattr(vllm_processor_module, "ModelConfig", model_config)
+    getattr_env = vllm_envs.__getattr__
+    monkeypatch.setattr(
+        vllm_envs, "__getattr__", getattr(getattr_env, "__wrapped__", getattr_env)
+    )
+    monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", "qwen3_vl")
+    runtime_data = (
+        {"vllm_video_io_defaults": video_io_defaults}
+        if video_io_defaults is not None
+        else {}
+    )
     mdc = SimpleNamespace(
         model_type=lambda: SimpleNamespace(supports_chat=lambda: True),
         local_dir=lambda: str(tmp_path),
-        runtime_config=lambda: {},
+        runtime_config=lambda: {"runtime_data": runtime_data},
     )
     factory = vllm_processor_module.EngineFactory(
         SimpleNamespace(preprocess_workers=0, trust_remote_code=False),
@@ -1582,6 +1630,11 @@ async def test_chat_factory_forwards_renderer_and_mm_cache_options(
         await factory.chat_engine_factory(None, mdc, None)
 
     assert exc_info.value is config_error
+    expected_media_options = (
+        {"media_io_kwargs": {"video": expected_video_defaults}}
+        if video_io_defaults is not None
+        else {}
+    )
     model_config.assert_called_once_with(
         model=str(tmp_path),
         tokenizer_mode="auto",
@@ -1589,6 +1642,7 @@ async def test_chat_factory_forwards_renderer_and_mm_cache_options(
         trust_remote_code=False,
         max_logprobs=-1,
         **expected_options,
+        **expected_media_options,
     )
 
 
@@ -4286,7 +4340,9 @@ class TestReasoningParserGuidanceForwarding:
         result = await self._preprocess(
             tokenizer,
             reasoning_parser_class=_ModelConfigGatedReasoningParser,
-            model_config=SimpleNamespace(architecture="CohereForCausalLM"),
+            model_config=SimpleNamespace(
+                architecture="CohereForCausalLM", multimodal_config=None
+            ),
         )
 
         assert result.guided_decoding == {"structural_tag": '{"format": "reasoning"}'}
@@ -8188,3 +8244,310 @@ async def test_kimi_k3_sparse_result_native_renderer(
         model_config=model_config,
     )
     assert reversed_result.prompt_token_ids == canonical_result.prompt_token_ids
+
+
+@pytest.mark.multimodal
+@pytest.mark.parametrize(
+    "env_num_frames,video_kwargs,backend",
+    [
+        (None, {"num_frames": 8}, "opencv"),
+        ("4", {"num_frames": 8}, "pynvvideocodec"),
+        ("4", {"fps": 1}, "opencv"),
+        (None, {"fps": 1}, "pynvvideocodec"),
+        (None, {"fps": -1}, "opencv"),
+        ("4", {"fps": -1}, "pynvvideocodec"),
+    ],
+)
+def test_chat_render_preserves_explicit_video_sampling(
+    monkeypatch, video_kwargs, env_num_frames, backend
+):
+    tokenizer = SimpleNamespace(
+        chat_template="{{ messages }}",
+        get_chat_template=lambda *args, **kwargs: "{{ messages }}",
+    )
+    getattr_env = vllm_envs.__getattr__
+    monkeypatch.setattr(
+        vllm_envs, "__getattr__", getattr(getattr_env, "__wrapped__", getattr_env)
+    )
+    monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", backend)
+    if env_num_frames is None:
+        monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
+    else:
+        monkeypatch.setenv("DYN_MM_VIDEO_NUM_FRAMES", env_num_frames)
+    _, _, _, _, params = _prepare_request(
+        {**TOOL_REQUEST, "media_io_kwargs": {"video": video_kwargs}},
+        tokenizer=tokenizer,
+        tool_parser_class=None,
+        video_num_frames=int(env_num_frames) if env_num_frames else None,
+    )
+    assert params.media_io_kwargs == {
+        "video": {"video_backend": backend, **video_kwargs}
+    }
+
+
+@pytest.mark.multimodal
+@pytest.mark.parametrize("backend", [None, ""])
+def test_chat_render_null_video_backend_uses_uniform_reader(monkeypatch, backend):
+    tokenizer = SimpleNamespace(
+        chat_template="{{ messages }}",
+        get_chat_template=lambda *args, **kwargs: "{{ messages }}",
+    )
+    getattr_env = vllm_envs.__getattr__
+    monkeypatch.setattr(
+        vllm_envs, "__getattr__", getattr(getattr_env, "__wrapped__", getattr_env)
+    )
+    monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", "qwen3_vl")
+    _, _, _, _, params = _prepare_request(
+        {
+            **TOOL_REQUEST,
+            "media_io_kwargs": {"video": {"num_frames": 4, "video_backend": backend}},
+        },
+        tokenizer=tokenizer,
+        tool_parser_class=None,
+    )
+    assert params.media_io_kwargs["video"] == {
+        "num_frames": 4,
+        "video_backend": "opencv",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.multimodal
+@pytest.mark.parametrize("transfer", ["disabled", "complete", "partial"])
+async def test_raw_video_fallback_clears_exact_routing(
+    cache_salt_processor, vllm_processor_module, monkeypatch, transfer
+):
+    routing = {"block_mm_infos": [None]}
+    monkeypatch.setattr(
+        vllm_processor_module,
+        "build_mm_routing_info_from_features",
+        lambda *args, **kwargs: routing,
+    )
+    feature = SimpleNamespace(
+        modality="video",
+        mm_hash="a" * 64,
+        data=object(),
+        mm_position=SimpleNamespace(offset=0, length=3),
+    )
+    features = [feature]
+    if transfer == "partial":
+        features.append(
+            SimpleNamespace(
+                modality="video",
+                mm_hash="b" * 64,
+                data=None,
+                mm_position=SimpleNamespace(offset=0, length=3),
+            )
+        )
+    processor, routed_engine = cache_salt_processor(features)
+    processor.nixl_mm_enabled = transfer != "disabled"
+    processor._sender = SimpleNamespace(
+        prepare=AsyncMock(return_value=({"mm_shm": "segment"}, [])),
+        cleanup=AsyncMock(),
+    )
+    request = {
+        "model": MODEL,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "video_url",
+                        "video_url": {"url": "https://example.com/video.mp4"},
+                    }
+                ],
+            }
+        ],
+        "max_completion_tokens": 1,
+    }
+    assert [chunk async for chunk in processor._generator_inner(request)] == []
+    preprocessed = routed_engine.requests[0]
+    if transfer == "complete":
+        assert preprocessed["mm_routing_info"] is routing
+        assert "mm_hashes_by_modality" in preprocessed["extra_args"]
+        assert "multi_modal_data" not in preprocessed
+    else:
+        assert preprocessed.get("mm_routing_info") is None
+        assert preprocessed["multi_modal_data"]["video_url"]
+        assert "mm_hashes" not in preprocessed["extra_args"]
+        assert "mm_hashes_by_modality" not in preprocessed["extra_args"]
+
+
+@pytest.mark.multimodal
+@pytest.mark.parametrize("requested_fps", [None, 3])
+def test_retained_renderer_forwards_sampling_to_replacement(tokenizer, requested_fps):
+    request = dict(TOOL_REQUEST)
+    if requested_fps is not None:
+        request["media_io_kwargs"] = {"video": {"fps": requested_fps}}
+    config = SimpleNamespace(
+        multimodal_config=SimpleNamespace(
+            media_io_kwargs={
+                "video": {"fps": 1, "video_backend": "pynvvideocodec", "device": "cuda"}
+            }
+        )
+    )
+    forwarded, _, _, _, params = _prepare_request(
+        request, tokenizer=tokenizer, tool_parser_class=None, model_config=config
+    )
+    video = forwarded.media_io_kwargs["video"]
+    assert (
+        video["fps"] == params.media_io_kwargs["video"]["fps"] == (requested_fps or 1)
+    )
+    assert "device" not in video
+    assert "video_backend" not in video
+    replacement = prepost_module.VideoMediaIO.merge_kwargs({"fps": 2}, video)
+    assert replacement["fps"] == video["fps"]
+
+
+@pytest.mark.multimodal
+def test_automatic_renderer_forwards_policy_without_fps(tokenizer):
+    forwarded, _, _, _, _ = _prepare_request(
+        {
+            **TOOL_REQUEST,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "video_url",
+                            "video_url": {"url": "https://example.com/video.mp4"},
+                        }
+                    ],
+                }
+            ],
+        },
+        tokenizer=tokenizer,
+        tool_parser_class=None,
+    )
+    assert forwarded.media_io_kwargs["video"] == {"uniform_sampling": False}
+
+
+@pytest.mark.multimodal
+@pytest.mark.parametrize("configured", [False, True])
+def test_chat_render_applies_startup_decoder_restrictions(monkeypatch, configured):
+    tokenizer = SimpleNamespace(
+        chat_template="{{ messages }}",
+        get_chat_template=lambda *args, **kwargs: "{{ messages }}",
+    )
+    monkeypatch.setattr(
+        prepost_module,
+        "resolve_chat_template",
+        lambda *args, **kwargs: "{{ messages }}",
+    )
+    getattr_env = vllm_envs.__getattr__
+    monkeypatch.setattr(
+        vllm_envs, "__getattr__", getattr(getattr_env, "__wrapped__", getattr_env)
+    )
+    monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", "opencv")
+    defaults = (
+        {"video_backend": "pynvvideocodec", "device": "cuda", "pool_size": 2, "fps": 1}
+        if configured
+        else {}
+    )
+    config = SimpleNamespace(
+        multimodal_config=SimpleNamespace(media_io_kwargs={"video": defaults})
+    )
+    _, _, _, _, params = _prepare_request(
+        {
+            **TOOL_REQUEST,
+            "media_io_kwargs": {
+                "video": {
+                    "num_frames": 4,
+                    "video_backend": "pynvvideocodec",
+                    "device": "cpu",
+                    "pool_size": 99,
+                }
+            },
+        },
+        tokenizer=tokenizer,
+        tool_parser_class=None,
+        model_config=config,
+    )
+    kwargs = params.media_io_kwargs["video"]
+    assert kwargs["num_frames"] == 4
+    assert "fps" not in kwargs
+    if configured:
+        assert kwargs["video_backend"] == "pynvvideocodec"
+        assert kwargs["device"] == "cuda"
+        assert kwargs["pool_size"] == 2
+    else:
+        assert kwargs["video_backend"] == "opencv"
+        assert "device" not in kwargs
+        assert "pool_size" not in kwargs
+
+
+@pytest.mark.multimodal
+@pytest.mark.parametrize("frontend_backend", ["opencv", "qwen3_vl"])
+@pytest.mark.parametrize(
+    "defaults,requested,expected",
+    [
+        ({"video_backend": "opencv"}, {}, {"video_backend": "opencv"}),
+        ({"fps": 1}, {}, {"fps": 1, "video_backend": "opencv"}),
+        (
+            {"fps": 1, "video_backend": "opencv"},
+            {"fps": 0},
+            {"fps": 0, "video_backend": "opencv"},
+        ),
+        ({"fps": 1}, {"fps": 0}, {"fps": 0}),
+        ({}, {"max_frames": 64}, {"max_frames": 64}),
+        ({}, {"pool_size": 99}, {}),
+        (
+            {"pool_size": 2},
+            {"max_frames": 64, "pool_size": 99},
+            {"max_frames": 64, "pool_size": 2},
+        ),
+        (
+            {"video_backend": "pynvvideocodec"},
+            {"max_frames": 64},
+            {"max_frames": 64, "video_backend": "pynvvideocodec"},
+        ),
+        (
+            {},
+            {"max_frames": 64, "video_backend": "qwen3_vl"},
+            {"max_frames": 64, "video_backend": "qwen3_vl"},
+        ),
+    ],
+    ids=[
+        "explicit-uniform-no-count",
+        "portable-fps-local-decoder",
+        "uniform-sampler-with-zero-fps",
+        "automatic-sampler-with-zero-fps",
+        "automatic",
+        "rejected-options",
+        "startup-pool",
+        "startup-backend",
+        "requested-backend",
+    ],
+)
+def test_chat_render_keeps_model_sampling_for_video_limits(
+    monkeypatch, defaults, requested, expected, frontend_backend
+):
+    tokenizer = SimpleNamespace(
+        chat_template="{{ messages }}",
+        get_chat_template=lambda *args, **kwargs: "{{ messages }}",
+    )
+    monkeypatch.setattr(
+        prepost_module,
+        "resolve_chat_template",
+        lambda *args, **kwargs: "{{ messages }}",
+    )
+    getattr_env = vllm_envs.__getattr__
+    monkeypatch.setattr(
+        vllm_envs, "__getattr__", getattr(getattr_env, "__wrapped__", getattr_env)
+    )
+    monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", frontend_backend)
+    config = SimpleNamespace(
+        multimodal_config=SimpleNamespace(media_io_kwargs={"video": defaults})
+    )
+    _, _, _, _, params = _prepare_request(
+        {
+            **TOOL_REQUEST,
+            "media_io_kwargs": {"video": requested, "image": {"image_mode": "RGB"}},
+        },
+        tokenizer=tokenizer,
+        tool_parser_class=None,
+        model_config=config,
+    )
+    assert params.media_io_kwargs.get("video", {}) == expected
+    assert ("video" in params.media_io_kwargs) is bool(expected)
+    assert params.media_io_kwargs["image"] == {"image_mode": "RGB"}

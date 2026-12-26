@@ -1434,3 +1434,48 @@ fn the_prompt_codec_writes_the_message_prost_writes() {
         text.encode_to_vec()
     );
 }
+
+#[test]
+fn video_decode_options_reach_the_engine() {
+    for url in [
+        "https://example.com/video.mp4",
+        "data:video/mp4;base64,AA==",
+    ] {
+        for mode in [
+            DisaggregationMode::Aggregated,
+            DisaggregationMode::Prefill,
+            DisaggregationMode::Decode,
+            DisaggregationMode::Encode,
+        ] {
+            let mut request = epd_request(vec![(
+                "video_url",
+                vec![MultimodalData::RawUrl(url.into())],
+            )]);
+            if mode.is_decode() {
+                request.prefill_result = decode_request().prefill_result;
+            }
+            request.media_io_kwargs = Some(json!({
+                "video": {"fps": 1, "num_frames": 4},
+                "image": {"rgba_background_color": [255, 0, 0]}
+            }));
+            let wire = build_generate_request(request, "video-fps".into(), mode).unwrap();
+            let options = wire
+                .media_io_kwargs
+                .map(|kwargs| struct_to_json_v14(kwargs, PEER, "media_io_kwargs").unwrap());
+            let expected =
+                (mode == DisaggregationMode::Aggregated).then(|| json!({"video": {"fps": 1}}));
+            assert_eq!(options, expected, "{mode}");
+        }
+        let mut no_fps = epd_request(vec![(
+            "video_url",
+            vec![MultimodalData::RawUrl(url.into())],
+        )]);
+        no_fps.media_io_kwargs = Some(json!({"video": {"num_frames": 4}}));
+        assert!(
+            build_generate_request(no_fps, "video-count".into(), DisaggregationMode::Aggregated)
+                .unwrap()
+                .media_io_kwargs
+                .is_none()
+        );
+    }
+}

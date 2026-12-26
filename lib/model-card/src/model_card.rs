@@ -4487,6 +4487,14 @@ mod ownership_tests {
 
         let unrelated = card_with_contract("unrelated_runtime_metadata", serde_json::json!(true));
 
+        let empty_video = card_with_contract("vllm_video_io_defaults", serde_json::json!({}));
+        let video = card_with_contract("vllm_video_io_defaults", serde_json::json!({"fps": 1}));
+        let different_video =
+            card_with_contract("vllm_video_io_defaults", serde_json::json!({"fps": 2}));
+        assert_eq!(missing.mdcsum(), empty_video.mdcsum());
+        assert_eq!(missing.mdcsum(), video.mdcsum());
+        assert_eq!(video.mdcsum(), different_video.mdcsum());
+
         assert_eq!(missing.mdcsum(), unrelated.mdcsum());
         assert_eq!(missing.mdcsum(), qwen.mdcsum());
         assert_eq!(missing.mdcsum(), sglang_qwen.mdcsum());
