@@ -59,7 +59,7 @@ provide only their hardware-specific values unless their Kustomize structure
 also differs.
 Shared Kustomize building blocks belong under `recipes/kustomize/components/`;
 the disaggregated provider Components use the
-backend-neutral `PrefillWorker` and `DecodeWorker` service keys.
+backend-neutral `PrefillWorker` and `DecodeWorker` component names.
 Kustomize is both the authoring model and documentation for the variants: the
 base and Components explain provider settings, and each public overlay documents
 the selected composition. Cluster users can apply a checked-in `deploy-*.yaml`

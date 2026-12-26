@@ -122,7 +122,7 @@ Set `--kv-cache-block-size` to the indexed workers' cache block or page size. It
 | ComputeDomain and DRA | Logical ComputeDomain and claim relationships | Site placement and physical driver or device-class binding |
 | Namespace | No `metadata.namespace` | Apply or orchestration selects the namespace |
 
-The current shared provider Components target alpha `spec.services` and offer limited provider networking support. They do not patch beta `spec.components[].podTemplate`; beta bases need beta-targeted patches. A Kustomize Component does not convert a DGD API. Use the [beta cluster Kustomization starter](kustomize/README.md) for private cluster bindings around a portable beta base.
+The shared provider Components under `recipes/kustomize/` target beta `spec.components[].podTemplate` and offer limited provider networking support. They do not patch alpha `spec.services` bases. A Kustomize Component does not convert a DGD API. Use the [beta cluster Kustomization starter](kustomize/README.md) for private cluster bindings around a portable beta base.
 
 Recipe examples must omit health probes, Secret references, cluster scheduling, cluster-specific artifact identities, image-pull Secrets, provider-network bindings, host bindings, and `metadata.namespace`. They retain portable serving behavior, canonical `shared-model-cache` references, and the fields needed by framework runtime commands.
 

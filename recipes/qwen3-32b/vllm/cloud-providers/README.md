@@ -15,7 +15,7 @@ fabric: RDMA resources, annotations, host mounts, image selection, and runtime
 environment.
 
 Shared provider Components apply to the backend-neutral `PrefillWorker` and
-`DecodeWorker` service keys. Model-specific images, mounts, and command
+`DecodeWorker` component names. Model-specific images, mounts, and command
 configuration remain in local Components. The selected EFA instance inherits a
 shared AWS EFA template bundle. Its rendered Component includes the generic AWS
 and libfabric parents and names the per-worker EFA request explicitly.
