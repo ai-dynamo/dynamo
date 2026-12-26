@@ -2695,7 +2695,6 @@ def test_qwen_handoff_applies_per_request_pixel_overrides(monkeypatch):
 
 
 def _qwen_handoff(monkeypatch, engine_kwargs, request_kwargs, model_type="qwen2_5_vl"):
-    """Handoff for a 1960x1120 and a 56x56 image, with a 28-pixel resize factor."""
     monkeypatch.setattr(
         qwen_mod.AutoImageProcessor,
         "from_pretrained",
