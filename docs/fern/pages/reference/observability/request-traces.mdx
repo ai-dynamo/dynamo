@@ -33,9 +33,36 @@ one or more sinks. For the capture and replay workflow, see
 | `DYN_REQUEST_TRACE_S3_FLUSH_INTERVAL_MS` | `10000` | Integer milliseconds | Periodic flush interval for the `s3` sink in milliseconds. |
 | `DYN_REQUEST_TRACE_TOOL_EVENTS_ZMQ_ENDPOINT` | unset | ZMQ bind address | Optional PULL endpoint for harness tool events. Configure it on only one process. |
 | `DYN_REQUEST_TRACE_TOOL_EVENTS_ZMQ_TOPIC` | `agent-tool-events` | ZMQ topic | First-frame topic filter. |
-| `DYN_REQUEST_TRACE_HTTP_HEADER_CAPTURE_LIST` | unset | Header names | Comma- or whitespace-separated allowlist captured only on `request_payload` rows. Values are unredacted. Does not filter `agent_context.agent_headers` on `request_end` rows. |
+| `DYN_REQUEST_TRACE_HTTP_HEADER_CAPTURE_LIST` | unset | Header names | Comma- or whitespace-separated, case-insensitive allowlist captured only on `request_payload` rows. Unset or empty captures none. Does not filter `agent_context.agent_headers` on `request_end` rows. |
+| `DYN_REQUEST_TRACE_HTTP_HEADER_REDACT_LIST` | Eight names listed below | Header names | Replaces captured values with `<redacted>` by name. Setting this replaces the defaults; empty disables name-based redaction. Bearer values are always redacted. |
 | `DYN_REQUEST_TRACE_ROUTER_SELECTION_TOP_K` | `16` | Non-negative integer | Lowest-cost candidates kept per `router_selection` row. `0` keeps every scored candidate. The selected worker is always kept. |
 | `DYN_REQUEST_TRACE_PAYLOAD_SAMPLE_RATIO` | `1.0` | Number in `[0.0, 1.0]` | Fraction of eligible requests that emit a `request_payload` row, whenever `request_payload` capture is enabled (including through `DYN_AUDIT_FORCE_LOGGING`). The keep decision is a deterministic hash of the request ID. Invalid values keep every request and log a warning. Other record types are not sampled. |
+
+### HTTP Header Redaction
+
+Capture and redaction are independent. Only headers in the capture list appear in payload records.
+Of those headers, names in the redact list retain their key with the value `<redacted>`, including
+repeated headers. A value starting with `bearer `, ignoring case and leading whitespace, also
+redacts the entire captured header, regardless of the redact list. Each repeated value is checked
+before joining. Other repeated values are comma-joined.
+
+The default redact list is `authorization`, `proxy-authorization`, `cookie`, `set-cookie`,
+`x-api-key`, `api-key`, `x-auth-token`, and `x-access-token`. Both lists accept comma- or
+whitespace-separated names and match case-insensitively. Configure them before starting the process.
+
+An override replaces the entire redact list. To retain the defaults and redact a custom header:
+
+```bash
+export DYN_REQUEST_TRACE_HTTP_HEADER_REDACT_LIST='authorization,proxy-authorization,cookie,set-cookie,x-api-key,api-key,x-auth-token,x-access-token,x-custom-credential'
+```
+
+Remove a name from the override to disable name-based redaction for that header, or set the
+variable to an empty string to disable all name-based redaction. Bearer values remain redacted even with an empty
+redact list, using the same detection as context metadata extraction. Basic and other credential
+schemes are not detected by value, so include their custom header names in the redact list.
+Wildcard matching and a separate deny/drop list are not supported by these settings.
+
+### Compatibility Aliases
 
 Legacy `jsonl` and `jsonl_gz` sink values, `DYN_REQUEST_TRACE_OUTPUT_PATH`, and
 `DYN_REQUEST_TRACE_JSONL_*` remain migration aliases. `DYN_AUDIT_*` variables are migration shims,
@@ -136,9 +163,9 @@ Rows do not record the ratio. Consumers that need true request rates can read it
 `payload_sample_ratio` field of the frontend's `Request trace initialized` startup log, or from the
 deployment configuration.
 
-Allowlisted headers appear at `payload.http_request_headers`. Matching is case-insensitive. Empty,
-non-UTF-8, and unlisted values are omitted. Because values are not redacted, do not capture
-credential-bearing headers.
+Allowlisted headers appear at `payload.http_request_headers`. Matching is case-insensitive. Empty
+and unlisted values are omitted. Sensitive names and Bearer values are replaced with `<redacted>`;
+non-UTF-8 values are omitted unless the header name is on the redact list.
 
 ### Tool Events
 

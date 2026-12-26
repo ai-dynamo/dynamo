@@ -11,6 +11,7 @@ pub mod jsonl_gz;
 pub mod perf;
 pub mod recorder;
 pub mod request_trace;
+pub mod sensitive;
 pub mod stream;
 
 /// Parse a comma-separated list of sink names from an env-var value.
