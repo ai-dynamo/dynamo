@@ -44,7 +44,7 @@ When the router has media metadata but cannot assign pads reliably, it can pass 
 
 ## What can a reader recover from a KV event?
 
-The table assumes the reader knows the model's placeholder ID, the request seed and how the sender maps identifiers to media hashes. The [event decoder](../kv-events/src/zmq_wire/README.md) may use less information than the wire supplies.
+The table assumes the reader knows the request seed and how the sender maps identifiers to media hashes. For runs of model placeholders, the reader also needs the placeholder ID. The [event decoder](../kv-events/src/zmq_wire/README.md) may use less information than the wire supplies.
 
 | Source | What the event carries | What a reader can compute |
 | --- | --- | --- |
@@ -52,15 +52,22 @@ The table assumes the reader knows the model's placeholder ID, the request seed 
 | vLLM, range includes words (for example, Kimi K3) | The same pair, but the offset points to the start of the whole range | Sorted hashes, or pads when the runs can be matched. A later block cannot reveal how many words preceded the rows. |
 | SGLang with Dynamo pads | Padded token IDs | Padded only. The full media hash and row are absent. |
 | SGLang with engine-owned wide pads | Optional `mm_routing_spans` give a start, length and label within each block | With `mm_request_cache_scope`, the router translates labeled spans to pads. Otherwise it excludes blocks with wide pads. Spans give no starting row. |
-| TensorRT-LLM | The [Python publisher](../../../components/src/dynamo/trtllm/publisher.py) sends token IDs and hashes with empty `offsets`, dropping `start_offset` | Sorted hashes or pads for matching runs. No starting row. The publisher suppresses a v2 digest block and its descendants. The [digest-aware decoder](../kv-events/src/zmq_wire/trtllm.rs) can derive pads from labeled keys. |
-| kvbm consolidator | Skips worker stores with image metadata because the decoded objects lack row offsets. Uses `Request::into_blocks` for text. | No image block to reconstruct from those stores. |
+| TensorRT-LLM, Python polling | The [worker](../../../components/src/dynamo/trtllm/workers/llm_worker.py) requires cache manager v1 for multimodal polling. The [publisher](../../../components/src/dynamo/trtllm/publisher.py) sends integer token IDs and hashes with empty `offsets`, dropping `start_offset`. | Sorted hashes, or pads for matching runs. No starting row. As a safeguard the publisher suppresses a v2 digest block and its descendants. |
+| TensorRT-LLM, native v2 ZMQ streaming | A digest at item position zero, then `token_id_offset + position`. Each block's `mm_keys` carry `hash`, `start_offset` and an optional `uuid` per segment. | A Dynamo UUID label permits pads. With no framing tokens it also permits universal hashes. Neither needs the placeholder ID. Sorted hashes require both conditions and the placeholder ID. |
+| KVBM consolidator, removed in [`7bcffacf95`](https://github.com/ai-dynamo/dynamo/commit/7bcffacf956d3d22396f47706222fa4218c3727c) | It skipped worker stores with image metadata and used `Request::into_blocks` for text. | It emitted no image block from those stores. |
 | An engine that publishes finished block hashes | Hashes without token IDs or image IDs | Compare only. The engine must produce the agreed form itself. |
 
 ### Reading vLLM offsets
 
-The offset is relative to the block start and can be negative. For a placeholder-only range, slot `i` in the block holds row `i - offset`. The pair gives no length. Stop at the first non-placeholder, the next image's start or the end of the block, whichever comes first. In `three-blocks`, the offset in the middle image block is −9, so its first slot holds row 9.
+The offset is relative to the block start and can be negative. For a placeholder-only range, start at slot `max(0, offset)`. Each slot `i` in the run holds row `i - offset`. The pair gives no length. Stop at the first non-placeholder, the next image's start or the end of the block, whichever comes first. In `three-blocks`, the offset in the middle image block is −9, so its first slot holds row 9.
 
 Today the [marker parser](src/multimodal/extra_key.rs) accepts 16 hex digits followed by 48 zeros, optionally prefixed with `uuid:`. The [event decoder](../kv-events/src/zmq_wire/extra_keys.rs) discards offsets. It ignores an unmarked image ID paired with an offset, so equal-size images can hash alike through their placeholders. An unrecognized bare ID prevents a match at that block and beyond.
+
+### Reading TensorRT-LLM v2 streams
+
+IDs above `trtllm_image_routing.token_id_offset` continue the item. Subtract that offset to get the item position. With an offset of 1000, IDs `[1003, 1004]` give positions 3 and 4, even if the block starts mid-image. These positions count framing tokens such as Mistral's `image_break`. The stream replaces their IDs too, so a reader cannot always recover the embedding row.
+
+The [adapter](../../backends/trtllm/src/convert.rs) writes a UUID label of `dynamo-image-v1:` followed by 16 hex digits only in aggregated mode on an engine that advertises image routing. The request must supply routing tokens and hashes, with no encoder result or caller-supplied image UUIDs. The [decoder](../kv-events/src/zmq_wire/trtllm.rs) uses the label for pads today. It skips the image event if a label is missing.
 
 ## Proposed rule
 
