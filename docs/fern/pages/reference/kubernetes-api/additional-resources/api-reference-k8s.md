@@ -3131,7 +3131,11 @@ _Appears in:_
 
 
 
-RetuneRouterSpec supplies the supported startup settings for Retune.
+RetuneRouterSpec supplies the supported startup settings for Retune: the
+thresholds of the router's two-tier worker selection. When both load gates
+hold, the router selects the least-loaded worker. Otherwise, when the cache
+gate holds, it selects the least-loaded of the workers with the largest
+cached overlap. When neither applies, it selects the least-loaded worker.
 
 
 
@@ -3140,9 +3144,9 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `overlapScoreCredit` _float_ | overlapScoreCredit is the initial KV overlap credit. Defaults to 1. | 1 | Minimum: 0 <br />Optional: \{\} <br /> |
-| `prefillLoadScale` _float_ | prefillLoadScale is the initial prefill-load weight. Defaults to 1. | 1 | Minimum: 0 <br />Optional: \{\} <br /> |
-| `temperature` _float_ | temperature is the initial router sampling temperature. Defaults to 0. | 0 | Minimum: 0 <br />Optional: \{\} <br /> |
+| `cacheThreshold` _float_ | cacheThreshold is the cache gate, a fraction from 0 to 1. The gate holds<br />when the largest fraction of the request's blocks that any worker has<br />cached is strictly greater than this value. Defaults to 0.5. | 0.5 | Maximum: 1 <br />Minimum: 0 <br />Optional: \{\} <br /> |
+| `balanceAbsThreshold` _float_ | balanceAbsThreshold is the absolute load gate, a non-negative integer.<br />The gate holds when the active request counts of the most and the least<br />loaded workers differ by more than this value. Defaults to 32. | 32 | Minimum: 0 <br />MultipleOf: 1 <br />Optional: \{\} <br /> |
+| `balanceRelThreshold` _float_ | balanceRelThreshold is the relative load gate, at least 1. The gate holds<br />when the largest active request count among the workers is greater than<br />this multiple of the smallest. Defaults to 1.1. | 1.1 | Minimum: 1 <br />Optional: \{\} <br /> |
 
 
 #### RetuneSpec
@@ -3164,7 +3168,7 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `enabled` _boolean_ | enabled configures the frontend selected by type in the same DGD and the<br />Planner with shared trace storage, a reachable frontend admin listener, and<br />KV routing with replica synchronization and the supplied startup values.<br />An enabled DGD must contain exactly one frontend and one Planner component.<br />It does not enable replica scaling or choose an optimization strategy.<br />Omission or false leaves ordinary component rendering unchanged. Enabling,<br />disabling, or changing semantic settings changes the affected Pod templates. |  | Optional: \{\} <br /> |
 | `traceStorage` _[RetuneTraceStorageSpec](#retunetracestoragespec)_ | traceStorage references the user-provided trace PVC. Required when enabled.<br />The operator owns the mounts, trace layout, and associated environment<br />bindings. Component status acknowledges the semantic target contract's hash. |  | Optional: \{\} <br /> |
-| `router` _[RetuneRouterSpec](#retunerouterspec)_ | router supplies initial serving values, not Planner search domains. The<br />operator injects these through existing frontend environment variables.<br />Explicit CLI arguments and router-policy configuration retain their normal<br />precedence; effective runtime validation is not provided by this setting.<br />Omission uses overlapScoreCredit 1, prefillLoadScale 1, and temperature 0. |  | Optional: \{\} <br /> |
+| `router` _[RetuneRouterSpec](#retunerouterspec)_ | router supplies initial serving values, not Planner search domains. The<br />operator injects these through the frontend environment variables<br />DYN_ROUTER_CACHE_THRESHOLD, DYN_ROUTER_BALANCE_ABS_THRESHOLD, and<br />DYN_ROUTER_BALANCE_REL_THRESHOLD.<br />Explicit CLI arguments and router-policy configuration retain their normal<br />precedence; effective runtime validation is not provided by this setting.<br />Omission uses cacheThreshold 0.5, balanceAbsThreshold 32, and balanceRelThreshold 1.1. |  | Optional: \{\} <br /> |
 
 
 #### RetuneStatus

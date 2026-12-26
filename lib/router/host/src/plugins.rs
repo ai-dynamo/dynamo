@@ -6,9 +6,8 @@
 use std::sync::{Arc, OnceLock};
 
 use dynamo_kv_router::plugins::RouterPluginRegistry;
-use dynamo_kv_router::plugins::host::RouterPluginRegistryHostExt;
 use dynamo_kv_router::plugins::host::RouterPlugins;
-use dynamo_kv_router::plugins::worker_selection::{WorkerInputs, WorkerSelectionPolicyFactory};
+use dynamo_kv_router::plugins::worker_selection::WorkerInputs;
 use dynamo_runtime::component::DeviceType;
 use dynamo_runtime::pipeline::{InstanceSelector, ModeSelectors, PushRouterOptions};
 use dynamo_worker_selection::WorkerDevice;
@@ -18,30 +17,20 @@ use super::{KvRouter, SelectionPolicySource};
 
 static INSTALLED_PLUGINS: OnceLock<RouterPluginRegistry> = OnceLock::new();
 
-/// The worker-selection policy hosts run when no policy is configured, including for a
-/// `default` selection. Every host install path reads it from here, so changing the default
-/// policy is a change to this function alone.
-fn host_default_factory() -> WorkerSelectionPolicyFactory {
-    dynamo_router_policies::default_factory()
-}
-
 /// Install the linked catalog once for frontend and embedded router construction, adding
 /// Dynamo's default and any routing mode it lacks. Returns `false` if a catalog has already
 /// been installed.
 pub fn install_router_plugin_registry(registry: RouterPluginRegistry) -> bool {
     INSTALLED_PLUGINS
-        .set(
-            dynamo_router_policies::with_defaults(registry)
-                .with_default_factory(host_default_factory()),
-        )
+        .set(dynamo_router_policies::with_defaults(registry))
         .is_ok()
 }
 
-/// The installed catalog, or the required builtin default policy.
 pub fn router_plugin_registry() -> RouterPluginRegistry {
-    INSTALLED_PLUGINS.get().cloned().unwrap_or_else(|| {
-        dynamo_router_policies::default_registry().with_default_factory(host_default_factory())
-    })
+    INSTALLED_PLUGINS
+        .get()
+        .cloned()
+        .unwrap_or_else(dynamo_router_policies::default_registry)
 }
 
 /// The router-mode plugins as `PushRouter` instance selectors, resolved from the installed

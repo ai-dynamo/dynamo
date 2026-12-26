@@ -33,10 +33,12 @@ impl WorkerType {
         }
     }
 
-    /// Pool label expected by Dynamo's built-in worker selector.
+    /// Pool label of Dynamo's linear policy (`dynamo-linear-cost-fn`, `kvcr`) and the reference
+    /// selector.
     ///
-    /// The built-in selector historically distinguishes only prefill pools from all other pools.
-    /// Keep that scoring and metric-label contract while typed roles select custom policies.
+    /// They historically distinguish only prefill pools from all other pools. Keep that scoring
+    /// and label contract for them. The default two-tier policy and custom policies label a pool
+    /// by its role, with [`Self::as_str`].
     pub const fn default_selector_label(&self) -> &'static str {
         match self {
             Self::Prefill => "prefill",

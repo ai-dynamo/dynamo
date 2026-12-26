@@ -8,7 +8,7 @@ This page explains how the Dynamo KV router works inside: how it scores workers,
 
 ## KV Router Architecture
 
-LLMs cache the keys and values they compute for a prompt (the [KV cache](https://developer.nvidia.com/blog/mastering-llm-techniques-inference-optimization/#key-value_caching)) and reuse them for later tokens. A worker that already holds a prompt's prefix skips that part of prefill. The KV router sends each request to the worker where cache reuse and current load give the lowest cost.
+LLMs cache the keys and values they compute for a prompt (the [KV cache](https://developer.nvidia.com/blog/mastering-llm-techniques-inference-optimization/#key-value_caching)) and reuse them for later tokens. A worker that already holds a prompt's prefix skips that part of prefill. The KV router picks a worker for each request from the cache it can reuse there and the worker's current load.
 
 For each worker, the router tracks:
 
@@ -22,6 +22,8 @@ For each worker, the router tracks:
 The router tracks active blocks itself: it adds them when it routes a request, updates them as tokens are generated, and removes them when the request ends. Cached blocks come from the workers.
 
 ### Cost Calculation
+
+The default [two-tier policy](two-tier-policy.mdx) computes no cost: it compares active-request counts and weighted prefix overlap against thresholds. The cost below is the one `dynamo-linear-cost-fn` computes for each worker; `kvcr` computes the same cost and adds credit for fetchable blocks.
 
 ![A request of 10 prompt blocks reaches the router, which scores three backend workers. Worker 1 has 2 blocks cached, so 8 prefill blocks plus 10 decode blocks cost 18. Worker 2 has 5 blocks cached, so 5 prefill plus 5 decode blocks cost 10. Worker 3 has 8 blocks cached, so 2 prefill plus 9 decode blocks cost 11. The router sends the request to worker 2, the lowest cost. Workers 1 and 3 are scored but not selected.](../../../../../assets/img/router-cost-example.svg)
 
@@ -49,7 +51,7 @@ cost = (
 - `decode_active_request_weight` defaults to `0`. Use a positive value only when decode step latency depends on batch size.
 - In experimental conditional disaggregation, a decode worker that does not track prefill tokens, with positive overlap credit, scores `max(0, potential_decode_blocks - overlap_credit_blocks) + active_request_blocks`, without the prefill term.
 
-The router picks the lowest-cost worker. With a nonzero `router_temperature`, it samples with softmax over the normalized costs instead, which spreads load. In the example above, with `overlap_score_credit = 1.0`, worker 2 costs `5 + 5 = 10` and wins over worker 3 (`2 + 9 = 11`) and worker 1 (`8 + 10 = 18`).
+The linear policy picks the lowest-cost worker. With a nonzero `router_temperature`, it samples with softmax over the normalized costs instead, which spreads load. In the example above, with `overlap_score_credit = 1.0`, worker 2 costs `5 + 5 = 10` and wins over worker 3 (`2 + 9 = 11`) and worker 1 (`8 + 10 = 18`).
 
 ## How the Router Learns Cache State
 

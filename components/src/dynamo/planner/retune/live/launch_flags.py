@@ -29,9 +29,9 @@ _INJECTED = frozenset(
     {
         "router_mode",
         "router_replica_sync",
-        "overlap_score_credit",
-        "prefill_load_scale",
-        "router_temperature",
+        "cache_threshold",
+        "balance_abs_threshold",
+        "balance_rel_threshold",
     }
 )
 _TOLERATED = frozenset(

@@ -181,7 +181,7 @@ let picker = Box::new(SoftmaxPicker::new(
 ));
 ```
 
-`SoftmaxPicker` is the picker Dynamo's built-in `default` policy uses. A picker from `SoftmaxPicker::new` is lock-free; one from `SoftmaxPicker::with_seed` locks its RNG on each pick. Call `.with_request_temperature_override(true)` when a policy wants to honor `WorkerSelectionRequest::router_temperature_override()`, use `SoftmaxPicker::with_seed(temperature, seed)` for reproducible tests, or call `SoftmaxPicker::pick_index(input.candidates(), temperature)` from inside a custom picker that adds its own affinity logic or per-request temperature calculation.
+`SoftmaxPicker` is the picker Dynamo's built-in `dynamo-linear-cost-fn` policy uses. A picker from `SoftmaxPicker::new` is lock-free; one from `SoftmaxPicker::with_seed` locks its RNG on each pick. Call `.with_request_temperature_override(true)` when a policy wants to honor `WorkerSelectionRequest::router_temperature_override()`, use `SoftmaxPicker::with_seed(temperature, seed)` for reproducible tests, or call `SoftmaxPicker::pick_index(input.candidates(), temperature)` from inside a custom picker that adds its own affinity logic or per-request temperature calculation.
 
 `pick_index` always draws from the thread-local random number generator, so its picks do not replay. A custom picker that must replay in its tests holds a `SoftmaxPicker::with_seed` picker and delegates to its `pick`. That `pick` samples at the seeded picker's own temperature, or at the request's override when the picker honors one, so a picker that computes its own temperature has no seeded route.
 
@@ -237,6 +237,8 @@ fn provider(
 ```
 
 Branch on `context.worker_type()` when prefill, decode or other pools need different components.
+
+`context.selection_config().two_tier()` returns the router's startup thresholds for the two-tier policy, set by `--router-cache-threshold`, `--router-balance-abs-threshold` and `--router-balance-rel-threshold` or a worker's model card. Read them with `cache_threshold()` (a fraction of the request's blocks in `[0.0, 1.0]`, compared strictly), `balance_abs_threshold()` (a non-negative whole number of active requests) and `balance_rel_threshold()` (a ratio of at least `1.0`). A policy that applies the same gates can use them as defaults for its own parameters, as `dynamo-two-tier-cost-fn` does for the keys a role omits. A runtime update to another policy does not change them.
 
 ### Register the Policy
 

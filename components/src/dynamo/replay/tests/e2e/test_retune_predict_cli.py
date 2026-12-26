@@ -5,8 +5,8 @@
 """Planner retune through ``aisimulate predict --stack dynamo``.
 
 The workload is the one in ``test_retune_replay.py``: a dense 20 s head and a
-sparse tail on 4 workers, where greedy routing (``router_temperature: 0``)
-beats near-random routing (``100``) under a tight TTFT SLA. The CLI runs the
+sparse tail on 4 workers, where cache-aware routing (``cache_threshold: 0``)
+beats load-only routing (``cache_threshold: 1``) under a tight TTFT SLA. The CLI runs the
 replay in AISimulate's supervised execution process, so this also covers the
 spawned sweep workers under that supervisor. Traffic that retune cannot
 replay is rejected by the replay, in AISimulate's terms.
@@ -60,7 +60,8 @@ def _write_trace(
                         "trace_block_size": 64,
                         "input_length": 64 * 16,
                         "input_sequence_hashes": [
-                            index * 1_000 + block for block in range(16)
+                            (index % 16 if block < 15 else index) * 1_000 + block
+                            for block in range(16)
                         ],
                     },
                 },
@@ -105,7 +106,7 @@ def _config() -> dict:
                 }
             },
         },
-        "router": {"policy": "kv_router", "temperature": 100.0},
+        "router": {"policy": "kv_router", "cache_threshold": 1.0},
         "planner": {
             "policy": "enabled",
             "enable_load_scaling": False,
@@ -117,17 +118,17 @@ def _config() -> dict:
                 "interval_seconds": 120,
                 "grace_seconds": 1,
                 "max_parallel": 2,
-                # AISimulate recommend syntax: credit and scale pinned at
-                # the router's values, temperature searched.
+                # AISimulate recommend syntax: balance thresholds pinned at
+                # the router's values, cache_threshold searched.
                 "router": {
-                    "overlap_score_credit": 1.0,
-                    "prefill_load_scale": 1.0,
-                    "temperature": {"choices": [0.0, 100.0]},
+                    "balance_abs_threshold": 32.0,
+                    "balance_rel_threshold": 1.1,
+                    "cache_threshold": {"choices": [0.0, 1.0]},
                 },
             },
         },
         # Also the retune scoring SLA (planner.retune sets none).
-        "evaluation": {"sla": {"ttft_ms": 60.0, "itl_ms": 100.0}},
+        "evaluation": {"sla": {"ttft_ms": 45.0, "itl_ms": 100.0}},
     }
 
 
@@ -187,17 +188,17 @@ def test_predict_cli_reports_retune_decisions(tmp_path: Path) -> None:
     assert first["window_index"] == 0
     assert (first["launched_at_s"], first["decided_at_s"]) == (125.0, 130.0)
     assert first["outcome"] == "applied", first
-    pinned = {"overlap_score_credit": 1.0, "prefill_load_scale": 1.0}
-    assert first["previous"]["router"] == {**pinned, "router_temperature": 100.0}
-    assert first["chosen"]["router"] == {**pinned, "router_temperature": 0.0}
+    pinned = {"balance_abs_threshold": 32.0, "balance_rel_threshold": 1.1}
+    assert first["previous"]["router"] == {**pinned, "cache_threshold": 1.0}
+    assert first["chosen"]["router"] == {**pinned, "cache_threshold": 0.0}
     assert len(first["top"]) == 2
     assert first["best_score"] > first["baseline_score"]
 
-    # The replay router takes the new temperature from the decision tick on.
+    # The replay router takes the new cache_threshold from the decision tick on.
     for tick in planner["ticks"]:
         desired = tick["runtime_decision"]["router_parameters"]["aggregated"]
-        expected = 0.0 if tick["at_ms"] >= 130_000.0 else 100.0
-        assert desired["router_temperature"] == expected
+        expected = 0.0 if tick["at_ms"] >= 130_000.0 else 1.0
+        assert desired["cache_threshold"] == expected
 
 
 @pytest.mark.timeout(180)  # ~4 s measured: the replay rejects at startup

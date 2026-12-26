@@ -407,22 +407,6 @@ pub(crate) async fn run_frontend_input(
         anyhow::bail!("custom router plugins require a dynamic engine");
     }
 
-    if router_config.router_mode.is_kv_routing()
-        && !plugins.has_custom_worker_selection()
-        && matches!(
-            router_config
-                .kv_router_config
-                .selected_worker_selection_policy_instance(),
-            Ok(None)
-        )
-    {
-        tracing::warn!(
-            "Starting with Dynamo 1.8, --router-mode kv will default to the two-tier cost \
-             function (dynamo-two-tier-cost-fn). To keep the current cost function, select a \
-             dynamo-default-cost-fn instance in --router-policy-config."
-        );
-    }
-
     let plugins = RouterPluginBuilder::new(plugins);
     plugins.validate_config(&router_config.kv_router_config)?;
     dynamo_router_host::check_hint_policies_route_on_kv_path(

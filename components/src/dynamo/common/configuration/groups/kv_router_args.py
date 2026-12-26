@@ -30,6 +30,7 @@ from dynamo.common.configuration.utils import (
     add_negatable_bool_argument,
     nullable_float,
 )
+from dynamo.common.router_thresholds import DEFAULT_THRESHOLDS
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +61,7 @@ _ROUTER_SETTINGS = (
 # Authoritative field list — used by kv_router_kwargs() to extract values.
 _KV_ROUTER_FIELDS: tuple[str, ...] = (
     *_ROUTER_SETTINGS,
+    *DEFAULT_THRESHOLDS,
     "overlap_score_weight",
     "overlap_score_credit",
     "overlap_score_credit_decay",
@@ -97,6 +99,31 @@ _CONDITIONAL_DISAGG_CONFIG_FIELDS: dict[str, str] = {
     "decode_busy_threshold": "conditional_disagg_decode_busy_threshold",
 }
 
+# Help for the default two-tier policy's threshold flags, keyed as DEFAULT_THRESHOLDS.
+_THRESHOLD_HELP = {
+    "cache_threshold": (
+        "KV Router: Cache gate of the default two-tier worker-selection policy. "
+        "Unless both load gates trip, the request goes to the least-loaded of the "
+        "workers with the largest KV overlap, provided that overlap is strictly "
+        "greater than this fraction of the request's blocks. Range: 0.0 to 1.0."
+    ),
+    "balance_abs_threshold": (
+        "KV Router: Absolute load gate of the default two-tier worker-selection "
+        "policy. The request goes to the least-loaded worker, whatever the KV "
+        "overlap, only when the active-request spread between the most and the "
+        "least loaded workers exceeds this value and "
+        "--router-balance-rel-threshold is exceeded too. "
+        "Must be a non-negative integer."
+    ),
+    "balance_rel_threshold": (
+        "KV Router: Relative load gate of the default two-tier worker-selection "
+        "policy. The request goes to the least-loaded worker, whatever the KV "
+        "overlap, only when the largest active-request count exceeds this "
+        "multiple of the smallest and --router-balance-abs-threshold is exceeded "
+        "too. Must be at least 1.0."
+    ),
+}
+
 _LOAD_AWARE_KWARG_OVERRIDES = {
     "overlap_score_credit": 0.0,
     "use_kv_events": False,
@@ -111,12 +138,20 @@ _LOAD_AWARE_KWARG_OVERRIDES = {
 }
 
 
-# TODO(v1.7): Remove these flags/env aliases after the v1.6 YAML migration
-# release. Keep wire/config compatibility fields until their own N-2 window ends.
-def _policy_parameter(parameter: str) -> Deprecated:
+# TODO: Remove these flags/env aliases. Their first target, v1.7, shipped with
+# them still accepted. Keep wire/config compatibility fields until their own
+# N-2 window ends.
+def _policy_parameter(parameter: str, *, default_policy_use: str = "") -> Deprecated:
+    """Deprecate a flag whose value only the linear policies apply.
+
+    ``default_policy_use`` names what the default two-tier policy still does
+    with the value, for a flag it does not ignore outright.
+    """
     return Deprecated(
-        f"{parameter} in the default policy parameters in --router-policy-config",
-        remove_in="v1.7",
+        f"{parameter} in the parameters of dynamo-linear-cost-fn or kvcr in "
+        "--router-policy-config, the only policies that apply it (the default "
+        f"two-tier policy ignores it{default_policy_use})",
+        remove_in="a future release",
     )
 
 
@@ -175,6 +210,9 @@ def _conditional_disagg_config_arg(value: str) -> dict[str, Any]:
 class KvRouterConfigBase(ConfigBase):
     """Mixin carrying the shared KvRouterConfig fields."""
 
+    cache_threshold: float = DEFAULT_THRESHOLDS["cache_threshold"]
+    balance_abs_threshold: float = DEFAULT_THRESHOLDS["balance_abs_threshold"]
+    balance_rel_threshold: float = DEFAULT_THRESHOLDS["balance_rel_threshold"]
     overlap_score_weight: Optional[float] = None
     overlap_score_credit: float
     overlap_score_credit_decay: float
@@ -353,10 +391,24 @@ class KvRouterArgGroup(ArgGroup):
             ),
             env=self.env,
         )
+        for name, default in DEFAULT_THRESHOLDS.items():
+            add_argument(
+                g,
+                flag_name=f"--router-{name.replace('_', '-')}",
+                env_var=f"DYN_ROUTER_{name.upper()}",
+                default=default,
+                help=_THRESHOLD_HELP[name],
+                arg_type=float,
+                dest=name,
+                env=self.env,
+            )
         add_argument(
             g,
             flag_name="--router-kv-overlap-score-credit",
-            deprecated=_policy_parameter("overlap_score_credit"),
+            deprecated=_policy_parameter(
+                "overlap_score_credit",
+                default_policy_use=", except that 0 turns its cache inputs off",
+            ),
             env_var="DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT",
             default=1.0,
             help=(
@@ -395,7 +447,11 @@ class KvRouterArgGroup(ArgGroup):
             ),
             dest="overlap_score_weight",
             arg_type=float,
-            deprecated=_policy_parameter("prefill_load_scale"),
+            # A weight of 0 also zeroes the overlap credit.
+            deprecated=_policy_parameter(
+                "prefill_load_scale",
+                default_policy_use=", except that 0 turns its cache inputs off",
+            ),
             default=None,
             help=argparse.SUPPRESS,
             env=self.env,
@@ -792,7 +848,7 @@ class KvRouterArgGroup(ArgGroup):
                 "E.g. 0.5 means each shared hit counts as half a device-local hit. "
                 "Under the kvcr worker-selection policy, also credits blocks a worker can "
                 "copy from a peer through a KV fetch hint. "
-                "The default policy uses 0.5 when shared cache is enabled."
+                "The linear policy uses 0.5 when shared cache is enabled."
             ),
             arg_type=float,
             env=self.env,

@@ -20,6 +20,6 @@ engine:
 router:
   policy: kv_router
   prefill_load_model: {type: none}
-  overlap_score_credit: 1.0
-  prefill_load_scale: 1.0
-  temperature: 0.0
+  cache_threshold: 1.0
+  balance_rel_threshold: 1.0
+  balance_abs_threshold: 0.0

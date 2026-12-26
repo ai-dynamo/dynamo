@@ -4045,7 +4045,7 @@ request_classifier:
                             selectors
                                 .lock()
                                 .push((context.worker_type(), context.partition().into_owned()));
-                            dynamo_router_policies::default_policy(
+                            dynamo_router_policies::linear_policy(
                                 context.selection_config().clone(),
                                 context.worker_type().default_selector_label(),
                             )

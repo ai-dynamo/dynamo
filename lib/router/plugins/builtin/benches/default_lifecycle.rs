@@ -1,12 +1,14 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Includes load projection, selection, booking, and release in the shared core.
+//! Includes load projection, selection, booking, and release in the shared core. `reference`
+//! and `linear` run the same additive cost, so they are the parity pair; `two_tier` is the
+//! default policy.
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_kv_router::plugins::worker_selection::*;
 use dynamo_kv_router::services::selection::local_selection_core;
-use dynamo_router_policies::default_factory;
+use dynamo_router_policies::{default_factory, linear_factory};
 use dynamo_scheduler::host::{
     PromptRequest, SelectAndReserveRequest, SelectionCacheConfig, WorkerRequest,
 };
@@ -25,14 +27,18 @@ fn bench(c: &mut Criterion) {
         .measurement_time(Duration::from_secs(1))
         .sample_size(30)
         .nresamples(1_000);
-    for count in [8, 64, 512] {
+    for count in [8, 64, 512, 4096] {
         let reference: WorkerSelectionPolicyFactory = Arc::new(|context| {
             WorkerSelectionPolicy::reference(
                 context.selection_config().clone(),
                 context.worker_type().default_selector_label(),
             )
         });
-        for (label, factory) in [("reference", reference), ("plugin", default_factory())] {
+        for (label, factory) in [
+            ("reference", reference),
+            ("linear", linear_factory()),
+            ("two_tier", default_factory()),
+        ] {
             let core = local_selection_core(
                 KvRouterConfig {
                     use_kv_events: false,

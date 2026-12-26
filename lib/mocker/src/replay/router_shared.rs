@@ -253,25 +253,24 @@ pub(super) fn replay_selector_with_seed(
         anyhow::bail!("offline replay does not support request_classifier plugins");
     }
     let selection_config = SelectionConfig::from(config);
-    if config
+    let factory = if config
         .selected_worker_selection_policy_instance_for(worker_type)?
         .is_some()
     {
-        let factory = replay_plugins(router_plugins)?
+        replay_plugins(router_plugins)?
             .resolve_for_worker_type(config, worker_type)?
-            .context("no worker-selection policy factory resolved")?;
-        return Ok(DefaultWorkerSelector::with_policy_factory(
-            selection_config,
-            "replay",
-            factory,
-            worker_type,
-        ));
-    }
-
-    Ok(match selector_seed {
-        Some(seed) => DefaultWorkerSelector::new_seeded(Some(selection_config), "replay", seed),
-        None => DefaultWorkerSelector::new(Some(selection_config), "replay"),
-    })
+            .context("no worker-selection policy factory resolved")?
+    } else {
+        let rng = selector_seed.map(|seed| {
+            std::sync::Arc::new(parking_lot::Mutex::new(fastrand::Rng::with_seed(seed)))
+        });
+        dynamo_router_policies::default_factory_with_rng(rng)
+    };
+    Ok(DefaultWorkerSelector::with_policy_factory(
+        selection_config,
+        factory,
+        worker_type,
+    ))
 }
 
 fn replay_plugins(
@@ -414,14 +413,18 @@ mod tests {
         let (_policy_file, config) =
             policy_config("worker_selection:\n  aggregated: dynamo-two-tier-cost-fn\n");
         let two_tier = replay_selector(&config).unwrap();
-        // Two-tier reads request counts, which the default cost function does not.
         let default = replay_selector(&KvRouterConfig::default()).unwrap();
-        assert_ne!(inputs(&two_tier), inputs(&default));
+        assert_eq!(inputs(&two_tier), inputs(&default));
+        let (_file, config) =
+            policy_config("worker_selection:\n  aggregated: dynamo-linear-cost-fn\n");
+        assert_ne!(inputs(&replay_selector(&config).unwrap()), inputs(&default));
 
-        // Two-tier has no runtime parameters, so a Planner tick reports no policy for it.
         let controls = crate::replay::ReplayRouterControls::new();
         controls.register(WorkerType::Aggregated, two_tier.runtime_control());
-        assert!(controls.runtime_configs().unwrap().is_empty());
+        assert_eq!(
+            controls.runtime_configs().unwrap()[0].1,
+            default.runtime_control().runtime_config().unwrap()
+        );
     }
 
     #[test]

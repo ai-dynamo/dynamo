@@ -166,6 +166,7 @@ async def worker(runtime: DistributedRuntime):
     logger.info("Starting Standalone Router Service")
     logger.debug(
         "Configuration: endpoint=%s, router_block_size=%s, "
+        "cache_threshold=%s, balance_abs_threshold=%s, balance_rel_threshold=%s, "
         "overlap_score_credit=%s, overlap_score_credit_decay=%s, "
         "prefill_load_scale=%s, decode_active_request_weight=%s, "
         "router_temperature=%s, use_kv_events=%s, router_replica_sync=%s, "
@@ -174,6 +175,9 @@ async def worker(runtime: DistributedRuntime):
         "router_ttl_secs=%s, router_approximate_cache_policy=%s",
         config.endpoint,
         config.router_block_size,
+        config.cache_threshold,
+        config.balance_abs_threshold,
+        config.balance_rel_threshold,
         config.overlap_score_credit,
         config.overlap_score_credit_decay,
         config.prefill_load_scale,

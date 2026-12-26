@@ -43,6 +43,7 @@ use dynamo_scheduler::host::{
     TrackingHashAlgorithm as RsTrackingHashAlgorithm,
 };
 use dynamo_worker_selection::host::ConditionalDisaggPolicyKind as RsConditionalDisaggPolicyKind;
+use dynamo_worker_selection::host::TwoTierThresholdsHostExt;
 
 use super::ais_callback::create_ais_prefill_load_estimator;
 use super::replay::{
@@ -149,7 +150,7 @@ impl AisPerfConfig {
 #[pymethods]
 impl KvRouterConfig {
     #[new]
-    #[pyo3(signature = (overlap_score_weight=None, host_cache_hit_weight=0.75, disk_cache_hit_weight=0.25, router_temperature=0.0, use_kv_events=true, *, router_replica_sync=false, router_track_active_blocks=true, router_track_output_blocks=false, router_assume_kv_reuse=true, router_track_prefill_tokens=true, router_prefill_load_model="none", router_ttl_secs=120.0, router_approximate_cache_policy="ttl", router_queue_threshold=None, router_event_threads=4, router_queue_policy="fcfs", use_remote_indexer=false, serve_indexer=false, enable_session_prefix_index=false, shared_cache_multiplier=None, shared_cache_type="none", router_predicted_ttl_secs=None, conditional_disagg_enabled=false, conditional_disagg_policy="isl_bounding", conditional_disagg_eff_isl_threshold=2048, conditional_disagg_eff_isl_ratio_threshold=0.7, conditional_disagg_prefill_busy_threshold=None, conditional_disagg_decode_busy_threshold=None, overlap_score_credit=1.0, overlap_score_credit_decay=0.0, prefill_load_scale=1.0, decode_active_request_weight=0.0, router_policy_config=None, router_prefill_policy=None, router_decode_policy=None, router_tracking_hash="public-xxh3-v1", router_tracking_key_file=None, router_tracking_key_id=None))]
+    #[pyo3(signature = (overlap_score_weight=None, host_cache_hit_weight=0.75, disk_cache_hit_weight=0.25, router_temperature=0.0, use_kv_events=true, *, router_replica_sync=false, router_track_active_blocks=true, router_track_output_blocks=false, router_assume_kv_reuse=true, router_track_prefill_tokens=true, router_prefill_load_model="none", router_ttl_secs=120.0, router_approximate_cache_policy="ttl", router_queue_threshold=None, router_event_threads=4, router_queue_policy="fcfs", use_remote_indexer=false, serve_indexer=false, enable_session_prefix_index=false, shared_cache_multiplier=None, shared_cache_type="none", router_predicted_ttl_secs=None, conditional_disagg_enabled=false, conditional_disagg_policy="isl_bounding", conditional_disagg_eff_isl_threshold=2048, conditional_disagg_eff_isl_ratio_threshold=0.7, conditional_disagg_prefill_busy_threshold=None, conditional_disagg_decode_busy_threshold=None, cache_threshold=0.5, balance_abs_threshold=32.0, balance_rel_threshold=1.1, overlap_score_credit=1.0, overlap_score_credit_decay=0.0, prefill_load_scale=1.0, decode_active_request_weight=0.0, router_policy_config=None, router_prefill_policy=None, router_decode_policy=None, router_tracking_hash="public-xxh3-v1", router_tracking_key_file=None, router_tracking_key_id=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         overlap_score_weight: Option<f64>,
@@ -180,6 +181,9 @@ impl KvRouterConfig {
         conditional_disagg_eff_isl_ratio_threshold: f64,
         conditional_disagg_prefill_busy_threshold: Option<f64>,
         conditional_disagg_decode_busy_threshold: Option<f64>,
+        cache_threshold: f64,
+        balance_abs_threshold: f64,
+        balance_rel_threshold: f64,
         mut overlap_score_credit: f64,
         overlap_score_credit_decay: f64,
         mut prefill_load_scale: f64,
@@ -200,6 +204,10 @@ impl KvRouterConfig {
         }
 
         let mut inner = RsKvRouterConfig {
+            two_tier: dynamo_worker_selection::TwoTierThresholds::default()
+                .with_cache_threshold(cache_threshold)
+                .with_balance_abs_threshold(balance_abs_threshold)
+                .with_balance_rel_threshold(balance_rel_threshold),
             overlap_score_credit,
             overlap_score_credit_decay,
             prefill_load_scale,
@@ -284,8 +292,7 @@ impl KvRouterConfig {
     /// Resolved default-policy parameters a router built from this configuration starts with
     /// for `worker_type` (`"aggregated"`, `"prefill"` or `"decode"`).
     ///
-    /// The keys are the `PATCH /router_policy` parameter names. Plain decode workers (decode
-    /// without conditional disaggregation) report zero cache credits. Raises `ValueError` when
+    /// The keys are the `PATCH /router_policy` parameter names. Raises `ValueError` when
     /// the configuration (or `DYN_ROUTER_WORKER_SELECTION_POLICY`) selects a worker-selection
     /// policy instance for `worker_type`: its own parameters are not resolved here.
     fn policy_parameters(&self, worker_type: &str) -> PyResult<BTreeMap<String, f64>> {
@@ -303,7 +310,6 @@ impl KvRouterConfig {
         }
         dynamo_router_policies::startup_policy_parameters(
             &dynamo_worker_selection::host::SelectionConfig::from(&self.inner),
-            role,
         )
         .into_iter()
         .map(|(name, value)| match value.as_f64() {

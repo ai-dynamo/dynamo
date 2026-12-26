@@ -9,14 +9,14 @@ SPDX-License-Identifier: Apache-2.0
 
 | Kind | Type name | Source |
 |---|---|---|
-| Worker selection | `default`, `dynamo-default-cost-fn`, `kvcr` | `src/default/` |
+| Worker selection | `default`, `dynamo-two-tier-cost-fn` | `src/two_tier_cost_fn.rs` |
+| Worker selection | `dynamo-linear-cost-fn`, `dynamo-default-cost-fn` (deprecated), `kvcr` | `src/linear/` |
 | Worker selection | `dynamo-sticky-min-load` | `src/sticky_min_load.rs` |
-| Worker selection | `dynamo-two-tier-cost-fn` | `src/two_tier_cost_fn.rs` |
 | Worker selection | `random`, `round-robin`, `least-loaded`, `device-aware-weighted` | `src/router_modes/` |
 | Worker selection and request classifier | `thunderagent` | `src/thunderagent/` |
 | Worker selection and request classifier | `duru` | `src/duru/` |
 | Request classifier | `output_length_prediction` | `src/output_length/` |
 
-Hosts link the crate directly. `default_registry` gives the default policy and the routing modes; `register` adds the named policies to a catalog.
+The factory exports in `src/lib.rs` choose the default for live selection and seeded replay, and `startup_policy_parameters` reports the parameters that default starts with without going through the factory. Keep `default_factory`, `default_factory_with_rng` and `startup_policy_parameters` on the same implementation when changing the default. The host registry adds the routing modes and the linear policy, so every host can select `dynamo-linear-cost-fn`; `register` adds the other named policies.
 
 To write your own policy, see [Custom worker selection](../../../../docs/fern/pages/developer-guide/knowledge-base/modular-components/router/custom-worker-selection.mdx). The router's design is in [`lib/router/README.md`](../../README.md).

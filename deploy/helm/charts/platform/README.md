@@ -169,6 +169,53 @@ operators predating this support do not interpret the alias.
 Valid stored override documents are not rewritten and serving workloads are not
 rolled by this change.
 
+##### Live Retune router fields are two-tier thresholds
+
+**Change:** `retune.router` on a `planner` component takes the thresholds of the router's two-tier
+worker selection. They replace `overlapScoreCredit`, `prefillLoadScale`, and `temperature`, which
+are no longer in the schema:
+
+| Field | Default | Valid values |
+|---|---|---|
+| `cacheThreshold` | `0.5` | `0` to `1` |
+| `balanceAbsThreshold` | `32` | A non-negative integer |
+| `balanceRelThreshold` | `1.1` | At least `1` |
+
+The change applies to both served API versions: `spec.components[].retune.router` in a v1beta1
+DGD, `spec.services.<name>.retune.router` in a v1alpha1 DGD, and `spec.retune.router` in a DCD.
+
+**Affected:** DGD manifests and stored DGDs that set `overlapScoreCredit`, `prefillLoadScale`, or
+`temperature` under `retune.router`.
+
+**Action:** Replace the old fields in your manifests. The old values have no equivalent
+thresholds: choose thresholds for your workload, or omit `router` to use the defaults.
+
+```yaml
+spec:
+  components:
+    - name: optimizer
+      type: planner
+      retune:
+        enabled: true
+        traceStorage:
+          claimName: request-traces
+        router: # Optional startup values, not Planner search domains.
+          cacheThreshold: 0.5
+          balanceAbsThreshold: 32
+          balanceRelThreshold: 1.1
+```
+
+A client that validates fields strictly, such as `kubectl apply` and `kubectl create` by default,
+rejects a manifest that still sets an old field. For other clients, the API server drops the old
+field, returns an `unknown field` warning, and sets the new fields to their defaults.
+
+**Existing deployments:** Once the new CRDs are installed, the API server no longer returns the
+old fields of a stored DGD, and the new fields take their defaults. The old values are not
+converted. Installations with `dynamo-operator.upgradeCRD=false`, including namespace-restricted
+operators, must install the matching CRDs: the earlier schema drops the new fields, and the
+operator then uses their defaults. For the effect on running Pods, see
+[Live Retune launch contract version 2](#live-retune-launch-contract-version-2).
+
 #### Operator behavior breaking changes
 
 ##### PoolRelay Deployments drop fields that their spec no longer sets
@@ -294,6 +341,43 @@ admission and fails reconciliation with a message that contains
 
 **Existing deployments:** An LPX workload that the old operator created does not continue across
 this upgrade. Step 2 removes it before the upgrade, and step 5 creates it again.
+
+##### Live Retune launch contract version 2
+
+**Change:** The operator renders version 2 of the Live Retune launch contract, which carries the
+[two-tier thresholds](#live-retune-router-fields-are-two-tier-thresholds). On the frontend it sets
+`DYN_ROUTER_CACHE_THRESHOLD`, `DYN_ROUTER_BALANCE_ABS_THRESHOLD`, and
+`DYN_ROUTER_BALANCE_REL_THRESHOLD` in place of `DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT`,
+`DYN_ROUTER_PREFILL_LOAD_SCALE`, and `DYN_ROUTER_TEMPERATURE`. It passes the same thresholds to the
+Planner in `DYN_PLANNER_RETUNE_CAPABILITY`, and the `configHash` in the Planner component's status
+changes with them.
+
+The operator renders this contract whatever the frontend and Planner images are, but only images
+of this release or later use it:
+
+- A 1.8 frontend does not read the three threshold variables and routes with its own defaults.
+- A 1.8 Planner accepts only contract version 1. It logs
+  `unsupported Retune launch contract version` and leaves Retune unavailable. The operator still
+  publishes `configHash`, which acknowledges the rendered Pod templates, not the running processes.
+- A Planner of this release accepts only contract version 2. It does not read Retune state that a
+  1.8 Planner stored with a version 1 contract: it keeps that state and does not start Retune
+  until the state Lease is deleted.
+
+**Affected:** DGDs with `retune.enabled: true` on a `planner` component.
+
+**Action:**
+
+1. Before upgrading, with the 1.8 Planner still running, follow
+   [Disable](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/kubernetes/auto-deployment/planner-live-retune.md#disable)
+   to finish router rollback and Retune cleanup. Delete the Planner's Requests and both Retune
+   Leases, `<dgd>-planner-retune` and `<dgd>-planner-retune-state`, and set `retune.enabled: false`.
+2. Upgrade the CRDs, the operator, and the frontend and Planner images together.
+3. Replace the old `retune.router` fields with the new thresholds, then set `retune.enabled: true`.
+
+**Existing deployments:** An operator-only upgrade changes the frontend and Planner Pod templates
+of each DGD that has `retune.enabled: true`, so those Pods restart once although the DGD and its
+images are unchanged. Until the images are also upgraded, Retune stays unavailable. This change
+does not alter the Pod templates of DGDs without enabled Retune.
 
 ##### Configure NIXL telemetry on the engine container
 

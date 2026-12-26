@@ -40,13 +40,13 @@ Every replica in a worker set must have the same model deployment card checksum.
 
 ### Worker-Selection Policies
 
-In KV mode, a worker-selection policy picks the worker for each role. The frontend ships `default`, `round-robin`, `random`, `least-loaded`, `dynamo-default-cost-fn`, `kvcr`, `thunderagent`, `duru`, `dynamo-two-tier-cost-fn` and `dynamo-sticky-min-load`; what each does is in [Built-In Policies](../../../../reference/components/frontend-configuration.mdx#built-in-policies).
+KV mode uses the [two-tier policy](two-tier-policy.mdx) by default. To keep additive scoring, select `dynamo-linear-cost-fn` as shown below. The deprecated name `dynamo-default-cost-fn` still selects linear scoring. The frontend ships `default`, `round-robin`, `random`, `least-loaded`, `dynamo-linear-cost-fn`, `kvcr`, `thunderagent`, `duru`, `dynamo-two-tier-cost-fn` and `dynamo-sticky-min-load`; what each does is in [Built-In Policies](../../../../reference/components/frontend-configuration.mdx#built-in-policies).
 
 ```yaml
 worker_selection:
-  aggregated: dynamo-two-tier-cost-fn
-  prefill: dynamo-two-tier-cost-fn
-  decode: dynamo-two-tier-cost-fn
+  aggregated: dynamo-linear-cost-fn
+  prefill: dynamo-linear-cost-fn
+  decode: dynamo-linear-cost-fn
 ```
 
 ```bash
@@ -57,14 +57,18 @@ An omitted role uses the built-in selector. To compare a policy with `default` w
 
 ## Tune KV-Aware Scoring
 
-### Configure the Default Policy
+### Tune a Policy
 
-Give the default cost model explicit parameters. Values you omit keep their current settings:
+The default selector favors the best weighted prefix match above `cache_threshold` unless both active-request imbalance gates are exceeded. Plain disaggregated decode and load-only configurations skip cache inputs. See [Two-Tier Policy](two-tier-policy.mdx) for the selection rules and [Default policy parameters](../../../../reference/components/frontend-configuration.mdx#default-policy-parameters) for the startup flags.
+
+### Configure the Linear Policy
+
+Give the linear cost model explicit parameters. Values you omit keep their current settings:
 
 ```yaml
 worker_selection:
   aggregated:
-    type: dynamo-default-cost-fn
+    type: dynamo-linear-cost-fn
     parameters:
       overlap_score_credit: 1.0
       overlap_score_credit_decay: 0.0
@@ -72,7 +76,7 @@ worker_selection:
       router_temperature: 0.0
 ```
 
-The older scoring flags, such as `--router-kv-overlap-score-credit`, still work with a warning; move their values into `parameters`. The mapping is in [Default Policy Parameters](../../../../reference/components/frontend-configuration.mdx#default-policy-parameters).
+The older scoring flags, such as `--router-kv-overlap-score-credit`, still work with a warning; move their values into `parameters`. The mapping is in [Linear Policy Parameters](../../../../reference/components/frontend-configuration.mdx#linear-policy-parameters).
 
 ### Tuning Guidelines
 
@@ -80,11 +84,11 @@ Start with the defaults, then change one setting at a time against representativ
 
 | Goal | Change |
 |---|---|
-| More cache reuse, lower TTFT | Raise `overlap_score_credit`. Lower it to spread load and reduce ITL. |
-| Stop busy, cache-rich workers from winning every request | Raise `overlap_score_credit_decay`. |
-| Weigh prompt load against decode load | Change `prefill_load_scale`. |
-| Balance batch size when decode is compute-bound | Raise `decode_active_request_weight` a little. **Experimental.** |
-| Credit CPU or disk cache hits | `--router-host-cache-hit-weight`, `--router-disk-cache-hit-weight` |
+| More cache reuse, lower TTFT | Lower `cache_threshold`. For linear scoring, raise `overlap_score_credit`. |
+| Stop busy, cache-rich workers from winning every request | Lower both balance thresholds. For linear scoring, raise `overlap_score_credit_decay`. |
+| Weigh prompt load against decode load | For linear scoring, change `prefill_load_scale`. |
+| Balance batch size when decode is compute-bound | For linear scoring, raise `decode_active_request_weight` a little. **Experimental.** |
+| Credit CPU or disk cache hits | `--router-host-cache-hit-weight` and, for linear scoring, `--router-disk-cache-hit-weight` |
 | Backend KV events are unreliable | `--no-router-kv-events` |
 | Bursts of requests that share a new prefix | `--router-predicted-ttl-secs 5` |
 | Disaggregated decode does not reuse transferred blocks | `--no-router-assume-kv-reuse` |
@@ -100,7 +104,7 @@ The optional `router` section of the policy file sets cache and tracking for eve
 
 ### Replace the Load-Aware Preset
 
-`--load-aware` (`DYN_ROUTER_LOAD_AWARE`) is deprecated. To route by load without cache inputs, set `overlap_score_credit: 0` and `shared_cache_multiplier: 0` in the default policy's `parameters`, start the frontend with `--router-mode kv --router-policy-config worker-selection.yaml`, and add:
+`--load-aware` (`DYN_ROUTER_LOAD_AWARE`) is deprecated. To route by load without cache inputs, set `overlap_score_credit: 0` and `shared_cache_multiplier: 0` in the linear policy's `parameters`, start the frontend with `--router-mode kv --router-policy-config worker-selection.yaml`, and add:
 
 ```yaml
 router:
@@ -217,7 +221,7 @@ curl --get http://localhost:8002/router_policy --data-urlencode model=qwen
 
 # Change its scoring
 curl -X PATCH http://localhost:8002/router_policy -H 'Content-Type: application/json' \
-  -d '{"router_id":"<router_id>","expected_revision":0,"parameters":{"overlap_score_credit":1.5}}'
+  -d '{"router_id":"<router_id>","expected_revision":0,"parameters":{"cache_threshold":0.75}}'
 
 # Change the model's busy thresholds
 curl -X POST http://localhost:8002/router_policy/busy_threshold -H 'Content-Type: application/json' \

@@ -177,10 +177,13 @@ mod tests {
         let selectors = controls
             .iter()
             .map(|(worker_type, config)| {
-                let selector = DefaultWorkerSelector::new(
-                    Some(dynamo_worker_selection::host::SelectionConfig::from(config)),
-                    "replay",
-                );
+                let selector = crate::replay::router_shared::replay_selector_with_seed(
+                    config,
+                    *worker_type,
+                    None,
+                    Some(42),
+                )
+                .unwrap();
                 registry.register(*worker_type, selector.runtime_control());
                 selector
             })
@@ -214,11 +217,7 @@ mod tests {
 
     #[test]
     fn startup_map_is_a_no_op_and_only_changed_keys_are_patched() {
-        let config = KvRouterConfig {
-            overlap_score_credit: 2.0,
-            router_temperature: 0.5,
-            ..Default::default()
-        };
+        let config = KvRouterConfig::default();
         let (registry, _selectors) = registry_with(&[
             (WorkerType::Prefill, config.clone()),
             (WorkerType::Decode, config),
@@ -251,12 +250,12 @@ mod tests {
         changed
             .get_mut("prefill")
             .unwrap()
-            .insert("router_temperature".to_owned(), 1.0);
+            .insert("balance_rel_threshold".to_owned(), 2.0);
         assert_eq!(apply_router_parameters(&registry, &changed).unwrap(), 1);
         let configs = registry.runtime_configs().unwrap();
         assert_eq!(configs[0].1.revision(), 1);
-        assert_eq!(configs[0].1.parameters()["router_temperature"], 1.0);
-        assert_eq!(configs[0].1.parameters()["overlap_score_credit"], 2.0);
+        assert_eq!(configs[0].1.parameters()["balance_rel_threshold"], 2.0);
+        assert_eq!(configs[0].1.parameters()["cache_threshold"], 0.5);
         assert_eq!(configs[1].1.revision(), 0);
 
         // Level-triggered: re-applying the same desired map changes nothing.
@@ -281,13 +280,13 @@ mod tests {
             ),
             (WorkerType::Aggregated, KvRouterConfig::default()),
         ]);
-        let temperature = "router_temperature";
+        let threshold = "balance_rel_threshold";
         for (worker_type, name, value, expected) in [
-            ("aggregated", temperature, -1.0, temperature),
-            ("aggregated", temperature, f64::NAN, temperature),
-            ("aggregated", temperature, f64::INFINITY, temperature),
+            ("aggregated", threshold, -1.0, threshold),
+            ("aggregated", threshold, f64::NAN, threshold),
+            ("aggregated", threshold, f64::INFINITY, threshold),
             ("aggregated", "not_a_parameter", 1.0, "not_a_parameter"),
-            // A startup credit of zero builds no cache scorer, so enabling credit is rejected.
+            // Linear parameters cannot be patched into two-tier.
             (
                 "prefill",
                 "overlap_score_credit",
@@ -295,12 +294,12 @@ mod tests {
                 "overlap_score_credit",
             ),
             // Worker type names are strict and must name a registered KV router.
-            ("bogus", temperature, 1.0, "bogus"),
-            ("encode", temperature, 1.0, "encode"),
-            ("Aggregated", temperature, 1.0, "Aggregated"),
-            ("DECODE", temperature, 1.0, "DECODE"),
-            (" decode", temperature, 1.0, " decode"),
-            ("decode", temperature, 1.0, "no decode KV router"),
+            ("bogus", threshold, 1.0, "bogus"),
+            ("encode", threshold, 1.0, "encode"),
+            ("Aggregated", threshold, 1.0, "Aggregated"),
+            ("DECODE", threshold, 1.0, "DECODE"),
+            (" decode", threshold, 1.0, " decode"),
+            ("decode", threshold, 1.0, "no decode KV router"),
         ] {
             let error =
                 apply_router_parameters(&registry, &desired(&[(worker_type, &[(name, value)])]))
@@ -340,16 +339,8 @@ mod tests {
 
     #[test]
     fn selector_controls_share_runtime_state_and_clones_start_fresh() {
-        let config = KvRouterConfig {
-            router_temperature: 0.5,
-            ..Default::default()
-        };
-        let selector = DefaultWorkerSelector::new(
-            Some(dynamo_worker_selection::host::SelectionConfig::from(
-                &config,
-            )),
-            "replay",
-        );
+        let selector =
+            crate::replay::router_shared::replay_selector(&KvRouterConfig::default()).unwrap();
         let control = selector.runtime_control();
         let initial = control.runtime_config().unwrap();
         assert_eq!(initial.revision(), 0);
@@ -357,13 +348,13 @@ mod tests {
         control
             .update_runtime_config(RuntimePolicyUpdate::patch(
                 0,
-                patch(serde_json::json!({"router_temperature": 1.5})),
+                patch(serde_json::json!({"balance_rel_threshold": 1.5})),
             ))
             .unwrap();
         // A handle taken later reads the same policy.
         let after = selector.runtime_control().runtime_config().unwrap();
         assert_eq!(after.revision(), 1);
-        assert_eq!(after.parameters()["router_temperature"], 1.5);
+        assert_eq!(after.parameters()["balance_rel_threshold"], 1.5);
 
         let clone = selector.clone();
         assert_eq!(clone.runtime_control().runtime_config().unwrap(), initial);

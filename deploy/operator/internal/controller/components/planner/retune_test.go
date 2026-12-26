@@ -21,16 +21,16 @@ func TestRetuneSemanticBinding(t *testing.T) {
 	}}}
 	_, baseline, err := ResolveRetuneConfiguration(dgd)
 	require.NoError(t, err)
-	require.Equal(t, "cccbbeb808b576cbf2bc711a4d1697b7508683c88b8d15cc2a821f9952b9bfda", baseline.ConfigHash)
-	require.Equal(t, 1, baseline.Version)
-	require.Equal(t, RetuneRouterConfiguration{OverlapScoreCredit: 1, PrefillLoadScale: 1}, baseline.Router)
+	require.Equal(t, "5f9dfb3acda8261fcd71ef773202c3c5ba83ab2d32872ca57425e83d8eef3272", baseline.ConfigHash)
+	require.Equal(t, 2, baseline.Version)
+	require.Equal(t, RetuneRouterConfiguration{CacheThreshold: 0.5, BalanceAbsThreshold: 32, BalanceRelThreshold: 1.1}, baseline.Router)
 
 	t.Log("Replica changes and explicit defaults do not alter the immutable process binding")
 	unchanged := dgd.DeepCopy()
 	unchanged.Generation++
 	unchanged.Spec.Components[0].Replicas = new(int32(3))
 	unchanged.Spec.Components[1].Replicas = new(int32(2))
-	unchanged.Spec.Components[1].Retune.Router = &v1beta1.RetuneRouterSpec{OverlapScoreCredit: new(float64(1)), PrefillLoadScale: new(float64(1)), Temperature: new(float64(0))}
+	unchanged.Spec.Components[1].Retune.Router = &v1beta1.RetuneRouterSpec{CacheThreshold: new(float64(0.5)), BalanceAbsThreshold: new(float64(32)), BalanceRelThreshold: new(float64(1.1))}
 	_, equivalent, err := ResolveRetuneConfiguration(unchanged)
 	require.NoError(t, err)
 	require.Equal(t, baseline, equivalent)
@@ -46,7 +46,7 @@ func TestRetuneSemanticBinding(t *testing.T) {
 			value.Spec.Components[1].Retune.TraceStorage.ClaimName = "other-traces"
 		}},
 		{"startup router input", func(value *v1beta1.DynamoGraphDeployment) {
-			value.Spec.Components[1].Retune.Router = &v1beta1.RetuneRouterSpec{Temperature: new(float64(0.5))}
+			value.Spec.Components[1].Retune.Router = &v1beta1.RetuneRouterSpec{BalanceRelThreshold: new(float64(1.5))}
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -60,11 +60,21 @@ func TestRetuneSemanticBinding(t *testing.T) {
 	}
 
 	t.Log("Stored or admission-bypassed invalid numbers cannot produce a launch contract")
-	for _, invalid := range []float64{-1, math.Inf(1), math.NaN()} {
+	for _, test := range []struct {
+		router    v1beta1.RetuneRouterSpec
+		wantError string
+	}{
+		{v1beta1.RetuneRouterSpec{BalanceRelThreshold: new(float64(-1))}, `component "optimizer": retune.router.balanceRelThreshold -1 must be finite and non-negative`},
+		{v1beta1.RetuneRouterSpec{BalanceRelThreshold: new(math.Inf(1))}, `component "optimizer": retune.router.balanceRelThreshold +Inf must be finite and non-negative`},
+		{v1beta1.RetuneRouterSpec{BalanceRelThreshold: new(math.NaN())}, `component "optimizer": retune.router.balanceRelThreshold NaN must be finite and non-negative`},
+		{v1beta1.RetuneRouterSpec{CacheThreshold: new(float64(1.5))}, `component "optimizer": retune.router.cacheThreshold 1.5 must be at most 1`},
+		{v1beta1.RetuneRouterSpec{BalanceAbsThreshold: new(float64(2.5))}, `component "optimizer": retune.router.balanceAbsThreshold 2.5 must be an integer`},
+		{v1beta1.RetuneRouterSpec{BalanceRelThreshold: new(float64(0.5))}, `component "optimizer": retune.router.balanceRelThreshold 0.5 must be at least 1`},
+	} {
 		changed := dgd.DeepCopy()
-		changed.Spec.Components[1].Retune.Router = &v1beta1.RetuneRouterSpec{Temperature: &invalid}
+		changed.Spec.Components[1].Retune.Router = &test.router
 		_, _, err := ResolveRetuneConfiguration(changed)
-		require.ErrorContains(t, err, "finite and non-negative")
+		require.EqualError(t, err, test.wantError)
 	}
 }
 
@@ -103,7 +113,8 @@ func TestRetuneAppliesOnlyToSuppliedPod(t *testing.T) {
 	t.Log("Feature wiring does not select or create a template or container")
 	component := &v1beta1.DynamoComponentDeploymentSharedSpec{ComponentName: "gateway", PodTemplate: &corev1.PodTemplateSpec{}}
 	original := component.DeepCopy()
-	configuration := &RetuneLaunchConfiguration{Version: 1, FrontendComponentName: "gateway", AdminPort: 8002,
+	configuration := &RetuneLaunchConfiguration{Version: 2, FrontendComponentName: "gateway", AdminPort: 8002,
+		Router:       RetuneRouterConfiguration{CacheThreshold: 0.75, BalanceAbsThreshold: 16, BalanceRelThreshold: 1.5},
 		TraceStorage: RetuneTraceStorage{ClaimName: "traces", MountPath: "/trace", SegmentsDir: "segments", WindowsDir: "windows"},
 	}
 	pod := corev1.PodSpec{Containers: []corev1.Container{{Name: "sidecar", Image: "sidecar:1"}, {Name: "main", Image: "frontend:1"}}}
@@ -113,7 +124,9 @@ func TestRetuneAppliesOnlyToSuppliedPod(t *testing.T) {
 	require.Equal(t, sidecar, &pod.Containers[0])
 	require.Equal(t, "main", pod.Containers[1].Name)
 	require.Equal(t, "frontend:1", pod.Containers[1].Image)
-	require.NotEmpty(t, pod.Containers[1].Env)
+	require.Contains(t, pod.Containers[1].Env, corev1.EnvVar{Name: "DYN_ROUTER_CACHE_THRESHOLD", Value: "0.75"})
+	require.Contains(t, pod.Containers[1].Env, corev1.EnvVar{Name: "DYN_ROUTER_BALANCE_ABS_THRESHOLD", Value: "16"})
+	require.Contains(t, pod.Containers[1].Env, corev1.EnvVar{Name: "DYN_ROUTER_BALANCE_REL_THRESHOLD", Value: "1.5"})
 	require.Equal(t, original, component)
 
 	t.Log("Applying the feature twice preserves the exact Pod")

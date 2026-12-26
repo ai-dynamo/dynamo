@@ -763,17 +763,15 @@ mod tests {
     }
 
     fn retune_router_config() -> KvRouterConfig {
-        KvRouterConfig {
-            overlap_score_credit: 1.5,
-            overlap_score_credit_decay: 0.3,
-            prefill_load_scale: 2.0,
-            decode_active_request_weight: 0.4,
-            host_cache_hit_weight: 0.5,
-            disk_cache_hit_weight: 0.2,
-            shared_cache_multiplier: Some(0.3),
-            router_temperature: 0.7,
-            ..KvRouterConfig::default()
-        }
+        use dynamo_worker_selection::host::TwoTierThresholdsHostExt;
+
+        let mut config = KvRouterConfig::default();
+        config.two_tier = config
+            .two_tier
+            .with_cache_threshold(0.75)
+            .with_balance_abs_threshold(16.0)
+            .with_balance_rel_threshold(1.5);
+        config
     }
 
     fn single_worker_topology() -> Vec<WorkerTopology> {
@@ -835,10 +833,9 @@ mod tests {
             registered_parameters(&registry),
             [(
                 WorkerType::Aggregated,
-                startup_policy_parameters(
-                    &dynamo_worker_selection::host::SelectionConfig::from(&config),
-                    WorkerType::Aggregated
-                )
+                startup_policy_parameters(&dynamo_worker_selection::host::SelectionConfig::from(
+                    &config
+                ))
             )]
         );
 
@@ -863,22 +860,20 @@ mod tests {
                 single_worker_topology(),
             )
             .unwrap();
-        // Decode registers as a plain decode router (zero cache credits), as live decode does.
+        // Prefill and decode register the same thresholds, as live routers do.
         assert_eq!(
             registered_parameters(&registry),
             [
                 (
                     WorkerType::Prefill,
                     startup_policy_parameters(
-                        &dynamo_worker_selection::host::SelectionConfig::from(&config),
-                        WorkerType::Prefill
+                        &dynamo_worker_selection::host::SelectionConfig::from(&config)
                     )
                 ),
                 (
                     WorkerType::Decode,
                     startup_policy_parameters(
-                        &dynamo_worker_selection::host::SelectionConfig::from(&config),
-                        WorkerType::Decode
+                        &dynamo_worker_selection::host::SelectionConfig::from(&config)
                     )
                 ),
             ]

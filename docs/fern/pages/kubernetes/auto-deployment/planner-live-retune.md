@@ -29,7 +29,7 @@ parameters on every frontend router with `PATCH /router_policy` and applies the 
 parameters to itself. A simulated improvement still needs validation on the live workload.
 
 Live retune searches the three router knobs a DGDR Request can express,
-`overlap_score_credit`, `prefill_load_scale` and `temperature`, in one of two setups:
+`cache_threshold`, `balance_abs_threshold` and `balance_rel_threshold`, in one of two setups:
 
 - **Fixed replicas.** The Planner runs in retune-only mode (`enable_load_scaling` and
   `enable_throughput_scaling` both `false`) and never scales. Each candidate replays with the
@@ -71,7 +71,7 @@ Live retune searches the three router knobs a DGDR Request can express,
 5. **Decide.** The Planner reads each Run's Candidates, scores them on `retune.objective`, and
    decides with the same rules as replay retune. A decision is persisted in a Lease before it
    reaches any router.
-6. **Apply.** The Planner sets all eight router policy parameters of every frontend router to
+6. **Apply.** The Planner sets all three router policy parameters of every frontend router to
    the decided values, and keeps them there: a manual change to them is reverted. Decided Planner
    parameters take effect in the Planner itself once the decision is persisted, through its
    [runtime reconfiguration](../../reference/components/planner-configuration.mdx#system-port-reconfiguration-api),
@@ -147,9 +147,9 @@ spec:
       traceStorage:
         claimName: request-traces
       router:                       # Startup values, not search domains; optional.
-        overlapScoreCredit: 1.0      # Default: 1.0.
-        prefillLoadScale: 1.0        # Default: 1.0.
-        temperature: 0.0            # Default: 0.0.
+        cacheThreshold: 0.5
+        balanceAbsThreshold: 32
+        balanceRelThreshold: 1.1
 ```
 
 This normal component API is not under `experimental`. It requests deployment wiring, not a
@@ -157,11 +157,13 @@ search strategy or replica-scaling mode. Exactly one frontend and exactly one Pl
 are supported in a Retune-enabled DGD. Without enabled Retune, multiple ordinary Planners remain
 allowed. An enabled standalone DCD cannot provide this graph-wide wiring.
 
-The optional `router` fields must be finite, non-negative numbers. The operator supplies them
-through existing frontend environment variables, enables KV routing and replica synchronization,
-and passes the same values to the Planner. The remaining router settings use ordinary SDK
-defaults, not a version-pinned profile. These are startup values; the Planner's `retune.router`
-configuration below defines the search space instead.
+The optional `router` fields are the two-tier thresholds: `cacheThreshold` from `0` to `1`,
+`balanceAbsThreshold` a non-negative integer, and `balanceRelThreshold` at least `1`. The operator
+supplies them through the frontend environment variables `DYN_ROUTER_CACHE_THRESHOLD`,
+`DYN_ROUTER_BALANCE_ABS_THRESHOLD`, and `DYN_ROUTER_BALANCE_REL_THRESHOLD`, enables KV routing and
+replica synchronization, and passes the same values to the Planner. The remaining router settings
+use ordinary SDK defaults, not a version-pinned profile. These are startup values; the Planner's
+`retune.router` configuration below defines the search space instead.
 
 Use otherwise default router settings on the frontend and workers. Do not override these values
 through command-line arguments or router policy files. Normal frontend precedence still applies;
@@ -170,6 +172,14 @@ directly specified unsupported flags, such as `--router-session-affinity-ttl-sec
 evaluating environment lists, variable references, shell scripts, or policy files. The Planner
 also checks live policy parameters, but that does not prove agreement on other router settings.
 
+The thresholds act only while the router reads cache overlap. An authored
+`DYN_ROUTER_LOAD_AWARE=true` or `DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT=0` makes the frontend route on
+load alone and ignore all three, and an authored `DYN_ROUTER_HOST_CACHE_HIT_WEIGHT` changes the
+overlap that `cacheThreshold` is compared with. The operator passes these authored values through,
+and the live policy parameters hold only the three thresholds, so no check reports them: replay
+searches the thresholds with default cache settings, and a value applied to a load-only router has
+no effect.
+
 The operator mounts the claim at `/trace` in the frontend and Planner and owns these frontend
 bindings while enabled:
 
@@ -177,9 +187,9 @@ bindings while enabled:
 | --- | --- |
 | `DYN_ROUTER_MODE` | `kv` |
 | `DYN_ROUTER_REPLICA_SYNC` | `true` |
-| `DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT` | `retune.router.overlapScoreCredit` |
-| `DYN_ROUTER_PREFILL_LOAD_SCALE` | `retune.router.prefillLoadScale` |
-| `DYN_ROUTER_TEMPERATURE` | `retune.router.temperature` |
+| `DYN_ROUTER_CACHE_THRESHOLD` | `retune.router.cacheThreshold` |
+| `DYN_ROUTER_BALANCE_ABS_THRESHOLD` | `retune.router.balanceAbsThreshold` |
+| `DYN_ROUTER_BALANCE_REL_THRESHOLD` | `retune.router.balanceRelThreshold` |
 | `DYN_POD_NAME` | The Pod name from the Downward API |
 | `DYN_REQUEST_TRACE` | `1` |
 | `DYN_REQUEST_TRACE_RECORDS` | `request_end` |
@@ -257,7 +267,7 @@ retune:
   objective: GoodputPerGPU
   sla_ttft_ms: 500
   sla_itl_ms: 30
-  router: default                  # 3 x 9 x 4 = 108 points
+  router: default                  # 3 x 3 x 3 = 27 points
   executor: dgdr
   dgdr:
     phase_seconds: 0
@@ -324,9 +334,9 @@ enable_throughput_scaling: true
 retune:
   # interval_seconds, timeout_seconds, executor and dgdr as above
   router:
-    overlap_score_credit: 1.0      # pinned to the frontend's startup values
-    prefill_load_scale: 1.0
-    temperature: 0.0
+    cache_threshold: 0.5      # pinned to the frontend's startup values
+    balance_abs_threshold: 32
+    balance_rel_threshold: 1.1
   planner:
     scaling_policy: {preset: [hybrid_180_5, hybrid_600_5]}
     load_sensitivity: {preset: false}
@@ -375,8 +385,8 @@ need(n) = cut_budget_seconds + job_startup_seconds
 AISimulate evaluates the first candidate alone, hence the `1 +`. With scaling, a shard also needs
 another `cut_budget_seconds` for the history read and the pre-sweep. The Planner rejects a
 configuration whose largest grid shard needs more than `timeout_seconds`, because the baseline
-can fall in any shard and a window without a baseline score fails. With the defaults, the 108-point
-grid splits into 3 shards of 36 points and needs 900 + 300 + 6 × 1800 = 12000 seconds. Measure
+can fall in any shard and a window without a baseline score fails. With the defaults, the 27-point
+grid splits into 3 shards of 9 points and needs 900 + 300 + 2 × 1800 = 4800 seconds. Measure
 replay time and memory on your trace before relying on these defaults.
 
 ## Deployment rules
@@ -390,7 +400,7 @@ configuration error at startup.
 |---|---|
 | P1 | `environment: kubernetes`; `decision_latency_seconds` is `0`, or `measured` with `decision_latency_scale: 1`; `timeout_seconds` is set and at most `interval_seconds - 600` |
 | P2 | `retune.router` is set; to retune only the Planner, pin its three knobs with scalars |
-| P3 | `retune.router` writes only `overlap_score_credit`, `prefill_load_scale`, `temperature`, `policy: kv_router` and `prefill_load_model: {type: none}` |
+| P3 | `retune.router` writes only `cache_threshold`, `balance_abs_threshold`, `balance_rel_threshold`, `policy: kv_router` and `prefill_load_model: {type: none}` |
 | P5 | `retune.dgdr.engine` is all scalars, as in [Engine section](#engine-section) |
 | P13 | The largest grid shard has at most 100 points and fits the [time budget](#time-budget). With scaling, the Planner points count as one more shard dimension, and the history before a window holds at most 1024 buckets of the shortest throughput interval |
 
@@ -472,8 +482,7 @@ status does not establish that all workers serve the same model.
    the wiring before confirming router rollback.
 6. Delete `segments/<dgd>` and `windows/<dgd>` from the claim.
 
-Before upgrading the operator or its CRDs, switch to advisory or disable retune, then delete the
-retune Requests.
+Before upgrading from the additive policy, finish rollback and cleanup with the old Planner, including removal of its Requests and Retune Leases. The new Planner requires the v2 launch contract and cannot restore additive weights. Update the CRDs, operator, frontend and Planner together before enabling Retune with the new thresholds.
 
 The Planner checkpoints prior wiring and router process identities in Retune Lease state format
 v2, and can read v1 state. Before upgrading an active deployment from v1 state, finish rollback
@@ -499,7 +508,7 @@ again, cleanup waits for the Pod to be replaced or enter `Succeeded` or `Failed`
   port, for example with the NetworkPolicy below, and do not expose it through a Service or an
   Ingress. While a frontend's admin listener does not answer `/router_policy`, the Planner
   launches no windows (P12) and logs why.
-- **Ownership.** Outside advisory mode the Planner owns the eight router policy parameters and
+- **Ownership.** Outside advisory mode the Planner owns the three router policy parameters and
   reverts manual changes.
 - **Trace data.** See the privacy note in [Enable Retune wiring](#enable-retune-wiring).
 
@@ -602,7 +611,7 @@ The Planner exports these on `metric_reporting_prometheus_port`:
 | Workers advertising router settings that differ from the supplied startup configuration | Live policy-parameter comparison is not a full compatibility check; other settings must retain ordinary SDK defaults |
 | Missing or unsupported Planner launch binding | P4/P10 cannot resolve the operator-provided settings; inspecting launch flags cannot replace the binding |
 | Router overrides hidden in environment values, variable references, shell scripts, or image entrypoints | The remaining direct-flag checks do not reconstruct effective runtime configuration |
-| Raising `overlap_score_credit` on a frontend that starts it at 0: an omitted credit then searches only 0, and a written positive value fails P4 | A live router rejects a positive credit after starting at 0 |
+| A frontend made load-only by authored environment (`DYN_ROUTER_LOAD_AWARE`, or an overlap credit of `0`), or one that sets `DYN_ROUTER_HOST_CACHE_HIT_WEIGHT` | The live policy parameters are the three thresholds, so the P14 comparison passes; replay assumes default cache settings, and a load-only router ignores applied thresholds |
 | Local-path models or models that AISimulate cannot resolve | The Run Job has no model mount and must resolve the model by its Hugging Face repository ID |
 | Run Jobs without access to Hugging Face | Retune Requests omit `spec.aisim.dataCache`, so every Run downloads the AISimulate operation data |
 | Several frontends without router replica sync | AISimulate simulates one router |

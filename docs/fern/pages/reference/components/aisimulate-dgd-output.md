@@ -122,6 +122,12 @@ separate from this index.
   `output_file` do not select a model.
 - DGD generation currently supports a Router `prefill_load_model.type` of `none`; other types fail
   materialization.
+- A candidate that carries the Router thresholds `cache_threshold`, `balance_abs_threshold`, or
+  `balance_rel_threshold` needs a runtime of Dynamo 1.9.0 or later, by image tag or
+  `runtime_version_override`; an earlier runtime fails materialization. A candidate that carries
+  additive weights (`overlap_score_credit`, `prefill_load_scale`, `temperature`) is written with
+  `dynamo-linear-cost-fn` selected on 1.9.0 and later. On an earlier runtime, where additive scoring
+  is the default, only the weights are written.
 - The output configuration has no fields for arbitrary DGD overrides, model-cache PVCs,
   tolerations, or trust-remote-code settings. Inspect and customize generated resources for those
   deployment requirements before applying them.

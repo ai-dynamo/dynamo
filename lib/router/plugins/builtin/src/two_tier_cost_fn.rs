@@ -1,11 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Two-tier worker-selection cost function.
+//! Two-tier worker-selection cost function, the default KV policy.
 //!
-//! Dynamo's built-in selector folds cache overlap and load into one additive cost. This policy
-//! instead ranks on two tiers, taking the first that applies. For each eligible worker it reads
-//! device and host-pinned KV overlap and active-request count, then:
+//! For each eligible worker the policy reads device and host-pinned KV overlap and
+//! active-request count, then:
 //!
 //! 1. Load tier: if active-request spread exceeds `balance_abs_threshold` and the largest count
 //!    exceeds `balance_rel_threshold` times the smallest, select the least-loaded worker.
@@ -16,103 +15,157 @@
 //!
 //! Both load gates must hold to take step 1, so load displaces cache affinity only when the
 //! imbalance is both large in absolute terms and disproportionate.
+//! Step 1 reads the busiest and the least busy of all candidates, not the worker step 2 would
+//! select: while one worker stays that far ahead, every request takes step 1, including one
+//! whose prefix is cached on a lightly loaded worker.
 //!
-//! The thresholds and selection order are the exact implementation ported from
-//! `experimental/sgl-router`'s `cache_aware_zmq` policy, using Dynamo's authoritative device-KV
-//! overlap instead of that router's own approximate cache history. The thresholds are exposed as
-//! instance parameters defaulting to that router's values.
+//! The tiers and their thresholds come from `experimental/sgl-router`'s `cache_aware_zmq`
+//! policy, and the thresholds default to that router's values. Unlike that router, this policy
+//! ranks by Dynamo's authoritative device and host-pinned KV overlap instead of an approximate
+//! cache history, counts the incoming request in each worker's load, weighs that load by a
+//! preferred taint, and samples ties uniformly instead of taking the first row.
 //!
 //! The weight on host-pinned blocks is the router-wide [`SelectionConfig::host_cache_hit_weight`]
-//! (`DYN_ROUTER_HOST_CACHE_HIT_WEIGHT`, default 0.75), the same one the built-in selector uses.
-//! Setting it to 0.0 reproduces the ported router's device-only cache ranking.
+//! (`DYN_ROUTER_HOST_CACHE_HIT_WEIGHT`, default 0.75), which the linear policy also reads.
+//! Setting it to 0.0 ranks the cache tier by device overlap alone.
 //!
-//! Ties between equally ranked workers resolve on candidate row order, which the host leaves
-//! unspecified. This matches the ported implementation; note that Dynamo's built-in selector
-//! instead samples uniformly among ties.
+//! A plain decode role and a zero `overlap_score_credit` take no cache inputs, so the policy
+//! then selects the least-loaded worker.
 
 use std::cell::RefCell;
 use std::sync::Arc;
 
 use dynamo_kv_router::plugins::worker_selection::*;
 
+use parking_lot::Mutex;
+
 /// Policy type selected under a `worker_selection` role.
 pub const POLICY_TYPE: &str = "dynamo-two-tier-cost-fn";
 
-/// Keep these equal to `experimental/sgl-router`'s `cache_aware_zmq` defaults, so an instance
-/// uses the same load gates and cache threshold.
-const DEFAULT_CACHE_THRESHOLD: f64 = 0.5;
-const DEFAULT_BALANCE_ABS_THRESHOLD: usize = 32;
-const DEFAULT_BALANCE_REL_THRESHOLD: f64 = 1.1;
+type RandomStream = Option<Arc<Mutex<fastrand::Rng>>>;
 
-/// Tunables for [`POLICY_TYPE`], named after their `sgl-router` counterparts.
-///
-/// Every field is optional. Unknown keys are rejected at startup rather than ignored,
-/// so a misremembered name fails loudly.
-#[derive(Debug, Clone, Copy, serde::Deserialize)]
-#[serde(deny_unknown_fields, default)]
-struct Parameters {
-    /// Minimum effective cache overlap on the best worker, as a fraction of request blocks,
-    /// before the cache tier applies. Compared strictly.
+/// The thresholds one policy runs with: the router's startup values, with a role's
+/// `parameters` or a runtime update applied.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Thresholds {
     cache_threshold: f64,
-    /// Minimum active-request spread before the load tier applies.
-    balance_abs_threshold: usize,
-    /// Minimum ratio of largest to smallest active-request count before the load tier applies.
+    balance_abs_threshold: f64,
     balance_rel_threshold: f64,
 }
 
-/// Startup values consumed by the picker: the tunables plus the router's host-cache weight.
-struct PolicyParameters {
-    cache_threshold: f64,
-    balance_abs_threshold: usize,
-    balance_rel_threshold: f64,
-    host_cache_weight: f64,
-}
-
-impl Default for Parameters {
-    /// Use the upstream load gates and cache threshold.
-    fn default() -> Self {
+impl From<TwoTierThresholds> for Thresholds {
+    fn from(thresholds: TwoTierThresholds) -> Self {
         Self {
-            cache_threshold: DEFAULT_CACHE_THRESHOLD,
-            balance_abs_threshold: DEFAULT_BALANCE_ABS_THRESHOLD,
-            balance_rel_threshold: DEFAULT_BALANCE_REL_THRESHOLD,
+            cache_threshold: thresholds.cache_threshold(),
+            balance_abs_threshold: thresholds.balance_abs_threshold(),
+            balance_rel_threshold: thresholds.balance_rel_threshold(),
         }
     }
 }
 
-impl Parameters {
-    /// Attach the router's host-cache weight.
-    fn resolve(self, config: &SelectionConfig) -> PolicyParameters {
-        PolicyParameters {
-            cache_threshold: self.cache_threshold,
-            balance_abs_threshold: self.balance_abs_threshold,
-            balance_rel_threshold: self.balance_rel_threshold,
-            host_cache_weight: config.host_cache_hit_weight(),
-        }
+impl Thresholds {
+    /// The complete parameter map, keyed by the `PATCH /router_policy` names.
+    fn snapshot(&self) -> serde_json::Map<String, serde_json::Value> {
+        [
+            ("cache_threshold", self.cache_threshold),
+            ("balance_abs_threshold", self.balance_abs_threshold),
+            ("balance_rel_threshold", self.balance_rel_threshold),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), serde_json::json!(value)))
+        .collect()
     }
+}
 
-    /// Reject invalid thresholds before constructing the policy.
-    fn validate(&self) -> Result<(), WorkerSelectionPolicyProviderError> {
-        if !self.cache_threshold.is_finite() || !(0.0..=1.0).contains(&self.cache_threshold) {
-            return Err(WorkerSelectionPolicyProviderError::new(
-                "cache_threshold must be a finite number between 0.0 and 1.0",
-            ));
+/// A role's `parameters`. An omitted key takes the router's value, so the threshold flags,
+/// environment variables, and model-card values apply to a role that names this policy.
+#[derive(Debug, Clone, Copy, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Overrides {
+    cache_threshold: Option<f64>,
+    balance_abs_threshold: Option<f64>,
+    balance_rel_threshold: Option<f64>,
+}
+
+impl Overrides {
+    fn resolve(self, router: TwoTierThresholds) -> Thresholds {
+        Thresholds {
+            cache_threshold: self.cache_threshold.unwrap_or(router.cache_threshold()),
+            balance_abs_threshold: self
+                .balance_abs_threshold
+                .unwrap_or(router.balance_abs_threshold()),
+            balance_rel_threshold: self
+                .balance_rel_threshold
+                .unwrap_or(router.balance_rel_threshold()),
         }
-        if !self.balance_rel_threshold.is_finite() || self.balance_rel_threshold < 1.0 {
-            return Err(WorkerSelectionPolicyProviderError::new(
-                "balance_rel_threshold must be a finite number greater than or equal to 1.0",
-            ));
-        }
-        Ok(())
     }
 }
 
 thread_local! {
-    /// Each row's active request count, read once per pick.
+    static REPLAY_TIES: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
     static ACTIVE_REQUEST_COUNTS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
 }
 
-fn least_loaded(load: &[u64], rows: impl Iterator<Item = usize>) -> Option<usize> {
-    rows.min_by_key(|&row| load[row])
+fn least_loaded(
+    load: &[u64],
+    rows: impl Iterator<Item = usize> + Clone,
+    candidates: &[ScoredWorkerCandidate],
+    rng: &RandomStream,
+) -> Option<usize> {
+    // Charge the incoming request too, so a preference distinguishes idle workers.
+    let costs = |row: usize| {
+        let multiplier = candidates[row].preferred_taint_multiplier().unwrap_or(1.0);
+        (row, (load[row] as f64 + 1.0) * multiplier)
+    };
+    if let Some(rng) = rng {
+        return REPLAY_TIES.with_borrow_mut(|ties| {
+            ties.clear();
+            let mut best = f64::INFINITY;
+            for (row, cost) in rows.map(costs) {
+                if cost < best {
+                    best = cost;
+                    ties.clear();
+                }
+                if cost == best {
+                    ties.push(row);
+                }
+            }
+            if ties.len() < 2 {
+                return ties.first().copied();
+            }
+            ties.sort_unstable_by_key(|&row| {
+                let worker = candidates[row].worker();
+                (worker.worker_id, worker.dp_rank)
+            });
+            Some(ties[rng.lock().usize(0..ties.len())])
+        });
+    }
+    // Integer loads tie often, so count the rows at the minimum and draw once: one RNG call
+    // per selection, not one per tied row, and no buffered rows.
+    let mut first = None;
+    let mut best_cost = f64::INFINITY;
+    let mut ties = 0;
+    for (row, cost) in rows.clone().map(costs) {
+        if cost < best_cost {
+            best_cost = cost;
+            first = Some(row);
+            ties = 1;
+        } else if cost == best_cost {
+            ties += 1;
+        }
+    }
+    if ties < 2 {
+        return first;
+    }
+    // The same expression gives the same cost on both passes, so exact equality is intentional.
+    let chosen = fastrand::usize(0..ties);
+    if chosen == 0 {
+        return first;
+    }
+    rows.map(costs)
+        .filter(|&(_, cost)| cost == best_cost)
+        .nth(chosen)
+        .map(|(row, _)| row)
 }
 
 /// Add disjoint device and host matches with weighted host credit.
@@ -120,61 +173,82 @@ fn effective_overlap(cache: WorkerCacheInput<'_>, host_cache_weight: f64) -> f64
     cache.device_overlap_blocks() + host_cache_weight * cache.host_overlap_blocks()
 }
 
+/// Each row's active request count with the smallest and largest of them, read in one pass.
+struct Load<'a> {
+    counts: &'a [u64],
+    min: u64,
+    max: u64,
+}
+
 /// Apply the load gates, then weighted cache affinity, with least load as the fallback.
 ///
-/// `load` holds each row's active request count. Cache and load rows must describe the same
-/// candidates in the same order. Empty or mismatched inputs return `None`; a zero-block
-/// request falls back to least load.
+/// Cache and load rows must describe the same candidates in the same order. Empty or
+/// mismatched inputs return `None`; a zero-block request falls back to least load.
 fn select_row(
-    parameters: &PolicyParameters,
+    thresholds: &Thresholds,
+    host_cache_weight: f64,
     cache: WorkerCacheInputs<'_>,
-    load: &[u64],
+    load: Load<'_>,
     request_blocks: u64,
+    candidates: &[ScoredWorkerCandidate],
+    rng: &RandomStream,
 ) -> Option<usize> {
-    if cache.is_empty() || cache.len() != load.len() {
+    let Load {
+        counts,
+        min: min_load,
+        max: max_load,
+    } = load;
+    if cache.is_empty() || cache.len() != counts.len() {
         return None;
     }
 
-    let min_load = load.iter().copied().min()?;
-    let max_load = load.iter().copied().max()?;
-    if max_load.saturating_sub(min_load) > parameters.balance_abs_threshold as u64
-        && (max_load as f64) > parameters.balance_rel_threshold * (min_load as f64)
+    if (max_load - min_load) as f64 > thresholds.balance_abs_threshold
+        && max_load as f64 > thresholds.balance_rel_threshold * min_load as f64
     {
-        return least_loaded(load, 0..load.len());
+        return least_loaded(counts, 0..counts.len(), candidates, rng);
     }
 
     let max_overlap = cache
         .iter()
-        .map(|item| effective_overlap(item, parameters.host_cache_weight))
+        .map(|item| effective_overlap(item, host_cache_weight))
         .max_by(f64::total_cmp)?;
     let cache_ratio = if request_blocks == 0 {
         0.0
     } else {
         max_overlap / request_blocks as f64
     };
-    if cache_ratio > parameters.cache_threshold {
+    if cache_ratio > thresholds.cache_threshold {
         return least_loaded(
-            load,
+            counts,
             cache.iter().enumerate().filter_map(|(row, item)| {
                 // Both values use the same expression, so exact equality is intentional.
-                (effective_overlap(item, parameters.host_cache_weight) == max_overlap)
-                    .then_some(row)
+                (effective_overlap(item, host_cache_weight) == max_overlap).then_some(row)
             }),
+            candidates,
+            rng,
         );
     }
 
-    least_loaded(load, 0..load.len())
+    least_loaded(counts, 0..counts.len(), candidates, rng)
 }
 
 struct TwoTierCostFnPicker {
-    parameters: PolicyParameters,
+    thresholds: Thresholds,
+    host_cache_weight: f64,
+    rng: RandomStream,
+    cache_enabled: bool,
 }
 
 impl WorkerPicker for TwoTierCostFnPicker {
     fn required_worker_inputs(&self) -> WorkerInputs {
         // Active request counts, not `LOAD` rows: the host projects `LOAD` rows' decode cost
         // from every rank's overlap with active prompts, which this policy never reads.
-        WorkerInputs::CACHE | WorkerInputs::ACTIVE_REQUESTS
+        // Plain decode and zero-credit load-only configs omit `CACHE` so the host starts no indexer.
+        if self.cache_enabled {
+            WorkerInputs::CACHE | WorkerInputs::ACTIVE_REQUESTS | WorkerInputs::PREFERRED_TAINT
+        } else {
+            WorkerInputs::ACTIVE_REQUESTS | WorkerInputs::PREFERRED_TAINT
+        }
     }
 
     /// Select a candidate row, reporting unavailable cache or load inputs as policy errors.
@@ -183,38 +257,116 @@ impl WorkerPicker for TwoTierCostFnPicker {
         request: &WorkerSelectionRequest<'_>,
         input: WorkerInputView<'_>,
     ) -> Result<usize, WorkerSelectionPolicyError> {
-        let cache = input
-            .cache()
-            .ok_or_else(|| WorkerSelectionPolicyError::failed("cache input unavailable"))?;
-        ACTIVE_REQUEST_COUNTS.with_borrow_mut(|load| {
-            load.clear();
+        if input.is_empty() {
+            return Err(WorkerSelectionPolicyError::failed("no eligible worker"));
+        }
+        if request.info().pinned_worker().is_some() {
+            return Ok(0);
+        }
+        ACTIVE_REQUEST_COUNTS.with_borrow_mut(|counts| {
+            counts.clear();
+            let candidates = input.candidates();
+            let rng = &self.rng;
+            let mut min = u64::MAX;
+            let mut max = 0;
             for row in 0..input.len() {
-                load.push(input.active_requests(row).ok_or_else(|| {
+                let active = input.active_requests(row).ok_or_else(|| {
                     WorkerSelectionPolicyError::failed("active request counts unavailable")
-                })?);
+                })?;
+                min = min.min(active);
+                max = max.max(active);
+                counts.push(active);
             }
-            select_row(&self.parameters, cache, load, request.request_blocks())
-                .ok_or_else(|| WorkerSelectionPolicyError::failed("no eligible worker"))
+            if !self.cache_enabled {
+                return least_loaded(counts, 0..counts.len(), candidates, rng)
+                    .ok_or_else(|| WorkerSelectionPolicyError::failed("no eligible worker"));
+            }
+            let cache = input
+                .cache()
+                .ok_or_else(|| WorkerSelectionPolicyError::failed("cache input unavailable"))?;
+            select_row(
+                &self.thresholds,
+                self.host_cache_weight,
+                cache,
+                Load { counts, min, max },
+                request.request_blocks(),
+                candidates,
+                rng,
+            )
+            .ok_or_else(|| WorkerSelectionPolicyError::failed("no eligible worker"))
         })
     }
 }
 
-/// Build a policy factory with instance overrides taking precedence over router settings.
+pub fn default_factory() -> WorkerSelectionPolicyFactory {
+    default_factory_with_rng(None)
+}
+
+pub fn default_factory_with_rng(rng: RandomStream) -> WorkerSelectionPolicyFactory {
+    factory(Overrides::default(), rng)
+}
+
+/// The parameter map the default policy starts with, as live selection and replay report it
+/// for every role. It does not go through [`default_factory`], so a change of default must
+/// re-export all three from the new default's module.
+pub fn startup_policy_parameters(
+    config: &SelectionConfig,
+) -> serde_json::Map<String, serde_json::Value> {
+    Overrides::default().resolve(config.two_tier()).snapshot()
+}
+
+/// Build a policy factory. Each key in `overrides` takes precedence over the router's value;
+/// an omitted key follows the router.
+fn factory(overrides: Overrides, rng: RandomStream) -> WorkerSelectionPolicyFactory {
+    Arc::new(move |context| {
+        let config = context.selection_config();
+        let thresholds = overrides.resolve(config.two_tier());
+        let role = context.worker_type();
+        let cache_enabled = (role != WorkerType::Decode || config.conditional_disagg_enabled())
+            && config.overlap_score_credit() != 0.0;
+        let host_cache_weight = config.host_cache_hit_weight();
+        let rng = rng.clone();
+        let build = move |thresholds| {
+            WorkerSelectionPolicy::new(
+                role.as_str(),
+                Vec::new(),
+                Box::new(TwoTierCostFnPicker {
+                    thresholds,
+                    host_cache_weight,
+                    cache_enabled,
+                    rng: rng.clone(),
+                }),
+            )
+            .with_exclusive_affinity(true)
+        };
+        build(thresholds).with_runtime_config(
+            thresholds.snapshot(),
+            Arc::new(move |values| {
+                let thresholds: TwoTierThresholds =
+                    serde_json::from_value(serde_json::Value::Object(values)).map_err(|error| {
+                        RuntimePolicyError::InvalidParameters(error.to_string())
+                    })?;
+                thresholds
+                    .validate()
+                    .map_err(RuntimePolicyError::InvalidParameters)?;
+                Ok(build(thresholds.into()))
+            }),
+        )
+    })
+}
+
+/// Build a policy factory from a role's `parameters`.
 fn provider(
     parameters: &WorkerSelectionPolicyParameters,
 ) -> Result<WorkerSelectionPolicyFactory, WorkerSelectionPolicyProviderError> {
-    let parameters: Parameters = parameters.deserialize()?;
-    parameters.validate()?;
+    // `TwoTierThresholds` rejects an out-of-range value. The defaults it fills in for omitted
+    // keys are valid, so this checks exactly the keys the role sets.
+    let supplied: TwoTierThresholds = parameters.deserialize()?;
+    supplied
+        .validate()
+        .map_err(WorkerSelectionPolicyProviderError::new)?;
 
-    Ok(Arc::new(move |context| {
-        WorkerSelectionPolicy::new(
-            context.worker_type().as_str(),
-            Vec::new(),
-            Box::new(TwoTierCostFnPicker {
-                parameters: parameters.resolve(context.selection_config()),
-            }),
-        )
-    }))
+    Ok(factory(parameters.deserialize()?, None))
 }
 
 pub fn register(
@@ -226,7 +378,7 @@ pub fn register(
 #[cfg(test)]
 mod tests {
     use dynamo_kv_router::plugins::testing::{CaseWorker, SelectionCase};
-    use dynamo_worker_selection::host::SelectionConfigHostExt;
+    use dynamo_worker_selection::host::{SelectionConfigHostExt, TwoTierThresholdsHostExt};
 
     use super::*;
 
@@ -240,24 +392,28 @@ mod tests {
         WorkerWithDpRank::from_worker_id(id)
     }
 
+    fn defaults() -> Thresholds {
+        TwoTierThresholds::default().into()
+    }
+
     /// Select among workers given as `(worker_id, device_overlap_blocks, active_requests)`.
     fn select(workers: [(u64, usize, usize); 2]) -> WorkerWithDpRank {
-        select_with(Parameters::default(), workers)
+        select_with(defaults(), workers)
     }
 
     /// Apply custom parameters to device-only fixtures by supplying zero host overlap.
-    fn select_with(parameters: Parameters, workers: [(u64, usize, usize); 2]) -> WorkerWithDpRank {
+    fn select_with(thresholds: Thresholds, workers: [(u64, usize, usize); 2]) -> WorkerWithDpRank {
         select_tiers(
-            parameters,
+            thresholds,
             workers.map(|(id, device_blocks, active)| (id, device_blocks, 0, active)),
             SelectionConfig::default(),
         )
     }
 
     /// Select with `(worker_id, device_blocks, host_blocks, active_requests)` fixtures.
-    fn select_tiers(
-        parameters: Parameters,
-        workers: [(u64, usize, usize, usize); 2],
+    fn select_tiers<const N: usize>(
+        thresholds: Thresholds,
+        workers: [(u64, usize, usize, usize); N],
         config: SelectionConfig,
     ) -> WorkerWithDpRank {
         let mut case = SelectionCase::new(TEN_BLOCKS, BLOCK_SIZE);
@@ -271,13 +427,73 @@ mod tests {
                     .total_kv_blocks(1024),
             );
         }
-        let parameters = parameters.resolve(&config);
+
         let policy = WorkerSelectionPolicy::new(
             "test",
             Vec::new(),
-            Box::new(TwoTierCostFnPicker { parameters }),
+            Box::new(TwoTierCostFnPicker {
+                thresholds,
+                cache_enabled: true,
+                host_cache_weight: config.host_cache_hit_weight(),
+                rng: None,
+            }),
         );
         case.select(&policy).unwrap()
+    }
+
+    #[test]
+    fn samples_ties_in_both_tiers_and_the_fallback() {
+        fastrand::seed(42);
+        for (device_blocks, active_requests) in [(0, 0), (8, 4)] {
+            let workers = [
+                (A, device_blocks, active_requests),
+                (B, device_blocks, active_requests),
+            ];
+            let observed: std::collections::HashSet<_> = (0..32).map(|_| select(workers)).collect();
+            assert_eq!(observed, [worker(A), worker(B)].into());
+        }
+        let chosen: std::collections::HashSet<_> = (0..32)
+            .map(|_| {
+                select_tiers(
+                    defaults(),
+                    [(A, 0, 0, 0), (B, 0, 0, 0), (42, 10, 0, 40)],
+                    SelectionConfig::default(),
+                )
+            })
+            .collect();
+        assert_eq!(chosen, [worker(A), worker(B)].into());
+    }
+
+    #[test]
+    fn plain_decode_and_zero_credit_omit_cache_inputs() {
+        let partition = RoutingPartitionRef::new("model", "default");
+        let build = |config: &SelectionConfig, role: WorkerType| {
+            default_factory()(WorkerSelectionPolicyContext::new(config, role, partition))
+        };
+        let plain = build(&SelectionConfig::default(), WorkerType::Decode);
+        assert_eq!(
+            plain.required_worker_inputs(),
+            WorkerInputs::ACTIVE_REQUESTS | WorkerInputs::PREFERRED_TAINT
+        );
+        assert!(plain.uses_exclusive_affinity_target());
+
+        let zero_credit = build(
+            &SelectionConfig::default().with_overlap_score_credit(0.0),
+            WorkerType::Aggregated,
+        );
+        assert_eq!(
+            zero_credit.required_worker_inputs(),
+            WorkerInputs::ACTIVE_REQUESTS | WorkerInputs::PREFERRED_TAINT
+        );
+
+        let conditional = build(
+            &SelectionConfig::default().with_conditional_disagg_enabled(true),
+            WorkerType::Decode,
+        );
+        assert_eq!(
+            conditional.required_worker_inputs(),
+            WorkerInputs::CACHE | WorkerInputs::ACTIVE_REQUESTS | WorkerInputs::PREFERRED_TAINT
+        );
     }
 
     #[test]
@@ -285,7 +501,7 @@ mod tests {
         // Six GPU blocks outrank six CPU blocks and clear the 0.5 threshold despite more load.
         assert_eq!(
             select_tiers(
-                Parameters::default(),
+                defaults(),
                 [(A, 0, 6, 0), (B, 6, 0, 4)],
                 SelectionConfig::default(),
             ),
@@ -305,9 +521,9 @@ mod tests {
         let workers = [(A, 0, 0), (B, 3, 4)];
         assert_eq!(select(workers), worker(A));
 
-        let tuned = Parameters {
+        let tuned = Thresholds {
             cache_threshold: 0.2,
-            ..Parameters::default()
+            ..defaults()
         };
         assert_eq!(select_with(tuned, workers), worker(B));
     }
@@ -318,7 +534,7 @@ mod tests {
         for (device_blocks, host_blocks) in [(0, 8), (3, 4)] {
             assert_eq!(
                 select_tiers(
-                    Parameters::default(),
+                    defaults(),
                     [(A, 0, 0, 0), (B, device_blocks, host_blocks, 4)],
                     SelectionConfig::default(),
                 ),
@@ -333,7 +549,7 @@ mod tests {
         for (router_weight, expected) in [(0.75, B), (0.25, A), (0.0, A)] {
             let config = SelectionConfig::default().with_host_cache_hit_weight(router_weight);
             assert_eq!(
-                select_tiers(Parameters::default(), [(A, 0, 0, 0), (B, 0, 8, 4)], config),
+                select_tiers(defaults(), [(A, 0, 0, 0), (B, 0, 8, 4)], config),
                 worker(expected)
             );
         }
@@ -342,23 +558,19 @@ mod tests {
     #[test]
     fn rejects_out_of_range_parameters() {
         let cache = |v| {
-            Parameters {
-                cache_threshold: v,
-                ..Default::default()
-            }
-            .validate()
+            TwoTierThresholds::default()
+                .with_cache_threshold(v)
+                .validate()
         };
         let ratio = |v| {
-            Parameters {
-                balance_rel_threshold: v,
-                ..Default::default()
-            }
-            .validate()
+            TwoTierThresholds::default()
+                .with_balance_rel_threshold(v)
+                .validate()
         };
 
         assert!(cache(-0.1).is_err() && cache(1.1).is_err() && cache(f64::NAN).is_err());
         assert!(ratio(0.9).is_err() && ratio(f64::NAN).is_err());
-        assert!(Parameters::default().validate().is_ok());
+        assert!(TwoTierThresholds::default().validate().is_ok());
     }
 
     #[test]

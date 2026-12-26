@@ -25,11 +25,17 @@ Kubernetes frontend env equivalents:
 | Enable KV router | `DYN_ROUTER_MODE=kv` |
 | Disable worker KV event consumption for approximate mode | `DYN_ROUTER_USE_KV_EVENTS=false` |
 | Enable load-aware behavior | `DYN_ROUTER_LOAD_AWARE=true` |
-| Set router randomness | `DYN_ROUTER_TEMPERATURE=<float>` |
+| Set the cache threshold of the default policy | `DYN_ROUTER_CACHE_THRESHOLD=<0.0 to 1.0>` |
+| Set the load-imbalance gates of the default policy | `DYN_ROUTER_BALANCE_ABS_THRESHOLD=<non-negative integer>` and `DYN_ROUTER_BALANCE_REL_THRESHOLD=<float, at least 1.0>` |
+| Weigh host-pinned (CPU offload) KV overlap | `DYN_ROUTER_HOST_CACHE_HIT_WEIGHT=<0.0 to 1.0>` |
 | Set KV cache block size | `DYN_KV_CACHE_BLOCK_SIZE=<size>` |
-| Tune KV overlap credit | `DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT=<float>` |
-| Scale prefill load | `DYN_ROUTER_PREFILL_LOAD_SCALE=<float>` |
 | Set queue policy | `DYN_ROUTER_QUEUE_POLICY=fcfs\|wspt\|lcfs` |
+
+`DYN_ROUTER_MODE=kv` runs the default two-tier policy (`dynamo-two-tier-cost-fn`), which reads the
+thresholds and the host weight above. `DYN_ROUTER_TEMPERATURE`, `DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT`,
+and `DYN_ROUTER_PREFILL_LOAD_SCALE` change routing only when a role selects `dynamo-linear-cost-fn`
+in the policy file named by `DYN_ROUTER_POLICY_CONFIG`. Under the default policy they are ignored,
+except that an overlap credit of `0` turns its cache inputs off.
 
 CLI equivalents:
 

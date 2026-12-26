@@ -3332,7 +3332,9 @@ mod tests {
         let registered = manager.router_policies.list(Some("test-model"));
         assert_eq!(registered.len(), 1);
         assert!(Arc::ptr_eq(&registered[0].1, router.policy_control()));
-        assert_eq!(registered[0].1.get().await.unwrap().revision(), 0);
+        let initial = registered[0].1.get().await.unwrap();
+        assert_eq!(initial.revision(), 0);
+        assert_eq!(initial.parameters()["cache_threshold"], 0.5);
         drop(router);
         distributed.shutdown();
     }

@@ -19,7 +19,7 @@ Legend: ✅ tier-aware routing · ⚠️ available but not fully validated · �
 
 ### Status Definitions
 
-- **Router-visible (tier-aware).** The worker publishes KV cache events annotated with the storage tier (`medium`). The router tracks per-tier residency and credits lower-tier prefix hits when selecting workers, weighted by `--router-host-cache-hit-weight` and `--router-disk-cache-hit-weight`.
+- **Router-visible (tier-aware).** The worker publishes KV cache events annotated with the storage tier (`medium`). The router tracks per-tier residency and credits lower-tier prefix hits when selecting workers, weighted by `--router-host-cache-hit-weight` and `--router-disk-cache-hit-weight`. The default [two-tier policy](two-tier-policy.mdx) credits GPU and host-pinned (CPU RAM) hits only; disk and shared-pool hits earn credit under `dynamo-linear-cost-fn`.
 - **Router-visible (tier-agnostic).** The router keeps blocks indexed across engine-managed tiers but cannot distinguish which tier currently holds them, so per-tier weights do not apply.
 
 > [!NOTE]
@@ -32,6 +32,8 @@ Every combination starts the frontend the same way:
 ```bash
 python -m dynamo.frontend --http-port 8000 --router-mode kv
 ```
+
+This runs the default two-tier policy, which credits the GPU and CPU RAM columns. To credit the Disk and Shared pool columns, also select `dynamo-linear-cost-fn`; see [Worker-Selection Policies](configuration-and-tuning.md#worker-selection-policies).
 
 ### Verify Router Visibility
 
@@ -82,7 +84,7 @@ python3 -m dynamo.sglang \
   --skip-tokenizer-init
 ```
 
-- For the Mooncake shared pool: add `--hicache-storage-backend mooncake` (plus its extra config) on the workers and `--shared-cache-type hicache --shared-cache-multiplier 0.5` on the frontend.
+- For the Mooncake shared pool: add `--hicache-storage-backend mooncake` (plus its extra config) on the workers and `--shared-cache-type hicache --shared-cache-multiplier 0.5` on the frontend. Also select `dynamo-linear-cost-fn` on the frontend: the default policy gives shared-pool hits no credit.
 - Versions: SGLang 0.5.11 or later emits host-tier (`CPU_PINNED`) events; earlier versions offload engine-side but the router only sees the GPU tier. With Mooncake, use SGLang 0.5.13 or later to avoid a bundled-Mooncake crash.
 
 See [Using HiCache](../backends/kv-cache-offloading.mdx) for full setup, scoring, verification, and troubleshooting.
@@ -110,7 +112,7 @@ See the [TensorRT-LLM backend docs](../backends/tensorrt-llm/overview.md) for wo
 
 ### How the router actually computes
 
-The Rust worker selector (`lib/router/scheduler/src/selector/reference.rs`) scores each candidate worker with:
+The default two-tier policy ranks workers by `device_overlap_blocks + host_cache_hit_weight * host_pinned_overlap_blocks` and reads no other tier; see [Two-Tier Policy](two-tier-policy.mdx). The linear policy, `dynamo-linear-cost-fn` (`lib/router/plugins/builtin/src/linear/scorer.rs`), scores each candidate worker with:
 
 ```
 overlap_credit_blocks = device_overlap_blocks       * effective_device_credit
@@ -127,13 +129,13 @@ logit = prefill_load_scale * adjusted_prefill_blocks   // default 1.0
 
 Before applying the device term, the router computes
 `effective_device_credit = overlap_score_credit / (1 + overlap_score_credit_decay * normalized_excess_prefill)`.
-The host, disk, shared-cache, and fetchable-block credits do not decay. `fetchable_blocks` are the blocks a worker could fetch from a peer through a KV fetch hint, such as from [KVCR](../../kv-offload/kvcr.md), beyond everything it holds.
+The host, disk, shared-cache, and fetchable-block credits do not decay. `fetchable_blocks` are the blocks a worker could fetch from a peer through a KV fetch hint, such as from [KVCR](../../kv-offload/kvcr.md), beyond everything it holds; only the `kvcr` policy credits them.
 
-The router picks the worker with the **minimum** logit.
+The linear policy picks the worker with the **minimum** logit.
 
 ### Router Flags
 
-These flags only affect routing. Values range from 0 to 1: 0 ignores lower-tier KV cache hits, while 1 treats them like GPU cache hits.
+These flags only affect routing. Values range from 0 to 1: 0 ignores lower-tier KV cache hits, while 1 treats them like GPU cache hits. The default two-tier policy reads `--router-host-cache-hit-weight` only; the disk weight and the shared-cache flags change worker selection under `dynamo-linear-cost-fn` and `kvcr`.
 
 | Flag | Default | Effect |
 | --- | --- | --- |

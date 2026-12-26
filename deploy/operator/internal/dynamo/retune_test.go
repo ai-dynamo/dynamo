@@ -41,7 +41,7 @@ func TestRetuneRenderingAcrossProviders(t *testing.T) {
 					}}},
 					{ComponentName: "optimizer", ComponentType: v1beta1.ComponentTypePlanner,
 						Retune: &v1beta1.RetuneSpec{Enabled: true, TraceStorage: &v1beta1.RetuneTraceStorageSpec{ClaimName: "traces"},
-							Router: &v1beta1.RetuneRouterSpec{OverlapScoreCredit: new(float64(0)), PrefillLoadScale: new(float64(2)), Temperature: new(float64(0.5))}},
+							Router: &v1beta1.RetuneRouterSpec{CacheThreshold: new(float64(0)), BalanceAbsThreshold: new(float64(2)), BalanceRelThreshold: new(float64(1.5))}},
 						PodTemplate: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "planner:1.7.0", Env: []corev1.EnvVar{{Name: "DYN_PLANNER_RETUNE_CAPABILITY", Value: "authored-wrong-binding"}}}}}},
 					},
 				},
@@ -99,9 +99,9 @@ func TestRetuneRenderingAcrossProviders(t *testing.T) {
 					values := semanticenv.Replay(env)
 					require.Equal(t, semanticenv.Value{Known: true, Value: "kv"}, values["DYN_ROUTER_MODE"])
 					require.Equal(t, semanticenv.Value{Known: true, Value: "true"}, values["DYN_ROUTER_REPLICA_SYNC"])
-					require.Equal(t, semanticenv.Value{Known: true, Value: "0"}, values["DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT"])
-					require.Equal(t, semanticenv.Value{Known: true, Value: "2"}, values["DYN_ROUTER_PREFILL_LOAD_SCALE"])
-					require.Equal(t, semanticenv.Value{Known: true, Value: "0.5"}, values["DYN_ROUTER_TEMPERATURE"])
+					require.Equal(t, semanticenv.Value{Known: true, Value: "0"}, values["DYN_ROUTER_CACHE_THRESHOLD"])
+					require.Equal(t, semanticenv.Value{Known: true, Value: "2"}, values["DYN_ROUTER_BALANCE_ABS_THRESHOLD"])
+					require.Equal(t, semanticenv.Value{Known: true, Value: "1.5"}, values["DYN_ROUTER_BALANCE_REL_THRESHOLD"])
 					require.Equal(t, semanticenv.Value{Known: true, Value: "/trace/segments/graph/gateway-pod/req"}, values["DYN_REQUEST_TRACE_FILE_PATH"])
 					require.Equal(t, semanticenv.Value{Known: true, Value: "1"}, values["DYN_REQUEST_TRACE"])
 					require.Equal(t, semanticenv.Value{Known: true, Value: "8002"}, values["DYN_FRONTEND_ADMIN_PORT"])

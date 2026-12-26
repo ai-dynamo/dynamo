@@ -76,7 +76,7 @@ Each engine reports offloaded blocks differently, which decides what the router 
 | SGLang | SGLang 0.5.11+ (0.5.13+ with Mooncake), Dynamo 1.2+ | Per tier | Per tier (HiCache events) | - | HiCache + Mooncake (`--shared-cache-type hicache`) |
 | TensorRT-LLM | Dynamo 1.3.0+ | Cached or not, no tier (`--publish-kv-events`) | Same as GPU | - | - |
 
-Per-tier engines get separate credit for host and disk hits; see [Tune Routing for KVCR](kvcr-routing-tuning.md). For setup per framework, see the [Offloading Support Matrix](../modular-components/router/offloading-support-matrix.md) in the Router section. For TensorRT-LLM the router sees that a block is cached, not where, so per-tier weights do not apply. To confirm the router receives KV events, check `dynamo_component_kv_cache_events_applied` on the frontend's `/metrics`.
+Per-tier engines get separate credit for host and disk hits; see [Tune Routing for KVCR](kvcr-routing-tuning.md). The default router policy credits GPU and host hits only: disk and shared-pool credit needs `dynamo-linear-cost-fn` or `kvcr`, and peer credit needs `kvcr`. For setup per framework, see the [Offloading Support Matrix](../modular-components/router/offloading-support-matrix.md) in the Router section. For TensorRT-LLM the router sees that a block is cached, not where, so per-tier weights do not apply. To confirm the router receives KV events, check `dynamo_component_kv_cache_events_applied` on the frontend's `/metrics`.
 
 ## Background
 

@@ -147,7 +147,7 @@ thread_local! {
 /// Minimum-cost worker picker with uniform random tie-breaking at temperature `0.0` and
 /// range-normalized softmax sampling at positive temperatures.
 ///
-/// This is the picker used by Dynamo's built-in `default` policy:
+/// This is the picker used by Dynamo's built-in `dynamo-linear-cost-fn` policy:
 /// - **Unseeded ([`SoftmaxPicker::new`]):** lock-free hot path using `fastrand` and thread-local
 ///   scratch buffers (no allocations per pick after warmup).
 /// - **Seeded ([`SoftmaxPicker::with_seed`]):** sorts candidates canonically by
@@ -158,7 +158,8 @@ thread_local! {
 /// infinity) select the lowest-cost candidate, breaking exact ties uniformly at random.
 ///
 /// By default, `pick` uses the configured temperature and ignores per-request overrides, matching
-/// Dynamo's built-in `default` policy. Call [`Self::with_request_temperature_override`] to honor
+/// Dynamo's built-in `dynamo-linear-cost-fn` policy. Call
+/// [`Self::with_request_temperature_override`] to honor
 /// [`WorkerSelectionRequest::router_temperature_override`] instead.
 ///
 /// The type and its methods follow the plugin API's compatibility rule. The picks themselves

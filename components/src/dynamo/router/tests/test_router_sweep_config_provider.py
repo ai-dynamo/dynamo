@@ -94,9 +94,9 @@ def test_kv_router_materializes_current_router_config_without_kvbm() -> None:
     plan = adapter.generate_search_space(
         {
             "mode": ["kv_router"],
-            "overlap_score_credit": [0.5],
-            "prefill_load_scale": [4.0],
-            "temperature": [0.2],
+            "balance_abs_threshold": [5.0],
+            "balance_rel_threshold": [4.0],
+            "cache_threshold": [0.2],
         },
         _sweep_context(),
     )
@@ -105,18 +105,18 @@ def test_kv_router_materializes_current_router_config_without_kvbm() -> None:
         plan,
         {
             "mode": "kv_router",
-            "overlap_score_credit": 0.5,
-            "prefill_load_scale": 4.0,
-            "temperature": 0.2,
+            "balance_abs_threshold": 5.0,
+            "balance_rel_threshold": 4.0,
+            "cache_threshold": 0.2,
         },
         _candidate_context(),
     )
 
     assert replay_spec.config == {
         "mode": "kv_router",
-        "overlap_score_credit": 0.5,
-        "prefill_load_scale": 4.0,
-        "router_temperature": 0.2,
+        "balance_abs_threshold": 5.0,
+        "balance_rel_threshold": 4.0,
+        "cache_threshold": 0.2,
     }
     hook = replay_spec.runtime_hooks[0]
     assert hook.provider == "dynamo.router"
@@ -124,9 +124,9 @@ def test_kv_router_materializes_current_router_config_without_kvbm() -> None:
     assert hook.config == {
         "router_mode": "kv_router",
         "router_config": {
-            "overlap_score_credit": 0.5,
-            "prefill_load_scale": 4.0,
-            "router_temperature": 0.2,
+            "balance_abs_threshold": 5.0,
+            "balance_rel_threshold": 4.0,
+            "cache_threshold": 0.2,
         },
     }
     assert "host_cache_hit_weight" not in hook.config["router_config"]
@@ -177,7 +177,7 @@ def test_public_router_validation_is_owned_by_dynamo_adapter() -> None:
     assert conditional.selector == "mode"
     assert conditional.values == ["kv_router"]
     assert conditional.choices["prefill_load_model_type"] == ["none", "ais"]
-    assert conditional.choices["temperature"] == [0.0, 0.2, 0.5, 1.0]
+    assert conditional.choices["cache_threshold"] == [0.25, 0.5, 0.75]
 
     with pytest.raises(ValueError, match="Extra inputs are not permitted"):
         adapter.compile_prediction({"not_a_router_knob": True}, prediction_context)
@@ -205,24 +205,24 @@ def test_public_router_search_accepts_custom_values_and_emits_public_config() ->
         {
             "policy": {"choices": ["round_robin", "kv_router"]},
             "prefill_load_model": {"type": "none"},
-            "overlap_score_credit": {"choices": [0.1]},
-            "prefill_load_scale": {"choices": [3.0]},
-            "temperature": {"choices": [0.1]},
+            "balance_abs_threshold": {"choices": [1.0]},
+            "balance_rel_threshold": {"choices": [3.0]},
+            "cache_threshold": {"choices": [0.1]},
         },
         _sweep_context(),
     )
 
     choices = plan.fragment.choices_by_branch["agg"]
     assert choices["mode"] == ["round_robin", "kv_router"]
-    assert choices["temperature"] == [0.1]
+    assert choices["cache_threshold"] == [0.1]
     replay_spec = adapter.materialize_replay(
         plan,
         {
             "mode": "kv_router",
             "prefill_load_model_type": "none",
-            "overlap_score_credit": 0.1,
-            "prefill_load_scale": 3.0,
-            "temperature": 0.1,
+            "balance_abs_threshold": 1.0,
+            "balance_rel_threshold": 3.0,
+            "cache_threshold": 0.1,
         },
         _candidate_context(),
     )
@@ -230,9 +230,9 @@ def test_public_router_search_accepts_custom_values_and_emits_public_config() ->
     assert replay_spec.config == {
         "policy": "kv_router",
         "prefill_load_model": {"type": "none"},
-        "overlap_score_credit": 0.1,
-        "prefill_load_scale": 3.0,
-        "temperature": 0.1,
+        "balance_abs_threshold": 1.0,
+        "balance_rel_threshold": 3.0,
+        "cache_threshold": 0.1,
     }
     assert replay_spec.runtime_hooks[0].config["ais_perf_config"] is None
 
@@ -273,7 +273,7 @@ def test_public_router_prediction_materializes_runtime_hook() -> None:
         {
             "policy": "kv_router",
             "prefill_load_model": {"type": "none"},
-            "temperature": 0.1,
+            "cache_threshold": 0.1,
         },
         PredictionAdapterContext(
             engine={},
@@ -284,9 +284,9 @@ def test_public_router_prediction_materializes_runtime_hook() -> None:
 
     assert replay_spec.config["policy"] == "kv_router"
     assert replay_spec.runtime_hooks[0].config["router_config"] == {
-        "overlap_score_credit": 1.0,
-        "prefill_load_scale": 1.0,
-        "router_temperature": 0.1,
+        "balance_abs_threshold": 32.0,
+        "balance_rel_threshold": 1.1,
+        "cache_threshold": 0.1,
         "router_prefill_load_model": "none",
     }
 
@@ -439,16 +439,18 @@ def test_router_public_schema_rejects_internal_fields_and_supports_ranges() -> N
     plan = adapter.compile_recommendation(
         {
             "policy": "kv_router",
-            "temperature": {"range": {"min": 0.1, "max": 1.0}},
-            "prefill_load_scale": {"range": {"min": 0.25, "max": 32.0, "scale": "log"}},
+            "cache_threshold": {"range": {"min": 0.1, "max": 1.0}},
+            "balance_rel_threshold": {
+                "range": {"min": 1.25, "max": 32.0, "scale": "log"}
+            },
         },
         context,
     )
     assert plan.fragment.float_ranges_by_branch["agg"] == {
-        "temperature": (0.1, 1.0),
-        "prefill_load_scale": (0.25, 32.0),
+        "cache_threshold": (0.1, 1.0),
+        "balance_rel_threshold": (1.25, 32.0),
     }
-    assert plan.fragment.log_float_ranges_by_branch["agg"] == ["prefill_load_scale"]
+    assert plan.fragment.log_float_ranges_by_branch["agg"] == ["balance_rel_threshold"]
 
 
 def test_round_robin_load_model_error_names_the_conflict() -> None:
@@ -480,18 +482,20 @@ def test_mixed_router_policy_preserves_continuous_and_log_ranges() -> None:
     plan = adapter.compile_recommendation(
         {
             "policy": {"choices": ["round_robin", "kv_router"]},
-            "temperature": {"range": {"min": 0.1, "max": 1.0}},
-            "prefill_load_scale": {"range": {"min": 0.25, "max": 32.0, "scale": "log"}},
+            "cache_threshold": {"range": {"min": 0.1, "max": 1.0}},
+            "balance_rel_threshold": {
+                "range": {"min": 1.25, "max": 32.0, "scale": "log"}
+            },
         },
         context,
     )
 
     conditional = plan.fragment.conditional_by_branch["agg"][0]
     assert conditional.float_ranges == {
-        "temperature": (0.1, 1.0),
-        "prefill_load_scale": (0.25, 32.0),
+        "cache_threshold": (0.1, 1.0),
+        "balance_rel_threshold": (1.25, 32.0),
     }
-    assert conditional.log_float_ranges == ["prefill_load_scale"]
+    assert conditional.log_float_ranges == ["balance_rel_threshold"]
     assert plan.fragment.choices_by_branch["agg"] == {
         "mode": ["round_robin", "kv_router"]
     }
@@ -501,15 +505,15 @@ def test_mixed_router_policy_preserves_continuous_and_log_ranges() -> None:
         {
             "mode": "kv_router",
             "prefill_load_model_type": "none",
-            "overlap_score_credit": 0.5,
-            "prefill_load_scale": 3.25,
-            "temperature": 0.75,
+            "balance_abs_threshold": 5.0,
+            "balance_rel_threshold": 3.25,
+            "cache_threshold": 0.75,
         },
         _candidate_context(),
     )
     assert kv_router.config["policy"] == "kv_router"
-    assert kv_router.config["prefill_load_scale"] == 3.25
-    assert kv_router.config["temperature"] == 0.75
+    assert kv_router.config["balance_rel_threshold"] == 3.25
+    assert kv_router.config["cache_threshold"] == 0.75
 
     round_robin = adapter.materialize_candidate(
         plan,
@@ -599,9 +603,9 @@ def test_candidate_ais_materialization_preserves_independent_router_controls(
 @pytest.mark.parametrize(
     "config",
     [
-        {"policy": "kv_router", "overlap_score_credit": None},
-        {"policy": "kv_router", "prefill_load_scale": None},
-        {"policy": "kv_router", "temperature": None},
+        {"policy": "kv_router", "balance_abs_threshold": None},
+        {"policy": "kv_router", "balance_rel_threshold": None},
+        {"policy": "kv_router", "cache_threshold": None},
     ],
 )
 def test_router_rejects_explicit_null_numeric_knobs(
@@ -630,7 +634,7 @@ def test_router_stepped_float_range_includes_exact_endpoint() -> None:
     plan = create_provider().compile_recommendation(
         {
             "policy": "kv_router",
-            "temperature": {"range": {"min": 0.1, "max": 0.3, "step": 0.1}},
+            "cache_threshold": {"range": {"min": 0.1, "max": 0.3, "step": 0.1}},
         },
         RecommendationAdapterContext(
             engine={},
@@ -641,7 +645,7 @@ def test_router_stepped_float_range_includes_exact_endpoint() -> None:
         ),
     )
 
-    assert plan.fragment.choices_by_branch["agg"]["temperature"] == [
+    assert plan.fragment.choices_by_branch["agg"]["cache_threshold"] == [
         0.1,
         0.2,
         0.3,
@@ -674,9 +678,9 @@ def test_kv_router_prediction_materializes_documented_defaults() -> None:
     assert spec.config == {
         "policy": "kv_router",
         "prefill_load_model": {"type": "none"},
-        "overlap_score_credit": 1.0,
-        "prefill_load_scale": 1.0,
-        "temperature": 0.0,
+        "balance_abs_threshold": 32.0,
+        "balance_rel_threshold": 1.1,
+        "cache_threshold": 0.5,
     }
 
 
@@ -690,9 +694,9 @@ def test_both_kv_router_plan_shapes_expand_knob_domains_identically() -> None:
         sweep=_sweep_context(),
     )
     knobs = {
-        "overlap_score_credit": {"range": {"min": 0.5, "max": 0.5}},
-        "prefill_load_scale": {"range": {"min": 0, "max": 1, "step": 0.3}},
-        "temperature": {"range": {"min": 0.1, "max": 1.0}},
+        "balance_abs_threshold": {"range": {"min": 5.0, "max": 5.0}},
+        "balance_rel_threshold": {"range": {"min": 1, "max": 2, "step": 0.3}},
+        "cache_threshold": {"range": {"min": 0.1, "max": 1.0}},
     }
     flat = adapter.compile_recommendation({"policy": "kv_router", **knobs}, context)
     mixed = adapter.compile_recommendation(
@@ -701,8 +705,8 @@ def test_both_kv_router_plan_shapes_expand_knob_domains_identically() -> None:
 
     expanded = {
         "prefill_load_model_type": ["none", "ais"],
-        "overlap_score_credit": [0.5],
-        "prefill_load_scale": [0.0, 0.3, 0.6, 0.9],
+        "balance_abs_threshold": [5.0],
+        "balance_rel_threshold": [1.0, 1.3, 1.6, 1.9],
     }
     conditional = mixed.fragment.conditional_by_branch["agg"][0]
     assert flat.fragment.choices_by_branch["agg"] == {"mode": ["kv_router"], **expanded}
@@ -710,7 +714,7 @@ def test_both_kv_router_plan_shapes_expand_knob_domains_identically() -> None:
     assert (
         flat.fragment.float_ranges_by_branch["agg"]
         == conditional.float_ranges
-        == {"temperature": (0.1, 1.0)}
+        == {"cache_threshold": (0.1, 1.0)}
     )
     assert flat.fragment.log_float_ranges_by_branch["agg"] == []
     assert conditional.log_float_ranges == []

@@ -1,15 +1,18 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Startup parameters and provider registration for the default policy.
+//! Startup parameters and provider registration for the linear policy.
 
 use dynamo_kv_router::plugins::worker_selection::*;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 
 use super::{Preset, policy_for_role};
 
 /// Policy type of the `kvcr` preset, selected under a `worker_selection` role.
 pub const KVCR_POLICY_TYPE: &str = "kvcr";
+
+const LINEAR_POLICY_TYPE: &str = "dynamo-linear-cost-fn";
+const LEGACY_LINEAR_POLICY_TYPE: &str = "dynamo-default-cost-fn";
 
 #[derive(Default, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -24,7 +27,7 @@ struct Parameters {
     router_temperature: Option<f64>,
 }
 
-/// Only the startup values consumed by the default scorer and picker.
+/// Only the startup values consumed by the linear scorer and picker.
 #[derive(Clone, Copy, serde::Serialize)]
 pub(super) struct PolicyParameters {
     pub(super) overlap_score_credit: f64,
@@ -142,29 +145,47 @@ impl PolicyParameters {
     }
 }
 
-/// Register the named default and the `kvcr` preset, which take the same parameters.
+/// The provider that builds `preset` for a role that selects `policy_type`.
+fn provider(policy_type: &'static str, preset: Preset) -> WorkerSelectionPolicyProvider {
+    Arc::new(move |parameters| {
+        let parameters: Parameters = parameters.deserialize()?;
+        parameters.validate()?;
+        if policy_type == LEGACY_LINEAR_POLICY_TYPE {
+            static WARNED: Once = Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    "`{LEGACY_LINEAR_POLICY_TYPE}` is deprecated; use `{LINEAR_POLICY_TYPE}` instead"
+                );
+            });
+        }
+        Ok(Arc::new(move |context| {
+            policy_for_role(
+                context.selection_config().clone(),
+                context.worker_type(),
+                parameters.resolve(context.selection_config()),
+                preset,
+            )
+        }))
+    })
+}
+
+/// Add the linear policy, under its current and its deprecated name, if `registry` lacks it.
+/// Every host links it through [`crate::with_defaults`], so a host without the policy catalog
+/// can still select the cost function that was the default before two-tier.
+pub(crate) fn register_missing(registry: &mut RouterPluginRegistry) {
+    for policy_type in [LINEAR_POLICY_TYPE, LEGACY_LINEAR_POLICY_TYPE] {
+        match registry.register_worker_selection(policy_type, provider(policy_type, Preset::Linear))
+        {
+            Ok(()) | Err(WorkerSelectionPolicyRegistryError::Duplicate { .. }) => {}
+            Err(error) => unreachable!("{policy_type} is a valid policy type name: {error}"),
+        }
+    }
+}
+
+/// Register `kvcr`, and the linear policy when the host's defaults have not already added it.
 pub(crate) fn register(
     registry: &mut RouterPluginRegistry,
 ) -> Result<(), WorkerSelectionPolicyRegistryError> {
-    for (policy_type, preset) in [
-        ("dynamo-default-cost-fn", Preset::Default),
-        (KVCR_POLICY_TYPE, Preset::Kvcr),
-    ] {
-        registry.register_worker_selection(
-            policy_type,
-            Arc::new(move |parameters| {
-                let parameters: Parameters = parameters.deserialize()?;
-                parameters.validate()?;
-                Ok(Arc::new(move |context| {
-                    policy_for_role(
-                        context.selection_config().clone(),
-                        context.worker_type(),
-                        parameters.resolve(context.selection_config()),
-                        preset,
-                    )
-                }))
-            }),
-        )?;
-    }
-    Ok(())
+    register_missing(registry);
+    registry.register_worker_selection(KVCR_POLICY_TYPE, provider(KVCR_POLICY_TYPE, Preset::Kvcr))
 }

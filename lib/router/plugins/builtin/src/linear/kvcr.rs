@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The `kvcr` cost: the default cost, plus credit for the blocks a worker could copy from a peer
-//! at the shared-cache multiplier. It takes the default policy's parameters, picker and runtime
+//! The `kvcr` cost: the linear cost, plus credit for the blocks a worker could copy from a peer
+//! at the shared-cache multiplier. It takes the linear policy's parameters, picker and runtime
 //! configuration; only the scorer differs.
 
 use super::parameters::PolicyParameters;
@@ -19,7 +19,7 @@ pub(super) fn build(
         config.decode_active_request_weight != 0.0,
         config.shared_cache_multiplier != 0.0,
     ) {
-        // Without copy credit, the cost is the default policy's.
+        // Without copy credit, the cost is the linear policy's.
         (_, false) => super::scorer::build(config, worker_label),
         (false, true) => Box::new(CopyCreditScorer(DefaultScorer::<false, true>::new(
             config,
@@ -32,7 +32,7 @@ pub(super) fn build(
     }
 }
 
-/// The default cost, with the blocks a worker could copy from its offered source counted toward
+/// The linear cost, with the blocks a worker could copy from its offered source counted toward
 /// the shared-cache credit. It reads [`WorkerInputs::KV_COPY`], so the router commits the selected
 /// worker to that copy. Built only when the multiplier gives copies credit.
 struct CopyCreditScorer<const REQUEST_COST: bool>(DefaultScorer<REQUEST_COST, true>);

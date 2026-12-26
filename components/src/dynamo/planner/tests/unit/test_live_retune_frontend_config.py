@@ -65,14 +65,14 @@ def capability():
 def test_settings_resolve_complete_config_without_pod_templates(mode, worker_types):
     graph = deployment()
     launch = dataclasses.replace(
-        capability(), overlap_score_credit=0.7, temperature=0.1
+        capability(), cache_threshold=0.7, balance_abs_threshold=1.0
     )
     startup = fc.resolve_startup(graph, planner_mode=mode, capability=launch)
     assert isinstance(startup, FrontendStartup), startup
     canonical = KvRouterConfig(
-        overlap_score_credit=0.7,
-        prefill_load_scale=1.0,
-        router_temperature=0.1,
+        cache_threshold=0.7,
+        balance_rel_threshold=1.0,
+        balance_abs_threshold=1.0,
         router_replica_sync=True,
     )
     assert startup.router_config == json.loads(canonical.to_json())
@@ -153,7 +153,7 @@ def test_missing_launch_disables_only_retune():
 @pytest.mark.parametrize(
     "field,value",
     [
-        ("version", 2),
+        ("version", 1),
         ("version", True),
         ("configHash", ""),
         ("router", None),
@@ -167,7 +167,7 @@ def test_invalid_or_unsupported_launch_contract(field, value):
 
 
 @pytest.mark.parametrize(
-    "parameter", ["overlapScoreCredit", "prefillLoadScale", "temperature"]
+    "parameter", ["cacheThreshold", "balanceRelThreshold", "balanceAbsThreshold"]
 )
 @pytest.mark.parametrize("value", [-1, float("nan"), float("inf"), True, "0.1", None])
 def test_router_parameters_are_finite_nonnegative_numbers(parameter, value):

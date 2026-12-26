@@ -83,9 +83,9 @@ ENGINE_DISAGG = {
 # The live retune defaults: T = 6 h, timeout = T - 20 min.
 INTERVAL = 21600.0
 TIMEOUT = 20400.0
-# The default router domain is 3 x 9 x 4 = 108 points; with max_shards 3 the
-# largest shard has 36: 900 + 300 + (1 + ceil(35 / 8)) x 1800 = 12000 s.
-DEFAULT_NEED = 12000.0
+# The default router domain is 3 x 3 x 3 = 27 points; with max_shards 3 the
+# largest shard has 9 points and takes two rounds at parallelism 8.
+DEFAULT_NEED = 4800.0
 
 
 def _dgdr(**overrides):
@@ -160,9 +160,9 @@ def test_live_retune_accepts_the_largest_timeout_the_interval_allows():
 
 def test_live_retune_accepts_the_three_dgdr_router_knobs_and_none_load_model():
     router = {
-        "overlap_score_credit": {"choices": [0.0, 1.0]},
-        "prefill_load_scale": {"range": {"min": 0.5, "max": 2.0, "step": 0.5}},
-        "temperature": 0.0,
+        "cache_threshold": {"choices": [0.0, 1.0]},
+        "balance_rel_threshold": {"range": {"min": 1.0, "max": 2.0, "step": 0.5}},
+        "balance_abs_threshold": 0.0,
         "policy": "kv_router",
         "prefill_load_model": {"type": "none"},
     }
@@ -225,11 +225,11 @@ def test_p1_rejects_a_timeout_within_ten_minutes_of_the_interval():
 # --------------------------------------------------------------------- P2
 
 
-# Two credits, the rest pinned: a 2-point router grid.
+# Two cache thresholds, the rest pinned: a 2-point router grid.
 PINNED_ROUTER = {
-    "overlap_score_credit": {"choices": [0.5, 1.0]},
-    "prefill_load_scale": 1.0,
-    "temperature": 0.0,
+    "cache_threshold": {"choices": [0.5, 1.0]},
+    "balance_rel_threshold": 1.0,
+    "balance_abs_threshold": 0.0,
 }
 LOAD_ONLY = {"enable_load_scaling": True, "enable_throughput_scaling": False}
 SLA_THROUGHPUT = {
@@ -282,11 +282,22 @@ def test_p2_requires_a_router_domain():
 
 
 @pytest.mark.parametrize(
-    "knob", ["overlap_score_credit_decay", "decode_active_request_weight"]
+    "knob",
+    [
+        "overlap_score_credit",
+        "prefill_load_scale",
+        "temperature",
+        "router_temperature",
+        "overlap_score_credit_decay",
+        "decode_active_request_weight",
+    ],
 )
-def test_p3_rejects_retune_extension_knobs(knob):
+def test_p3_rejects_linear_policy_knobs_with_the_thresholds_to_tune(knob):
+    # A config written for the additive default names the knobs that replaced it.
     _rejects(
-        rf"retune.router \['{knob}'\] cannot be searched with executor 'dgdr' \(P3\)",
+        rf"retune\.router: {knob} belongs to the dynamo-linear-cost-fn policy; the "
+        "default two-tier policy is tuned with cache_threshold, "
+        "balance_abs_threshold and balance_rel_threshold",
         _retune(router={knob: {"choices": [0.0, 1.0]}}),
     )
 
@@ -298,7 +309,9 @@ def test_p3_rejects_retune_extension_knobs(knob):
 def test_p3_requires_the_none_prefill_load_model(load_model):
     _rejects(
         r"prefill_load_model.type must be 'none' with executor 'dgdr' \(P3\)",
-        _retune(router={"temperature": 0.0, "prefill_load_model": load_model}),
+        _retune(
+            router={"balance_abs_threshold": 0.0, "prefill_load_model": load_model}
+        ),
     )
 
 
@@ -618,20 +631,26 @@ def test_p13_accepts_a_shard_that_exactly_fits():
 
 def test_p13_rejects_a_largest_shard_that_cannot_finish():
     _rejects(
-        r"largest retune grid shard \(36 points\) needs 12000s: "
-        r"cut_budget_seconds 900 \+ job_startup_seconds 300 \+ 6 rounds x "
+        r"largest retune grid shard \(9 points\) needs 4800s: "
+        r"cut_budget_seconds 900 \+ job_startup_seconds 300 \+ 2 rounds x "
         r"candidate_timeout_seconds 1800, more than "
-        r"retune.timeout_seconds=11999 \(P13\)",
+        r"retune.timeout_seconds=4799 \(P13\)",
         _retune(timeout_seconds=DEFAULT_NEED - 1),
     )
 
 
 def test_p13_counts_the_largest_shard_of_fewer_max_shards():
-    # max_shards 2: 3 x 9 x 2 = 54 points -> 1 + ceil(53 / 8) = 8 rounds.
+    # max_shards 2: 3 x 3 x 2 = 18 points -> 1 + ceil(17 / 8) = 4 rounds.
     dgdr = _dgdr(run={"max_shards": 2})
-    need = 900 + 300 + 8 * 1800
+    need = 900 + 300 + 4 * 1800
     assert _config(_retune(dgdr=dgdr, timeout_seconds=need)).retune is not None
-    _rejects(r"\(54 points\)", _retune(dgdr=dgdr, timeout_seconds=need - 1))
+    _rejects(r"\(18 points\)", _retune(dgdr=dgdr, timeout_seconds=need - 1))
+
+
+LARGE_GRID = {
+    "balance_abs_threshold": {"range": {"min": 0, "max": 8, "step": 1}},
+    "balance_rel_threshold": {"choices": [1, 1.1, 1.5, 2]},
+}
 
 
 def test_p13_rejects_a_grid_that_needs_more_shards():
@@ -639,14 +658,14 @@ def test_p13_rejects_a_grid_that_needs_more_shards():
         r"retune grid of 108 points cannot be split into at most "
         r"retune.dgdr.run.max_shards=1 Cartesian shards of at most 100 points "
         r"\(P13\); the largest would have 108",
-        _retune(dgdr=_dgdr(run={"max_shards": 1})),
+        _retune(router=LARGE_GRID, dgdr=_dgdr(run={"max_shards": 1})),
     )
 
 
 def test_p13_shards_the_planner_points_too():
     # The 108 router points x the 3 default sensitivities: 324 points need a
-    # fourth shard, which cuts the temperature axis.
-    retune = _retune(planner="default")
+    # fourth shard, which cuts the balance_abs_threshold axis.
+    retune = _retune(router=LARGE_GRID, planner="default")
     _rejects(
         r"retune grid of 324 points cannot be split into at most "
         r"retune.dgdr.run.max_shards=3 Cartesian shards",
@@ -654,7 +673,9 @@ def test_p13_shards_the_planner_points_too():
         **LOAD_ONLY,
     )
     dgdr = _dgdr(run={"max_shards": 4, "parallelism": 16})
-    config = _config(_retune(planner="default", dgdr=dgdr), **LOAD_ONLY)
+    config = _config(
+        _retune(router=LARGE_GRID, planner="default", dgdr=dgdr), **LOAD_ONLY
+    )
     assert config.retune is not None
 
 
@@ -752,14 +773,14 @@ def test_balanced_shard_parts_rejects_bad_input(sizes, max_shards, parallelism):
         balanced_shard_parts(sizes, max_shards, parallelism=parallelism)
 
 
-def test_default_router_grid_splits_into_three_shards_of_36():
+def test_default_router_grid_splits_into_three_shards_of_9():
     retune = _config().retune
     assert retune is not None
     sizes = [len(values) for values in expand_router_domain(retune).values()]
-    assert sizes == [3, 9, 4]
+    assert sizes == [3, 3, 3]
     assert retune.dgdr is not None
     parts = balanced_shard_parts(sizes, 3, parallelism=retune.dgdr.run.parallelism)
-    assert largest_shard_points(sizes, parts) == 36 <= DGDR_MAX_SHARD_POINTS
+    assert largest_shard_points(sizes, parts) == 9 <= DGDR_MAX_SHARD_POINTS
 
 
 @pytest.mark.parametrize(

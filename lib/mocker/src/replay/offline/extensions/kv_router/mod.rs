@@ -1911,6 +1911,7 @@ mod tests {
     use dynamo_scheduler::host::{
         PrefillLoadEstimator, RouterPrefillLoadModel, TrackingHashAlgorithm,
     };
+    use dynamo_worker_selection::host::TwoTierThresholdsHostExt;
     use rustc_hash::FxHashMap;
     use serde_json::Value;
     use tempfile::NamedTempFile;
@@ -4234,7 +4235,13 @@ policy_classes:
                 Some(if kv_fetch {
                     with_kv_fetch_hints(router_config())
                 } else {
-                    router_config()
+                    // Place the initial load by its one cached block, then favor the idle target.
+                    let mut config = router_config();
+                    config.two_tier = config
+                        .two_tier
+                        .with_cache_threshold(0.0)
+                        .with_balance_abs_threshold(0.0);
+                    config
                 }),
                 None,
                 &topology,

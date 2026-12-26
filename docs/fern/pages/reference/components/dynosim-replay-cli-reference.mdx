@@ -533,15 +533,11 @@ hardware offload recipe.
   gives no hint. Without `local_g2`, any worker that holds the prefix on its GPU or in the
   engine's own host memory can be the named peer.
 - Blocks in KVCR-owned memory and on the KVCR disk tier (`engine.workers.<role>.kv_cache.kvcr.g3`)
-  reach the router as the cache owner's host and disk residency, and count toward the worker's
-  overlap with the router's `host_cache_hit_weight` (default `0.75`) and `disk_cache_hit_weight`
-  (default `0.25`). The `router` section has no key for these weights; set them as `parameters` of
-  the role's policy in the `router.policy_config` file (see
-  [Tuning Guidelines](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#tuning-guidelines)).
+  reach the router as the cache owner’s host and disk residency. The default selector counts host overlap with weight `0.75` and ignores disk overlap. To credit disk blocks, select `dynamo-linear-cost-fn` in `router.policy_config` and set `disk_cache_hit_weight` in its [parameters](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#configure-the-linear-policy).
   A disk block is never the source of a `kv.fetch` hint.
 - An aggregated or prefill worker that sets `engine.workers.<role>.kv_cache.prefix_match_unit`
   cannot replay behind a `kv_router` that reads engine KV events, even with
-  `router.overlap_score_credit: 0`, because AISimulate does not yet export KV events with
+  `router.cache_threshold: 1`, because AISimulate does not yet export KV events with
   `prefix_match_unit`. `round_robin` replays it.
 - `planner.policy` is `disabled` or `enabled`. Enabled settings use the production
   `PlannerConfig` defaults and normalization. The default target is `throughput`, which enables

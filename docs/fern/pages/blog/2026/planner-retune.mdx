@@ -150,6 +150,11 @@ retune:
   # dgdr: ...                       # required with executor dgdr, left out here
 ```
 
+As of current Dynamo, the KV router defaults to a two-tier policy, and `retune.router` searches its thresholds,
+`cache_threshold`, `balance_abs_threshold` and `balance_rel_threshold`. It rejects the three router knobs this post
+uses, and `router: default` is a 27-point grid. See
+[Planner Live Retune](../../kubernetes/auto-deployment/planner-live-retune.md) for the current settings.
+
 Retune comes in two forms. **Replay retune** runs the whole loop inside a simulation, so you can measure what it would
 gain on your own traces before touching a cluster; Section 3 uses it. **Live retune** runs it on a Kubernetes
 deployment; Section 4 uses it.

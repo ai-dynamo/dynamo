@@ -5,7 +5,7 @@ SPDX-License-Identifier: Apache-2.0
 
 # adaptive-imbalance
 
-This policy keeps the default cost shape but moves the three cost weights from a background loop driven by pool-level load imbalance. The picker temperature stays at its baseline (or the per-request override); this version of the loop never changes it. It reproduces the default policy's device-cache and load terms; under even load it reproduces the default policy's picks whenever the omitted terms (see Known gaps) are inactive. Under a hot prefix it lowers the cache credit and raises the load weights so new requests move off the overloaded worker.
+This policy keeps the cost shape of Dynamo's linear policy (`dynamo-linear-cost-fn`) but moves the three cost weights from a background loop driven by pool-level load imbalance. The picker temperature stays at its baseline (or the per-request override); this version of the loop never changes it. It reproduces the linear policy's device-cache and load terms; under even load it reproduces the linear policy's picks whenever the omitted terms (see Known gaps) are inactive. Under a hot prefix it lowers the cache credit and raises the load weights so new requests move off the overloaded worker. Dynamo's default policy for `--router-mode kv` is the two-tier policy, which this example does not reproduce.
 
 ```
 cost[w] = prefill_load_scale(t) × max(0, prefill_backlog_blocks[w] + request_blocks − overlap_score_credit(t) × cached[w])
@@ -25,7 +25,7 @@ decode_active_request_weight(t) = baseline × (1 + gain × split(t)) + split(t) 
 
 Requests placed at random give each worker a count whose variance is about its mean, so `imbalance` subtracts the mean from the variance: a sparse pool (under one request per worker) that is uneven only by chance scores 0, while a spike piled on a few workers still scores high. Under heavy load the measure converges to the plain coefficient of variation.
 
-`request_blocks` and `prefill_backlog_blocks[w]` are token counts divided by the block size, as the default policy computes them, and the whole prefill term is zero for requests that do not track prefill tokens. The loop scales each load weight from its baseline. Scaling alone would keep a baseline `decode_active_request_weight` of 0 (the router default) at 0, and that is the only term that counts in-flight requests (sequence slots) rather than KV blocks, so the loop also adds `split(t) × spread_active_request_weight` to it. At split 0 the term is 0 and the weights equal the baseline.
+`request_blocks` and `prefill_backlog_blocks[w]` are token counts divided by the block size, as the linear policy computes them, and the whole prefill term is zero for requests that do not track prefill tokens. The loop scales each load weight from its baseline. Scaling alone would keep a baseline `decode_active_request_weight` of 0 (the router default) at 0, and that is the only term that counts in-flight requests (sequence slots) rather than KV blocks, so the loop also adds `split(t) × spread_active_request_weight` to it. At split 0 the term is 0 and the weights equal the baseline.
 
 That added term counts requests, which among workers of different sizes prefers a full small worker to a half-empty large one: 32 requests on a 32-slot worker cost less than 40 on a 64-slot worker. When the observed workers advertise different `max_num_seqs`, an engaged loop therefore counts each request `largest_slots / slots[w]` times in the spread, where `largest_slots` is the largest advertised value in the last load sample, so the two compare as 64 against 40. Workers of one size, a worker that advertises nothing, and every worker under a YAML `slot_capacity` count requests as they are.
 
@@ -50,7 +50,7 @@ That added term counts requests, which among workers of different sizes prefers 
 | `slot_capacity` | worker's `max_num_seqs` (hold off if unreported) | integer > 0 | Override for the sequence slots per worker; when absent, each worker's advertised `WorkerInfo::max_num_seqs()` is used. Required on the standalone EPP, which supplies no advertised value |
 | `saturation_hold` | 0.85 | above 0, up to 1 | Fraction of a worker's sequence slots (`slot_capacity`, or its advertised `max_num_seqs`) at which that worker counts as full |
 
-With the defaults, the weights stay at baseline while the pool is even and no worker is full, so picks match the default policy's whenever the omitted terms are inactive; the loop only changes weights after the smoothed imbalance passes `enter_threshold` or a worker reaches `saturation_hold` of its sequence slots. The second condition needs no imbalance: workers that advertise `max_num_seqs` 32 engage the loop at 28 requests in flight on any one of them, even when the pool is evenly loaded.
+With the defaults, the weights stay at baseline while the pool is even and no worker is full, so picks match the linear policy's whenever the omitted terms are inactive; the loop only changes weights after the smoothed imbalance passes `enter_threshold` or a worker reaches `saturation_hold` of its sequence slots. The second condition needs no imbalance: workers that advertise `max_num_seqs` 32 engage the loop at 28 requests in flight on any one of them, even when the pool is evenly loaded.
 
 The imbalance measures how even the load is, not whether workers have free slots. When the loop spreads a burst evenly over workers that are all full, the imbalance falls below `exit_threshold`, and returning to the affinity weights sends the next wave to a worker without a free slot. A wave that lands while the loop is off goes with the affinity weights to the cached workers, which fill up before the imbalance reaches `enter_threshold`. A worker is full when it has at least `saturation_hold` × its sequence slots in flight; the slots are `slot_capacity` when the YAML sets it and the worker's advertised `max_num_seqs` otherwise. A full worker engages the loop, an engaged loop does not disengage while any worker is that full, and the split stays at or above the split at `enter_threshold` meanwhile. Engaging on a full worker still waits for `dwell_cycles`. The engaged and disengaged log lines carry `saturated`, which says whether a worker was full in that tick's sample.
 
@@ -60,7 +60,7 @@ The advertised `max_num_seqs` is an estimate of when a worker is full, not the n
 
 ## Known gaps
 
-The cost omits these default-policy terms, so picks can differ from the default policy's when they are active:
+The cost omits these linear-policy terms, so picks can differ from the linear policy's when they are active:
 
 - Host and disk cache hits (`host_cache_hit_weight`, `disk_cache_hit_weight`) and shared-cache hits.
 - `overlap_score_credit_decay`, which softens the cache credit for workers with a prefill backlog.
@@ -70,7 +70,7 @@ Other gaps:
 
 - The imbalance and the load sample count requests, not the share of a worker's slots in use, so a pool whose workers advertise different `max_num_seqs` reads as uneven when each is equally full. Only the saturation rule and the spread use the capacity.
 - The load sample covers the workers a request may use. A request restricted to fewer workers than the largest set seen within `stale_after_ms` (allowed worker ids, affinity, taint constraints) neither publishes nor uses up the interval, so it cannot hide a hotspot; after `stale_after_ms` without a request that large, the smaller set counts as the pool. Workers that the router's busy or reject thresholds remove from every request are missing from the sample too, so with those thresholds a hotspot on full workers reads as smaller than it is.
-- Decode pools: decode requests routed after a disaggregated prefill do not track prefill tokens, so this policy drops their prefill term, as the default policy does. With normal disaggregation the default policy also forces `overlap_score_credit` to 0 for them, and its cost is then the same as this policy's. With conditional disaggregation the default policy keeps a positive credit and uses a decode-specific branch that subtracts cached blocks from the decode blocks; this policy does not reproduce that branch, so it ignores the cache for decode.
+- Decode pools: decode requests routed after a disaggregated prefill do not track prefill tokens, so this policy drops their prefill term, as the linear policy does. With normal disaggregation the linear policy also forces `overlap_score_credit` to 0 for them, and its cost is then the same as this policy's. With conditional disaggregation the linear policy keeps a positive credit and uses a decode-specific branch that subtracts cached blocks from the decode blocks; this policy does not reproduce that branch, so it ignores the cache for decode.
 
 ## Run the Standalone EPP
 
