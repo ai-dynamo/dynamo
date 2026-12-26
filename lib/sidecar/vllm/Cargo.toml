@@ -27,6 +27,7 @@ jemalloc = ["dynamo-sidecar-common/jemalloc"]
 [dependencies]
 dynamo-vllm = { workspace = true }
 dynamo-backend-common = { workspace = true }
+dynamo-runtime = { workspace = true }
 dynamo-sidecar-common = { workspace = true }
 
 anyhow = { workspace = true }

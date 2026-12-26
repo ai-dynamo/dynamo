@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 use crate::client::{self, CONTROL_SERVICE, INFERENCE_SERVICE, VllmClient};
 use crate::convert::{
     ResponseState, build_generate_request, consume_reasoning_parser_args, data_parallel_rank,
-    request_has_multimodal_input, require_proto_0_6_controls,
+    request_has_multimodal_input, require_proto_0_6_controls, validate_remote_media_urls,
 };
 use crate::lora::{self, build_downloader, parse_load_lora, parse_lora_name, resolve_source_path};
 use crate::model::DiscoveredModel;
@@ -53,6 +53,7 @@ pub struct VllmEngine {
     /// vLLM's reasoning parser decides when Dynamo's tool grammars apply, so
     /// they exclude the reasoning phase; set by `from_discovered`.
     engine_gates_reasoning: bool,
+    allow_remote_media_urls: bool,
 }
 
 fn cancelled(state: &ResponseState) -> LLMEngineOutput {
@@ -77,6 +78,9 @@ pub struct VllmEngineOptions {
     /// An explicit structural-tag setting. When unset, structural tags are on
     /// for vLLM versions that compile them.
     pub structural_tag: Option<StructuralTagFlag>,
+    /// Allow vLLM to download HTTP(S) media. Enabled by default; the sidecar
+    /// sets this from `DYN_MM_ALLOW_REMOTE_URLS`. Inline media is always allowed.
+    pub allow_remote_media_urls: bool,
     /// The caller's worker settings, including its disaggregation role, which
     /// vLLM does not report. [`VllmEngine::connect`] replaces `model_name`
     /// and `served_model_name` with what vLLM reports, sets `model_input` to
@@ -97,6 +101,7 @@ impl VllmEngineOptions {
             http_endpoint: None,
             rl_world_size: None,
             structural_tag: None,
+            allow_remote_media_urls: true,
             worker: WorkerConfig::default(),
         }
     }
@@ -148,6 +153,7 @@ impl VllmEngine {
             lost_reason: Arc::default(),
             readiness: std::sync::OnceLock::new(),
             engine_gates_reasoning: false,
+            allow_remote_media_urls: true,
         }
     }
 
@@ -176,6 +182,7 @@ impl VllmEngine {
             http_endpoint: _,
             rl_world_size,
             structural_tag,
+            allow_remote_media_urls,
             worker,
         } = options;
         let dynamo_reasoning_parser = worker.reasoning_parser.is_some();
@@ -229,6 +236,7 @@ impl VllmEngine {
             .then(|| model.rl_worker_metadata(rl_admin_base_url, rl_world_size))
             .transpose()?;
         let mut engine = Self::new(endpoint, model.clone(), mode, transport);
+        engine.allow_remote_media_urls = allow_remote_media_urls;
         engine.engine_gates_reasoning =
             model.reports_proto_0_6() && model.reasoning_parser().is_some();
         // TODO: Remove this version check and default to `true` once the sidecar drops vLLM < 0.33.
@@ -880,6 +888,7 @@ impl LLMEngine for VllmEngine {
                 "max_thinking_tokens requires vLLM to run a reasoning parser",
             ));
         }
+        validate_remote_media_urls(&request, self.allow_remote_media_urls)?;
         let mut state = ResponseState::new(&request, self.mode);
         let data_parallel_rank = data_parallel_rank(&request, self.mode);
         let mut proto_request = build_generate_request(
