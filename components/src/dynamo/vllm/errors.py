@@ -110,6 +110,9 @@ async def _translate_vllm_client_errors(
     try:
         async for chunk in generator:
             yield chunk
+    except ControlTokensGainedError as exc:
+        # Dynamo's own check, not a vLLM error: its reason is for the caller.
+        raise InvalidArgument(str(exc)) from exc
     except VLLMClientError as exc:
         raise vllm_client_error_to_http_error(exc) from exc
     except WORKER_SCOPED_ERRORS as exc:
@@ -130,6 +133,15 @@ async def _translate_vllm_client_errors(
 _CACHE_MISS = re.compile(r"Cache miss for (.+) but data is not provided\.")
 _CACHE_MISS_ITEM = re.compile(r"([a-z_]+) at index ([0-9]{1,10}(?:, [0-9]{1,10})*)")
 _IMAGE_MODALITIES = ("image", "vision_chunk")
+
+
+class ControlTokensGainedError(VLLMValidationError):
+    """A media prompt gained control tokens when vLLM tokenized it again.
+
+    Dynamo's own check raises it from inside vLLM's input processing. It is a
+    vLLM client error so that ``AsyncLLM.generate`` passes it through instead
+    of wrapping it in ``EngineGenerateError``.
+    """
 
 
 def uuid_image_cache_miss_error(
