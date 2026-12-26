@@ -224,8 +224,11 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 			controller_common.AddFinalizer(dcd)
 			dcd.Status.ObservedGeneration = 1
 			priorReady := metav1.Condition{
-				Type:   v1beta1.DynamoComponentDeploymentConditionTypeDynamoComponentReady,
-				Status: metav1.ConditionTrue, Reason: "ComponentReady", Message: "DynamoComponent is ready",
+				Type:               v1beta1.DynamoComponentDeploymentConditionTypeDynamoComponentReady,
+				Status:             metav1.ConditionTrue,
+				ObservedGeneration: dcd.Status.ObservedGeneration,
+				Reason:             "ComponentReady",
+				Message:            "DynamoComponent is ready",
 				LastTransitionTime: metav1.NewTime(time.Unix(1, 0)),
 			}
 			meta.SetStatusCondition(&dcd.Status.Conditions, priorReady)
@@ -369,10 +372,10 @@ func TestDynamoComponentDeploymentReconcileScalesDownUnrenderableWorkload(t *tes
 			} else {
 				require.Equal(t, "Reconciling", available.Reason)
 			}
-			require.Zero(t, available.ObservedGeneration)
+			require.Equal(t, dcd.Generation, available.ObservedGeneration)
 			ready := meta.FindStatusCondition(stored.Status.Conditions, v1beta1.DynamoComponentDeploymentConditionTypeDynamoComponentReady)
 			require.NotNil(t, ready)
-			require.Zero(t, ready.ObservedGeneration)
+			require.Equal(t, stored.Status.ObservedGeneration, ready.ObservedGeneration, "only a successful zero drain updates readiness generation")
 			require.Equal(t, tt.wantErr == "", ready.Status == metav1.ConditionFalse, "only a successful zero drain updates readiness")
 			require.Contains(t, available.Message, "missing-snapshot")
 
@@ -3526,12 +3529,14 @@ func Test_setStatusConditionAndServiceReplicaStatus(t *testing.T) {
 			err = fakeKubeClient.Get(ctx, req.NamespacedName, updatedDCD)
 			g.Expect(err).NotTo(gomega.HaveOccurred())
 
-			// Assert the status conditions
+			t.Log("Verify each recomputed condition records the generation of the evaluated spec")
 			g.Expect(updatedDCD.Status.Conditions).To(gomega.HaveLen(len(tt.wantConditions)))
 
-			// Clear LastTransitionTime from actual conditions for comparison
+			// Normalize generation and transition time for the remaining condition comparison.
 			actualConditions := make([]metav1.Condition, len(updatedDCD.Status.Conditions))
 			for i, cond := range updatedDCD.Status.Conditions {
+				g.Expect(cond.ObservedGeneration).To(gomega.Equal(generation), cond.Type)
+				cond.ObservedGeneration = 0
 				cond.LastTransitionTime = metav1.Time{}
 				actualConditions[i] = cond
 			}

@@ -191,14 +191,18 @@ func (r *DynamoComponentDeploymentReconciler) Reconcile(ctx context.Context, req
 		logs.Info("Initializing DynamoComponentDeployment status")
 		r.Recorder.Eventf(dynamoComponentDeployment, nil, corev1.EventTypeNormal, "Reconciling", "Reconcile", "Starting to reconcile DynamoComponentDeployment")
 		meta.SetStatusCondition(&dynamoComponentDeployment.Status.Conditions, metav1.Condition{
-			Type:   nvidiacomv1beta1.DynamoComponentDeploymentConditionTypeAvailable,
-			Status: metav1.ConditionUnknown, Reason: dcdReasonReconciling,
-			Message: "Starting to reconcile DynamoComponentDeployment",
+			Type:               nvidiacomv1beta1.DynamoComponentDeploymentConditionTypeAvailable,
+			Status:             metav1.ConditionUnknown,
+			ObservedGeneration: dynamoComponentDeployment.Generation,
+			Reason:             dcdReasonReconciling,
+			Message:            "Starting to reconcile DynamoComponentDeployment",
 		})
 		meta.SetStatusCondition(&dynamoComponentDeployment.Status.Conditions, metav1.Condition{
-			Type:   nvidiacomv1beta1.DynamoComponentDeploymentConditionTypeDynamoComponentReady,
-			Status: metav1.ConditionUnknown, Reason: dcdReasonReconciling,
-			Message: "Starting to reconcile DynamoComponentDeployment",
+			Type:               nvidiacomv1beta1.DynamoComponentDeploymentConditionTypeDynamoComponentReady,
+			Status:             metav1.ConditionUnknown,
+			ObservedGeneration: dynamoComponentDeployment.Generation,
+			Reason:             dcdReasonReconciling,
+			Message:            "Starting to reconcile DynamoComponentDeployment",
 		})
 	}
 
@@ -615,15 +619,11 @@ func (r *DynamoComponentDeploymentReconciler) setStatusConditionAndServiceReplic
 	}
 
 	availableCondition := metav1.Condition{
-		Type:    nvidiacomv1beta1.DynamoComponentDeploymentConditionTypeAvailable,
-		Status:  componentReconcileResult.status,
-		Reason:  componentReconcileResult.reason,
-		Message: componentReconcileResult.message,
-	}
-
-	// Preserve the ownership-conflict condition behavior that predates the fallback.
-	if componentReconcileResult.reason == commonController.EventReasonOwnershipConflict {
-		availableCondition.ObservedGeneration = dynamoComponentDeployment.Generation
+		Type:               nvidiacomv1beta1.DynamoComponentDeploymentConditionTypeAvailable,
+		Status:             componentReconcileResult.status,
+		ObservedGeneration: dynamoComponentDeployment.Generation,
+		Reason:             componentReconcileResult.reason,
+		Message:            componentReconcileResult.message,
 	}
 
 	var componentReadyReason, componentReadyMessage string
@@ -636,10 +636,11 @@ func (r *DynamoComponentDeploymentReconciler) setStatusConditionAndServiceReplic
 	}
 
 	componentReadyCondition := metav1.Condition{
-		Type:    nvidiacomv1beta1.DynamoComponentDeploymentConditionTypeDynamoComponentReady,
-		Status:  componentReconcileResult.status,
-		Reason:  componentReadyReason,
-		Message: componentReadyMessage,
+		Type:               nvidiacomv1beta1.DynamoComponentDeploymentConditionTypeDynamoComponentReady,
+		Status:             componentReconcileResult.status,
+		ObservedGeneration: dynamoComponentDeployment.Generation,
+		Reason:             componentReadyReason,
+		Message:            componentReadyMessage,
 	}
 
 	meta.SetStatusCondition(&dynamoComponentDeployment.Status.Conditions, availableCondition)
