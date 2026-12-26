@@ -1793,7 +1793,7 @@ async fn completions_single(
     // Covers preprocessing, routing and the wire handoff to the worker.
     let nvtx_generate = dynamo_nvtx_keyed_range!("frontend.http.completions.generate", nvtx_key);
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_error::request_was_rejected(e.as_ref()) {
+        if dynamo_metrics::request::request_rejection_is_counted(e.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&model, dynamo_metrics::request::Endpoint::Completions);
@@ -2153,7 +2153,7 @@ async fn completions_batch(
         let nvtx_generate =
             dynamo_nvtx_keyed_range!("frontend.http.completions.generate", nvtx_key);
         let stream = engine.generate(single_request_context).await.map_err(|e| {
-            if dynamo_error::request_was_rejected(e.as_ref()) {
+            if dynamo_metrics::request::request_rejection_is_counted(e.as_ref()) {
                 state
                     .metrics_clone()
                     .inc_rejection(&model, dynamo_metrics::request::Endpoint::Completions);
@@ -2408,7 +2408,7 @@ async fn embeddings(
 
     // issue the generate call on the engine
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_error::request_was_rejected(e.as_ref()) {
+        if dynamo_metrics::request::request_rejection_is_counted(e.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&model_name, dynamo_metrics::request::Endpoint::Embeddings);
@@ -2552,7 +2552,7 @@ async fn classify(
 
     // issue the generate call on the engine
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_error::request_was_rejected(e.as_ref()) {
+        if dynamo_metrics::request::request_rejection_is_counted(e.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&model_name, dynamo_metrics::request::Endpoint::Classify);
@@ -2638,7 +2638,7 @@ async fn rerank(
     let mut response_collector = inflight.response_collector();
     let model_name = model.to_string();
     let stream = engine.generate(request).await.map_err(|error| {
-        if dynamo_error::request_was_rejected(error.as_ref()) {
+        if dynamo_metrics::request::request_rejection_is_counted(error.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&model_name, Endpoint::Rerank);
@@ -2920,7 +2920,7 @@ async fn pooling(
 
     // issue the generate call on the engine
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_error::request_was_rejected(e.as_ref()) {
+        if dynamo_metrics::request::request_rejection_is_counted(e.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&model_name, dynamo_metrics::request::Endpoint::Pooling);
@@ -4924,7 +4924,7 @@ async fn chat_completions(
     // between the validated request and a live response stream.
     let nvtx_generate = dynamo_nvtx_keyed_range!("frontend.http.chat.generate", nvtx_key);
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_error::request_was_rejected(e.as_ref()) {
+        if dynamo_metrics::request::request_rejection_is_counted(e.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&model, dynamo_metrics::request::Endpoint::ChatCompletions);
@@ -5874,7 +5874,7 @@ async fn responses(
 
     // issue the generate call on the engine
     let engine_stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_error::request_was_rejected(e.as_ref()) {
+        if dynamo_metrics::request::request_rejection_is_counted(e.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&model, dynamo_metrics::request::Endpoint::Responses);
@@ -6789,7 +6789,7 @@ async fn images_with_request(
     // a single response below.
     let stream = engine.generate(request).await.map_err(|e| {
         connection_handle.disarm();
-        if dynamo_error::request_was_rejected(e.as_ref()) {
+        if dynamo_metrics::request::request_rejection_is_counted(e.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&metric_model, dynamo_metrics::request::Endpoint::Images);
@@ -6934,7 +6934,7 @@ async fn videos(
 
     // issue the generate call on the engine
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_error::request_was_rejected(e.as_ref()) {
+        if dynamo_metrics::request::request_rejection_is_counted(e.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&metric_model, dynamo_metrics::request::Endpoint::Videos);
@@ -7064,7 +7064,7 @@ async fn video_stream(
     let mut response_collector = inflight.response_collector();
 
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_error::request_was_rejected(e.as_ref()) {
+        if dynamo_metrics::request::request_rejection_is_counted(e.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&metric_model, dynamo_metrics::request::Endpoint::Videos);
@@ -7356,7 +7356,7 @@ async fn audio_speech(
     let ctx = request.context();
     inflight.mark_error(ErrorType::Cancelled);
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_error::request_was_rejected(e.as_ref()) {
+        if dynamo_metrics::request::request_rejection_is_counted(e.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&metric_model, dynamo_metrics::request::Endpoint::Audios);
