@@ -104,6 +104,10 @@ In direct mode (`python -m dynamo.frontend --direct --engine-url HOST:PORT`) the
 - Shutdown drains only the frontend. When the frontend shuts down, the engines keep serving the requests it admitted until the HTTP drain window ends. An engine restart or Pod deletion is not drained: it ends the streams the engine owns, and those requests continue on another engine only if request migration is on (`--migration-limit` greater than `0`) and the request is eligible.
 - Only the frontend's metrics exist. The frontend does not run the sidecar's worker, so the worker-side `dynamo_component_*` metrics, the lifecycle gauges, and the health-check canary are absent.
 
+## Triton
+
+For unary KServe tensor inference, the frontend forwards an explicit `model_version` to Triton and reports the version Triton used. Omitting the version lets Triton select its default. Explicit version selection requires a sidecar that reports the used version.
+
 ## Operational limits
 
 The SGLang, TensorRT-LLM, LPX, and TileRT sidecars reject explicit `watermarking` values. Omit the field or send `null` to keep the engine default.

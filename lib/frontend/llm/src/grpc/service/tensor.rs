@@ -28,7 +28,8 @@ use dynamo_metrics::request::{CancellationLabels, Endpoint, ErrorType, InflightG
 
 use dynamo_frontend_protocols::tensor;
 use dynamo_frontend_protocols::tensor::{
-    NvCreateTensorRequest, NvCreateTensorResponse, RequestedOutput, Tensor,
+    NvCreateTensorRequest, NvCreateTensorResponse, RequestedOutput,
+    TENSOR_MODEL_VERSION_METADATA_KEY, Tensor,
 };
 use dynamo_model_card::tensor_model::{self, TensorMetadata};
 
@@ -64,7 +65,7 @@ pub async fn tensor_response_stream(
     metadata: &MetadataMap,
 ) -> Result<impl Stream<Item = Annotated<NvCreateTensorResponse>>, Status> {
     let (stream, ctx, inflight_guard, stream_handle) =
-        tensor_response_parts(state, request, streaming, metadata).await?;
+        tensor_response_parts(state, request, streaming, metadata, None).await?;
     Ok(grpc_monitor_for_disconnects(
         stream,
         ctx,
@@ -78,10 +79,12 @@ pub(super) async fn tensor_unary_response(
     request: NvCreateTensorRequest,
     set_raw_output_contents: bool,
     metadata: &MetadataMap,
+    model_version: String,
 ) -> Result<inference::ModelInferResponse, Status> {
+    let explicit_version = !model_version.is_empty();
     let (stream, ctx, mut inflight_guard, stream_handle) =
-        tensor_response_parts(state, request, false, metadata).await?;
-    // Keep the guard alive until the KServe conversion has also finished.
+        tensor_response_parts(state, request, false, metadata, Some(model_version)).await?;
+    // Keep the guard alive until version validation and KServe conversion finish.
     let tensor_response = NvCreateTensorResponse::from_annotated_stream(
         grpc_monitor_for_disconnects(stream, ctx, &mut inflight_guard, stream_handle),
     )
@@ -91,6 +94,13 @@ pub(super) async fn tensor_unary_response(
         dispatch_error_status(e.as_ref(), "Failed to fold completions stream")
     });
     let response = match tensor_response {
+        Ok(response)
+            if explicit_version && response.model_version.as_deref().is_none_or(str::is_empty) =>
+        {
+            Err(Status::unimplemented(
+                "The selected tensor worker did not report support for model_version",
+            ))
+        }
         Ok(response) => inference::ModelInferResponse::try_from(ExtendedNvCreateTensorResponse {
             response,
             set_raw_output_contents,
@@ -99,10 +109,10 @@ pub(super) async fn tensor_unary_response(
         Err(status) => Err(status),
     };
     if let Err(status) = &response {
-        inflight_guard.mark_error(if status.code() == tonic::Code::InvalidArgument {
-            ErrorType::Validation
-        } else {
-            ErrorType::Internal
+        inflight_guard.mark_error(match status.code() {
+            tonic::Code::InvalidArgument => ErrorType::Validation,
+            tonic::Code::Unimplemented => ErrorType::NotImplemented,
+            _ => ErrorType::Internal,
         });
     }
     response
@@ -113,6 +123,7 @@ async fn tensor_response_parts(
     request: NvCreateTensorRequest,
     streaming: bool,
     metadata: &MetadataMap,
+    model_version: Option<String>,
 ) -> Result<
     (
         impl Stream<Item = Annotated<NvCreateTensorResponse>>,
@@ -130,8 +141,11 @@ async fn tensor_response_parts(
         endpoint: Endpoint::Tensor.to_string(),
         request_type: if streaming { "stream" } else { "unary" }.to_string(),
     };
-    let metadata = extract_metadata_from_grpc(metadata)
+    let mut metadata = extract_metadata_from_grpc(metadata)
         .map_err(|err| Status::invalid_argument(err.to_string()))?;
+    if let Some(version) = model_version {
+        metadata.insert(TENSOR_MODEL_VERSION_METADATA_KEY.to_string(), version);
+    }
     let request = Context::with_id_and_metadata(request, request_id.clone(), metadata);
     let context = request.context();
 
@@ -652,7 +666,7 @@ impl TryFrom<ExtendedNvCreateTensorResponse> for inference::ModelInferResponse {
 
         let mut infer_response = inference::ModelInferResponse {
             model_name: response.model,
-            model_version: "1".to_string(),
+            model_version: response.model_version.unwrap_or_else(|| "1".to_string()),
             id: response.id.unwrap_or_default(),
             outputs: vec![],
             parameters,
@@ -1155,6 +1169,7 @@ mod tests {
                     response: NvCreateTensorResponse {
                         id: None,
                         model: "mixed-output".to_string(),
+                        model_version: None,
                         tensors,
                         parameters: Default::default(),
                     },
