@@ -92,7 +92,7 @@ The NicClusterPolicy configures the OFED driver (Mellanox OFED / DOCA driver) as
 Apply the base NicClusterPolicy using kustomize:
 
 ```bash
-kubectl apply -k https://github.com/Azure/aks-rdma-infiniband/configs/nicclusterpolicy/base
+kubectl apply -k https://github.com/Azure/aks-rdma-infiniband//configs/nicclusterpolicy/base?ref=main
 ```
 
 This targets nodes with Mellanox NICs (`feature.node.kubernetes.io/pci-15b3.present`) and installs the DOCA/OFED driver as a DaemonSet.
