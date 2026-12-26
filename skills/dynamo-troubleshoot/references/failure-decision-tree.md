@@ -107,6 +107,8 @@ Diagnostic checks:
 
 Next action: fix the failing `DynamoGraphDeployment` reference or prerequisite reported in the `Ready=False` condition message (for example, point a legacy `spec.pvcs[]` entry with `create: false` to an existing `Bound` PVC in the namespace, or create the referenced PVC / enable `create: true` with `size`, `storageClass`, and `volumeAccessMode`), or have the user install or restore the Dynamo Kubernetes Platform operator if the CRD or controller is missing.
 
+For restart operations, including a restart that remains in `Restarting`, see [Restart a DGD](../../../docs/fern/pages/kubernetes/operations/restart-a-dgd.md).
+
 ## frontend/router
 
 Signals:
