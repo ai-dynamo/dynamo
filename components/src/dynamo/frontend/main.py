@@ -491,12 +491,17 @@ async def async_main():
     # the CLI flags are silently ignored (unlike the lazily-dialed TCP planes).
     _export_transport_tls_env(config)
     warn_if_frontend_cpu_affinity_spans_numa_nodes(logger)
+    runtime_kwargs: dict[str, Any] = {
+        "event_plane": config.event_plane,
+        "response_plane": config.response_plane,
+    }
+    if config.worker_gateway_url is not None:
+        runtime_kwargs["worker_gateway_url"] = config.worker_gateway_url
     runtime = DistributedRuntime(
         loop,
         config.discovery_backend,
         config.request_plane,
-        event_plane=config.event_plane,
-        response_plane=config.response_plane,
+        **runtime_kwargs,
     )
 
     def signal_handler():

@@ -221,7 +221,8 @@ where
     /// Wrap a dispatched stream with fault detection + inactivity timeout.
     /// `is_inhibited` errors trigger `report_instance_down`; the timeout
     /// (driven by `DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS`) yields a synthetic
-    /// `ResponseTimeout` and quarantines the worker.
+    /// `ResponseTimeout`. The transport determines whether it can be attributed
+    /// to the worker.
     pub(super) fn wrap_with_fault_detection(
         &self,
         stream: anyhow::Result<ManyOut<U>>,
@@ -243,6 +244,7 @@ where
         let engine_ctx = stream.context();
         let client = self.client.clone();
         let client_for_timeout = self.client.clone();
+        let attribute_timeout = self.addressed.attribute_inactivity_timeout_to_worker();
         let stream = stream.map(move |res| {
             if let Some(err) = res.err()
                 && is_inhibited(&err)
@@ -275,9 +277,12 @@ where
                                 tracing::warn!(
                                     instance_id,
                                     timeout_secs = timeout.as_secs(),
-                                    "backend response inactivity timeout — quarantining worker"
+                                    quarantine_worker = attribute_timeout,
+                                    "backend response inactivity timeout"
                                 );
-                                client_for_timeout.report_instance_down(instance_id);
+                                if attribute_timeout {
+                                    client_for_timeout.report_instance_down(instance_id);
+                                }
                                 yield U::from_err(
                                     DynamoError::builder()
                                         .error_type(ErrorType::ResponseTimeout)
@@ -316,6 +321,55 @@ mod tests {
             },
         },
     };
+
+    #[tokio::test]
+    async fn gateway_stream_timeout_leaves_worker_routable() {
+        use super::super::{PushRouterOptions, test_support::test_selectors};
+
+        let runtime = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap()
+            .with_worker_gateway("http://127.0.0.1:50051".to_string())
+            .unwrap();
+        let endpoint = drt
+            .namespace("gateway-timeout".to_string())
+            .unwrap()
+            .component("decode".to_string())
+            .unwrap()
+            .endpoint("generate".to_string());
+        let client =
+            Client::with_reconcile_interval(endpoint.clone(), std::time::Duration::from_secs(3600))
+                .await
+                .unwrap();
+        endpoint.register_endpoint_instance().await.unwrap();
+        let instance_id = client.wait_for_instances().await.unwrap()[0].id();
+        assert!(poll_until(|| client.instance_ids_avail().contains(&instance_id)).await);
+
+        let mut router = PushRouter::<u64, TestResponse>::from_client_with_worker_transport(
+            client.clone(),
+            RouterMode::RoundRobin,
+            PushRouterOptions {
+                selectors: Some(test_selectors()),
+                ..PushRouterOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        router.response_timeout = Some(std::time::Duration::from_millis(1));
+        let stalled = ResponseStream::new(
+            Box::pin(futures::stream::pending()),
+            Context::new(()).context(),
+        );
+        let mut stream = router
+            .wrap_with_fault_detection(Ok(stalled), instance_id, tracing::Span::none())
+            .unwrap();
+
+        let error = stream.next().await.unwrap().error.unwrap();
+        assert_eq!(error.error_type(), ErrorType::ResponseTimeout);
+        assert!(client.instance_ids_avail().contains(&instance_id));
+        runtime.shutdown();
+    }
 
     /// A mid-generation stream end means the worker dropped the request, so it
     /// must quarantine — otherwise a migration retry can reselect the same

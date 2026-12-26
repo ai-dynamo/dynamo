@@ -6,6 +6,7 @@ use crate::config::environment_names::tcp_response_stream;
 use crate::pipeline::PipelineError;
 use crate::pipeline::network::ResponsePlaneMode;
 use crate::pipeline::network::manager::NetworkManager;
+use crate::pipeline::network::worker_grpc::GatewayGrpcDispatch;
 use crate::storage::kv;
 use crate::{discovery, system_status_server, transports};
 use crate::{
@@ -170,6 +171,7 @@ pub struct DistributedRuntime {
     system_status_server: Arc<OnceLock<Arc<system_status_server::SystemStatusServerInfo>>>,
     request_plane: RequestPlaneMode,
     response_plane: ResponsePlaneMode,
+    worker_grpc_dispatch: Option<GatewayGrpcDispatch>,
 
     // Service discovery client
     discovery_client: Arc<dyn discovery::Discovery>,
@@ -376,6 +378,7 @@ impl DistributedRuntime {
             system_health,
             request_plane,
             response_plane,
+            worker_grpc_dispatch: None,
             local_endpoint_registry: crate::local_endpoint_registry::LocalEndpointRegistry::new(),
             engine_routes: crate::engine_routes::EngineRouteRegistry::new(),
             metadata_artifacts: crate::metadata_registry::MetadataArtifactRegistry::new(),
@@ -546,6 +549,17 @@ impl DistributedRuntime {
 
     pub fn runtime(&self) -> &Runtime {
         &self.runtime
+    }
+
+    /// Configure the addressed generation transport while retaining the native
+    /// request plane for other endpoints. Call on the runtime before serving.
+    pub fn with_worker_gateway(mut self, url: String) -> Result<Self> {
+        self.worker_grpc_dispatch = Some(GatewayGrpcDispatch::new(url)?);
+        Ok(self)
+    }
+
+    pub(crate) fn worker_grpc_dispatch(&self) -> Option<&GatewayGrpcDispatch> {
+        self.worker_grpc_dispatch.as_ref()
     }
 
     pub fn primary_token(&self) -> CancellationToken {

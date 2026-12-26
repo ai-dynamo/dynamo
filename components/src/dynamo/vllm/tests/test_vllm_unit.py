@@ -1467,11 +1467,13 @@ def test_setup_vllm_engine_gives_vllm_no_state_agent_section(monkeypatch, tmp_pa
 # --disaggregation-mode tests
 
 
-def test_disaggregation_mode_default(mock_vllm_cli):
+def test_disaggregation_mode_default(mock_vllm_cli, monkeypatch):
     """Test that default disaggregation mode is AGGREGATED."""
+    monkeypatch.delenv("DYN_WORKER_GRPC_PORT", raising=False)
     mock_vllm_cli("--model", "Qwen/Qwen3-0.6B")
     config = parse_args()
     assert config.disaggregation_mode == DisaggregationMode.AGGREGATED
+    assert config.worker_grpc_port is None
 
 
 def test_kv_events_disabled_by_default_without_explicit_config(mock_vllm_cli):
@@ -1491,17 +1493,53 @@ def test_disaggregation_mode_prefill(mock_vllm_cli):
         "prefill",
         "--kv-transfer-config",
         '{"kv_connector":"NixlConnector","kv_role":"kv_producer"}',
+        "--worker-grpc-port",
+        "50051",
     )
     config = parse_args()
     assert config.disaggregation_mode == DisaggregationMode.PREFILL
     assert config.component == "prefill"
+    assert config.worker_grpc_port == 50051
 
 
-def test_disaggregation_mode_decode(mock_vllm_cli):
+def test_disaggregation_mode_decode(mock_vllm_cli, monkeypatch):
     """Test --disaggregation-mode decode sets correct state."""
+    monkeypatch.setenv("DYN_WORKER_GRPC_PORT", "50052")
     mock_vllm_cli("--model", "Qwen/Qwen3-0.6B", "--disaggregation-mode", "decode")
     config = parse_args()
     assert config.disaggregation_mode == DisaggregationMode.DECODE
+    assert config.worker_grpc_port == 50052
+
+
+@pytest.mark.parametrize("mode_args", [(), ("--disaggregation-mode", "agg")])
+def test_aggregated_worker_grpc_port(mock_vllm_cli, mode_args):
+    mock_vllm_cli(
+        "--model", "Qwen/Qwen3-0.6B", *mode_args, "--worker-grpc-port", "50051"
+    )
+    config = parse_args()
+    assert config.disaggregation_mode == DisaggregationMode.AGGREGATED
+    assert config.worker_grpc_port == 50051
+
+
+@pytest.mark.parametrize(
+    ("mode", "port", "error"),
+    [
+        ("decode", "0", "between 1 and 65535"),
+        ("decode", "65536", "between 1 and 65535"),
+        ("encode", "50051", "requires a serving generation worker"),
+    ],
+)
+def test_worker_grpc_port_validation(mock_vllm_cli, mode, port, error):
+    mock_vllm_cli(
+        "--model",
+        "Qwen/Qwen3-0.6B",
+        "--disaggregation-mode",
+        mode,
+        "--worker-grpc-port",
+        port,
+    )
+    with pytest.raises(ValueError, match=error):
+        parse_args()
 
 
 # --- _is_routable tests (pure logic, no mocking) ---

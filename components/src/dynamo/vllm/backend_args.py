@@ -138,6 +138,15 @@ class DynamoVllmArgGroup(ArgGroup):
             choices=[PREFILL_DECODE_DISAGGREGATION_MODE]
             + [m.value for m in DisaggregationMode],
         )
+        add_argument(
+            g,
+            flag_name="--worker-grpc-port",
+            env_var="DYN_WORKER_GRPC_PORT",
+            default=None,
+            arg_type=int,
+            help="Enable the internal worker gRPC listener on this port for "
+            "aggregated generation, prefill, and decode workers.",
+        )
 
         add_argument(
             g,
@@ -654,6 +663,7 @@ class DynamoVllmConfig(ConfigBase):
     artifact_router_profile: Optional[str] = None
     systemone_serial: bool = False
     use_vllm_tokenizer: bool
+    worker_grpc_port: Optional[int] = None
 
     # Multimodal
     route_to_encoder: bool
@@ -732,6 +742,20 @@ class DynamoVllmConfig(ConfigBase):
         _reject_removed_multimodal_env_vars()
         self._resolve_disaggregation_mode()
         self._validate_systemone_serial()
+        if self.worker_grpc_port is not None:
+            if not 1 <= self.worker_grpc_port <= MAX_PORT:
+                raise ValueError(f"--worker-grpc-port must be between 1 and {MAX_PORT}")
+            if self.disaggregation_mode == DisaggregationMode.ENCODE or any(
+                (
+                    self.embedding_worker,
+                    self.classify_worker,
+                    self.realtime,
+                    self.headless,
+                )
+            ):
+                raise ValueError(
+                    "--worker-grpc-port requires a serving generation worker in agg, prefill, or decode mode"
+                )
         self._resolve_embedding_transfer_mode()
         self._validate_embedding_frontend_tokenization()
         self._validate_embedding_worker_exclusivity()

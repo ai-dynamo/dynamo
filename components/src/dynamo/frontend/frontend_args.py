@@ -245,6 +245,7 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
     direct_backend: str
     engine_urls: list[str]
     response_plane: Optional[str] = None
+    worker_gateway_url: Optional[str] = None
     event_plane: Optional[str] = None
     chat_processor: str
     tool_call_parser: Optional[str] = None
@@ -311,6 +312,8 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
 
         UrlValidationPolicy.from_env()
 
+        if self.worker_gateway_url is not None:
+            self.worker_gateway_url = self.worker_gateway_url.strip() or None
         if bool(self.tls_cert_path) ^ bool(self.tls_key_path):  # ^ is XOR
             raise ValueError(
                 "--tls-cert-path and --tls-key-path must be provided together"
@@ -342,6 +345,10 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
                 f"--migration-limit must be between 0 and {_U32_MAX} (0=disabled)"
             )
         if self.direct:
+            if self.worker_gateway_url:
+                raise ValueError(
+                    "--worker-gateway-url requires discovery-backed workers"
+                )
             if not self.engine_urls:
                 raise ValueError("--direct requires at least one --engine-url")
             if self.interactive or self.kserve_grpc_server:
@@ -894,6 +901,17 @@ class FrontendArgGroup(ArgGroup):
                 "back to tcp while any DYN_TCP_TLS_* setting is present."
             ),
             choices=["tcp", "quic", "velo"],
+            env=self.env,
+        )
+        add_argument(
+            g,
+            flag_name="--worker-gateway-url",
+            env_var="DYN_WORKER_GATEWAY_URL",
+            default=None,
+            help=(
+                "Internal gateway URL for worker requests. Currently applies to "
+                "generation. Omit to use the native transport."
+            ),
             env=self.env,
         )
         add_argument(

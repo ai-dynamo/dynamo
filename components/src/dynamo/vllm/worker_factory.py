@@ -218,6 +218,11 @@ async def _sync_fpm_worker_id_or_shutdown(
         raise
 
 
+def _worker_grpc_options(config: Config) -> dict[str, int]:
+    port = config.worker_grpc_port
+    return {} if port is None else {"worker_grpc_port": port}
+
+
 def _benchmark_rank_path(base_path: Path, dp_rank: int) -> Path:
     if dp_rank == 0:
         return base_path
@@ -2755,6 +2760,7 @@ class WorkerFactory:
                     graceful_shutdown=True,
                     metrics_labels=model_metrics_labels,
                     health_check_payload=health_check_payload,
+                    **_worker_grpc_options(config),
                 ),
                 clear_endpoint.serve_endpoint(
                     handler.clear_kv_blocks,
@@ -3023,6 +3029,7 @@ class WorkerFactory:
                     graceful_shutdown=True,
                     metrics_labels=prefill_metrics_labels,
                     health_check_payload=health_check_payload,
+                    **_worker_grpc_options(config),
                 ),
                 clear_endpoint.serve_endpoint(
                     handler.clear_kv_blocks,  # type: ignore

@@ -197,6 +197,27 @@ fn try_acquire_retained_dispatch_permit(
     })
 }
 
+pub(crate) fn take_first_response_guard<T: Data>(
+    context: &context::Context<T>,
+) -> Result<Option<EngineContextGuard>, Error> {
+    Ok(context
+        .get_optional::<FirstResponseGuard>(FIRST_RESPONSE_GUARD_CONTEXT_KEY)
+        .map_err(Error::msg)?
+        .and_then(|guard| guard.take()))
+}
+
+pub(crate) async fn dispatch_retaining_first_response<F, U>(
+    dispatch: F,
+    guard: EngineContextGuard,
+) -> Result<ManyOut<U>, Error>
+where
+    F: Future<Output = Result<ManyOut<U>, Error>> + Send + 'static,
+    U: Data + MaybeError,
+{
+    let permit = try_acquire_retained_dispatch_permit(&RETAINED_FIRST_RESPONSE_DISPATCH_PERMITS)?;
+    dispatch_with_first_response_guard(dispatch, guard, permit, None).await
+}
+
 // Only dispatch and the first response are detached from the caller. The tail
 // is handed back so normal stream polling and cancellation stay on the caller.
 //
@@ -1248,11 +1269,7 @@ where
         let establish_timeout = addressed_request.establish_timeout();
         let (request, address, instance_info) = addressed_request.into_parts();
 
-        let first_response_guard = context
-            .get_optional::<FirstResponseGuard>(FIRST_RESPONSE_GUARD_CONTEXT_KEY)
-            .map_err(Error::msg)?;
-
-        if let Some(guard) = first_response_guard.and_then(|guard| guard.take()) {
+        if let Some(guard) = take_first_response_guard(&context)? {
             let permit =
                 try_acquire_retained_dispatch_permit(&RETAINED_FIRST_RESPONSE_DISPATCH_PERMITS)?;
             let (acked, establish) = match establish_timeout {
@@ -1329,6 +1346,11 @@ where
         address: String,
         input: ManyIn<T>,
     ) -> Result<ManyOut<U>, Error>;
+
+    /// Whether a local inactivity timeout alone identifies the selected worker as faulty.
+    fn attribute_inactivity_timeout_to_worker(&self) -> bool {
+        true
+    }
 
     /// Release per-instance transport state when discovery removes an instance.
     async fn on_instance_removed(&self, _id: &EndpointInstanceId) {}

@@ -15,6 +15,7 @@ pub mod quic_response;
 pub mod tcp;
 mod tombstones;
 pub mod velo_response;
+pub mod worker_grpc;
 
 use crate::error::DynamoError;
 use crate::traits::DistributedRuntimeProvider;

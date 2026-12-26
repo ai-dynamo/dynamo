@@ -64,6 +64,7 @@ def _make_config(**overrides) -> Mock:
         "omni": False,
         "route_to_encoder": False,
         "disaggregation_mode": DisaggregationMode.AGGREGATED,
+        "worker_grpc_port": None,
         "embedding_worker": False,
         "embedding_frontend_tokenization": False,
         "transcription_worker": False,
@@ -1237,11 +1238,13 @@ class TestPrefillRegistrationContract:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("lora_enabled", [True, False])
 @pytest.mark.parametrize("snapshot_mode", [True, False])
+@pytest.mark.parametrize("worker_grpc_port", [None, 50051])
 async def test_prefill_initializes_metrics_and_serves_lora_lifecycle(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
     lora_enabled: bool,
     snapshot_mode: bool,
+    worker_grpc_port: int | None,
 ) -> None:
     engine_client = Mock()
     vllm_config = Mock(
@@ -1309,6 +1312,7 @@ async def test_prefill_initializes_metrics_and_serves_lora_lifecycle(
     runtime.endpoint.side_effect = _endpoint
     config = _make_config(
         disaggregation_mode=DisaggregationMode.PREFILL,
+        worker_grpc_port=worker_grpc_port,
         route_to_encoder=False,
         use_vllm_tokenizer=False,
         namespace="dyn",
@@ -1347,6 +1351,11 @@ async def test_prefill_initializes_metrics_and_serves_lora_lifecycle(
         stat_logger.bind_endpoint.assert_not_called()
     stat_logger.set_num_gpu_blocks_all.assert_called_once_with(48)
     stat_logger.init_publish.assert_called_once_with()
+    generate_args = endpoints["dyn.prefill.generate"].serve_endpoint.await_args
+    if worker_grpc_port is None:
+        assert "worker_grpc_port" not in generate_args.kwargs
+    else:
+        assert generate_args.kwargs["worker_grpc_port"] == worker_grpc_port
 
     lifecycle_names = {
         "dyn.prefill.load_lora",
