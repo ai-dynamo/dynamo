@@ -203,6 +203,11 @@ pub struct RouterEvent {
     /// for `state_source`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_cache_group: Option<KvCacheGroupTag>,
+    /// The one physical tier a `Cleared` event resets. Absent, the clear resets every tier,
+    /// which is also what a consumer that predates this field does with a scoped clear.
+    /// Kept apart from `storage_tier`, where `Device` is the placeholder every clear carries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clear_tier: Option<StorageTier>,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -253,6 +258,7 @@ impl RouterEvent {
             residency_domain: WireResidencyDomain::explicit(residency_domain),
             event,
             kv_cache_group: None,
+            clear_tier: None,
         }
     }
 
@@ -326,6 +332,12 @@ impl RouterEvent {
         }))
     }
 
+    /// Whether this event is a clear that resets `tier`. An unscoped clear resets every tier.
+    pub fn clears_tier(&self, tier: StorageTier) -> bool {
+        matches!(self.event.data, KvCacheEventData::Cleared)
+            && self.clear_tier.is_none_or(|scoped| scoped == tier)
+    }
+
     pub fn targets_primary(&self) -> Result<bool, UnsupportedResidencyDomain> {
         if matches!(self.residency_domain, WireResidencyDomain::KnownTagged(_))
             && self.kv_cache_group.is_none()
@@ -339,10 +351,10 @@ impl RouterEvent {
             return Ok(false);
         }
         if let Some(scope) = self.reset_scope()? {
-            return Ok(!matches!(
-                scope,
-                ResetScope::Domain(ResidencyDomain::CacheOwner)
-            ));
+            return Ok(
+                !matches!(scope, ResetScope::Domain(ResidencyDomain::CacheOwner))
+                    && self.clears_tier(StorageTier::Device),
+            );
         }
         self.resolved_residency_domain()?;
         Ok(self.storage_tier.is_gpu())
@@ -354,6 +366,22 @@ mod tests {
     use super::*;
     use crate::residency::KvCacheGroupKind;
     use dynamo_kv_hashing::routing::compute_block_hash;
+
+    #[test]
+    fn a_clear_tier_round_trips_on_the_wire() {
+        let mut event = RouterEvent::new(
+            7,
+            KvCacheEvent {
+                event_id: 1,
+                data: KvCacheEventData::Cleared,
+                dp_rank: 0,
+            },
+        );
+        event.clear_tier = Some(StorageTier::HostPinned);
+        let encoded = rmp_serde::to_vec_named(&event).unwrap();
+        let decoded: RouterEvent = rmp_serde::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.clear_tier, Some(StorageTier::HostPinned));
+    }
 
     #[test]
     fn alias_payload_preserves_named_wire_shape() {

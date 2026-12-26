@@ -659,6 +659,7 @@ impl<S: AsyncShardHandle> BranchShardedIndexer<S> {
                 session_id: event.session_id.clone(),
                 block_id_mapping: None,
                 kv_cache_group: event.kv_cache_group,
+                clear_tier: None,
                 storage_tier: event.storage_tier,
                 residency_domain: event.residency_domain.clone(),
                 event: KvCacheEvent {
@@ -683,6 +684,7 @@ impl<S: AsyncShardHandle> BranchShardedIndexer<S> {
                     session_id: event.session_id.clone(),
                     block_id_mapping: None,
                     kv_cache_group: event.kv_cache_group,
+                    clear_tier: None,
                     storage_tier: event.storage_tier,
                     residency_domain: event.residency_domain.clone(),
                     event: KvCacheEvent {

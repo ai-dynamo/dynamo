@@ -1565,7 +1565,14 @@ fn recurrent_join_counts_the_stores_of_a_group() {
     );
     assert!(
         normalizer
-            .preprocess(RawKvEvent::AllBlocksCleared { ownership: None }, worker)
+            .preprocess(
+                RawKvEvent::AllBlocksCleared {
+                    ownership: None,
+                    medium: None,
+                    locality: None,
+                },
+                worker
+            )
             .is_some()
     );
     assert!(normalizer.recurrent_presence.is_empty() && normalizer.recurrent_copies.is_empty());
@@ -1659,7 +1666,14 @@ fn all_blocks_cleared_restarts_the_recurrent_join_for_that_worker() {
     }
     assert!(
         normalizer
-            .preprocess(RawKvEvent::AllBlocksCleared { ownership: None }, worker)
+            .preprocess(
+                RawKvEvent::AllBlocksCleared {
+                    ownership: None,
+                    medium: None,
+                    locality: None,
+                },
+                worker
+            )
             .is_some()
     );
     assert_eq!(
@@ -2371,7 +2385,11 @@ fn all_blocks_cleared_resets_partial_tail_filter_history() {
     let full = gpu_block_stored(&[1], &[10, 11, 12, 13], 4);
     assert!(normalizer.preprocess_with_reason(full, worker).is_ok());
 
-    let cleared = RawKvEvent::AllBlocksCleared { ownership: None };
+    let cleared = RawKvEvent::AllBlocksCleared {
+        ownership: None,
+        medium: None,
+        locality: None,
+    };
     assert!(normalizer.preprocess_with_reason(cleared, worker).is_ok());
 
     let undersized = gpu_block_stored(&[2], &[14, 15], 2);
@@ -3257,4 +3275,431 @@ fn msgpack_extensions_decode_as_opaque_keys() {
         from_slice(&[0xd4, 0x01, 0x00]).unwrap(),
         ExtraKeyItem::Opaque(_)
     ));
+}
+
+/// vLLM names the tier it reset on a map-form clear. Only a medium this crate
+/// knows narrows the clear; anything else keeps clearing every tier.
+#[test]
+fn all_blocks_cleared_medium_scopes_the_clear_to_one_tier() {
+    let worker = WorkerWithDpRank::new(3, 0);
+    for (medium, expected) in [
+        (Some("GPU"), Some(StorageTier::Device)),
+        (Some("CPU"), Some(StorageTier::HostPinned)),
+        (Some("somewhere"), None),
+        (None, None),
+    ] {
+        let mut fields = serde_json::json!({"type": "AllBlocksCleared"});
+        if let Some(medium) = medium {
+            fields["medium"] = medium.into();
+        }
+        let raw: RawKvEvent = from_slice(&to_vec_named(&fields).unwrap()).unwrap();
+        let event = ZmqEventNormalizer::new(2)
+            .normalize(raw, 1, worker)
+            .expect("a clear is never filtered");
+        assert!(matches!(event.event.data, KvCacheEventData::Cleared));
+        assert_eq!(event.placement.tier, StorageTier::Device);
+        assert_eq!(event.placement.clear_tier, expected, "medium {medium:?}");
+        assert_eq!(
+            event.into_router_event_for_worker(3).clear_tier,
+            expected,
+            "medium {medium:?}"
+        );
+    }
+
+    let positional: RawKvEvent = from_slice(&to_vec(&("AllBlocksCleared",)).unwrap()).unwrap();
+    assert_eq!(positional.clear_tier(), None);
+}
+
+#[test]
+fn a_clear_scoped_to_a_medium_elsewhere_is_filtered() {
+    let worker = WorkerWithDpRank::new(3, 0);
+    for (medium, locality, filtered) in [
+        (Some("CPU"), Some("REMOTE"), true),
+        (Some("CPU"), Some("somewhere"), true),
+        (Some("CPU"), Some("LOCAL"), false),
+        (Some("CPU"), None, false),
+        (None, Some("REMOTE"), false),
+    ] {
+        let mut fields = serde_json::json!({"type": "AllBlocksCleared"});
+        if let Some(medium) = medium {
+            fields["medium"] = medium.into();
+        }
+        if let Some(locality) = locality {
+            fields["locality"] = locality.into();
+        }
+        let raw: RawKvEvent = from_slice(&to_vec_named(&fields).unwrap()).unwrap();
+        let result = ZmqEventNormalizer::new(2).preprocess_with_reason(raw, worker);
+        assert_eq!(
+            result.err(),
+            filtered.then_some(ZmqEventFilterReason::NonLocalLocality),
+            "medium {medium:?}, locality {locality:?}"
+        );
+    }
+}
+
+#[test]
+fn tier_scoped_clear_restarts_the_recurrent_join_in_that_tier_only() {
+    let worker = WorkerWithDpRank::new(3, 0);
+    let mut normalizer = ZmqEventNormalizer::new(2).with_recurrent_groups(Some(vec![0, 1]));
+    for medium in [None, Some("CPU")] {
+        for group in [0, 1] {
+            let _ = checkpoint_change(
+                &mut normalizer,
+                recurrent_store(group, &[11], medium),
+                worker,
+            );
+        }
+    }
+    assert!(
+        normalizer
+            .preprocess(
+                RawKvEvent::AllBlocksCleared {
+                    ownership: None,
+                    medium: Some("GPU".to_string()),
+                    locality: None,
+                },
+                worker
+            )
+            .is_some()
+    );
+    assert_eq!(
+        checkpoint_change(&mut normalizer, recurrent_store(1, &[11], None), worker),
+        Err(ZmqEventFilterReason::CheckpointUnchanged),
+        "device group 0 is gone with the clear"
+    );
+    assert_eq!(
+        checkpoint_change(&mut normalizer, recurrent_store(0, &[11], None), worker),
+        Ok((true, vec![11], StorageTier::Device))
+    );
+    // Host memory kept both groups, so leaving it still ends that checkpoint.
+    assert_eq!(
+        checkpoint_change(
+            &mut normalizer,
+            recurrent_removal(0, &[11], Some("CPU")),
+            worker
+        ),
+        Ok((false, vec![11], StorageTier::HostPinned))
+    );
+}
+
+/// The namespace a child with no salt inherits from block 1, in `medium`.
+fn inherited_namespace(
+    normalizer: &mut ZmqEventNormalizer,
+    worker: WorkerWithDpRank,
+    ownership: Option<&str>,
+    medium: &str,
+) -> Option<String> {
+    let child = owned_by(namespaced_block_stored(2, Some(1), None, medium), ownership);
+    match normalizer.preprocess_residency_with_reason(child, worker) {
+        Ok(RawKvEvent::BlockStored {
+            cache_namespace, ..
+        }) => cache_namespace,
+        other => panic!("expected BlockStored, got {other:?}"),
+    }
+}
+
+fn owned_by(mut event: RawKvEvent, owner: Option<&str>) -> RawKvEvent {
+    if let RawKvEvent::BlockStored { ownership, .. } = &mut event {
+        *ownership = owner.map(str::to_string);
+    }
+    event
+}
+
+fn namespace_removal(medium: &str) -> RawKvEvent {
+    RawKvEvent::BlockRemoved {
+        block_hashes: vec![BlockHashValue::Unsigned(1)],
+        medium: Some(medium.to_string()),
+        group_idx: None,
+        kv_cache_spec_kind: None,
+        kv_cache_spec_sliding_window: None,
+        locality: None,
+        ownership: None,
+    }
+}
+
+#[test]
+fn tier_scoped_clear_keeps_the_namespace_of_a_block_another_tier_holds() {
+    let worker = WorkerWithDpRank::new(7, 0);
+    // Each store is (medium, salted); the unsalted host store is vLLM's offload copy.
+    for (ownership, stores, clear_medium, child_medium, kept) in [
+        (None, &[("CPU", true)][..], "GPU", "CPU", true),
+        (None, &[("GPU", true), ("CPU", true)], "GPU", "CPU", true),
+        (None, &[("GPU", true), ("CPU", false)], "GPU", "CPU", true),
+        (None, &[("GPU", true), ("CPU", false)], "CPU", "GPU", true),
+        (None, &[("GPU", true)], "CPU", "GPU", true),
+        (None, &[("GPU", true)], "GPU", "GPU", false),
+        (None, &[("CPU", true)], "CPU", "CPU", false),
+        (Some("kvcr"), &[("CPU", true)], "GPU", "CPU", true),
+        (Some("kvcr"), &[("CPU", true)], "CPU", "CPU", false),
+    ] {
+        let case = format!("{ownership:?} stores {stores:?}, clear of {clear_medium}");
+        let mut normalizer = ZmqEventNormalizer::new(2);
+        let other_worker = WorkerWithDpRank::new(8, 0);
+        for (medium, salted) in stores {
+            let salt = salted.then_some("tenant-a");
+            for worker in [worker, other_worker] {
+                let store = owned_by(namespaced_block_stored(1, None, salt, medium), ownership);
+                assert!(
+                    normalizer
+                        .preprocess_residency_with_reason(store, worker)
+                        .is_ok(),
+                    "{case}"
+                );
+            }
+        }
+        let clear = RawKvEvent::AllBlocksCleared {
+            ownership: ownership.map(str::to_string),
+            medium: Some(clear_medium.to_string()),
+            locality: None,
+        };
+        assert!(
+            normalizer
+                .preprocess_residency_with_reason(clear, worker)
+                .is_ok(),
+            "{case}"
+        );
+        assert_eq!(
+            normalizer.cache_namespaces.contains_key(&(worker, 1)),
+            kept,
+            "{case}"
+        );
+        assert_eq!(
+            normalizer.cache_namespace_tiers.contains_key(&(worker, 1)),
+            kept,
+            "{case}"
+        );
+        assert_eq!(
+            inherited_namespace(&mut normalizer, worker, ownership, child_medium).as_deref(),
+            kept.then_some("tenant-a"),
+            "{case}"
+        );
+        assert_eq!(
+            inherited_namespace(&mut normalizer, other_worker, ownership, child_medium).as_deref(),
+            Some("tenant-a"),
+            "another worker, {case}"
+        );
+    }
+}
+
+#[test]
+fn a_namespace_outlives_a_removal_while_another_tier_holds_the_block() {
+    let worker = WorkerWithDpRank::new(7, 0);
+    for (first, second) in [("GPU", "CPU"), ("CPU", "GPU")] {
+        let mut normalizer = ZmqEventNormalizer::new(2);
+        for store in [
+            namespaced_block_stored(1, None, Some("tenant-a"), "GPU"),
+            namespaced_block_stored(1, None, None, "CPU"),
+        ] {
+            assert!(normalizer.preprocess(store, worker).is_some());
+        }
+        assert!(
+            normalizer
+                .preprocess(namespace_removal(first), worker)
+                .is_some()
+        );
+        assert_eq!(
+            inherited_namespace(&mut normalizer, worker, None, second).as_deref(),
+            Some("tenant-a"),
+            "after the {first} removal"
+        );
+        // The child store put block 2 in the map; block 1 is the one under test.
+        assert!(
+            normalizer
+                .preprocess(namespace_removal(second), worker)
+                .is_some()
+        );
+        assert!(!normalizer.cache_namespaces.contains_key(&(worker, 1)));
+        assert!(!normalizer.cache_namespace_tiers.contains_key(&(worker, 1)));
+    }
+}
+
+/// An entry from a snapshot written before tiers were recorded follows the
+/// device, as the map did then, whatever is stored on top of it.
+#[test]
+fn a_namespace_with_no_recorded_tiers_keeps_the_older_rules() {
+    let worker = WorkerWithDpRank::new(7, 0);
+    let mut normalizer = ZmqEventNormalizer::new(2);
+    let salted = namespaced_block_stored(1, None, Some("tenant-a"), "GPU");
+    assert!(normalizer.preprocess(salted, worker).is_some());
+    let snapshot = normalizer.snapshot().unwrap();
+    let restored = ZmqEventNormalizer::restore_snapshot(&snapshot, 2, false, false).unwrap();
+    assert_eq!(
+        restored.cache_namespace_tiers,
+        normalizer.cache_namespace_tiers
+    );
+
+    normalizer.cache_namespace_tiers.clear();
+    let clear = |medium: &str| RawKvEvent::AllBlocksCleared {
+        ownership: None,
+        medium: Some(medium.to_string()),
+        locality: None,
+    };
+    for event in [
+        namespaced_block_stored(1, None, None, "CPU"),
+        namespace_removal("CPU"),
+        clear("CPU"),
+    ] {
+        assert!(normalizer.preprocess(event, worker).is_some());
+        assert!(normalizer.cache_namespaces.contains_key(&(worker, 1)));
+        assert!(normalizer.cache_namespace_tiers.is_empty());
+    }
+    for event in [namespace_removal("GPU"), clear("GPU")] {
+        let mut normalizer = normalizer.clone();
+        assert!(normalizer.preprocess(event, worker).is_some());
+        assert!(!normalizer.cache_namespaces.contains_key(&(worker, 1)));
+    }
+}
+
+/// A removal cannot say which of the two blocks sharing the hash left, so the
+/// marker stays until its tier is cleared.
+#[test]
+fn an_ambiguous_namespace_outlives_a_removal_and_a_clear_of_another_tier() {
+    let worker = WorkerWithDpRank::new(7, 0);
+    let mut normalizer = ZmqEventNormalizer::new(2);
+    let clear = |medium: &str| RawKvEvent::AllBlocksCleared {
+        ownership: None,
+        medium: Some(medium.to_string()),
+        locality: None,
+    };
+    for event in [
+        namespaced_block_stored(1, None, Some("tenant-a"), "GPU"),
+        namespaced_block_stored(1, None, None, "GPU"),
+        namespaced_block_stored(1, None, None, "CPU"),
+        namespace_removal("GPU"),
+        clear("CPU"),
+    ] {
+        assert!(normalizer.preprocess(event, worker).is_some());
+    }
+    let child = namespaced_block_stored(2, Some(1), None, "GPU");
+    assert_eq!(
+        normalizer
+            .preprocess_with_reason(child, worker)
+            .unwrap_err(),
+        ZmqEventFilterReason::AmbiguousCacheNamespace
+    );
+    assert!(normalizer.preprocess(clear("GPU"), worker).is_some());
+    assert!(normalizer.cache_namespaces.is_empty());
+    assert!(normalizer.cache_namespace_tiers.is_empty());
+}
+
+#[test]
+fn an_ambiguous_namespace_waits_for_a_clear_of_each_recorded_tier() {
+    let worker = WorkerWithDpRank::new(7, 0);
+    let mut normalizer = ZmqEventNormalizer::new(2);
+    let clear = |medium: &str| RawKvEvent::AllBlocksCleared {
+        ownership: None,
+        medium: Some(medium.to_string()),
+        locality: None,
+    };
+    for event in [
+        namespaced_block_stored(1, None, Some("tenant-a"), "GPU"),
+        namespaced_block_stored(1, None, None, "GPU"),
+        namespaced_block_stored(1, None, None, "CPU"),
+        namespace_removal("CPU"),
+        namespace_removal("GPU"),
+        clear("GPU"),
+    ] {
+        assert!(normalizer.preprocess(event, worker).is_some());
+    }
+    assert!(normalizer.cache_namespaces.contains_key(&(worker, 1)));
+    assert!(normalizer.preprocess(clear("CPU"), worker).is_some());
+    assert!(normalizer.cache_namespaces.is_empty());
+    assert!(normalizer.cache_namespace_tiers.is_empty());
+}
+
+#[test]
+fn a_cache_owner_marker_with_no_recorded_tiers_leaves_on_a_host_memory_clear() {
+    let worker = WorkerWithDpRank::new(7, 0);
+    let mut normalizer = ZmqEventNormalizer::new(2);
+    let clear = |medium: &str| RawKvEvent::AllBlocksCleared {
+        ownership: Some("kvcr".to_string()),
+        medium: Some(medium.to_string()),
+        locality: None,
+    };
+    for event in [
+        owned_by(
+            namespaced_block_stored(1, None, Some("tenant-a"), "CPU"),
+            Some("kvcr"),
+        ),
+        owned_by(
+            namespaced_block_stored(1, None, Some("tenant-b"), "CPU"),
+            Some("kvcr"),
+        ),
+    ] {
+        assert!(
+            normalizer
+                .preprocess_residency_with_reason(event, worker)
+                .is_ok()
+        );
+    }
+    normalizer.cache_namespace_tiers.clear();
+    assert!(
+        normalizer
+            .preprocess_residency_with_reason(clear("GPU"), worker)
+            .is_ok()
+    );
+    assert!(normalizer.cache_namespaces.contains_key(&(worker, 1)));
+    assert!(
+        normalizer
+            .preprocess_residency_with_reason(clear("CPU"), worker)
+            .is_ok()
+    );
+    assert!(normalizer.cache_namespaces.is_empty());
+}
+
+/// A block reloaded onto the device without its salt, while only host memory
+/// held it and its parent is gone, is as ambiguous as any unsalted device
+/// store of a salted hash: its chain is dropped, not indexed unsalted.
+#[test]
+fn an_unsalted_device_reload_of_a_host_held_block_is_ambiguous() {
+    let worker = WorkerWithDpRank::new(7, 0);
+    let mut normalizer = ZmqEventNormalizer::new(2);
+    let mut parent_host_removal = namespace_removal("CPU");
+    let mut device_removal = namespace_removal("GPU");
+    if let RawKvEvent::BlockRemoved { block_hashes, .. } = &mut device_removal {
+        block_hashes.push(BlockHashValue::Unsigned(2));
+    }
+    for event in [
+        namespaced_block_stored(1, None, Some("tenant-a"), "GPU"),
+        namespaced_block_stored(2, Some(1), None, "GPU"),
+        namespaced_block_stored(1, None, None, "CPU"),
+        namespaced_block_stored(2, None, None, "CPU"),
+        std::mem::replace(&mut device_removal, RawKvEvent::Ignored),
+        std::mem::replace(&mut parent_host_removal, RawKvEvent::Ignored),
+        namespaced_block_stored(2, Some(1), None, "GPU"),
+    ] {
+        assert!(normalizer.preprocess(event, worker).is_some());
+    }
+    let child = namespaced_block_stored(3, Some(2), None, "GPU");
+    assert_eq!(
+        normalizer
+            .preprocess_with_reason(child, worker)
+            .unwrap_err(),
+        ZmqEventFilterReason::AmbiguousCacheNamespace
+    );
+}
+
+#[test]
+fn a_host_memory_clear_keeps_the_full_block_history() {
+    let worker = WorkerWithDpRank::new(7, 0);
+    let clear = |medium: &str| RawKvEvent::AllBlocksCleared {
+        ownership: None,
+        medium: Some(medium.to_string()),
+        locality: None,
+    };
+    let mut normalizer = ZmqEventNormalizer::new(4);
+    let store = gpu_block_stored(&[1], &[10, 11, 12, 13], 4);
+    assert!(normalizer.preprocess_with_reason(store, worker).is_ok());
+    assert!(
+        normalizer
+            .preprocess_with_reason(clear("CPU"), worker)
+            .is_ok()
+    );
+    assert!(normalizer.full_block_workers.contains(&worker));
+    assert!(
+        normalizer
+            .preprocess_with_reason(clear("GPU"), worker)
+            .is_ok()
+    );
+    assert!(!normalizer.full_block_workers.contains(&worker));
 }

@@ -465,6 +465,24 @@ impl EngineMmState {
         self.overflowed_workers.remove(&worker);
     }
 
+    /// Forget a worker's state in one tier after the engine cleared that tier alone.
+    /// An overflow latch stays: the other tiers may hold blocks it kept out unrecorded.
+    pub(super) fn clear_tier(&mut self, worker: WorkerWithDpRank, tier: StorageTier) {
+        let bit = tier_bit(tier);
+        self.ids.retain(|(known, _), mapping| {
+            if *known != worker || mapping.tiers & bit == 0 {
+                return true;
+            }
+            mapping.tiers &= !bit;
+            self.mapped_residencies -= 1;
+            mapping.tiers != 0
+        });
+        self.refs
+            .retain(|(known, known_tier, _), _| *known != worker || *known_tier != tier);
+        self.excluded
+            .retain(|(known, known_tier, _)| *known != worker || *known_tier != tier);
+    }
+
     /// Exclude an engine id from the index. A mapped id stays mapped: its
     /// removal must still reach the index through its Dynamo-owned id.
     fn exclude(&mut self, key: Key) {

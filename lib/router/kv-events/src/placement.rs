@@ -26,6 +26,10 @@ pub struct Placement {
     /// attention group (and every legacy publisher).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_cache_group: Option<KvCacheGroupTag>,
+    /// See [`RouterEvent::clear_tier`]. `tier` cannot carry it: a clear's `tier` is always
+    /// the `Device` placeholder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clear_tier: Option<StorageTier>,
 }
 
 impl Placement {
@@ -35,6 +39,7 @@ impl Placement {
             tier,
             residency_domain: ResidencyDomain::Worker,
             kv_cache_group: None,
+            clear_tier: None,
         }
     }
 
@@ -103,6 +108,7 @@ impl PlacementEvent {
         );
         event.session_id = self.session_id;
         event.block_id_mapping = self.block_id_mapping;
+        event.clear_tier = self.placement.clear_tier;
         if let Some(kv_cache_group) = self.placement.kv_cache_group {
             event = event.with_kv_cache_group(kv_cache_group);
         }

@@ -134,6 +134,7 @@ pub(super) async fn run_event_processor_loop<P: RouterEventBatchSink + 'static>(
                             dedup.clear_rank_domain(
                                 dp_rank,
                                 residency_domain,
+                                placement_event.placement.clear_tier,
                                 batching_state.dedup_policy(residency_domain),
                             );
                             let applied = emit(

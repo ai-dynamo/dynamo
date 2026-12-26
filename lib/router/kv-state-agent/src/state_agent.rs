@@ -788,6 +788,7 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
             tier: StorageTier::Device,
             residency_domain: domain,
             kv_cache_group: None,
+            clear_tier: None,
         };
         self.apply_and_publish_chunk(vec![PlacementEvent::new(
             placement,
@@ -1945,7 +1946,7 @@ mod tests {
         KvCacheRemoveData, KvCacheStoreData, KvCacheStoredBlockData, RouterEvent,
     };
     use dynamo_kv_events::placement::{Placement, PlacementOwner};
-    use dynamo_kv_events::zmq_wire::{BlockHashValue, RawKvEvent};
+    use dynamo_kv_events::zmq_wire::{BlockHashValue, Locality, RawKvEvent};
     use dynamo_kv_hashing::{ExternalSequenceBlockHash, LocalBlockHash};
     use dynamo_kv_indexer::host::WorkerKvQueryResponse;
     use dynamo_router_protocol::identity::{
@@ -2040,6 +2041,7 @@ mod tests {
                 tier: StorageTier::HostPinned,
                 residency_domain: domain,
                 kv_cache_group: None,
+                clear_tier: None,
             },
             KvCacheEvent {
                 event_id: 0,
@@ -2356,6 +2358,8 @@ mod tests {
                 raw_store(Some("STORAGE"), Some("kvcr"), 104),
                 RawKvEvent::AllBlocksCleared {
                     ownership: Some("kvcr".to_string()),
+                    medium: None,
+                    locality: None,
                 },
             ],
             worker,
@@ -2419,6 +2423,27 @@ mod tests {
             &mut cache_owner,
         );
         assert_eq!(normalized.source_fault, Some("unknown raw event ownership"));
+
+        // A cache owner's clear scoped elsewhere faults as its store there does.
+        for (locality, fault) in [
+            (Locality::Local, None),
+            (Locality::Remote, Some("KVCR event enrichment failed")),
+        ] {
+            let normalized = normalize_raw_batch(
+                vec![RawKvEvent::AllBlocksCleared {
+                    ownership: Some("kvcr".to_string()),
+                    medium: Some("CPU".to_string()),
+                    locality: Some(locality),
+                }],
+                worker,
+                4,
+                KvStateIngressProtocol::VllmResidencyV1,
+                &mut framework,
+                &mut cache_owner,
+            );
+            assert_eq!(normalized.cache_owner_fault, fault, "{locality:?}");
+            assert_eq!(normalized.events.len(), usize::from(fault.is_none()));
+        }
     }
 
     #[tokio::test]

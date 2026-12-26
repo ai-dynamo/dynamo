@@ -434,6 +434,18 @@ impl SessionPrefixIndexer {
         updated
     }
 
+    /// Removes every session frontier held by one owner in one tier.
+    pub fn clear_owner_frontiers_in_tier(
+        &self,
+        owner: SessionResidencyOwner,
+        tier: StorageTier,
+    ) -> usize {
+        let mut state = self.state.write();
+        let updated = state.clear_frontiers((owner, tier));
+        state.maybe_cleanup();
+        updated
+    }
+
     /// Removes every session frontier associated with all ranks of one worker.
     pub fn clear_worker_id_frontiers(&self, worker_id: WorkerId) -> usize {
         let mut state = self.state.write();

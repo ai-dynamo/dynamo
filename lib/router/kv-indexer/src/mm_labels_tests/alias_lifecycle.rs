@@ -278,6 +278,23 @@ fn cleared_releases_mapping_capacity() {
 }
 
 #[test]
+fn a_tier_scoped_clear_keeps_the_other_tier_s_mappings() {
+    let mut normalizer = sglang_mm_normalizer();
+    let image_store = |medium| {
+        on(
+            stored(None, &[block(E_IX, image(IMAGE_X, BLOCK)).label(LABEL_U)]),
+            medium,
+        )
+    };
+    let gpu = run(&mut normalizer, A, 1, image_store("GPU"));
+    let routing_id = store_data(&gpu).unwrap().blocks[0].block_hash.0;
+    run(&mut normalizer, A, 2, image_store("CPU_PINNED"));
+    run(&mut normalizer, A, 3, on(cleared(), "GPU"));
+    let evict = run(&mut normalizer, A, 4, on(removed(&[E_IX]), "CPU_PINNED"));
+    assert_eq!(removed_ids(&evict), vec![routing_id]);
+}
+
+#[test]
 fn storage_tier_replays_and_evictions_preserve_mapping_capacity() {
     for (first, second) in [("GPU", "CPU_PINNED"), ("CPU_PINNED", "GPU")] {
         let mut normalizer = sglang_mm_normalizer()
