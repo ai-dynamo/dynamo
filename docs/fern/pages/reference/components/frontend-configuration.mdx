@@ -1172,16 +1172,33 @@ sidecars. For the limits, see
 the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/sidecar/SUPPORT_NOTES.md).
 
 <ParamField path="--direct" type="boolean" default="false">
-  Serve the engines listed with `--engine-url` instead of discovering Dynamo workers. Requires at
-  least one `--engine-url`. Direct mode applies only to the HTTP frontend, so it can't be combined
-  with `--interactive` or `--kserve-grpc-server`. The frontend uses in-process discovery, so
-  `--discovery-backend` is ignored.
+  Supply one or more static addresses with `--engine-url` or select Kubernetes Pods with `--engine-selector` and `--engine-port`. Direct mode applies only to the HTTP frontend, so it can't be combined with `--interactive` or `--kserve-grpc-server`. The frontend uses in-process discovery and ignores `--discovery-backend`.
 
   Environment variable: `DYN_DIRECT`
 </ParamField>
 
+<ParamField path="--engine-selector" type="string">
+  Watch Pods that match a Kubernetes label selector in the frontend's namespace. Grant the frontend ServiceAccount `list` and `watch` on `pods` in that namespace. No engine Service or Dynamo operator is required.
+
+  Set `pool: qwen` under `spec.template.metadata.labels` on the engine Deployment. For disaggregated serving, apply the same label to both prefill and decode Pods. The frontend learns each engine's role over gRPC.
+
+  ```bash
+  python -m dynamo.frontend --direct --engine-selector pool=qwen --engine-port 30001 --router-mode kv
+  ```
+
+  Use an HTTP readiness probe on SGLang's `/health` endpoint. The gRPC listener can open before the engine finishes warming up. The frontend can start with zero matching Pods. It connects to running, ready Pods and withdraws engines when their Pods lose readiness or start terminating. For KV routing, bind each engine's KV event publisher to a reachable address such as `tcp://*:5557`. For disaggregated serving, ensure decode Pods can reach each prefill Pod's bootstrap address.
+
+  Environment variable: `DYN_ENGINE_SELECTOR`
+</ParamField>
+
+<ParamField path="--engine-port" type="integer">
+  Native gRPC port shared by all selected Pods. Required with `--engine-selector`. Each Pod must expose one engine at its Pod IP and this port.
+
+  Environment variable: `DYN_ENGINE_PORT`
+</ParamField>
+
 <ParamField path="--direct-backend" type="string" default="sglang">
-  Engine type behind `--engine-url`: `sglang` or the experimental `policy-scheduler` described
+  Engine type for direct mode: `sglang` or the experimental `policy-scheduler` described
   below, which Dynamo ships, or an engine type that a custom image adds through the engine
   catalog. The default `sglang` connects to SGLang's Rust server (`SGLANG_RUST_SERVER=1`, v0.5.23
   or later) started with `--grpc-port` and `--incremental-streaming-output`. SGLang defaults to

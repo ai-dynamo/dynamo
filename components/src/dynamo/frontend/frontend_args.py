@@ -244,6 +244,8 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
     direct: bool
     direct_backend: str
     engine_urls: list[str]
+    engine_selector: Optional[str] = None
+    engine_port: Optional[int] = None
     response_plane: Optional[str] = None
     event_plane: Optional[str] = None
     chat_processor: str
@@ -342,8 +344,23 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
                 f"--migration-limit must be between 0 and {_U32_MAX} (0=disabled)"
             )
         if self.direct:
-            if not self.engine_urls:
-                raise ValueError("--direct requires at least one --engine-url")
+            if self.engine_selector is not None:
+                if self.engine_urls:
+                    raise ValueError(
+                        "--engine-selector cannot be combined with --engine-url"
+                    )
+                if not self.engine_selector.strip():
+                    raise ValueError("--engine-selector cannot be empty")
+                if self.engine_port is None or not 1 <= self.engine_port <= 65535:
+                    raise ValueError(
+                        "--engine-selector requires --engine-port between 1 and 65535"
+                    )
+            elif self.engine_port is not None:
+                raise ValueError("--engine-port requires --engine-selector")
+            elif not self.engine_urls:
+                raise ValueError(
+                    "--direct requires at least one --engine-url or --engine-selector"
+                )
             if self.interactive or self.kserve_grpc_server:
                 mode_flag = (
                     "--interactive" if self.interactive else "--kserve-grpc-server"
@@ -374,6 +391,8 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
             self.discovery_backend = "mem"
         elif self.engine_urls:
             raise ValueError("--engine-url requires --direct")
+        elif self.engine_selector is not None or self.engine_port is not None:
+            raise ValueError("--engine-selector and --engine-port require --direct")
         if self.migration_max_seq_len is not None and (
             self.migration_max_seq_len < 1 or self.migration_max_seq_len > _U32_MAX
         ):
@@ -817,7 +836,7 @@ class FrontendArgGroup(ArgGroup):
             help=(
                 "Dial inference engines directly over their native gRPC API, with no "
                 "Dynamo sidecar beside them, instead of discovering Dynamo workers. "
-                "Requires --engine-url. Routing, disaggregated prefill/decode serving "
+                "Requires --engine-url or --engine-selector with --engine-port. Routing, disaggregated prefill/decode serving "
                 "and request migration work as they do with sidecars. Uses in-process "
                 "discovery, so --discovery-backend is ignored. The switch is explicit so that a "
                 "stray DYN_ENGINE_URLS fails startup instead of changing how the "
@@ -831,7 +850,7 @@ class FrontendArgGroup(ArgGroup):
             env_var="DYN_DIRECT_BACKEND",
             default="sglang",
             help=(
-                "Engine type behind --engine-url in --direct mode: sglang or "
+                "Engine type in --direct mode: sglang or "
                 "policy-scheduler (experimental gRPC action policy), which Dynamo ships, "
                 "or an engine type that a custom image adds through the engine catalog. "
                 "sglang is SGLang's Rust server (SGLANG_RUST_SERVER=1, v0.5.23 or later) "
@@ -858,6 +877,23 @@ class FrontendArgGroup(ArgGroup):
             env=self.env,
         )
 
+        add_argument(
+            g,
+            flag_name="--engine-selector",
+            env_var="DYN_ENGINE_SELECTOR",
+            default=None,
+            help="Watch ready Kubernetes Pods matching this label selector in the frontend namespace (--direct).",
+            env=self.env,
+        )
+        add_argument(
+            g,
+            flag_name="--engine-port",
+            env_var="DYN_ENGINE_PORT",
+            default=None,
+            arg_type=int,
+            help="Native gRPC port on each Pod selected by --engine-selector.",
+            env=self.env,
+        )
         add_argument(
             g,
             flag_name="--discovery-backend",

@@ -17,6 +17,8 @@ def clear_direct_environment(monkeypatch: pytest.MonkeyPatch) -> None:
         "DYN_DIRECT",
         "DYN_DIRECT_BACKEND",
         "DYN_ENGINE_URLS",
+        "DYN_ENGINE_SELECTOR",
+        "DYN_ENGINE_PORT",
         "DYN_INTERACTIVE",
         "DYN_KSERVE_GRPC_SERVER",
         "DYN_MODEL_NAME",
@@ -176,3 +178,35 @@ def test_policy_scheduler_rejects_a_model_name(
     parse_frontend_config(
         ["--direct", "--engine-url", "http://a:30001", "--model-name", "qwen"]
     )
+
+
+def test_direct_pod_selector() -> None:
+    config = parse_frontend_config(
+        ["--direct", "--engine-selector", "pool=qwen", "--engine-port", "30001"]
+    )
+    assert (config.engine_selector, config.engine_port) == ("pool=qwen", 30001)
+    assert config.discovery_backend == "mem"
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--engine-selector", "pool=qwen", "--engine-port", "30001"],
+        ["--direct", "--engine-selector", "pool=qwen"],
+        ["--direct", "--engine-port", "30001"],
+        ["--direct", "--engine-selector", " ", "--engine-port", "30001"],
+        ["--direct", "--engine-selector", "pool=qwen", "--engine-port", "65536"],
+        [
+            "--direct",
+            "--engine-selector",
+            "pool=qwen",
+            "--engine-port",
+            "30001",
+            "--engine-url",
+            "a:1",
+        ],
+    ],
+)
+def test_invalid_pod_discovery(args: list[str]) -> None:
+    with pytest.raises(ValueError, match="--engine-"):
+        parse_frontend_config(args)

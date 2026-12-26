@@ -3373,6 +3373,8 @@ class EntrypointArgs:
         default_chat_template_kwargs: Optional[Mapping[str, Any]] = None,
         direct_backend: Optional[str] = None,
         engine_urls: Optional[List[str]] = None,
+        engine_selector: Optional[str] = None,
+        engine_port: Optional[int] = None,
         native_tool_call_parser: Optional[str] = None,
         native_reasoning_parser: Optional[str] = None,
     ) -> None:
@@ -3423,6 +3425,8 @@ class EntrypointArgs:
                 mode, where the dynamic engine serves the external engines listed in
                 engine_urls instead of discovered workers. An unknown type, or one
                 that does not support direct mode, raises ValueError
+            engine_selector: Kubernetes Pod label selector in the frontend namespace.
+            engine_port: Native gRPC port for selected Pods.
             engine_urls: Engine gRPC endpoints in --direct mode: one per SGLang node,
                 where each engine reports its own role, or one per policy-scheduler replica
             native_tool_call_parser: Tool call parser override for the native chat processor

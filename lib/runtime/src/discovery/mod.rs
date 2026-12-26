@@ -24,7 +24,9 @@ mod kv_store;
 pub use kv_store::KVStoreDiscovery;
 
 mod kube;
-pub use kube::{KubeDiscoveryClient, hash_container_name, hash_pod_name};
+pub use kube::{
+    KubeDiscoveryClient, PodChanges, hash_container_name, hash_pod_name, watch_ready_pods,
+};
 
 pub mod utils;
 use crate::{

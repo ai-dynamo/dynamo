@@ -562,6 +562,7 @@ struct DirectEngines {
     /// that is not linked fails before any model is fetched.
     backend: plugins::EngineFactory,
     urls: Vec<String>,
+    pods: Option<(String, u16)>,
 }
 
 impl std::fmt::Debug for DirectEngines {
@@ -576,7 +577,7 @@ impl std::fmt::Debug for DirectEngines {
 impl EntrypointArgs {
     #[allow(clippy::too_many_arguments)]
     #[new]
-    #[pyo3(signature = (engine_type, model_path=None, model_name=None, endpoint_id=None, template_file=None, router_config=None, kv_cache_block_size=None, http_host=None, http_port=None, http_metrics_port=None, tls_cert_path=None, tls_key_path=None, extra_engine_args=None, mocker_engine_args=None, runtime_config=None, namespace=None, namespace_prefix=None, is_prefill=false, is_decode=false, migration_limit=0, migration_max_seq_len=None, chat_engine_factory=None, ais_perf_config=None, *, tls_client_ca_cert_path=None, metrics_prefix=None, enable_anthropic_api=None, enable_systemone_api=None, strip_anthropic_preamble=None, enable_streaming_tool_dispatch=None, enable_streaming_reasoning_dispatch=None, reasoning_field_name=None, tokenizer_backend=None, tokenizer_fallback=None, batch_gateway_url=None, reject_media=None, reject_media_status_code=None, default_chat_template_kwargs=None, direct_backend=None, engine_urls=None, native_tool_call_parser=None, native_reasoning_parser=None))]
+    #[pyo3(signature = (engine_type, model_path=None, model_name=None, endpoint_id=None, template_file=None, router_config=None, kv_cache_block_size=None, http_host=None, http_port=None, http_metrics_port=None, tls_cert_path=None, tls_key_path=None, extra_engine_args=None, mocker_engine_args=None, runtime_config=None, namespace=None, namespace_prefix=None, is_prefill=false, is_decode=false, migration_limit=0, migration_max_seq_len=None, chat_engine_factory=None, ais_perf_config=None, *, tls_client_ca_cert_path=None, metrics_prefix=None, enable_anthropic_api=None, enable_systemone_api=None, strip_anthropic_preamble=None, enable_streaming_tool_dispatch=None, enable_streaming_reasoning_dispatch=None, reasoning_field_name=None, tokenizer_backend=None, tokenizer_fallback=None, batch_gateway_url=None, reject_media=None, reject_media_status_code=None, default_chat_template_kwargs=None, direct_backend=None, engine_urls=None, engine_selector=None, engine_port=None, native_tool_call_parser=None, native_reasoning_parser=None))]
     pub fn new(
         py: Python<'_>,
         engine_type: EngineType,
@@ -618,6 +619,8 @@ impl EntrypointArgs {
         default_chat_template_kwargs: Option<&Bound<'_, PyAny>>,
         direct_backend: Option<String>,
         engine_urls: Option<Vec<String>>,
+        engine_selector: Option<String>,
+        engine_port: Option<u16>,
         native_tool_call_parser: Option<String>,
         native_reasoning_parser: Option<String>,
     ) -> PyResult<Self> {
@@ -768,10 +771,19 @@ impl EntrypointArgs {
                 .map(|backend| {
                     let backend =
                         resolve_direct_backend(&backend).map_err(PyValueError::new_err)?;
-                    Ok::<_, PyErr>(DirectEngines {
-                        backend,
-                        urls: engine_urls.unwrap_or_default(),
-                    })
+                    let urls = engine_urls.unwrap_or_default();
+                    let pods = match (engine_selector, engine_port) {
+                        (None, None) => None,
+                        (Some(selector), Some(port))
+                            if !selector.trim().is_empty() && port != 0 && urls.is_empty() =>
+                        {
+                            Some((selector, port))
+                        }
+                        _ => return Err(PyValueError::new_err(
+                            "use --engine-selector and --engine-port together without --engine-url",
+                        )),
+                    };
+                    Ok::<_, PyErr>(DirectEngines { backend, urls, pods })
                 })
                 .transpose()?,
         })
@@ -932,9 +944,14 @@ async fn serve_direct_engines(
         namespace,
         model_path,
     };
-    let specs = direct_engine_specs(&direct.urls)?;
     let factory = plugins::host::direct_engine_factory(direct.backend, options);
-    dynamo_backend_common::direct::serve_direct_engines(drt, specs, factory).await?;
+    if let Some((selector, port)) = direct.pods {
+        let pods = dynamo_runtime::discovery::watch_ready_pods(&selector).await?;
+        dynamo_backend_common::direct::serve_engine_pods(drt, pods, port, factory)?;
+    } else {
+        let specs = direct_engine_specs(&direct.urls)?;
+        dynamo_backend_common::direct::serve_direct_engines(drt, specs, factory).await?;
+    }
     Ok(())
 }
 
