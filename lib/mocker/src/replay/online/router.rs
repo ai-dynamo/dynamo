@@ -401,7 +401,6 @@ impl KvReplayRouter {
         let response = self
             .scheduler
             .schedule_request(ScheduleRequest {
-                accounting_attribution: Default::default(),
                 mode: ScheduleMode::Tracked {
                     request_id: uuid.to_string(),
                 },
@@ -413,7 +412,6 @@ impl KvReplayRouter {
                 retain_kv_transfer_chain: false,
                 routing_constraints: RoutingConstraints::default(),
                 router_config_override: None,
-                lora_name: None,
                 priority_jump,
                 strict_priority,
                 policy_class: request.policy_class.clone(),

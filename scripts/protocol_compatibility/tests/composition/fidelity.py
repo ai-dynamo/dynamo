@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check composed request acceptance against shared Rust fixtures.
 
-The companion lib/llm/tests/protocols/openapi_request_fidelity.rs checks Rust
+The companion lib/frontend/llm/tests/protocols/openapi_request_fidelity.rs checks Rust
 deserialization against `valid`. This suite checks the same requests.json cases
 against `schema_valid` (default: `valid`); `gap` explains known disagreements.
 Run both suites at the same revision. Passing known-gap cases reproduces those
@@ -55,7 +55,8 @@ def check(spec: dict) -> tuple[int, int]:
         )
     cases = json.loads(
         (
-            Path(__file__).parents[4] / "lib/llm/tests/fixtures/openapi/requests.json"
+            Path(__file__).parents[4]
+            / "lib/frontend/llm/tests/fixtures/openapi/requests.json"
         ).read_text()
     )["cases"]
     failures = []

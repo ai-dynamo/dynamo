@@ -8,12 +8,13 @@ use rustc_hash::FxHashMap;
 use tokio::time::Instant;
 
 use dynamo_router_protocol::worker::WorkerWithDpRank;
-use dynamo_slot_tracker::host::DecodeProgress;
+use dynamo_slot_tracker::host::{DecodeProgress, PartialDecodeProgress};
 use dynamo_slot_tracker::{
     ActiveSequencesMultiWorker, FullRankCounts, LifecycleMutationOutcome, RequestId, SequenceError,
     SequencePublisher, SequenceRequest, WorkerLoadProjection, WorkerLoadReader,
 };
 use dynamo_tokens::SequenceHash;
+use dynamo_worker_selection::host::DecodeProgressSource;
 
 use super::ActorWriteLog;
 use crate::types::AttemptId;
@@ -62,23 +63,6 @@ impl<P: SequencePublisher + 'static> ActorSlots<P> {
         let outcome = self
             .tracker
             .free_if_booking(request_id, worker, attempt_id, decay_now)?;
-        if outcome.is_applied() {
-            self.write_log.record(worker);
-        }
-        Ok(outcome)
-    }
-
-    /// Expire the booking the attempt holds, if it still does.
-    pub(super) fn expire_if_booking(
-        &self,
-        request_id: &RequestId,
-        worker: WorkerWithDpRank,
-        attempt_id: AttemptId,
-        decay_now: Instant,
-    ) -> Result<LifecycleMutationOutcome, SequenceError> {
-        let outcome = self
-            .tracker
-            .expire_if_booking(request_id, worker, attempt_id, decay_now)?;
         if outcome.is_applied() {
             self.write_log.record(worker);
         }
@@ -141,11 +125,6 @@ impl<P: SequencePublisher + 'static> ActorSlots<P> {
     }
 
     #[inline(always)]
-    pub(super) fn decode_progress_for(&self, worker: WorkerWithDpRank) -> Option<DecodeProgress> {
-        self.tracker.decode_progress_for(worker)
-    }
-
-    #[inline(always)]
     pub(super) fn additional_active_blocks(
         &self,
         token_sequence: &[SequenceHash],
@@ -153,5 +132,15 @@ impl<P: SequencePublisher + 'static> ActorSlots<P> {
     ) -> usize {
         self.tracker
             .additional_active_blocks(token_sequence, worker)
+    }
+}
+
+impl<P: SequencePublisher + 'static> DecodeProgressSource for ActorSlots<P> {
+    fn complete(&self, worker: WorkerWithDpRank) -> Option<DecodeProgress> {
+        self.tracker.decode_progress_for(worker)
+    }
+
+    fn partial(&self, worker: WorkerWithDpRank) -> Option<PartialDecodeProgress> {
+        self.tracker.partial_decode_progress_for(worker)
     }
 }

@@ -36,7 +36,9 @@ Or view the source: [`docs/contribution-guide.md`](docs/fern/pages/community/con
 - [GitHub Discussions](https://github.com/ai-dynamo/dynamo/discussions)
 - [Slack](https://ai-dynamo.org/slack)
 - [Office Hours](https://www.youtube.com/playlist?list=PL5B692fm6--tgryKu94h2Zb7jTFM3Go4X)
-- [Community Meetings](https://docs.google.com/document/d/1uR8xD_hlYGwV6QspvSc36k1H-wo1BUcVmFbHH9xlXd8/view) ([Youtube](https://www.youtube.com/@ai-dynamo-community)) -- Weekly (Wed 10:30 AM PT) development community meetings
+- [Contributor Hub](https://ai-dynamo.org/contributing.html)
+- Dynamo Community Engineering Sync (Tue 9:00 AM PT): [community and SIG calendar](https://ai-dynamo.org/) and [meeting recordings](https://www.youtube.com/@ai-dynamo-community)
+- [ai-dynamo Community Drive / SIGs](https://drive.google.com/drive/folders/1uPTmlnieH__y1g-00hbzdXOH2qyI55_d)
 - [Dynamo Day Recordings](https://nvevents.nvidia.com/dynamoday)
 
 Dynamo requires all contributions to be signed off with the [Developer Certificate of Origin (DCO)](https://developercertificate.org/). This certifies that you have the right to submit your contribution under the project's [Apache 2.0 license](https://github.com/ai-dynamo/dynamo/blob/main/LICENSE).
@@ -53,3 +55,18 @@ automatic approval is unavailable, a maintainer can review the current head and 
 `/ok to test <sha>` to start CI.
 
 By contributing, you agree that your contributions will be licensed under the [Apache 2.0 License](https://github.com/ai-dynamo/dynamo/blob/main/LICENSE).
+
+## PR Issue Linking
+
+Every PR targeting `main` must link an issue that tracks its work. In the PR description, use
+`Closes #N` or `Fixes #N` if the PR completes the issue. For partial work, use `Part of #N`,
+`Refs #N`, or `Relates to #N` to leave the issue open. If the work is part of a Dynamo
+Enhancement Proposal (DEP), link the tracking issue as well. A DEP alone does not satisfy the
+[PR Issue Link check](.github/workflows/pr-issue-link.yml).
+
+## Cherry-Pick Requests
+
+After your fix merges to `main`, open a [Cherry-Pick Request](https://github.com/ai-dynamo/dynamo/issues/new?template=cherry_pick_request.yml)
+to request a backport to a release branch after code freeze. Link the merged PR, name the target release, and explain
+what breaks without the fix. The maintainer who merged the fix opens the release PR.
+Release branches are protected, so maintainers review every backport PR, including any changes needed only on the release branch.

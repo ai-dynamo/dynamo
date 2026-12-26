@@ -166,7 +166,7 @@ func TestResolvePodSnapshotForServiceRejectsIncompatibleReferences(t *testing.T)
 		{
 			name: "legacy compatibility version",
 			mutate: func(snapshot *snapshotv1alpha1.PodSnapshot) {
-				snapshot.Annotations[consts.SnapshotCompatibilityVersionAnnotation] = "v1"
+				snapshot.Annotations[consts.SnapshotCompatibilityVersionAnnotation] = "v2"
 			},
 			wantErr: "unsupported Dynamo compatibility version",
 		},

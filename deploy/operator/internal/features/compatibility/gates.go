@@ -65,6 +65,13 @@ var (
 		MinOriginVersion: *semver.MustParse("1.7.0"),
 	}
 
+	// TRTLLMPerDGDMPISSHKey mounts a DGD's own MPI SSH key pair in its TRT-LLM multinode Pods. Enabled
+	// for DGDs created by operator >= 1.9.0 so an upgrade does not roll existing workloads.
+	TRTLLMPerDGDMPISSHKey = Gate{
+		Name:             "TRTLLMPerDGDMPISSHKey",
+		MinOriginVersion: *semver.MustParse("1.9.0"),
+	}
+
 	// FrontendSidecarProbeReplacement makes an authored frontend-sidecar probe
 	// replace the operator default as a complete value, matching main and the
 	// runtime sidecar. The published 1.6 operator field-merged these probes with
@@ -81,6 +88,13 @@ var (
 	OrderedEnvironmentVariables = Gate{
 		Name:             "OrderedEnvironmentVariables",
 		MinOriginVersion: *semver.MustParse("1.8.0"),
+	}
+
+	// EngineNIXLTelemetry leaves telemetry and exporter ports to new workloads.
+	// Older origins retain their pod templates across operator upgrades.
+	EngineNIXLTelemetry = Gate{
+		Name:             "EngineNIXLTelemetry",
+		MinOriginVersion: *semver.MustParse("1.9.0"),
 	}
 
 	// GraphWideBackendInheritance lets a commandless component inherit the

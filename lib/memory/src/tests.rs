@@ -287,60 +287,6 @@ fn test_disk_storage_unregistered_no_nixl_descriptor() {
     assert!(storage.nixl_descriptor().is_none());
 }
 
-#[cfg(feature = "testing-cuda")]
-mod cuda_tests {
-    use super::*;
-
-    #[test]
-    fn test_pinned_storage() {
-        let storage = PinnedStorage::new(2048).unwrap();
-        assert_eq!(storage.size(), 2048);
-        assert_eq!(storage.storage_kind(), StorageKind::Pinned);
-        assert!(storage.addr() != 0);
-    }
-
-    #[test]
-    fn test_pinned_storage_zero_size() {
-        let storage = PinnedStorage::new(0);
-        assert!(storage.is_err());
-        assert!(matches!(
-            storage.unwrap_err(),
-            StorageError::AllocationFailed(_)
-        ));
-    }
-
-    #[test]
-    fn test_device_storage() {
-        let storage = DeviceStorage::new(4096, 0).unwrap();
-        assert_eq!(storage.size(), 4096);
-        assert_eq!(storage.storage_kind(), StorageKind::Device(0));
-        assert!(storage.addr() != 0);
-        assert_eq!(storage.device_id(), 0);
-    }
-
-    #[test]
-    fn test_device_storage_zero_size() {
-        let result = DeviceStorage::new(0, 0);
-        assert!(result.is_err());
-        assert!(matches!(
-            result.unwrap_err(),
-            StorageError::AllocationFailed(_)
-        ));
-    }
-
-    #[test]
-    fn test_pinned_storage_unregistered_no_nixl_descriptor() {
-        let storage = PinnedStorage::new(1024).unwrap();
-        assert!(storage.nixl_descriptor().is_none());
-    }
-
-    #[test]
-    fn test_device_storage_unregistered_no_nixl_descriptor() {
-        let storage = DeviceStorage::new(4096, 0).unwrap();
-        assert!(storage.nixl_descriptor().is_none());
-    }
-}
-
 #[cfg(feature = "testing-nixl")]
 mod nixl_tests {
     use super::super::nixl::{NixlAgent, RegisteredView, register_with_nixl};
@@ -410,69 +356,6 @@ mod nixl_tests {
         assert_eq!(desc.mem_type, nixl_sys::MemType::File);
     }
 
-    // CUDA tests (when both testing-nixl and testing-cuda are enabled)
-    #[cfg(feature = "testing-all")]
-    mod cuda_nixl_tests {
-        use super::*;
-
-        #[test]
-        fn test_pinned_storage_registration() {
-            let storage = PinnedStorage::new(2048).unwrap();
-            let agent = NixlAgent::with_backends("test_agent", &["UCX"]).unwrap();
-            let registered = register_with_nixl(storage, &agent, None).unwrap();
-
-            assert_eq!(registered.agent_name(), "test_agent");
-            assert_eq!(registered.size(), 2048);
-            assert_eq!(registered.storage_kind(), StorageKind::Pinned);
-            assert!(registered.is_registered());
-        }
-
-        #[test]
-        fn test_pinned_storage_descriptor_consistency() {
-            let storage = PinnedStorage::new(1024).unwrap();
-            let agent = NixlAgent::with_backends("test_agent", &["UCX"]).unwrap();
-            let registered = register_with_nixl(storage, &agent, None).unwrap();
-
-            // Validate descriptor consistency
-            validate_nixl_descriptor(&registered);
-
-            // Get descriptor and validate fields
-            let desc = registered.descriptor();
-            assert_eq!(desc.addr as usize, registered.addr());
-            assert_eq!(desc.size, registered.size());
-            assert_eq!(desc.mem_type, nixl_sys::MemType::Dram);
-        }
-
-        #[test]
-        fn test_device_storage_registration() {
-            let storage = DeviceStorage::new(4096, 0).unwrap();
-            let agent = NixlAgent::with_backends("test_agent", &["UCX"]).unwrap();
-            let registered = register_with_nixl(storage, &agent, None).unwrap();
-
-            assert_eq!(registered.agent_name(), "test_agent");
-            assert_eq!(registered.size(), 4096);
-            assert_eq!(registered.storage_kind(), StorageKind::Device(0));
-            assert!(registered.is_registered());
-        }
-
-        #[test]
-        fn test_device_storage_descriptor_consistency() {
-            let storage = DeviceStorage::new(2048, 0).unwrap();
-            let agent = NixlAgent::with_backends("test_agent", &["UCX"]).unwrap();
-            let registered = register_with_nixl(storage, &agent, None).unwrap();
-
-            // Validate descriptor consistency
-            validate_nixl_descriptor(&registered);
-
-            // Get descriptor and validate fields
-            let desc = registered.descriptor();
-            assert_eq!(desc.addr as usize, registered.addr());
-            assert_eq!(desc.size, registered.size());
-            assert_eq!(desc.mem_type, nixl_sys::MemType::Vram);
-            assert_eq!(desc.device_id, 0);
-        }
-    }
-
     // Type Erasure Tests
     #[test]
     fn test_type_erasure_preserves_nixl_descriptor() {
@@ -489,32 +372,6 @@ mod nixl_tests {
         let desc = buffer.nixl_descriptor().unwrap();
         assert_eq!(desc.addr as usize, buffer.addr());
         assert_eq!(desc.size, buffer.size());
-    }
-
-    #[cfg(feature = "testing-cuda")]
-    #[test]
-    fn test_type_erasure_pinned_storage() {
-        let storage = PinnedStorage::new(2048).unwrap();
-        let agent = NixlAgent::with_backends("test_agent", &["UCX"]).unwrap();
-        let registered = register_with_nixl(storage, &agent, None).unwrap();
-
-        let buffer = create_buffer(registered);
-
-        validate_nixl_descriptor(&buffer);
-        assert_eq!(buffer.storage_kind(), StorageKind::Pinned);
-    }
-
-    #[cfg(feature = "testing-cuda")]
-    #[test]
-    fn test_type_erasure_device_storage() {
-        let storage = DeviceStorage::new(4096, 0).unwrap();
-        let agent = NixlAgent::with_backends("test_agent", &["UCX"]).unwrap();
-        let registered = register_with_nixl(storage, &agent, None).unwrap();
-
-        let buffer = create_buffer(registered);
-
-        validate_nixl_descriptor(&buffer);
-        assert_eq!(buffer.storage_kind(), StorageKind::Device(0));
     }
 }
 
@@ -654,47 +511,5 @@ mod arena_nixl_tests {
         let desc2 = buffer2.registered_descriptor();
         assert_eq!(desc2.addr as usize, base_addr);
         assert_eq!(desc2.size, PAGE_SIZE * 5);
-    }
-
-    #[cfg(feature = "testing-cuda")]
-    mod cuda_arena_tests {
-        use super::*;
-
-        #[test]
-        fn test_arena_with_pinned_storage() {
-            let storage = PinnedStorage::new(TOTAL_SIZE).unwrap();
-            let agent = NixlAgent::with_backends("test_agent", &["UCX"]).unwrap();
-            let registered = register_with_nixl(storage, &agent, None).unwrap();
-
-            let allocator = ArenaAllocator::new(registered, PAGE_SIZE).unwrap();
-            let buffer = allocator.allocate(PAGE_SIZE * 2).unwrap();
-
-            assert_eq!(buffer.size(), PAGE_SIZE * 2);
-            assert_eq!(buffer.agent_name(), "test_agent");
-
-            let desc = buffer.registered_descriptor();
-            assert_eq!(desc.addr as usize, buffer.addr());
-            assert_eq!(desc.size, PAGE_SIZE * 2);
-            assert_eq!(desc.mem_type, nixl_sys::MemType::Dram);
-        }
-
-        #[test]
-        fn test_arena_with_device_storage() {
-            let storage = DeviceStorage::new(TOTAL_SIZE, 0).unwrap();
-            let agent = NixlAgent::with_backends("test_agent", &["UCX"]).unwrap();
-            let registered = register_with_nixl(storage, &agent, None).unwrap();
-
-            let allocator = ArenaAllocator::new(registered, PAGE_SIZE).unwrap();
-            let buffer = allocator.allocate(PAGE_SIZE * 3).unwrap();
-
-            assert_eq!(buffer.size(), PAGE_SIZE * 3);
-            assert_eq!(buffer.agent_name(), "test_agent");
-
-            let desc = buffer.registered_descriptor();
-            assert_eq!(desc.addr as usize, buffer.addr());
-            assert_eq!(desc.size, PAGE_SIZE * 3);
-            assert_eq!(desc.mem_type, nixl_sys::MemType::Vram);
-            assert_eq!(desc.device_id, 0);
-        }
     }
 }

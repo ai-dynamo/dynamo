@@ -81,6 +81,7 @@ function nightlyWheelCommand(backend: Backend, version: string): string {
 function stableEntries(backend: Backend): InstallEntry[] {
   return RELEASES.filter(
     (release) =>
+      !release.partial &&
       (release.kind === "stable" || release.kind === "patch") &&
       pin(release.pins, backend.id),
   )

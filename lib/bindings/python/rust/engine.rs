@@ -4,6 +4,10 @@
 use dynamo_frontend_protocols::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
 };
+use dynamo_preprocessor::chat_processor_output::{
+    ChatProcessorItem, ChatResponseStage, ParsedOutput,
+};
+use dynamo_preprocessor::request_envelope::{RequestEnvelope, RequestScope};
 
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
@@ -19,11 +23,14 @@ pub use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
-use dynamo_llm::admission_gate::{AdmissionRequest, AdmissionResponse, WorkerAdmissionGate};
-use dynamo_runtime::dynamo_nvtx_range;
+use dynamo_backend_common::admission_gate::{
+    AdmissionRequest, AdmissionResponse, WorkerAdmissionGate,
+};
+use dynamo_runtime::dynamo_nvtx_keyed_range;
 use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
-use dynamo_runtime::logging::get_distributed_tracing_context;
+use dynamo_runtime::logging::{current_handle_payload_span, get_distributed_tracing_context};
 use dynamo_runtime::pipeline::network::RequestPlanePayloadCodec;
 use dynamo_runtime::telemetry::LifecycleOperationRole;
 pub use dynamo_runtime::{
@@ -90,17 +97,23 @@ pub(crate) async fn invoke_generator<F, G>(
     event_loop: Arc<Py<PyAny>>,
     to_python_input: F,
     to_python_kwargs: Option<G>,
+    nvtx_key: Option<u64>,
 ) -> Result<PyItemStream>
 where
     F: FnOnce(Python) -> PyResult<Py<PyAny>> + Send + 'static,
     G: FnOnce(Python) -> PyResult<Vec<(&'static str, Py<PyAny>)>> + Send + 'static,
 {
+    // The span keeps the request fields on the error a raising handler may log.
+    let span = tracing::Span::current();
     let stream = tokio::task::spawn_blocking(move || {
+        let _enter = span.enter();
+        let request_span = current_handle_payload_span();
+        let _request_enter = request_span.enter();
         // Covers GIL acquisition plus the Rust->Python crossing that builds the
         // request object and calls the handler's `generate`. Not token
         // generation: the generator has not been advanced when this range ends.
-        let _nvtx = dynamo_nvtx_range!("pybridge.invoke_generator");
-        Python::attach(|py| {
+        let _nvtx = dynamo_nvtx_keyed_range!("pybridge.invoke_generator", nvtx_key);
+        Python::attach(|py| -> Result<PyItemStream> {
             let python_input = to_python_input(py)?;
 
             // The closure returns the FULL kwarg list rather than just the
@@ -118,10 +131,17 @@ where
                 }
                 // Legacy: no keyword arguments at all.
                 None => generator.call1(py, (python_input,)),
-            }?;
+            }
+            // A handler that raises when called gets the class it would get
+            // raising on the first `__anext__`.
+            .map_err(map_python_exception)?;
 
             let locals = TaskLocals::new(event_loop.bind(py).clone());
-            demand_driven_python_stream(locals, gen_result.into_bound(py))
+            Ok(demand_driven_python_stream(
+                locals,
+                gen_result.into_bound(py),
+                nvtx_key,
+            )?)
         })
     })
     .await
@@ -130,31 +150,52 @@ where
     Ok(stream)
 }
 
+fn blocking_task_failed(step: &str, error: tokio::task::JoinError) -> PyErr {
+    pyo3::exceptions::PyRuntimeError::new_err(format!(
+        "failed to offload the python {step} to a blocking task: {error}"
+    ))
+}
+
+/// Each `__anext__` call and the end-of-stream check that follows the last one run on a
+/// blocking task, for the reason given on [`invoke_generator`].
 fn demand_driven_python_stream(
     locals: TaskLocals,
     generator: Bound<'_, PyAny>,
+    nvtx_key: Option<u64>,
 ) -> PyResult<PyItemStream> {
-    let anext = generator.getattr("__anext__")?.unbind();
-    let stream = futures::stream::unfold((anext, locals), |(anext, locals)| async move {
-        // Only the GIL-bound `__anext__` call is annotated. The `.await` below is
-        // the Python generator (and, for a worker, the engine) producing the item,
-        // so leaving it outside the range keeps engine time out of the bridge cost.
-        let nvtx_anext = dynamo_nvtx_range!("pybridge.anext_call");
-        let next = Python::attach(|py| {
-            pyo3_async_runtimes::into_future_with_locals(&locals, anext.bind(py).call0()?)
-        });
-        drop(nvtx_anext);
-        let item = match next {
-            Ok(next) => next.await,
-            Err(error) => Err(error),
+    let anext = Arc::new(generator.getattr("__anext__")?.unbind());
+    let stream = futures::stream::unfold((anext, locals), move |(anext, locals)| async move {
+        let call = {
+            let (anext, locals) = (anext.clone(), locals.clone());
+            tokio::task::spawn_blocking(move || {
+                // Covers GIL acquisition plus the `__anext__` call. The `.await` below is
+                // the Python generator (and, for a worker, the engine) producing the item,
+                // so leaving it outside the range keeps engine time out of the bridge cost.
+                let _nvtx = dynamo_nvtx_keyed_range!("pybridge.anext_call", nvtx_key);
+                Python::attach(|py| {
+                    pyo3_async_runtimes::into_future_with_locals(&locals, anext.bind(py).call0()?)
+                })
+            })
         };
-        if item.as_ref().is_err_and(|error| {
-            Python::attach(|py| error.is_instance_of::<pyo3::exceptions::PyStopAsyncIteration>(py))
-        }) {
-            None
-        } else {
-            Some((item, (anext, locals)))
-        }
+        let item = match call.await {
+            Ok(Ok(next)) => next.await,
+            Ok(Err(error)) => Err(error),
+            Err(join) => Err(blocking_task_failed("__anext__ call", join)),
+        };
+        let error = match item {
+            Ok(item) => return Some((Ok(item), (anext, locals))),
+            Err(error) => error,
+        };
+        // Telling the end of the stream from a failure reads the exception's type.
+        let failure = tokio::task::spawn_blocking(move || {
+            Python::attach(|py| {
+                (!error.is_instance_of::<pyo3::exceptions::PyStopAsyncIteration>(py))
+                    .then_some(error)
+            })
+        })
+        .await
+        .unwrap_or_else(|join| Some(blocking_task_failed("end-of-stream check", join)));
+        failure.map(|error| (Err(error), (anext, locals)))
     });
     Ok(Box::pin(stream))
 }
@@ -217,10 +258,12 @@ impl PythonAsyncEngine {
     pub(crate) fn chat_engine(
         &self,
         runtime_config: dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig,
+        envelope: RequestEnvelope,
     ) -> PythonChatEngine {
         PythonChatEngine {
             engine: self.0.clone(),
             runtime_config: Arc::new(runtime_config),
+            envelope,
         }
     }
 
@@ -242,6 +285,7 @@ impl PythonAsyncEngine {
 pub(crate) struct PythonChatEngine {
     engine: PythonServerStreamingEngine,
     runtime_config: Arc<dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig>,
+    envelope: RequestEnvelope,
 }
 
 #[async_trait::async_trait]
@@ -257,9 +301,12 @@ impl
         request: SingleIn<NvCreateChatCompletionRequest>,
     ) -> Result<ManyOut<Annotated<NvCreateChatCompletionStreamResponse>>, Error> {
         let runtime_config = self.runtime_config.clone();
+        let mut request_scope = self.envelope.begin_chat(&request);
+        let stage = ChatResponseStage::new(&request, request.id().to_string(), &mut request_scope);
         generate_python_stream(
             &self.engine,
             request,
+            Some(request_scope),
             move |py, request| {
                 // Ordinary Chat Completions retain direct typed serialization.
                 if request.responses_tools.is_none() {
@@ -272,12 +319,18 @@ impl
                         dict.set_item("chat_template_tools", pythonize(py, tools.as_ref())?)?;
                     }
                     let positional_history = request
-                        .python_positional_tool_history(&runtime_config)
+                        .python_positional_tool_history(runtime_config.configured_parsers())
                         .map_err(|error| {
                             pyo3::exceptions::PyValueError::new_err(error.to_string())
                         })?;
-                    if let Some(history) = positional_history {
+                    if let Some((history, result_indices)) = positional_history {
                         dict.set_item("positional_tool_history", pythonize(py, &history)?)?;
+                        if !result_indices.is_empty() {
+                            dict.set_item(
+                                "positional_tool_result_indices",
+                                pythonize(py, &result_indices)?,
+                            )?;
+                        }
                     }
                     for (key, value) in request.passthrough_extra_fields() {
                         dict.set_item(key, pythonize(py, value)?)?;
@@ -285,11 +338,11 @@ impl
                     return Ok(object.unbind());
                 }
                 let value = request
-                    .python_chat_processor_request_json(&runtime_config)
+                    .python_chat_processor_request_json(runtime_config.configured_parsers())
                     .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
                 Ok(pythonize(py, &value)?.unbind())
             },
-            buffered_typed_response_stream::<NvCreateChatCompletionStreamResponse>,
+            move |stream, ctx, request_id| chat_response_stream(stream, ctx, request_id, stage),
         )
         .await
     }
@@ -358,6 +411,7 @@ impl AsyncEngine<SingleIn<PythonPayload>, ManyOut<EncodedPythonResponse>, Error>
         let generate = generate_python_stream(
             &self.engine,
             request,
+            None,
             |_py, request| Ok(request.into_inner()),
             move |stream, ctx, request_id| {
                 encoded_python_response_stream(
@@ -439,6 +493,7 @@ where
         generate_python_stream(
             self,
             request,
+            None,
             |py, request| Ok(pythonize(py, &request)?.unbind()),
             buffered_typed_response_stream::<Resp>,
         )
@@ -449,6 +504,7 @@ where
 async fn generate_python_stream<Req, Resp, ToPythonInput, ForwardResponses>(
     engine: &PythonServerStreamingEngine,
     request: SingleIn<Req>,
+    request_scope: Option<RequestScope>,
     to_python_input: ToPythonInput,
     forward_responses: ForwardResponses,
 ) -> Result<ManyOut<Resp>, Error>
@@ -471,8 +527,7 @@ where
             Context::new(ctx.clone(), current_trace_context, None, metadata)
                 .with_session_affinity_from(&context)
                 .map_err(anyhow::Error::msg)?
-                .with_agent_context_from(&context)
-                .map_err(anyhow::Error::msg)?
+                .with_request_scope(request_scope)
                 .with_response_headers_from(&context),
         )
     } else {
@@ -487,6 +542,7 @@ where
                 Py::new(py, py_context).map(|context| vec![("context", context.into_any())])
             }
         }),
+        dynamo_runtime::nvtx::request_key(&id),
     )
     .await?;
 
@@ -511,36 +567,75 @@ fn depythonize_annotated<Resp>(
 where
     Resp: for<'de> Deserialize<'de>,
 {
-    let is_envelope = bound
-        .cast::<PyDict>()
-        .ok()
-        .and_then(|d| {
-            d.get_item(pyo3::intern!(bound.py(), "_dynamo_annotated"))
-                .ok()
-                .flatten()
-        })
-        .and_then(|v| v.is_truthy().ok())
-        .unwrap_or(false);
-
-    if is_envelope {
+    if dict_flag(bound, pyo3::intern!(bound.py(), "_dynamo_annotated")) {
         depythonize::<Annotated<Resp>>(bound)
     } else {
         depythonize::<Resp>(bound).map(Annotated::from_data)
     }
 }
 
+/// Whether `bound` is a dict whose `flag` entry is truthy.
+fn dict_flag(bound: &Bound<'_, PyAny>, flag: &Bound<'_, pyo3::types::PyString>) -> bool {
+    bound
+        .cast::<PyDict>()
+        .ok()
+        .and_then(|dict| dict.get_item(flag).ok().flatten())
+        .and_then(|value| value.is_truthy().ok())
+        .unwrap_or(false)
+}
+
+/// Converts one object a Python generator yielded. The GIL is held.
+type DecodeItem<Resp> =
+    for<'py> fn(&Bound<'py, PyAny>) -> Result<Annotated<Resp>, pythonize::PythonizeError>;
+
+/// A chat processor yields a finished response chunk, or a parsed step tagged
+/// `_dynamo_parsed: True` for Dynamo to build the chunk from.
+fn decode_chat_item(
+    bound: &Bound<'_, PyAny>,
+) -> Result<Annotated<ChatProcessorItem>, pythonize::PythonizeError> {
+    if dict_flag(bound, pyo3::intern!(bound.py(), "_dynamo_parsed")) {
+        let parsed = depythonize::<ParsedOutput>(bound)?;
+        Ok(Annotated::from_data(ChatProcessorItem::Parsed(Box::new(
+            parsed,
+        ))))
+    } else {
+        Ok(
+            depythonize_annotated::<NvCreateChatCompletionStreamResponse>(bound)?
+                .map_data(|chunk| Ok(ChatProcessorItem::Chunk(Box::new(chunk)))),
+        )
+    }
+}
+
 async fn process_item<Resp>(
     item: Result<Py<PyAny>, PyErr>,
+    nvtx_key: Option<u64>,
+    decode: DecodeItem<Resp>,
 ) -> Result<Annotated<Resp>, ResponseProcessingError>
 where
-    Resp: Data + for<'de> Deserialize<'de>,
+    Resp: Data,
 {
-    let item = item.map_err(|e| ResponseProcessingError::Dynamo(map_python_exception(e)))?;
+    let item = match item {
+        Ok(item) => item,
+        Err(error) => {
+            // Classifying the exception reads it under the GIL. The span keeps
+            // the request fields on the error it may log.
+            let span = tracing::Span::current();
+            let error = tokio::task::spawn_blocking(move || {
+                let _enter = span.enter();
+                let request_span = current_handle_payload_span();
+                let _request_enter = request_span.enter();
+                map_python_exception(error)
+            })
+            .await
+            .map_err(|e| ResponseProcessingError::Offload(e.to_string()))?;
+            return Err(ResponseProcessingError::Dynamo(error));
+        }
+    };
     let response = tokio::task::spawn_blocking(move || {
         // Per-response Python->Rust deserialization: pure Dynamo overhead paid
         // once per streamed chunk.
-        let _nvtx = dynamo_nvtx_range!("pybridge.decode_response");
-        Python::attach(|py| depythonize_annotated::<Resp>(&item.into_bound(py)))
+        let _nvtx = dynamo_nvtx_keyed_range!("pybridge.decode_response", nvtx_key);
+        Python::attach(|py| decode(&item.into_bound(py)))
     })
     .await
     .map_err(|e| ResponseProcessingError::Offload(e.to_string()))?
@@ -552,63 +647,126 @@ where
 pub(crate) fn map_python_exception(error: PyErr) -> DynamoError {
     Python::attach(|py| {
         error.display(py);
-
-        // Checked before the backend mapping, whose `DynamoException` fallback
-        // would otherwise classify it as `Unknown`.
-        if let Some(error) = worker_unavailable_to_dynamo(py, &error) {
-            return error;
-        }
-        // A `RoutedEngineError` a chat engine let escape keeps its backend's
-        // class and status. No worker endpoint can hold one.
-        if let Some(error) = routed_engine_error_to_dynamo(py, &error) {
-            return error;
-        }
-
-        if let Some((backend_err, message)) = py_exception_to_backend_error(py, &error) {
-            let mut builder = DynamoError::builder()
-                .error_type(ErrorType::Backend(backend_err))
-                .message(message.clone());
-            if backend_err == BackendError::InvalidArgument {
-                builder = builder.public_message(message);
-            }
-            return builder.build();
-        }
-
-        if let Some(error) = http_like_error_to_dynamo(py, &error) {
-            return error;
-        }
-
-        if error.is_instance_of::<pyo3::exceptions::PyGeneratorExit>(py) {
-            return DynamoError::builder()
-                .error_type(ErrorType::Backend(BackendError::EngineShutdown))
-                .message("engine shutting down")
-                .build();
-        }
-
-        let backend_err = if error.is_instance_of::<pyo3::exceptions::PyValueError>(py)
-            || error.is_instance_of::<pyo3::exceptions::PyTypeError>(py)
-        {
-            BackendError::InvalidArgument
-        } else if error.is_instance_of::<pyo3::exceptions::PyTimeoutError>(py) {
-            BackendError::ConnectionTimeout
-        } else if error.is_instance_of::<pyo3::exceptions::PyConnectionRefusedError>(py) {
-            BackendError::CannotConnect
-        } else if error.is_instance_of::<pyo3::exceptions::PyConnectionResetError>(py)
-            || error.is_instance_of::<pyo3::exceptions::PyBrokenPipeError>(py)
-            || error.is_instance_of::<pyo3::exceptions::PyConnectionError>(py)
-        {
-            BackendError::Disconnected
-        } else if error.is_instance_of::<pyo3::exceptions::asyncio::CancelledError>(py) {
-            BackendError::Cancelled
-        } else {
-            BackendError::Unknown
-        };
-
-        DynamoError::builder()
-            .error_type(ErrorType::Backend(backend_err))
-            .message(error.to_string())
-            .build()
+        python_exception_to_dynamo(py, &error)
     })
+}
+
+/// Classifies a Python exception, logging one no mapping recognizes.
+pub(crate) fn python_exception_to_dynamo(py: Python<'_>, error: &PyErr) -> DynamoError {
+    // Checked before the backend mapping, whose `DynamoException` fallback
+    // would otherwise classify it as `Unknown`.
+    if let Some(error) = worker_unavailable_to_dynamo(py, error) {
+        return error;
+    }
+    // A `RoutedEngineError` a chat engine let escape keeps its backend's
+    // class and status. No worker endpoint can hold one.
+    if let Some(error) = routed_engine_error_to_dynamo(py, error) {
+        return error;
+    }
+
+    if let Some((backend_err, message)) = py_exception_to_backend_error(py, error) {
+        let mut builder = DynamoError::builder()
+            .error_type(ErrorType::Backend(backend_err))
+            .message(message.clone());
+        if backend_err == BackendError::InvalidArgument {
+            builder = builder.public_message(message);
+        }
+        return builder.build();
+    }
+
+    if let Some(error) = http_like_error_to_dynamo(py, error) {
+        return error;
+    }
+
+    if error.is_instance_of::<pyo3::exceptions::PyGeneratorExit>(py) {
+        return DynamoError::builder()
+            .error_type(ErrorType::Backend(BackendError::EngineShutdown))
+            .message("engine shutting down")
+            .build();
+    }
+
+    let backend_err = if error.is_instance_of::<pyo3::exceptions::PyValueError>(py)
+        || error.is_instance_of::<pyo3::exceptions::PyTypeError>(py)
+    {
+        BackendError::InvalidArgument
+    } else if error.is_instance_of::<pyo3::exceptions::PyTimeoutError>(py) {
+        BackendError::ConnectionTimeout
+    } else if error.is_instance_of::<pyo3::exceptions::PyConnectionRefusedError>(py) {
+        BackendError::CannotConnect
+    } else if error.is_instance_of::<pyo3::exceptions::PyConnectionResetError>(py)
+        || error.is_instance_of::<pyo3::exceptions::PyBrokenPipeError>(py)
+        || error.is_instance_of::<pyo3::exceptions::PyConnectionError>(py)
+    {
+        BackendError::Disconnected
+    } else if error.is_instance_of::<pyo3::exceptions::asyncio::CancelledError>(py) {
+        BackendError::Cancelled
+    } else {
+        BackendError::Unknown
+    };
+
+    let message = if backend_err == BackendError::Unknown {
+        // A traceback printed to stderr does not reach the structured logs.
+        unclassified_exception_message(py, error)
+    } else {
+        error.to_string()
+    };
+    DynamoError::builder()
+        .error_type(ErrorType::Backend(backend_err))
+        .message(message)
+        .build()
+}
+
+/// Logs an exception no mapping classified and returns the message for its
+/// `BackendError::Unknown`, so the cause reaches the structured logs and the
+/// message the frontend logs.
+fn unclassified_exception_message(py: Python<'_>, error: &PyErr) -> String {
+    let message = message_with_causes(py, error);
+    tracing::error!(error = %message, "Python engine raised an unclassified exception");
+    message
+}
+
+/// Most chain links [`message_with_causes`] follows; a chain can be cyclic.
+const MAX_CAUSE_DEPTH: usize = 8;
+/// Most characters kept from the exception's text and from the innermost cause's.
+const MAX_CAUSE_CHARS: usize = 512;
+
+/// The exception's text then its cause chain. Intermediate causes give only
+/// their type name, since wrapper text can embed the prompt and media.
+fn message_with_causes(py: Python<'_>, error: &PyErr) -> String {
+    let mut message: String = error.to_string().chars().take(MAX_CAUSE_CHARS).collect();
+    let mut cause = chained_cause(py, error);
+    for _ in 0..MAX_CAUSE_DEPTH {
+        let Some(current) = cause else {
+            break;
+        };
+        let next = chained_cause(py, &current);
+        message.push_str("; caused by ");
+        if next.is_some() {
+            match current.get_type(py).qualname() {
+                Ok(name) => message.push_str(&name.to_string_lossy()),
+                Err(_) => message.push_str("<unknown>"),
+            }
+        } else {
+            message.extend(current.to_string().chars().take(MAX_CAUSE_CHARS));
+        }
+        cause = next;
+    }
+    message
+}
+
+/// The exception Python's traceback prints next: `__cause__` from
+/// `raise ... from`, else `__context__` from raising inside `except`, unless
+/// `__suppress_context__` hides it.
+fn chained_cause(py: Python<'_>, error: &PyErr) -> Option<PyErr> {
+    if let Some(cause) = error.cause(py) {
+        return Some(cause);
+    }
+    let suppressed = error
+        .value(py)
+        .getattr("__suppress_context__")
+        .and_then(|value| value.is_truthy())
+        .unwrap_or(false);
+    if suppressed { None } else { error.context(py) }
 }
 
 /// Channel depth between the response-forwarding task and the consumer of
@@ -631,9 +789,10 @@ fn spawn_response_forwarder<Resp>(
     stream: PyItemStream,
     ctx: Arc<dyn AsyncEngineContext>,
     request_id: String,
+    decode: DecodeItem<Resp>,
 ) -> mpsc::Receiver<Annotated<Resp>>
 where
-    Resp: Data + for<'de> Deserialize<'de>,
+    Resp: Data,
 {
     let (tx, rx) = mpsc::channel::<Annotated<Resp>>(RESPONSE_CHANNEL_DEPTH);
 
@@ -647,6 +806,7 @@ where
 
         let mut stream = stream;
         let mut count = 0;
+        let nvtx_key = dynamo_runtime::nvtx::request_key(&request_id);
 
         while let Some(item) = stream.next().await {
             count += 1;
@@ -658,7 +818,7 @@ where
 
             let mut done = false;
 
-            let response = match process_item::<Resp>(item).await {
+            let response = match process_item::<Resp>(item, nvtx_key, decode).await {
                 Ok(response) => response,
                 Err(e) => {
                     done = true;
@@ -672,9 +832,13 @@ where
                                 e
                             ))
                         }
-                        ResponseProcessingError::Dynamo(dynamo_err) => {
-                            Annotated::from_err(dynamo_err)
-                        }
+                        ResponseProcessingError::Dynamo(dynamo_err) => Annotated {
+                            data: None,
+                            id: None,
+                            event: Some("error".to_string()),
+                            comment: None,
+                            error: Some(dynamo_err),
+                        },
                         ResponseProcessingError::Offload(e) => Annotated::from_error(format!(
                             "critical error: failed to offload the python async generator to a new thread: {}",
                             e
@@ -707,7 +871,8 @@ where
             request_id,
             "finished processing python async generator stream"
         );
-    });
+    }
+    .instrument(tracing::Span::current()));
 
     rx
 }
@@ -721,8 +886,27 @@ where
     Resp: Data + for<'de> Deserialize<'de>,
 {
     Box::pin(ReceiverStream::new(spawn_response_forwarder::<Resp>(
-        stream, ctx, request_id,
+        stream,
+        ctx,
+        request_id,
+        depythonize_annotated::<Resp>,
     )))
+}
+
+/// The response to a chat request a Python chat processor serves.
+fn chat_response_stream(
+    stream: PyItemStream,
+    ctx: Arc<dyn AsyncEngineContext>,
+    request_id: String,
+    stage: ChatResponseStage,
+) -> DataStream<Annotated<NvCreateChatCompletionStreamResponse>> {
+    let items = ReceiverStream::new(spawn_response_forwarder(
+        stream,
+        ctx.clone(),
+        request_id,
+        decode_chat_item,
+    ));
+    Box::pin(stage.stream(items, ctx))
 }
 
 /// [`unbuffered_python_response_stream`], with each item encoded into the
@@ -740,13 +924,15 @@ fn encoded_python_response_stream(
     payload_codec: RequestPlanePayloadCodec,
     classification: WaitClassification,
 ) -> DataStream<EncodedPythonResponse> {
+    let nvtx_key = dynamo_runtime::nvtx::request_key(&request_id);
     let items = unbuffered_python_response_stream(stream, ctx, request_id);
     Box::pin(futures::stream::unfold(
         (items, classification),
         move |(mut items, classification)| async move {
             let item = items.next().await?;
             let response =
-                encode_python_item(payload_codec, item, classification.classifies()).await;
+                encode_python_item(payload_codec, item, classification.classifies(), nvtx_key)
+                    .await;
             classification.accepted(response.admission_output());
             Some((response, (items, classification)))
         },
@@ -937,6 +1123,7 @@ impl AsyncEngine<ManyIn<PythonPayload>, ManyOut<PythonResponseItem>, Error>
                         .map(|c| vec![("context", c.into_any())])
                 }
             }),
+            dynamo_runtime::nvtx::request_key(&request_id),
         )
         .await?;
 

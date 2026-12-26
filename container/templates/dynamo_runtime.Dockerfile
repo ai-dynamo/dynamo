@@ -27,30 +27,8 @@ RUN userdel -r ubuntu > /dev/null 2>&1 || true \
 
 ENV CARGO_TARGET_DIR=/opt/dynamo/target
 
-# Always copy FFmpeg so libs are available for Rust checks in CI.
-# libvpx.so* is included because the in-tree ffmpeg is built with --enable-libvpx,
-# so libavcodec.so has a runtime dependency on libvpx.so.9.
-RUN --mount=type=bind,from=wheel_builder,source=/usr/local/,target=/tmp/usr/local/ \
-    mkdir -p /usr/local/lib/pkgconfig && \
-    cp -rnL /tmp/usr/local/include/libav* /tmp/usr/local/include/libsw* /usr/local/include/ && \
-    cp -nL /tmp/usr/local/lib/libav*.so /tmp/usr/local/lib/libsw*.so /usr/local/lib/ && \
-    cp -nL /tmp/usr/local/lib/lib*vpx*.so* /usr/local/lib/ 2>/dev/null || true && \
-    cp -nL /tmp/usr/local/lib/pkgconfig/libav*.pc /tmp/usr/local/lib/pkgconfig/libsw*.pc /usr/local/lib/pkgconfig/ && \
-    cp -r /tmp/usr/local/src/ffmpeg /usr/local/src/ && \
-    ldconfig
-
-# Runtime test images rebuild Rust crates, so carry the same version-matched
-# protoc binary and well-known schemas used by the wheel builder.
-COPY --from=wheel_builder /usr/local/bin/protoc /usr/local/bin/protoc
-COPY --from=wheel_builder /usr/local/include/google/protobuf/ /usr/local/include/google/protobuf/
-ENV PROTOC=/usr/local/bin/protoc
-RUN protoc --version && test -f /usr/local/include/google/protobuf/struct.proto
-
-COPY --chown=dynamo: --from=wheel_builder /opt/dynamo/dist/*.whl /opt/dynamo/wheelhouse/
-
 # Install Python for framework=none runtime (cuda-dl-base doesn't include Python)
 # This is needed to create venv and install dynamo packages
-ARG PYTHON_VERSION
 # Cache apt downloads; sharing=locked avoids apt/dpkg races with concurrent builds.
 # Clear partial downloads first to avoid stale rename failures from prior interrupted builds.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
@@ -77,6 +55,27 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 # libjemalloc2 is installed above so user may opt into jemalloc for memory allocation
 # tuning. We deliberately do NOT set ENV LD_PRELOAD here — that would force jemalloc
 # on every process in the image.
+
+# Always copy FFmpeg so libs are available for Rust checks in CI.
+# libvpx.so* is included because the in-tree ffmpeg is built with --enable-libvpx,
+# so libavcodec.so has a runtime dependency on libvpx.so.9.
+RUN --mount=type=bind,from=wheel_builder,source=/usr/local/,target=/tmp/usr/local/ \
+    mkdir -p /usr/local/lib/pkgconfig && \
+    cp -rnL /tmp/usr/local/include/libav* /tmp/usr/local/include/libsw* /usr/local/include/ && \
+    cp -nL /tmp/usr/local/lib/libav*.so /tmp/usr/local/lib/libsw*.so /usr/local/lib/ && \
+    cp -nL /tmp/usr/local/lib/lib*vpx*.so* /usr/local/lib/ 2>/dev/null || true && \
+    cp -nL /tmp/usr/local/lib/pkgconfig/libav*.pc /tmp/usr/local/lib/pkgconfig/libsw*.pc /usr/local/lib/pkgconfig/ && \
+    cp -r /tmp/usr/local/src/ffmpeg /usr/local/src/ && \
+    ldconfig
+
+# Runtime test images rebuild Rust crates, so carry the same version-matched
+# protoc binary and well-known schemas used by the wheel builder.
+COPY --from=wheel_builder /usr/local/bin/protoc /usr/local/bin/protoc
+COPY --from=wheel_builder /usr/local/include/google/protobuf/ /usr/local/include/google/protobuf/
+ENV PROTOC=/usr/local/bin/protoc
+RUN protoc --version && test -f /usr/local/include/google/protobuf/struct.proto
+
+COPY --chown=dynamo: --from=wheel_builder /opt/dynamo/dist/*.whl /opt/dynamo/wheelhouse/
 
 # Switch to dynamo user and create virtual environment
 USER dynamo

@@ -188,6 +188,46 @@ targets:
     kustomization: recipes/glm-5.3-flash/sglang/disagg-gb200-agentic/kustomize/overlays/gb200/kustomization.yaml
   expected_performance:
     available: false
+- id: sglang-disagg-gb200-certified
+  recommended: false
+  hardware:
+    gpu: GB200
+    count: 12
+  runtime:
+    framework: sglang
+    image: nvcr.io/nvidia/ai-dynamo/sglang-runtime-enterprise:1.8.0
+  model:
+    hf_id: RadixArk/GLM-5.3-Flash-NVFP4
+    revision: f46cf340d35a22d0d83d0c1dac8957cf2b1bcd35
+    precision: NVFP4
+  topology: disaggregated
+  techniques:
+  - disaggregated-prefill-decode
+  - kv-aware-routing
+  - nvfp4
+  - fp8-kv-cache
+  - eagle-speculative-decode
+  - replayssm
+  - hicache
+  - mooncake
+  - mnnvl
+  workload:
+    type: agentic
+    traffic: Mooncake agentic trace, 64K median ISL / 400 median OSL, 90% KV-cache reuse, concurrency 128
+  deploy:
+    asset: recipes/certified/glm-5.3-flash/sglang/disagg-gb200-agentic/deploy.yaml
+  benchmark:
+    tool: aiperf
+    asset: recipes/glm-5.3-flash/perf/perf.yaml
+  expected_performance:
+    available: true
+    summary: 814.1 output tok/s/GPU, 87.12 user output tok/s P50, TTFT P50 459.0 ms at concurrency 128 over 2 prefill + 1 decode TP4 workers, real EAGLE verification
+  badge: nvidia-certified
+  certification:
+    source: nim-factory
+    ref: 01MA429XVGPRGQ8MTPJ1B47YTN
+    image: nvcr.io/nvidia/ai-dynamo/sglang-runtime-enterprise:1.8.0
+    date: "2026-12-18"
 related_benchmarks: []
 maintainer: null
 gaps:

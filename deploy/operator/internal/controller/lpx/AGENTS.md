@@ -45,8 +45,9 @@ SPDX-License-Identifier: Apache-2.0
 - Admission prevents removing LPX components or changing them to non-LPX.
   Deleting the DGD removes its LPXGD through owner garbage collection.
   A missing/deleting DGD or incomplete input handoff stops publication; it does
-  not authorize cleanup. A DGD UID mismatch is an error. Disabled integration
-  also leaves existing workloads intact.
+  not authorize cleanup. A DGD UID mismatch is an error.
+- Disabled integration leaves existing workloads intact and also stops the
+  Cyborg fabric-pod placement: no pass removes a placement gate.
 - Index LPRs by controlling PCS UID, validating the owner's API version and kind
   in the index. Do not add a PCS-name index or namespace-wide request scan.
 - PCS identity derives from the LPXGD UID and stays stable across input edits.
@@ -67,6 +68,18 @@ SPDX-License-Identifier: Apache-2.0
   Do not add ResourceClaim, ResourceClaimTemplate, or DeviceClass watches for it:
   the resolved count does not affect the rendered workload. Lookup failures use
   ordinary error retries, and DGD edits use the existing watch.
+- Cyborg fabric-pod placement is the only reader of Nodes and the only cause
+  of a Pod watch. The watch selects only the Pods of placed Cyborg PodCliques,
+  and the placement reads Node metadata from the cache. Do not widen the Pod
+  watch or add a complete Node cache. Agent cleanup reads one Pod by name.
+- Do not add a Node watch or a Node event handler. A change of a Node label
+  starts no pass. A placement reads the Node labels in its next pass, until
+  each request of the workload replica is Bound or Degraded; a settled
+  placement does not change. Before that, a label change can remove a fabric
+  pod from the selection, and the pass then deletes its bound Pod as surplus.
+  It is accepted that a label change during a placement can leave a Pod with a
+  node selector that matches no Node, or a new fabric pod without a Pod until
+  the next event of the workload.
 - Observations are not an atomic snapshot. Publishing previously observed
   intent during a concurrent edit is accepted; watches drive convergence.
   UID/resource-version preconditions and write conflicts protect mutations.
@@ -87,6 +100,8 @@ SPDX-License-Identifier: Apache-2.0
   throughout RollingRecreate without blocking its scaling. Initial Coherent
   configuration acknowledgement does not require scheduler requests or Ready pods.
   Continue observing readiness and component status while scaling is deferred.
+  The Cyborg fabric-pod placement is the exception to the PCS order: it writes
+  the capacity of its PodCliques from observed objects before the PCS write.
 - After writing a PCS, wait for its watched observation before publishing LPRs.
   An LPR `AlreadyExists` response means wait for observation, not adopt an
   unverified object. Never adopt a foreign resource with the expected name.
@@ -126,6 +141,9 @@ SPDX-License-Identifier: Apache-2.0
   reapply the desired count. Explicit DGD replicas are reapplied by this controller.
 - Index PCSGs by controlling PCS, validating the owner's API version and kind
   in the index. Do not add a namespace-wide request scan.
+- Cyborg fabric-pod placement owns the capacity of each Cyborg PodClique that
+  has the placement label. The other Cyborg capacity rules, including external
+  scaling, apply only to PodCliques without that label.
 - Initial PCS creation needs no PCSG. Once the PCS exists, `Reconcile` waits
   until every configured group has an owned, non-deleting PCSG before proceeding.
   The PCSG watch resumes reconciliation. Downstream capacity, request, deadline,
@@ -158,6 +176,8 @@ SPDX-License-Identifier: Apache-2.0
   checks and UID/resource-version delete preconditions. Retry missing observations
   without blocking cleanup of the remaining journaled Pods. Preserve Grove capacity
   and LPUPipelineRequest status, finalizers, and annotations.
+- The only other direct Pod deletion is the removal of surplus Cyborg Pods by
+  fabric-pod placement.
 - Attempt release cleanup after DGD identity and input-handoff checks and owned
   Grove-resource observations, including every configured PCSG. It bypasses model
   downloads and desired workload resolution, not these earlier gates. Use observed
@@ -171,6 +191,72 @@ SPDX-License-Identifier: Apache-2.0
 - A terminating LPR is pending cleanup, not a reason to delete its PCS or Pods.
   Wait for scheduler finalization through watches, including when external
   capacity is unchanged.
+
+# Cyborg Fabric-Pod Placement
+
+- Derive the placement only from observed objects: the PodClique with the
+  placement label, its template count in the observed PodCliqueSet, the
+  observed LPRs and the Node labels. Do not read the DGD. Run after the DGD
+  identity and input-handoff checks, and do not wait for a download or the
+  desired workload. While the DGD is missing or its input revision is not
+  delivered, no Pod is pinned: a replacement Pod stays behind its placement
+  gate, and its fabric pod has no new bound Pod, until the handoff succeeds.
+  The Pods of an observed PodClique have
+  the placement gate of its template, and only the placement removes it.
+- Set the placement label and the placement gate only on a Cyborg template
+  whose Pods this controller pins. A gated Pod that no pass pins never runs.
+  Place a PodClique only when it has the exact label value and the Cyborg role.
+- Grove must copy the scheduling gates of a Pod template to its Pods
+  (ai-dynamo/grove#1019). Do not add a substitute for a Grove that does not:
+  report each unplaced Pod without the placement gate as an error, and do not
+  pin it, label it or delete it. A pass with an error does not change the
+  capacity.
+- Remove the placement gate only in the write that sets the node selector, and
+  only after Grove removed its own gate. Grove removes its gate with a list of
+  the gates that stay, and Kubernetes refuses that write when a listed gate is
+  gone.
+- Do not change the Cyborg template when a placement changes. Grove rolls every
+  Pod on a template change, and the LPX scheduler fences the template hash.
+- Never change the rank or the replica index of a Pod, and never replace a Pod
+  to change its Grove index. Cyborg reads its numbers only when its containers
+  start, and the Pods that stay after a prune have Grove indexes above their
+  count.
+- A Pod keeps its position only while its rank is below the count and its
+  replica index is congruent to its rank modulo the count. After a change of
+  the count, each other Pod is surplus, and a new Pod takes the free numbers.
+- The partition layout annotation is in the hashed PodClique template. The
+  operator upgrade that added it rolls each placed workload one time, which was
+  accepted because no placed workload existed. A later change of its value
+  format rolls the placed workloads again, so it needs a documented migration.
+- A refused plan sets the stored `Ready` to false, so a failed periodic
+  download refresh is then not ignored, also for a workload that runs. After a
+  build change that corrects the plan, the refusal of the earlier build stays
+  in the report until the observed PodCliqueSet has the new build.
+- The Pod list of the cache can be older than the request cache. After a full
+  release and a new plan, two Pods of one rank can thus have one stage number
+  until a pass observes the Pod with the earlier shape and removes it.
+- Delete surplus Pods before a lower capacity, and write that capacity only in
+  a pass that removes no Pod and finds the capacity of live Pods. If Grove
+  observes the lower capacity first, it selects the Pods to remove by itself.
+  Do not delete a Pod without a placement: Grove's scale-in removes it.
+- Do not hold the position or the numbers of a Pod that has a deletion mark. A
+  new Pod can take them while the old Pod stops.
+- Write the capacity with the observed resource version of the PodClique. Grove
+  can replace a PodClique with one of the same name that has no placement label.
+  Return a conflict as an error: the PodClique watch drops some updates, so a
+  new version does not always start a pass. Delete a surplus Pod with its
+  observed UID and resource version.
+- Delete surplus Pods before the pins. A surplus Pod runs with its rank and its
+  replica index until it is gone. When a removal fails or has a conflict, pin
+  no Pod of the PodClique in that pass. When a pin has a conflict, pin no more
+  Pods in that pass: that Pod can have a position from an earlier pass. Such a
+  pass does not change the capacity.
+- A pin that fails for one Pod does not stop the pins of the other Pods, and a
+  removal that fails does not stop the other removals. Return the collected
+  errors after the pass.
+- The placement needs a scheduler that places each pinned Pod by itself, such
+  as the default scheduler. KAI schedules the PodClique as one gang and stops
+  at a member that cannot run.
 
 # Scheduling Cycles
 

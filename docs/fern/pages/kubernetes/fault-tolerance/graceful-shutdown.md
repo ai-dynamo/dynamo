@@ -22,12 +22,13 @@ Dynamo operator-created pods default to **60 seconds**. Set a longer value when 
 time or high utilization can keep admitted requests active beyond that window:
 
 ```yaml
-apiVersion: nvidia.com/v1alpha1
+apiVersion: nvidia.com/v1beta1
 kind: DynamoGraphDeployment
 spec:
-  services:
-    worker:
-      extraPodSpec:
+  components:
+  - name: worker
+    podTemplate:
+      spec:
         terminationGracePeriodSeconds: 180  # allow time for request draining
 ```
 
@@ -46,7 +47,7 @@ Three environment variables control Dynamo's internal draining. Set the HTTP tim
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS` | `5` | How long the Frontend waits for admitted HTTP and WebSocket inference requests to finish before it cancels runtime state. |
+| `DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS` | `5` | How long the Frontend waits for admitted HTTP, WebSocket, and KServe gRPC inference requests to finish before it cancels runtime state. |
 | `DYN_GRACEFUL_SHUTDOWN_GRACE_PERIOD_SECS` | `5` | How long workers keep serving after endpoints unregister from discovery, before endpoints are invalidated. |
 | `DYN_RUNTIME_GRACEFUL_SHUTDOWN_TIMEOUT_SECS` | `900` | Upper bound on waiting for in-flight requests to finish. If draining exceeds this, Dynamo logs the remaining endpoint count and tears down anyway. |
 
@@ -109,3 +110,4 @@ If you author your own worker with the Dynamo SDK, the `graceful_shutdown` param
 - [Request Migration](request-migration.md) - How interrupted requests migrate to healthy workers
 - [Request Cancellation Architecture](../../developer-guide/knowledge-base/concepts/fault-tolerance/request-cancellation-architecture.md) - Canceling in-flight requests
 - [Health Check Reference](../../reference/observability/health-checks.mdx) - Liveness and readiness endpoints
+- [Test Fault Handling](../../developer-guide/knowledge-base/concepts/fault-tolerance/test-fault-handling.mdx#stop-a-worker-gracefully) - Stop a worker with SIGTERM and confirm it drains

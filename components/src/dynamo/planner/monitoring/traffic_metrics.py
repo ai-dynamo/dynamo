@@ -25,6 +25,7 @@ from requests import ConnectionError as RequestsConnectionError
 from requests import Timeout as RequestsTimeout
 
 from dynamo import prometheus_names
+from dynamo.planner.core.types import RequestFlowObservation
 from dynamo.runtime.logging import configure_dynamo_logging
 
 
@@ -62,6 +63,34 @@ class Metrics:
     d_load: Optional[float] = None
     kv_hit_rate: Optional[float] = None
     accept_length: Optional[float] = None
+    # Requests that completed over the last full traffic pull and the length
+    # of the window that pull covered, in seconds; None when unknown.
+    completed_req: Optional[float] = None
+    traffic_window_s: Optional[float] = None
+
+    def request_flow(self, end_s: float) -> Optional[RequestFlowObservation]:
+        """Requests that arrived and completed over the last traffic window,
+        which ended at ``end_s``; None when a count or the window is unknown.
+        The latency and length averages are not needed: a window in which
+        requests arrived and none completed has a flow."""
+        arrivals, completions = self.num_req, self.completed_req
+        window_s = self.traffic_window_s
+        if arrivals is None or completions is None or window_s is None:
+            return None
+        if not (math.isfinite(arrivals) and math.isfinite(completions)):
+            return None
+        duration = self.request_duration
+        return RequestFlowObservation(
+            duration_s=window_s,
+            arrivals=arrivals,
+            completions=completions,
+            mean_request_duration_s=(
+                duration
+                if duration is not None and math.isfinite(duration) and duration > 0
+                else None
+            ),
+            end_s=end_s,
+        )
 
     def normalize_idle_nans(self) -> list[str]:
         """Replace undefined averages only for a confirmed idle window."""
@@ -278,7 +307,7 @@ class PrometheusAPIClient:
         if self.metrics_source == "router":
             # TODO: Replace work_handler.REQUEST_DURATION_SECONDS with
             #       prometheus_names.router.REQUEST_DURATION_SECONDS once
-            #       RouterRequestMetrics in lib/llm/src/kv_router/metrics.rs
+            #       RouterRequestMetrics in lib/router/host/src/metrics.rs
             #       registers dynamo_component_router_request_duration_seconds.
             #       Until then this queries a non-existent metric and returns 0,
             #       which causes throughput planning to see
@@ -431,6 +460,54 @@ class PrometheusAPIClient:
             # An unreadable metric must degrade to unknown demand, not to no planner.
             logger.exception("Error getting avg request count; demand is UNKNOWN")
             return None
+
+    def get_completed_request_count(
+        self, interval: str, model_name: str
+    ) -> Optional[float]:
+        """Requests that completed over ``interval``, in any terminal status.
+
+        None when the count is unknown: no matching series, the query
+        failed, or its answer is malformed. Never raises.
+        """
+        try:
+            if self.metrics_source == "router":
+                ns = self.dynamo_namespace.replace("-", "_")
+                ns_filter = f'{prometheus_names.labels.NAMESPACE}="{ns}"'
+                router_requests_total = (
+                    f"{prometheus_names.name_prefix.COMPONENT}_"
+                    f"{prometheus_names.router.REQUESTS_TOTAL}"
+                )
+                result = self.prom.custom_query(
+                    query=(
+                        f"sum(increase({router_requests_total}{{{ns_filter}}}"
+                        f"[{interval}]))"
+                    )
+                )
+                completed = float(result[0]["value"][1]) if result else None
+            else:
+                requests_total_metric = self._frontend_metric_name(
+                    prometheus_names.frontend_service.REQUESTS_TOTAL
+                )
+                result = self.prom.custom_query(
+                    query=f"increase({requests_total_metric}[{interval}])"
+                )
+                completed = self._sum_frontend_metric(result, model_name)
+        except (PrometheusApiClientException, OSError) as e:
+            # OSError covers every Requests error and an unreadable bearer
+            # token file.
+            logger.warning("Error getting completed request count: %s", e)
+            return None
+        except (KeyError, IndexError, TypeError, ValueError) as e:
+            logger.warning("Malformed completed request count response: %s", e)
+            return None
+        except Exception:
+            # Never propagate: an exception of the traffic pull stops the
+            # planner's tick loop, and this count is optional.
+            logger.exception("Unexpected error getting completed request count")
+            return None
+        if completed is None or not math.isfinite(completed) or completed < 0:
+            return None
+        return completed
 
     def get_avg_input_sequence_tokens(self, interval: str, model_name: str):
         if self.metrics_source == "router":

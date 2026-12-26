@@ -3494,7 +3494,7 @@ func TestDGDGroveTopologyConditionReconciler_Reconcile(t *testing.T) {
 		wantEventCount int
 	}{
 		{
-			name: "removed topology constraints preserve the previous condition",
+			name: "missing PCS preserves the previous condition",
 			dgd: betaDGD(t, &v1alpha1.DynamoGraphDeployment{
 				Name: "test", Namespace: "default",
 				Spec: v1alpha1.DynamoGraphDeploymentSpec{
@@ -3542,6 +3542,9 @@ func TestDGDGroveTopologyConditionReconciler_Reconcile(t *testing.T) {
 			}),
 			pcs: &grovev1alpha1.PodCliqueSet{
 				Name: "test", Namespace: "default",
+				Spec: grovev1alpha1.PodCliqueSetSpec{Template: grovev1alpha1.PodCliqueSetTemplateSpec{
+					TopologyConstraint: &grovev1alpha1.TopologyConstraint{TopologyName: "test-topology", PackDomain: "rack"},
+				}},
 				Status: grovev1alpha1.PodCliqueSetStatus{
 					Conditions: []metav1.Condition{
 						{
@@ -3569,6 +3572,11 @@ func TestDGDGroveTopologyConditionReconciler_Reconcile(t *testing.T) {
 			},
 			pcs: &grovev1alpha1.PodCliqueSet{
 				Name: "test", Namespace: "default",
+				Spec: grovev1alpha1.PodCliqueSetSpec{Template: grovev1alpha1.PodCliqueSetTemplateSpec{
+					Cliques: []*grovev1alpha1.PodCliqueTemplateSpec{{
+						TopologyConstraint: &grovev1alpha1.TopologyConstraint{TopologyName: "test-topology", PackDomain: "rack"},
+					}},
+				}},
 				Status: grovev1alpha1.PodCliqueSetStatus{
 					Conditions: []metav1.Condition{{
 						Type:    groveconstants.ConditionTopologyLevelsUnavailable,
@@ -3594,6 +3602,11 @@ func TestDGDGroveTopologyConditionReconciler_Reconcile(t *testing.T) {
 			}),
 			pcs: &grovev1alpha1.PodCliqueSet{
 				Name: "test", Namespace: "default",
+				Spec: grovev1alpha1.PodCliqueSetSpec{Template: grovev1alpha1.PodCliqueSetTemplateSpec{
+					PodCliqueScalingGroupConfigs: []grovev1alpha1.PodCliqueScalingGroupConfig{{
+						TopologyConstraint: &grovev1alpha1.TopologyConstraint{TopologyName: "test-topology", PackDomain: "rack"},
+					}},
+				}},
 				Status: grovev1alpha1.PodCliqueSetStatus{
 					Conditions: []metav1.Condition{
 						{
@@ -3621,6 +3634,9 @@ func TestDGDGroveTopologyConditionReconciler_Reconcile(t *testing.T) {
 			}),
 			pcs: &grovev1alpha1.PodCliqueSet{
 				Name: "test", Namespace: "default",
+				Spec: grovev1alpha1.PodCliqueSetSpec{Template: grovev1alpha1.PodCliqueSetTemplateSpec{
+					TopologyConstraint: &grovev1alpha1.TopologyConstraint{TopologyName: "test-topology", PackDomain: "rack"},
+				}},
 				Status: grovev1alpha1.PodCliqueSetStatus{
 					Conditions: []metav1.Condition{
 						{
@@ -3685,6 +3701,10 @@ func TestDGDGroveTopologyConditionReconciler_Reconcile(t *testing.T) {
 
 			objs := []client.Object{}
 			if tt.pcs != nil {
+				tt.dgd.UID = "dgd-uid"
+				tt.pcs.OwnerReferences = []metav1.OwnerReference{
+					*metav1.NewControllerRef(tt.dgd, v1beta1.GroupVersion.WithKind("DynamoGraphDeployment")),
+				}
 				objs = append(objs, tt.pcs)
 			}
 

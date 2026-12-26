@@ -82,7 +82,7 @@ func GeneratePodSpecForComponent(
 	if err != nil {
 		return nil, err
 	}
-	if err := FinalizePodEnvironment(pod, layers, backendFramework, combinedRuntimeEngineContainerNames(component, GetComponentDynamoSidecar(component) != nil), containerGPUs); err != nil {
+	if err := FinalizePodEnvironment(pod, layers, backendFramework, dynamoDeployment.Annotations, combinedRuntimeEngineContainerNames(component, GetComponentDynamoSidecar(component) != nil), containerGPUs); err != nil {
 		return nil, err
 	}
 	return pod, nil

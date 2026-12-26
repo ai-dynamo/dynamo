@@ -24,6 +24,35 @@ Set `ENDPOINT` and `CONCURRENCY` in [`perf.yaml`](perf.yaml):
 Run one target per namespace. The benchmark Job is scheduled on the same node
 as the frontend.
 
+### GB300 Sidecar Recipes
+
+The [vLLM](../vllm/disagg-gb300-agentic-sidecar/) and
+[SGLang](../sglang/disagg-gb300-agentic-sidecar/) GB300 sidecar recipes
+reproduce the InferenceX AgentX point at concurrency 6600. To compare
+throughput with InferenceX, which fixes DSpark's acceptance length at 3.51
+(5 draft tokens, thinking on), edit `kustomize/base/deploy.yaml` on both
+workers:
+
+- vLLM: use the commented `--speculative-config` line, with
+  `"rejection_sample_method":"synthetic","synthetic_acceptance_length":3.51`,
+  in place of the active one.
+- SGLang: uncomment the `SGLANG_SIMULATE_ACC_LEN`,
+  `SGLANG_SIMULATE_ACC_METHOD` and `SGLANG_SIMULATE_ACC_TOKEN_MODE` lines in
+  the `main` container's environment.
+
+Then deploy the rendered overlay, not the checked-in `deploy-*.yaml`, which
+does not change with the base. For example, for the vLLM generic overlay:
+
+```bash
+kustomize build recipes/deepseek-v4.1-flash/vllm/disagg-gb300-agentic-sidecar/kustomize/overlays/generic | kubectl apply -n "${NAMESPACE}" -f -
+```
+
+For SGLang, build `recipes/deepseek-v4.1-flash/sglang/disagg-gb300-agentic-sidecar/kustomize/overlays/generic`,
+or `overlays/aws-roce` on AWS.
+
+Drafts are then accepted synthetically, so responses are not real text. Keep
+the serving configuration for real traffic.
+
 ## Performance Targets
 
 The benchmark targets are:

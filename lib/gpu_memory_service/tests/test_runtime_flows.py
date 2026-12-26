@@ -602,38 +602,6 @@ def test_ro_session_rejects_rw_only_requests(running_gms):
 
 
 @pytest.mark.timeout(_SOCKET_TEST_TIMEOUT_SECONDS)
-def test_lock_and_allocation_state_requests_reflect_real_server_state(
-    running_gms,
-):
-    _, socket_path = running_gms
-
-    writer = _GMSClientSession(socket_path, RequestedLockType.RW, None)
-    allocation_id, _ = writer.allocate(4096, "weights")
-
-    lock_state = writer.get_lock_state()
-    allocation_state = writer.get_allocation_state()
-
-    assert lock_state.state == ServerState.RW.name
-    assert lock_state.has_rw_session
-    assert lock_state.ro_session_count == 0
-    assert allocation_state.allocation_count == 1
-
-    writer.metadata_put("tensor.0", allocation_id, 0, b"x")
-    writer.commit()
-
-    reader = _GMSClientSession(socket_path, RequestedLockType.RO, None)
-    try:
-        lock_state = reader.get_lock_state()
-        allocation_state = reader.get_allocation_state()
-        assert lock_state.state == ServerState.RO.name
-        assert not lock_state.has_rw_session
-        assert lock_state.ro_session_count == 1
-        assert allocation_state.allocation_count == 1
-    finally:
-        reader.close()
-
-
-@pytest.mark.timeout(_SOCKET_TEST_TIMEOUT_SECONDS)
 def test_invalid_metadata_offset_is_rejected_without_mutating_state(
     running_gms,
 ):

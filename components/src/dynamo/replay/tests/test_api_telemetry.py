@@ -144,3 +144,80 @@ def test_telemetry_options_reject_no_sink() -> None:
             1,
             telemetry_options=api.TelemetryOptions(capture_in_memory=False),
         )
+
+
+class _PlannerAdapter:
+    def __init__(self, request):
+        self._request = request
+
+    def telemetry_request(self):
+        return self._request
+
+
+def test_planner_without_series_options_leaves_the_replay_arguments_alone() -> None:
+    kwargs = {"num_workers": 2}
+    assert api._with_planner_telemetry(kwargs, _PlannerAdapter(None)) is kwargs
+
+
+def test_scaling_policy_without_the_hook_leaves_the_replay_arguments_alone() -> None:
+    kwargs = {"capture_per_request": True}
+    assert api._with_planner_telemetry(kwargs, None) is kwargs
+    assert api._with_planner_telemetry(kwargs, object()) is kwargs
+
+
+def test_planner_series_options_turn_on_callback_only_telemetry() -> None:
+    def planner_callback(_sample):
+        return None
+
+    kwargs = {"num_workers": 2}
+    merged = api._with_planner_telemetry(
+        kwargs, _PlannerAdapter((planner_callback, 100.0))
+    )
+
+    assert merged == {
+        "num_workers": 2,
+        "capture_telemetry": False,
+        "telemetry_sample_interval_ms": 100.0,
+        "telemetry_callback": planner_callback,
+        "telemetry_jsonl_path": None,
+    }
+    assert kwargs == {"num_workers": 2}
+
+
+def test_planner_callback_is_chained_after_the_callers_telemetry() -> None:
+    order = []
+    caller_kwargs = api._telemetry_kwargs(
+        api.TelemetryOptions(
+            sample_interval_ms=2_500.0,
+            callback=lambda sample: order.append(("caller", sample)),
+            jsonl_path="samples.jsonl",
+        )
+    )
+    adapter = _PlannerAdapter((lambda sample: order.append(("planner", sample)), 100.0))
+
+    merged = api._with_planner_telemetry(caller_kwargs, adapter)
+    merged["telemetry_callback"]({"sample_ordinal": 0})
+
+    # The caller keeps its sinks and its sampling interval.
+    assert merged["telemetry_sample_interval_ms"] == 2_500.0
+    assert merged["telemetry_jsonl_path"] == "samples.jsonl"
+    assert order == [
+        ("caller", {"sample_ordinal": 0}),
+        ("planner", {"sample_ordinal": 0}),
+    ]
+
+
+def test_planner_callback_is_used_when_the_caller_has_only_sinks() -> None:
+    def planner_callback(_sample):
+        return None
+
+    caller_kwargs = api._telemetry_kwargs(
+        api.TelemetryOptions(sample_interval_ms=2_500.0, capture_in_memory=True)
+    )
+    merged = api._with_planner_telemetry(
+        caller_kwargs, _PlannerAdapter((planner_callback, 100.0))
+    )
+
+    assert merged["telemetry_callback"] is planner_callback
+    assert merged["capture_telemetry"] is True
+    assert merged["telemetry_sample_interval_ms"] == 2_500.0

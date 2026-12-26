@@ -30,6 +30,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Optional, Union
 
+from autoscaling_arena.runners.budgeted_replay import BudgetedReplayPlannerAdapter
+
 from dynamo._core import run_mocker_trace_replay as _run_mocker_trace_replay
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.core.engine_protocol import EngineProtocol
@@ -55,6 +57,16 @@ _engine_caps = _replay_planner._engine_caps
 _performance_config = _replay_planner.performance_config
 _generate_ais_decode_fpms = _replay_planner._generate_ais_decode_fpms
 _generate_ais_prefill_fpms = _replay_planner._generate_ais_prefill_fpms
+
+
+def _native_replay_accepts(parameter: str) -> bool:
+    """Whether the compiled replay entry point exposes ``parameter``.
+
+    Compiled bindings publish ``__text_signature__``. When it is unavailable
+    (a Python stand-in, for instance) assume the current contract.
+    """
+    signature = getattr(_run_mocker_trace_replay, "__text_signature__", None)
+    return signature is None or parameter in signature
 
 
 @dataclass(frozen=True)
@@ -1021,11 +1033,45 @@ def _validate_telemetry_destination(
             )
 
 
+def _reject_unknown_planner_fields(substrate_config: Mapping[str, Any]) -> None:
+    """Fail on keys that are not fields of this Dynamo's ``PlannerConfig``.
+
+    ``PlannerConfig`` drops an unknown key silently. An alias of a field is
+    rejected as well: the match runner sets some fields by name, and the name
+    wins over the alias.
+    """
+
+    fields = PlannerConfig.model_fields
+    unknown = sorted(set(substrate_config) - set(fields))
+    if not unknown:
+        return
+    aliases = {
+        choice: name
+        for name, field in fields.items()
+        for choice in getattr(field.validation_alias, "choices", ())
+        if isinstance(choice, str) and choice != name
+    }
+    hints = [f"use {aliases[key]} for {key}" for key in unknown if key in aliases]
+    raise ValueError(
+        "substrate_config has keys that this Dynamo's PlannerConfig does not "
+        f"define: {unknown} (Match Config: backend.planner_config)"
+        + "".join(f"; {hint}" for hint in hints)
+    )
+
+
 def _as_config(substrate_config: Union[PlannerConfig, str, dict]) -> PlannerConfig:
+    """Build the ``PlannerConfig`` of a replay.
+
+    Unknown keys are rejected for mapping input only, which is what the match
+    runner passes. ``PlannerConfig`` validates first, so its own messages (for
+    example for a retired key) are not replaced.
+    """
     if isinstance(substrate_config, PlannerConfig):
         return copy.deepcopy(substrate_config)
     if isinstance(substrate_config, dict):
-        return PlannerConfig.from_config_arg(json.dumps(substrate_config))
+        config = PlannerConfig.from_config_arg(json.dumps(substrate_config))
+        _reject_unknown_planner_fields(substrate_config)
+        return config
     return PlannerConfig.from_config_arg(substrate_config)
 
 
@@ -1092,6 +1138,45 @@ def _normalize_engine_args_role(
             )
         perf_config["worker_type"] = expected
     return json.dumps(values)
+
+
+def _replay_telemetry_consumer(
+    engine: Any, *, telemetry_sample_interval_s: Optional[float]
+) -> Optional[Callable[[dict[str, Any]], None]]:
+    """Return the engine's telemetry hook when it consumes replay telemetry.
+
+    An adapter opts in with ``consumes_replay_telemetry = True`` and an
+    ``on_telemetry(sample)`` method; ``telemetry_interval_s`` (optional)
+    pins the cadence its observation contract was derived at. Running such
+    an adapter without telemetry, at another cadence, or on a Dynamo build
+    without ``telemetry_callback`` is a configuration error, not a silent
+    degradation.
+    """
+    if not getattr(engine, "consumes_replay_telemetry", False):
+        return None
+    name = type(engine).__name__
+    hook = getattr(engine, "on_telemetry", None)
+    if not callable(hook):
+        raise TypeError(f"{name} consumes replay telemetry but has no on_telemetry()")
+    if telemetry_sample_interval_s is None:
+        raise ValueError(
+            f"{name} consumes replay telemetry; set telemetry_sample_interval_s "
+            "(Match Config: backend.replay.telemetry_sample_interval_s)"
+        )
+    required = getattr(engine, "telemetry_interval_s", None)
+    if required is not None and not math.isclose(
+        float(required), float(telemetry_sample_interval_s)
+    ):
+        raise ValueError(
+            f"{name} observes telemetry at {float(required):g} s; the replay "
+            f"samples every {telemetry_sample_interval_s:g} s"
+        )
+    if not _native_replay_accepts("telemetry_callback"):
+        raise RuntimeError(
+            "this Dynamo build's run_mocker_trace_replay() has no "
+            f"telemetry_callback; {name} cannot observe replay telemetry"
+        )
+    return hook
 
 
 def _supports_planner_bootstrap(engine: EngineProtocol) -> bool:
@@ -1345,6 +1430,9 @@ def run_arena_replay(
     sla_itl_ms: Optional[float] = None,
     sla_e2e_ms: Optional[float] = None,
     capture_per_request: bool = True,
+    capture_planner_details: bool = True,
+    hold_gpu_budget: bool = False,
+    feasible_targets: Optional[tuple[tuple[int, int], ...]] = None,
     telemetry_sample_interval_s: Optional[float] = 5.0,
     telemetry_jsonl_path: Optional[str] = None,
     ais_bootstrap: bool = True,
@@ -1363,7 +1451,9 @@ def run_arena_replay(
         trace_format: ``"mooncake"`` for a single Mooncake JSONL trace or
             ``"dynamo"`` for one or more native Dynamo request-trace shards.
         autoscaler: factory ``(PlannerConfig, WorkerCapabilities) -> EngineProtocol``
-            building the autoscaler-under-test (e.g. ``StaticAutoscaler``).
+            building the autoscaler-under-test (e.g. ``StaticAutoscaler``). Its
+            capabilities carry the ``max_kv_tokens`` of one attention-DP rank,
+            as Dynamo reports it.
         substrate_config: deployment substrate descriptor (mode, per-engine GPU
             counts, SLA targets) — NOT autoscaler-algorithm config. A
             ``PlannerConfig``, JSON string, or dict.
@@ -1385,6 +1475,13 @@ def run_arena_replay(
             become the Planner's scaling targets for this run.
         capture_per_request: retain terminal request records in the canonical
             replay report so the scorecard can evaluate multiple SLO profiles.
+        capture_planner_details: retain per-tick planner diagnostics and charts.
+            Lifecycle and scaling events are always retained for exact scoring.
+        hold_gpu_budget: count starting and draining workers against the GPU
+            budget, and admit a scale-up only against GPUs that are free.
+            Without it the budget bounds the target fleet only.
+        feasible_targets: with ``hold_gpu_budget``, the ``(prefill, decode)``
+            fleets the run allows; every admitted fleet is one of them.
         telemetry_sample_interval_s: simulated-time cadence for persisted
             replay telemetry. ``None`` disables telemetry capture.
         telemetry_jsonl_path: optional durable JSONL destination for the replay
@@ -1517,14 +1614,24 @@ def run_arena_replay(
         )
 
     engine = autoscaler(config, capabilities)
-    warmup_observations = _planner_warmup_observations(config, engine)
-    adapter = ReplayPlannerAdapter(
-        planner_config=config,
-        engine=engine,
-        capabilities=capabilities,
-        warmup_observations=warmup_observations,
-        benchmark_granularity=benchmark_granularity,
+    telemetry_consumer = _replay_telemetry_consumer(
+        engine, telemetry_sample_interval_s=telemetry_sample_interval_s
     )
+    warmup_observations = _planner_warmup_observations(config, engine)
+    adapter_options: dict[str, Any] = {
+        "planner_config": config,
+        "engine": engine,
+        "capabilities": capabilities,
+        "warmup_observations": warmup_observations,
+        "benchmark_granularity": benchmark_granularity,
+        "capture_details": capture_planner_details,
+    }
+    if hold_gpu_budget:
+        adapter = BudgetedReplayPlannerAdapter(
+            **adapter_options, feasible_targets=feasible_targets
+        )
+    else:
+        adapter = ReplayPlannerAdapter(**adapter_options)
 
     temporary_telemetry_dir: Optional[tempfile.TemporaryDirectory[str]] = None
     try:
@@ -1555,6 +1662,13 @@ def run_arena_replay(
                     }
                 )
 
+            telemetry_kwargs: dict[str, Any] = {}
+            if telemetry_consumer is not None:
+                # Telemetry-driven policies observe every sample
+                # through the native callback, before the scaling callback at
+                # the same simulated instant; the JSONL artifact is still
+                # written. Other engines keep the native call unchanged.
+                telemetry_kwargs["telemetry_callback"] = telemetry_consumer
             native = _run_mocker_trace_replay(
                 replay_trace_files,
                 **(
@@ -1590,8 +1704,11 @@ def run_arena_replay(
                     str(telemetry_path) if telemetry_path is not None else None
                 ),
                 scaling_policy=adapter,
+                **telemetry_kwargs,
             )
             planner = adapter.finalize(native.lifecycle_operations)
+            # GPU-hour integration needs lifecycle events even without tick diagnostics.
+            planner.lifecycle_operations = list(native.lifecycle_operations)
             replay_report = ReplayReport(
                 summary=native.summary,
                 per_request=native.per_request if capture_per_request else None,

@@ -60,7 +60,39 @@ on:
 permissions:
   contents: read
 jobs:
+  validate-matrix:
+    name: Validate SGLang N-2 matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+          persist-credentials: false
+      - name: Check release window and historical image manifests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          N2_RELEASE_LINE: ${{ inputs.release_line }}
+        run: |
+          set -euo pipefail
+          images="${RUNNER_TEMP}/n2-historical-images.txt"
+          if [[ -n "$N2_RELEASE_LINE" ]]; then
+            python3 -m tests.deploy.n2_matrix --release-line "$N2_RELEASE_LINE" > "$images"
+          else
+            gh api --paginate 'repos/ai-dynamo/dynamo/releases?per_page=100' \
+              --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' \
+              | python3 -m tests.deploy.n2_matrix > "$images"
+          fi
+          while IFS= read -r image; do
+            echo "Checking $image"
+            if ! docker manifest inspect "$image" >/dev/null; then
+              echo "::error::Cannot read N-2 image manifest: $image. Check the pin in tests/deploy/n2/releases.json and confirm the image is published."
+              exit 1
+            fi
+          done < "$images"
+
   compatibility:
+    needs: validate-matrix
     runs-on: prod-deploy-tester-v1
     timeout-minutes: 240
     steps:
@@ -178,8 +210,8 @@ jobs:
           path: test-output/n2-model-download/
 
   cleanup:
-    needs: compatibility
-    if: always()
+    needs: [validate-matrix, compatibility]
+    if: always() && needs.validate-matrix.result == 'success'
     runs-on: prod-deploy-tester-v1
     timeout-minutes: 15
     steps:

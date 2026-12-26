@@ -109,6 +109,7 @@ class RuntimeFpmProvider(FpmMetricsProvider, WorkerInfoProvider):
             prefill=prefill_stats,
             decode=decode_stats,
             unavailable_reasons=unavailable_reasons,
+            has_discovery_worker_ids=True,
         )
 
     def get_worker_info(

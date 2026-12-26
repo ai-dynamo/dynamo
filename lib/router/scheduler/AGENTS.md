@@ -5,8 +5,9 @@
 ## Queue actor: due times and controlled delay
 
 - `SchedulerQueueActor::admit_one` is the required admission path: compute projected load, reject a request whose due time has passed, select a worker, skip the capacity reservation if the response receiver is closed or the due time has passed, then reserve capacity before responding. Failed response delivery must release that capacity. `extract_next` hands the actor the DRR winner with its cost unpaid; `settle` charges it only for an admitted request, so expiry, cancellation, and failed selection, booking, or delivery spend no credit.
-- Each class queue has its own expiry timer (`ClassTimers`), armed at that class's earliest enforced due time; when it fires the actor rejects that class's overdue entries, spends no credit, and rearms. A due time is also checked before enqueue limits, before each insertion attempt, before each extraction, after an optional overlap refresh, right before worker selection, and right before booking or untracked delivery. A limit refusal stands only after due times are judged again at a fresh instant (`insert_arrival`). A rejection whose response receiver is already closed is dropped uncounted. All deadline math uses `tokio::time::Instant`.
-- The optional overlap refresh is the only await inside a drain. Scheduler traffic that arrives during it is handled at once, each event in a new actor turn, and never abandons it; rows prepared before such a turn are not used after it. Never hold a command reply across that await. The candidate has left its class queue, so class expiry does not cover it: the refresh races the candidate's own due time (`refresh_candidate`; `OverlapScoresRefresh` owns the refresh timeout).
+- The actor sleeps until the earliest enforced due time across the class queues, read from `PolicyQueue::next_expiry` each turn; when it passes, the actor rejects the overdue entries of each class that has one, in one pass over the classes, and spends no credit. Don't mirror a class's due time on the actor: a removal that forgets to update the copy leaves a stale timer. A due time is also checked before enqueue limits, before each insertion attempt, before each extraction, right before worker selection, and right before booking or untracked delivery. A limit refusal stands only after due times are judged again at a fresh instant (`insert_arrival`). A rejection whose response receiver is already closed is dropped uncounted. All deadline math uses `tokio::time::Instant`.
+- A drain never awaits, and a command is answered after the drain it starts. Keep it that way: work that must wait holds its request in the queue, as the optional overlap refresh does (`HeadRefresher`). Start such work at the pick, through `PolicyQueue::extract_next_if`, not from the dispatch predicate: the predicate is asked in visiting order, so work started there goes to the first class asked and weighted classes dispatch about evenly. Keep the drain waiting while a refresh runs, so no queued request dispatches meanwhile; the pick is made again when the refresh ends, and a request that arrived meanwhile and outranks the head goes before it. Arrivals, expiry, lease cleanup and shutdown still run every turn and treat the request as any queued request. End a refresh with `CapacityUpdates::record_refresh_end`, not a capacity change: a capacity change asks every capacity-blocked lane again.
+- The handle reads pending requests and tokens from `PolicyQueue::shared_stats()`. Don't count them on the actor as well: a removal path that misses the copy leaves the gauges wrong.
 - Tests that need a profile build it with `PolicyProfile::from_classes`; the YAML file is the composed router's, and its queue tests live in `lib/router/kv-router/src/scheduling/queue_yaml_tests.rs`.
 
 ## Exclusive affinity
@@ -22,10 +23,9 @@ books or releases, call the method on `ActorSlots`, which records the rank in
 `ActorWriteLog` after the write; add a new kind of actor-side write there, or a
 prepared projection misses it. A write from another task after the caller's pass (a release,
 a prefill mark, a replica's booking) is not re-read: that selection keeps the
-caller's load and fullness for the rank. When adding an await between receiving a
-request and admitting it, drop its judged prepared load after the await, as the
-overlap refresh does with `TurnPrepared::drop_judged_load`. That call reaches only
-the rows the turn still holds, not rows already taken for admission.
+caller's load and fullness for the rank. A turn never awaits, so a judged
+prepared load is used in the turn that received the request. Don't add an await
+between receiving a request and admitting it; see the queue actor notes above.
 
 Affinity lanes wake on target capacity changes, matching arrivals, or a 100 ms
 `AFFINITY_RECHECK_INTERVAL` while affinity backlog exists. This is a recheck cadence,

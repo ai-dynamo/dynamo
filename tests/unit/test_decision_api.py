@@ -17,6 +17,23 @@ from tests.utils import decision_api as client
 pytestmark = [pytest.mark.unit, pytest.mark.gpu_0, pytest.mark.pre_merge]
 
 
+def test_canonical_worker_fixture_matches_python_metadata():
+    from dynamo.common.decision import DECISION_WORKER_V1
+
+    fixture_path = (
+        Path(__file__).resolve().parents[2]
+        / "lib/frontend/protocols/tests/data/canonical-decision-v1.json"
+    )
+    fixture = json.loads(fixture_path.read_text())
+    assert (
+        fixture["request"]["type"] == fixture["response"]["type"] == DECISION_WORKER_V1
+    )
+    candidates = fixture["request"]["request"]["questions"][0]["candidates"]
+    assert candidates[0]["value"] is True
+    assert candidates[1]["value"] == "true"
+    assert fixture["response"]["usage"]["output_tokens"] == 7
+
+
 def _response(status, dialect="oai", code="rate_limit_exceeded", retry_after="1"):
     response = requests.Response()
     response.status_code = status
@@ -350,3 +367,48 @@ def test_malformed_error_is_not_retried(monkeypatch, body):
     monkeypatch.setattr(client.requests, "post", lambda *args, **kwargs: response)
     monkeypatch.setattr(client.time, "sleep", lambda _: pytest.fail("must not sleep"))
     assert client.post_with_capacity_retry("unused", {}) is response
+
+
+@pytest.mark.parametrize(
+    ("profile", "expected_tokens", "uses_template_overrides"),
+    [("sglang", 0, True), ("vllm_causal", 3, True), ("canonical", None, False)],
+)
+def test_decision_fixture_profiles(profile, expected_tokens, uses_template_overrides):
+    payload = client.decision_payload("model", "systemone", execution_profile=profile)
+    assert (
+        client.expected_decision_output_tokens(profile, len(payload["questions"]))
+        == expected_tokens
+    )
+    assert ("chat_template_kwargs" in payload) == uses_template_overrides
+
+
+def test_canonical_decision_usage_checks_request_totals():
+    usage = {
+        "input_tokens": 10,
+        "output_tokens": 7,
+        "total_tokens": 17,
+        "input_tokens_details": {"cached_tokens": 2, "cache_write_tokens": 0},
+        "output_tokens_details": {"reasoning_tokens": 3},
+    }
+    client.assert_decision_usage(usage, "oai", expected_output_tokens=None)
+    client.assert_decision_usage(
+        {"input_tokens": 10, "output_tokens": 7},
+        "systemone",
+        expected_output_tokens=None,
+    )
+    for invalid in (
+        {**usage, "total_tokens": 16},
+        {**usage, "output_tokens_details": {"reasoning_tokens": 8}},
+        {
+            **usage,
+            "input_tokens_details": {"cached_tokens": 11, "cache_write_tokens": 0},
+        },
+    ):
+        with pytest.raises(AssertionError):
+            client.assert_decision_usage(invalid, "oai", expected_output_tokens=None)
+    with pytest.raises(AssertionError):
+        client.assert_decision_usage(
+            {"input_tokens": 10, "output_tokens": -1},
+            "systemone",
+            expected_output_tokens=None,
+        )

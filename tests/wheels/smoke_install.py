@@ -389,6 +389,16 @@ assert metadata.version("ai-dynamo") == metadata.version("ai-dynamo-runtime")
 
 
 def run_ais_core_import_smoke(venv_python: Path) -> None:
+    # AISim fetches its operation-latency tables on first use; the smoke below
+    # runs offline.
+    run(
+        [
+            str(venv_python),
+            "-c",
+            "from aisim_core.data.default_systems import default_systems_path; "
+            "default_systems_path()",
+        ]
+    )
     code = r"""
 import os
 from importlib.resources import files
@@ -411,13 +421,6 @@ assert aisim_core and compile_engine and estimate_num_gpu_blocks
 package_root = files("aisim_core")
 assert (package_root / "model_configs/Qwen--Qwen3-32B_config.json").is_file()
 assert (package_root / "systems/h200_sxm.yaml").is_file()
-parquet_files = list(
-    (package_root / "systems/data/h200_sxm").glob("*/vllm/0.24.0/*.parquet")
-)
-assert parquet_files
-for path in parquet_files:
-    with path.open("rb") as handle:
-        assert handle.read(4) == b"PAR1"
 
 model = RustForwardPassPerfModel.best_available(
     {

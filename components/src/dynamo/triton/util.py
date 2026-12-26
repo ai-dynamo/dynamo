@@ -125,4 +125,9 @@ def numpy_to_dynamo_values(arr: np.ndarray, data_type: str) -> list:
             for item in flat
         ]
 
+    if data_type in ("Float16", "BFloat16"):
+        # Inverse of dynamo_tensor_to_numpy: Rust `half::f16` / `half::bf16`
+        # deserialize only from u16 bit patterns, so send the bits, not floats.
+        return np.ascontiguousarray(arr).view(np.uint16).ravel().tolist()
+
     return arr.ravel().tolist()

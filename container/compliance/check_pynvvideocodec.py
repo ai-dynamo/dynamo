@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Install guard for PyNvVideoCodec, run beside the install in the runtime images.
 
-    PYTHONPATH=/tmp/compliance python3 -m compliance.check_pynvvideocodec --pinned 2.2.4
+    PYTHONPATH=/tmp/compliance python3 -m compliance.check_pynvvideocodec --pinned 3.0.0
 
 The pin is passed in, not read from the requirements file, and a test asserts the
 two agree. What counts as denied comes from policy/codec_policy.yaml.
@@ -13,7 +13,6 @@ from __future__ import annotations
 import argparse
 import csv
 import fnmatch
-import glob
 import os
 import re
 import sys
@@ -92,23 +91,46 @@ def check(pinned: str, policy: CodecPolicy, path: list[str] | None = None) -> No
     if denied:
         raise GuardError(f"{PACKAGE} bundles libraries the codec gate denies: {denied}")
 
-    # The tarball lands outside site-packages; its directory comes from the RECORD.
-    record = installed[0].read_text("RECORD") or ""
-    declared = [
-        row[0]
-        for row in csv.reader(record.splitlines())
-        if row and row[0].endswith((".tar.xz", ".tar.gz", ".tar.bz2"))
+    # 2.x wheels install an FFmpeg source tarball as wheel data, under
+    # <prefix>/external/ffmpeg (RECORD row ../../../external/ffmpeg/...); 3.0.0
+    # ships none. A tarball there that the RECORD does not declare was left by
+    # another install, such as the base image's copy.
+    rows = [
+        row
+        for row in csv.reader((installed[0].read_text("RECORD") or "").splitlines())
+        if row
     ]
-    if len(declared) != 1:
-        raise GuardError(f"expected one source tarball in the RECORD, found {declared}")
-    external = os.path.dirname(os.path.normpath(os.path.join(site, declared[0])))
-    tarballs = sorted(
-        os.path.basename(p) for p in glob.glob(os.path.join(external, "ffmpeg-*.tar.*"))
-    )
-    print("bundled FFmpeg source tarballs in", external, "->", tarballs)
-    if len(tarballs) != 1:
+    if not rows:
+        # pip and uv always write one. Without it, zero declared tarballs and
+        # zero on disk would pass vacuously.
         raise GuardError(
-            f"expected exactly one bundled FFmpeg source tarball, found {tarballs}"
+            f"{PACKAGE} has a missing or empty RECORD, so the tarball check "
+            f"would pass vacuously"
+        )
+    prefix = os.path.normpath(os.path.join(site, os.pardir, os.pardir, os.pardir))
+    external = os.path.join(prefix, "external", "ffmpeg")
+    # Paths under external/ffmpeg, not basenames, so a tarball left in another
+    # directory cannot stand in for the declared one.
+    declared = sorted(
+        os.path.relpath(os.path.normpath(os.path.join(site, row[0])), external)
+        for row in rows
+        if row[0].endswith((".tar.xz", ".tar.gz", ".tar.bz2"))
+    )
+    if len(declared) > 1:
+        raise GuardError(
+            f"expected at most one source tarball in the RECORD, found {declared}"
+        )
+    # Walked, not globbed, for the same reason as the libraries above.
+    tarballs = sorted(
+        os.path.relpath(os.path.join(d, f), external)
+        for d, _, files in os.walk(external)
+        for f in fnmatch.filter(files, "ffmpeg-*.tar.*")
+    )
+    print("bundled FFmpeg source tarballs under", external, "->", tarballs)
+    if tarballs != declared:
+        raise GuardError(
+            f"expected the bundled FFmpeg source tarballs the RECORD declares "
+            f"({declared}), found {tarballs}"
         )
 
 

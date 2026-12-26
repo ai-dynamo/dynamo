@@ -138,9 +138,8 @@ spec:
             # DP-attention MoE: the primary group runs EP size 4 (4 GPUs).
             - --tp
             - "4"
-            - --dp
+            - --attn-dp-size
             - "4"
-            - --enable-dp-attention
             - --enable-dp-lm-head
             - --moe-dense-tp-size
             - "1"

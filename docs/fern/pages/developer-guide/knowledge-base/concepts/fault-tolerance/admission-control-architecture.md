@@ -32,7 +32,7 @@ to admit, delay, or reject before they consume engine capacity.
 The graph illustrates the goodput goal: useful work should remain near sustainable capacity as
 demand grows.
 
-![Conceptual goodput curves: admission control sustains a plateau as offered load grows, while overload erodes goodput without it.](../../../../../assets/img/admission-control-goodput-goal.png)
+![Conceptual plot of goodput against offered request rate, not benchmark data. The dotted line is offered demand. Below SLO-feasible capacity, goodput tracks demand. With admission control (green), goodput holds a plateau at maximum goodput as demand keeps growing. Without it (dark), overload erodes goodput toward zero.](../../../../../assets/img/concepts-admission-goodput-goal.svg)
 
 This graph illustrates the goal; it is not benchmark data or a guarantee for every workload. The
 backend gate provides local capacity protection; priority and fairness policies across request classes
@@ -59,16 +59,7 @@ Otherwise, it waits in the queue without using engine capacity. As capacity beco
 oldest queued request that fits. When the queue is full, the gate rejects new requests before they
 reach the engine.
 
-```mermaid
-flowchart LR
-    A["Request arrives at backend"] --> G{"Both engine limits have room<br/>and its queue is empty?"}
-    G -->|"Yes"| E["Backend engine"]
-    G -->|"No; queue has space"| Q["Bounded FIFO queue"]
-    G -->|"No; queue is full"| R["Reject before engine admission"]
-    Q -->|"Oldest eligible request,<br/>once both limits have room"| E
-    E -->|"First token or completion"| C["Waiting capacity available"]
-    E -->|"Request finishes"| F["Request capacity available"]
-```
+![A request arrives at a backend worker's admission gate. If both engine limits have room and its queue is empty, it goes to the backend engine. If not and the queue has space, it waits in the bounded FIFO queue, one per DP rank, and the oldest queued request that fits enters the engine once both limits have room. If the queue is full, the gate rejects the request before it reaches the engine, and the client gets HTTP 529. The engine releases waiting capacity at the first generated token or completion, and request capacity when the response stream ends; released capacity lets queued requests in.](../../../../../assets/img/concepts-admission-gate.svg)
 
 Waiting ends at the first generated token or completion, whichever comes first, for every worker.
 A request can complete without generating a token. Once waiting ends, the request still counts toward
@@ -212,5 +203,9 @@ Watch admission and rejection rates alongside client-visible goodput when tuning
 
 ## Router
 
-Router policies for SLO-aware admission, priority, and fair sharing across request classes are planned
-for future work.
+The KV router has its own admission queue in front of worker selection. It groups requests into
+policy classes, shares dispatch capacity across classes with
+[Deficit Round Robin](../../modular-components/router/deficit-round-robin.md), and orders requests
+within a class by deadline by default. A request classifier can assign each request's class,
+deadline, cost, or backend priority, hold it, or reject it; see
+[Write an Admission Control Plugin](../../modular-components/router/custom-admission-control.md).

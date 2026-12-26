@@ -112,7 +112,13 @@ FRAMEWORKS = [
         ("cuda13.4", "cuda13.1"),
         re.compile(r"^\d+\.\d+\.\d+(rc\d+)?"),
     ),
-    Framework("vllm", "vllm", "vllm", ("cuda13.0",), re.compile(r"^v?\d+\.\d+\.\d+")),
+    Framework(
+        "vllm",
+        "vllm",
+        "vllm",
+        ("cuda13.2", "cuda13.0"),
+        re.compile(r"^v?\d+\.\d+\.\d+"),
+    ),
 ]
 
 MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()

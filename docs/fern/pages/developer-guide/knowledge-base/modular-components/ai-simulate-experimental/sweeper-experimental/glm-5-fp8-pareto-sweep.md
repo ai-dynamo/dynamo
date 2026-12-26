@@ -5,14 +5,10 @@ title: GLM-5-FP8 Disaggregated Pareto Sweep
 subtitle: Experimental Sweeper search for a GLM-5-FP8 Pareto frontier on B200 GPUs
 ---
 
-> [!WARNING]
-> **Experimental.** These replay results characterize one software snapshot and workload. Do not
-> treat them as production capacity guidance or a performance commitment. Sweeper's search behavior
-> and output may change without a standard deprecation period.
-
 This replay-backed sweep targets the InferenceX/SemiAnalysis (SA) **GLM-5-FP8 / B200 /
 Dynamo with SGLang / 1k-1k / disaggregated** frontier. It tests whether Sweeper can discover competitive
 deployment mappings without pinning the parallel shape or replica count.
+The results come from replay on one software snapshot and workload; they are not capacity guidance.
 
 ## Setup
 

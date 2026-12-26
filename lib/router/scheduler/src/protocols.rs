@@ -18,12 +18,17 @@ use std::sync::LazyLock;
 
 /// Trait abstracting the worker configuration fields needed by the scheduling layer.
 ///
-/// `ModelRuntimeConfig` (in `lib/llm`) implements this directly so no adapter type is needed.
+/// `ModelRuntimeConfig` (in `lib/frontend/llm`) implements this directly so no adapter type is needed.
 pub trait WorkerConfigLike {
     fn data_parallel_start_rank(&self) -> u32;
     fn data_parallel_size(&self) -> u32;
     fn max_num_batched_tokens(&self) -> Option<u64>;
     fn total_kv_blocks(&self) -> Option<u64>;
+
+    /// Maximum concurrent sequences advertised for each data-parallel rank, if reported.
+    fn max_num_seqs(&self) -> Option<u64> {
+        None
+    }
 
     /// TRANSFER capability and source metadata for a specific global DP rank.
     ///

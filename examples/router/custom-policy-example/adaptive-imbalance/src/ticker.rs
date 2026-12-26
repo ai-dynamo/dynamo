@@ -31,6 +31,7 @@ pub fn start(
     Some(handle.spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut warned_without_capacity = false;
         loop {
             ticker.tick().await;
             let Some(shared) = weak.upgrade() else {
@@ -38,6 +39,19 @@ pub fn start(
                 break;
             };
             let snapshot = shared.load_snapshot();
+            // Said once: a host that registers workers without max_num_seqs (the standalone EPP)
+            // leaves the saturation rule off unless the YAML sets slot_capacity.
+            if !warned_without_capacity {
+                let without_capacity = controller.workers_without_capacity(&snapshot);
+                if without_capacity > 0 {
+                    warned_without_capacity = true;
+                    tracing::warn!(
+                        workers = snapshot.active_requests.len(),
+                        without_capacity,
+                        "adaptive-imbalance: slot_capacity is not set and some workers advertise no max_num_seqs; a full worker among them neither engages nor holds the loop"
+                    );
+                }
+            }
             let now = Instant::now();
             let Some(update) = controller.tick(&snapshot, now) else {
                 continue;
@@ -56,6 +70,7 @@ pub fn start(
                         overlap_score_credit = next.set.overlap_score_credit,
                         prefill_load_scale = next.set.prefill_load_scale,
                         decode_active_request_weight = next.set.decode_active_request_weight,
+                        reference_slots = ?next.reference_slots,
                         snapshot_age_ms = ?snapshot_age_ms,
                         saturated = update.saturated,
                         $message
@@ -94,6 +109,7 @@ mod tests {
             },
             imbalance: 0.0,
             split: 0.0,
+            reference_slots: None,
         }
     }
 
@@ -110,7 +126,7 @@ mod tests {
             Duration::from_millis(250),
         );
 
-        shared.publish_load(vec![30.0, 4.0, 2.0, 5.0]);
+        shared.publish_load(vec![30.0, 4.0, 2.0, 5.0], Vec::new());
         for _ in 0..10 {
             tokio::time::advance(Duration::from_millis(250)).await;
             tokio::task::yield_now().await;

@@ -8,7 +8,7 @@ import asyncio
 import os
 from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Protocol, TypeVar
+from typing import Any, Protocol, TypeVar
 
 T = TypeVar("T")
 
@@ -378,15 +378,23 @@ def parse_args(
 
 
 async def monitor_relay(
-    relay: RelayShutdownWaiter, endpoint_tasks: Sequence[asyncio.Future[object]]
+    relay: RelayShutdownWaiter,
+    endpoint_tasks: Sequence[asyncio.Future[object]],
+    stop_event: asyncio.Event | None = None,
 ) -> None:
-    """Return when Relay cancellation or an endpoint task ends."""
+    """Return when Relay cancellation, a stop signal, or an endpoint task ends."""
 
     shutdown_waiter: Awaitable[object] = relay.wait_for_shutdown()
     relay_shutdown = schedule_awaitable(shutdown_waiter)
+    stop_task = (
+        schedule_awaitable(stop_event.wait()) if stop_event is not None else None
+    )
     try:
+        waiters: set[asyncio.Future[Any]] = {relay_shutdown, *endpoint_tasks}
+        if stop_task is not None:
+            waiters.add(stop_task)
         done, _pending = await asyncio.wait(
-            {relay_shutdown, *endpoint_tasks}, return_when=asyncio.FIRST_COMPLETED
+            waiters, return_when=asyncio.FIRST_COMPLETED
         )
         for task in done:
             if task is not relay_shutdown:
@@ -394,6 +402,9 @@ async def monitor_relay(
         if relay_shutdown in done:
             relay_shutdown.result()
     finally:
-        if not relay_shutdown.done():
-            relay_shutdown.cancel()
-            await asyncio.gather(relay_shutdown, return_exceptions=True)
+        shutdown_tasks = [
+            task for task in (relay_shutdown, stop_task) if task is not None
+        ]
+        for task in shutdown_tasks:
+            task.cancel()
+        await asyncio.gather(*shutdown_tasks, return_exceptions=True)

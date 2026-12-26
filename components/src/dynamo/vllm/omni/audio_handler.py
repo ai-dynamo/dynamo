@@ -7,11 +7,14 @@ Extracted from omni_handler.py to keep modality-specific logic separate.
 OmniHandler holds an instance as ``self.audio`` (composition).
 """
 
+import json
 import logging
+import math
 import re
 from typing import Any, Dict, Union
 
 from transformers import AutoTokenizer
+from transformers.utils import cached_file
 from vllm_omni.inputs.data import OmniTextPrompt
 
 try:
@@ -23,6 +26,7 @@ except ImportError:
 
 from dynamo.common.http import HttpStatusError, HttpTimeoutError, fetch_bytes
 from dynamo.common.http.url_validator import UrlValidationError, UrlValidationPolicy
+from dynamo.common.multimodal.codec_errors import SOUNDFILE_HOST_ERROR_CODES
 from dynamo.common.multimodal.media_source import decode_data_uri
 from dynamo.common.protocols import sanitize_media_passthrough
 from dynamo.common.protocols.audio_protocol import NvCreateAudioSpeechRequest
@@ -119,6 +123,10 @@ class AudioGenerationHandler:
                 len(self._tts_supported_languages),
                 sorted(self._tts_supported_languages),
             )
+        # Read here so a request never waits on a speech tokenizer config fetch.
+        self._tts_codec_frame_rate: float | None = (
+            self._load_codec_frame_rate() if self._is_tts_model(warn=False) else None
+        )
 
     # -- TTS capability loading from model config -----------------------------
 
@@ -187,11 +195,13 @@ class AudioGenerationHandler:
 
     # -- TTS model detection --------------------------------------------------
 
-    def _is_tts_model(self) -> bool:
+    def _is_tts_model(self, warn: bool = True) -> bool:
         """Check if the loaded model is a Qwen3-TTS-style model.
 
         Searches for a TTS model_stage in the engine's stage list,
         stage configs, or model config. Supports multiple vLLM-Omni versions.
+        ``warn=False`` skips the warning for start-up checks, where most
+        models are not TTS.
         """
         stages = engine_model_stages(self.engine_client)
         if stages & _TTS_MODEL_STAGES:
@@ -206,10 +216,11 @@ class AudioGenerationHandler:
         except (AttributeError, TypeError) as e:
             logger.debug("_is_tts_model: hf_config fallback failed: %s", e)
 
-        logger.warning(
-            "_is_tts_model: could not detect TTS model. engine model stages=%s",
-            sorted(stages),
-        )
+        if warn:
+            logger.warning(
+                "_is_tts_model: could not detect TTS model. engine model stages=%s",
+                sorted(stages),
+            )
         return False
 
     # -- Audio engine input construction --------------------------------------
@@ -295,26 +306,17 @@ class AudioGenerationHandler:
         """Whether the worker may emit audio chunks instead of one waveform.
 
         URL delivery, whole-file encoders, and speed adjustment require the
-        complete waveform before the worker can emit a response. A missing or
-        false capability identifies a legacy frontend that also needs one
-        aggregated item. TODO(v1.7): Remove this compatibility check after
-        v1.4 leaves the N-2 window.
+        complete waveform before the worker can emit a response. The format
+        match follows the frontend's: only a missing format defaults to WAV, and
+        the comparison is case-sensitive, so ``""`` and ``"WAV"`` get one
+        response. A frontend that joins chunks into one response drops a later
+        chunk's failure, so both sides must agree on which requests stream.
         """
-        frontend_accepts_audio_chunks = bool(
-            req.nvext and req.nvext.frontend_accepts_audio_chunks
-        )
+        response_format = "wav" if req.response_format is None else req.response_format
         returns_audio_bytes = req.data_source != "url"
-        supports_chunk_encoding = (req.response_format or "wav").lower() in {
-            "pcm",
-            "wav",
-        }
+        supports_chunk_encoding = response_format in {"pcm", "wav"}
         uses_default_speed = req.speed == 1.0
-        return (
-            frontend_accepts_audio_chunks
-            and returns_audio_bytes
-            and supports_chunk_encoding
-            and uses_default_speed
-        )
+        return returns_audio_bytes and supports_chunk_encoding and uses_default_speed
 
     # -- Qwen3-TTS-specific helpers -------------------------------------------
 
@@ -353,7 +355,16 @@ class AudioGenerationHandler:
 
         if req.ref_audio is not None:
             wav_list, sr = await self._resolve_ref_audio(req.ref_audio)
+            if len(wav_list) < sr:
+                raise ValueError("Reference audio must be at least 1 second long")
+            if not 1000 <= sr <= 200000 or len(wav_list) < 1024:
+                raise ValueError("Invalid reference sample rate or sample count")
             tts_params["ref_audio"] = [[wav_list, sr]]
+            codec_frame_rate = self._tts_codec_frame_rate
+            if codec_frame_rate is not None:
+                tts_params["ref_code_length"] = [
+                    math.ceil(len(wav_list) / sr * codec_frame_rate)
+                ]
         if req.ref_text is not None:
             tts_params["ref_text"] = [req.ref_text]
 
@@ -364,6 +375,8 @@ class AudioGenerationHandler:
         # fields the handler already set win. A knob naming a path or a
         # policy control is refused here (see sanitize_media_passthrough).
         for key, value in sanitize_media_passthrough(req.extra_args).items():
+            if key == "ref_code_length":
+                continue
             tts_params.setdefault(key, [value])
 
         estimated_len = self._estimate_tts_prompt_len(tts_params)
@@ -506,6 +519,8 @@ class AudioGenerationHandler:
                 # without decoding the rest of it.
                 wav_data = audio.read(max_frames + 1, dtype="float32", always_2d=True)
         except sf.LibsndfileError as exc:
+            if exc.code in SOUNDFILE_HOST_ERROR_CODES:
+                raise
             # LibsndfileError is a RuntimeError, so without this a payload that
             # is valid base64 but not audio still reaches the client as a 500.
             raise ValueError(
@@ -521,6 +536,45 @@ class AudioGenerationHandler:
         # engine process; a NumPy array nested in the prompt arrives there as a
         # bare descriptor.
         return wav_data.mean(axis=1).tolist(), int(sr)
+
+    def _load_codec_frame_rate(self) -> float | None:
+        """Qwen3-TTS codec frames per second, or None if the model does not say.
+
+        Mirrors vLLM-Omni's ``load_codec_frame_rate``: the speech tokenizer's
+        ``output_sample_rate / encode_downsample_rate``, else
+        ``hf_config.codec_frame_rate_hz``. That helper is not imported because
+        its package pulls in vLLM-Omni's whole OpenAI API server.
+        """
+        model_config = self.engine_client.model_config
+        rate = None
+        try:
+            config_path = cached_file(
+                model_config.model,
+                "speech_tokenizer/config.json",
+                revision=getattr(model_config, "revision", None),
+            )
+            if config_path is None:
+                raise OSError("speech_tokenizer/config.json was not found")
+            with open(config_path) as f:
+                codec_config = json.load(f)
+            rate = float(codec_config["output_sample_rate"]) / float(
+                codec_config["encode_downsample_rate"]
+            )
+        except (OSError, KeyError, TypeError, ValueError, ZeroDivisionError) as exc:
+            logger.warning(
+                "Could not read the Qwen3-TTS speech tokenizer config: %s", exc
+            )
+        if rate is None:
+            rate = getattr(model_config.hf_config, "codec_frame_rate_hz", None)
+
+        if rate is not None and rate > 0:
+            logger.info("Qwen3-TTS codec frame rate: %s Hz", float(rate))
+            return float(rate)
+        logger.warning(
+            "Could not load the Qwen3-TTS codec frame rate; Base voice "
+            "cloning from ref_audio will be refused"
+        )
+        return None
 
     def _estimate_tts_prompt_len(self, tts_params: Dict[str, Any]) -> int:
         """Estimate Qwen3-TTS prompt length using its tokenizer.

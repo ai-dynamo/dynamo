@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_kv_router::plugins::experimental::dispatch_gate::{
-    DispatchDecision, DispatchGate, DispatchHead,
+    DispatchDecision, DispatchGate, DispatchHead, LaneKey,
 };
 use dynamo_kv_router::plugins::host::{
     HostedSelectionRequest, HostedWorkerPicker, RouterPluginRegistryHostExt, RouterPlugins,
@@ -36,6 +36,7 @@ impl WorkerFilter for ContractPolicy {
         let _: Option<&SessionContext> = request.info().session_context();
         let _: Option<u32> = request.info().expected_output_tokens();
         let _: WorkerWithDpRank = candidate.worker();
+        let _: Option<u64> = candidate.info().max_num_seqs();
         let cache = candidate.cache().expect("requested cache inputs");
         Ok(cache.device_overlap_blocks() + cache.host_overlap_blocks() >= 0.0)
     }
@@ -93,21 +94,53 @@ impl RequestClassifier for ContractClassifier {
         let _: f64 = info.priority_jump();
         let _: u32 = info.strict_priority();
         let _: Option<&[u64]> = request.sequence_hashes();
-        let _: &RequestProgress = request.progress();
+        let progress: &RequestProgress = request.progress();
+        let _: Option<&[u32]> = progress.prompt_tokens();
+        let _: Vec<u32> = progress.output_tokens();
+        let _: Option<&[u32]> = progress.mm_routing_tokens();
+        let _: &[u64] = progress.mm_block_hashes(0);
+        let _: Option<(Option<usize>, usize)> = progress.mm_token_counts();
         let _: Option<tokio::time::Instant> = request.due_at();
         Ok(request)
+    }
+
+    fn required_request_inputs(&self) -> RequestInputs {
+        let inputs = RequestInputs::NONE
+            | RequestInputs::PROMPT_TOKENS
+            | RequestInputs::OUTPUT_TOKENS
+            | RequestInputs::MM_ROUTING_INFO;
+        assert!(inputs.contains(RequestInputs::PROMPT_TOKENS));
+        assert!(inputs.contains(RequestInputs::OUTPUT_TOKENS));
+        assert!(inputs.contains(RequestInputs::MM_ROUTING_INFO));
+        RequestInputs::NONE
     }
 
     fn dispatch_gate(&self) -> Option<Arc<dyn DispatchGate>> {
         struct Open;
         impl DispatchGate for Open {
+            fn prepare(
+                &self,
+                is_lane_head: &dyn Fn(LaneKey, &str) -> bool,
+                can_dispatch: &mut dyn FnMut(LaneKey, &str, Option<WorkerWithDpRank>) -> bool,
+            ) {
+                for (lane, request) in [("tenant-a", "r1"), ("tenant-b", "r2")] {
+                    let lane = LaneKey::new(lane);
+                    if is_lane_head(lane, request) && can_dispatch(lane, request, None) {
+                        break;
+                    }
+                }
+            }
+
             fn check(&self, head: &DispatchHead<'_>) -> DispatchDecision {
                 let info: RequestInfo<'_> = head.info();
                 let _: Option<&str> = info.request_id();
                 let _: Option<u32> = info.expected_output_tokens();
                 let _: f64 = info.priority_jump();
                 let _: u32 = info.strict_priority();
-                DispatchDecision::Go { target: None }
+                DispatchDecision::Go {
+                    target: None,
+                    backend_priority: Some(10),
+                }
             }
         }
         Some(Arc::new(Open))
@@ -132,6 +165,10 @@ fn plugins_resolve_through_the_registry() {
     let _: Box<dyn WorkerFilter> = Box::new(ContractPolicy);
     let _: Box<dyn WorkerScorer> = Box::new(ContractPolicy);
     let _: Box<dyn WorkerPicker> = Box::new(ContractPolicy);
+    let _: Box<dyn WorkerPicker> =
+        Box::new(SoftmaxPicker::new(0.0).with_request_temperature_override(false));
+    let _: Box<dyn WorkerPicker> = Box::new(SoftmaxPicker::with_seed(0.5, 42));
+    let _: Option<usize> = SoftmaxPicker::pick_index(&[], 0.0);
     let _: Box<dyn RequestClassifier> = Box::new(ContractClassifier);
 
     let mut registry = RouterPluginRegistry::default();
@@ -192,4 +229,51 @@ fn active_requests_pickers_select_through_the_hosted_api() {
     assert_eq!(selected, 4);
     let _: Result<WorkerId, SelectionFailure> =
         picker.select(&[], None, &HostedSelectionRequest::new(0));
+}
+
+/// Picks the first CPU row, reading each row's device with no input group.
+struct CpuFirstPicker;
+
+impl WorkerPicker for CpuFirstPicker {
+    fn pick(
+        &self,
+        _request: &WorkerSelectionRequest<'_>,
+        input: WorkerInputView<'_>,
+    ) -> Result<usize, WorkerSelectionPolicyError> {
+        (0..input.len())
+            .find(|&row| input.device(row) == Some(WorkerDevice::Cpu))
+            .ok_or_else(|| WorkerSelectionPolicyError::failed("no CPU row"))
+    }
+}
+
+#[test]
+fn pickers_read_the_hosts_worker_devices() {
+    let Ok(picker) = WorkerSelectionPolicy::new("encode", Vec::new(), Box::new(CpuFirstPicker))
+        .into_hosted_picker()
+    else {
+        panic!("a picker-only policy runs hosted");
+    };
+    let lookups = std::cell::Cell::new(0);
+    let devices = |worker_id: u64| {
+        lookups.set(lookups.get() + 1);
+        match worker_id {
+            4 => Some(WorkerDevice::Cpu),
+            6 => Some(WorkerDevice::Accelerator),
+            _ => None,
+        }
+    };
+    let selected = picker
+        .select_with_devices(
+            &[2, 6, 4, 8],
+            None,
+            &devices,
+            &HostedSelectionRequest::new(0),
+        )
+        .unwrap();
+    assert_eq!(selected, 4);
+    assert_eq!(
+        lookups.get(),
+        3,
+        "the host looks up only the rows the picker reads"
+    );
 }

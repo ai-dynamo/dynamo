@@ -19,6 +19,7 @@ impl InstanceSelector for Rotation {
         &self,
         instance_ids: &[u64],
         _active_requests: &dyn Fn(u64) -> u64,
+        _device_type: &dyn Fn(u64) -> Option<dynamo_runtime::component::DeviceType>,
         preview: bool,
     ) -> Option<u64> {
         let cursor = if preview {

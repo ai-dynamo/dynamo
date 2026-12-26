@@ -4,6 +4,7 @@
 //! One admission on the actor: select a worker, book it, respond.
 
 use super::*;
+use crate::types::ScheduleMode;
 
 struct SelectedWorkerForRequest {
     selection: WorkerSelectionResult,
@@ -96,8 +97,7 @@ impl<
     P: SequencePublisher + 'static,
     C: WorkerConfigLike + Send + Sync + 'static,
     Sel: WorkerSelector<C> + Send + 'static,
-    RF: OverlapScoresRefresh + Send + Sync + 'static,
-> SchedulerQueueActor<P, C, Sel, RF>
+> SchedulerQueueActor<P, C, Sel>
 {
     /// `admitted` selections may carry the installed selection trace; advisory
     /// probes never do, so they do not pay for capture.
@@ -106,13 +106,15 @@ impl<
         request: &SchedulingRequest,
         admitted: bool,
         prepared: Option<Box<PreparedAdmission>>,
+        eligibility_refresh: Option<&crate::types::RequestEligibilityRefresh>,
     ) -> Result<SelectedWorkerForRequest, KvSchedulerError> {
-        self.eligibility.with(
+        self.eligibility.with_refresh(
             request,
             request.affinity_target,
             &self.workers_with_configs,
             &self.full_ranks,
             true,
+            eligibility_refresh,
             |workers, eligibility, _, available_worker_ids, overloaded_worker_ids| {
                 let prepared = self.adopt_prepared_rows(
                     prepared,
@@ -126,7 +128,6 @@ impl<
                 } else {
                     None
                 };
-                let progress = |worker| self.slots.decode_progress_for(worker);
                 // Held for this selection, so the snapshot the policy reads borrows live counters.
                 let resident_blocks = self
                     .resident_blocks
@@ -141,7 +142,8 @@ impl<
                             self.block_size,
                         )
                         .with_resident_blocks(resident_blocks.as_deref().map(|counts| &**counts))
-                        .with_decode_progress(Some(&progress)),
+                        .with_decode_progress(Some(&self.slots))
+                        .with_preview(matches!(request.mode, ScheduleMode::Preview { .. })),
                         prepared,
                         trace,
                     )
@@ -231,13 +233,15 @@ impl<
         )
     }
 
-    pub(super) fn select_without_admission_inner(
+    pub(super) fn select_without_admission_inner_with_refresh(
         &mut self,
         request: SchedulingRequest,
         decay_now: Instant,
+        eligibility_refresh: Option<&crate::types::RequestEligibilityRefresh>,
     ) -> Result<AdvisorySchedulingResponse, KvSchedulerError> {
         self.with_projected_loads(request, decay_now, None, |actor, request, _| {
-            let selected = actor.select_worker_for_request(request, false, None)?;
+            let selected =
+                actor.select_worker_for_request(request, false, None, eligibility_refresh)?;
             Ok(AdvisorySchedulingResponse {
                 selected_worker_load: selected.selected_worker_load,
                 response: selected.into_response(request),
@@ -279,7 +283,12 @@ impl<
             self.reject_due_time_passed(context.class_index, request);
             return Admission::Refused;
         }
-        let mut selected = match self.select_worker_for_request(request, true, prepared) {
+        let mut selected = match self.select_worker_for_request(
+            request,
+            true,
+            prepared,
+            context.eligibility_refresh.as_ref(),
+        ) {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!("scheduling failed: {e}");
@@ -299,7 +308,13 @@ impl<
                 self.reject_due_time_passed(context.class_index, request);
                 return Admission::Refused;
             }
-            return if request.respond(Ok(response)) {
+            return if request.respond(Ok(AdmittedSchedulingResponse {
+                response,
+                attempt: AdmissionAttempt::Untracked,
+                backend_priority: context.backend_priority,
+                // The caller that classified the request fills this in.
+                policy_class: None,
+            })) {
                 Admission::Selected
             } else {
                 Admission::Refused
@@ -325,9 +340,6 @@ impl<
             expected_output_tokens: request.caller_hints.expected_output_tokens,
             prefill_load_hint,
             worker: response.best_worker,
-            lora_name: request
-                .accounting_attribution
-                .accounting_name(request.lora_name.take()),
         };
         self.book_and_respond(
             context,
@@ -357,6 +369,8 @@ impl<
             due_at,
             attempt_tx,
             lifecycle_transfer,
+            eligibility_refresh: _,
+            backend_priority,
         } = context;
         if request.response_is_closed() {
             tracing::debug!(
@@ -394,7 +408,13 @@ impl<
         if let Some(attempt_tx) = attempt_tx {
             let _ = attempt_tx.send(attempt_id);
         }
-        if request.respond(Ok(response)) {
+        if request.respond(Ok(AdmittedSchedulingResponse {
+            response,
+            attempt: AdmissionAttempt::Tracked(attempt_id),
+            backend_priority,
+            // The caller that classified the request fills this in.
+            policy_class: None,
+        })) {
             if let Some(selection) = non_max_overlap_selection
                 && let Some(observer) = self.non_max_overlap_selection_observer.get()
             {

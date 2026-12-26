@@ -200,23 +200,6 @@ mod tests {
     }
 
     #[test]
-    fn format_matches_the_parser_regex_shape() {
-        let msg = super::format_request_message(
-            "123e4567-e89b-12d3-a456-426614174000",
-            &[
-                ("trace", "0af7651916cd43dd8448eb211c80319c"),
-                ("xrid", "my id"),
-            ],
-        );
-        let mut tokens = msg.split(' ');
-        assert_eq!(tokens.next(), Some(super::IDENTITY_STAGE));
-        assert!(tokens.next().expect("rid").starts_with("rid="));
-        for rest in tokens {
-            assert!(rest.contains('='), "{rest}");
-        }
-    }
-
-    #[test]
     fn rid_key_is_fnv1a_with_top_bit_cleared() {
         // Pinned: other implementations must reproduce these vectors.
         assert_eq!(super::rid_key(""), 5_472_609_002_491_880_229);

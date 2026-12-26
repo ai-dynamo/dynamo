@@ -7,7 +7,7 @@ These tests verify the Rust → Python binding surface that
 ``dynamo.common.backend.Worker`` delegates to. They DO NOT exercise the
 full lifecycle (which would require etcd, NATS, and a running event
 loop) — that's covered by the Rust unit tests in
-``lib/backend-common/src/worker.rs``. Here we just pin down the Python
+``lib/backends/common/src/worker.rs``. Here we just pin down the Python
 constructor signatures and class identity so the shim in ``worker.py``
 can't silently drift from the Rust types.
 

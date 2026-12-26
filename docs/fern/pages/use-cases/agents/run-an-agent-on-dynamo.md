@@ -15,7 +15,7 @@ You need a Dynamo source checkout (run commands from the repository root) and 2 
 bash examples/backends/sglang/launch/agg_agent.sh
 ```
 
-This serves `zai-org/GLM-4.7-Flash` with SGLang at TP2 on port 8000. It also turns on the settings that matter for agent workloads:
+This serves `zai-org/GLM-4.7-Flash` with SGLang at TP2 on port 8000. Claude Code can connect through `/v1/messages`, which the frontend serves by default. The script also sets these options for agent workloads:
 
 | Setting | What it does for agents |
 |---|---|
@@ -23,7 +23,6 @@ This serves `zai-org/GLM-4.7-Flash` with SGLang at TP2 on port 8000. It also tur
 | `--kv-events-config` | Lets the worker report its cached blocks so the router can find reuse. |
 | `--radix-eviction-policy priority` | When GPU cache fills, evicts low-priority entries first. It only has an effect once you [send priorities](priority-scheduling.mdx). |
 | `--dyn-tool-call-parser`, `--dyn-reasoning-parser` | Turn model output into structured tool calls and reasoning. The values (`glm47`, `glm45`) are specific to GLM; change them with the model. |
-| `--enable-anthropic-api` | Serves `/v1/messages` so Claude Code can connect. |
 | `DYN_REQUEST_TRACE=1` | Records every request so you can analyze the run. |
 
 With one worker, KV routing has nothing to choose between. It starts to matter when you add workers.

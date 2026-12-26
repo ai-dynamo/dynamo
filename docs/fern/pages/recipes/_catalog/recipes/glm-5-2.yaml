@@ -125,8 +125,43 @@ targets:
   expected_performance:
     available: true
     summary: 84.33 output tok/s/GPU, 61.46 user tok/s P50, TTFT P50 1309.6 ms at concurrency 24 (1P1D, 15% agentic trace subset)
+- id: sglang-disagg-b200-certified
+  recommended: false
+  hardware:
+    gpu: B200
+    count: 20
+  runtime:
+    framework: sglang
+    image: nvcr.io/nvidia/ai-dynamo/sglang-runtime-enterprise:1.8.0
+  topology: disaggregated
+  techniques:
+  - disaggregated-prefill-decode
+  - nvfp4
+  - fp8-kv-cache
+  - eagle-mtp-spec-dec
+  - kv-aware-routing
+  - hicache-cpu-offload
+  - mooncake
+  workload:
+    type: agentic-trace-replay
+    traffic: Mooncake agentic trace, 64K median ISL / 400 median OSL, 90% KV cache hit, concurrency 128
+  deploy:
+    asset: recipes/certified/glm-5.3/sglang/disagg-b200-agentic/deploy.yaml
+  benchmark:
+    tool: aiperf
+    asset: recipes/glm-5.3/perf/perf.yaml
+  expected_performance:
+    available: true
+    summary: 411.2 output tok/s/GPU, 76.88 user tok/s P50, TTFT P50 834 ms at concurrency 128 (3P1D, 15% agentic trace subset, synthetic MTP acceptance 2.69 on decode; the recipe defaults to real verification)
+  badge: nvidia-certified
+  certification:
+    source: nim-factory
+    ref: 01M9W2W16ZMCQ72D87DVJAC6ZY
+    image: nvcr.io/nvidia/ai-dynamo/sglang-runtime-enterprise:1.8.0
+    date: "2026-12-15"
 related_benchmarks: []
 maintainer: milesial
 gaps:
 - Full 1M context not supported out of the box (B200 capped at 500K, H200 at 250K)
 - n>1 requests unsupported on the disaggregated targets
+- The B200 Certified target uses the 1.8.0 enterprise images, which publish with the release. NIM Factory certified it on the 1.8.0-rc.7 SGLang runtime image.

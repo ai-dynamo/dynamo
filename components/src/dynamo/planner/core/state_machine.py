@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import math
+from collections import deque
 from typing import TYPE_CHECKING, Literal, Optional
 
 from dynamo.planner.config.planner_config import PlannerConfig, resolve_min_endpoint
@@ -30,9 +31,14 @@ from dynamo.planner.core.budget import (
     proportional_clamp_pair,
     proportional_clamp_single,
 )
-from dynamo.planner.core.load_scaling import LoadScalingMixin
+from dynamo.planner.core.burst_scaling import BurstScalingMixin
+from dynamo.planner.core.load_scaling import EmittedLoadChange, LoadScalingMixin
 from dynamo.planner.core.perf_model import PlannerEnginePerfModel
-from dynamo.planner.core.throughput_scaling import ThroughputScalingMixin
+from dynamo.planner.core.request_flow import RequestFlowTracker
+from dynamo.planner.core.throughput_scaling import (
+    PoolThroughput,
+    ThroughputScalingMixin,
+)
 from dynamo.planner.core.types import (
     FpmObservations,
     ScalingDecision,
@@ -44,6 +50,7 @@ from dynamo.planner.core.types import (
 
 if TYPE_CHECKING:
     from dynamo.common.forward_pass_metrics import ForwardPassMetrics
+    from dynamo.planner.core.live_signals import LiveSignals
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +78,7 @@ def normalize_speculative_accept_length(
     return min(max(float(accept_length), 1.0), float(nextn + 1))
 
 
-class PlannerScalingState(LoadScalingMixin, ThroughputScalingMixin):
+class PlannerScalingState(BurstScalingMixin, LoadScalingMixin, ThroughputScalingMixin):
     """Shared in-memory scaling state for all planner modes.
 
     Owns perf models, throughput lower bounds, worker inventory,
@@ -96,6 +103,11 @@ class PlannerScalingState(LoadScalingMixin, ThroughputScalingMixin):
         self._has_prefill = config.mode in ("disagg", "prefill")
         self._has_decode = config.mode in ("disagg", "decode", "agg")
         self._is_easy = config.optimization_target != "sla"
+        # The frontend's Prometheus series for the burst_scaling options
+        # (core/live_signals.py). The host attaches and feeds it; None while
+        # no option needs it.
+        self.live_signals: Optional[LiveSignals] = None
+        self._burst_init()
 
         # Easy mode uses static thresholds -- no perf models needed.
         if not self._is_easy:
@@ -129,6 +141,21 @@ class PlannerScalingState(LoadScalingMixin, ThroughputScalingMixin):
 
         self._throughput_lower_bound_p: int = 1
         self._throughput_lower_bound_d: int = 1
+        # Per-pool throughput state (see PoolThroughput).
+        self._throughput_pools: dict[str, PoolThroughput] = {
+            "prefill": PoolThroughput(),
+            "decode": PoolThroughput(),
+        }
+        # Feedforward: (planner time, demand rps) of earlier throughput ticks
+        # and the decode residence time of the last one.
+        self._demand_history: deque[tuple[float, float]] = deque()
+        self._decode_residence_s: Optional[float] = None
+        # Feedforward: planner time of the last throughput tick that sized.
+        self._throughput_sized_at: Optional[float] = None
+        # Feedforward, per load tick: the pools the scale-down target stepped.
+        self._throughput_down_pools: set[str] = set()
+        # FPMs of the current load tick (engines busy or idle).
+        self._load_fpm_observations = FpmObservations()
 
         # Most recent observed KV hit rate from the router. Runtime metadata like
         # this is intentionally last-value only, not fed through the traffic load
@@ -138,6 +165,29 @@ class PlannerScalingState(LoadScalingMixin, ThroughputScalingMixin):
         # semantics as runtime metadata; FPM observations remain raw per-forward
         # data and cold start/no observation falls back to 1.0.
         self._last_accept_length: float = 1.0
+
+        # Load-scaling gates. The adapter supplies the planner clock (of the
+        # current and of the first tick); nothing here reads wall-clock time.
+        self._clock_now_s: Optional[float] = None
+        self._clock_start_s: Optional[float] = None
+        self._request_flow = RequestFlowTracker()
+        self._request_flow_warned: bool = False
+        # Planner time until which the cooldown holds each pool.
+        self._load_cooldown_until_s: dict[str, float] = {
+            "prefill": float("-inf"),
+            "decode": float("-inf"),
+        }
+        self._load_down_streak: dict[str, int] = {"prefill": 0, "decode": 0}
+        # Pools the gates evaluated on the current load tick; the others
+        # lose their scale-down streak (``_after_load_decision``).
+        self._load_gate_pools: set[str] = set()
+        # The last emitted load change (``_reconcile_dropped_load_change``).
+        self._load_emitted_from: Optional[EmittedLoadChange] = None
+        # Planner time of the last emitted load-driven scale-down per pool.
+        self._last_scale_down_s: dict[str, float] = {
+            "prefill": float("-inf"),
+            "decode": float("-inf"),
+        }
 
         # Diagnostics scratch fields populated by mixins and read by adapters.
         self._diag_estimated_ttft_ms: Optional[float] = None
@@ -210,13 +260,61 @@ class PlannerScalingState(LoadScalingMixin, ThroughputScalingMixin):
         self._reset_diag()
 
     def reset_throughput_lower_bounds(self) -> None:
-        """Forget the last throughput targets that floor load scaling.
+        """Forget what the last throughput ticks left for load scaling.
 
         For a planner whose throughput scaling turns off at runtime: load
         scaling would otherwise stay floored at a target nothing updates.
+        The feedforward state goes with the bounds.
         """
         self._throughput_lower_bound_p = 1
         self._throughput_lower_bound_d = 1
+        for pool in self._throughput_pools.values():
+            pool.sizing_rps = None
+            pool.demand_rose = False
+            pool.target = None
+            pool.target_at = None
+            pool.load_up_at = None
+        self._demand_history.clear()
+        self._decode_residence_s = None
+        self._throughput_sized_at = None
+
+    def reset_load_gates(self) -> None:
+        """Forget the state of the load gates, for a planner whose load
+        scaling turns on at runtime: it describes the load ticks before it
+        went off. The grace of the "no request flow" warning counts from here."""
+        self._load_cooldown_until_s = {
+            "prefill": float("-inf"),
+            "decode": float("-inf"),
+        }
+        self._load_down_streak = {"prefill": 0, "decode": 0}
+        self._load_emitted_from = None
+        self._last_scale_down_s = {"prefill": float("-inf"), "decode": float("-inf")}
+        self._request_flow = RequestFlowTracker()
+        self._clock_start_s = self._clock_now_s
+
+    def observe_clock(self, now_s: float) -> None:
+        """Set the planner clock of the current tick (simulated time in replay)."""
+        if self._clock_start_s is None:
+            self._clock_start_s = now_s
+        self._clock_now_s = now_s
+
+    def observe_request_flow(
+        self, now_s: float, duration_s: float, arrivals: float, completions: float
+    ) -> None:
+        """Feed the requests that arrived and completed in the interval of
+        ``duration_s`` ending at ``now_s``."""
+        self._request_flow.observe(now_s, duration_s, arrivals, completions)
+
+    def observe_request_duration(self, duration_s: float, count: float) -> None:
+        """Feed the mean duration of ``count`` requests that just completed."""
+        self._request_flow.observe_duration(duration_s, count)
+
+    def recent_request_flow(self) -> Optional[tuple[float, float]]:
+        """``(arrivals, completions)`` over the request-flow window; None
+        when unknown."""
+        if self._clock_now_s is None:
+            return None
+        return self._request_flow.flow(self._clock_now_s)
 
     def observe_worker_counts(self, counts: WorkerCounts) -> None:
         self._update_inventory(counts)
@@ -262,6 +360,11 @@ class PlannerScalingState(LoadScalingMixin, ThroughputScalingMixin):
             kv_hit_rate=predicted_kv_hit_rate,
             accept_length=predicted_accept_length,
         )
+        self._reconcile_dropped_load_change()
+        self._load_gate_pools = set()
+        self._throughput_down_pools = set()
+        self._load_fpm_observations = obs
+        self._expire_feedforward()
         decision = self._advance_load(obs)
         if decision is not None and (self._pending_num_p or self._pending_num_d):
             decision.num_prefill = self._startup_reduction(
@@ -271,8 +374,40 @@ class PlannerScalingState(LoadScalingMixin, ThroughputScalingMixin):
                 decision.num_decode, self._num_d_workers, self._pending_num_d
             )
             if decision.num_prefill is None and decision.num_decode is None:
-                return None
+                decision = None
+        self._after_load_decision(decision)
+        self._burst_settle_scale_ups(decision)
         return decision
+
+    def _reconcile_dropped_load_change(self) -> None:
+        """Give the cooldown back to the pools of the last change when the
+        host applied none of it (e.g. a scale-up deferred for draining
+        replicas); a partly applied change keeps it. Under Global Planner
+        managed allocation the gate state of before a reduction comes back
+        too, so a held tick does not withdraw a reduction that is not
+        granted yet."""
+        emitted_from = self._load_emitted_from
+        self._load_emitted_from = None
+        if emitted_from is None:
+            return
+        if (self._num_p_workers, self._num_d_workers) != (
+            emitted_from.ready_prefill,
+            emitted_from.ready_decode,
+        ):
+            return
+        if (
+            self._scaling_in_progress("prefill")
+            or self._scaling_in_progress("decode")
+            or self._pending_num_p
+            or self._pending_num_d
+        ):
+            # Still rolling out: the change was accepted.
+            return
+        self._load_cooldown_until_s = emitted_from.cooldown_until_s
+        if emitted_from.down_streak is not None:
+            self._load_down_streak = emitted_from.down_streak
+        if emitted_from.last_scale_down_s is not None:
+            self._last_scale_down_s = emitted_from.last_scale_down_s
 
     @staticmethod
     def _startup_reduction(
@@ -365,11 +500,13 @@ class PlannerScalingState(LoadScalingMixin, ThroughputScalingMixin):
         only explicit prediction output so PROPOSE never re-runs prediction or
         depends on hidden predictor state.
         """
+        self._burst_observe_shape(predicted_isl, predicted_osl, predicted_kv_hit_rate)
         if not self._config.enable_throughput_scaling:
             self._diag_throughput_reason = "disabled"
             return None
 
         if predicted_num_req is None or predicted_isl is None or predicted_osl is None:
+            self._reset_feedforward()
             return None
 
         self._diag_predicted_num_req = predicted_num_req
@@ -384,9 +521,15 @@ class PlannerScalingState(LoadScalingMixin, ThroughputScalingMixin):
         if traffic.duration_s <= 0:
             logger.warning("Traffic observation has non-positive duration, skipping")
             self._diag_throughput_reason = "no_traffic_data"
+            self._reset_feedforward()
             return None
 
         demand_rps = predicted_num_req / traffic.duration_s
+        # burst_scaling.throughput: calibrate the utilization from observed
+        # misses, then size for the recent arrival peak.
+        self._burst_feedback_update()
+        demand_rps = self._burst_demand(demand_rps)
+        self._observe_throughput_interval(demand_rps, predicted_osl)
         mode = self._config.mode
         if mode == "agg":
             return self._throughput_agg(
@@ -464,6 +607,7 @@ class PlannerScalingState(LoadScalingMixin, ThroughputScalingMixin):
         self._decode_scaling_in_progress = counts.decode_scaling_in_progress
         self._pending_num_p = counts.pending_num_prefill
         self._pending_num_d = counts.pending_num_decode
+        self._burst_observe_inventory()
 
     def _pending_startup(self, component: str) -> int:
         return self._pending_num_p if component == "prefill" else self._pending_num_d

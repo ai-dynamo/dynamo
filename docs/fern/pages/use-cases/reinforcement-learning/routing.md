@@ -21,6 +21,7 @@ RL training waits on rollout generation, so inference throughput per GPU and rol
 | Many samples share a prompt or rubric | KV-aware routing | A cache-rich worker can become overloaded. |
 | Sibling samples arrive before KV events | KV-aware routing with a short predicted-placement window | A long prediction window can preserve stale placement. |
 | Multi-turn trajectories | KV-aware routing; add session affinity only when strict stickiness is required | Affinity can pin work to an overloaded or replaced worker. |
+| Agentic trajectories that pause for tool calls or environment steps | `dynamo-sticky-min-load` with `balance_by: bound_sessions` | Placement ignores cache overlap, and a finished trajectory still counts until `max_idle_secs` passes. |
 | Bursty mixed-length prompts | KV-aware or load-aware routing with queueing | Queueing can increase rollout tails or trigger framework timeouts. |
 
 Start with one baseline and one mechanism justified by the workload. Do not enable KV routing, queueing, affinity, priority, offload, and custom policies in the same first experiment.
@@ -83,6 +84,19 @@ python -m dynamo.frontend \
 ```
 
 Prefer ordinary KV-aware routing when cache state is enough. Affinity does not create a backend conversation, enforce a policy version, or update workers when a session ends.
+
+A trajectory waiting on a tool call or environment step has no request in flight, so load-based placement can stack trajectories on one worker. To place each new trajectory on the worker with the fewest live trajectories and keep its later turns there, send a stable `X-Dynamo-Session-ID` for each trajectory and select `dynamo-sticky-min-load` in the file passed to `--router-policy-config`:
+
+```yaml
+worker_selection:
+  aggregated:
+    type: dynamo-sticky-min-load
+    parameters:
+      balance_by: bound_sessions
+      max_idle_secs: 600
+```
+
+This policy ignores cache overlap. It drops a binding only after `max_idle_secs` without a request, so a finished trajectory counts toward its worker until then. The default of `14400` seconds suits interactive agents; set it just above the longest pause between turns plus the longest request. Requests without a session ID take the worker with the fewest active requests. Use this policy instead of `--router-session-affinity-ttl-secs`, not with it; the two keep separate session tables. Each router replica keeps its own counts. See [Two-tier and sticky parameters](../../reference/components/frontend-configuration.mdx#two-tier-and-sticky-parameters).
 
 Add router queueing only after measuring dispatch and engine queue pressure. Compare first-come, first-served (`fcfs`) for tail behavior with weighted shortest processing time (`wspt`) for mixed prompt lengths. Use bounded service classes; never encode rollout IDs, users, or policy versions as queue classes or Prometheus labels.
 

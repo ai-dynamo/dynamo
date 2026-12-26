@@ -25,6 +25,7 @@ from dynamo.sglang.health_check import (
     SglangHealthCheckPayload,
     SglangPrefillHealthCheckPayload,
 )
+from dynamo.sglang.init_llm import _run_custom_warmups
 from dynamo.sglang.register import register_model_with_readiness_gate
 from dynamo.sglang.request_handlers import (
     MultimodalEncodeWorkerHandler,
@@ -163,6 +164,8 @@ async def init_multimodal_worker(
 
     engine = sgl.Engine(server_args=server_args)
     server_args = config.use_resolved_server_args(engine.server_args)
+    if server_args.node_rank == 0:
+        await _run_custom_warmups(engine, server_args)
 
     if config.serving_mode == DisaggregationMode.DECODE:
         logging.info("Initializing prefill client for multimodal decode worker")
@@ -234,6 +237,8 @@ async def init_multimodal_prefill_worker(
 
     engine = sgl.Engine(server_args=server_args)
     server_args = config.use_resolved_server_args(engine.server_args)
+    if server_args.node_rank == 0:
+        await _run_custom_warmups(engine, server_args)
 
     generate_endpoint = runtime.endpoint(
         f"{dynamo_args.namespace}.{dynamo_args.component}.{dynamo_args.endpoint}"

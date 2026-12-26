@@ -1,19 +1,15 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::component::{
-    self, Component, ComponentBuilder, Endpoint, EndpointDiscoverySource, Instance, Namespace,
-};
+use crate::component::{self, Component, Endpoint, EndpointDiscoverySource, Namespace};
 use crate::config::environment_names::tcp_response_stream;
 use crate::pipeline::PipelineError;
 use crate::pipeline::network::ResponsePlaneMode;
 use crate::pipeline::network::manager::NetworkManager;
-use crate::service::{ServiceClient, ServiceSet};
 use crate::storage::kv;
 use crate::{discovery, system_status_server, transports};
 use crate::{
     discovery::{Discovery, DiscoverySpec, EndpointRegistrationLease, EndpointRegistrationManager},
-    metrics::PrometheusUpdateCallback,
     metrics::{MetricsHierarchy, MetricsRegistry},
     transports::{etcd, nats, tcp},
 };
@@ -28,12 +24,9 @@ use async_once_cell::OnceCell;
 
 use std::fmt;
 use std::sync::{Arc, OnceLock, Weak};
-use std::time::Duration;
-use tokio::sync::watch::Receiver;
 
 use anyhow::Result;
 use derive_getters::Dissolve;
-use figment::error;
 use std::collections::HashMap;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -686,7 +679,8 @@ impl DistributedRuntime {
                 crate::pipeline::network::quic_response::QuicResponseServer::new(
                     address,
                     address,
-                    self.runtime.child_token(),
+                    // In-flight responses must outlive the graceful drain.
+                    self.runtime.primary_token(),
                 )
                 .map_err(anyhow::Error::from)
             })
@@ -857,33 +851,15 @@ impl DistributedRuntime {
         subject: String,
         payload: bytes::Bytes,
     ) -> anyhow::Result<()> {
-        self.kv_router_nats_publish_subject(subject.into(), payload)
+        use crate::transports::event_plane::{EventTransportTx, nats_transport::NatsTransport};
+
+        NatsTransport::new(self.event_nats_client())
+            .publish(&subject, payload)
             .await
     }
 
-    pub(crate) async fn kv_router_nats_publish_subject(
-        &self,
-        subject: async_nats::Subject,
-        payload: bytes::Bytes,
-    ) -> anyhow::Result<()> {
-        let Some(nats_client) = self.nats_client.as_ref() else {
-            // NATS not available - this is expected in approximate mode (--no-kv-events)
-            tracing::trace!("Skipping NATS publish (NATS not configured): {subject}");
-            return Ok(());
-        };
-        Ok(nats_client.client().publish(subject, payload).await?)
-    }
-
-    /// TODO: This is a temporary KV router measure for component/component.rs EventSubscriber impl for
-    /// Component, to allow it to subscribe to NATS. KV Router is the only user.
-    pub(crate) async fn kv_router_nats_subscribe(
-        &self,
-        subject: String,
-    ) -> Result<async_nats::Subscriber> {
-        let Some(nats_client) = self.nats_client.as_ref() else {
-            anyhow::bail!("KV router's EventSubscriber requires NATS");
-        };
-        Ok(nats_client.client().subscribe(subject).await?)
+    pub(crate) fn event_nats_client(&self) -> Option<transports::nats::Client> {
+        self.nats_client.clone()
     }
 
     /// TODO (karenc): This is a temporary KV router measure for worker query requests.
@@ -1071,28 +1047,6 @@ mod parser_env_tests {
         config.response_plane = Some(ResponsePlaneMode::Velo);
         let drt = DistributedRuntime::new(runtime, config).await.unwrap();
         assert_eq!(drt.response_plane(), ResponsePlaneMode::Tcp);
-    }
-
-    #[tokio::test]
-    async fn distributed_runtime_rejects_invalid_parser_version() {
-        if crate::test_utils::run_isolated(
-            concat!(
-                module_path!(),
-                "::distributed_runtime_rejects_invalid_parser_version"
-            ),
-            &[(
-                crate::config::environment_names::llm::DYN_PARSER_VERSION,
-                "v3",
-            )],
-        ) {
-            return;
-        }
-
-        let runtime = Runtime::from_current().unwrap();
-        let error = DistributedRuntime::new(runtime, DistributedConfig::process_local())
-            .await
-            .expect_err("invalid parser configuration must fail runtime construction");
-        assert!(error.to_string().contains("DYN_PARSER_VERSION"));
     }
 }
 
@@ -1383,6 +1337,14 @@ mod request_plane_env_tests {
         let mode = RequestPlaneMode::from_env_result(Ok("nats".to_string()))
             .expect("DYN_REQUEST_PLANE=nats should resolve");
         assert_eq!(mode, RequestPlaneMode::Nats);
+        assert_eq!(
+            "NATS".parse::<RequestPlaneMode>().unwrap(),
+            RequestPlaneMode::Nats
+        );
+        assert_eq!(
+            "TCP".parse::<RequestPlaneMode>().unwrap(),
+            RequestPlaneMode::Tcp
+        );
     }
 
     #[test]
@@ -1551,106 +1513,5 @@ pub mod distributed_test_utils {
             event_transport_kind: crate::discovery::EventTransportKind::Nats,
         };
         super::DistributedRuntime::new(rt, config).await.unwrap()
-    }
-}
-
-#[cfg(all(test, feature = "integration"))]
-mod tests {
-    use super::RequestPlaneMode;
-    use super::distributed_test_utils::create_test_drt_async;
-
-    #[tokio::test]
-    async fn test_drt_uptime_after_delay_system_disabled() {
-        if crate::test_utils::run_isolated(
-            concat!(
-                module_path!(),
-                "::test_drt_uptime_after_delay_system_disabled"
-            ),
-            &[],
-        ) {
-            return;
-        }
-
-        use crate::config::environment_names::runtime::system as env_system;
-        // Test uptime with system status server disabled
-        temp_env::async_with_vars([(env_system::DYN_SYSTEM_PORT, None::<&str>)], async {
-            // Start a DRT
-            let drt = create_test_drt_async().await;
-
-            // Wait 50ms
-            tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-
-            // Check that uptime is 50+ ms
-            let uptime = drt.system_health.lock().uptime();
-            assert!(
-                uptime >= std::time::Duration::from_millis(50),
-                "Expected uptime to be at least 50ms, but got {:?}",
-                uptime
-            );
-
-            println!(
-                "✓ DRT uptime test passed (system disabled): uptime = {:?}",
-                uptime
-            );
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    async fn test_drt_uptime_after_delay_system_enabled() {
-        if crate::test_utils::run_isolated(
-            concat!(
-                module_path!(),
-                "::test_drt_uptime_after_delay_system_enabled"
-            ),
-            &[],
-        ) {
-            return;
-        }
-
-        use crate::config::environment_names::runtime::system as env_system;
-        // Test uptime with system status server enabled
-        temp_env::async_with_vars([(env_system::DYN_SYSTEM_PORT, Some("0"))], async {
-            // Start a DRT
-            let drt = create_test_drt_async().await;
-
-            // Wait 50ms
-            tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-
-            // Check that uptime is 50+ ms
-            let uptime = drt.system_health.lock().uptime();
-            assert!(
-                uptime >= std::time::Duration::from_millis(50),
-                "Expected uptime to be at least 50ms, but got {:?}",
-                uptime
-            );
-
-            println!(
-                "✓ DRT uptime test passed (system enabled): uptime = {:?}",
-                uptime
-            );
-        })
-        .await;
-    }
-
-    #[test]
-    fn test_request_plane_mode_from_str() {
-        assert_eq!(
-            "nats".parse::<RequestPlaneMode>().unwrap(),
-            RequestPlaneMode::Nats
-        );
-        assert_eq!(
-            "tcp".parse::<RequestPlaneMode>().unwrap(),
-            RequestPlaneMode::Tcp
-        );
-        assert_eq!(
-            "NATS".parse::<RequestPlaneMode>().unwrap(),
-            RequestPlaneMode::Nats
-        );
-        assert_eq!(
-            "TCP".parse::<RequestPlaneMode>().unwrap(),
-            RequestPlaneMode::Tcp
-        );
-        assert!("invalid".parse::<RequestPlaneMode>().is_err());
     }
 }

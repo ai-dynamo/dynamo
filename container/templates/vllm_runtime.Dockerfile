@@ -101,6 +101,11 @@ RUN apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --only-upgrade \
         apt \
         apt-utils \
+        dbus \
+        dbus-bin \
+        dbus-daemon \
+        dbus-session-bus-common \
+        dbus-system-bus-common \
         dirmngr \
         gnupg \
         gnupg-utils \
@@ -113,10 +118,16 @@ RUN apt-get update && \
         keyboxd \
         libapt-pkg6.0t64 \
         libbrotli1 \
+        libc-bin \
+        libc-dev-bin \
+        libc6 \
+        libc6-dev \
+        libdbus-1-3 \
         libglib2.0-0t64 \
         libgnutls30t64 \
         libperl5.38t64 \
         libssl3t64 \
+        locales \
         openssh-client \
         openssh-server \
         openssh-sftp-server \
@@ -220,9 +231,30 @@ RUN apt-get update && \
     apt-get clean && rm -rf /var/lib/apt/lists/*
 {% endif %}
 
-# Copy attribution files and wheels
+{% if target not in ("dev", "local-dev") %}
+# Launch-script examples use jq for readable curl output like the upstream omni
+# image. SoX is intentionally NOT installed: vLLM-Omni replaced its sox audio path
+# with a pure-numpy peak_normalize() (vllm_omni/utils/audio.py), pysox isn't
+# installed, and nothing shells out to the sox binary — so `sox`/`libsox-fmt-all`
+# were dead weight that only dragged in a GPL-2.0+ codec cluster (sox, libsox*,
+# libao*, libmad0, libid3tag0, libltdl7) we'd then be redistributing. SoX is
+# inherently GPL (no LGPL replacement), so the compliant fix is to not ship it.
+# (sglang_runtime.Dockerfile is the reference codec-compliance pattern.)
+# libjemalloc2 lets CPython and C code opt into jemalloc via
+# LD_PRELOAD; it is not preloaded by default.
+RUN set -eux; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        jq \
+        libturbojpeg \
+        libjemalloc2; \
+    ldconfig; \
+    ldconfig -p | grep -q 'libturbojpeg.so.0'; \
+    rm -rf /var/lib/apt/lists/*
+{% endif %}
+
+# Copy attribution files
 COPY --chmod=664 --chown=dynamo:0 LICENSE /workspace/
-COPY --chmod=775 --chown=dynamo:0 --from=wheel_builder /opt/dynamo/dist/*.whl /opt/dynamo/wheelhouse/
 
 {% set pip_target = "--system" if device == "cuda" else "--python /opt/venv/bin/python" %}
 {% set python_executable = "python3" if device == "cuda" else "/opt/venv/bin/python" %}
@@ -268,42 +300,7 @@ RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.
 {% endif %}
 
 {% if target not in ("dev", "local-dev") %}
-# Keep the upstream Python solve intact: install only Dynamo-owned wheels and
-# suppress transitive dependency resolution unless a later validation proves a
-# missing package must be added explicitly.
-
-# Install Dynamo runtime wheels and the optional GMS wheel.
-# Use --no-deps to prevent dependency conflicts with the upstream solve.
-RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.cache/uv,sharing=locked \
-    export UV_CACHE_DIR=/root/.cache/uv && \
-    uv pip install {{ pip_target }} --no-deps /opt/dynamo/wheelhouse/ai_dynamo_runtime*.whl && \
-    uv pip install {{ pip_target }} --no-deps /opt/dynamo/wheelhouse/ai_dynamo*any.whl && \
-    uv pip install {{ pip_target }} --no-deps /opt/dynamo/wheelhouse/aisim-*.whl && \
-    if [ "${ENABLE_GPU_MEMORY_SERVICE}" = "true" ]; then \
-        GMS_WHEEL=$(ls /opt/dynamo/wheelhouse/gpu_memory_service*.whl 2>/dev/null | head -1); \
-        if [ -n "$GMS_WHEEL" ]; then uv pip install {{ pip_target }} --no-deps "$GMS_WHEEL"; fi; \
-    fi
-
-# Launch-script examples use jq for readable curl output like the upstream omni
-# image. SoX is intentionally NOT installed: vLLM-Omni replaced its sox audio path
-# with a pure-numpy peak_normalize() (vllm_omni/utils/audio.py), pysox isn't
-# installed, and nothing shells out to the sox binary — so `sox`/`libsox-fmt-all`
-# were dead weight that only dragged in a GPL-2.0+ codec cluster (sox, libsox*,
-# libao*, libmad0, libid3tag0, libltdl7) we'd then be redistributing. SoX is
-# inherently GPL (no LGPL replacement), so the compliant fix is to not ship it.
-# (sglang_runtime.Dockerfile is the reference codec-compliance pattern.)
-# libjemalloc2 lets CPython and C code opt into jemalloc via
-# LD_PRELOAD; it is not preloaded by default.
-RUN set -eux; \
-    apt-get update; \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        jq \
-        libturbojpeg \
-        libjemalloc2; \
-    ldconfig; \
-    ldconfig -p | grep -q 'libturbojpeg.so.0'; \
-    rm -rf /var/lib/apt/lists/*
-
+{% if context.vllm[device_key].get("vllm_omni_ref", context.vllm.vllm_omni_ref) -%}
 # Layer the released vLLM-Omni package matching the pinned upstream ref while
 # constraining packages already solved in the upstream vLLM image.
 RUN --mount=type=bind,source=./container/deps/vllm/protected_packages.txt,target=/tmp/vllm_omni_protected_packages.txt \
@@ -314,6 +311,7 @@ RUN --mount=type=bind,source=./container/deps/vllm/protected_packages.txt,target
     export UV_CACHE_DIR=/root/.cache/uv; \
     export VLLM_OMNI_TARGET_DEVICE={{ device }}; \
     bash /tmp/install_vllm_omni.sh
+{% endif -%}
 
 {% if device == "xpu" %}
 # Remove conflicting standard triton package for XPU and reinstall triton-xpu
@@ -350,22 +348,6 @@ RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.
     uv pip install {{ pip_target }} "google-crc32c>=1.5.0"
 {% endif %}
 
-{% endif %}
-
-{% if device == "xpu" %}
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends --fix-missing \
-    #ffmpeg \
-    libsndfile1 \
-    libsm6 \
-    libxext6 \
-    libgl1 \
-    lsb-release \
-    numactl \
-    wget \
-    vim \
-    linux-libc-dev && \
-    apt-get clean && rm -rf /var/lib/apt/lists/*
 {% endif %}
 
 {% if device == "cuda" and variant != "enterprise" %}{# The enterprise base ships no distro FFmpeg stack to purge. #}
@@ -420,13 +402,13 @@ RUN --mount=type=bind,source=./container/deps/vllm/validate_torch_compile_smoke.
     python3 /tmp/validate_torch_compile_smoke.py
 {% endif %}
 
-# Copy the LGPL ffmpeg from wheel_builder: versioned shared libs (libav*.so*,
+# Copy the LGPL ffmpeg from wheel_builder_base: versioned shared libs (libav*.so*,
 # libsw*.so*) + libvpx + the LGPL CLI binary that imageio/diffusers target via
 # IMAGEIO_FFMPEG_EXE, plus the LGPL ffprobe that `vllm-rs` video decode needs (the
 # codec purge removed the distro one). This remains ungated by enable_media_ffmpeg so the
 # media-enabled runtime wheel and the omni video-export path always have their
 # required shared libraries and CLI available.
-RUN --mount=type=bind,from=wheel_builder,source=/usr/local/,target=/tmp/usr/local/ \
+RUN --mount=type=bind,from=wheel_builder_base,source=/usr/local/,target=/tmp/usr/local/ \
     mkdir -p /usr/local/lib/pkgconfig && \
     cp -rnL /tmp/usr/local/include/libav* /tmp/usr/local/include/libsw* /usr/local/include/ && \
     cp -nL /tmp/usr/local/lib/libav*.so* /tmp/usr/local/lib/libsw*.so* /usr/local/lib/ && \
@@ -455,8 +437,8 @@ RUN set -eu; \
 
 {% if device == "cuda" and variant != "enterprise" %}{# The enterprise base's own PyNvVideoCodec is kept as shipped. #}
 # Delete the base image's PyNvVideoCodec before the install below replaces it.
-# The vllm-openai base ships 2.0.4, which bundles a complete FFmpeg including a
-# libavcodec the codec gate denies on presence.
+# The vllm-openai base ships an older release (2.2.4 in v0.35.0) whose bundled
+# FFmpeg libraries and source tarball must not survive the upgrade.
 #
 # Uninstall first, then rm. The wheel's RECORD is the only complete list of what
 # it wrote -- it reaches top-level `samples/` and `benchmarks/` trees and an
@@ -533,11 +515,7 @@ RUN --mount=type=bind,source=./container/deps/requirements.vllm.txt,target=/tmp/
 # Assert what the removal and install left. The pin is repeated from the
 # requirements file on purpose; a test asserts the two agree.
 RUN --mount=type=bind,source=./container/compliance,target=/tmp/compliance/compliance \
-    PYTHONPATH=/tmp/compliance python3 -m compliance.check_pynvvideocodec --pinned 2.2.4
-
-# LMCache 0.5.6 fails on vLLM 0.34; remove once the pin moves to a release that supports it.
-RUN --mount=type=bind,source=./container/deps/vllm/patch_lmcache.py,target=/tmp/patch_lmcache.py \
-    python3 /tmp/patch_lmcache.py
+    PYTHONPATH=/tmp/compliance python3 -m compliance.check_pynvvideocodec --pinned 3.0.0
 {% else %}
 # PyNvVideoCodec decodes on NVDEC through libnvcuvid, so it is inert on a
 # non-NVIDIA device. Drop it from the shared requirements rather than ship an
@@ -600,7 +578,8 @@ RUN rm -rf /workspace/vllm
 # omni video-encode path, which uses the royalty-free VP9 (libvpx_vp9) encoder —
 # no H.264 is built. Direct rm makes the removal robust regardless of how the
 # base image's pip is configured; the guards fail the build if any of them survive.
-RUN set -eux; \
+RUN --mount=type=bind,source=./container/deps/constraints.opencv-build.txt,target=/tmp/constraints.opencv-build.txt,readonly \
+    set -eux; \
     SYS_PYTHON=/usr/bin/python3; \
     OPENCV_VERSION="$("${SYS_PYTHON}" -m pip show opencv-python-headless 2>/dev/null | awk '/^Version:/{print $2}')"; \
     if [ -z "${OPENCV_VERSION}" ]; then \
@@ -624,38 +603,50 @@ RUN set -eux; \
         test -n "${OPENCV_VERSION}" || { echo "ERROR: no cv2 remains and no opencv-python-headless or opencv-python version metadata was found to rebuild it" >&2; exit 1; }; \
         ENABLE_HEADLESS=1 ENABLE_CONTRIB=0 MAKEFLAGS="-j$(nproc)" \
         CMAKE_ARGS="-DWITH_FFMPEG=OFF -DWITH_GSTREAMER=OFF -DVIDEOIO_ENABLE_PLUGINS=OFF -DWITH_1394=OFF -DWITH_V4L=OFF -DBUILD_TESTS=OFF -DBUILD_PERF_TESTS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_opencv_apps=OFF -DENABLE_CCACHE=OFF" \
-        "${SYS_PYTHON}" -m pip install --no-binary opencv-python-headless "opencv-python-headless==${OPENCV_VERSION}"; \
+        "${SYS_PYTHON}" -m pip install \
+            --build-constraint /tmp/constraints.opencv-build.txt \
+            --no-binary opencv-python-headless "opencv-python-headless==${OPENCV_VERSION}"; \
         rm -rf /root/.cache/pip; \
     fi; \
     python3 -c "import cv2; cv2.resize"; \
     python3 -c "import os, sys; libs=[os.path.join(p, n) for p in sys.path if p and os.path.isdir(p) for n in os.listdir(p) if n.startswith('opencv_python') and n.endswith('.libs')]; sys.exit('ERROR: cv2 ships vendored libraries: ' + ', '.join(libs) if libs else 0)"; \
     python3 -c "import cv2,re,sys; enabled=[name for name,value in re.findall(r'^\s*(FFMPEG|GSTREAMER):\s*(\S+)', cv2.getBuildInformation(), re.M|re.I) if value.upper()=='YES']; sys.exit('ERROR: cv2 was built with video backends: '+', '.join(enabled) if enabled else 0)"
 
-# PyNvVideoCodec is KEPT (removed from the purge above) but REPLACED with 2.2.4 by
-# the removal and requirements install above: the base image's 2.0.4 bundles a
-# full FFmpeg 8.1.1 (incl. libavcodec) that the codec gate rejects, while 2.2.4
-# bundles only libavutil.so.61 + libavformat.so.63 (FFmpeg 9.0.1, container
-# demux, no software codec). It provides the built-in H.264/H.265 video-input
-# path (NVDEC hardware decode via libnvcuvid;
-# common/multimodal/nvdec_decoder.py) and requires the driver "video" capability
-# at runtime or it cannot import; set it in the image and ensure the K8s
-# pod/runtimeClass does not drop it.
+# PyNvVideoCodec is KEPT (removed from the purge above) but REPLACED with 3.0.0 by
+# the removal and requirements install above. 3.0.0 bundles only libavutil.so.61
+# + libavformat.so.63 (FFmpeg 9.1, container demux, no software codec). It
+# provides the built-in H.264/H.265 video-input path (NVDEC hardware decode via
+# libnvcuvid; common/multimodal/nvdec_decoder.py) and requires the driver
+# "video" capability at runtime or it cannot import; set it in the image and
+# ensure the K8s pod/runtimeClass does not drop it.
 #
-# This deliberately overrides a dependency of vLLM's: `importlib.metadata.requires
-# ("vllm")` lists `PyNvVideoCodec==2.0.4`, an exact pin, and the image ships 2.2.4
-# against it. Do not expect a resolver complaint in the build log to confirm it:
-# this stage runs `uv pip install --no-deps`, which prints none. `uv pip check`
-# on the finished image is what surfaces it.
-#
-# The override is deliberate: 2.0.4 is the version whose bundled libavcodec the
-# codec gate rejects, so the override is the point. vLLM's own consumer is
-# vllm/multimodal/video_decoders/pynvvideocodec.py
-# (PyNvVideoCodecVideoBackendMixin), and everything it touches -- SimpleDecoder,
-# OutputColorType, get_batch_frames_by_index, get_stream_metadata,
-# reconfigure_decoder -- still exists in 2.2.4. The one API 2.2.x drops is
-# SimpleDecoder.stop(), which neither vLLM nor Dynamo calls. Re-check that list
-# when the base image moves.
+# vLLM 0.35.0 declares `PyNvVideoCodec>=2.2.4`, which 3.0.0 meets. vLLM's own
+# consumer is vllm/multimodal/video_decoders/pynvvideocodec.py, and everything it
+# calls -- SimpleDecoder, OutputColorType, CreateDemuxer, GetDecoderCaps,
+# get_batch_frames_by_index, get_stream_metadata, get_scanned_stream_metadata,
+# reconfigure_decoder -- exists in 3.0.0. It also calls SimpleDecoder.stop(),
+# which neither 2.2.4 nor 3.0.0 defines, under suppress(Exception). Re-check that
+# list when the base image moves.
 ENV NVIDIA_DRIVER_CAPABILITIES=video,compute,utility
+{% endif %}
+
+COPY --chmod=775 --chown=dynamo:0 --from=wheel_builder /opt/dynamo/dist/*.whl /opt/dynamo/wheelhouse/
+
+{% if target not in ("dev", "local-dev") %}
+# Keep the upstream Python solve intact: install only Dynamo-owned wheels and
+# suppress transitive dependency resolution unless a later validation proves a
+# missing package must be added explicitly.
+
+# Install Dynamo runtime wheels and the optional GMS wheel.
+# Use --no-deps to prevent dependency conflicts with the upstream solve.
+RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.cache/uv,sharing=locked \
+    export UV_CACHE_DIR=/root/.cache/uv && \
+    uv pip install {{ pip_target }} --no-deps /opt/dynamo/wheelhouse/ai_dynamo_runtime*.whl && \
+    uv pip install {{ pip_target }} --no-deps /opt/dynamo/wheelhouse/ai_dynamo*any.whl && \
+    if [ "${ENABLE_GPU_MEMORY_SERVICE}" = "true" ]; then \
+        GMS_WHEEL=$(ls /opt/dynamo/wheelhouse/gpu_memory_service*.whl 2>/dev/null | head -1); \
+        if [ -n "$GMS_WHEEL" ]; then uv pip install {{ pip_target }} --no-deps "$GMS_WHEEL"; fi; \
+    fi
 {% endif %}
 
 {% if target not in ("dev", "local-dev") and context.vllm.enable_modelexpress == "true" %}

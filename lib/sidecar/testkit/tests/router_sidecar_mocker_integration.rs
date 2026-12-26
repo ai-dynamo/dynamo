@@ -5,12 +5,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dynamo_backend_common::{BackendError, DisaggregationMode, FinishReason, LLMEngine};
+use dynamo_discovery::ModelManager;
 use dynamo_frontend_protocols::worker::preprocessor::RoutingHints;
-use dynamo_llm::discovery::{LoadThresholdHandle, ModelManager};
-use dynamo_llm::kv_router::PrefillRouter;
-use dynamo_llm::session_affinity::SessionAffinityMode;
-use dynamo_llm::worker_type::WorkerType;
 use dynamo_model_card::model_card::TokenizerKind;
+use dynamo_router_host::PrefillRouter;
+use dynamo_router_host::session_affinity::SessionAffinityMode;
+use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_runtime::pipeline::{AsyncEngine, AsyncEngineContextProvider, Operator, RouterMode};
 use dynamo_sidecar_testkit::{
     assert::{failure, terminal},
@@ -20,6 +20,7 @@ use dynamo_sidecar_testkit::{
         StreamPoint,
     },
 };
+use dynamo_state_sync::load::LoadThresholdHandle;
 use futures::StreamExt;
 use serde_json::{Value, json};
 
@@ -934,6 +935,301 @@ async fn engine_loss_withdraws_worker_and_fails_the_process() {
     );
 }
 
+#[tokio::test]
+async fn vllm_withdrawn_readiness_leaves_routing_and_returns() {
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        withdrawn_readiness_leaves_routing_and_returns(
+            RouterMode::RoundRobin,
+            HowWithdrawn::NotServing,
+        ),
+    )
+    .await
+    .expect("process scenario exceeded its overall deadline");
+}
+
+#[tokio::test]
+async fn vllm_withdrawn_readiness_leaves_kv_routing_and_returns() {
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        withdrawn_readiness_leaves_routing_and_returns(RouterMode::KV, HowWithdrawn::NotServing),
+    )
+    .await
+    .expect("process scenario exceeded its overall deadline");
+}
+
+#[tokio::test]
+async fn vllm_unreadable_readiness_leaves_routing_and_returns() {
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        withdrawn_readiness_leaves_routing_and_returns(
+            RouterMode::RoundRobin,
+            HowWithdrawn::Unreadable,
+        ),
+    )
+    .await
+    .expect("process scenario exceeded its overall deadline");
+}
+
+#[derive(Clone, Copy, Debug)]
+enum HowWithdrawn {
+    /// vLLM reports `readiness` NOT_SERVING.
+    NotServing,
+    /// vLLM's `readiness` service is gone, so the open watch ends and
+    /// reopening it fails: the sidecar cannot read readiness, while
+    /// vLLM's overall health stays SERVING.
+    Unreadable,
+}
+
+/// A vLLM engine that withdraws readiness (paused, asleep, or faulted under
+/// fault tolerance, for example), or whose readiness service is gone, leaves
+/// routing while the sidecar keeps running, and serves again once readiness
+/// returns. The model card stays, so the frontend answers 503 for the model
+/// meanwhile, not 404.
+async fn withdrawn_readiness_leaves_routing_and_returns(
+    router_mode: RouterMode,
+    how: HowWithdrawn,
+) {
+    let env = Environment::new().await;
+    let control = Controller::default();
+    let mut peer = vllm::Fixture::start(
+        control.clone(),
+        FixtureConfig {
+            model: env.model.clone(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut child = env.spawn::<vllm::Fixture>(&peer.endpoint(), DisaggregationMode::Aggregated, 5);
+    let router = env.ready("backend").await;
+    let frontend = Frontend::start_with_router_mode(&env, router_mode).await;
+    healthy::<vllm::Fixture>(&env, &router, &control, "before-withdrawal").await;
+
+    match how {
+        HowWithdrawn::NotServing => peer.set_readiness(false).await,
+        HowWithdrawn::Unreadable => peer.remove_readiness().await,
+    }
+    bounded("withdrawn readiness leaves routing", async {
+        while !env.registrations("backend").await.is_empty()
+            || router.selectable_worker_ids().is_ok()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert_eq!(env.cards().await.len(), 1, "the model card must stay");
+    // The frontend follows discovery through its own client, apart from
+    // `router`, so for a moment it may still route to the worker, which serves.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let response = bounded(
+                "HTTP request while withdrawn",
+                frontend.generate(&env.model, false).send(),
+            )
+            .await
+            .unwrap();
+            let status = response.status();
+            let body = response.text().await.unwrap();
+            match status {
+                reqwest::StatusCode::SERVICE_UNAVAILABLE => break,
+                reqwest::StatusCode::OK => tokio::time::sleep(Duration::from_millis(50)).await,
+                _ => panic!("unexpected status {status} while withdrawn: {body}"),
+            }
+        }
+    })
+    .await
+    .expect("the frontend never answered 503 while the worker was withdrawn");
+    assert!(
+        child.is_running(),
+        "withdrawn readiness must not stop the sidecar\n{}",
+        child.logs()
+    );
+
+    peer.set_readiness(true).await;
+    healthy::<vllm::Fixture>(&env, &router, &control, "after-readiness").await;
+    let response = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let response = bounded(
+                "HTTP request after readiness",
+                frontend.generate(&env.model, false).send(),
+            )
+            .await
+            .unwrap();
+            if response.status() != reqwest::StatusCode::SERVICE_UNAVAILABLE {
+                break response;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the frontend never routed to the returned worker");
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    peer.scheduler_idle().await;
+    frontend.shutdown().await;
+    child.shutdown().await;
+    env.withdrawn("backend", &router).await;
+    peer.shutdown().await;
+}
+
+#[tokio::test]
+async fn vllm_engine_loss_fails_the_process_while_following_readiness() {
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        engine_loss_while_following_readiness(false),
+    )
+    .await
+    .expect("process scenario exceeded its overall deadline");
+}
+
+#[tokio::test]
+async fn vllm_engine_loss_after_withdrawn_readiness_fails_the_process() {
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        engine_loss_while_following_readiness(true),
+    )
+    .await
+    .expect("process scenario exceeded its overall deadline");
+}
+
+/// Following readiness leaves engine loss as it was: vLLM's overall health
+/// (`""`) reporting NOT_SERVING withdraws the worker and the sidecar exits
+/// with 1, also when withdrawn readiness already took it out of routing.
+async fn engine_loss_while_following_readiness(withdraw_readiness_first: bool) {
+    let env = Environment::new().await;
+    let mut peer = vllm::Fixture::start(
+        Controller::default(),
+        FixtureConfig {
+            model: env.model.clone(),
+            ..Default::default()
+        },
+    )
+    .await;
+    // The grace keeps the withdrawn process up while the test observes it.
+    let mut child =
+        env.spawn_with_grace::<vllm::Fixture>(&peer.endpoint(), DisaggregationMode::Aggregated, 5);
+    let router = env.ready("backend").await;
+    if withdraw_readiness_first {
+        peer.set_readiness(false).await;
+        bounded("withdrawn readiness leaves discovery", async {
+            while !env.registrations("backend").await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(child.is_running(), "{}", child.logs());
+    }
+    peer.set_overall_serving(false).await;
+    if !withdraw_readiness_first {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !env.registrations("backend").await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("engine loss did not withdraw the worker\n{}", child.logs()));
+        env.withdrawn("backend", &router).await;
+        assert!(child.is_running(), "withdrawal must precede process exit");
+    }
+    // 1 is the engine-loss error; a forced shutdown (exit 911) would read 143.
+    assert_eq!(child.exit().await.code(), Some(1), "{}", child.logs());
+    assert!(
+        child.logs().contains("vLLM engine lost"),
+        "{}",
+        child.logs()
+    );
+    env.withdrawn("backend", &router).await;
+    peer.shutdown().await;
+}
+
+#[tokio::test]
+async fn vllm_without_readiness_serves_as_before() {
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        without_readiness_serves_as_before(),
+    )
+    .await
+    .expect("process scenario exceeded its overall deadline");
+}
+
+/// vLLM before 0.34.0 has no `readiness` service: the sidecar starts,
+/// registers and serves as before, following nothing.
+async fn without_readiness_serves_as_before() {
+    let env = Environment::new().await;
+    let control = Controller::default();
+    let mut peer = vllm::Fixture::start(
+        control.clone(),
+        FixtureConfig {
+            model: env.model.clone(),
+            ..Default::default()
+        },
+    )
+    .await;
+    peer.remove_readiness().await;
+    let mut child = env.spawn::<vllm::Fixture>(&peer.endpoint(), DisaggregationMode::Aggregated, 5);
+    let router = env.ready("backend").await;
+    healthy::<vllm::Fixture>(&env, &router, &control, "without-readiness").await;
+    assert!(child.is_running(), "{}", child.logs());
+    child.signal(libc::SIGTERM);
+    assert!(child.exit().await.success(), "{}", child.logs());
+    peer.shutdown().await;
+}
+
+#[tokio::test]
+async fn vllm_shutdown_while_withdrawn_never_registers_again() {
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        shutdown_while_withdrawn_never_registers_again(),
+    )
+    .await
+    .expect("process scenario exceeded its overall deadline");
+}
+
+/// A sidecar that gets SIGTERM while withdrawn readiness holds it out of
+/// routing stays out, even when readiness returns during its grace period.
+async fn shutdown_while_withdrawn_never_registers_again() {
+    let env = Environment::new().await;
+    let mut peer = vllm::Fixture::start(
+        Controller::default(),
+        FixtureConfig {
+            model: env.model.clone(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut child =
+        env.spawn_with_grace::<vllm::Fixture>(&peer.endpoint(), DisaggregationMode::Aggregated, 5);
+    let router = env.ready("backend").await;
+    peer.set_readiness(false).await;
+    bounded("withdrawn readiness leaves discovery", async {
+        while !env.registrations("backend").await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    child.signal(libc::SIGTERM);
+    bounded("graceful shutdown begins", async {
+        while !child.logs().contains("orchestration") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    peer.set_readiness(true).await;
+    // Readiness is back while the 5 s grace period keeps the sidecar up.
+    let watch_until = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < watch_until {
+        assert!(
+            env.registrations("backend").await.is_empty(),
+            "a shutting-down sidecar registered again\n{}",
+            child.logs()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(child.is_running(), "{}", child.logs());
+    assert!(child.exit().await.success(), "{}", child.logs());
+    env.withdrawn("backend", &router).await;
+    peer.shutdown().await;
+}
+
 async fn ready(router: &PrefillRouter) {
     bounded("real PrefillRouter availability", async {
         loop {
@@ -1462,8 +1758,8 @@ async fn distinct_model_tokenizer_and_alias_are_published() {
     peer.override_discovery(
         Some(Box::new(move |info| {
             info.tokenizer_path = tokenizer_path.clone();
-            info.tool_call_parser = Some("hermes".into());
-            info.reasoning_parser = Some("deepseek_r1".into());
+            info.tool_call_parser = Some("sglang-native-tools".into());
+            info.reasoning_parser = Some("sglang-native-reasoning".into());
         })),
         vec![Box::new(|info| {
             info.served_model_name = "public-alias".into()
@@ -1482,11 +1778,11 @@ async fn distinct_model_tokenizer_and_alias_are_published() {
     assert_eq!(card.effective_context_length(), 32_768);
     assert_eq!(
         card.runtime_config.tool_call_parser.as_deref(),
-        Some("hermes")
+        Some("sglang-native-tools")
     );
     assert_eq!(
         card.runtime_config.reasoning_parser.as_deref(),
-        Some("deepseek_r1")
+        Some("sglang-native-reasoning")
     );
     let TokenizerKind::HfTokenizerJson(file) = card.tokenizer.as_ref().unwrap() else {
         panic!("expected the discovered tokenizer.json");
@@ -1710,8 +2006,8 @@ impl PdDeployment {
         id: &str,
         routing: Option<RoutingHints>,
     ) -> (
-        dynamo_sglang_sidecar::proto::GenerateRequest,
-        dynamo_sglang_sidecar::proto::GenerateRequest,
+        dynamo_sglang::proto::GenerateRequest,
+        dynamo_sglang::proto::GenerateRequest,
     ) {
         let prefill = self.prefill_control.request(id, RequestPlan::default());
         let decode = self.decode_control.request(id, RequestPlan::default());
@@ -1751,8 +2047,8 @@ impl PdDeployment {
 }
 
 /// `(bootstrap_port, bootstrap_room)` on the wire.
-fn port_and_room(wire: &dynamo_sglang_sidecar::proto::GenerateRequest) -> (i64, i64) {
-    use dynamo_sglang_sidecar::proto as pb;
+fn port_and_room(wire: &dynamo_sglang::proto::GenerateRequest) -> (i64, i64) {
+    use dynamo_sglang::proto as pb;
     let one = |value: Option<&pb::OptionalInt64OrList>| match value
         .and_then(|value| value.value.as_ref())
     {
@@ -1773,8 +2069,8 @@ fn assert_named_rank(
     id: &str,
     dp_size: u32,
     router_named: bool,
-    prefill: &dynamo_sglang_sidecar::proto::GenerateRequest,
-    decode: &dynamo_sglang_sidecar::proto::GenerateRequest,
+    prefill: &dynamo_sglang::proto::GenerateRequest,
+    decode: &dynamo_sglang::proto::GenerateRequest,
 ) -> u32 {
     let served: Vec<_> = (0..deployment.prefill.len())
         .flat_map(|node| (0..2).map(move |offset| (node, offset)))

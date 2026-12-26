@@ -109,3 +109,4 @@ Request migration fundamentally changes how the system handles failures, moving 
 - [Request Cancellation Architecture](request-cancellation-architecture.md) - Canceling in-flight requests
 - [Distributed Runtime](../system-architecture/architecture.md#distributed-runtime) - Service discovery architecture that underpins failure detection
 - [Metrics Catalog](../../../../reference/observability/metrics-catalog.mdx#migration) - Migration metrics
+- [Test Fault Handling](test-fault-handling.mdx#kill-a-worker-under-load) - Kill a worker under load and confirm the migrations

@@ -1,0 +1,25 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "dynamo-model-card-types"
+description = "Model card data types the Dynamo frontend protocols read: parser families, structural-tag policy and tensor metadata"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[dependencies]
+# published
+dynamo-parsers = { workspace = true }
+dynamo-parsers-v2 = { workspace = true }
+
+# workspace
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+validator = { workspace = true }
+
+half = { version = "2", features = ["serde", "num-traits"] }

@@ -1,0 +1,85 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 440" class="dyo" role="img" aria-labelledby="dyo-title dyo-desc">
+<title id="dyo-title">KV cache tiers on one worker</title>
+<desc id="dyo-desc">A backend worker keeps KV cache in three tiers: GPU memory, host memory and disk. KV blocks are offloaded from GPU memory to host memory and from host memory to disk, or go directly from GPU memory to disk. Other workers reach a worker&#x27;s host tier through peer or shared access. The worker publishes KV events for every tier to the router, which indexes them.</desc>
+<style>.dyo{--dyo-text:#202020;--dyo-muted:#717171;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#4E7A00;--dyo-gfill:#F7FAEF;--dyo-nfill:#FAFAFA;--dyo-nstroke:#202020;--dyo-sfill:#F7FAEF;--dyo-hover:#E8F2D2;--dyo-pick:#E3F0C4;--dyo-faint:#D9D9D9;}@media (prefers-color-scheme: dark){.dyo{--dyo-text:#E6E6E6;--dyo-muted:#A0A0A0;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#9FD62B;--dyo-gfill:#1F2A12;--dyo-nfill:#1A1A1A;--dyo-nstroke:#E6E6E6;--dyo-sfill:#1F2A12;--dyo-hover:#2C3B19;--dyo-pick:#34481A;--dyo-faint:#4A4A4A;}}
+.dyo{font-family:Inter,system-ui,sans-serif;}
+.dyo rect,.dyo polyline,.dyo path,.dyo polygon,.dyo line{fill:none;}
+.dyo .dyo-gbox{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-gbox-strong{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-pick{fill:var(--dyo-pick);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-nbox{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-shadow{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:1;}
+.dyo .dyo-nshadow{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1;}
+.dyo .dyo-container{fill:none;stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-group{fill:none;stroke:var(--dyo-faint);stroke-width:1.5;stroke-dasharray:2 5;stroke-linecap:round;}
+.dyo .dyo-pool{fill:none;stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-bar{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-chip{fill:none;stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-chip-core{fill:var(--dyo-green);}
+.dyo .dyo-icon{fill:none;stroke:var(--dyo-muted);stroke-width:2;}
+.dyo .dyo-lifeline{stroke:var(--dyo-faint);stroke-width:2;stroke-dasharray:4 6;}
+.dyo .dyo-activation{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-notebox{fill:var(--dyo-nfill);stroke:var(--dyo-faint);stroke-width:1.5;}
+.dyo .dyo-solid{stroke:var(--dyo-text);stroke-width:2;}
+.dyo .dyo-dash{stroke:var(--dyo-dash);stroke-width:2;stroke-dasharray:8 6;}
+.dyo .dyo-green{stroke:var(--dyo-green);stroke-width:2.5;}
+.dyo .dyo-plot{stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-plot-dash{stroke:var(--dyo-dash);stroke-width:3;stroke-dasharray:10 7;}
+.dyo .dyo-axis{stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-mk-text{fill:var(--dyo-text);}
+.dyo .dyo-mk-muted{fill:var(--dyo-dash);}
+.dyo .dyo-mk-green{fill:var(--dyo-green);}
+.dyo .dyo-step{fill:var(--dyo-green);stroke:none;}
+.dyo .dyo-diamond{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-terminal{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo text{fill:var(--dyo-text);}
+.dyo .t-title{font-size:20.0px;font-weight:700;}
+.dyo .t-gtitle{font-size:20.0px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-name{font-size:18.0px;font-weight:700;}
+.dyo .t-gname{font-size:18.0px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-body{font-size:17.0px;}
+.dyo .t-sub{font-size:16.0px;fill:var(--dyo-muted);}
+.dyo .t-label{font-size:16.0px;fill:var(--dyo-muted);}
+.dyo .t-label-strong{font-size:16.0px;}
+.dyo .t-italic{font-size:16.0px;font-style:italic;fill:var(--dyo-muted);}
+.dyo .t-mono{font-size:16.0px;font-family:"JetBrains Mono",ui-monospace,Menlo,monospace;}
+.dyo .t-section{font-size:16.0px;font-weight:700;letter-spacing:0.06em;fill:var(--dyo-gtext);}
+.dyo .t-small{font-size:16.0px;fill:var(--dyo-muted);}
+.dyo .t-step{font-size:16.0px;font-weight:700;fill:#FFFFFF;}
+</style>
+<defs>
+<marker id="ah-solid" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-text"/></marker>
+<marker id="ah-dash" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-muted"/></marker>
+<marker id="ah-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-green"/></marker>
+</defs>
+<rect x="20" y="30" width="800" height="220" class="dyo-gbox"/>
+<text x="40" y="66" text-anchor="start" class="t-gtitle">BACKEND WORKER</text>
+<rect x="40" y="130" width="190" height="90" class="dyo-pool"/>
+<text x="135" y="167.3" text-anchor="middle" class="t-name">GPU memory</text>
+<text x="135" y="195.3" text-anchor="middle" class="t-sub">Serves the request</text>
+<rect x="325" y="130" width="190" height="90" class="dyo-pool"/>
+<text x="420" y="167.3" text-anchor="middle" class="t-name">Host memory</text>
+<text x="420" y="195.3" text-anchor="middle" class="t-sub">Larger, fast recall</text>
+<rect x="610" y="130" width="190" height="90" class="dyo-pool"/>
+<text x="705" y="167.3" text-anchor="middle" class="t-name">Disk</text>
+<text x="705" y="195.3" text-anchor="middle" class="t-sub">Largest, slowest</text>
+<polyline points="230,175 321,175" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="275.5" y="165" text-anchor="middle" class="t-label-strong">Offload</text>
+<polyline points="515,175 606,175" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="560.5" y="165" text-anchor="middle" class="t-label-strong">Offload</text>
+<polyline points="135,130 135,100 705,100 705,126" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="420" y="90" text-anchor="middle" class="t-label-strong">Direct offload</text>
+<rect x="30" y="330" width="210" height="84" class="dyo-gbox"/>
+<text x="135" y="365" text-anchor="middle" class="t-gtitle">ROUTER</text>
+<text x="135" y="393" text-anchor="middle" class="t-sub">Indexes every tier</text>
+<polyline points="135,250 135,326" class="dyo-dash" marker-end="url(#ah-dash)"/>
+<text x="147" y="278" text-anchor="start" class="t-label">KV events</text>
+<text x="147" y="303" text-anchor="start" class="t-italic">Stored · removed · per tier</text>
+<rect x="305" y="330" width="230" height="84" class="dyo-nbox"/>
+<text x="420" y="364.3" text-anchor="middle" class="t-name">OTHER WORKERS</text>
+<text x="420" y="392.3" text-anchor="middle" class="t-sub">Peers or shared storage</text>
+<polyline points="420,220 420,326" class="dyo-solid" marker-end="url(#ah-solid)" marker-start="url(#ah-solid)"/>
+<text x="432" y="296" text-anchor="start" class="t-label-strong">Peer or shared access</text>
+</svg>

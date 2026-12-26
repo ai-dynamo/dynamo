@@ -67,7 +67,7 @@ checkout. Each launcher starts a frontend on port 8000 and one aggregated worker
     Aggregated video on SGLang requires `--frontend-decoding` and a CUDA
     device. SGLang XPU images omit the frontend decoder. For H.264 or H.265 on
     Qwen2-family models, use the disaggregated encode-worker flow in
-    [SGLang Multimodal](../../developer-guide/knowledge-base/modular-components/backends/sglang/multimodal.md).
+    [SGLang Multimodal](../../developer-guide/knowledge-base/modular-components/backends/multimodal.mdx).
   </Tab>
   <Tab title="TensorRT-LLM" language="trtllm">
     Requires a working [TensorRT-LLM backend setup](../../developer-guide/knowledge-base/modular-components/backends/tensorrt-llm/overview.md).
@@ -78,7 +78,7 @@ checkout. Each launcher starts a frontend on port 8000 and one aggregated worker
 
     The launcher serves `Qwen/Qwen2-VL-7B-Instruct`. Set
     `"model": "Qwen/Qwen2-VL-7B-Instruct"` in the request below. See
-    [TensorRT-LLM Multimodal](../../developer-guide/knowledge-base/modular-components/backends/tensorrt-llm/multimodal.md)
+    [TensorRT-LLM Multimodal](../../developer-guide/knowledge-base/modular-components/backends/multimodal.mdx)
     for other models.
 
     TensorRT-LLM has no frontend video decoding, and the runtime image ships no

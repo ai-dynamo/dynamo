@@ -5,7 +5,7 @@
 End-to-end realtime WebSocket test for the vLLM-Omni realtime bridge.
 
 A launched ``dynamo.frontend`` discovers a mock-Omni realtime worker (the real
-``RealtimeOmniHandler`` backed by a fake AsyncOmni that echoes audio) and
+``RealtimeOmniHandler`` backed by a fake DuplexOmni session that echoes audio) and
 installs a typed realtime PushRouter to it. A WebSocket client connects to
 ``/v1/realtime``, drives OpenAI Realtime client events, and asserts the
 spec-shaped server events come back — exercising the full bridge without a GPU

@@ -7,7 +7,7 @@
 ### Issues and Ongoing Work
 
 - Closes #XXXX
-  <!-- The `PR Issue Link` check verifies this. It is advisory today and becomes required when `release/1.7.0` is cut. -->
+  <!-- The `PR Issue Link` check verifies this on PRs targeting `main`. -->
 
 <details>
 <summary>Pull Request Checklist</summary>

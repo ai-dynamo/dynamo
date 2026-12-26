@@ -14,22 +14,15 @@
 pub mod actions;
 pub mod arena;
 pub mod nixl;
-#[cfg(target_os = "linux")]
-pub mod numa;
 
 /// Offset-based buffer views into underlying storage.
 pub mod offset;
 
-/// CUDA memory pool utilities.
-pub mod pool;
-
 /// Common imports for working with memory types.
 pub mod prelude;
 
-mod device;
 mod disk;
 mod external;
-mod pinned;
 mod system;
 mod tensor;
 
@@ -37,14 +30,9 @@ mod tensor;
 mod tests;
 
 pub use arena::{ArenaAllocator, ArenaBuffer, ArenaError};
-pub use device::DeviceStorage;
 pub use disk::DiskStorage;
 pub use external::ExternalDeviceMemory;
-#[cfg(target_os = "linux")]
-pub use numa::{NumaNode, is_numa_disabled, is_numa_enabled};
 pub use offset::OffsetBuffer;
-pub use pinned::PinnedStorage;
-pub use pool::{CudaMemPool, CudaMemPoolBuilder};
 pub use system::SystemStorage;
 pub use tensor::{TensorDescriptor, TensorDescriptorExt};
 
@@ -97,10 +85,6 @@ pub enum StorageError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
-    // #[cfg(feature = "cuda")]
-    #[error("CUDA error: {0}")]
-    Cuda(#[from] cudarc::driver::DriverError),
-
     #[error("NIXL error: {0}")]
     Nixl(#[from] nixl_sys::NixlError),
 }
@@ -112,11 +96,9 @@ pub enum StorageKind {
     System,
 
     /// CUDA pinned host memory
-    // #[cfg(feature = "cuda")]
     Pinned,
 
     /// CUDA device memory with device ID
-    // #[cfg(feature = "cuda")]
     Device(u32),
 
     /// Disk-backed memory (mmap)

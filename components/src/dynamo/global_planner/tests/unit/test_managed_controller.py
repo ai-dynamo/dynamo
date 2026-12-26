@@ -4,7 +4,10 @@
 """Transfers exercise actual target/observation skew, including uncertain writes."""
 
 import asyncio
+import os
+import signal
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -330,6 +333,88 @@ async def test_worker_restart_outside_transfer_defers_planning(controller, capac
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("max_total_gpus", [16, 24], ids=["at_ceiling", "headroom"])
+async def test_graceful_worker_replacement_outside_transfer_defers_planning(
+    policy, capacity, max_total_gpus
+):
+    """A deleted worker overlaps its replacement until its grace period ends."""
+    data = policy.model_dump()
+    data.update(min_total_gpus=8, max_total_gpus=max_total_gpus)
+    controller = ManagedAllocationController(
+        AllocationPolicy.model_validate(data), capacity
+    )
+    await controller.reconcile_once()
+    capacity.snapshots["batch"] = replace(
+        capacity.snapshots["batch"],
+        observed_replicas=3,
+        ready_replicas=1,
+        terminating_replicas=1,
+        settled=False,
+    )
+    controller.submit("interactive", 3, "i1")
+    await controller.reconcile_once()
+    assert controller.phase == "ready" and controller.active is None
+    assert controller.status("batch").allocation.terminating_replicas == 1
+    assert capacity.writes == []
+
+    capacity.settle("batch")
+    await controller.reconcile_once()
+    assert controller.phase == "ready" and controller.active is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("max_total_gpus", [16, 24], ids=["at_ceiling", "headroom"])
+async def test_extra_worker_that_outlives_a_replacement_stops_mutations(
+    policy, capacity, max_total_gpus
+):
+    data = policy.model_dump()
+    data.update(min_total_gpus=8, max_total_gpus=max_total_gpus)
+    controller = ManagedAllocationController(
+        AllocationPolicy.model_validate(data), capacity
+    )
+    await controller.reconcile_once()
+    capacity.snapshots["batch"] = replace(
+        capacity.snapshots["batch"],
+        observed_replicas=3,
+        terminating_replicas=1,
+        settled=False,
+    )
+    await controller.reconcile_once()
+    assert controller.phase == "ready"
+
+    # The old Pod is gone, yet the pool still holds a worker nobody granted.
+    capacity.snapshots["batch"] = replace(
+        capacity.snapshots["batch"], terminating_replicas=0
+    )
+    await controller.reconcile_once()
+    assert controller.phase == "recovery_required"
+    assert capacity.writes == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("donor_settled", [False, True], ids=["ceiling", "expected"])
+async def test_worker_replacement_during_transfer_still_stops_mutations(
+    controller, capacity, donor_settled
+):
+    controller.submit("interactive", 3, "i1")
+    await controller.reconcile_once()
+    assert controller.active is not None and capacity.writes == [("batch", 1)]
+    if donor_settled:
+        # Back under the ceiling, so only the per-pool check can catch it.
+        capacity.settle("batch")
+    capacity.snapshots["interactive"] = replace(
+        capacity.snapshots["interactive"],
+        observed_replicas=3,
+        ready_replicas=1,
+        terminating_replicas=1,
+        settled=False,
+    )
+    await controller.reconcile_once()
+    assert controller.phase == "recovery_required"
+    assert capacity.writes == [("batch", 1)]
+
+
+@pytest.mark.asyncio
 async def test_incomplete_observation_is_not_zero_capacity(controller, capacity):
     del capacity.snapshots["batch"]
     controller.submit("interactive", 3, "i1")
@@ -483,45 +568,81 @@ def test_positive_live_minimum_required(policy):
         )
 
 
+class Endpoint:
+    def __init__(self, runtime, name):
+        self.runtime = runtime
+        self.name = name
+
+    async def serve_endpoint(self, callback, **kwargs):
+        self.runtime.serve_tasks.append(asyncio.current_task())
+        self.runtime.endpoints[self.name] = callback
+        if len(self.runtime.endpoints) == self.runtime.endpoint_count:
+            self.runtime.registered.set()
+        # Like the real runtime, serving ends only when the runtime shuts down.
+        await self.runtime.stopped.wait()
+        if self.runtime.drain_error is not None:
+            raise self.runtime.drain_error
+
+
+class Runtime:
+    def __init__(self, endpoint_count=3):
+        self.endpoint_count = endpoint_count
+        self.drain_error = None
+        self.endpoints = {}
+        self.serve_tasks = []
+        self.registered = asyncio.Event()
+        self.stopped = asyncio.Event()
+        self.shutdowns = 0
+
+    def endpoint(self, name):
+        return Endpoint(self, name)
+
+    def shutdown(self):
+        self.shutdowns += 1
+        self.stopped.set()
+
+
+def start_entrypoint(monkeypatch, policy, capacity, controller, managed=True):
+    monkeypatch.setenv("DYN_NAMESPACE", "global-infra")
+    monkeypatch.setenv("POD_NAMESPACE", "prod")
+    if managed:
+        monkeypatch.setattr(
+            gp_main, "ManagedKubernetesCapacity", lambda *args: capacity
+        )
+        monkeypatch.setattr(
+            gp_main, "ManagedAllocationController", lambda *args, **kwargs: controller
+        )
+        config = GlobalPlannerConfig(
+            managed_allocation=ManagedAllocationConfig(
+                policy=policy,
+                caller_namespaces={"interactive": "chat", "batch": "jobs"},
+            )
+        )
+        runtime = Runtime()
+    else:
+        monkeypatch.setattr(
+            gp_main,
+            "ScaleRequestHandler",
+            lambda **kwargs: SimpleNamespace(scale_request=lambda request: None),
+        )
+        config = GlobalPlannerConfig(no_operation=True)
+        runtime = Runtime(endpoint_count=2)
+    task = asyncio.create_task(gp_main.main.__wrapped__(runtime, config))
+    return runtime, task
+
+
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
 async def test_managed_entrypoint_serves_status_while_controller_runs(
     policy, capacity, monkeypatch
 ):
-    registered = asyncio.Event()
-    endpoints = {}
     controller = ManagedAllocationController(
         policy, capacity, poll_interval_seconds=0.001
     )
-
-    class Endpoint:
-        async def serve_endpoint(self, callback, **kwargs):
-            endpoints[self.name] = callback
-            if len(endpoints) == 3:
-                registered.set()
-            await asyncio.Event().wait()
-
-    class Runtime:
-        def endpoint(self, name):
-            endpoint = Endpoint()
-            endpoint.name = name
-            return endpoint
-
-    monkeypatch.setenv("DYN_NAMESPACE", "global-infra")
-    monkeypatch.setenv("POD_NAMESPACE", "prod")
-    monkeypatch.setattr(gp_main, "ManagedKubernetesCapacity", lambda *args: capacity)
-    monkeypatch.setattr(
-        gp_main, "ManagedAllocationController", lambda *args, **kwargs: controller
-    )
-    config = GlobalPlannerConfig(
-        managed_allocation=ManagedAllocationConfig(
-            policy=policy, caller_namespaces={"interactive": "chat", "batch": "jobs"}
-        )
-    )
-    task = asyncio.create_task(gp_main.main.__wrapped__(Runtime(), config))
+    runtime, task = start_entrypoint(monkeypatch, policy, capacity, controller)
     try:
-        await asyncio.wait_for(registered.wait(), 2)
-        assert set(endpoints) == {
+        await asyncio.wait_for(runtime.registered.wait(), 2)
+        assert set(runtime.endpoints) == {
             f"global-infra.GlobalPlanner.{name}"
             for name in ("scale_request", "allocation_status", "health")
         }
@@ -532,3 +653,168 @@ async def test_managed_entrypoint_serves_status_while_controller_runs(
         with pytest.raises(asyncio.CancelledError):
             await task
     assert controller.phase == "recovery_required"
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize(
+    "sig, state",
+    [
+        pytest.param(sig, state, id=f"{sig.name}-{state}")
+        for sig, state in (
+            (signal.SIGTERM, "idle"),
+            (signal.SIGINT, "idle"),
+            (signal.SIGTERM, "pending_demand"),
+            (signal.SIGINT, "pending_demand"),
+            (signal.SIGTERM, "legacy"),
+        )
+    ],
+)
+async def test_entrypoint_stops_on_signal(policy, capacity, monkeypatch, sig, state):
+    """As container PID 1 the Global Planner only stops on SIGTERM if it
+    handles the signal itself; the kernel drops it otherwise. The sentinel
+    handler stands in for that: without a handler in main the signal is
+    swallowed and main keeps running."""
+    swallowed = []
+    original = signal.signal(sig, lambda signum, frame: swallowed.append(signum))
+    controller = ManagedAllocationController(
+        policy, capacity, poll_interval_seconds=0.001
+    )
+    release = asyncio.Event()
+    runtime, task = start_entrypoint(
+        monkeypatch, policy, capacity, controller, managed=state != "legacy"
+    )
+    try:
+        await asyncio.wait_for(runtime.registered.wait(), 2)
+        if state == "pending_demand":
+            entered = asyncio.Event()
+
+            async def blocked_observe():
+                entered.set()
+                await release.wait()
+                return dict(capacity.snapshots)
+
+            capacity.observe = blocked_observe
+            controller.submit("interactive", 3, "i1")
+            await asyncio.wait_for(entered.wait(), 2)
+        writes = list(capacity.writes)
+
+        os.kill(os.getpid(), sig)
+        await asyncio.wait_for(runtime.stopped.wait(), 2)
+        release.set()
+        await asyncio.wait_for(task, 5)
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        signal.signal(sig, original)
+
+    assert swallowed == []
+    assert runtime.shutdowns == 1
+    assert capacity.writes == writes
+    if state != "legacy":
+        assert controller.phase == "recovery_required"
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_entrypoint_signal_stop_reports_drain_failure(
+    policy, capacity, monkeypatch
+):
+    """An endpoint that fails while draining after a signal must fail main,
+    not end it as a clean stop."""
+    original = signal.signal(signal.SIGTERM, lambda signum, frame: None)
+    controller = ManagedAllocationController(
+        policy, capacity, poll_interval_seconds=0.001
+    )
+    runtime, task = start_entrypoint(monkeypatch, policy, capacity, controller)
+    runtime.drain_error = RuntimeError("drain failed")
+    try:
+        await asyncio.wait_for(runtime.registered.wait(), 2)
+        os.kill(os.getpid(), signal.SIGTERM)
+        with pytest.raises(RuntimeError, match="drain failed"):
+            await asyncio.wait_for(task, 5)
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        signal.signal(signal.SIGTERM, original)
+    assert runtime.shutdowns == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_managed_entrypoint_stops_controller_when_endpoints_return(
+    policy, capacity, monkeypatch
+):
+    """Runtime shutdown stops the controller before it can scale again."""
+    controller = ManagedAllocationController(
+        policy, capacity, poll_interval_seconds=0.001
+    )
+    runtime, task = start_entrypoint(monkeypatch, policy, capacity, controller)
+    try:
+        await asyncio.wait_for(runtime.registered.wait(), 2)
+        runtime.shutdown()
+        await asyncio.wait_for(task, 2)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert controller.phase == "recovery_required"
+    assert controller.reason.startswith("controller stopped")
+    writes = list(capacity.writes)
+    controller.submit("interactive", 3, "i1")
+    assert capacity.writes == writes
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_managed_entrypoint_cancels_endpoints_when_controller_fails(
+    policy, capacity, monkeypatch
+):
+    """A controller failure reaches the caller and stops every endpoint."""
+    controller = ManagedAllocationController(
+        policy, capacity, poll_interval_seconds=0.001
+    )
+    runtime, task = start_entrypoint(monkeypatch, policy, capacity, controller)
+    try:
+        await asyncio.wait_for(runtime.registered.wait(), 2)
+        capacity.error = RuntimeError("controller bug")
+        with pytest.raises(RuntimeError, match="controller bug"):
+            await asyncio.wait_for(task, 2)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert controller.phase == "recovery_required"
+    assert all(endpoint_task.cancelled() for endpoint_task in runtime.serve_tasks)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("cancel_controller", [False, True])
+async def test_managed_entrypoint_reports_error_when_both_tasks_finish(
+    policy, capacity, monkeypatch, cancel_controller
+):
+    """Controller errors take precedence; cancellation leaves endpoint errors visible."""
+    controller = ManagedAllocationController(
+        policy, capacity, poll_interval_seconds=0.001
+    )
+    runtime, task = start_entrypoint(monkeypatch, policy, capacity, controller)
+
+    async def finish_controller():
+        await runtime.stopped.wait()
+        if cancel_controller:
+            raise asyncio.CancelledError()
+        raise RuntimeError("controller bug")
+
+    monkeypatch.setattr(controller, "run", finish_controller)
+    runtime.drain_error = RuntimeError("endpoint bug")
+    try:
+        await asyncio.wait_for(runtime.registered.wait(), 2)
+        runtime.shutdown()
+        expected = "endpoint bug" if cancel_controller else "controller bug"
+        with pytest.raises(RuntimeError, match=expected):
+            await asyncio.wait_for(task, 2)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

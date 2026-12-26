@@ -1,0 +1,3106 @@
+{
+  "schema_version": 2,
+  "provenance": {
+    "date": "2026-12-07",
+    "date_note": "UTC; the day of the leaderboard runs of Dynamo-planner, KEDA and Reactive",
+    "simulator": "aisim 0.15.0.dev202611230000000114",
+    "packages": {"autoscaling-arena": "0.1.0", "ai-dynamo": "1.8.0", "ai-dynamo-runtime": "1.8.0", "aisim": "0.15.0.dev202611230000000114"},
+    "ranking_rule": "Within a case the six planners (Dynamo-planner, Dynamo-MPC, Dynamo-Agent, Static, KEDA, Reactive) are ranked by goodput_per_gpu, higher is better; exact ties share the average rank. Dynamo-MPC's score is that of its per-trace runs; the scores of the other five planners are their rows of the two run CSVs. This is the rule of the standings in the gym README. A rank given for an untuned or default run puts that run in its planner's seat; the other five planners keep these scores. A mean rank is the mean over the cases counted in the same row (the 30 cases of a topology unless `cases` says otherwise).",
+    "rank_sources": {
+      "Dynamo-MPC": "leaderboards/60traces/dynamo-mpc-per-trace-runs.csv",
+      "other planners": ["leaderboards/60traces/aggregated-runs.csv", "leaderboards/60traces/disaggregated-runs.csv"],
+      "scale_events": "leaderboards/60traces/inputs/results.json"
+    },
+    "configuration_files": {
+      "Dynamo-planner": "configs/60traces/dynamo-planner-config.json",
+      "KEDA": "configs/60traces/keda-config.json",
+      "Reactive": "configs/60traces/reactive-config.json"
+    },
+    "selection": {
+      "score": "goodput_per_gpu on the case itself, on this simulator release (in-sample)",
+      "dynamo_planner": {
+        "rule": "The configuration with the highest goodput_per_gpu on the case among the configurations that passed two checks. First, a second run of the same configuration gave the same score; for a pick that the second check put in the place of a higher-scoring configuration, the run that was repeated is that of the higher-scoring configuration. Second, runs next to it supported the score: either the configuration has the best mean score of its case's shortlist, to within 0.5 %, in runs with another sample window of the perf model's regression fit, or, with fewer than two such runs that change the replay, a configuration that differs in one key reaches at least 0.98 of its score. For 10 of the 14 picks checked through such a configuration, the same settings at two other values of load_adjustment_interval_seconds also each had to reach 0.98 of the score. A configuration without a scale event equals Static and needed no second check. A higher-scoring configuration that failed the second check, or whose lead on the score and in the runs next to it was not above 0.5 %, was not selected.",
+        "configurations_compared": {
+          "counted": "distinct planner_config mappings with a finished run on the case, the pick included; on HT cases only mappings that set ais_perf_model; runs that were never candidates are not counted, among them repeat runs, perturbation runs and 1,109 probe runs that tried further settings on 20 cases",
+          "min": 15,
+          "max": 288,
+          "total": 11283
+        },
+        "picks_with_the_highest_score_compared": 49,
+        "picks_below_a_compared_configuration": 11,
+        "checks": {
+          "second_run_same_score": 56,
+          "second_run_of_the_replaced_configuration_same_score": 4,
+          "best_of_shortlist_under_perturbed_fit_window": 42,
+          "neighbouring_configuration_at_0.98_or_more": 14,
+          "no_scale_event_equals_static": 4
+        }
+      },
+      "keda": {
+        "rule": "The setting with the highest goodput_per_gpu on the case among the settings that finished on it, the adapter's defaults included where they finished.",
+        "settings_compared": {"counted": "distinct settings with a finished run on the case, the pick included", "min": 12, "max": 193, "total": 9584},
+        "cases_with_several_settings_at_the_highest_score": 17
+      },
+      "reactive": {
+        "rule": "The setting with the highest goodput_per_gpu on the case among the settings that finished on it, the adapter's defaults included where they finished.",
+        "settings_compared": {"counted": "distinct settings with a finished run on the case, the pick included", "min": 11, "max": 151, "total": 7323},
+        "cases_with_several_settings_at_the_highest_score": 16
+      }
+    },
+    "leaderboard_runs": {
+      "note": "Each selected configuration, and Static, was run again for the leaderboard. Counted here: leaderboard runs whose goodput_per_gpu equals that of the selection run.",
+      "runs": 240,
+      "same_goodput_per_gpu_as_selection_run": 240,
+      "by_planner": {"Dynamo-planner": 60, "KEDA": 60, "Reactive": 60, "Static": 60}
+    },
+    "untuned": "Dynamo-planner with no planner_config key set (the gym's defaults; no ais_perf_model on HT cases), one run per case on this simulator release.",
+    "default_settings": "KEDA and Reactive with no setting (the adapter's defaults), one run per case on this simulator release. The two default runs on D-HT-L01 did not finish; their values are null and the default summary rows of disaggregated serving cover the other 29 cases.",
+    "other_planners": "Dynamo-MPC and Dynamo-Agent were not run for this record. Dynamo-MPC's score is that of its per-trace runs; Dynamo-Agent's is that of its saved results.",
+    "leaderboard_pages": {
+      "note": "The leaderboard pages and leaderboard-summary.csv rank Dynamo-Agent from its runs of 2026-12-05 and 2026-12-06 (UTC) on this simulator release, not from the earlier results this record takes its score from, so their ranks differ from this record's.",
+      "dynamo_planner_mean_rank": {"aggregated": 2.1333333333333333, "disaggregated": 1.4666666666666666},
+      "cases_where_dynamo_planner_has_another_rank": [
+        "A-HT-S04",
+        "A-HT-S05",
+        "A-HT-S09",
+        "D-HT-L02",
+        "D-HT-L03",
+        "D-HT-S02",
+        "D-HT-S03",
+        "D-HT-S05",
+        "D-HT-S06"
+      ]
+    }
+  },
+  "summary": {
+    "aggregated": {
+      "untuned": {
+        "cases": 30,
+        "mean_rank": 5.033333333333333,
+        "mean_rank_ht": 5.2,
+        "mean_rank_lc": 4.866666666666666,
+        "rank1_cases": 0,
+        "mean_good_rate": 0.8036332186408082
+      },
+      "per_case": {
+        "cases": 30,
+        "mean_rank": 2.1666666666666665,
+        "mean_rank_ht": 2.7666666666666666,
+        "mean_rank_lc": 1.5666666666666667,
+        "rank1_cases": 12,
+        "mean_good_rate": 0.6770891604888115
+      }
+    },
+    "disaggregated": {
+      "untuned": {
+        "cases": 30,
+        "mean_rank": 4.45,
+        "mean_rank_ht": 4.833333333333333,
+        "mean_rank_lc": 4.066666666666666,
+        "rank1_cases": 4,
+        "mean_good_rate": 0.5425806232744812
+      },
+      "per_case": {
+        "cases": 30,
+        "mean_rank": 1.6666666666666667,
+        "mean_rank_ht": 2.066666666666667,
+        "mean_rank_lc": 1.2666666666666666,
+        "rank1_cases": 19,
+        "mean_good_rate": 0.7545661205230506
+      }
+    }
+  },
+  "cases": [
+    {
+      "case_id": "A-HT-L01",
+      "topology": "aggregated",
+      "regime": "HT",
+      "planner_config": {
+        "ais_perf_model": {
+          "roles": {
+            "aggregated": {
+              "attention_dp": 8,
+              "backend": "vllm",
+              "estimation_mode": "fpm_regression",
+              "model": "dynamo-planner:dynamo",
+              "system": "unprofiled"
+            }
+          }
+        },
+        "load_scaling_down_sensitivity": 35
+      },
+      "goodput_per_gpu": 0.08249683920373485,
+      "good_rate": 0.43099888392857144,
+      "gpu_hours": 1560.3628119872533,
+      "scale_events": 5759,
+      "rank": 3.0,
+      "ratio_to_best_rival": 0.714073,
+      "best_rivals": ["Reactive"],
+      "best_rival_goodput_per_gpu": 0.11552994858993641,
+      "configurations_compared": 154,
+      "configurations_with_higher_score": 8,
+      "highest_compared_score_ratio": 1.318541,
+      "untuned": {"goodput_per_gpu": 0.07521583808758725, "good_rate": 0.2987639508928571, "rank": 3.0}
+    },
+    {
+      "case_id": "A-HT-L02",
+      "topology": "aggregated",
+      "regime": "HT",
+      "planner_config": {
+        "ais_perf_model": {
+          "roles": {
+            "aggregated": {
+              "attention_dp": 8,
+              "backend": "vllm",
+              "estimation_mode": "fpm_regression",
+              "model": "dynamo-planner:dynamo",
+              "system": "unprofiled"
+            }
+          }
+        },
+        "decode_scale_down_kv_rate": 0.025,
+        "decode_scale_up_kv_rate": 0.05,
+        "load_adjustment_interval_seconds": 10,
+        "load_scale_cooldown_seconds": 0.0,
+        "load_scale_down_hold_share_ticks": 0.0,
+        "optimization_target": "load"
+      },
+      "goodput_per_gpu": 0.21108824247125738,
+      "good_rate": 0.8047965425010577,
+      "gpu_hours": 1809.9092165570382,
+      "scale_events": 2396,
+      "rank": 4.0,
+      "ratio_to_best_rival": 0.952386,
+      "best_rivals": ["Reactive"],
+      "best_rival_goodput_per_gpu": 0.2216414557624909,
+      "configurations_compared": 168,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.11803629167290756, "good_rate": 0.9024617593759088, "rank": 6.0}
+    },
+    {
+      "case_id": "A-HT-L03",
+      "topology": "aggregated",
+      "regime": "HT",
+      "planner_config": {
+        "ais_perf_model": {
+          "roles": {
+            "aggregated": {
+              "attention_dp": 8,
+              "backend": "vllm",
+              "estimation_mode": "fpm_regression",
+              "model": "dynamo-planner:dynamo",
+              "system": "unprofiled"
+            }
+          }
+        },
+        "load_adjustment_interval_seconds": 3,
+        "load_scale_cooldown_seconds": 1800,
+        "load_scaling_down_sensitivity": 50
+      },
+      "goodput_per_gpu": 0.06186092401763856,
+      "good_rate": 0.7502774694783574,
+      "gpu_hours": 291.40635955464677,
+      "scale_events": 4,
+      "rank": 2.0,
+      "ratio_to_best_rival": 0.969033,
+      "best_rivals": ["KEDA"],
+      "best_rival_goodput_per_gpu": 0.06383779274427329,
+      "configurations_compared": 283,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.060645862551505635, "good_rate": 0.766093229744728, "rank": 3.0}
+    },
+    {
+      "case_id": "A-HT-L04",
+      "topology": "aggregated",
+      "regime": "HT",
+      "planner_config": {
+        "ais_perf_model": {
+          "roles": {
+            "aggregated": {
+              "attention_dp": 8,
+              "backend": "vllm",
+              "estimation_mode": "fpm_regression",
+              "model": "dynamo-planner:dynamo",
+              "system": "unprofiled"
+            }
+          }
+        },
+        "load_adjustment_interval_seconds": 20,
+        "load_scale_cooldown_seconds": 900,
+        "load_scaling_down_sensitivity": 50
+      },
+      "goodput_per_gpu": 0.03589452867117376,
+      "good_rate": 0.6168294515401953,
+      "gpu_hours": 38.120944444444454,
+      "scale_events": 1,
+      "rank": 3.0,
+      "ratio_to_best_rival": 0.98775,
+      "best_rivals": ["Reactive"],
+      "best_rival_goodput_per_gpu": 0.036339694553586495,
+      "configurations_compared": 278,
+      "configurations_with_higher_score": 8,
+      "highest_compared_score_ratio": 1.000855,
+      "untuned": {"goodput_per_gpu": 0.03520355883042571, "good_rate": 0.6805659904833459, "rank": 4.0}
+    },
+    {
+      "case_id": "A-HT-L05",
+      "topology": "aggregated",
+      "regime": "HT",
+      "planner_config": {
+        "ais_perf_model": {
+          "roles": {
+            "aggregated": {
+              "attention_dp": 8,
+              "backend": "vllm",
+              "estimation_mode": "fpm_regression",
+              "model": "dynamo-planner:dynamo",
+              "system": "unprofiled"
+            }
+          }
+        },
+        "load_agg_itl_estimate": "expected",
+        "load_scale_cooldown_seconds": 1800,
+        "load_scaling_down_sensitivity": 100
+      },
+      "goodput_per_gpu": 0.03545131132610946,
+      "good_rate": 0.5229203470017079,
+      "gpu_hours": 2233.5641423639136,
+      "scale_events": 48,
+      "rank": 2.0,
+      "ratio_to_best_rival": 0.990562,
+      "best_rivals": ["KEDA"],
+      "best_rival_goodput_per_gpu": 0.03578910409775989,
+      "configurations_compared": 168,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.029908670234965472, "good_rate": 0.7204082718339029, "rank": 6.0}
+    },
+    {
+      "case_id": "A-HT-S01",
+      "topology": "aggregated",
+      "regime": "HT",
+      "planner_config": {
+        "ais_perf_model": {
+          "roles": {
+            "aggregated": {
+              "attention_dp": 8,
+              "backend": "vllm",
+              "estimation_mode": "fpm_regression",
+              "model": "dynamo-planner:dynamo",
+              "system": "unprofiled"
+            }
+          }
+        },
+        "decode_scale_down_kv_rate": 0.05,
+        "decode_scale_up_kv_rate": 0.1,
+        "load_adjustment_interval_seconds": 3,
+        "load_scale_cooldown_seconds": 0.0,
+        "load_scale_down_hold_share_ticks": 0.0,
+        "optimization_target": "load"
+      },
+      "goodput_per_gpu": 0.10884446065193826,
+      "good_rate": 0.7963179644647048,
+      "gpu_hours": 300.4746388020951,
+      "scale_events": 2769,
+      "rank": 2.0,
+      "ratio_to_best_rival": 0.988013,
+      "best_rivals": ["Reactive"],
+      "best_rival_goodput_per_gpu": 0.11016504564643387,
+      "configurations_compared": 265,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.09153559012504092, "good_rate": 0.8468208287961692, "rank": 3.0}
+    },
+    {
+      "case_id": "A-HT-S02",
+      "topology": "aggregated",
+      "regime": "HT",
+      "planner_config": {
+        "ais_perf_model": {
+          "roles": {
+            "aggregated": {
+              "attention_dp": 8,
+              "backend": "vllm",
+              "estimation_mode": "fpm_regression",
+              "model": "dynamo-planner:dynamo",
+              "system": "unprofiled"
+            }
+          }
+        },
+        "load_adjustment_interval_seconds": 2,
+        "load_agg_itl_estimate": "expected",
+        "load_scale_cooldown_seconds": 3600,
+        "load_scaling_down_sensitivity": 20
+      },
+      "goodput_per_gpu": 0.18454310256605594,
+      "good_rate": 0.7397804791365467,
+      "gpu_hours": 322.71593558303107,
+      "scale_events": 5,
+      "rank": 1.0,
+      "ratio_to_best_rival": 1.015496,
+      "best_rivals": ["Dynamo-Agent"],
+      "best_rival_goodput_per_gpu": 0.1817270543833303,
+      "configurations_compared": 239,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.09812469603842797, "good_rate": 0.9551607415816405, "rank": 6.0}
+    },
+    {
+      "case_id": "A-HT-S03",
+      "topology": "aggregated",
+      "regime": "HT",
+      "planner_config": {
+        "ais_perf_model": {
+          "roles": {
+            "aggregated": {
+              "attention_dp": 8,
+              "backend": "vllm",
+              "estimation_mode": "fpm_regression",
+              "model": "dynamo-planner:dynamo",
+              "system": "unprofiled"
+            }
+          }
+        },
+        "load_agg_itl_estimate": "expected",
+        "load_scale_cooldown_seconds": 120,
+        "load_scaling_down_sensitivity": 20
+      },
+      "goodput_per_gpu": 0.2275875289351852,
+      "good_rate": 0.4996506128568116,
+      "gpu_hours": 384.0,
+      "scale_events": 0,
+      "rank": 5.0,
+      "ratio_to_best_rival": 0.82911,
+      "best_rivals": ["KEDA"],
+      "best_rival_goodput_per_gpu": 0.2744962344164652,
+      "configurations_compared": 183,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.1821571444981671, "good_rate": 0.9818731597620356, "rank": 6.0}
+    },
+    {
+      "case_id": "A-HT-S04",
+      "topology": "aggregated",
+      "regime": "HT",
+      "planner_config": {
+        "ais_perf_model": {
+          "roles": {
+            "aggregated": {
+              "attention_dp": 8,
+              "backend": "vllm",
+              "estimation_mode": "fpm_regression",
+              "model": "dynamo-planner:dynamo",
+              "system": "unprofiled"
+            }
+          }
+        },
+        "load_agg_itl_estimate": "expected",
+        "load_scale_down_hold_share_ticks": 4.0,
+        "load_scaling_down_sensitivity": 60
+      },
+      "goodput_per_gpu": 0.9100506060360098,
+      "good_rate": 0.6178726948686216,
+      "gpu_hours": 1770.1588856509409,
+      "scale_events": 563,
+      "rank": 4.0,
+      "ratio_to_best_rival": 0.933536,
+      "best_rivals": ["Dynamo-MPC"],
+      "best_rival_goodput_per_gpu": 0.9748422179600882,
+      "configurations_compared": 22,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.6174554345271739, "good_rate": 0.8000828040352798, "rank": 5.0}
+    },
+    {
+      "case_id": "A-HT-S05",
+      "topology": "aggregated",
+      "regime": "HT",
+      "planner_config": {
+        "ais_perf_model": {
+          "roles": {
+            "aggregated": {
+              "attention_dp": 8,
+              "backend": "vllm",
+              "estimation_mode": "fpm_regression",
+              "model": "dynamo-planner:dynamo",
+              "system": "unprofiled"
+            }
+          }
+        },
+        "decode_scale_down_kv_rate": 0.0,
+        "decode_scale_up_kv_rate": 0.4,
+        "load_adjustment_interval_seconds": 10,
+        "load_scale_cooldown_seconds": 600.0,
+        "load_scale_down_hold_share_ticks": 100.0,
+        "optimization_target": "load"
+      },
+      "goodput_per_gpu": 0.19996621688758168,
+      "good_rate": 0.7489408832894919,
+      "gpu_hours": 37.57301333333334,
+      "scale_events": 2,
+      "rank": 3.0,
+      "ratio_to_best_rival": 0.969151,
+      "best_rivals": ["KEDA"],
+      "best_rival_goodput_per_gpu": 0.20633130061094052,
+      "configurations_compared": 288,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.12779922971206248, "good_rate": 0.986875259587429, "rank": 6.0}
+    },
+    {
+      "case_id": "A-HT-S06",
+      "topology": "aggregated",
+      "regime": "HT",
+      "planner_config": {
+        "ais_perf_model": {
+          "roles": {
+            "aggregated": {
+              "attention_dp": 8,
+              "backend": "vllm",
+              "estimation_mode": "fpm_regression",
+              "model": "dynamo-planner:dynamo",
+              "system": "unprofiled"
+            }
+          }
+        },
+        "decode_scale_down_kv_rate": 0.0,
+        "decode_scale_up_kv_rate": 0.57,
+        "load_adjustment_interval_seconds": 10,
+        "load_scale_cooldown_seconds": 600.0,
+        "load_scale_down_hold_share_ticks": 100.0,
+        "optimization_target": "load"
+      },
+      "goodput_per_gpu": 0.10010059683626463,
+      "good_rate": 0.8659456461453133,
+      "gpu_hours": 43.325860000000006,
+      "scale_events": 1,
+      "rank": 1.0,
+      "ratio_to_best_rival": 1.006927,
+      "best_rivals": ["KEDA"],
+      "best_rival_goodput_per_gpu": 0.09941201764694033,
+      "configurations_compared": 262,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.0613345778260009, "good_rate": 0.9724902939545202, "rank": 6.0}
+    },
+    {
+      "case_id": "A-HT-S07",
+      "topology": "aggregated",
+      "regime": "HT",
+      "planner_config": {
+        "ais_perf_model": {
+          "roles": {
+            "aggregated": {
+              "attention_dp": 8,
+              "backend": "vllm",
+              "estimation_mode": "fpm_regression",
+              "model": "dynamo-planner:dynamo",
+              "system": "unprofiled"
+            }
+          }
+        },
+        "load_scale_cooldown_seconds": 1800,
+        "load_scaling_down_sensitivity": 100
+      },
+      "goodput_per_gpu": 0.06847946593057438,
+      "good_rate": 0.7285702291998992,
+      "gpu_hours": 35.20114420868026,
+      "scale_events": 5,
+      "rank": 1.0,
+      "ratio_to_best_rival": 1.051005,
+      "best_rivals": ["Reactive"],
+      "best_rival_goodput_per_gpu": 0.06515618584769046,
+      "configurations_compared": 183,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.034213032819969846, "good_rate": 0.8199143648728067, "rank": 6.0}
+    },
+    {
+      "case_id": "A-HT-S08",
+      "topology": "aggregated",
+      "regime": "HT",
+      "planner_config": {
+        "ais_perf_model": {
+          "roles": {
+            "aggregated": {
+              "attention_dp": 8,
+              "backend": "vllm",
+              "estimation_mode": "fpm_regression",
+              "model": "dynamo-planner:dynamo",
+              "system": "unprofiled"
+            }
+          }
+        },
+        "enable_load_scaling": false,
+        "enable_throughput_scaling": true,
+        "load_predictor": "constant",
+        "max_throughput_scaling_replicas": 64,
+        "throughput_adjustment_interval_seconds": 60,
+        "throughput_require_eligible_capacity": true,
+        "throughput_target_utilization": 0.7
+      },
+      "goodput_per_gpu": 0.09238057460576041,
+      "good_rate": 0.6008504769566716,
+      "gpu_hours": 15.719995555555556,
+      "scale_events": 0,
+      "rank": 3.5,
+      "ratio_to_best_rival": 0.999872,
+      "best_rivals": ["KEDA"],
+      "best_rival_goodput_per_gpu": 0.09239242620571478,
+      "configurations_compared": 211,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.05462569160993214, "good_rate": 0.88219744856913, "rank": 6.0}
+    },
+    {
+      "case_id": "A-HT-S09",
+      "topology": "aggregated",
+      "regime": "HT",
+      "planner_config": {
+        "ais_perf_model": {
+          "roles": {
+            "aggregated": {
+              "attention_dp": 8,
+              "backend": "vllm",
+              "estimation_mode": "fpm_regression",
+              "model": "dynamo-planner:dynamo",
+              "system": "unprofiled"
+            }
+          }
+        },
+        "load_agg_itl_estimate": "expected",
+        "load_scaling_down_sensitivity": 85
+      },
+      "goodput_per_gpu": 0.04796087730756069,
+      "good_rate": 0.6502656957291871,
+      "gpu_hours": 19.13596725706885,
+      "scale_events": 16,
+      "rank": 4.0,
+      "ratio_to_best_rival": 0.98075,
+      "best_rivals": ["Dynamo-Agent"],
+      "best_rival_goodput_per_gpu": 0.048902265431613835,
+      "configurations_compared": 266,
+      "configurations_with_higher_score": 8,
+      "highest_compared_score_ratio": 1.004729,
+      "untuned": {"goodput_per_gpu": 0.03328322831707568, "good_rate": 0.9149773666601063, "rank": 6.0}
+    },
+    {
+      "case_id": "A-HT-S10",
+      "topology": "aggregated",
+      "regime": "HT",
+      "planner_config": {
+        "ais_perf_model": {
+          "roles": {
+            "aggregated": {
+              "attention_dp": 8,
+              "backend": "vllm",
+              "estimation_mode": "fpm_regression",
+              "model": "dynamo-planner:dynamo",
+              "system": "unprofiled"
+            }
+          }
+        },
+        "enable_load_scaling": false,
+        "enable_throughput_scaling": true,
+        "load_predictor": "constant",
+        "max_throughput_scaling_replicas": 64,
+        "throughput_adjustment_interval_seconds": 5,
+        "throughput_target_utilization": 2.0
+      },
+      "goodput_per_gpu": 0.036589479679579796,
+      "good_rate": 0.4549985859728507,
+      "gpu_hours": 195.42654386381463,
+      "scale_events": 353,
+      "rank": 3.0,
+      "ratio_to_best_rival": 0.994703,
+      "best_rivals": ["Reactive"],
+      "best_rival_goodput_per_gpu": 0.03678433143862955,
+      "configurations_compared": 255,
+      "configurations_with_higher_score": 12,
+      "highest_compared_score_ratio": 1.005001,
+      "untuned": {"goodput_per_gpu": 0.014765324118401993, "good_rate": 0.833675056561086, "rank": 6.0}
+    },
+    {
+      "case_id": "A-LC-L01",
+      "topology": "aggregated",
+      "regime": "LC",
+      "planner_config": {
+        "load_adjustment_interval_seconds": 1,
+        "load_scale_down_hold_share_ticks": 0.5,
+        "load_scale_down_min_completion_ratio": 0.7,
+        "load_scale_down_spacing_request_factor": 1.0,
+        "load_scaling_down_sensitivity": 80
+      },
+      "goodput_per_gpu": 0.07853061636879184,
+      "good_rate": 0.6111347132471994,
+      "gpu_hours": 1643.516820023076,
+      "scale_events": 10749,
+      "rank": 2.0,
+      "ratio_to_best_rival": 0.933931,
+      "best_rivals": ["Reactive"],
+      "best_rival_goodput_per_gpu": 0.0840860655851159,
+      "configurations_compared": 256,
+      "configurations_with_higher_score": 1,
+      "highest_compared_score_ratio": 1.041571,
+      "untuned": {"goodput_per_gpu": 0.060763468572435565, "good_rate": 0.4561778481603706, "rank": 2.0}
+    },
+    {
+      "case_id": "A-LC-L02",
+      "topology": "aggregated",
+      "regime": "LC",
+      "planner_config": {
+        "enable_load_scaling": false,
+        "enable_throughput_scaling": true,
+        "load_predictor": "constant",
+        "max_throughput_scaling_replicas": 64,
+        "throughput_adjustment_interval_seconds": 60,
+        "throughput_target_utilization": 0.4
+      },
+      "goodput_per_gpu": 0.34051179395560394,
+      "good_rate": 0.7502383864246864,
+      "gpu_hours": 1571.852881296172,
+      "scale_events": 724,
+      "rank": 1.0,
+      "ratio_to_best_rival": 1.009774,
+      "best_rivals": ["Dynamo-MPC"],
+      "best_rival_goodput_per_gpu": 0.3372160012818626,
+      "configurations_compared": 168,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.1803370931721691, "good_rate": 0.9193146151806499, "rank": 6.0}
+    },
+    {
+      "case_id": "A-LC-L03",
+      "topology": "aggregated",
+      "regime": "LC",
+      "planner_config": {"load_scale_cooldown_seconds": 120, "load_scale_down_min_completion_ratio": 0.7, "load_scaling_down_sensitivity": 90},
+      "goodput_per_gpu": 0.012799948929563168,
+      "good_rate": 0.6456737442804997,
+      "gpu_hours": 272.54883049210486,
+      "scale_events": 36,
+      "rank": 1.0,
+      "ratio_to_best_rival": 1.042508,
+      "best_rivals": ["KEDA"],
+      "best_rival_goodput_per_gpu": 0.012278037725787963,
+      "configurations_compared": 225,
+      "configurations_with_higher_score": 2,
+      "highest_compared_score_ratio": 1.015281,
+      "untuned": {"goodput_per_gpu": 0.011768411134034545, "good_rate": 0.6544136548249447, "rank": 4.0}
+    },
+    {
+      "case_id": "A-LC-L04",
+      "topology": "aggregated",
+      "regime": "LC",
+      "planner_config": {
+        "load_adjustment_interval_seconds": 1,
+        "load_agg_itl_estimate": "expected",
+        "load_scale_cooldown_seconds": 300,
+        "load_scaling_down_sensitivity": 100
+      },
+      "goodput_per_gpu": 0.05679068656083725,
+      "good_rate": 0.6008128644636862,
+      "gpu_hours": 33.26053976941112,
+      "scale_events": 4,
+      "rank": 1.0,
+      "ratio_to_best_rival": 1.011311,
+      "best_rivals": ["Reactive"],
+      "best_rival_goodput_per_gpu": 0.05615548903551001,
+      "configurations_compared": 222,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.053743267585511484, "good_rate": 0.7365258879660718, "rank": 6.0}
+    },
+    {
+      "case_id": "A-LC-L05",
+      "topology": "aggregated",
+      "regime": "LC",
+      "planner_config": {"load_agg_itl_estimate": "expected", "load_scale_cooldown_seconds": 600, "load_scaling_down_sensitivity": 100},
+      "goodput_per_gpu": 0.07587487643333565,
+      "good_rate": 0.5730749570147312,
+      "gpu_hours": 2889.4354213305096,
+      "scale_events": 131,
+      "rank": 2.0,
+      "ratio_to_best_rival": 0.998956,
+      "best_rivals": ["KEDA"],
+      "best_rival_goodput_per_gpu": 0.075954200931189,
+      "configurations_compared": 167,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.07186476117396581, "good_rate": 0.6852498083089363, "rank": 6.0}
+    },
+    {
+      "case_id": "A-LC-S01",
+      "topology": "aggregated",
+      "regime": "LC",
+      "planner_config": {
+        "decode_scale_down_kv_rate": 0.025,
+        "decode_scale_up_kv_rate": 0.05,
+        "load_adjustment_interval_seconds": 3,
+        "load_scale_cooldown_seconds": 0.0,
+        "load_scale_down_hold_share_ticks": 0.0,
+        "optimization_target": "load"
+      },
+      "goodput_per_gpu": 0.06876671445048214,
+      "good_rate": 0.8828472222222222,
+      "gpu_hours": 359.4722013369203,
+      "scale_events": 4630,
+      "rank": 1.0,
+      "ratio_to_best_rival": 1.180676,
+      "best_rivals": ["KEDA"],
+      "best_rival_goodput_per_gpu": 0.058243517118813294,
+      "configurations_compared": 170,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.057137497261808945, "good_rate": 0.7112003968253968, "rank": 2.0}
+    },
+    {
+      "case_id": "A-LC-S02",
+      "topology": "aggregated",
+      "regime": "LC",
+      "planner_config": {
+        "enable_load_scaling": false,
+        "enable_throughput_scaling": true,
+        "load_predictor": "constant",
+        "max_throughput_scaling_replicas": 64,
+        "throughput_adjustment_interval_seconds": 120,
+        "throughput_target_utilization": 0.45
+      },
+      "goodput_per_gpu": 0.23605070411615603,
+      "good_rate": 0.7086018970576375,
+      "gpu_hours": 268.8323078431872,
+      "scale_events": 41,
+      "rank": 1.0,
+      "ratio_to_best_rival": 1.003773,
+      "best_rivals": ["KEDA"],
+      "best_rival_goodput_per_gpu": 0.235163461066419,
+      "configurations_compared": 199,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.10416252329429061, "good_rate": 0.9826950873775566, "rank": 6.0}
+    },
+    {
+      "case_id": "A-LC-S03",
+      "topology": "aggregated",
+      "regime": "LC",
+      "planner_config": {
+        "load_adjustment_interval_seconds": 2,
+        "load_agg_itl_estimate": "expected",
+        "load_scale_down_hold_share_ticks": 3.0,
+        "load_scaling_down_sensitivity": 80
+      },
+      "goodput_per_gpu": 0.23382390479280182,
+      "good_rate": 0.805374966617706,
+      "gpu_hours": 458.57515478731426,
+      "scale_events": 96,
+      "rank": 1.0,
+      "ratio_to_best_rival": 1.019946,
+      "best_rivals": ["Dynamo-MPC"],
+      "best_rival_goodput_per_gpu": 0.22925131678345584,
+      "configurations_compared": 224,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.1627281117917773, "good_rate": 0.8163389638135933, "rank": 6.0}
+    },
+    {
+      "case_id": "A-LC-S04",
+      "topology": "aggregated",
+      "regime": "LC",
+      "planner_config": {"load_scale_down_hold_share_ticks": 4.0, "load_scaling_down_sensitivity": 100},
+      "goodput_per_gpu": 0.15167736413245078,
+      "good_rate": 0.723840658272903,
+      "gpu_hours": 2073.7182038345913,
+      "scale_events": 9917,
+      "rank": 2.0,
+      "ratio_to_best_rival": 0.969386,
+      "best_rivals": ["Dynamo-Agent"],
+      "best_rival_goodput_per_gpu": 0.15646749592562118,
+      "configurations_compared": 166,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.1469546339663653, "good_rate": 0.6496398471939532, "rank": 2.0}
+    },
+    {
+      "case_id": "A-LC-S05",
+      "topology": "aggregated",
+      "regime": "LC",
+      "planner_config": {"load_agg_itl_estimate": "expected", "load_scale_down_hold_share_ticks": 2.0, "load_scaling_down_sensitivity": 90},
+      "goodput_per_gpu": 0.10659018854951338,
+      "good_rate": 0.8864382628089957,
+      "gpu_hours": 37.28715089567771,
+      "scale_events": 17,
+      "rank": 1.0,
+      "ratio_to_best_rival": 1.032158,
+      "best_rivals": ["Dynamo-MPC"],
+      "best_rival_goodput_per_gpu": 0.10326928962082152,
+      "configurations_compared": 170,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.07418654092207366, "good_rate": 0.8904033207360139, "rank": 5.0}
+    },
+    {
+      "case_id": "A-LC-S06",
+      "topology": "aggregated",
+      "regime": "LC",
+      "planner_config": {"load_agg_itl_estimate": "expected", "load_scale_cooldown_seconds": 120, "load_scaling_down_sensitivity": 20},
+      "goodput_per_gpu": 0.057640637901858735,
+      "good_rate": 0.8446802516668231,
+      "gpu_hours": 43.348082222222224,
+      "scale_events": 1,
+      "rank": 1.0,
+      "ratio_to_best_rival": 1.032858,
+      "best_rivals": ["Dynamo-MPC"],
+      "best_rival_goodput_per_gpu": 0.055806919401636935,
+      "configurations_compared": 170,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.0399950497596076, "good_rate": 0.8597990421635834, "rank": 5.0}
+    },
+    {
+      "case_id": "A-LC-S07",
+      "topology": "aggregated",
+      "regime": "LC",
+      "planner_config": {"load_agg_itl_estimate": "expected", "load_scaling_down_sensitivity": 80},
+      "goodput_per_gpu": 0.012671926273513103,
+      "good_rate": 0.7546569741026806,
+      "gpu_hours": 36.410319862204794,
+      "scale_events": 21,
+      "rank": 1.0,
+      "ratio_to_best_rival": 1.118198,
+      "best_rivals": ["Dynamo-MPC", "Static", "KEDA", "Reactive"],
+      "best_rival_goodput_per_gpu": 0.011332454732057663,
+      "configurations_compared": 170,
+      "configurations_with_higher_score": 2,
+      "highest_compared_score_ratio": 1.008468,
+      "untuned": {"goodput_per_gpu": 0.00932699396317775, "good_rate": 0.7596547024079964, "rank": 5.0}
+    },
+    {
+      "case_id": "A-LC-S08",
+      "topology": "aggregated",
+      "regime": "LC",
+      "planner_config": {
+        "enable_load_scaling": false,
+        "enable_throughput_scaling": true,
+        "load_predictor": "arima",
+        "max_throughput_scaling_replicas": 64,
+        "throughput_adjustment_interval_seconds": 60,
+        "throughput_target_utilization": 0.7
+      },
+      "goodput_per_gpu": 0.09324642161335074,
+      "good_rate": 0.6702654642448876,
+      "gpu_hours": 15.719995555555556,
+      "scale_events": 0,
+      "rank": 3.0,
+      "ratio_to_best_rival": 1.0,
+      "best_rivals": ["Dynamo-MPC", "Static", "KEDA", "Reactive"],
+      "best_rival_goodput_per_gpu": 0.09324642161335074,
+      "configurations_compared": 204,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.051760333763616384, "good_rate": 0.889749777721326, "rank": 6.0}
+    },
+    {
+      "case_id": "A-LC-S09",
+      "topology": "aggregated",
+      "regime": "LC",
+      "planner_config": {
+        "enable_load_scaling": false,
+        "enable_throughput_scaling": true,
+        "load_predictor": "constant",
+        "max_throughput_scaling_replicas": 64,
+        "throughput_adjustment_interval_seconds": 60,
+        "throughput_require_eligible_capacity": true,
+        "throughput_target_utilization": 0.7
+      },
+      "goodput_per_gpu": 0.04702079361628318,
+      "good_rate": 0.6621050012440906,
+      "gpu_hours": 15.719995555555556,
+      "scale_events": 0,
+      "rank": 2.5,
+      "ratio_to_best_rival": 1.0,
+      "best_rivals": ["Static", "KEDA", "Reactive"],
+      "best_rival_goodput_per_gpu": 0.04702079361628318,
+      "configurations_compared": 205,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.026385648310644674, "good_rate": 0.8945011196815128, "rank": 6.0}
+    },
+    {
+      "case_id": "A-LC-S10",
+      "topology": "aggregated",
+      "regime": "LC",
+      "planner_config": {
+        "decode_scale_down_kv_rate": 6.4,
+        "decode_scale_up_kv_rate": 12.8,
+        "load_adjustment_interval_seconds": 10,
+        "load_scale_cooldown_seconds": 0.0,
+        "load_scale_down_hold_share_ticks": 0.0,
+        "optimization_target": "load"
+      },
+      "goodput_per_gpu": 0.14314966946949,
+      "good_rate": 0.3639134879256081,
+      "gpu_hours": 192.73533849046262,
+      "scale_events": 15,
+      "rank": 3.0,
+      "ratio_to_best_rival": 0.996917,
+      "best_rivals": ["KEDA", "Reactive"],
+      "best_rival_goodput_per_gpu": 0.1435923491345786,
+      "configurations_compared": 241,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.066750494279268, "good_rate": 0.8409719601513924, "rank": 6.0}
+    },
+    {
+      "case_id": "D-HT-L01",
+      "topology": "disaggregated",
+      "regime": "HT",
+      "planner_config": {
+        "ais_perf_model": {
+          "roles": {
+            "decode": {"attention_dp": 8, "backend": "vllm", "estimation_mode": "fpm_regression", "model": "dynamo-planner:dynamo", "system": "unprofiled"},
+            "prefill": {"attention_dp": 8, "backend": "vllm", "estimation_mode": "fpm_regression", "model": "dynamo-planner:dynamo", "system": "unprofiled"}
+          }
+        },
+        "enable_load_scaling": false,
+        "enable_throughput_scaling": true,
+        "load_predictor": "constant",
+        "max_throughput_scaling_replicas": 64,
+        "throughput_adjustment_interval_seconds": 15,
+        "throughput_require_eligible_capacity": true,
+        "throughput_target_utilization": 0.5
+      },
+      "goodput_per_gpu": 0.6642056393315645,
+      "good_rate": 0.4398384021577381,
+      "gpu_hours": 1582.221669501585,
+      "scale_events": 2767,
+      "rank": 1.0,
+      "ratio_to_best_rival": 1.002066,
+      "best_rivals": ["Dynamo-MPC"],
+      "best_rival_goodput_per_gpu": 0.6628361191021763,
+      "configurations_compared": 15,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.21733442836057007, "good_rate": 0.11579833984375, "rank": 6.0}
+    },
+    {
+      "case_id": "D-HT-L02",
+      "topology": "disaggregated",
+      "regime": "HT",
+      "planner_config": {
+        "ais_perf_model": {
+          "roles": {
+            "decode": {"attention_dp": 8, "backend": "vllm", "estimation_mode": "fpm_regression", "model": "dynamo-planner:dynamo", "system": "unprofiled"},
+            "prefill": {"attention_dp": 8, "backend": "vllm", "estimation_mode": "fpm_regression", "model": "dynamo-planner:dynamo", "system": "unprofiled"}
+          }
+        },
+        "enable_load_scaling": false,
+        "enable_throughput_scaling": true,
+        "load_predictor": "constant",
+        "max_throughput_scaling_replicas": 64,
+        "throughput_adjustment_interval_seconds": 15,
+        "throughput_require_eligible_capacity": true,
+        "throughput_target_utilization": 0.7
+      },
+      "goodput_per_gpu": 1.1728811510678614,
+      "good_rate": 0.6226553084924975,
+      "gpu_hours": 1960.9001096861418,
+      "scale_events": 2848,
+      "rank": 3.0,
+      "ratio_to_best_rival": 0.561933,
+      "best_rivals": ["Dynamo-Agent"],
+      "best_rival_goodput_per_gpu": 2.087226743939527,
+      "configurations_compared": 19,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.5055815613410392, "good_rate": 0.17436484405698138, "rank": 6.0}
+    },
+    {
+      "case_id": "D-HT-L03",
+      "topology": "disaggregated",
+      "regime": "HT",
+      "planner_config": {
+        "ais_perf_model": {
+          "roles": {
+            "decode": {"attention_dp": 8, "backend": "vllm", "estimation_mode": "fpm_regression", "model": "dynamo-planner:dynamo", "system": "unprofiled"},
+            "prefill": {"attention_dp": 8, "backend": "vllm", "estimation_mode": "fpm_regression", "model": "dynamo-planner:dynamo", "system": "unprofiled"}
+          }
+        },
+        "decode_scale_down_kv_rate": 0.0,
+        "decode_scale_up_kv_rate": 100.0,
+        "load_adjustment_interval_seconds": 10,
+        "load_scale_cooldown_seconds": 0.0,
+        "load_scale_down_hold_share_ticks": 0.0,
+        "optimization_target": "load",
+        "prefill_scale_down_queue_tokens": 0,
+        "prefill_scale_up_queue_tokens": 5000
+      },
+      "goodput_per_gpu": 0.16702620240846455,
+      "good_rate": 0.530756210534851,
+      "gpu_hours": 261.2663923628897,
+      "scale_events": 401,
+      "rank": 3.0,
+      "ratio_to_best_rival": 0.877703,
+      "best_rivals": ["Dynamo-Agent"],
+      "best_rival_goodput_per_gpu": 0.19029913276268284,
+      "configurations_compared": 142,
+      "configurations_with_higher_score": 2,
+      "highest_compared_score_ratio": 1.002263,
+      "untuned": {"goodput_per_gpu": 0.03244126638308911, "good_rate": 0.06775589633398539, "rank": 6.0}
+    },
+    {
+      "case_id": "D-HT-L04",
+      "topology": "disaggregated",
+      "regime": "HT",
+      "planner_config": {
+        "ais_perf_model": {
+          "roles": {
+            "decode": {"attention_dp": 8, "backend": "vllm", "estimation_mode": "fpm_regression", "model": "dynamo-planner:dynamo", "system": "unprofiled"},
+            "prefill": {"attention_dp": 8, "backend": "vllm", "estimation_mode": "fpm_regression", "model": "dynamo-planner:dynamo", "system": "unprofiled"}
+          }
+        },
+        "enable_load_scaling": false,
+        "enable_throughput_scaling": true,
+        "load_predictor": "kalman",
+        "max_throughput_scaling_replicas": 64,
+        "throughput_adjustment_interval_seconds": 15,
+        "throughput_require_eligible_capacity": true,
+        "throughput_target_utilization": 0.8
+      },
+      "goodput_per_gpu": 0.24129833787164306,
+      "good_rate": 0.6702219468478237,
+      "gpu_hours": 34.86693446603327,
+      "scale_events": 34,
+      "rank": 1.0,
+      "ratio_to_best_rival": 1.002595,
+      "best_rivals": ["Reactive"],
+      "best_rival_goodput_per_gpu": 0.24067367960841415,
+      "configurations_compared": 186,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.19159551161958305, "good_rate": 0.41968533557566773, "rank": 5.0}
+    },
+    {
+      "case_id": "D-HT-L05",
+      "topology": "disaggregated",
+      "regime": "HT",
+      "planner_config": {
+        "ais_perf_model": {
+          "roles": {
+            "decode": {"attention_dp": 8, "backend": "vllm", "estimation_mode": "fpm_regression", "model": "dynamo-planner:dynamo", "system": "unprofiled"},
+            "prefill": {"attention_dp": 8, "backend": "vllm", "estimation_mode": "fpm_regression", "model": "dynamo-planner:dynamo", "system": "unprofiled"}
+          }
+        },
+        "load_scale_down_hold_share_ticks": 2.0,
+        "load_scaling_down_sensitivity": 80
+      },
+      "goodput_per_gpu": 0.1903172560112241,
+      "good_rate": 0.6722779635385443,
+      "gpu_hours": 2499.35735362473,
+      "scale_events": 81,
+      "rank": 1.0,
+      "ratio_to_best_rival": 1.012542,
+      "best_rivals": ["Reactive"],
+      "best_rival_goodput_per_gpu": 0.1879598203045451,
+      "configurations_compared": 137,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.13926562066376108, "good_rate": 0.34281203981025316, "rank": 6.0}
+    },
+    {
+      "case_id": "D-HT-S01",
+      "topology": "disaggregated",
+      "regime": "HT",
+      "planner_config": {
+        "ais_perf_model": {
+          "roles": {
+            "decode": {"attention_dp": 8, "backend": "vllm", "estimation_mode": "fpm_regression", "model": "dynamo-planner:dynamo", "system": "unprofiled"},
+            "prefill": {"attention_dp": 8, "backend": "vllm", "estimation_mode": "fpm_regression", "model": "dynamo-planner:dynamo", "system": "unprofiled"}
+          }
+        },
+        "decode_scale_down_kv_rate": 0.0,
+        "decode_scale_up_kv_rate": 100.0,
+        "load_adjustment_interval_seconds": 2,
+        "load_scale_cooldown_seconds": 0.0,
+        "load_scale_down_hold_share_ticks": 0.0,
+        "optimization_target": "load",
+        "prefill_scale_down_queue_tokens": 0,
+        "prefill_scale_up_queue_tokens": 10000
+      },
+      "goodput_per_gpu": 0.5914339455726078,
+      "good_rate": 0.9532097695870568,
+      "gpu_hours": 411.85777125260154,
+      "scale_events": 1474,
+      "rank": 1.0,
+      "ratio_to_best_rival": 1.000853,
+      "best_rivals": ["Reactive"],
+      "best_rival_goodput_per_gpu": 0.5909299086766543,
+      "configurations_compared": 233,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.4907517944966397, "good_rate": 0.758664807159465, "rank": 5.0}
+    },
+    {
+      "case_id": "D-HT-S02",
+      "topology": "disaggregated",
+      "regime": "HT",
+      "planner_config": {
+        "ais_perf_model": {
+          "roles": {
+            "decode": {"attention_dp": 8, "backend": "vllm", "estimation_mode": "fpm_regression", "model": "dynamo-planner:dynamo", "system": "unprofiled"},
+            "prefill": {"attention_dp": 8, "backend": "vllm", "estimation_mode": "fpm_regression", "model": "dynamo-planner:dynamo", "system": "unprofiled"}
+          }
+        },
+        "enable_throughput_scaling": true,
+        "load_adjustment_interval_seconds": 2,
+        "load_predictor": "constant",
+        "load_scale_down_hold_share_ticks": 0.5,
+        "load_scale_down_min_completion_ratio": 0.7,
+        "load_scale_down_spacing_request_factor": 1.0,
+        "load_scaling_down_sensitivity": 5,
+        "max_throughput_scaling_replicas": 64,
+        "throughput_adjustment_interval_seconds": 15,
+        "throughput_require_eligible_capacity": true,
+        "throughput_target_utilization": 0.6
+      },
+      "goodput_per_gpu": 0.593363662205464,
+      "good_rate": 0.8980073524894899,
+      "gpu_hours": 485.89089350093525,
+      "scale_events": 878,
+      "rank": 3.0,
+      "ratio_to_best_rival": 0.818303,
+      "best_rivals": ["Dynamo-Agent"],
+      "best_rival_goodput_per_gpu": 0.7251150341152824,
+      "configurations_compared": 240,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.4230166857769599, "good_rate": 0.5178192748047022, "rank": 5.0}
+    },
+    {
+      "case_id": "D-HT-S03",
+      "topology": "disaggregated",
+      "regime": "HT",
+      "planner_config": {
+        "ais_perf_model": {
+          "roles": {
+            "decode": {"attention_dp": 8, "backend": "vllm", "estimation_mode": "fpm_regression", "model": "dynamo-planner:dynamo", "system": "unprofiled"},
+            "prefill": {"attention_dp": 8, "backend": "vllm", "estimation_mode": "fpm_regression", "model": "dynamo-planner:dynamo", "system": "unprofiled"}
+          }
+        },
+        "enable_load_scaling": false,
+        "enable_throughput_scaling": true,
+        "load_predictor": "constant",
+        "max_throughput_scaling_replicas": 64,
+        "throughput_adjustment_interval_seconds": 60,
+        "throughput_require_eligible_capacity": true,
+        "throughput_target_utilization": 0.9
+      },
+      "goodput_per_gpu": 1.6582368999967265,
+      "good_rate": 0.9060040657608898,
+      "gpu_hours": 567.9140966607184,
+      "scale_events": 57,
+      "rank": 2.0,
+      "ratio_to_best_rival": 0.834792,
+      "best_rivals": ["Dynamo-Agent"],
+      "best_rival_goodput_per_gpu": 1.986407373814752,
+      "configurations_compared": 155,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.9145388732681565, "good_rate": 0.3536608015914565, "rank": 5.0}
+    },
+    {
+      "case_id": "D-HT-S04",
+      "topology": "disaggregated",
+      "regime": "HT",
+      "planner_config": {
+        "ais_perf_model": {
+          "roles": {
+            "decode": {"attention_dp": 8, "backend": "vllm", "estimation_mode": "fpm_regression", "model": "dynamo-planner:dynamo", "system": "unprofiled"},
+            "prefill": {"attention_dp": 8, "backend": "vllm", "estimation_mode": "fpm_regression", "model": "dynamo-planner:dynamo", "system": "unprofiled"}
+          }
+        },
+        "enable_throughput_scaling": true,
+        "load_predictor": "constant",
+        "load_scale_down_hold_share_ticks": 0.5,
+        "load_scale_down_min_completion_ratio": 0.7,
+        "load_scale_down_spacing_request_factor": 1.0,
+        "load_scaling_down_sensitivity": 100,
+        "max_throughput_scaling_replicas": 64,
+        "throughput_adjustment_interval_seconds": 15,
+        "throughput_require_eligible_capacity": true,
+        "throughput_target_utilization": 1.0
+      },
+      "goodput_per_gpu": 1.9523516885995569,
+      "good_rate": 0.9771602055024764,
+      "gpu_hours": 2896.746426784667,
+      "scale_events": 2058,
+      "rank": 1.0,
+      "ratio_to_best_rival": 1.014027,
+      "best_rivals": ["Dynamo-Agent"],
+      "best_rival_goodput_per_gpu": 1.925344251483517,
+      "configurations_compared": 18,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 1.6990601832569048, "good_rate": 0.806589684829266, "rank": 5.0}
+    },
+    {
+      "case_id": "D-HT-S05",
+      "topology": "disaggregated",
+      "regime": "HT",
+      "planner_config": {
+        "ais_perf_model": {
+          "roles": {
+            "decode": {"attention_dp": 8, "backend": "vllm", "estimation_mode": "fpm_regression", "model": "dynamo-planner:dynamo", "system": "unprofiled"},
+            "prefill": {"attention_dp": 8, "backend": "vllm", "estimation_mode": "fpm_regression", "model": "dynamo-planner:dynamo", "system": "unprofiled"}
+          }
+        },
+        "enable_load_scaling": false,
+        "enable_throughput_scaling": true,
+        "load_predictor": "constant",
+        "max_throughput_scaling_replicas": 64,
+        "throughput_adjustment_interval_seconds": 60,
+        "throughput_require_eligible_capacity": true,
+        "throughput_target_utilization": 0.8
+      },
+      "goodput_per_gpu": 0.7350529759792753,
+      "good_rate": 0.7970520101263843,
+      "gpu_hours": 61.63123434997086,
+      "scale_events": 34,
+      "rank": 4.0,
+      "ratio_to_best_rival": 0.63333,
+      "best_rivals": ["Dynamo-Agent"],
+      "best_rival_goodput_per_gpu": 1.160616060335597,
+      "configurations_compared": 182,
+      "configurations_with_higher_score": 1,
+      "highest_compared_score_ratio": 1.004516,
+      "untuned": {"goodput_per_gpu": 0.4336734100947682, "good_rate": 0.265871348001603, "rank": 5.0}
+    },
+    {
+      "case_id": "D-HT-S06",
+      "topology": "disaggregated",
+      "regime": "HT",
+      "planner_config": {
+        "ais_perf_model": {
+          "roles": {
+            "decode": {"attention_dp": 8, "backend": "vllm", "estimation_mode": "fpm_regression", "model": "dynamo-planner:dynamo", "system": "unprofiled"},
+            "prefill": {"attention_dp": 8, "backend": "vllm", "estimation_mode": "fpm_regression", "model": "dynamo-planner:dynamo", "system": "unprofiled"}
+          }
+        },
+        "decode_scale_down_kv_rate": 0.0,
+        "decode_scale_up_kv_rate": 100.0,
+        "load_adjustment_interval_seconds": 3,
+        "load_scale_cooldown_seconds": 0.0,
+        "load_scale_down_hold_share_ticks": 100.0,
+        "optimization_target": "load",
+        "prefill_scale_down_queue_tokens": 0,
+        "prefill_scale_up_queue_tokens": 20000
+      },
+      "goodput_per_gpu": 0.3899587141628603,
+      "good_rate": 0.8325451294769017,
+      "gpu_hours": 61.69670222222223,
+      "scale_events": 2,
+      "rank": 4.0,
+      "ratio_to_best_rival": 0.755826,
+      "best_rivals": ["Dynamo-Agent"],
+      "best_rival_goodput_per_gpu": 0.5159370364175959,
+      "configurations_compared": 221,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.1160372455665207, "good_rate": 0.13768575657957977, "rank": 5.0}
+    },
+    {
+      "case_id": "D-HT-S07",
+      "topology": "disaggregated",
+      "regime": "HT",
+      "planner_config": {
+        "ais_perf_model": {
+          "roles": {
+            "decode": {"attention_dp": 8, "backend": "vllm", "estimation_mode": "fpm_regression", "model": "dynamo-planner:dynamo", "system": "unprofiled"},
+            "prefill": {"attention_dp": 8, "backend": "vllm", "estimation_mode": "fpm_regression", "model": "dynamo-planner:dynamo", "system": "unprofiled"}
+          }
+        },
+        "enable_throughput_scaling": true,
+        "load_predictor": "constant",
+        "load_scale_down_hold_share_ticks": 0.5,
+        "load_scale_down_min_completion_ratio": 0.7,
+        "load_scale_down_spacing_request_factor": 1.0,
+        "load_scaling_down_sensitivity": 100,
+        "max_throughput_scaling_replicas": 64,
+        "throughput_adjustment_interval_seconds": 15,
+        "throughput_mode": "feedforward",
+        "throughput_require_eligible_capacity": true,
+        "throughput_target_utilization": 0.85
+      },
+      "goodput_per_gpu": 0.1591895915711645,
+      "good_rate": 0.6654348551338312,
+      "gpu_hours": 45.24653720565538,
+      "scale_events": 40,
+      "rank": 1.0,
+      "ratio_to_best_rival": 1.040868,
+      "best_rivals": ["Reactive"],
+      "best_rival_goodput_per_gpu": 0.15293927258661408,
+      "configurations_compared": 163,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.13234813789732117, "good_rate": 0.5286011240280237, "rank": 5.0}
+    },
+    {
+      "case_id": "D-HT-S08",
+      "topology": "disaggregated",
+      "regime": "HT",
+      "planner_config": {
+        "ais_perf_model": {
+          "roles": {
+            "decode": {"attention_dp": 8, "backend": "vllm", "estimation_mode": "fpm_regression", "model": "dynamo-planner:dynamo", "system": "unprofiled"},
+            "prefill": {"attention_dp": 8, "backend": "vllm", "estimation_mode": "fpm_regression", "model": "dynamo-planner:dynamo", "system": "unprofiled"}
+          }
+        },
+        "enable_load_scaling": false,
+        "enable_throughput_scaling": true,
+        "load_adjustment_interval_seconds": 3,
+        "load_predictor": "constant",
+        "max_throughput_scaling_replicas": 64,
+        "throughput_adjustment_interval_seconds": 15,
+        "throughput_require_eligible_capacity": true,
+        "throughput_target_utilization": 2.0
+      },
+      "goodput_per_gpu": 0.38984366307822105,
+      "good_rate": 0.704372570011833,
+      "gpu_hours": 17.814121095072878,
+      "scale_events": 82,
+      "rank": 2.0,
+      "ratio_to_best_rival": 0.995431,
+      "best_rivals": ["KEDA"],
+      "best_rival_goodput_per_gpu": 0.39163316830858536,
+      "configurations_compared": 201,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.39269237761344894, "good_rate": 0.633515523750493, "rank": 1.0}
+    },
+    {
+      "case_id": "D-HT-S09",
+      "topology": "disaggregated",
+      "regime": "HT",
+      "planner_config": {
+        "ais_perf_model": {
+          "roles": {
+            "decode": {"attention_dp": 8, "backend": "vllm", "estimation_mode": "fpm_regression", "model": "dynamo-planner:dynamo", "system": "unprofiled"},
+            "prefill": {"attention_dp": 8, "backend": "vllm", "estimation_mode": "fpm_regression", "model": "dynamo-planner:dynamo", "system": "unprofiled"}
+          }
+        },
+        "load_adjustment_interval_seconds": 1,
+        "load_scale_down_hold_share_ticks": 0.5,
+        "load_scaling_down_sensitivity": 80
+      },
+      "goodput_per_gpu": 0.1913026235222623,
+      "good_rate": 0.7973012613669698,
+      "gpu_hours": 19.73313240819562,
+      "scale_events": 298,
+      "rank": 1.0,
+      "ratio_to_best_rival": 1.033338,
+      "best_rivals": ["KEDA"],
+      "best_rival_goodput_per_gpu": 0.18513069429553553,
+      "configurations_compared": 214,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.1844254126167409, "good_rate": 0.6123203285420945, "rank": 3.5}
+    },
+    {
+      "case_id": "D-HT-S10",
+      "topology": "disaggregated",
+      "regime": "HT",
+      "planner_config": {
+        "ais_perf_model": {
+          "roles": {
+            "decode": {"attention_dp": 8, "backend": "vllm", "estimation_mode": "fpm_regression", "model": "dynamo-planner:dynamo", "system": "unprofiled"},
+            "prefill": {"attention_dp": 8, "backend": "vllm", "estimation_mode": "fpm_regression", "model": "dynamo-planner:dynamo", "system": "unprofiled"}
+          }
+        },
+        "decode_scale_down_kv_rate": 0.0,
+        "decode_scale_up_kv_rate": 100.0,
+        "load_adjustment_interval_seconds": 10,
+        "load_scale_cooldown_seconds": 0.0,
+        "load_scale_down_hold_share_ticks": 0.0,
+        "optimization_target": "load",
+        "prefill_scale_down_queue_tokens": 0,
+        "prefill_scale_up_queue_tokens": 1280000
+      },
+      "goodput_per_gpu": 0.19432016968311758,
+      "good_rate": 0.6165863767257852,
+      "gpu_hours": 393.002607283994,
+      "scale_events": 12,
+      "rank": 3.0,
+      "ratio_to_best_rival": 0.992907,
+      "best_rivals": ["KEDA"],
+      "best_rival_goodput_per_gpu": 0.19570823805893023,
+      "configurations_compared": 210,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.19324298101125303, "good_rate": 0.639078773851495, "rank": 4.0}
+    },
+    {
+      "case_id": "D-LC-L01",
+      "topology": "disaggregated",
+      "regime": "LC",
+      "planner_config": {
+        "enable_load_scaling": false,
+        "enable_throughput_scaling": true,
+        "load_predictor": "constant",
+        "max_throughput_scaling_replicas": 64,
+        "throughput_adjustment_interval_seconds": 15,
+        "throughput_require_eligible_capacity": true,
+        "throughput_target_utilization": 0.55
+      },
+      "goodput_per_gpu": 0.11056683759474313,
+      "good_rate": 0.555101676751825,
+      "gpu_hours": 1078.822068526953,
+      "scale_events": 3482,
+      "rank": 1.0,
+      "ratio_to_best_rival": 1.136975,
+      "best_rivals": ["Dynamo-MPC"],
+      "best_rival_goodput_per_gpu": 0.09724650550575357,
+      "configurations_compared": 158,
+      "configurations_with_higher_score": 1,
+      "highest_compared_score_ratio": 1.000904,
+      "untuned": {"goodput_per_gpu": 0.05240854858386606, "good_rate": 0.22978260785259166, "rank": 6.0}
+    },
+    {
+      "case_id": "D-LC-L02",
+      "topology": "disaggregated",
+      "regime": "LC",
+      "planner_config": {
+        "enable_load_scaling": false,
+        "enable_throughput_scaling": true,
+        "load_predictor": "constant",
+        "max_throughput_scaling_replicas": 64,
+        "throughput_adjustment_interval_seconds": 60,
+        "throughput_require_eligible_capacity": true,
+        "throughput_target_utilization": 0.75
+      },
+      "goodput_per_gpu": 0.8575270604795765,
+      "good_rate": 0.8906712247715469,
+      "gpu_hours": 1233.1933479454935,
+      "scale_events": 892,
+      "rank": 2.0,
+      "ratio_to_best_rival": 0.99677,
+      "best_rivals": ["Dynamo-MPC"],
+      "best_rival_goodput_per_gpu": 0.8603061297141051,
+      "configurations_compared": 157,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.39601952409119673, "good_rate": 0.31192284287616356, "rank": 6.0}
+    },
+    {
+      "case_id": "D-LC-L03",
+      "topology": "disaggregated",
+      "regime": "LC",
+      "planner_config": {
+        "enable_load_scaling": false,
+        "enable_throughput_scaling": true,
+        "load_adjustment_interval_seconds": 2,
+        "load_predictor": "constant",
+        "max_throughput_scaling_replicas": 64,
+        "throughput_adjustment_interval_seconds": 120,
+        "throughput_require_eligible_capacity": true,
+        "throughput_target_utilization": 0.7
+      },
+      "goodput_per_gpu": 0.012186473866709794,
+      "good_rate": 0.5903899172902718,
+      "gpu_hours": 205.00871381328076,
+      "scale_events": 43,
+      "rank": 1.0,
+      "ratio_to_best_rival": 1.020309,
+      "best_rivals": ["KEDA"],
+      "best_rival_goodput_per_gpu": 0.011943901091521558,
+      "configurations_compared": 201,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.010726306066964914, "good_rate": 0.47905999737429433, "rank": 4.0}
+    },
+    {
+      "case_id": "D-LC-L04",
+      "topology": "disaggregated",
+      "regime": "LC",
+      "planner_config": {"load_adjustment_interval_seconds": 3, "load_scale_down_hold_share_ticks": 0.5, "load_scaling_down_sensitivity": 90},
+      "goodput_per_gpu": 0.10349636628844007,
+      "good_rate": 0.6681392472168227,
+      "gpu_hours": 20.295935315268892,
+      "scale_events": 6,
+      "rank": 1.0,
+      "ratio_to_best_rival": 1.000176,
+      "best_rivals": ["Reactive"],
+      "best_rival_goodput_per_gpu": 0.10347820044579471,
+      "configurations_compared": 214,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.06644649819662105, "good_rate": 0.3544795900335748, "rank": 6.0}
+    },
+    {
+      "case_id": "D-LC-L05",
+      "topology": "disaggregated",
+      "regime": "LC",
+      "planner_config": {"load_adjustment_interval_seconds": 3, "load_scale_down_hold_share_ticks": 2.0, "load_scaling_down_sensitivity": 100},
+      "goodput_per_gpu": 0.11103647502985059,
+      "good_rate": 0.6070705366182922,
+      "gpu_hours": 1367.9688985408602,
+      "scale_events": 615,
+      "rank": 1.0,
+      "ratio_to_best_rival": 1.019413,
+      "best_rivals": ["Reactive"],
+      "best_rival_goodput_per_gpu": 0.10892194399818772,
+      "configurations_compared": 195,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.0850412650876112, "good_rate": 0.34643497877329166, "rank": 5.0}
+    },
+    {
+      "case_id": "D-LC-S01",
+      "topology": "disaggregated",
+      "regime": "LC",
+      "planner_config": {},
+      "goodput_per_gpu": 0.05556445647475823,
+      "good_rate": 0.9507324768988055,
+      "gpu_hours": 316.32931880925315,
+      "scale_events": 554,
+      "rank": 1.0,
+      "ratio_to_best_rival": 1.05064,
+      "best_rivals": ["Reactive"],
+      "best_rival_goodput_per_gpu": 0.05288628992196474,
+      "configurations_compared": 158,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.05556445647475823, "good_rate": 0.9507324768988055, "rank": 1.0}
+    },
+    {
+      "case_id": "D-LC-S02",
+      "topology": "disaggregated",
+      "regime": "LC",
+      "planner_config": {
+        "enable_load_scaling": false,
+        "enable_throughput_scaling": true,
+        "load_predictor": "kalman",
+        "max_throughput_scaling_replicas": 64,
+        "throughput_adjustment_interval_seconds": 15,
+        "throughput_require_eligible_capacity": true,
+        "throughput_target_utilization": 0.65
+      },
+      "goodput_per_gpu": 0.24384841203506324,
+      "good_rate": 0.9525303558378774,
+      "gpu_hours": 308.83599379699007,
+      "scale_events": 178,
+      "rank": 1.0,
+      "ratio_to_best_rival": 1.001478,
+      "best_rivals": ["Dynamo-MPC"],
+      "best_rival_goodput_per_gpu": 0.24348854620502428,
+      "configurations_compared": 185,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.22804144693819528, "good_rate": 0.8355865984597223, "rank": 5.0}
+    },
+    {
+      "case_id": "D-LC-S03",
+      "topology": "disaggregated",
+      "regime": "LC",
+      "planner_config": {"load_scaling_down_sensitivity": 100},
+      "goodput_per_gpu": 0.3830245988251035,
+      "good_rate": 0.8782489052065109,
+      "gpu_hours": 354.59283344826326,
+      "scale_events": 4402,
+      "rank": 1.0,
+      "ratio_to_best_rival": 1.012634,
+      "best_rivals": ["Dynamo-MPC"],
+      "best_rival_goodput_per_gpu": 0.37824577511277746,
+      "configurations_compared": 158,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.35887189509361195, "good_rate": 0.944092785319888, "rank": 5.0}
+    },
+    {
+      "case_id": "D-LC-S04",
+      "topology": "disaggregated",
+      "regime": "LC",
+      "planner_config": {"load_scale_down_hold_share_ticks": 4.0, "load_scaling_down_sensitivity": 100},
+      "goodput_per_gpu": 0.12325204805434588,
+      "good_rate": 0.7038284480186414,
+      "gpu_hours": 2232.8296987972826,
+      "scale_events": 2110,
+      "rank": 2.0,
+      "ratio_to_best_rival": 0.980515,
+      "best_rivals": ["Dynamo-Agent"],
+      "best_rival_goodput_per_gpu": 0.12570139467696526,
+      "configurations_compared": 150,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.12051611447016103, "good_rate": 0.663721743084071, "rank": 2.0}
+    },
+    {
+      "case_id": "D-LC-S05",
+      "topology": "disaggregated",
+      "regime": "LC",
+      "planner_config": {
+        "load_adjustment_interval_seconds": 3,
+        "load_scale_down_hold_share_ticks": 0.5,
+        "load_scale_down_min_completion_ratio": 0.7,
+        "load_scale_down_spacing_request_factor": 1.0,
+        "load_scaling_down_sensitivity": 100
+      },
+      "goodput_per_gpu": 0.09460453777608703,
+      "good_rate": 0.9105766552140403,
+      "gpu_hours": 28.792370354748456,
+      "scale_events": 258,
+      "rank": 1.0,
+      "ratio_to_best_rival": 1.027533,
+      "best_rivals": ["Reactive"],
+      "best_rival_goodput_per_gpu": 0.09206956383972163,
+      "configurations_compared": 211,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.08707477796017205, "good_rate": 0.9362986349707494, "rank": 6.0}
+    },
+    {
+      "case_id": "D-LC-S06",
+      "topology": "disaggregated",
+      "regime": "LC",
+      "planner_config": {
+        "enable_throughput_scaling": true,
+        "load_adjustment_interval_seconds": 2,
+        "load_predictor": "constant",
+        "load_scaling_down_sensitivity": 100,
+        "max_throughput_scaling_replicas": 64,
+        "throughput_adjustment_interval_seconds": 15,
+        "throughput_mode": "feedforward",
+        "throughput_require_eligible_capacity": true,
+        "throughput_target_utilization": 0.7
+      },
+      "goodput_per_gpu": 0.050183082416700976,
+      "good_rate": 0.8542324699936829,
+      "gpu_hours": 29.940368898104328,
+      "scale_events": 176,
+      "rank": 1.0,
+      "ratio_to_best_rival": 1.032465,
+      "best_rivals": ["Reactive"],
+      "best_rival_goodput_per_gpu": 0.04860512102722416,
+      "configurations_compared": 218,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.044905409650675965, "good_rate": 0.8554958938723942, "rank": 6.0}
+    },
+    {
+      "case_id": "D-LC-S07",
+      "topology": "disaggregated",
+      "regime": "LC",
+      "planner_config": {"load_scale_down_hold_share_ticks": 1.0, "load_scaling_down_sensitivity": 100},
+      "goodput_per_gpu": 0.008709967125630352,
+      "good_rate": 0.8312274368231047,
+      "gpu_hours": 29.372479785888782,
+      "scale_events": 20,
+      "rank": 1.0,
+      "ratio_to_best_rival": 1.101763,
+      "best_rivals": ["Reactive"],
+      "best_rival_goodput_per_gpu": 0.00790548367027235,
+      "configurations_compared": 158,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.00855791310520856, "good_rate": 0.8429602888086642, "rank": 1.0}
+    },
+    {
+      "case_id": "D-LC-S08",
+      "topology": "disaggregated",
+      "regime": "LC",
+      "planner_config": {
+        "enable_throughput_scaling": true,
+        "load_adjustment_interval_seconds": 2,
+        "load_predictor": "constant",
+        "load_scaling_down_sensitivity": 100,
+        "max_throughput_scaling_replicas": 64,
+        "throughput_adjustment_interval_seconds": 15,
+        "throughput_mode": "feedforward",
+        "throughput_require_eligible_capacity": true,
+        "throughput_target_utilization": 0.85
+      },
+      "goodput_per_gpu": 0.12639657293200077,
+      "good_rate": 0.7382192302807062,
+      "gpu_hours": 12.772849824915651,
+      "scale_events": 356,
+      "rank": 1.0,
+      "ratio_to_best_rival": 1.021257,
+      "best_rivals": ["Reactive"],
+      "best_rival_goodput_per_gpu": 0.1237657359414867,
+      "configurations_compared": 211,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.12264734272559208, "good_rate": 0.7130699860281976, "rank": 3.0}
+    },
+    {
+      "case_id": "D-LC-S09",
+      "topology": "disaggregated",
+      "regime": "LC",
+      "planner_config": {"load_adjustment_interval_seconds": 2, "load_scaling_down_sensitivity": 100},
+      "goodput_per_gpu": 0.04928142494098612,
+      "good_rate": 0.7273035230352304,
+      "gpu_hours": 12.10169733531563,
+      "scale_events": 146,
+      "rank": 1.0,
+      "ratio_to_best_rival": 1.011386,
+      "best_rivals": ["Reactive"],
+      "best_rival_goodput_per_gpu": 0.048726632817809874,
+      "configurations_compared": 211,
+      "configurations_with_higher_score": 0,
+      "highest_compared_score_ratio": 1.0,
+      "untuned": {"goodput_per_gpu": 0.048758380360385274, "good_rate": 0.7168021680216802, "rank": 1.0}
+    },
+    {
+      "case_id": "D-LC-S10",
+      "topology": "disaggregated",
+      "regime": "LC",
+      "planner_config": {
+        "enable_load_scaling": false,
+        "enable_throughput_scaling": true,
+        "load_adjustment_interval_seconds": 20,
+        "load_predictor": "constant",
+        "max_throughput_scaling_replicas": 64,
+        "throughput_adjustment_interval_seconds": 60,
+        "throughput_require_eligible_capacity": true,
+        "throughput_target_utilization": 2.0
+      },
+      "goodput_per_gpu": 0.06690099667532726,
+      "good_rate": 0.6952880839810882,
+      "gpu_hours": 288.2036452264378,
+      "scale_events": 4,
+      "rank": 3.0,
+      "ratio_to_best_rival": 0.992439,
+      "best_rivals": ["KEDA"],
+      "best_rival_goodput_per_gpu": 0.06741070306756224,
+      "configurations_compared": 180,
+      "configurations_with_higher_score": 7,
+      "highest_compared_score_ratio": 1.002222,
+      "untuned": {"goodput_per_gpu": 0.06629887488476417, "good_rate": 0.7227542271015306, "rank": 4.0}
+    }
+  ],
+  "autoscalers": {
+    "keda": {
+      "planner": "KEDA",
+      "settings_file": "configs/60traces/keda-config.json",
+      "summary": {
+        "aggregated": {
+          "default": {
+            "cases": 30,
+            "mean_rank": 5.5,
+            "mean_rank_ht": 5.266666666666667,
+            "mean_rank_lc": 5.733333333333333,
+            "rank1_cases": 0,
+            "mean_good_rate": 0.30603706024734195,
+            "cases_without_default_result": []
+          },
+          "per_case": {
+            "cases": 30,
+            "mean_rank": 2.5,
+            "mean_rank_ht": 2.2666666666666666,
+            "mean_rank_lc": 2.7333333333333334,
+            "rank1_cases": 6,
+            "mean_good_rate": 0.6607336892795763
+          },
+          "per_case_on_cases_with_default_result": {
+            "cases": 30,
+            "mean_rank": 2.5,
+            "mean_rank_ht": 2.2666666666666666,
+            "mean_rank_lc": 2.7333333333333334,
+            "rank1_cases": 6,
+            "mean_good_rate": 0.6607336892795763
+          }
+        },
+        "disaggregated": {
+          "default": {
+            "cases": 29,
+            "mean_rank": 5.224137931034483,
+            "mean_rank_ht": 4.928571428571429,
+            "mean_rank_lc": 5.5,
+            "rank1_cases": 0,
+            "mean_good_rate": 0.6521131596184879,
+            "cases_without_default_result": ["D-HT-L01"]
+          },
+          "per_case": {
+            "cases": 30,
+            "mean_rank": 3.1166666666666667,
+            "mean_rank_ht": 2.933333333333333,
+            "mean_rank_lc": 3.3,
+            "rank1_cases": 3,
+            "mean_good_rate": 0.7254715041821086
+          },
+          "per_case_on_cases_with_default_result": {
+            "cases": 29,
+            "mean_rank": 3.086206896551724,
+            "mean_rank_ht": 2.857142857142857,
+            "mean_rank_lc": 3.3,
+            "rank1_cases": 3,
+            "mean_good_rate": 0.7289835961199872
+          }
+        }
+      },
+      "cases": [
+        {
+          "case_id": "A-HT-L01",
+          "settings": {"poll_interval_s": 5.0, "queue_threshold": 0.5, "scale_down_stabilization_s": 30.0},
+          "goodput_per_gpu": 0.10657364862207322,
+          "good_rate": 0.5577418154761905,
+          "scale_events": 2001,
+          "rank": 2.0,
+          "settings_compared": 93,
+          "default": {"goodput_per_gpu": 0.037814058670276575, "good_rate": 0.08713541666666667, "rank": 6.0}
+        },
+        {
+          "case_id": "A-HT-L02",
+          "settings": {"queue_threshold": 0.5, "scale_down_stabilization_s": 1800.0, "scale_up_stabilization_s": 60.0},
+          "goodput_per_gpu": 0.21268903522719543,
+          "good_rate": 0.660466090611891,
+          "scale_events": 23,
+          "rank": 3.0,
+          "settings_compared": 93,
+          "default": {"goodput_per_gpu": 0.16037966712750204, "good_rate": 0.24654340803086752, "rank": 4.0}
+        },
+        {
+          "case_id": "A-HT-L03",
+          "settings": {"queue_threshold": 0.5, "scale_down_stabilization_s": 300.0, "tolerance": 0.25},
+          "goodput_per_gpu": 0.06383779274427329,
+          "good_rate": 0.7428089160192379,
+          "scale_events": 13,
+          "rank": 1.0,
+          "settings_compared": 193,
+          "default": {"goodput_per_gpu": 0.011952868568437577, "good_rate": 0.10812060673325934, "rank": 6.0}
+        },
+        {
+          "case_id": "A-HT-L04",
+          "settings": {"queue_threshold": 0.1, "scale_down_stabilization_s": 300.0, "tolerance": 0.5},
+          "goodput_per_gpu": 0.03598309019697657,
+          "good_rate": 0.6610318056599048,
+          "scale_events": 1,
+          "rank": 2.0,
+          "settings_compared": 193,
+          "default": {"goodput_per_gpu": 0.027274608422923667, "good_rate": 0.22689706987227648, "rank": 6.0}
+        },
+        {
+          "case_id": "A-HT-L05",
+          "settings": {"queue_threshold": 0.5, "scale_down_stabilization_s": 7200.0, "scale_up_stabilization_s": 60.0},
+          "goodput_per_gpu": 0.03578910409775989,
+          "good_rate": 0.539061539787976,
+          "scale_events": 3,
+          "rank": 1.0,
+          "settings_compared": 93,
+          "default": {"goodput_per_gpu": 0.010129088982845466, "good_rate": 0.050920244273352816, "rank": 6.0}
+        },
+        {
+          "case_id": "A-HT-S01",
+          "settings": {"poll_interval_s": 5.0, "queue_threshold": 1.0, "scale_down_stabilization_s": 30.0},
+          "goodput_per_gpu": 0.10277106728859994,
+          "good_rate": 0.7336746633480552,
+          "scale_events": 917,
+          "rank": 3.0,
+          "settings_compared": 193,
+          "default": {"goodput_per_gpu": 0.07529439050157861, "good_rate": 0.3730394378199969, "rank": 5.0}
+        },
+        {
+          "case_id": "A-HT-S02",
+          "settings": {"queue_threshold": 1.0, "scale_down_stabilization_s": 1800.0, "scale_up_stabilization_s": 30.0},
+          "goodput_per_gpu": 0.18119556966185205,
+          "good_rate": 0.6639488221715382,
+          "scale_events": 12,
+          "rank": 3.0,
+          "settings_compared": 193,
+          "default": {"goodput_per_gpu": 0.1722782835750393, "good_rate": 0.5362319840724882, "rank": 4.0}
+        },
+        {
+          "case_id": "A-HT-S03",
+          "settings": {"queue_threshold": 3.0, "scale_down_stabilization_s": 7200.0},
+          "goodput_per_gpu": 0.2744962344164652,
+          "good_rate": 0.7741497981495187,
+          "scale_events": 15,
+          "rank": 1.0,
+          "settings_compared": 95,
+          "default": {"goodput_per_gpu": 0.18932136689701298, "good_rate": 0.3501017987085381, "rank": 6.0}
+        },
+        {
+          "case_id": "A-HT-S04",
+          "settings": {"queue_threshold": 2.0, "scale_down_stabilization_s": 300.0, "scale_up_stabilization_s": 60.0},
+          "goodput_per_gpu": 0.8339696744166913,
+          "good_rate": 0.6256148508589799,
+          "scale_events": 178,
+          "rank": 5.0,
+          "settings_compared": 95,
+          "default": {"goodput_per_gpu": 0.7706590965443282, "good_rate": 0.7825649348988964, "rank": 5.0}
+        },
+        {
+          "case_id": "A-HT-S05",
+          "settings": {"poll_interval_s": 30.0, "queue_threshold": 2.0, "scale_down_stabilization_s": 1800.0},
+          "goodput_per_gpu": 0.20633130061094052,
+          "good_rate": 0.8459089021182334,
+          "scale_events": 2,
+          "rank": 1.0,
+          "settings_compared": 193,
+          "default": {"goodput_per_gpu": 0.11087679596436681, "good_rate": 0.28882735705385576, "rank": 6.0}
+        },
+        {
+          "case_id": "A-HT-S06",
+          "settings": {"poll_interval_s": 5.0, "queue_threshold": 2.0, "scale_down_stabilization_s": 7200.0},
+          "goodput_per_gpu": 0.09941201764694033,
+          "good_rate": 0.8562396006655574,
+          "scale_events": 1,
+          "rank": 2.0,
+          "settings_compared": 193,
+          "default": {"goodput_per_gpu": 0.024443183094580177, "good_rate": 0.10316139767054909, "rank": 6.0}
+        },
+        {
+          "case_id": "A-HT-S07",
+          "settings": {"poll_interval_s": 5.0, "queue_threshold": 5.0, "scale_down_stabilization_s": 1800.0},
+          "goodput_per_gpu": 0.06309184020009848,
+          "good_rate": 0.7542607673579045,
+          "scale_events": 5,
+          "rank": 4.0,
+          "settings_compared": 193,
+          "default": {"goodput_per_gpu": 0.031133329141430872, "good_rate": 0.18764167576190077, "rank": 6.0}
+        },
+        {
+          "case_id": "A-HT-S08",
+          "settings": {"queue_threshold": 5.0, "scale_down_stabilization_s": 1800.0},
+          "goodput_per_gpu": 0.09239242620571478,
+          "good_rate": 0.599471325135042,
+          "scale_events": 2,
+          "rank": 1.0,
+          "settings_compared": 193,
+          "default": {"goodput_per_gpu": 0.07793399814781306, "good_rate": 0.30134467302608897, "rank": 5.0}
+        },
+        {
+          "case_id": "A-HT-S09",
+          "settings": {"queue_threshold": 0.35, "scale_down_stabilization_s": 7200.0},
+          "goodput_per_gpu": 0.04804480215401141,
+          "good_rate": 0.6790001968116512,
+          "scale_events": 1,
+          "rank": 3.0,
+          "settings_compared": 193,
+          "default": {"goodput_per_gpu": 0.023022694439847974, "good_rate": 0.14012989568982484, "rank": 6.0}
+        },
+        {
+          "case_id": "A-HT-S10",
+          "settings": {"queue_threshold": 5.0, "scale_down_stabilization_s": 0.0},
+          "goodput_per_gpu": 0.036767343632471215,
+          "good_rate": 0.44927177601809953,
+          "scale_events": 1,
+          "rank": 2.0,
+          "settings_compared": 193,
+          "default": {"goodput_per_gpu": 0.036682611210725205, "good_rate": 0.44980203619909503, "rank": 2.0}
+        },
+        {
+          "case_id": "A-LC-L01",
+          "settings": {"poll_interval_s": 5.0, "queue_threshold": 0.25, "scale_down_stabilization_s": 300.0},
+          "goodput_per_gpu": 0.05181797621204239,
+          "good_rate": 0.6522611796303774,
+          "scale_events": 345,
+          "rank": 3.0,
+          "settings_compared": 193,
+          "default": {"goodput_per_gpu": 0.030532129887832823, "good_rate": 0.14491726172547545, "rank": 6.0}
+        },
+        {
+          "case_id": "A-LC-L02",
+          "settings": {"queue_threshold": 0.5, "scale_down_stabilization_s": 300.0, "scale_up_stabilization_s": 60.0},
+          "goodput_per_gpu": 0.3306789979329213,
+          "good_rate": 0.6049314938350486,
+          "scale_events": 33,
+          "rank": 4.0,
+          "settings_compared": 93,
+          "default": {"goodput_per_gpu": 0.29330356830520893, "good_rate": 0.6767842187213454, "rank": 5.0}
+        },
+        {
+          "case_id": "A-LC-L03",
+          "settings": {"queue_threshold": 0.1, "tolerance": 1.0},
+          "goodput_per_gpu": 0.012278037725787963,
+          "good_rate": 0.646393501619454,
+          "scale_events": 1,
+          "rank": 2.0,
+          "settings_compared": 193,
+          "default": {"goodput_per_gpu": 0.0016303068647607925, "good_rate": 0.031360855483008584, "rank": 6.0}
+        },
+        {
+          "case_id": "A-LC-L04",
+          "settings": {"queue_threshold": 1000000000.0, "tolerance": 1.0},
+          "goodput_per_gpu": 0.055848071231134264,
+          "good_rate": 0.6455204099664251,
+          "scale_events": 0,
+          "rank": 3.5,
+          "settings_compared": 193,
+          "default": {"goodput_per_gpu": 0.05007426041073813, "good_rate": 0.5641456087647995, "rank": 6.0}
+        },
+        {
+          "case_id": "A-LC-L05",
+          "settings": {"queue_threshold": 2.0, "scale_down_stabilization_s": 7200.0, "scale_up_stabilization_s": 300.0},
+          "goodput_per_gpu": 0.075954200931189,
+          "good_rate": 0.6111408813141874,
+          "scale_events": 3,
+          "rank": 1.0,
+          "settings_compared": 93,
+          "default": {"goodput_per_gpu": 0.05825805905544931, "good_rate": 0.4089583623774339, "rank": 6.0}
+        },
+        {
+          "case_id": "A-LC-S01",
+          "settings": {"poll_interval_s": 5.0, "queue_threshold": 0.5, "scale_down_stabilization_s": 30.0},
+          "goodput_per_gpu": 0.058243517118813294,
+          "good_rate": 0.63625,
+          "scale_events": 1066,
+          "rank": 2.0,
+          "settings_compared": 193,
+          "default": {"goodput_per_gpu": 0.0283875532053416, "good_rate": 0.2017857142857143, "rank": 6.0}
+        },
+        {
+          "case_id": "A-LC-S02",
+          "settings": {"queue_threshold": 0.5, "scale_down_stabilization_s": 300.0, "scale_up_stabilization_s": 60.0},
+          "goodput_per_gpu": 0.235163461066419,
+          "good_rate": 0.6885239799748134,
+          "scale_events": 3,
+          "rank": 2.0,
+          "settings_compared": 193,
+          "default": {"goodput_per_gpu": 0.21184042779417261, "good_rate": 0.5255649919043158, "rank": 5.0}
+        },
+        {
+          "case_id": "A-LC-S03",
+          "settings": {"queue_threshold": 1.5, "scale_down_stabilization_s": 7200.0},
+          "goodput_per_gpu": 0.22716542398334422,
+          "good_rate": 0.7372709140072106,
+          "scale_events": 6,
+          "rank": 3.0,
+          "settings_compared": 193,
+          "default": {"goodput_per_gpu": 0.050779015401373785, "good_rate": 0.07457813125918013, "rank": 6.0}
+        },
+        {
+          "case_id": "A-LC-S04",
+          "settings": {"queue_threshold": 10.0, "scale_down_stabilization_s": 1800.0},
+          "goodput_per_gpu": 0.12968201947021007,
+          "good_rate": 0.6026633664379009,
+          "scale_events": 150,
+          "rank": 4.0,
+          "settings_compared": 94,
+          "default": {"goodput_per_gpu": 0.12828513966396485, "good_rate": 0.5540139714230191, "rank": 4.0}
+        },
+        {
+          "case_id": "A-LC-S05",
+          "settings": {"queue_threshold": 1.0, "scale_down_stabilization_s": 300.0, "tolerance": 0.5},
+          "goodput_per_gpu": 0.09683806556735484,
+          "good_rate": 0.6790161700018587,
+          "scale_events": 2,
+          "rank": 3.0,
+          "settings_compared": 193,
+          "default": {"goodput_per_gpu": 0.01857102437840387, "good_rate": 0.06932655969270801, "rank": 6.0}
+        },
+        {
+          "case_id": "A-LC-S06",
+          "settings": {"queue_threshold": 0.75, "scale_down_stabilization_s": 7200.0},
+          "goodput_per_gpu": 0.055666534962615706,
+          "good_rate": 0.8868438351018875,
+          "scale_events": 1,
+          "rank": 3.0,
+          "settings_compared": 193,
+          "default": {"goodput_per_gpu": 0.006240923321784732, "good_rate": 0.03530847966945253, "rank": 6.0}
+        },
+        {
+          "case_id": "A-LC-S07",
+          "settings": {"queue_threshold": 1000000000.0, "tolerance": 1.0},
+          "goodput_per_gpu": 0.011332454732057663,
+          "good_rate": 0.5924579736483416,
+          "scale_events": 0,
+          "rank": 3.5,
+          "settings_compared": 193,
+          "default": {"goodput_per_gpu": 0.005821929872623969, "good_rate": 0.16810540663334847, "rank": 6.0}
+        },
+        {
+          "case_id": "A-LC-S08",
+          "settings": {"queue_threshold": 1000000000.0, "tolerance": 1.0},
+          "goodput_per_gpu": 0.09324642161335074,
+          "good_rate": 0.6702654642448876,
+          "scale_events": 0,
+          "rank": 3.0,
+          "settings_compared": 193,
+          "default": {"goodput_per_gpu": 0.06853529075169813, "good_rate": 0.47554934586561665, "rank": 6.0}
+        },
+        {
+          "case_id": "A-LC-S09",
+          "settings": {"queue_threshold": 1000000000.0, "tolerance": 1.0},
+          "goodput_per_gpu": 0.04702079361628318,
+          "good_rate": 0.6621050012440906,
+          "scale_events": 0,
+          "rank": 2.5,
+          "settings_compared": 193,
+          "default": {"goodput_per_gpu": 0.036301482966786196, "good_rate": 0.4170191589947748, "rank": 6.0}
+        },
+        {
+          "case_id": "A-LC-S10",
+          "settings": {"queue_threshold": 1000000000.0, "scale_down_stabilization_s": 0.0, "tolerance": 0.0},
+          "goodput_per_gpu": 0.1435923491345786,
+          "good_rate": 0.36371563717102734,
+          "scale_events": 1,
+          "rank": 1.5,
+          "settings_compared": 193,
+          "default": {"goodput_per_gpu": 0.08256336713429857, "good_rate": 0.6012318041424086, "rank": 6.0}
+        },
+        {
+          "case_id": "D-HT-L01",
+          "settings": {"kv_threshold": 0.01, "queue_threshold": 5.0, "scale_down_stabilization_s": 1800.0},
+          "goodput_per_gpu": 0.46013916880488454,
+          "good_rate": 0.623620837983631,
+          "scale_events": 958,
+          "rank": 4.0,
+          "settings_compared": 12,
+          "default": {"goodput_per_gpu": null, "good_rate": null, "rank": null}
+        },
+        {
+          "case_id": "D-HT-L02",
+          "settings": {},
+          "goodput_per_gpu": 1.089780766883664,
+          "good_rate": 0.754417824637662,
+          "scale_events": 354,
+          "rank": 4.0,
+          "settings_compared": 14,
+          "default": {"goodput_per_gpu": 1.089780766883664, "good_rate": 0.754417824637662, "rank": 4.0}
+        },
+        {
+          "case_id": "D-HT-L03",
+          "settings": {"kv_threshold": 1.0, "queue_threshold": 1000000000.0, "tolerance": 1.0},
+          "goodput_per_gpu": 0.14768582757649265,
+          "good_rate": 0.4593109879083344,
+          "scale_events": 0,
+          "rank": 4.5,
+          "settings_compared": 99,
+          "default": {"goodput_per_gpu": 0.0034769547423388987, "good_rate": 0.010858511633878286, "rank": 6.0}
+        },
+        {
+          "case_id": "D-HT-L04",
+          "settings": {"kv_threshold": 0.9, "poll_interval_s": 5.0, "queue_threshold": 5.0, "scale_down_stabilization_s": 60.0},
+          "goodput_per_gpu": 0.23527967596221058,
+          "good_rate": 0.7127304109225289,
+          "scale_events": 26,
+          "rank": 4.0,
+          "settings_compared": 185,
+          "default": {"goodput_per_gpu": 0.2255875364071799, "good_rate": 0.7278661680423093, "rank": 5.0}
+        },
+        {
+          "case_id": "D-HT-L05",
+          "settings": {"kv_threshold": 0.1, "queue_threshold": 20.0, "scale_down_stabilization_s": 1800.0},
+          "goodput_per_gpu": 0.18130998294853934,
+          "good_rate": 0.6658367302231524,
+          "scale_events": 153,
+          "rank": 3.0,
+          "settings_compared": 96,
+          "default": {"goodput_per_gpu": 0.1752578242676162, "good_rate": 0.7258398787994423, "rank": 3.0}
+        },
+        {
+          "case_id": "D-HT-S01",
+          "settings": {"kv_threshold": 0.9, "poll_interval_s": 5.0, "queue_threshold": 20.0, "scale_down_stabilization_s": 60.0},
+          "goodput_per_gpu": 0.5532260005274148,
+          "good_rate": 0.9347230359679854,
+          "scale_events": 425,
+          "rank": 3.0,
+          "settings_compared": 185,
+          "default": {"goodput_per_gpu": 0.4049106131512825, "good_rate": 0.9772630677303396, "rank": 5.0}
+        },
+        {
+          "case_id": "D-HT-S02",
+          "settings": {"kv_threshold": 0.01, "queue_threshold": 5.0, "scale_up_stabilization_s": 60.0},
+          "goodput_per_gpu": 0.5981903769186591,
+          "good_rate": 0.9192575871756248,
+          "scale_events": 40,
+          "rank": 2.0,
+          "settings_compared": 185,
+          "default": {"goodput_per_gpu": 0.5136170763269436, "good_rate": 0.9759110364345358, "rank": 5.0}
+        },
+        {
+          "case_id": "D-HT-S03",
+          "settings": {"kv_threshold": 0.01, "queue_threshold": 20.0, "scale_up_stabilization_s": 60.0},
+          "goodput_per_gpu": 1.6570022749301823,
+          "good_rate": 0.8921020710687735,
+          "scale_events": 57,
+          "rank": 3.0,
+          "settings_compared": 98,
+          "default": {"goodput_per_gpu": 1.1238846146916603, "good_rate": 0.9917939187825914, "rank": 5.0}
+        },
+        {
+          "case_id": "D-HT-S04",
+          "settings": {"kv_threshold": 0.9, "poll_interval_s": 5.0, "queue_threshold": 80.0},
+          "goodput_per_gpu": 1.82284178707882,
+          "good_rate": 0.9398617671208709,
+          "scale_events": 529,
+          "rank": 5.0,
+          "settings_compared": 14,
+          "default": {"goodput_per_gpu": 1.5837842223030576, "good_rate": 0.9450519313996012, "rank": 5.0}
+        },
+        {
+          "case_id": "D-HT-S05",
+          "settings": {"kv_threshold": 0.9, "queue_threshold": 5.0, "scale_up_stabilization_s": 60.0},
+          "goodput_per_gpu": 0.7404705573598711,
+          "good_rate": 0.7894669963932087,
+          "scale_events": 7,
+          "rank": 2.0,
+          "settings_compared": 185,
+          "default": {"goodput_per_gpu": 0.6538198952220284, "good_rate": 0.8824860468980618, "rank": 5.0}
+        },
+        {
+          "case_id": "D-HT-S06",
+          "settings": {"kv_threshold": 0.3, "queue_threshold": 8.0, "tolerance": 1.0},
+          "goodput_per_gpu": 0.3901850743786414,
+          "good_rate": 0.8630928350347002,
+          "scale_events": 1,
+          "rank": 2.5,
+          "settings_compared": 185,
+          "default": {"goodput_per_gpu": 0.34410129916552795, "good_rate": 0.812840033066113, "rank": 5.0}
+        },
+        {
+          "case_id": "D-HT-S07",
+          "settings": {"kv_threshold": 0.9, "poll_interval_s": 5.0, "queue_threshold": 40.0},
+          "goodput_per_gpu": 0.15243327999619338,
+          "good_rate": 0.4597993173711089,
+          "scale_events": 2,
+          "rank": 3.0,
+          "settings_compared": 185,
+          "default": {"goodput_per_gpu": 0.1434657865336361, "good_rate": 0.5552647111658583, "rank": 4.0}
+        },
+        {
+          "case_id": "D-HT-S08",
+          "settings": {"kv_threshold": 0.9, "queue_threshold": 80.0, "scale_down_stabilization_s": 0.0},
+          "goodput_per_gpu": 0.39163316830858536,
+          "good_rate": 0.6337127401814391,
+          "scale_events": 10,
+          "rank": 1.0,
+          "settings_compared": 185,
+          "default": {"goodput_per_gpu": 0.28598956872907993, "good_rate": 0.9398208147855975, "rank": 5.0}
+        },
+        {
+          "case_id": "D-HT-S09",
+          "settings": {"kv_threshold": 0.01, "queue_threshold": 40.0},
+          "goodput_per_gpu": 0.18513069429553553,
+          "good_rate": 0.6428278087415664,
+          "scale_events": 2,
+          "rank": 2.0,
+          "settings_compared": 185,
+          "default": {"goodput_per_gpu": 0.15657954824323608, "good_rate": 0.9005573481959519, "rank": 6.0}
+        },
+        {
+          "case_id": "D-HT-S10",
+          "settings": {"kv_threshold": 0.9, "queue_threshold": 80.0, "scale_down_stabilization_s": 0.0},
+          "goodput_per_gpu": 0.19570823805893023,
+          "good_rate": 0.6146710803706794,
+          "scale_events": 120,
+          "rank": 1.0,
+          "settings_compared": 185,
+          "default": {"goodput_per_gpu": 0.13315914125163764, "good_rate": 0.8144068860959353, "rank": 6.0}
+        },
+        {
+          "case_id": "D-LC-L01",
+          "settings": {"kv_threshold": 0.001, "queue_threshold": 5.0, "scale_down_stabilization_s": 60.0},
+          "goodput_per_gpu": 0.07146164302194259,
+          "good_rate": 0.4486199858062331,
+          "scale_events": 2388,
+          "rank": 3.0,
+          "settings_compared": 185,
+          "default": {"goodput_per_gpu": 0.005801664114213325, "good_rate": 0.015702339386151898, "rank": 6.0}
+        },
+        {
+          "case_id": "D-LC-L02",
+          "settings": {"kv_threshold": 0.001, "queue_threshold": 20.0, "scale_down_stabilization_s": 1800.0},
+          "goodput_per_gpu": 0.6666625789193538,
+          "good_rate": 0.8633621342112645,
+          "scale_events": 264,
+          "rank": 5.0,
+          "settings_compared": 92,
+          "default": {"goodput_per_gpu": 0.2223884233512005, "good_rate": 0.2849756836864874, "rank": 6.0}
+        },
+        {
+          "case_id": "D-LC-L03",
+          "settings": {"kv_threshold": 0.003, "queue_threshold": 2.0},
+          "goodput_per_gpu": 0.011943901091521558,
+          "good_rate": 0.6099514244453197,
+          "scale_events": 50,
+          "rank": 2.0,
+          "settings_compared": 185,
+          "default": {"goodput_per_gpu": 0.0019463208968676102, "good_rate": 0.019692792437967704, "rank": 6.0}
+        },
+        {
+          "case_id": "D-LC-L04",
+          "settings": {"kv_threshold": 1.0, "queue_threshold": 1000000000.0, "tolerance": 1.0},
+          "goodput_per_gpu": 0.09746581541547418,
+          "good_rate": 0.7040996642516346,
+          "scale_events": 0,
+          "rank": 3.5,
+          "settings_compared": 185,
+          "default": {"goodput_per_gpu": 0.04495034521372355, "good_rate": 0.2913942392648878, "rank": 6.0}
+        },
+        {
+          "case_id": "D-LC-L05",
+          "settings": {"kv_threshold": 0.015, "queue_threshold": 5.0, "scale_down_stabilization_s": 7200.0},
+          "goodput_per_gpu": 0.10169287320739472,
+          "good_rate": 0.6866262855924827,
+          "scale_events": 31,
+          "rank": 3.0,
+          "settings_compared": 181,
+          "default": {"goodput_per_gpu": 0.0860842196844445, "good_rate": 0.43645198678437575, "rank": 5.0}
+        },
+        {
+          "case_id": "D-LC-S01",
+          "settings": {"kv_threshold": 0.001, "queue_threshold": 5.0, "scale_down_stabilization_s": 60.0},
+          "goodput_per_gpu": 0.04943422947635038,
+          "good_rate": 0.9354218315678762,
+          "scale_events": 399,
+          "rank": 4.0,
+          "settings_compared": 185,
+          "default": {"goodput_per_gpu": 0.042707368827160495, "good_rate": 0.665299376455563, "rank": 5.5}
+        },
+        {
+          "case_id": "D-LC-S02",
+          "settings": {"kv_threshold": 0.9, "poll_interval_s": 2.0, "queue_threshold": 5.0},
+          "goodput_per_gpu": 0.23928950840005941,
+          "good_rate": 0.93262339085952,
+          "scale_events": 108,
+          "rank": 4.0,
+          "settings_compared": 185,
+          "default": {"goodput_per_gpu": 0.2320152576597271, "good_rate": 0.8749543257068976, "rank": 5.0}
+        },
+        {
+          "case_id": "D-LC-S03",
+          "settings": {"kv_threshold": 0.001, "queue_threshold": 5.0, "scale_up_stabilization_s": 60.0},
+          "goodput_per_gpu": 0.3718483463919609,
+          "good_rate": 0.839666191268236,
+          "scale_events": 8,
+          "rank": 3.0,
+          "settings_compared": 185,
+          "default": {"goodput_per_gpu": 0.35208643372809517, "good_rate": 0.6604775059903795, "rank": 6.0}
+        },
+        {
+          "case_id": "D-LC-S04",
+          "settings": {"kv_threshold": 0.001, "queue_threshold": 1000000000.0},
+          "goodput_per_gpu": 0.10305783198211846,
+          "good_rate": 0.5569798667253947,
+          "scale_events": 184,
+          "rank": 5.0,
+          "settings_compared": 98,
+          "default": {"goodput_per_gpu": 0.09035879657159472, "good_rate": 0.496492661371677, "rank": 6.0}
+        },
+        {
+          "case_id": "D-LC-S05",
+          "settings": {"kv_threshold": 0.003, "queue_threshold": 20.0, "scale_down_stabilization_s": 1800.0},
+          "goodput_per_gpu": 0.09132210717226373,
+          "good_rate": 0.8618256105487975,
+          "scale_events": 1,
+          "rank": 3.0,
+          "settings_compared": 185,
+          "default": {"goodput_per_gpu": 0.08712454149364451, "good_rate": 0.6989506918005386, "rank": 5.5}
+        },
+        {
+          "case_id": "D-LC-S06",
+          "settings": {},
+          "goodput_per_gpu": 0.04847977025311857,
+          "good_rate": 0.6614024005053696,
+          "scale_events": 0,
+          "rank": 4.0,
+          "settings_compared": 185,
+          "default": {"goodput_per_gpu": 0.04847977025311857, "good_rate": 0.6614024005053696, "rank": 4.0}
+        },
+        {
+          "case_id": "D-LC-S07",
+          "settings": {"kv_threshold": 0.008, "queue_threshold": 20.0},
+          "goodput_per_gpu": 0.007531756655649388,
+          "good_rate": 0.6453068592057761,
+          "scale_events": 4,
+          "rank": 3.0,
+          "settings_compared": 185,
+          "default": {"goodput_per_gpu": 0.007195761133545815, "good_rate": 0.5604693140794224, "rank": 5.5}
+        },
+        {
+          "case_id": "D-LC-S08",
+          "settings": {"kv_threshold": 0.9, "poll_interval_s": 5.0, "queue_threshold": 5.0, "scale_down_stabilization_s": 0.0},
+          "goodput_per_gpu": 0.12358875340080507,
+          "good_rate": 0.6990981836656929,
+          "scale_events": 130,
+          "rank": 3.0,
+          "settings_compared": 185,
+          "default": {"goodput_per_gpu": 0.10957508894303036, "good_rate": 0.7887717515559507, "rank": 6.0}
+        },
+        {
+          "case_id": "D-LC-S09",
+          "settings": {"kv_threshold": 0.9, "poll_interval_s": 5.0, "queue_threshold": 5.0, "scale_down_stabilization_s": 0.0},
+          "goodput_per_gpu": 0.048676332189831764,
+          "good_rate": 0.7025745257452575,
+          "scale_events": 16,
+          "rank": 3.0,
+          "settings_compared": 185,
+          "default": {"goodput_per_gpu": 0.04768328933132889, "good_rate": 0.7059620596205962, "rank": 5.0}
+        },
+        {
+          "case_id": "D-LC-S10",
+          "settings": {"kv_threshold": 0.9, "poll_interval_s": 5.0, "queue_threshold": 5.0, "scale_down_stabilization_s": 0.0},
+          "goodput_per_gpu": 0.06741070306756224,
+          "good_rate": 0.711154739963138,
+          "scale_events": 1072,
+          "rank": 1.0,
+          "settings_compared": 185,
+          "default": {"goodput_per_gpu": 0.060393320299162445, "good_rate": 0.735906322622005, "rank": 5.0}
+        }
+      ]
+    },
+    "reactive": {
+      "planner": "Reactive",
+      "settings_file": "configs/60traces/reactive-config.json",
+      "summary": {
+        "aggregated": {
+          "default": {
+            "cases": 30,
+            "mean_rank": 5.3,
+            "mean_rank_ht": 4.866666666666666,
+            "mean_rank_lc": 5.733333333333333,
+            "rank1_cases": 0,
+            "mean_good_rate": 0.31527161854134805,
+            "cases_without_default_result": []
+          },
+          "per_case": {
+            "cases": 30,
+            "mean_rank": 2.8833333333333333,
+            "mean_rank_ht": 2.3,
+            "mean_rank_lc": 3.466666666666667,
+            "rank1_cases": 6,
+            "mean_good_rate": 0.640828504485323
+          },
+          "per_case_on_cases_with_default_result": {
+            "cases": 30,
+            "mean_rank": 2.8833333333333333,
+            "mean_rank_ht": 2.3,
+            "mean_rank_lc": 3.466666666666667,
+            "rank1_cases": 6,
+            "mean_good_rate": 0.640828504485323
+          }
+        },
+        "disaggregated": {
+          "default": {
+            "cases": 29,
+            "mean_rank": 4.862068965517241,
+            "mean_rank_ht": 4.428571428571429,
+            "mean_rank_lc": 5.266666666666667,
+            "rank1_cases": 0,
+            "mean_good_rate": 0.6287285231087328,
+            "cases_without_default_result": ["D-HT-L01"]
+          },
+          "per_case": {
+            "cases": 30,
+            "mean_rank": 2.85,
+            "mean_rank_ht": 2.8333333333333335,
+            "mean_rank_lc": 2.8666666666666667,
+            "rank1_cases": 0,
+            "mean_good_rate": 0.7257593282407466
+          },
+          "per_case_on_cases_with_default_result": {
+            "cases": 29,
+            "mean_rank": 2.8448275862068964,
+            "mean_rank_ht": 2.8214285714285716,
+            "mean_rank_lc": 2.8666666666666667,
+            "rank1_cases": 0,
+            "mean_good_rate": 0.7367433089187424
+          }
+        }
+      },
+      "cases": [
+        {
+          "case_id": "A-HT-L01",
+          "settings": {"agg_queue_down": 1, "agg_queue_up": 1, "poll_interval_s": 1.0},
+          "goodput_per_gpu": 0.11552994858993641,
+          "good_rate": 0.5720238095238095,
+          "scale_events": 18213,
+          "rank": 1.0,
+          "settings_compared": 79,
+          "default": {"goodput_per_gpu": 0.06724030795378143, "good_rate": 0.2566136532738095, "rank": 3.0}
+        },
+        {
+          "case_id": "A-HT-L02",
+          "settings": {"agg_queue_down": 1, "agg_queue_up": 1},
+          "goodput_per_gpu": 0.2216414557624909,
+          "good_rate": 0.697626246283604,
+          "scale_events": 3748,
+          "rank": 1.0,
+          "settings_compared": 79,
+          "default": {"goodput_per_gpu": 0.21685770564041554, "good_rate": 0.5879802057483378, "rank": 2.0}
+        },
+        {
+          "case_id": "A-HT-L03",
+          "settings": {"agg_queue_down": 0, "agg_queue_up": 4, "poll_interval_s": 300.0},
+          "goodput_per_gpu": 0.06179467510270941,
+          "good_rate": 0.7449593044765076,
+          "scale_events": 3,
+          "rank": 3.0,
+          "settings_compared": 132,
+          "default": {"goodput_per_gpu": 0.05464582134896317, "good_rate": 0.6702968923418424, "rank": 6.0}
+        },
+        {
+          "case_id": "A-HT-L04",
+          "settings": {"agg_queue_down": 0, "agg_queue_up": 2},
+          "goodput_per_gpu": 0.036339694553586495,
+          "good_rate": 0.6413724017029803,
+          "scale_events": 3,
+          "rank": 1.0,
+          "settings_compared": 132,
+          "default": {"goodput_per_gpu": 0.030125264299882326, "good_rate": 0.41372401702980216, "rank": 6.0}
+        },
+        {
+          "case_id": "A-HT-L05",
+          "settings": {"agg_queue_down": 1, "agg_queue_up": 1, "poll_interval_s": 600.0},
+          "goodput_per_gpu": 0.03527526935819109,
+          "good_rate": 0.46724157856793,
+          "scale_events": 112,
+          "rank": 4.0,
+          "settings_compared": 79,
+          "default": {"goodput_per_gpu": 0.028793847963225, "good_rate": 0.3167995714760047, "rank": 6.0}
+        },
+        {
+          "case_id": "A-HT-S01",
+          "settings": {"agg_queue_down": 1, "agg_queue_up": 1, "poll_interval_s": 3.0},
+          "goodput_per_gpu": 0.11016504564643387,
+          "good_rate": 0.7678031558372167,
+          "scale_events": 3037,
+          "rank": 1.0,
+          "settings_compared": 132,
+          "default": {"goodput_per_gpu": 0.07678270326912645, "good_rate": 0.37152441952479826, "rank": 5.0}
+        },
+        {
+          "case_id": "A-HT-S02",
+          "settings": {"agg_queue_down": 1, "agg_queue_up": 1, "poll_interval_s": 600.0},
+          "goodput_per_gpu": 0.17563970387609057,
+          "good_rate": 0.5763544078422983,
+          "scale_events": 45,
+          "rank": 4.0,
+          "settings_compared": 132,
+          "default": {"goodput_per_gpu": 0.1658014190887815, "good_rate": 0.462736316176293, "rank": 4.0}
+        },
+        {
+          "case_id": "A-HT-S03",
+          "settings": {"agg_queue_down": 0, "agg_queue_up": 6, "poll_interval_s": 300.0},
+          "goodput_per_gpu": 0.26295656028368797,
+          "good_rate": 0.8479101884467201,
+          "scale_events": 1,
+          "rank": 3.0,
+          "settings_compared": 82,
+          "default": {"goodput_per_gpu": 0.15391852782624268, "good_rate": 0.251747729777631, "rank": 6.0}
+        },
+        {
+          "case_id": "A-HT-S04",
+          "settings": {"agg_queue_down": 1, "agg_queue_up": 6, "poll_interval_s": 5.0},
+          "goodput_per_gpu": 0.9157312644155459,
+          "good_rate": 0.6579672355129162,
+          "scale_events": 12277,
+          "rank": 3.0,
+          "settings_compared": 82,
+          "default": {"goodput_per_gpu": 0.9073094315855021, "good_rate": 0.6539340013910055, "rank": 4.0}
+        },
+        {
+          "case_id": "A-HT-S05",
+          "settings": {"agg_queue_down": 0, "agg_queue_up": 3, "poll_interval_s": 60.0},
+          "goodput_per_gpu": 0.20613899471438332,
+          "good_rate": 0.8464903779592967,
+          "scale_events": 2,
+          "rank": 2.0,
+          "settings_compared": 132,
+          "default": {"goodput_per_gpu": 0.09123214810678149, "good_rate": 0.23120587013706217, "rank": 6.0}
+        },
+        {
+          "case_id": "A-HT-S06",
+          "settings": {"agg_queue_down": 0, "agg_queue_up": 4},
+          "goodput_per_gpu": 0.09762130264446879,
+          "good_rate": 0.8178591236827509,
+          "scale_events": 1,
+          "rank": 3.0,
+          "settings_compared": 132,
+          "default": {"goodput_per_gpu": 0.015215579499325022, "good_rate": 0.05757071547420965, "rank": 6.0}
+        },
+        {
+          "case_id": "A-HT-S07",
+          "settings": {"agg_queue_down": 0, "agg_queue_up": 8, "poll_interval_s": 2.0},
+          "goodput_per_gpu": 0.06515618584769046,
+          "good_rate": 0.7710519687683653,
+          "scale_events": 1,
+          "rank": 2.0,
+          "settings_compared": 132,
+          "default": {"goodput_per_gpu": 0.029767852458433743, "good_rate": 0.19360255226261439, "rank": 6.0}
+        },
+        {
+          "case_id": "A-HT-S08",
+          "settings": {"agg_queue_down": 0, "agg_queue_up": 1000000000},
+          "goodput_per_gpu": 0.09238057460576041,
+          "good_rate": 0.6008504769566716,
+          "scale_events": 0,
+          "rank": 3.5,
+          "settings_compared": 132,
+          "default": {"goodput_per_gpu": 0.07604676802638846, "good_rate": 0.252614641995173, "rank": 5.0}
+        },
+        {
+          "case_id": "A-HT-S09",
+          "settings": {"agg_queue_down": 0, "agg_queue_up": 6, "poll_interval_s": 5.0},
+          "goodput_per_gpu": 0.048566896490889244,
+          "good_rate": 0.6362920684904546,
+          "scale_events": 1,
+          "rank": 2.0,
+          "settings_compared": 132,
+          "default": {"goodput_per_gpu": 0.020106625863511713, "good_rate": 0.11296988781735878, "rank": 6.0}
+        },
+        {
+          "case_id": "A-HT-S10",
+          "settings": {"agg_queue_down": 1, "agg_queue_up": 3, "poll_interval_s": 5.0},
+          "goodput_per_gpu": 0.03678433143862955,
+          "good_rate": 0.45118071266968324,
+          "scale_events": 69,
+          "rank": 1.0,
+          "settings_compared": 132,
+          "default": {"goodput_per_gpu": 0.03662816195526102, "good_rate": 0.4477516968325792, "rank": 2.0}
+        },
+        {
+          "case_id": "A-LC-L01",
+          "settings": {"agg_queue_down": 1, "agg_queue_up": 1, "poll_interval_s": 1.0, "step": 4},
+          "goodput_per_gpu": 0.0840860655851159,
+          "good_rate": 0.5628701717373262,
+          "scale_events": 12855,
+          "rank": 1.0,
+          "settings_compared": 132,
+          "default": {"goodput_per_gpu": 0.025948489450717992, "good_rate": 0.07962893057771453, "rank": 6.0}
+        },
+        {
+          "case_id": "A-LC-L02",
+          "settings": {"agg_queue_down": 1, "agg_queue_up": 4, "poll_interval_s": 5.0},
+          "goodput_per_gpu": 0.3307098278601969,
+          "good_rate": 0.6708756617681128,
+          "scale_events": 4238,
+          "rank": 3.0,
+          "settings_compared": 83,
+          "default": {"goodput_per_gpu": 0.33049883024366944, "good_rate": 0.6627290563557579, "rank": 4.0}
+        },
+        {
+          "case_id": "A-LC-L03",
+          "settings": {"agg_queue_down": 0, "agg_queue_up": 2, "poll_interval_s": 60.0},
+          "goodput_per_gpu": 0.011894075170223003,
+          "good_rate": 0.6481928949668397,
+          "scale_events": 3,
+          "rank": 3.0,
+          "settings_compared": 132,
+          "default": {"goodput_per_gpu": 0.00210390087945255, "good_rate": 0.04981749010333659, "rank": 6.0}
+        },
+        {
+          "case_id": "A-LC-L04",
+          "settings": {"agg_queue_down": 1, "agg_queue_up": 1, "poll_interval_s": 120.0},
+          "goodput_per_gpu": 0.05615548903551001,
+          "good_rate": 0.6731754726983566,
+          "scale_events": 6,
+          "rank": 2.0,
+          "settings_compared": 132,
+          "default": {"goodput_per_gpu": 0.053928305906962425, "good_rate": 0.6096483477646227, "rank": 6.0}
+        },
+        {
+          "case_id": "A-LC-L05",
+          "settings": {"agg_queue_down": 0, "agg_queue_up": 1000000000},
+          "goodput_per_gpu": 0.07514341001157407,
+          "good_rate": 0.6034100678470189,
+          "scale_events": 0,
+          "rank": 3.5,
+          "settings_compared": 83,
+          "default": {"goodput_per_gpu": 0.0717400315221121, "good_rate": 0.6357412344904503, "rank": 6.0}
+        },
+        {
+          "case_id": "A-LC-S01",
+          "settings": {"agg_queue_down": 0, "agg_queue_up": 1000000000},
+          "goodput_per_gpu": 0.03972800925925926,
+          "good_rate": 0.5448412698412698,
+          "scale_events": 0,
+          "rank": 5.5,
+          "settings_compared": 132,
+          "default": {"goodput_per_gpu": 0.027026006518540705, "good_rate": 0.1855952380952381, "rank": 6.0}
+        },
+        {
+          "case_id": "A-LC-S02",
+          "settings": {"agg_queue_down": 1, "agg_queue_up": 1, "poll_interval_s": 1.0},
+          "goodput_per_gpu": 0.2178556623268059,
+          "good_rate": 0.566629651916599,
+          "scale_events": 15785,
+          "rank": 5.0,
+          "settings_compared": 132,
+          "default": {"goodput_per_gpu": 0.1975735471395701, "good_rate": 0.4398189792614006, "rank": 5.0}
+        },
+        {
+          "case_id": "A-LC-S03",
+          "settings": {"agg_queue_down": 0, "agg_queue_up": 2, "poll_interval_s": 300.0},
+          "goodput_per_gpu": 0.2194319640564827,
+          "good_rate": 0.8559428828949125,
+          "scale_events": 1,
+          "rank": 5.0,
+          "settings_compared": 132,
+          "default": {"goodput_per_gpu": 0.047200825877460564, "good_rate": 0.0684357891574309, "rank": 6.0}
+        },
+        {
+          "case_id": "A-LC-S04",
+          "settings": {"agg_queue_down": 1, "agg_queue_up": 1, "poll_interval_s": 60.0, "step": 4},
+          "goodput_per_gpu": 0.10896636202262508,
+          "good_rate": 0.36250076709862844,
+          "scale_events": 373,
+          "rank": 5.0,
+          "settings_compared": 82,
+          "default": {"goodput_per_gpu": 0.10461140954735222, "good_rate": 0.33020527559296725, "rank": 5.0}
+        },
+        {
+          "case_id": "A-LC-S05",
+          "settings": {"agg_queue_down": 0, "agg_queue_up": 1000000000},
+          "goodput_per_gpu": 0.09668254470054992,
+          "good_rate": 0.6899820333312682,
+          "scale_events": 0,
+          "rank": 4.5,
+          "settings_compared": 132,
+          "default": {"goodput_per_gpu": 0.018594928509585433, "good_rate": 0.06653862833777337, "rank": 6.0}
+        },
+        {
+          "case_id": "A-LC-S06",
+          "settings": {"agg_queue_down": 0, "agg_queue_up": 1, "poll_interval_s": 300.0},
+          "goodput_per_gpu": 0.05431683132739222,
+          "good_rate": 0.6609071274298056,
+          "scale_events": 1,
+          "rank": 4.0,
+          "settings_compared": 132,
+          "default": {"goodput_per_gpu": 0.001701646398752207, "good_rate": 0.009296647572542022, "rank": 6.0}
+        },
+        {
+          "case_id": "A-LC-S07",
+          "settings": {"agg_queue_down": 0, "agg_queue_up": 1000000000},
+          "goodput_per_gpu": 0.011332454732057663,
+          "good_rate": 0.5924579736483416,
+          "scale_events": 0,
+          "rank": 3.5,
+          "settings_compared": 132,
+          "default": {"goodput_per_gpu": 0.005377034115093289, "good_rate": 0.14266242616992275, "rank": 6.0}
+        },
+        {
+          "case_id": "A-LC-S08",
+          "settings": {"agg_queue_down": 0, "agg_queue_up": 1000000000},
+          "goodput_per_gpu": 0.09324642161335074,
+          "good_rate": 0.6702654642448876,
+          "scale_events": 0,
+          "rank": 3.0,
+          "settings_compared": 132,
+          "default": {"goodput_per_gpu": 0.0540467187850134, "good_rate": 0.21389559253143656, "rank": 6.0}
+        },
+        {
+          "case_id": "A-LC-S09",
+          "settings": {"agg_queue_down": 0, "agg_queue_up": 1000000000},
+          "goodput_per_gpu": 0.04702079361628318,
+          "good_rate": 0.6621050012440906,
+          "scale_events": 0,
+          "rank": 2.5,
+          "settings_compared": 132,
+          "default": {"goodput_per_gpu": 0.02284874600281929, "good_rate": 0.17168449863150037, "rank": 6.0}
+        },
+        {
+          "case_id": "A-LC-S10",
+          "settings": {"agg_queue_down": 1000000000, "agg_queue_up": 1000000000, "step": 32},
+          "goodput_per_gpu": 0.1435923491345786,
+          "good_rate": 0.36371563717102734,
+          "scale_events": 1,
+          "rank": 1.5,
+          "settings_compared": 132,
+          "default": {"goodput_per_gpu": 0.08261540688076029, "good_rate": 0.511378250339827, "rank": 6.0}
+        },
+        {
+          "case_id": "D-HT-L01",
+          "settings": {"decode_kv_down": 0.0, "decode_kv_up": 1.0, "poll_interval_s": 5.0, "prefill_queue_down": 1, "prefill_queue_up": 2},
+          "goodput_per_gpu": 0.5044513971574043,
+          "good_rate": 0.40722388857886904,
+          "scale_events": 7577,
+          "rank": 3.0,
+          "settings_compared": 11,
+          "default": {"goodput_per_gpu": null, "good_rate": null, "rank": null}
+        },
+        {
+          "case_id": "D-HT-L02",
+          "settings": {"decode_kv_down": 0.03, "decode_kv_up": 0.3, "prefill_queue_down": 1, "prefill_queue_up": 64},
+          "goodput_per_gpu": 1.2070151545292898,
+          "good_rate": 0.7188329983662127,
+          "scale_events": 218,
+          "rank": 2.0,
+          "settings_compared": 14,
+          "default": {"goodput_per_gpu": 1.1160062246849969, "good_rate": 0.759863355975732, "rank": 3.0}
+        },
+        {
+          "case_id": "D-HT-L03",
+          "settings": {"decode_kv_down": 0.0, "decode_kv_up": 1.0, "poll_interval_s": 5.0, "prefill_queue_down": 1, "prefill_queue_up": 2},
+          "goodput_per_gpu": 0.16823782481212515,
+          "good_rate": 0.5331076492707499,
+          "scale_events": 687,
+          "rank": 2.0,
+          "settings_compared": 81,
+          "default": {"goodput_per_gpu": 0.003864551174336638, "good_rate": 0.012605198166148066, "rank": 6.0}
+        },
+        {
+          "case_id": "D-HT-L04",
+          "settings": {"prefill_queue_down": 1, "prefill_queue_up": 96},
+          "goodput_per_gpu": 0.24067367960841415,
+          "good_rate": 0.6816622778871899,
+          "scale_events": 9,
+          "rank": 2.0,
+          "settings_compared": 151,
+          "default": {"goodput_per_gpu": 0.2242614125824954, "good_rate": 0.7638467836516121, "rank": 5.0}
+        },
+        {
+          "case_id": "D-HT-L05",
+          "settings": {"prefill_queue_down": 0, "prefill_queue_up": 1000000000},
+          "goodput_per_gpu": 0.1879598203045451,
+          "good_rate": 0.6631148998717407,
+          "scale_events": 3,
+          "rank": 2.0,
+          "settings_compared": 81,
+          "default": {"goodput_per_gpu": 0.15776815175311498, "good_rate": 0.7872524274855792, "rank": 4.0}
+        },
+        {
+          "case_id": "D-HT-S01",
+          "settings": {"decode_kv_down": 0.0, "decode_kv_up": 1.0, "poll_interval_s": 2.0, "prefill_queue_down": 1, "prefill_queue_up": 16},
+          "goodput_per_gpu": 0.5909299086766543,
+          "good_rate": 0.9659734096267543,
+          "scale_events": 2390,
+          "rank": 2.0,
+          "settings_compared": 151,
+          "default": {"goodput_per_gpu": 0.5535840314727418, "good_rate": 0.9355448135075879, "rank": 2.0}
+        },
+        {
+          "case_id": "D-HT-S02",
+          "settings": {"decode_kv_down": 0.0, "decode_kv_up": 1.0, "poll_interval_s": 5.0, "prefill_queue_down": 1, "prefill_queue_up": 12},
+          "goodput_per_gpu": 0.5926292669938809,
+          "good_rate": 0.8907162923657141,
+          "scale_events": 3772,
+          "rank": 4.0,
+          "settings_compared": 151,
+          "default": {"goodput_per_gpu": 0.5755402620928495, "good_rate": 0.9116844710888312, "rank": 4.0}
+        },
+        {
+          "case_id": "D-HT-S03",
+          "settings": {"decode_kv_down": 0.0, "decode_kv_up": 1.0, "prefill_queue_down": 0, "prefill_queue_up": 64},
+          "goodput_per_gpu": 1.6433111356674808,
+          "good_rate": 0.9061005387253436,
+          "scale_events": 1,
+          "rank": 4.0,
+          "settings_compared": 83,
+          "default": {"goodput_per_gpu": 1.3431266384424878, "good_rate": 0.9834445979282097, "rank": 4.0}
+        },
+        {
+          "case_id": "D-HT-S04",
+          "settings": {"decode_kv_down": 0.0, "decode_kv_up": 1.0, "poll_interval_s": 5.0, "prefill_queue_down": 1, "prefill_queue_up": 64},
+          "goodput_per_gpu": 1.8925004331119408,
+          "good_rate": 0.915472986476392,
+          "scale_events": 5316,
+          "rank": 3.0,
+          "settings_compared": 14,
+          "default": {"goodput_per_gpu": 1.8286060978383105, "good_rate": 0.9100144349344227, "rank": 4.0}
+        },
+        {
+          "case_id": "D-HT-S05",
+          "settings": {"decode_kv_down": 0.0, "decode_kv_up": 1.0, "poll_interval_s": 60.0, "prefill_queue_down": 1, "prefill_queue_up": 16},
+          "goodput_per_gpu": 0.7397563106652133,
+          "good_rate": 0.7898824127381313,
+          "scale_events": 35,
+          "rank": 3.0,
+          "settings_compared": 151,
+          "default": {"goodput_per_gpu": 0.7123508964582493, "good_rate": 0.8497463516670414, "rank": 4.0}
+        },
+        {
+          "case_id": "D-HT-S06",
+          "settings": {"decode_kv_down": 0.0, "decode_kv_up": 1.0, "prefill_queue_down": 0, "prefill_queue_up": 8},
+          "goodput_per_gpu": 0.38833424930192173,
+          "good_rate": 0.8674760174558317,
+          "scale_events": 3,
+          "rank": 5.0,
+          "settings_compared": 151,
+          "default": {"goodput_per_gpu": 0.3174771680425756, "good_rate": 0.6328988599880808, "rank": 5.0}
+        },
+        {
+          "case_id": "D-HT-S07",
+          "settings": {"decode_kv_down": 0.0, "decode_kv_up": 1.0, "prefill_queue_down": 1, "prefill_queue_up": 32, "step": 2},
+          "goodput_per_gpu": 0.15293927258661408,
+          "good_rate": 0.4535376087458619,
+          "scale_events": 2,
+          "rank": 2.0,
+          "settings_compared": 151,
+          "default": {"goodput_per_gpu": 0.1496167448107302, "good_rate": 0.47830215310390845, "rank": 4.0}
+        },
+        {
+          "case_id": "D-HT-S08",
+          "settings": {"decode_kv_down": 0.0, "decode_kv_up": 1.0, "prefill_queue_down": 0, "prefill_queue_up": 1000000000},
+          "goodput_per_gpu": 0.389065702308652,
+          "good_rate": 0.6203301966529554,
+          "scale_events": 0,
+          "rank": 3.5,
+          "settings_compared": 151,
+          "default": {"goodput_per_gpu": 0.3019925472982129, "good_rate": 0.9246914971544486, "rank": 5.0}
+        },
+        {
+          "case_id": "D-HT-S09",
+          "settings": {"decode_kv_down": 0.0, "decode_kv_up": 1.0, "poll_interval_s": 5.0, "prefill_queue_down": 1, "prefill_queue_up": 24},
+          "goodput_per_gpu": 0.1847776501814313,
+          "good_rate": 0.7203872103256087,
+          "scale_events": 68,
+          "rank": 3.0,
+          "settings_compared": 151,
+          "default": {"goodput_per_gpu": 0.16831718693172096, "good_rate": 0.8458198885303608, "rank": 6.0}
+        },
+        {
+          "case_id": "D-HT-S10",
+          "settings": {"prefill_queue_down": 1, "prefill_queue_up": 128},
+          "goodput_per_gpu": 0.19434354096639836,
+          "good_rate": 0.6353423760439935,
+          "scale_events": 28,
+          "rank": 2.0,
+          "settings_compared": 151,
+          "default": {"goodput_per_gpu": 0.13730711821627758, "good_rate": 0.8136129576302357, "rank": 6.0}
+        },
+        {
+          "case_id": "D-LC-L01",
+          "settings": {"decode_kv_down": 0.0001, "decode_kv_up": 0.0005, "prefill_queue_down": 0, "prefill_queue_up": 1000000000},
+          "goodput_per_gpu": 0.07031640132466957,
+          "good_rate": 0.49640825306788317,
+          "scale_events": 2879,
+          "rank": 4.0,
+          "settings_compared": 151,
+          "default": {"goodput_per_gpu": 0.007442789431317464, "good_rate": 0.012670974780856254, "rank": 6.0}
+        },
+        {
+          "case_id": "D-LC-L02",
+          "settings": {"decode_kv_down": 0.0, "decode_kv_up": 1.0, "poll_interval_s": 5.0, "prefill_queue_down": 1, "prefill_queue_up": 2},
+          "goodput_per_gpu": 0.6689949504284446,
+          "good_rate": 0.8225403932488452,
+          "scale_events": 13254,
+          "rank": 4.0,
+          "settings_compared": 81,
+          "default": {"goodput_per_gpu": 0.3000495580848167, "good_rate": 0.21770511179514918, "rank": 6.0}
+        },
+        {
+          "case_id": "D-LC-L03",
+          "settings": {"decode_kv_down": 0.001, "decode_kv_up": 0.005, "prefill_queue_down": 0, "prefill_queue_up": 1000000000},
+          "goodput_per_gpu": 0.011472882592063194,
+          "good_rate": 0.6817644742024419,
+          "scale_events": 19,
+          "rank": 3.0,
+          "settings_compared": 151,
+          "default": {"goodput_per_gpu": 0.002022494380175078, "good_rate": 0.01621373244059341, "rank": 6.0}
+        },
+        {
+          "case_id": "D-LC-L04",
+          "settings": {"decode_kv_down": 0.001, "decode_kv_up": 0.01, "prefill_queue_down": 0, "prefill_queue_up": 1000000000},
+          "goodput_per_gpu": 0.10347820044579471,
+          "good_rate": 0.6608057960770454,
+          "scale_events": 3,
+          "rank": 2.0,
+          "settings_compared": 151,
+          "default": {"goodput_per_gpu": 0.019887398876566986, "good_rate": 0.11265241208694116, "rank": 6.0}
+        },
+        {
+          "case_id": "D-LC-L05",
+          "settings": {"decode_kv_down": 0.001, "decode_kv_up": 0.01, "poll_interval_s": 5.0, "prefill_queue_down": 0, "prefill_queue_up": 1000000000},
+          "goodput_per_gpu": 0.10892194399818772,
+          "good_rate": 0.6252708847718351,
+          "scale_events": 1532,
+          "rank": 2.0,
+          "settings_compared": 150,
+          "default": {"goodput_per_gpu": 0.08257047659844823, "good_rate": 0.5848801889976375, "rank": 6.0}
+        },
+        {
+          "case_id": "D-LC-S01",
+          "settings": {"decode_kv_down": 0.0003, "decode_kv_up": 0.001, "prefill_queue_down": 1, "prefill_queue_up": 16},
+          "goodput_per_gpu": 0.05288628992196474,
+          "good_rate": 0.927879197656074,
+          "scale_events": 596,
+          "rank": 2.0,
+          "settings_compared": 151,
+          "default": {"goodput_per_gpu": 0.042707368827160495, "good_rate": 0.665299376455563, "rank": 5.5}
+        },
+        {
+          "case_id": "D-LC-S02",
+          "settings": {"decode_kv_down": 0.0, "decode_kv_up": 1.0, "prefill_queue_down": 0, "prefill_queue_up": 8},
+          "goodput_per_gpu": 0.2367453596783851,
+          "good_rate": 0.9724373208162348,
+          "scale_events": 1,
+          "rank": 5.0,
+          "settings_compared": 151,
+          "default": {"goodput_per_gpu": 0.22634695680648648, "good_rate": 0.8280081792118725, "rank": 5.0}
+        },
+        {
+          "case_id": "D-LC-S03",
+          "settings": {"decode_kv_down": 0.0003, "decode_kv_up": 0.001, "prefill_queue_down": 1, "prefill_queue_up": 16},
+          "goodput_per_gpu": 0.36512353448124857,
+          "good_rate": 0.8629020379863703,
+          "scale_events": 1629,
+          "rank": 5.0,
+          "settings_compared": 151,
+          "default": {"goodput_per_gpu": 0.3542797827689222, "good_rate": 0.6602404055136638, "rank": 6.0}
+        },
+        {
+          "case_id": "D-LC-S04",
+          "settings": {"decode_kv_down": 0.0001, "decode_kv_up": 0.0005, "prefill_queue_down": 0, "prefill_queue_up": 1000000000},
+          "goodput_per_gpu": 0.10311069771890641,
+          "good_rate": 0.5598968471604553,
+          "scale_events": 808,
+          "rank": 4.0,
+          "settings_compared": 84,
+          "default": {"goodput_per_gpu": 0.10172025864494469, "good_rate": 0.5257036700245805, "rank": 6.0}
+        },
+        {
+          "case_id": "D-LC-S05",
+          "settings": {"decode_kv_down": 0.0, "decode_kv_up": 0.003, "poll_interval_s": 5.0, "prefill_queue_down": 0, "prefill_queue_up": 1000000000},
+          "goodput_per_gpu": 0.09206956383972163,
+          "good_rate": 0.897947813167425,
+          "scale_events": 1,
+          "rank": 2.0,
+          "settings_compared": 151,
+          "default": {"goodput_per_gpu": 0.08712454149364451, "good_rate": 0.6989506918005386, "rank": 5.5}
+        },
+        {
+          "case_id": "D-LC-S06",
+          "settings": {"decode_kv_down": 0.001, "decode_kv_up": 0.005, "poll_interval_s": 5.0, "prefill_queue_down": 0, "prefill_queue_up": 1000000000},
+          "goodput_per_gpu": 0.04860512102722416,
+          "good_rate": 0.6735628553379659,
+          "scale_events": 8,
+          "rank": 2.0,
+          "settings_compared": 151,
+          "default": {"goodput_per_gpu": 0.04847977025311857, "good_rate": 0.6614024005053696, "rank": 3.5}
+        },
+        {
+          "case_id": "D-LC-S07",
+          "settings": {"decode_kv_down": 0.001, "decode_kv_up": 0.005, "prefill_queue_down": 1, "prefill_queue_up": 16},
+          "goodput_per_gpu": 0.00790548367027235,
+          "good_rate": 0.7048736462093863,
+          "scale_events": 6,
+          "rank": 2.0,
+          "settings_compared": 151,
+          "default": {"goodput_per_gpu": 0.007195761133545815, "good_rate": 0.5604693140794224, "rank": 5.5}
+        },
+        {
+          "case_id": "D-LC-S08",
+          "settings": {"decode_kv_down": 0.0, "decode_kv_up": 1.0, "poll_interval_s": 2.0, "prefill_queue_down": 1, "prefill_queue_up": 8},
+          "goodput_per_gpu": 0.1237657359414867,
+          "good_rate": 0.703035691604217,
+          "scale_events": 174,
+          "rank": 2.0,
+          "settings_compared": 151,
+          "default": {"goodput_per_gpu": 0.12163748380994303, "good_rate": 0.6766162835005716, "rank": 3.0}
+        },
+        {
+          "case_id": "D-LC-S09",
+          "settings": {"decode_kv_down": 0.03, "decode_kv_up": 0.3, "poll_interval_s": 5.0, "prefill_queue_down": 1, "prefill_queue_up": 4},
+          "goodput_per_gpu": 0.048726632817809874,
+          "good_rate": 0.7056233062330624,
+          "scale_events": 24,
+          "rank": 2.0,
+          "settings_compared": 151,
+          "default": {"goodput_per_gpu": 0.04846579349133133, "good_rate": 0.6978319783197832, "rank": 5.0}
+        },
+        {
+          "case_id": "D-LC-S10",
+          "settings": {"decode_kv_down": 0.0, "decode_kv_up": 1.0, "poll_interval_s": 2.0, "prefill_queue_down": 1, "prefill_queue_up": 8},
+          "goodput_per_gpu": 0.06702136700167384,
+          "good_rate": 0.708670566551807,
+          "scale_events": 928,
+          "rank": 2.0,
+          "settings_compared": 151,
+          "default": {"goodput_per_gpu": 0.06576356310842833, "good_rate": 0.7051546598285119, "rank": 4.0}
+        }
+      ]
+    }
+  }
+}

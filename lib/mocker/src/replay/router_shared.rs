@@ -102,6 +102,7 @@ pub(super) fn replay_cache_owner_hint_source() -> RouterHintSourceMetadata {
 pub(super) struct ReplayWorkerConfig {
     pub(super) max_num_batched_tokens: u64,
     pub(super) total_kv_blocks: u64,
+    pub(super) max_num_seqs: Option<u64>,
     pub(super) data_parallel_start_rank: u32,
     pub(super) data_parallel_size: u32,
     hint_capable: bool,
@@ -149,6 +150,10 @@ impl WorkerConfigLike for ReplayWorkerConfig {
         Some(self.total_kv_blocks)
     }
 
+    fn max_num_seqs(&self) -> Option<u64> {
+        self.max_num_seqs
+    }
+
     fn kv_hint_transfer_metadata_for_dp_rank(
         &self,
         dp_rank: DpRank,
@@ -182,6 +187,7 @@ pub(in crate::replay) fn replay_worker_config(args: &MockerConfig) -> ReplayWork
             args.max_num_batched_tokens as u64
         },
         total_kv_blocks: args.num_gpu_blocks as u64,
+        max_num_seqs: (args.max_num_seqs != usize::MAX).then_some(args.max_num_seqs as u64),
         data_parallel_start_rank: 0,
         data_parallel_size: args.dp_size.max(1),
         hint_capable: false,

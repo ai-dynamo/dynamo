@@ -66,10 +66,7 @@
 use super::{ComputeConfig, ComputeMetrics};
 use anyhow::Result;
 use async_trait::async_trait;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 
 /// A compute pool that manages CPU-intensive operations
 #[derive(Clone)]
@@ -284,31 +281,6 @@ impl ComputePool {
     }
 }
 
-/// A handle to a compute task that's currently running
-pub struct ComputeHandle<T> {
-    inner: Pin<Box<dyn Future<Output = T> + Send>>,
-}
-
-impl<T> ComputeHandle<T> {
-    /// Create a new compute handle from a future
-    pub(crate) fn new<F>(future: F) -> Self
-    where
-        F: Future<Output = T> + Send + 'static,
-    {
-        Self {
-            inner: Box::pin(future),
-        }
-    }
-}
-
-impl<T> Future for ComputeHandle<T> {
-    type Output = T;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.inner.as_mut().poll(cx)
-    }
-}
-
 /// Extension trait for ComputePool with additional patterns
 #[async_trait]
 pub trait ComputePoolExt {
@@ -367,7 +339,6 @@ impl ComputePoolExt for ComputePool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use parking_lot::Mutex;
 
     #[tokio::test]
     async fn test_compute_pool_execute() {

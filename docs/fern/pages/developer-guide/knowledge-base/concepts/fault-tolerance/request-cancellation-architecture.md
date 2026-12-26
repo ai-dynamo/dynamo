@@ -7,7 +7,7 @@ subtitle: Cancel in-flight work across the Frontend and workers when a client di
 
 This document describes how Dynamo implements request cancellation to cancel in-flight requests between Dynamo workers. Request cancellation allows in-flight requests to terminate early, saving computational resources that would otherwise be spent on responses that are no longer needed.
 
-This is an internals reference covering the cancellation architecture, the `AsyncEngineContext` trait, and its Python bindings. For the Prometheus metrics that track cancellations, see the [Metrics Catalog](../../../../reference/observability/metrics-catalog.mdx#cancellation-and-rejection).
+This is an internals reference covering the cancellation architecture, the `AsyncEngineContext` trait, and its Python bindings. For the Prometheus metrics that track cancellations, see the [Metrics Catalog](../../../../reference/observability/metrics-catalog.mdx#cancellation-and-rejection). To see cancellation work, disconnect a client mid-stream and read those metrics: [Test Fault Handling](test-fault-handling.mdx#disconnect-a-client).
 
 ## How Cancellation Works
 

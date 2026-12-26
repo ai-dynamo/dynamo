@@ -30,17 +30,18 @@ type podEnvironment struct {
 // FinalizePodEnvironment composes retained sources and applies backend work that
 // depends on the final environment. pod must not be nil. Nil layers retain the
 // legacy path, whose backend processing already ran during rendering.
+// annotations supplies the operator origin (nil preserves legacy defaults).
 // engineNames selects the combined-runtime engines; nil selects none.
 // containerGPUs is resolved lazily for SGLang exporter ports and may be nil when
 // no SGLang engine is selected.
-func FinalizePodEnvironment(pod *corev1.PodSpec, layers *semanticenv.ContainerLayers, backend BackendFramework, engineNames []string, containerGPUs ContainerGPUCount) error {
+func FinalizePodEnvironment(pod *corev1.PodSpec, layers *semanticenv.ContainerLayers, backend BackendFramework, annotations map[string]string, engineNames []string, containerGPUs ContainerGPUCount) error {
 	if layers == nil {
 		return nil
 	}
 	if err := layers.Apply(pod); err != nil {
 		return err
 	}
-	if backend == BackendFrameworkSGLang {
+	if backend == BackendFrameworkSGLang && !compatibility.EngineNIXLTelemetry.Enabled(annotations) {
 		return finalizeSGLangExporterPorts(pod, engineNames, containerGPUs)
 	}
 	return nil

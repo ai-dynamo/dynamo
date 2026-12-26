@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
+from dynamo.vllm.multimodal_utils import hash_utils
 from dynamo.vllm.multimodal_utils.hash_utils import compute_mm_uuids_from_images
 
 pytestmark = [
@@ -101,3 +102,34 @@ def test_known_digest_stability():
 
     [uuid] = compute_mm_uuids_from_images([arr])
     assert uuid == "1a53ddd0d1539154841e71befde56e9d90661e41b2256223f9ab9ed3fc7c02d5"
+
+
+@pytest.mark.parametrize(
+    ("pixel_count", "expected_threads"),
+    [
+        pytest.param(
+            hash_utils._BLAKE3_MULTITHREAD_MIN_BYTES // 3, 1, id="below_threshold"
+        ),
+        pytest.param(
+            hash_utils._BLAKE3_MULTITHREAD_MIN_BYTES // 3 + 1,
+            hash_utils._BLAKE3_MAX_THREADS,
+            id="above_threshold",
+        ),
+    ],
+)
+def test_multithreaded_hashing_starts_at_size_threshold(
+    monkeypatch, pixel_count, expected_threads
+):
+    pixels = np.zeros((1, pixel_count, 3), dtype=np.uint8)
+    create_hasher = hash_utils.blake3.blake3
+    requested_threads = []
+
+    def recording_hasher(max_threads):
+        requested_threads.append(max_threads)
+        return create_hasher(max_threads=max_threads)
+
+    monkeypatch.setattr(hash_utils.blake3, "blake3", recording_hasher)
+
+    compute_mm_uuids_from_images([pixels])
+
+    assert requested_threads == [expected_threads]

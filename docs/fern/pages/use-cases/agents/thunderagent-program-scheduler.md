@@ -68,10 +68,13 @@ Set admission parameters under `request_classifier.parameters`. Leave worker-sel
 | `resume_hysteresis` | `0.10` | Headroom below the pause threshold required for normal resume. |
 | `resume_timeout_seconds` | `1800` | Longest a queued turn is held for room before it is dispatched anyway, onto its pin or the rank with the most room. This does not reject the request. |
 | `session_retention_seconds` | `1800` | Retention period for an idle, continuing program. |
+| `non_tool_retention_seconds` | Unset | Optional shorter retention after a native single-choice chat reply ends with `stop`. Set a positive value at most `session_retention_seconds`. |
 | `acting_token_weight` | `1` | Capacity weight while the agent is doing tool work. |
 | `acting_decay_tau_seconds` | `1` | Acting-token decay half-life used for forced-dispatch placement. |
 | `buffer_per_program` | `100` | Token headroom reserved for each active program. |
 | `max_tracked_requests` | `10000` | Independent limits on tracked requests and retained programs. Requests fail classification at the request limit. At the program limit a new session evicts the idle program that has been acting longest, or runs untracked when every program is busy. |
+
+Set `non_tool_retention_seconds` for workloads where users usually wait longer than tools before sending another turn. At the shorter deadline, a confirmed `stop` lets the gate reclaim the idle program's logical reservation. Other reply outcomes and replies with no confirmed finish reason at that check use the regular retention deadline. If both retention periods are equal, the regular deadline applies. A program with a queued or in-flight turn is ineligible for idle expiration.
 
 The default hold timeout permits waits of roughly 30 minutes under pressure. Set client deadlines to match the workload's acceptable wait. A held turn still spends its policy class's waiting budget: a class with controlled delay rejects it at its due time, so give agentic traffic a class without a budget or with one longer than the hold timeout. Router policy classes and queues still apply to every turn; the gate only decides when a queued turn may leave.
 

@@ -22,6 +22,8 @@ pub enum EndpointType {
     Videos,
     /// Realtime API (bidirectional streaming over WebSocket)
     Realtime,
+    /// Experimental: robot action policy sessions (bidirectional streaming)
+    Actions,
     /// Classification API (sequence classification / cross-encoder pooling)
     Classify,
     /// Pooling API (raw pooler output: token embeddings, logits, rewards)
@@ -51,6 +53,7 @@ impl EndpointType {
             Self::Transcriptions => "transcriptions",
             Self::Videos => "videos",
             Self::Realtime => "realtime",
+            Self::Actions => "actions",
             Self::Classify => "classify",
             Self::Pooling => "pooling",
             Self::Rerank => "rerank",
@@ -72,6 +75,7 @@ impl EndpointType {
             Self::Transcriptions,
             Self::Videos,
             Self::Realtime,
+            Self::Actions,
             Self::Classify,
             Self::Pooling,
             Self::Rerank,
@@ -112,6 +116,12 @@ mod tests {
     fn transcriptions_is_registered() {
         assert_eq!(EndpointType::Transcriptions.as_str(), "transcriptions");
         assert!(EndpointType::all().contains(&EndpointType::Transcriptions));
+    }
+
+    #[test]
+    fn actions_is_registered() {
+        assert_eq!(EndpointType::Actions.as_str(), "actions");
+        assert!(EndpointType::all().contains(&EndpointType::Actions));
     }
 
     #[test]

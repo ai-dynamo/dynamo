@@ -7,7 +7,7 @@ SPDX-License-Identifier: Apache-2.0
 
 `dynamo-vllm-mocker-server` implements vLLM's native Inference and Control services plus standard gRPC health on CPU. It uses the Dynamo Mocker scheduler for batching, KV capacity, prefix cache, and timing behavior.
 
-The mock server imports the official `vllm-proto` types exposed by `dynamo-vllm-sidecar`.
+The mock server imports the official `vllm-proto` types exposed by `dynamo-vllm`.
 
 ## Aggregated serving
 

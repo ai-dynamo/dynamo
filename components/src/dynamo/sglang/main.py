@@ -7,6 +7,7 @@ import os
 import sys
 
 import uvloop
+from sglang.srt.plugins import load_plugins
 
 from dynamo.common.config_dump import dump_config
 from dynamo.common.constants import DisaggregationMode
@@ -17,8 +18,12 @@ from dynamo.common.snapshot.restore_context import (
 )
 from dynamo.common.utils.runtime import create_runtime
 from dynamo.runtime.logging import configure_dynamo_logging
-from dynamo.sglang._compat import override_server_args
-from dynamo.sglang.args import parse_args
+from dynamo.sglang._compat import (
+    keep_dynamo_root_logging,
+    override_server_args,
+    resolved_server_args,
+)
+from dynamo.sglang.args import Config, parse_args
 from dynamo.sglang.gateway import (
     build_gateway_engine,
     effective_gateway_workers,
@@ -48,7 +53,48 @@ configure_dynamo_logging()
 logger = logging.getLogger(__name__)
 
 
+def _resolve_server_args_for_fpm(config: Config) -> None:
+    server_args = config.server_args
+    if not server_args.enable_forward_pass_metrics:
+        return
+
+    # Only the image and video worker stubs lack resolve_once().
+    if hasattr(server_args, "resolve_once"):
+        load_plugins()
+        server_args.resolve_once()
+
+    config.validate_dcp_attention_backend(server_args)
+    effective = resolved_server_args(server_args)
+    cp_size = getattr(effective, "attn_cp_size", None) or 1
+    if not effective.enable_forward_pass_metrics or cp_size <= 1:
+        return
+
+    # Remove when supported SGLang versions include the CP-rank gate in sglang#29879.
+    reason = (
+        "the installed SGLang starts a forward-pass metrics publisher on "
+        "every attention context-parallel rank, and those ranks race to bind "
+        "the same socket (effective attention CP size > 1)"
+    )
+    if config.auto_fpm_source is None:
+        raise ValueError(
+            f"--enable-forward-pass-metrics is not supported here: {reason}. "
+            "Remove --enable-forward-pass-metrics or run without attention "
+            "context parallelism."
+        )
+    override_server_args(
+        server_args, "dynamo.fpm_attention_cp", enable_forward_pass_metrics=False
+    )
+    logger.warning(
+        "Disabled forward_pass_metrics requested by %s: %s. The Planner will "
+        "not receive forward-pass metrics from this worker.",
+        config.auto_fpm_source,
+        reason,
+    )
+
+
 async def worker(argv: list[str] | None = None):
+    if is_gateway_child():
+        load_plugins()
     if argv is None:
         argv = sys.argv[1:]
     config = await parse_args(argv)
@@ -58,18 +104,24 @@ async def worker(argv: list[str] | None = None):
     # launches its scheduler processes, each of which needs its own exporter port
     # and, under pure data parallelism, the publisher's KV metrics address.
     install_scheduler_process_wrapper()
+    # SGLang 1.0.0 logging workaround: keeps Dynamo's root logger after SGLang
+    # resets it. Remove once Dynamo pins an SGLang release that includes
+    # sgl-project/sglang#50803 (see keep_dynamo_root_logging).
+    keep_dynamo_root_logging()
 
+    gms_loader = None
     if (
         config.server_args.load_format == "gms"
         and os.environ.get("DYN_GMS_USE_V1") != "true"
     ):
         from gpu_memory_service.integrations.sglang import setup_gms
 
-        override_server_args(
-            config.server_args,
-            "dynamo.gms",
-            load_format=setup_gms(config.server_args),
-        )
+        # Enable memory saver before sizing, but select the loader after URI inference.
+        gms_loader = setup_gms(config.server_args)
+
+    _resolve_server_args_for_fpm(config)
+    if gms_loader is not None:
+        override_server_args(config.server_args, "dynamo.gms", load_format=gms_loader)
 
     gateway_count = effective_gateway_workers(config.server_args, config.dynamo_args)
     validate_gateway_mode(config.server_args, config.dynamo_args, gateway_count)

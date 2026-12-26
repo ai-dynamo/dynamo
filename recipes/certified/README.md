@@ -19,8 +19,13 @@ it. See
 
 | Model | Framework | GPU | Topology | Dynamo release | Manifest |
 |-------|-----------|-----|----------|----------------|----------|
-| [Nemotron 3.5 Super VL](nemotron-3.5-super-vl-120b-a12b/README.md) | vLLM | 4x B200 | Aggregated, 4 workers | 1.7.0 | [`agg-b200-swebenchpro`](nemotron-3.5-super-vl-120b-a12b/vllm/agg-b200-swebenchpro/deploy.yaml) |
-| [Nemotron 3.5 Super VL](nemotron-3.5-super-vl-120b-a12b/README.md) | vLLM | 5x B200 | Disaggregated, 3 prefill and 2 decode | 1.7.0 | [`disagg-b200-swebenchpro`](nemotron-3.5-super-vl-120b-a12b/vllm/disagg-b200-swebenchpro/deploy.yaml) |
+| Gemma 4 31B | vLLM | 8x H200 | Aggregated, 2 workers of TP4 | 1.8.0 | [`agg-h200-agentic`](gemma4-31b/vllm/agg-h200-agentic/deploy.yaml) |
+| GLM-5.3 | SGLang | 20x B200 | Disaggregated, 3 prefill of 4 GPUs and 1 decode of 8 GPUs | 1.8.0 | [`disagg-b200-agentic`](glm-5.3/sglang/disagg-b200-agentic/deploy.yaml) |
+| GLM-5.3-Flash | SGLang | 12x GB200 | Disaggregated, 2 prefill and 1 decode of 4 GPUs | 1.8.0 | [`disagg-gb200-agentic`](glm-5.3-flash/sglang/disagg-gb200-agentic/deploy.yaml) |
+| Kimi-K3 | SGLang | 16x GB300 | Disaggregated, 1 prefill and 1 decode, each TP8 across two 4-GPU nodes | 1.8.0 | [`disagg-gb300-agentic`](kimi-k3/sglang/disagg-gb300-agentic/deploy.yaml) |
+| [Nemotron 3.5 Super VL](nemotron-3.5-super-vl-120b-a12b/README.md) | vLLM | 4x B200 | Aggregated, 4 workers | 1.8.0 | [`agg-b200-swebenchpro`](nemotron-3.5-super-vl-120b-a12b/vllm/agg-b200-swebenchpro/deploy.yaml) |
+| [Nemotron 3.5 Super VL](nemotron-3.5-super-vl-120b-a12b/README.md) | vLLM | 5x B200 | Disaggregated, 3 prefill and 2 decode | 1.8.0 | [`disagg-b200-swebenchpro`](nemotron-3.5-super-vl-120b-a12b/vllm/disagg-b200-swebenchpro/deploy.yaml) |
+| [Nemotron 3.5 Super VL](nemotron-3.5-super-vl-120b-a12b/README.md) | vLLM | 2x H200 | Disaggregated, 1 prefill and 1 decode | 1.8.0 | [`disagg-h200-swebenchpro`](nemotron-3.5-super-vl-120b-a12b/vllm/disagg-h200-swebenchpro/deploy.yaml) |
 
 ## Prerequisites
 

@@ -84,7 +84,7 @@ def _make_process_env(**extra: str) -> dict[str, str]:
         "dynamo_scheduler=debug,"
         "dynamo_admission=debug,"
         "dynamo_worker_selection=debug,"
-        "dynamo_llm::kv_router=debug"
+        "dynamo_state_sync=debug,dynamo_router_host=debug,dynamo_discovery::shared_cache=debug,dynamo_backend_common::kv_publisher=debug,dynamo_kv_state_agent=debug"
     )
     env["DYN_NAMESPACE"] = NAMESPACE
     env["DYN_REQUEST_PLANE"] = "tcp"
@@ -343,7 +343,9 @@ def http_image_server_with_alias() -> Generator[dict[str, str], None, None]:
 def http_video_server_with_alias() -> Generator[dict[str, str], None, None]:
     with reserved_ports(count=1, start_port=18700) as ports:
         port = ports[0]
-        media_dir = Path(__file__).resolve().parents[2] / "lib/llm/tests/data/media"
+        media_dir = (
+            Path(__file__).resolve().parents[2] / "lib/frontend/llm/tests/data/media"
+        )
         video_bytes = (media_dir / "240p_100.mp4").read_bytes()
         secondary_video_bytes = (media_dir / "triangle_240p_10.mp4").read_bytes()
         media_map = {

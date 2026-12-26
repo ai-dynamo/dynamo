@@ -49,7 +49,7 @@
                 "rust-analyzer.linkedProjects": [
                     "Cargo.toml",
                     "lib/runtime/Cargo.toml",
-                    "lib/llm/Cargo.toml",
+                    "lib/frontend/llm/Cargo.toml",
                     "lib/tokens/Cargo.toml",
                     "lib/bindings/python/Cargo.toml",
                 ],

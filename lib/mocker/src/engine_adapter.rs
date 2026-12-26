@@ -258,28 +258,39 @@ pub(crate) fn aggregated_replay_setup(
     Ok((config, factory))
 }
 
+/// Materialize one role's descriptor and its process-local timing provider.
+fn replay_role_setup(
+    args: &MockerConfig,
+) -> Result<(ReplayRoleConfig, Option<Arc<dyn TimingModel>>)> {
+    let components = offline_replay_components(args)?;
+    let timing = components.timing.clone();
+    Ok((role_descriptor(components)?, timing))
+}
+
+fn role_descriptor(components: EngineComponents) -> Result<ReplayRoleConfig> {
+    Ok(ReplayRoleConfig {
+        dp_size: components.args.dp_size,
+        tensor_parallel_size: replay_tensor_parallel_size(&components.args)?,
+        prefill_context_parallel_size: 1,
+        num_gpu_blocks_is_explicit: Some(true),
+        rank: components.rank,
+    })
+}
+
+/// The role descriptor AISim sizes a KV-capacity load from. Sizing reads no timing, so this
+/// leaves the role's timing provider, and the checks on a fitted model, to the replay's setup.
+pub(crate) fn replay_role_config(args: &MockerConfig) -> Result<ReplayRoleConfig> {
+    role_descriptor(engine_components(args.clone(), false, false)?)
+}
+
 /// Materialize role-specific descriptors and timing providers for one
 /// disaggregated Replay invocation.
 pub(crate) fn disaggregated_replay_setup(
     prefill_args: &MockerConfig,
     decode_args: &MockerConfig,
 ) -> Result<(ReplayEngineConfig, ReplayEngineFactory)> {
-    let prefill = offline_replay_components(prefill_args)?;
-    let decode = offline_replay_components(decode_args)?;
-    let prefill_role = ReplayRoleConfig {
-        dp_size: prefill.args.dp_size,
-        tensor_parallel_size: replay_tensor_parallel_size(&prefill.args)?,
-        prefill_context_parallel_size: 1,
-        num_gpu_blocks_is_explicit: Some(true),
-        rank: prefill.rank,
-    };
-    let decode_role = ReplayRoleConfig {
-        dp_size: decode.args.dp_size,
-        tensor_parallel_size: replay_tensor_parallel_size(&decode.args)?,
-        prefill_context_parallel_size: 1,
-        num_gpu_blocks_is_explicit: Some(true),
-        rank: decode.rank,
-    };
+    let (prefill_role, prefill_timing) = replay_role_setup(prefill_args)?;
+    let (decode_role, decode_timing) = replay_role_setup(decode_args)?;
     let config = ReplayEngineConfig {
         kv_eviction_policy: Default::default(),
         dp_size: prefill_role.dp_size,
@@ -292,7 +303,7 @@ pub(crate) fn disaggregated_replay_setup(
     };
     Ok((
         config,
-        ReplayEngineFactory::with_optional_role_timing_models(prefill.timing, decode.timing),
+        ReplayEngineFactory::with_optional_role_timing_models(prefill_timing, decode_timing),
     ))
 }
 

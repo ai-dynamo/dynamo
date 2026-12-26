@@ -68,17 +68,23 @@ func TestGroveWorkerHashSuffixForExistingDGD(t *testing.T) {
 
 	t.Log("Start reconciliation and verify the legacy workers remain unsuffixed")
 	startGroveWorkerHashSuffixTestController(t, env)
-	current := &nvidiacomv1beta1.DynamoGraphDeployment{}
-	key := types.NamespacedName{Name: dgd.Name, Namespace: dgd.Namespace}
-	require.NoError(t, env.Client().Get(ctx, key, current))
-	if current.Annotations == nil {
-		current.Annotations = make(map[string]string)
-	}
-	current.Annotations["operatorenv.dynamo.nvidia.com/reconcile"] = forceReconcileValue
-	require.NoError(t, env.Client().Update(ctx, current))
+	key := client.ObjectKeyFromObject(dgd)
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current := &nvidiacomv1beta1.DynamoGraphDeployment{}
+		if err := env.Client().Get(ctx, key, current); err != nil {
+			return err
+		}
+
+		if current.Annotations == nil {
+			current.Annotations = make(map[string]string)
+		}
+		current.Annotations["operatorenv.dynamo.nvidia.com/reconcile"] = forceReconcileValue
+		return env.Client().Update(ctx, current)
+	}))
 	waitForGroveWorkerHashSuffixes(t, ctx, env, dgd, "")
 
 	t.Log("Read the baseline DGD and wait for its worker hash commit")
+	current := &nvidiacomv1beta1.DynamoGraphDeployment{}
 	require.NoError(t, env.Client().Get(ctx, key, current))
 	initialWorkerHash, err := dynamo.ComputeDGDWorkersSpecHash(current)
 	require.NoError(t, err)
@@ -86,10 +92,11 @@ func TestGroveWorkerHashSuffixForExistingDGD(t *testing.T) {
 
 	t.Log("Apply a frontend-only update")
 	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		current = &nvidiacomv1beta1.DynamoGraphDeployment{}
+		current := &nvidiacomv1beta1.DynamoGraphDeployment{}
 		if err := env.Client().Get(ctx, key, current); err != nil {
 			return err
 		}
+
 		frontend := current.GetComponentByName("frontend")
 		frontend.PodTemplate.Spec.Containers[0].Env = append(frontend.PodTemplate.Spec.Containers[0].Env,
 			corev1.EnvVar{Name: "FRONTEND_CONFIG_REVISION", Value: "2"})
@@ -104,10 +111,11 @@ func TestGroveWorkerHashSuffixForExistingDGD(t *testing.T) {
 
 	t.Log("Apply a worker update and verify it starts the suffix migration")
 	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		current = &nvidiacomv1beta1.DynamoGraphDeployment{}
+		current := &nvidiacomv1beta1.DynamoGraphDeployment{}
 		if err := env.Client().Get(ctx, key, current); err != nil {
 			return err
 		}
+
 		prefill := current.GetComponentByName("prefill")
 		prefill.PodTemplate.Spec.Containers[0].Env[0].Value = "8192"
 		return env.Client().Update(ctx, current)

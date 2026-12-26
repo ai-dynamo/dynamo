@@ -79,6 +79,7 @@ pytestmark = [
     pytest.mark.gpu_0,
     pytest.mark.pre_merge,
     pytest.mark.integration,
+    pytest.mark.parallel,
 ]
 
 FAMILY = "dynamo_backend_admission_"

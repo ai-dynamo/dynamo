@@ -47,6 +47,10 @@ from dynamo.common.constants import DisaggregationMode
 from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.common.utils.engine_response import normalize_finish_reason
 from dynamo.common.utils.structural_tag import serialize_structural_tag
+from dynamo.common.utils.structured_output_errors import (
+    INVALID_STRUCTURED_OUTPUT_MESSAGE,
+    has_xgrammar_compiler_location,
+)
 from dynamo.common.utils.token_ids import normalize_request_token_ids
 from dynamo.llm import ModelInput
 from dynamo.llm.exceptions import InvalidArgument
@@ -446,7 +450,7 @@ class TokenspeedLLMEngine(LLMEngine):
                         state.waiter = None
                     continue
                 items, state.chunks = state.chunks, []
-                chunk = _coalesce(items, state.cancelled)
+                chunk = _coalesce(items, state.cancelled, rid)
                 if chunk is not None:
                     finished = "finish_reason" in chunk
                     yield chunk
@@ -587,7 +591,9 @@ class _Request:
             waiter.set_result(None)
 
 
-def _coalesce(items: list[Any], cancelled: bool) -> GenerateChunk | None:
+def _coalesce(
+    items: list[Any], cancelled: bool, request_id: str = ""
+) -> GenerateChunk | None:
     """The wire chunks a request received since it last ran, as one Dynamo
     chunk: their new tokens, and the final chunk's finish reason and usage.
     None when they carry no tokens and no finish."""
@@ -598,7 +604,9 @@ def _coalesce(items: list[Any], cancelled: bool) -> GenerateChunk | None:
             if isinstance(item, BaseException):
                 raise RuntimeError(str(item)) from item
             if item.get("finish_reason") is not None:
-                chunk = convert_output_to_chunk(item, cancelled=cancelled)
+                chunk = convert_output_to_chunk(
+                    item, cancelled=cancelled, request_id=request_id
+                )
                 if token_ids:
                     token_ids.extend(chunk["token_ids"])
                     chunk["token_ids"] = token_ids
@@ -620,6 +628,8 @@ def build_sampling_params(
     model_max_len: int | None = None,
 ) -> dict[str, Any]:
     sampling_options = request.get("sampling_options", {}) or {}
+    if sampling_options.get("watermarking") is not None:
+        raise InvalidArgument("TokenSpeed does not support watermarking overrides")
     stop_conditions = request.get("stop_conditions", {}) or {}
 
     params: dict[str, Any] = {}
@@ -677,7 +687,7 @@ def build_sampling_params(
 
 
 def convert_output_to_chunk(
-    out: dict[str, Any], cancelled: bool = False
+    out: dict[str, Any], cancelled: bool = False, request_id: str = ""
 ) -> GenerateChunk:
     """One wire output chunk (``tokenspeed_engine.Frontend.next_outputs``) as
     a Dynamo chunk. Its ``output_ids`` are the tokens new in this chunk."""
@@ -691,7 +701,9 @@ def convert_output_to_chunk(
     if finish_reason is None:
         return chunk
     if finish_reason == "abort":
-        finish_reason = _abort_finish_reason(out.get("finish_details"), cancelled)
+        finish_reason = _abort_finish_reason(
+            out.get("finish_details"), cancelled, request_id
+        )
     chunk["finish_reason"] = normalize_finish_reason(str(finish_reason))
     prompt_tokens = int(out.get("prompt_tokens") or 0)
     completion_tokens = int(out.get("completion_tokens") or 0)
@@ -707,11 +719,18 @@ def convert_output_to_chunk(
     return chunk
 
 
-def _abort_finish_reason(details: Any, cancelled: bool) -> str:
+def _abort_finish_reason(details: Any, cancelled: bool, request_id: str) -> str:
     """Classify an abort: a refusal, a cancellation, or an engine failure."""
     details = details if isinstance(details, dict) else {}
     message = details.get("message") or "Unknown backend error"
     if details.get("status_code") == _CLIENT_ERROR_STATUS:
+        if isinstance(message, str) and has_xgrammar_compiler_location(message):
+            logger.warning(
+                "Request %s: TokenSpeed rejected structured-output constraint: %s",
+                request_id,
+                message[:8192],
+            )
+            raise InvalidArgument(INVALID_STRUCTURED_OUTPUT_MESSAGE)
         raise InvalidArgument(f"TokenSpeed rejected the request: {message}")
     if cancelled:
         return "cancelled"

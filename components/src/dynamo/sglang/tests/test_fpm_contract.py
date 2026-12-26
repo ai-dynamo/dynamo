@@ -5,8 +5,9 @@
 Wire-format contract test for Forward Pass Metrics.
 
 Verifies that ForwardPassMetrics encoded by SGLang can be decoded by
-Dynamo's shared schema. Both use msgspec.Struct with positional array
-encoding, so field order and types must match exactly.
+Dynamo's shared schema. Both encode a msgspec.Struct as a msgpack map keyed
+by field name, so Dynamo must have every SGLang field with the same type.
+Dynamo may have more fields after them if they have defaults.
 """
 
 import pytest
@@ -84,7 +85,7 @@ def test_sglang_fpm_decodes_with_dynamo_schema():
 
 
 def test_sglang_fpm_field_order_matches_dynamo():
-    """Verify struct field names and order are identical."""
+    """Verify Dynamo's structs start with SGLang's fields, in order."""
     import msgspec
     from sglang.srt.observability.forward_pass_metrics import (
         ForwardPassMetrics as SglangFPM,
@@ -110,16 +111,28 @@ def test_sglang_fpm_field_order_matches_dynamo():
         sglang_fields = msgspec.structs.fields(sglang_cls)
         dynamo_fields = msgspec.structs.fields(dynamo_cls)
 
+        # A field that only Dynamo has is absent from SGLang's frames.
+        dynamo_only = dynamo_fields[len(sglang_fields) :]
+        dynamo_fields = dynamo_fields[: len(sglang_fields)]
+        assert not [
+            f.name for f in dynamo_only if f.required
+        ], f"{name} has fields without a default that SGLang does not send"
+
         sglang_names = [f.name for f in sglang_fields]
         dynamo_names = [f.name for f in dynamo_fields]
         assert (
             sglang_names == dynamo_names
         ), f"{name} field names differ: sglang={sglang_names}, dynamo={dynamo_names}"
 
-        # Compare type names (not identity) because sglang and dynamo define
-        # structurally identical but distinct nested struct classes.
-        sglang_type_names = [f.type.__name__ for f in sglang_fields]
-        dynamo_type_names = [f.type.__name__ for f in dynamo_fields]
+        # Compare classes by name (not identity) because sglang and dynamo
+        # define structurally identical but distinct nested struct classes.
+        # Other annotations, such as Optional[int], compare by value.
+        sglang_types = [_type_key(f.type) for f in sglang_fields]
+        dynamo_types = [_type_key(f.type) for f in dynamo_fields]
         assert (
-            sglang_type_names == dynamo_type_names
-        ), f"{name} field types differ: sglang={sglang_type_names}, dynamo={dynamo_type_names}"
+            sglang_types == dynamo_types
+        ), f"{name} field types differ: sglang={sglang_types}, dynamo={dynamo_types}"
+
+
+def _type_key(annotation):
+    return annotation.__name__ if isinstance(annotation, type) else annotation

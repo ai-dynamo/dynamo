@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: "GLM-5.3-Flash"
-subtitle: "Serve GLM-5.3-Flash with Dynamo and SGLang on B200 and GB200, or vLLM on GB200 and H200."
+subtitle: "Serve GLM-5.3-Flash with Dynamo and SGLang on B200 and GB200, including a certified GB200 disaggregated target, or vLLM on GB200 and H200."
 ---
 
 This recipe references an upstream third-party vLLM container image. NVIDIA does not publish or distribute this image. Users should review the upstream image’s open-source license and codec terms before use or redistribution.
@@ -11,7 +11,7 @@ import { RecipeStyles } from "@/components/RecipeStyles";
 
 <RecipeStyles />
 
-Deploy Z.AI's GLM-5.3-Flash with NVIDIA Dynamo using SGLang or vLLM. The SGLang B200 and GB200 recipes use a pinned NVFP4 checkpoint, FP8 KV cache, EAGLE ReplaySSM speculative decoding, and HiCache CPU offload. Choose single-node B200 or GB200 TP4 aggregated serving, or GB200 disaggregated serving with two TP4/EP4 prefill workers plus one TP4 decode worker, KV events, and Mooncake NVLink transfer. The vLLM targets use an FP8 checkpoint with BF16 KV cache on GB200 or H200. Pick your framework, GPU architecture, and serving topology.
+Deploy Z.AI's GLM-5.3-Flash with NVIDIA Dynamo using SGLang or vLLM. The SGLang B200 and GB200 recipes use a pinned NVFP4 checkpoint, FP8 KV cache, EAGLE ReplaySSM speculative decoding, and HiCache CPU offload. Choose single-node B200 or GB200 TP4 aggregated serving, or GB200 disaggregated serving with two TP4/EP4 prefill workers plus one TP4 decode worker, KV events, and Mooncake NVLink transfer. The vLLM targets use an FP8 checkpoint with BF16 KV cache on GB200 or H200. The **GB200 Certified** target is SGLang disaggregated serving with only [Dynamo Enterprise Support](../../enterprise/overview.mdx) images pinned to release 1.8.0, and NIM Factory certified it. Pick your framework, GPU architecture, and serving topology.
 
 <div className="dynamo-target-picker">
 <p className="dynamo-target-picker-title">Choose your deployment target</p>
@@ -30,6 +30,8 @@ Deploy Z.AI's GLM-5.3-Flash with NVIDIA Dynamo using SGLang or vLLM. The SGLang 
 <label htmlFor="recipe-sku-h200">H200</label>
 <input type="radio" id="recipe-sku-gb200" name="recipe-sku" value="gb200" defaultChecked />
 <label htmlFor="recipe-sku-gb200">GB200 <span className="dynamo-target-picker-hint">Recommended</span></label>
+<input type="radio" id="recipe-sku-gb200-certified" name="recipe-sku" value="gb200-certified" />
+<label htmlFor="recipe-sku-gb200-certified">GB200 <span className="dynamo-target-picker-hint">Certified</span></label>
 </div>
 <div className="dynamo-target-picker-row">
 <span className="dynamo-target-picker-dim">Topology</span>
@@ -106,6 +108,20 @@ Deploy Z.AI's GLM-5.3-Flash with NVIDIA Dynamo using SGLang or vLLM. The SGLang 
 <div className="dynamo-target-picker-summary" data-recipe-framework="sglang" data-sku="h200">
 <span>SGLang recipes are available for B200 aggregated serving and GB200 aggregated/disaggregated serving. Choose vLLM for H200.</span>
 </div>
+<div className="dynamo-target-picker-summary" data-recipe-framework="sglang" data-sku="gb200-certified" data-variant="disagg">
+<span><b>Checkpoint</b> RadixArk/GLM-5.3-Flash-NVFP4</span>
+<span><b>Precision</b> NVFP4 weights + FP8 E4M3 KV cache</span>
+<span><b>GPUs</b> 8x GB200 prefill + 4x GB200 decode</span>
+<span><b>Parallelism</b> 2x prefill TP4/EP4 + 1x decode TP4</span>
+<span><b>Speculation</b> EAGLE ReplaySSM on decode</span>
+<span><b>Images</b> sglang-runtime-enterprise:1.8.0, dynamo-frontend-enterprise:1.8.0</span>
+</div>
+<div className="dynamo-target-picker-summary" data-recipe-framework="sglang" data-sku="gb200-certified" data-variant="agg">
+<span>There is no certified aggregated target. Select Disaggregated, or select GB200 for the open-source aggregated recipe.</span>
+</div>
+<div className="dynamo-target-picker-summary" data-recipe-framework="vllm" data-sku="gb200-certified">
+<span>The certified target uses SGLang. Select SGLang and Disaggregated.</span>
+</div>
 </div>
 
 ## Prerequisites
@@ -149,6 +165,16 @@ The scheduling component selects arm64 nodes and `nvidia.com/gpu.product=NVIDIA-
 - The `inference` priority class, or a private overlay selecting your cluster's priority class.
 
 The `nscale` overlay selects amd64 nodes and `nvidia.com/gpu.product=NVIDIA-B200` for the worker. Both Pods tolerate `nvidia.com/gpu=true:NoSchedule`. Adapt placement and registry access to your cluster. This single-node recipe uses NVLink/NVLS with MNNVL disabled and creates no ComputeDomain or DRA channel claims.
+
+</div>
+
+<div data-recipe-framework="sglang" data-sku="gb200-certified" data-variant="disagg">
+
+- A Kubernetes cluster with the Dynamo platform 1.8.0 installed from the enterprise Helm chart and 12 GB200 GPUs on three arm64 nodes in one NVLink clique. See [Install](../../enterprise/install.mdx) and set `RELEASE_VERSION=1.8.0` before running the Helm install.
+- The NVIDIA DRA driver and `resource.nvidia.com/v1beta1` ComputeDomain CRD, and GB200 nodes labeled with `nvidia.com/gpu.clique`.
+- A Hugging Face token with access to `RadixArk/GLM-5.3-Flash-NVFP4`.
+- Room for 4 CPUs and 16 GiB of memory for the frontend pod; 16 CPUs, 448 GiB of memory, and 384 GiB of ephemeral storage per prefill worker pod; and 16 CPUs, 256 GiB of memory, and 384 GiB of ephemeral storage for the decode worker pod.
+- An arm64 node for the frontend pod. It tolerates `kubernetes.io/arch=arm64:NoSchedule` but not the `nvidia.com/gpu` taint, so if every arm64 node carries that taint, add the GPU toleration to the frontend.
 
 </div>
 
@@ -226,6 +252,17 @@ kubectl wait --for=condition=Complete job/glm53-flash-nvfp4-model-download \
 ```
 
 All SGLang workers resolve `--model-path RadixArk/GLM-5.3-Flash-NVFP4` and the pinned `--revision` from the shared cache with offline mode enabled. All SGLang frontends obtain model metadata from workers without mounting the cache.
+
+</div>
+
+<div data-recipe-framework="sglang" data-sku="gb200-certified" data-variant="disagg">
+
+The certified manifest needs no model-cache PVC or Kustomize: each worker downloads the pinned revision into its own `emptyDir` volume at startup, and the startup probe waits up to 4 hours. The manifest creates its ComputeDomain and keeps the three worker Pods in one NVLink clique with Pod affinity on `nvidia.com/gpu.clique`.
+
+```bash
+kubectl apply -f recipes/certified/glm-5.3-flash/sglang/disagg-gb200-agentic/deploy.yaml -n "$NAMESPACE"
+kubectl get dynamographdeployment,pods -n "$NAMESPACE"
+```
 
 </div>
 
@@ -352,6 +389,16 @@ kubectl port-forward svc/glm53-flash-sglang-disagg-gb200-frontend 8000:8000 -n "
 
 </div>
 
+<div data-recipe-framework="sglang" data-sku="gb200-certified" data-variant="disagg">
+
+Wait for the frontend and all workers to become ready, then forward the frontend Service:
+
+```bash
+kubectl port-forward svc/glm53-flash-sglang-disagg-gb200-certified-frontend 8000:8000 -n "$NAMESPACE"
+```
+
+</div>
+
 <div data-recipe-framework="sglang" data-sku="b200" data-variant="agg">
 
 Wait for both Pods to become ready, then forward the B200 frontend:
@@ -379,6 +426,21 @@ Video input is unavailable in the SGLang disaggregated recipe because frontend d
 
 </div>
 
+<div data-recipe-framework="sglang" data-sku="gb200-certified" data-variant="disagg">
+
+In another terminal, verify registration and send a request using the SGLang served model name:
+
+```bash
+curl --fail-with-body http://localhost:8000/v1/models
+curl --fail-with-body http://localhost:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"RadixArk/GLM-5.3-Flash-NVFP4","messages":[{"role":"user","content":"What is 2 + 2?"}],"max_tokens":128,"temperature":0}'
+```
+
+The SGLang workers use the `glm45` reasoning parser and `glm47` tool-call parser, and enable `--enable-multimodal` and `--mm-enable-dp-encoder`. The prefill and decode workers omit `--frontend-decoding` and support text and image input only.
+
+</div>
+
 ## Benchmark
 
 <div data-recipe-framework="sglang" data-sku="b200 gb200">
@@ -396,6 +458,32 @@ Set the `CONCURRENCY` environment variable in the benchmark Job to **56 for eith
 | Agentic (15% subset) | SGLang | Aggregated (1 worker) | B200 | 56 | 579.1 | 50.7 | 189 |
 | Agentic (15% subset) | SGLang | Aggregated (1 worker) | GB200 | 56 | 590.34 | 51.05 | 316 |
 | Agentic (15% subset) | SGLang | Disaggregated (2P1D) | GB200 | 128 | 619.7 | 80.1 | 4,680 |
+
+</div>
+
+<div data-recipe-framework="sglang" data-sku="gb200-certified" data-variant="disagg">
+
+Use the [AIPerf benchmark guide](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/perf/README.md) and [benchmark manifest](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/perf/perf.yaml). The Job reads the trace from the `shared-model-cache` PVC, which the certified manifest does not create. Set `storageClassName` in the [SGLang storage manifest](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/sglang/model-cache/model-cache.yaml) to a ReadWriteMany storage class on your cluster (`kubectl get storageclass`), and apply it first. Set `CONCURRENCY` to **128**. `perf.yaml` targets the open-source deployment: change `INFERENCE_URL` to `http://glm53-flash-sglang-disagg-gb200-certified-frontend:8000/v1/chat/completions` and the frontend `podAffinity` value to `glm53-flash-sglang-disagg-gb200-certified`.
+
+### Certified Performance
+
+NIM Factory measured the certified manifest with real EAGLE verification, not synthetic acceptance, in release candidate `01MA429XVGPRGQ8MTPJ1B47YTN` on sglang-runtime-enterprise:1.8.0; 5 of 3,493 requests failed. Accuracy comes from the same release candidate.
+
+| Workload | Framework | Recipe | SKU | `CONCURRENCY` | System output tok/s/GPU | User output tok/s (P50) | TTFT P50 (ms) |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: |
+| Agentic (15% subset) | SGLang | Disaggregated (2P1D) | GB200 Certified | 128 | 814.1 | 87.12 | 459 |
+
+### Certified Accuracy
+
+| Benchmark | GB200 Certified |
+| --- | ---: |
+| GPQA Diamond, pass@1 (8 runs) | 89.08 |
+| GPQA Diamond, majority@8 | 91.16 |
+| OCRBench v2, pass@1 | 61.38 |
+| OCRBench v2, English | 62.20 |
+| OCRBench v2, Chinese | 56.31 |
+
+Z.ai does not publish GPQA Diamond or OCRBench v2 references for this model. Video was not certified because the SGLang disaggregated path does not support video input.
 
 </div>
 
@@ -442,6 +530,14 @@ All three SGLang targets use the pinned NVFP4 checkpoint and FP8 E4M3 KV cache. 
 | **Overlay** | `nscale` | `gb200` | `gb200` |
 | **Input modalities** | Text, images, video | Text, images, video | Text, images |
 
+## Certified Target
+
+The GB200 Certified target uses the same engine settings as the open-source GB200 disaggregated target and differs as follows:
+
+- It uses the 1.8.0 enterprise images, which publish on NGC with the Dynamo 1.8.0 release.
+- It is a single manifest rather than a Kustomize overlay, and it declares its own ComputeDomain. Its resource names end in `-certified`, so it can run beside the open-source target in one namespace.
+- Each worker downloads the checkpoint into an `emptyDir` volume, in place of the `shared-model-cache` PVC, so offline mode is off. To download once and reuse the weights across pods, create the `shared-model-cache` PVC from `recipes/glm-5.3-flash/sglang/model-cache/model-cache.yaml` with a ReadWriteMany storage class that supports file locking, then replace the `hf-cache` `emptyDir` in every worker with that PVC, mounted at `/hf-cache` with `subPath: hub`.
+
 ## Related Feature Benchmarks
 
 No controlled feature benchmark is linked to this recipe. Browse the [Feature Benchmarks](../feature-benchmarks/browse-all-benchmarks.mdx) for comparable KV-routing, disaggregation, and speculative-decoding studies.
@@ -474,4 +570,5 @@ No controlled feature benchmark is linked to this recipe. Browse the [Feature Be
 - SGLang guide: [README](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/README.md#sglang)
 - SGLang aggregated GB200: [Kustomize overlay](https://github.com/ai-dynamo/dynamo/tree/main/recipes/glm-5.3-flash/sglang/agg-gb200-agentic/kustomize/overlays/gb200), [generated manifest](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/sglang/agg-gb200-agentic/deploy-gb200.yaml)
 - SGLang disaggregated GB200: [Kustomize overlay](https://github.com/ai-dynamo/dynamo/tree/main/recipes/glm-5.3-flash/sglang/disagg-gb200-agentic/kustomize/overlays/gb200), [generated manifest](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/sglang/disagg-gb200-agentic/deploy-gb200.yaml)
+- SGLang disaggregated GB200 Certified: [deploy.yaml](https://github.com/ai-dynamo/dynamo/blob/main/recipes/certified/glm-5.3-flash/sglang/disagg-gb200-agentic/deploy.yaml)
 - SGLang aggregated B200: [Kustomize overlay](https://github.com/ai-dynamo/dynamo/tree/main/recipes/glm-5.3-flash/sglang/agg-b200-agentic/kustomize/overlays/nscale), [generated manifest](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/sglang/agg-b200-agentic/deploy-nscale.yaml)

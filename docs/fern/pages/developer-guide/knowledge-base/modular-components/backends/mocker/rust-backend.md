@@ -6,7 +6,7 @@ title: Mocker Backend (Rust)
 
 Reference Rust backend for Dynamo. Wraps the `dynamo-mocker` scheduler
 in the `LLMEngine` contract from
-[`dynamo-backend-common`](https://github.com/ai-dynamo/dynamo/tree/main/lib/backend-common/), giving a
+[`dynamo-backend-common`](https://github.com/ai-dynamo/dynamo/tree/main/lib/backends/common/), giving a
 full-fidelity mocked engine — one shared forward-pass loop paces all
 in-flight requests (continuous batching), not independent per-request
 timers. Use it as a template for writing your own Rust backend, a
@@ -15,7 +15,7 @@ forcing function that keeps the mocker scheduler tied to the
 `LLMEngine` contract.
 
 See the `LLMEngine` trait's doc comments in
-[`engine.rs`](https://github.com/ai-dynamo/dynamo/blob/main/lib/backend-common/src/engine.rs) for the
+[`engine.rs`](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/common/src/engine.rs) for the
 authoritative contract.
 
 ## Quick demo (docker compose)
@@ -24,7 +24,7 @@ One command brings up NATS, etcd, the Dynamo frontend, and the mocker
 backend — all built from source in this repo:
 
 ```bash
-cd lib/backend-common/examples/mocker
+cd lib/backends/common/examples/mocker
 docker compose up --build
 ```
 
@@ -76,7 +76,7 @@ reference engine.
 ## Layout
 
 ```text
-lib/backend-common/examples/mocker/
+lib/backends/common/examples/mocker/
 ├── Cargo.toml
 ├── Dockerfile              # builds the mocker backend binary
 ├── Dockerfile.frontend     # builds the Dynamo frontend from source
@@ -88,6 +88,6 @@ lib/backend-common/examples/mocker/
 
 ## References
 
-- Crate: [`lib/backend-common/`](https://github.com/ai-dynamo/dynamo/tree/main/lib/backend-common/)
-- Example source: [`lib/backend-common/examples/mocker/`](https://github.com/ai-dynamo/dynamo/tree/main/lib/backend-common/examples/mocker/)
-- Conformance kit: [`lib/backend-common/src/testing.rs`](https://github.com/ai-dynamo/dynamo/blob/main/lib/backend-common/src/testing.rs)
+- Crate: [`lib/backends/common/`](https://github.com/ai-dynamo/dynamo/tree/main/lib/backends/common/)
+- Example source: [`lib/backends/common/examples/mocker/`](https://github.com/ai-dynamo/dynamo/tree/main/lib/backends/common/examples/mocker/)
+- Conformance kit: [`lib/backends/common/src/testing.rs`](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/common/src/testing.rs)

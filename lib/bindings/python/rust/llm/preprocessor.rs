@@ -10,7 +10,7 @@ use dynamo_model_card::media_config::{
 
 #[pyfunction]
 pub(crate) fn _is_kimi_k3_prompt_hint(hint: &str) -> bool {
-    llm_rs::preprocessor::prompt::is_kimi_k3_prompt_hint(hint)
+    dynamo_preprocessor::prompt::is_kimi_k3_prompt_hint(hint)
 }
 
 #[pyclass(from_py_object)]

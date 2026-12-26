@@ -45,20 +45,21 @@ class UpgradeVersionTest(unittest.TestCase):
 
 
 class GoldenSerializationTest(unittest.TestCase):
-    def test_golden_quotes_scientific_looking_worker_hash(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / "hash-output.yaml"
-            fixtures.write_golden(
-                path,
-                [
-                    {
-                        "kind": "ConfigMap",
-                        "metadata": {"name": "hash"},
-                        "data": {"workerHash": "92221e36"},
-                    }
-                ],
-            )
-            self.assertRegex(path.read_text(), r"workerHash: ['\"]92221e36['\"]")
+    def test_golden_quotes_numeric_looking_worker_hash(self):
+        for value in ("92221e36", "09458883", "008", "12345678"):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as temporary:
+                path = Path(temporary) / "hash-output.yaml"
+                fixtures.write_golden(
+                    path,
+                    [
+                        {
+                            "kind": "ConfigMap",
+                            "metadata": {"name": "hash"},
+                            "data": {"workerHash": value},
+                        }
+                    ],
+                )
+                self.assertRegex(path.read_text(), rf"workerHash: ['\"]{value}['\"]")
 
 
 class UpgradeFixtureLifecycleTest(unittest.TestCase):

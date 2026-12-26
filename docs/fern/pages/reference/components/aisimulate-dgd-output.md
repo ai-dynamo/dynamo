@@ -10,9 +10,8 @@ NVIDIA Dynamo registers `dgd` in the `aisim.output_adapters` entry-point group. 
 `DynamoGraphDeployment` (DGD) resources. For a complete workflow, see
 [Generate a DGD with AISim](../../kubernetes/auto-deployment/aisimulate-dgd.mdx).
 
-> [!WARNING]
-> **Experimental.** The CLI and output-adapter contracts may change without a standard deprecation
-> period.
+The CLI and output-adapter contracts are experimental and may change without a standard
+deprecation period.
 
 ## Configuration Fields
 
@@ -43,7 +42,7 @@ A scalar manifest configuration:
 dgd:
   name: qwen
   output_file: deployment.yaml
-  runtime_image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.0
+  runtime_image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
   num_gpus_per_node: 8
 ```
 
@@ -54,7 +53,7 @@ dgd:
   name: qwen-{index}
   format: kustomize
   output_dir: candidate-{index}
-  runtime_image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.0
+  runtime_image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
   num_gpus_per_node: 8
 ```
 
@@ -66,7 +65,7 @@ dgd:
   format: kustomize
   output_file: deployment.yaml
   output_dir: deployment
-  runtime_image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.0
+  runtime_image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
   num_gpus_per_node: 8
 ```
 
@@ -77,7 +76,7 @@ dgd:
   name: qwen
   output_file: deployment.yaml
   runtime_image: registry.example.com/dynamo-vllm:custom
-  runtime_version_override: 1.7.0
+  runtime_version_override: 1.8.0
   num_gpus_per_node: 8
 ```
 

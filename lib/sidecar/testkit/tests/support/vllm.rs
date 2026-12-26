@@ -6,22 +6,23 @@ use tonic_v14 as tonic;
 
 use std::collections::HashMap;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use dynamo_backend_common::transport::DEFAULT_MAX_GRPC_MESSAGE_SIZE;
 use dynamo_backend_common::{BackendError, DisaggregationMode, PreprocessedRequest};
 use dynamo_mocker::common::protocols::EngineType;
 use dynamo_model_card::model_card::ModelDeploymentCard;
-use dynamo_sidecar_common::DEFAULT_MAX_GRPC_MESSAGE_SIZE;
 use dynamo_sidecar_testkit::control::{Controller, Protocol, RequestHandle};
 use dynamo_sidecar_testkit::fixtures::Outputs;
 use dynamo_sidecar_testkit::server::TestServer;
-use dynamo_vllm_mocker::{MockerServerConfig, ServerMode, VllmMockerService};
-use dynamo_vllm_sidecar::VllmSidecarEngine;
-use dynamo_vllm_sidecar::proto::{
+use dynamo_vllm::VllmEngine;
+use dynamo_vllm::proto::{
     self as pb,
     control_server::{Control, ControlServer},
     inference_server::{Inference, InferenceServer},
 };
+use dynamo_vllm_mocker::{MockerServerConfig, ServerMode, VllmMockerService};
 use futures::stream::BoxStream;
 use tokio::sync::watch;
 use tokio_stream::wrappers::TcpListenerStream;
@@ -37,6 +38,9 @@ use super::{
     SidecarFixture, WireFixture, fast_engine_args, sidecar_command, wait_scheduler_idle,
 };
 
+/// vLLM's health service for whether it takes new requests (vLLM 0.34.0+).
+const READINESS_SERVICE: &str = "readiness";
+
 pub struct Fixture {
     config: FixtureConfig,
     pub service: VllmMockerService,
@@ -47,6 +51,7 @@ pub struct Fixture {
     readiness: watch::Sender<Option<bool>>,
     health_received: watch::Receiver<bool>,
     health: tonic_health::server::HealthReporter,
+    readiness_check_failures: Arc<AtomicUsize>,
 }
 
 impl Fixture {
@@ -59,6 +64,32 @@ impl Fixture {
             tonic_health::ServingStatus::NotServing
         };
         self.health.set_service_status("", status).await;
+    }
+
+    /// Sets what vLLM's `readiness` health service reports, which vLLM 0.34.0
+    /// withdraws while paused or asleep, for example.
+    pub async fn set_readiness(&self, is_ready: bool) {
+        let status = if is_ready {
+            tonic_health::ServingStatus::Serving
+        } else {
+            tonic_health::ServingStatus::NotServing
+        };
+        self.health
+            .set_service_status(READINESS_SERVICE, status)
+            .await;
+    }
+
+    /// Removes the `readiness` health service, as in vLLM before 0.34.0. An
+    /// open watch of it ends.
+    pub async fn remove_readiness(&self) {
+        let mut health = self.health.clone();
+        health.clear_service_status(READINESS_SERVICE).await;
+    }
+
+    /// Fails the next `count` `Check`s of the `readiness` health service with
+    /// UNAVAILABLE, as a transient error does. `Watch` is not affected.
+    pub fn fail_readiness_checks(&self, count: usize) {
+        self.readiness_check_failures.store(count, Ordering::SeqCst);
     }
 
     pub fn set_reasoning_parser(&self, parser: &str) {
@@ -77,7 +108,7 @@ impl Fixture {
 }
 
 impl SidecarFixture for Fixture {
-    type Engine = VllmSidecarEngine;
+    type Engine = VllmEngine;
     type Protocol = Adapter;
     const GENERATE_OPENING: GenerateOpening = GenerateOpening::WaitsForHeaders;
 
@@ -116,12 +147,17 @@ impl SidecarFixture for Fixture {
         health
             .set_serving::<InferenceServer<ControlledService>>()
             .await;
+        health
+            .set_service_status(READINESS_SERVICE, tonic_health::ServingStatus::Serving)
+            .await;
         let (readiness, is_healthy) = watch::channel(Some(true));
         let (health_requested, health_received) = watch::channel(false);
+        let readiness_check_failures = Arc::new(AtomicUsize::new(0));
         let health_service = HealthServer::new(ControlledHealth {
             inner: tonic_health::server::HealthService::from_health_reporter(health.clone()),
             is_healthy,
             health_requested,
+            readiness_check_failures: readiness_check_failures.clone(),
         });
         let server = TestServer::start(move |listener, shutdown| async move {
             tonic::transport::Server::builder()
@@ -150,26 +186,28 @@ impl SidecarFixture for Fixture {
             readiness,
             health_received,
             health,
+            readiness_check_failures,
         }
     }
 
     async fn engine(&self) -> Self::Engine {
-        let argv = vec![
+        let mut argv = vec![
             "dynamo-vllm-sidecar".into(),
             "--grpc-endpoint".into(),
             self.server.endpoint(),
             "--disaggregation-mode".into(),
             self.config.disaggregation_mode.to_string(),
-            "--grpc-connections".into(),
-            self.config.connections.to_string(),
             "--grpc-startup-deadline-secs".into(),
             "5".into(),
             "--grpc-connect-attempt-timeout-secs".into(),
             "1".into(),
         ];
-        tokio::task::spawn_blocking(move || VllmSidecarEngine::from_args(Some(argv)).unwrap().0)
+        argv.extend(self.config.grpc_args());
+        let args = <dynamo_vllm_sidecar::args::Args as clap::Parser>::try_parse_from(argv);
+        VllmEngine::connect(args.unwrap().engine_options())
             .await
             .unwrap()
+            .0
     }
 
     fn eof_error() -> BackendError {
@@ -217,17 +255,11 @@ impl WireFixture for Fixture {
         assert_eq!(native.temperature, request.sampling_options.temperature);
         assert_eq!(
             native.decoding.as_ref().unwrap().presence_penalty,
-            request
-                .sampling_options
-                .presence_penalty
-                .unwrap_or_default()
+            request.sampling_options.presence_penalty
         );
         assert_eq!(
             native.decoding.as_ref().unwrap().frequency_penalty,
-            request
-                .sampling_options
-                .frequency_penalty
-                .unwrap_or_default()
+            request.sampling_options.frequency_penalty
         );
         assert!(native.response.as_ref().unwrap().output_logprobs);
         assert!(native.response.as_ref().unwrap().prompt_logprobs);
@@ -450,12 +482,17 @@ delegate_control! {
     finish_weight_update(pb::FinishWeightUpdateRequest) -> pb::FinishWeightUpdateResponse;
     update_weight_version(pb::UpdateWeightVersionRequest) -> pb::UpdateWeightVersionResponse;
     get_weight_version(pb::GetWeightVersionRequest) -> pb::GetWeightVersionResponse;
+    reset_prefix_cache(pb::ResetPrefixCacheRequest) -> pb::ResetPrefixCacheResponse;
+    start_profile(pb::StartProfileRequest) -> pb::StartProfileResponse;
+    stop_profile(pb::StopProfileRequest) -> pb::StopProfileResponse;
 }
 
 struct ControlledHealth {
     inner: tonic_health::server::HealthService,
     is_healthy: watch::Receiver<Option<bool>>,
     health_requested: watch::Sender<bool>,
+    /// How many more `readiness` checks fail ([`Fixture::fail_readiness_checks`]).
+    readiness_check_failures: Arc<AtomicUsize>,
 }
 
 #[tonic::async_trait]
@@ -464,6 +501,16 @@ impl Health for ControlledHealth {
         &self,
         request: Request<HealthCheckRequest>,
     ) -> Result<Response<HealthCheckResponse>, Status> {
+        if request.get_ref().service == READINESS_SERVICE
+            && self
+                .readiness_check_failures
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+        {
+            return Err(Status::unavailable("injected readiness check failure"));
+        }
         if request.get_ref().service != InferenceServer::<ControlledService>::NAME {
             return self.inner.check(request).await;
         }
@@ -606,7 +653,12 @@ impl HandoffFixture for Fixture {
             .into_iter()
             .find_map(|response| response.outputs?.finish_info?.kv_transfer_params)
             .expect("native prefill handoff");
-        let mut forwarded = decode_wire.kv.unwrap().kv_transfer_params.unwrap();
+        let Some(pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams(
+            mut forwarded,
+        )) = decode_wire.kv.unwrap().kv_transfer_params_encoding
+        else {
+            panic!("missing decode kv_transfer_params");
+        };
         assert_eq!(
             forwarded.fields["mocker_request_id"].kind,
             Some(prost_types_v14::value::Kind::StringValue(id.to_string()))

@@ -136,7 +136,10 @@ pub enum WorkerSelectionInput<'a, C: WorkerConfigLike> {
         /// declared [`WorkerInputs::RESIDENT_BLOCKS`]; `None` otherwise.
         resident_blocks: Option<&'a ResidentBlockCounts>,
         /// Live lookup for this selection; never retained in prepared rows.
-        decode_progress: Option<&'a dynamo_worker_selection::host::DecodeProgressSource<'a>>,
+        decode_progress: Option<&'a dyn dynamo_worker_selection::host::DecodeProgressSource>,
+        /// Whether the selection only previews a worker, as a selection without admission
+        /// does, so a stateful policy leaves its state alone.
+        preview: bool,
     },
 }
 
@@ -161,7 +164,20 @@ impl<'a, C: WorkerConfigLike> WorkerSelectionInput<'a, C> {
             block_size,
             resident_blocks: None,
             decode_progress: None,
+            preview: false,
         }
+    }
+
+    /// Mark this selection as a preview: the host routes nothing on its result.
+    pub fn with_preview(mut self, is_preview: bool) -> Self {
+        let Self::Configured { preview, .. } = &mut self;
+        *preview = is_preview;
+        self
+    }
+
+    pub fn preview(&self) -> bool {
+        let Self::Configured { preview, .. } = self;
+        *preview
     }
 
     /// Lend the partition's live resident block counts to this selection. The host passes them
@@ -178,7 +194,7 @@ impl<'a, C: WorkerConfigLike> WorkerSelectionInput<'a, C> {
     /// Lend the owning scheduler's on-demand progress lookup to this selection.
     pub fn with_decode_progress(
         mut self,
-        source: Option<&'a dynamo_worker_selection::host::DecodeProgressSource<'a>>,
+        source: Option<&'a dyn dynamo_worker_selection::host::DecodeProgressSource>,
     ) -> Self {
         let Self::Configured {
             decode_progress, ..
@@ -189,7 +205,7 @@ impl<'a, C: WorkerConfigLike> WorkerSelectionInput<'a, C> {
 
     pub fn decode_progress(
         &self,
-    ) -> Option<&'a dynamo_worker_selection::host::DecodeProgressSource<'a>> {
+    ) -> Option<&'a dyn dynamo_worker_selection::host::DecodeProgressSource> {
         let Self::Configured {
             decode_progress, ..
         } = self;
@@ -288,12 +304,13 @@ pub(super) struct SelectionRowSource<'a, C: WorkerConfigLike> {
     pub(super) block_size: u32,
     /// The partition's live resident block counts, when the host lent them for this selection.
     resident_blocks: Option<&'a ResidentBlockCounts>,
-    decode_progress: Option<&'a dynamo_worker_selection::host::DecodeProgressSource<'a>>,
+    decode_progress: Option<&'a dyn dynamo_worker_selection::host::DecodeProgressSource>,
     /// The cache-owner block counts, pinned from `resident_blocks` on the first read: a
     /// selection that reads none pins nothing.
     cache_owner_counts: OnceCell<Option<CacheOwnerBlockCounts>>,
     /// Only tracked requests report cache reuse, so only their rows carry raw cached tokens.
     tracked: bool,
+    preview: bool,
     pub(super) kv_transfer_sources: OnceCell<KvTransferSourceSummary>,
     /// The reference selector counts the rows it scores here; a policy counts its own.
     #[cfg(any(test, feature = "testing", feature = "bench"))]
@@ -316,6 +333,7 @@ impl<'a, C: WorkerConfigLike> SelectionRowSource<'a, C> {
             decode_progress: None,
             cache_owner_counts: OnceCell::new(),
             tracked: request.mode.is_tracked(),
+            preview: false,
             kv_transfer_sources: OnceCell::new(),
             #[cfg(any(test, feature = "testing", feature = "bench"))]
             max_raw_cached_tokens: Cell::new(request.mode.is_tracked().then_some(0)),
@@ -326,6 +344,7 @@ impl<'a, C: WorkerConfigLike> SelectionRowSource<'a, C> {
     fn from_input(input: WorkerSelectionInput<'a, C>) -> Result<Self, KvSchedulerError> {
         let resident_blocks = input.resident_blocks();
         let decode_progress = input.decode_progress();
+        let preview = input.preview();
         let (workers, request, eligibility, block_size) = input.into_configured();
         eligibility.validate_pinned_worker_allowed()?;
         if let Some(worker) = eligibility.pinned_worker() {
@@ -342,6 +361,7 @@ impl<'a, C: WorkerConfigLike> SelectionRowSource<'a, C> {
         let mut source = Self::new(request, workers, eligibility, block_size);
         source.resident_blocks = resident_blocks;
         source.decode_progress = decode_progress;
+        source.preview = preview;
         Ok(source)
     }
 
@@ -355,6 +375,7 @@ impl<'a, C: WorkerConfigLike> SelectionRowSource<'a, C> {
             self.eligibility.pinned_worker(),
         )
         .with_decode_progress(self.decode_progress)
+        .with_preview(self.preview)
         .with_resident_blocks(
             self.resident_blocks
                 .is_some()
@@ -1032,7 +1053,6 @@ mod test_support {
 
     pub(super) fn base_request(isl_tokens: usize) -> SchedulingRequest {
         SchedulingRequest {
-            accounting_attribution: Default::default(),
             mode: ScheduleMode::QueryOnly {
                 request_id: Some("test".into()),
             },
@@ -1048,7 +1068,6 @@ mod test_support {
             worker_loads: FxHashMap::default(),
             track_prefill_tokens: true,
             router_config_override: None,
-            lora_name: None,
             caller_hints: Default::default(),
             policy_class: None,
             session_context: None,

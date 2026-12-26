@@ -491,9 +491,7 @@ async fn teardown_with_live_clients<F: WireFixture>() -> (Outputs, Vec<u32>) {
 
 #[tokio::test]
 async fn sglang_shutdown_releases_pending_health_check() {
-    use dynamo_sglang_sidecar::proto::{
-        HealthCheckRequest, sglang_service_client::SglangServiceClient,
-    };
+    use dynamo_sglang::proto::{HealthCheckRequest, sglang_service_client::SglangServiceClient};
 
     let mut fixture =
         support::sglang::Fixture::start(Controller::default(), FixtureConfig::default()).await;
@@ -562,6 +560,11 @@ macro_rules! enroll_baseline {
             }
 
             #[tokio::test]
+            async fn message_size_limit_applies_to_requests() {
+                bounded("message size limit", message_size_limit::<$fixture>()).await;
+            }
+
+            #[tokio::test]
             async fn request_fields_logprobs_and_usage() {
                 bounded("request fields and responses", request_fields::<$fixture>()).await;
             }
@@ -605,6 +608,59 @@ async fn request_fields<F: ProcessFixture>() {
     bounded("wire fields remote drop", handle.wait(Event::Dropped)).await;
     fixture.scheduler_idle().await;
     finish(&mut fixture, &engine).await;
+}
+
+/// A `--grpc-max-message-size-bytes` small enough to fail a large message but
+/// not the startup and health RPCs.
+const SMALL_MESSAGE_CAP: usize = 4 * 1024;
+
+/// A prompt that encodes to about three times [`SMALL_MESSAGE_CAP`]: token IDs of
+/// 2^14 and above take three bytes each in a packed varint field.
+fn oversized_prompt() -> Vec<u32> {
+    vec![100_000; SMALL_MESSAGE_CAP]
+}
+
+/// The sidecar applies its gRPC message cap to the requests it sends: a prompt
+/// over the cap never reaches the engine, and the same prompt succeeds at the
+/// default cap.
+async fn message_size_limit<F: SidecarFixture>() {
+    let prompt = oversized_prompt();
+    for max_message_size in [Some(SMALL_MESSAGE_CAP), None] {
+        let control = Controller::<F::Protocol>::default();
+        let config = FixtureConfig {
+            max_message_size,
+            ..Default::default()
+        };
+        let mut fixture = F::start(control.clone(), config).await;
+        let engine = fixture.engine().await;
+        engine.start(0).await.unwrap();
+        let ctx = mock_context();
+        let handle = control.request(ctx.id(), RequestPlan::default());
+        let outputs = collect(
+            &engine,
+            request("mocker-model", prompt.clone(), 1),
+            GenerateContext::new(ctx, None),
+        )
+        .await;
+        if max_message_size.is_some() {
+            let error = failure(outputs, &[], BackendError::InvalidArgument);
+            assert!(
+                error.to_string().contains("exceeds the 4096-byte limit"),
+                "{error}"
+            );
+            assert!(handle.native_request().is_none(), "{error}");
+        } else {
+            terminal(
+                outputs,
+                &handle.tokens(),
+                prompt.len() as u32,
+                FinishReason::Length,
+            );
+            bounded("large request drop", handle.wait(Event::Dropped)).await;
+        }
+        fixture.scheduler_idle().await;
+        finish(&mut fixture, &engine).await;
+    }
 }
 
 async fn native_rejection<F: WireFixture>(max_tokens: u32) -> DynamoError {
@@ -707,10 +763,66 @@ async fn lpx_teardown_terminates_handlers_with_clients_alive() {
     assert!(error.to_string().contains("Generate"));
 }
 
+/// The vLLM client applies its gRPC message cap to the responses it reads.
+#[tokio::test]
+async fn vllm_message_size_limit_applies_to_responses() {
+    bounded("response message size limit", async {
+        use dynamo_vllm::proto as pb;
+        let tokens = oversized_prompt();
+        for max_message_size in [Some(SMALL_MESSAGE_CAP), None] {
+            let control = Controller::<vllm_fixture::Adapter>::default();
+            let config = FixtureConfig {
+                max_message_size,
+                ..Default::default()
+            };
+            let mut fixture = vllm_fixture::Fixture::start(control.clone(), config).await;
+            let engine = fixture.engine().await;
+            engine.start(0).await.unwrap();
+            let ctx = mock_context();
+            control.request(ctx.id(), RequestPlan::default());
+            fixture.respond(
+                ctx.id(),
+                vec![pb::GenerateResponse {
+                    outputs: Some(pb::SequenceOutput {
+                        token_ids: tokens.clone(),
+                        num_tokens: tokens.len() as u32,
+                        finish_info: Some(pb::FinishInfo {
+                            num_output_tokens: tokens.len() as u32,
+                            finish_reason: pb::finish_info::FinishReason::Length as i32,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+            );
+            let outputs = collect(
+                &engine,
+                request("mocker-model", vec![1, 2, 3], tokens.len() as u32),
+                GenerateContext::new(ctx, None),
+            )
+            .await;
+            if max_message_size.is_some() {
+                let error = failure(outputs, &[], BackendError::Unknown);
+                assert!(
+                    error
+                        .to_string()
+                        .contains("decoded message length too large"),
+                    "{error}"
+                );
+            } else {
+                terminal(outputs, &tokens, 3, FinishReason::Length);
+            }
+            finish(&mut fixture, &engine).await;
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn vllm_malformed_terminal_fails_then_recovers() {
     bounded("malformed terminal and recovery", async {
-        use dynamo_vllm_sidecar::proto as pb;
+        use dynamo_vllm::proto as pb;
         let control = Controller::<vllm_fixture::Adapter>::default();
         let mut fixture =
             vllm_fixture::Fixture::start(control.clone(), FixtureConfig::default()).await;
@@ -784,6 +896,120 @@ async fn vllm_engine_lost_on_not_serving() {
     finish(&mut fixture, &engine).await;
 }
 
+/// The engine reports vLLM's `readiness` health service to the worker, and a
+/// withdrawn readiness is not engine loss.
+#[tokio::test]
+async fn vllm_readiness_follows_the_readiness_service() {
+    let mut fixture =
+        vllm_fixture::Fixture::start(Controller::default(), FixtureConfig::default()).await;
+    let engine = fixture.engine().await;
+    engine.start(0).await.unwrap();
+    let mut readiness = engine.readiness().expect("following readiness");
+    assert!(*readiness.borrow_and_update());
+    let lost = engine.engine_lost();
+    tokio::pin!(lost);
+    for is_ready in [false, true] {
+        fixture.set_readiness(is_ready).await;
+        bounded(
+            "readiness change reaches the worker",
+            readiness.wait_for(|ready| *ready == is_ready),
+        )
+        .await
+        .unwrap();
+    }
+    tokio::time::timeout(std::time::Duration::from_millis(300), &mut lost)
+        .await
+        .expect_err("withdrawn readiness is not engine loss");
+    finish(&mut fixture, &engine).await;
+}
+
+/// While the `readiness` watch cannot be read, readiness is unknown, so the
+/// engine reports it withdrawn until a reopened watch reports SERVING.
+#[tokio::test]
+async fn vllm_unreadable_readiness_withdraws_until_the_watch_reopens() {
+    let mut fixture =
+        vllm_fixture::Fixture::start(Controller::default(), FixtureConfig::default()).await;
+    let engine = fixture.engine().await;
+    engine.start(0).await.unwrap();
+    let mut readiness = engine.readiness().expect("following readiness");
+    assert!(*readiness.borrow_and_update());
+    // The open watch ends, and reopening it fails while the service is gone.
+    fixture.remove_readiness().await;
+    bounded(
+        "unknown readiness withdraws",
+        readiness.wait_for(|ready| !*ready),
+    )
+    .await
+    .unwrap();
+    fixture.set_readiness(true).await;
+    bounded(
+        "the reopened watch reports readiness",
+        readiness.wait_for(|ready| *ready),
+    )
+    .await
+    .unwrap();
+    finish(&mut fixture, &engine).await;
+}
+
+/// vLLM before 0.34.0 has no `readiness` service: the engine starts and
+/// reports no readiness, so the worker follows nothing.
+#[tokio::test]
+async fn vllm_without_a_readiness_service_reports_none() {
+    let mut fixture =
+        vllm_fixture::Fixture::start(Controller::default(), FixtureConfig::default()).await;
+    fixture.remove_readiness().await;
+    let engine = fixture.engine().await;
+    engine.start(0).await.unwrap();
+    assert!(engine.readiness().is_none());
+    finish(&mut fixture, &engine).await;
+}
+
+/// A `readiness` check that fails at start is retried, so one transient error
+/// does not fail start.
+#[tokio::test]
+async fn vllm_readiness_check_error_at_start_is_retried() {
+    let mut fixture =
+        vllm_fixture::Fixture::start(Controller::default(), FixtureConfig::default()).await;
+    let engine = fixture.engine().await;
+    fixture.fail_readiness_checks(1);
+    engine.start(0).await.unwrap();
+    let readiness = engine.readiness().expect("following readiness");
+    assert!(*readiness.borrow());
+    finish(&mut fixture, &engine).await;
+}
+
+/// A failed check is not read as "not ready": once the retry reaches a vLLM
+/// without a `readiness` service, the engine reports none, as without the
+/// failure.
+#[tokio::test]
+async fn vllm_readiness_check_error_without_a_readiness_service_reports_none() {
+    let mut fixture =
+        vllm_fixture::Fixture::start(Controller::default(), FixtureConfig::default()).await;
+    fixture.remove_readiness().await;
+    let engine = fixture.engine().await;
+    fixture.fail_readiness_checks(1);
+    engine.start(0).await.unwrap();
+    assert!(engine.readiness().is_none());
+    finish(&mut fixture, &engine).await;
+}
+
+/// Start fails only when the `readiness` check still fails at the startup
+/// deadline (5 s in this fixture).
+#[tokio::test]
+async fn vllm_readiness_check_failing_until_the_startup_deadline_fails_start() {
+    let mut fixture =
+        vllm_fixture::Fixture::start(Controller::default(), FixtureConfig::default()).await;
+    let engine = fixture.engine().await;
+    fixture.fail_readiness_checks(usize::MAX);
+    let error = engine.start(0).await.unwrap_err();
+    assert_eq!(
+        error.error_type(),
+        ErrorType::Backend(BackendError::CannotConnect)
+    );
+    assert!(error.to_string().contains("readiness"), "{error}");
+    finish(&mut fixture, &engine).await;
+}
+
 #[tokio::test]
 async fn sglang_malformed_terminal_fails_then_recovers() {
     bounded("malformed terminal and recovery", async {
@@ -796,11 +1022,11 @@ async fn sglang_malformed_terminal_fails_then_recovers() {
         let ctx = mock_context();
         let handle = control.request(ctx.id(), RequestPlan::default());
         let mut terminal = token_frame(&[], None);
-        if let Some(dynamo_sglang_sidecar::proto::generate_stream_item::Item::Frame(frame)) =
+        if let Some(dynamo_sglang::proto::generate_stream_item::Item::Frame(frame)) =
             terminal.item.as_mut()
         {
             frame.meta_info.as_mut().unwrap().finish_reason =
-                Some(dynamo_sglang_sidecar::proto::FinishReason { kind: None });
+                Some(dynamo_sglang::proto::FinishReason { kind: None });
         }
         fixture.respond(ctx.id(), vec![token_frame(&[101], None), terminal]);
         let error = failure(
@@ -1026,7 +1252,7 @@ async fn trtllm_native_rejection_recovers_on_same_engine() {
 #[tokio::test]
 async fn trtllm_malformed_terminal_fails_then_recovers() {
     bounded("malformed terminal and recovery", async {
-        use dynamo_trtllm_sidecar::proto as pb;
+        use dynamo_trtllm::proto as pb;
         let control = Controller::<support::trtllm::Adapter>::default();
         let mut fixture =
             support::trtllm::Fixture::start(control.clone(), FixtureConfig::default()).await;
@@ -1188,13 +1414,10 @@ async fn sglang_native_http_unready_degrades_to_grpc() {
             "--grpc-startup-deadline-secs".to_string(),
             "3".to_string(),
         ];
-        let engine = tokio::task::spawn_blocking(move || {
-            dynamo_sglang_sidecar::SglangSidecarEngine::from_args(Some(argv))
-                .unwrap()
-                .0
-        })
-        .await
-        .unwrap();
+        let args = <dynamo_sglang_sidecar::args::Args as clap::Parser>::try_parse_from(argv);
+        let (engine, _) = dynamo_sglang::SglangEngine::connect(args.unwrap().engine_options())
+            .await
+            .unwrap();
         let config = engine.start(0).await.unwrap();
         assert!(!config.runtime_data.contains_key("sglang_generate"));
         assert_eq!(
@@ -1224,9 +1447,7 @@ async fn sglang_native_http_unready_degrades_to_grpc() {
     .await;
 }
 
-async fn start_http_engine(
-    fixture: &sglang_fixture::Fixture,
-) -> dynamo_sglang_sidecar::SglangSidecarEngine {
+async fn start_http_engine(fixture: &sglang_fixture::Fixture) -> dynamo_sglang::SglangEngine {
     let engine = fixture.engine().await;
     let config = engine.start(0).await.unwrap();
     assert_eq!(
@@ -1234,6 +1455,105 @@ async fn start_http_engine(
         Some(&json!(true))
     );
     engine
+}
+
+#[tokio::test]
+async fn sglang_stalled_server_info_does_not_hold_up_startup() {
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    for (startup_secs, body_stalls, wait_secs) in [(1800, false, 7), (1, true, 3)] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let server_cancel = cancel.clone();
+        let server = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                let socket = tokio::select! {
+                    _ = server_cancel.cancelled() => break,
+                    accepted = listener.accept() => accepted.unwrap().0,
+                };
+                let connection_cancel = server_cancel.clone();
+                connections.spawn(async move {
+                    let mut socket = BufReader::new(socket);
+                    let mut line = String::new();
+                    socket.read_line(&mut line).await.unwrap();
+                    let is_health = line.starts_with("GET /health ");
+                    assert!(is_health || line.starts_with("GET /server_info "), "{line}");
+                    loop {
+                        line.clear();
+                        if socket.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                            break;
+                        }
+                    }
+                    if is_health {
+                        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                    } else {
+                        if body_stalls {
+                            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n").await.unwrap();
+                        }
+                        connection_cancel.cancelled().await;
+                    }
+                });
+            }
+            while let Some(result) = connections.join_next().await {
+                result.unwrap();
+            }
+        });
+        let control = Controller::<sglang_fixture::Adapter>::default();
+        let mut fixture =
+            sglang_fixture::Fixture::start(control.clone(), FixtureConfig::default()).await;
+        fixture.set_http_port(port);
+        let endpoint =
+            dynamo_backend_common::transport::GrpcEndpoint::parse(&fixture.endpoint(), "test")
+                .unwrap();
+        let mut options = dynamo_sglang::SglangEngineOptions::new(endpoint);
+        options.transport.startup_deadline = Duration::from_secs(startup_secs);
+        let (engine, _) = dynamo_sglang::SglangEngine::connect(options).await.unwrap();
+        let config = tokio::time::timeout(Duration::from_secs(wait_secs), engine.start(0))
+            .await
+            .expect("a stalled server-info probe must not consume the full startup deadline")
+            .unwrap();
+        assert_eq!(
+            config.runtime_data.get("sglang_generate"),
+            Some(&json!(true))
+        );
+        healthy(&fixture, &engine, &control).await;
+        cancel.cancel();
+        bounded("stalled HTTP server cleanup", server)
+            .await
+            .unwrap();
+        finish(&mut fixture, &engine).await;
+    }
+}
+
+/// The HTTP peer reports `language_only: false`, as an engine without the
+/// encoder handoff does.
+#[tokio::test]
+async fn sglang_route_to_encoder_refuses_an_engine_that_is_not_language_only() {
+    bounded("route-to-encoder startup refusal", async {
+        let mut fixture =
+            sglang_fixture::Fixture::start_http(Controller::default(), FixtureConfig::default())
+                .await;
+        let endpoint =
+            dynamo_backend_common::transport::GrpcEndpoint::parse(&fixture.endpoint(), "test")
+                .unwrap();
+        let mut options = dynamo_sglang::SglangEngineOptions::new(endpoint);
+        options.worker.route_to_encoder = true;
+        let (engine, _) = dynamo_sglang::SglangEngine::connect(options).await.unwrap();
+        let error = engine.start(0).await.unwrap_err();
+        assert_eq!(
+            error.error_type(),
+            ErrorType::Backend(BackendError::InvalidArgument)
+        );
+        assert!(
+            error.to_string().contains("--route-to-encoder requires"),
+            "{error}"
+        );
+        finish(&mut fixture, &engine).await;
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -1325,25 +1645,24 @@ async fn sglang_http_cancellation_and_drop_abort_only_the_target() {
 #[tokio::test]
 async fn vllm_generation_controls_preserve_values_over_grpc() {
     bounded("vLLM engine generation controls", async {
-        use dynamo_vllm_sidecar::{VllmSidecarEngine, proto as pb};
+        use dynamo_vllm::proto as pb;
+        use pb::engine_reasoning_gate::ChatTemplateKwargsEncoding::ChatTemplateKwargs;
         use serde_json::json;
         let controller = Controller::<vllm_fixture::Adapter>::default();
         let mut fixture =
             vllm_fixture::Fixture::start(controller.clone(), FixtureConfig::default()).await;
         fixture.set_reasoning_parser("deepseek_r1");
         let endpoint = fixture.server.endpoint();
-        let (engine, _) = tokio::task::spawn_blocking(move || {
-            VllmSidecarEngine::try_from_args(vec![
-                "sidecar".into(),
-                "--grpc-endpoint".into(),
-                endpoint,
-                "--dyn-reasoning-parser".into(),
-                "qwen3".into(),
-            ])
-            .unwrap()
-        })
-        .await
-        .unwrap();
+        let args = <dynamo_vllm_sidecar::args::Args as clap::Parser>::try_parse_from([
+            "sidecar",
+            "--grpc-endpoint",
+            &endpoint,
+            "--dyn-reasoning-parser",
+            "qwen3",
+        ]);
+        let (engine, _) = dynamo_vllm::VllmEngine::connect(args.unwrap().engine_options())
+            .await
+            .unwrap();
         let config = engine.start(0).await.unwrap();
         assert_eq!(
             config
@@ -1388,13 +1707,17 @@ async fn vllm_generation_controls_preserve_values_over_grpc() {
             terminal(outputs, &handle.tokens(), 3, FinishReason::Length);
             let wire = handle.native_request().expect("native request");
             match control {
-                "reasoning_parser_kwargs" => assert_eq!(
-                    wire.engine_reasoning_gate
-                        .as_ref().unwrap()
-                        .chat_template_kwargs.as_ref().unwrap()
-                        .fields["enable_thinking"].kind,
-                    Some(prost_types_v14::value::Kind::BoolValue(false)),
-                ),
+                "reasoning_parser_kwargs" => {
+                    let gate = wire.engine_reasoning_gate.as_ref().unwrap();
+                    let Some(ChatTemplateKwargs(kwargs)) = &gate.chat_template_kwargs_encoding
+                    else {
+                        panic!("missing chat_template_kwargs");
+                    };
+                    assert_eq!(
+                        kwargs.fields["enable_thinking"].kind,
+                        Some(prost_types_v14::value::Kind::BoolValue(false)),
+                    );
+                }
                 "reasoning_ended" => assert_eq!(
                     wire.engine_reasoning_gate.as_ref().unwrap().reasoning_ended,
                     Some(false)
@@ -1552,7 +1875,7 @@ async fn sglang_http_decode_cancellation_waits_for_transfer() {
 #[tokio::test]
 async fn vllm_visible_stop_tokens_preserve_tool_delimiters() {
     bounded("visible tool delimiter", async {
-        use dynamo_vllm_sidecar::proto as pb;
+        use dynamo_vllm::proto as pb;
         let control = Controller::<vllm_fixture::Adapter>::default();
         let mut fixture =
             vllm_fixture::Fixture::start(control.clone(), FixtureConfig::default()).await;
@@ -1602,7 +1925,7 @@ async fn vllm_visible_stop_tokens_preserve_tool_delimiters() {
 #[tokio::test]
 async fn sglang_visible_stop_tokens_preserve_tool_delimiters() {
     bounded("visible tool delimiter", async {
-        use dynamo_sglang_sidecar::proto as pb;
+        use dynamo_sglang::proto as pb;
         use sglang_fixture::token_frame;
         let control = Controller::<sglang_fixture::Adapter>::default();
         let mut fixture =
@@ -1704,8 +2027,8 @@ async fn lpx_visible_stop_tokens_preserve_tool_delimiters() {
     bounded("visible tool delimiter", async {
         use dynamo_mocker::live::deterministic_token_id;
         use dynamo_runtime::pipeline::{AsyncEngineContextProvider, Context};
+        use dynamo_trtllm::proto as pb;
         use dynamo_trtllm_mocker::MockerServerConfig;
-        use dynamo_trtllm_sidecar::proto as pb;
         let control = Controller::<support::trtllm::Adapter>::default();
         let mut fixture =
             support::lpx::Fixture::start(control.clone(), FixtureConfig::default()).await;

@@ -7,6 +7,7 @@ import argparse
 import asyncio
 import logging
 import os
+import signal
 from typing import Any
 
 import uvloop
@@ -69,7 +70,15 @@ async def worker(runtime: DistributedRuntime) -> None:
     await host.start()
     health_task: asyncio.Future[Any] | None = None
     termination_task: asyncio.Future[Any] | None = None
+    stop_task: asyncio.Future[Any] | None = None
+    loop = asyncio.get_running_loop()
+    stop = asyncio.Event()
+    installed: list[signal.Signals] = []
     try:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            loop.add_signal_handler(sig, stop.set)
+            installed.append(sig)
+        stop_task = asyncio.ensure_future(stop.wait())
         diagnostics = HostDiagnostics(host)
         health_task = asyncio.ensure_future(
             runtime.endpoint(f"{namespace}.kv_state_agent.health").serve_endpoint(
@@ -83,18 +92,30 @@ async def worker(runtime: DistributedRuntime) -> None:
         termination_task = asyncio.ensure_future(host.wait_terminated())
         logger.info("KV state-agent host started with max_slots=%d", args.max_slots)
         done, _ = await asyncio.wait(
-            {health_task, termination_task}, return_when=asyncio.FIRST_COMPLETED
+            {health_task, termination_task, stop_task},
+            return_when=asyncio.FIRST_COMPLETED,
         )
         if termination_task in done:
             raise RuntimeError("KV state-agent host intent watch terminated")
-        await health_task
+        if health_task in done:
+            await health_task
     finally:
-        tasks = [task for task in (health_task, termination_task) if task is not None]
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        await host.shutdown()
-        logger.info("KV state-agent host stopped")
+        try:
+            tasks = [
+                task
+                for task in (health_task, termination_task, stop_task)
+                if task is not None
+            ]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await host.shutdown()
+            logger.info("KV state-agent host stopped")
+        finally:
+            for sig in installed:
+                loop.remove_signal_handler(sig)
+            if stop.is_set():
+                runtime.shutdown()
 
 
 def main() -> None:

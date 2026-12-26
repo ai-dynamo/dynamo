@@ -12,6 +12,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { TerminalDemo } from "./TerminalDemo";
+import { VersionedLink } from "./VersionedLink";
 import { UPCOMING_EVENTS } from "./events.generated";
 
 const STATEMENTS = [
@@ -197,12 +198,12 @@ export function WelcomeHero({ src }: WelcomeHeroProps) {
       >
         <RotatingStatement />
         <div className="dynamo-welcome__actions">
-          <a className="dynamo-welcome__cta" href="/dynamo/dev/kubernetes">
+          <VersionedLink className="dynamo-welcome__cta" href="/dynamo/kubernetes">
             Get started
             <svg viewBox="0 0 24 24" aria-hidden="true">
               <path d="m9 18 6-6-6-6" />
             </svg>
-          </a>
+          </VersionedLink>
         </div>
       </section>
 

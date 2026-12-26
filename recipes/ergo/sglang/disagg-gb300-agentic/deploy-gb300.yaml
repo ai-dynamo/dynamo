@@ -1,0 +1,461 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Generated file. For repository contributors, do not edit this checked-in copy.
+# Regenerate every public overlay and rendered manifest of this matrix (from the repository root):
+#   scripts/kustomize-matrix.py unfold recipes/ergo/sglang/disagg-gb300-agentic/.kustomize-matrix.yaml
+#   scripts/kustomize-matrix.py render recipes/ergo/sglang/disagg-gb300-agentic/.kustomize-matrix.yaml
+# Inspect only this Kustomize overlay (from the repository root):
+#   kustomize build recipes/ergo/sglang/disagg-gb300-agentic/kustomize/overlays/gb300
+# You may edit a copy before applying it.
+
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# Ergo Dynamo + SGLang 1P1D disaggregated recipe (GB300, 16 GPUs): prefill TP8/EP8 over 2 nodes and decode TP8/EP8
+# over 2 nodes, Mooncake KV transfer over MNNVL, DSpark on both roles. One ComputeDomain channel is shared by both workers.
+#
+# Prerequisites and unusual settings are the same as in the aggregated GB300 recipe (recipes/ergo/sglang/agg-gb300-agentic): the
+# image (Dynamo 1.8.0 with the Ergo SGLang runtime, no code mounted from the PVC), the shared-model-cache PVC with the weights
+# (Ergo-mxfp8_hf and dspark_hf), the ComputeDomain (MNNVL) DRA driver, runtimeVersionOverride "1.8.0",
+# DYN_HEALTH_CHECK_ENABLED=false, and the bf16 draft KV cache.
+# All 4 worker pods must be in one NVLink domain (the prefill and decode workers exchange KV cache over MNNVL).
+# The prefill and decode workers use different swa and CUDA graph settings from the aggregated recipe on purpose (swa 0.03,
+# decode cuda-graph bs 128). Do not copy the aggregated values over.
+# One prefill pair serves all requests, so the TTFT tail (P90) is set by prefill capacity. See the README.
+# Add any scheduling constraints for your cluster in your own kustomize overlay.
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: ergo-sglang-gb300-1p1d-agentic
+spec:
+  backendFramework: sglang
+  components:
+  - name: Frontend
+    podTemplate:
+      spec:
+        containers:
+        - args:
+          - --http-host
+          - 0.0.0.0
+          - --http-port
+          - "8000"
+          - --model-name
+          - ergo
+          - --model-path
+          - /shared-model-cache/ergo/Ergo-mxfp8_hf
+          - --dyn-chat-processor
+          - dynamo
+          - --router-mode
+          - round-robin
+          - --trust-remote-code
+          command:
+          - python3
+          - -m
+          - dynamo.frontend
+          env:
+          - name: NVIDIA_VISIBLE_DEVICES
+            value: void
+          - name: SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND
+            value: python
+          - name: HF_HUB_OFFLINE
+            value: "1"
+          - name: TRANSFORMERS_OFFLINE
+            value: "1"
+          - name: DYN_SELF_HOST_METADATA
+            value: "1"
+          - name: DYN_REQUEST_PLANE
+            value: tcp
+          - name: ETCD_LEASE_TTL
+            value: "120"
+          image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.8.0-ergo-dev.1
+          imagePullPolicy: IfNotPresent
+          name: main
+          resources:
+            requests:
+              cpu: "16"
+              memory: 128Gi
+          volumeMounts:
+          - mountPath: /shared-model-cache
+            name: shared-model-cache
+            readOnly: true
+        volumes:
+        - name: shared-model-cache
+          persistentVolumeClaim:
+            claimName: shared-model-cache
+            readOnly: true
+    replicas: 1
+    runtimeVersionOverride: 1.8.0
+    type: frontend
+  - multinode:
+      nodeCount: 2
+    name: prefill
+    podTemplate:
+      spec:
+        affinity:
+          podAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchExpressions:
+                - key: nvidia.com/dynamo-graph-deployment-name
+                  operator: In
+                  values:
+                  - ergo-sglang-gb300-1p1d-agentic
+              topologyKey: nvidia.com/gpu.clique
+        containers:
+        - args:
+          - |
+            set -euo pipefail
+            ulimit -l unlimited
+            ulimit -n 1048576
+            mkdir -p "$HOME"
+
+            # No other line may mention the interpreter name before the exec: the operator injects the multinode flags (--dist-init-addr, --nnodes, --node-rank).
+            exec python3 -m dynamo.sglang \
+              --model-path "$MODEL_PATH" \
+              --disaggregation-mode prefill \
+              --disaggregation-bootstrap-port 30001 \
+              --host 0.0.0.0 \
+              --load-format safetensors \
+              --served-model-name ergo \
+              --tp-size 8 \
+              --ep-size 8 \
+              --dtype bfloat16 \
+              --enable-fp32-lm-head \
+              --quantization mxfp8 \
+              --attention-backend trtllm_mha \
+              --sampling-backend pytorch \
+              --moe-runner-backend deep_gemm \
+              --moe-a2a-backend deepep_v2 \
+              --deepep-v2-mode direct \
+              --enable-shared-experts-attn-tp \
+              --dyn-reasoning-parser ergo --reasoning-parser ergo \
+              --dyn-tool-call-parser ergo \
+              --speculative-algorithm DSPARK \
+              --speculative-draft-model-path "$DRAFT_MODEL_PATH" \
+              --speculative-draft-load-format safetensors \
+              --speculative-draft-model-quantization unquant \
+              --speculative-dspark-block-size 7 \
+              --context-length 1048576 \
+              --json-model-override-args '{"max_position_embeddings":1048576}' \
+              --kv-cache-dtype fp8_e4m3 \
+              --speculative-draft-kv-cache-dtype bf16 \
+              --mem-fraction-static 0.85 \
+              --swa-full-tokens-ratio 0.03 \
+              --chunked-prefill-size 16384 \
+              --disable-prefill-cuda-graph \
+              --max-running-requests 128 \
+              --disaggregation-transfer-backend mooncake \
+              --enable-cache-report \
+              --enable-metrics \
+              --decode-log-interval 10 \
+              --watchdog-timeout 3600 \
+              --log-level info \
+              --random-seed 42
+          command:
+          - /bin/bash
+          - -lc
+          env:
+          - name: DYN_HEALTH_CHECK_ENABLED
+            value: "false"
+          - name: MODEL_PATH
+            value: /shared-model-cache/ergo/Ergo-mxfp8_hf
+          - name: DRAFT_MODEL_PATH
+            value: /shared-model-cache/ergo/dspark_hf
+          - name: HOME
+            value: /tmp/ergo-home
+          - name: PYTHONUNBUFFERED
+            value: "1"
+          - name: EP_DISABLE_GIN
+            value: "1"
+          - name: DYN_FORWARDPASS_METRIC_PORT
+            value: ""
+          - name: SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK
+            value: "2048"
+          - name: PYTORCH_ALLOC_CONF
+            value: graph_capture_record_stream_reuse:True,expandable_segments:True
+          - name: SGLANG_RAGGED_VERIFY_MODE
+            value: static
+          - name: SGLANG_ERGO_FUSE_QK_NORM
+            value: "1"
+          - name: SGLANG_ERGO_FUSE_ROUTE_PAD_MASK
+            value: "1"
+          - name: SGLANG_OPT_ERGO_FUSE_FFN_OUT_NORMS
+            value: "1"
+          - name: SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND
+            value: python
+          - name: HF_HUB_OFFLINE
+            value: "1"
+          - name: TRANSFORMERS_OFFLINE
+            value: "1"
+          - name: OMP_NUM_THREADS
+            value: "8"
+          - name: SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN
+            value: "0"
+          - name: SGLANG_MAX_NEW_TOKENS_LIMIT
+            value: "131072"
+          - name: TORCH_DISTRIBUTED_DEFAULT_TIMEOUT
+            value: "1800"
+          - name: SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT
+            value: "3600"
+          - name: SGLANG_DISAGGREGATION_WAITING_TIMEOUT
+            value: "3600"
+          - name: SGLANG_DISAGGREGATION_HEARTBEAT_MAX_FAILURE
+            value: "100000"
+          - name: MC_FORCE_MNNVL
+            value: "1"
+          - name: SGLANG_MOONCAKE_CUSTOM_MEM_POOL
+            value: "True"
+          - name: NCCL_MNNVL_ENABLE
+            value: "1"
+          - name: NCCL_CUMEM_ENABLE
+            value: "1"
+          - name: DYN_SELF_HOST_METADATA
+            value: "1"
+          - name: DYN_REQUEST_PLANE
+            value: tcp
+          - name: ETCD_LEASE_TTL
+            value: "120"
+          image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.8.0-ergo-dev.1
+          imagePullPolicy: IfNotPresent
+          name: main
+          resources:
+            claims:
+            - name: compute-domain-channel
+            limits:
+              nvidia.com/gpu: "4"
+            requests:
+              cpu: "16"
+              ephemeral-storage: 64Gi
+              memory: 512Gi
+              nvidia.com/gpu: "4"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              add:
+              - IPC_LOCK
+              - SYS_PTRACE
+              - SYS_RESOURCE
+            runAsGroup: 0
+            runAsUser: 0
+          volumeMounts:
+          - mountPath: /shared-model-cache
+            name: shared-model-cache
+            readOnly: true
+        resourceClaims:
+        - name: compute-domain-channel
+          resourceClaimTemplateName: ergo-sglang-gb300-1p1d-agentic-compute-domain-channel
+        terminationGracePeriodSeconds: 60
+        volumes:
+        - name: shared-model-cache
+          persistentVolumeClaim:
+            claimName: shared-model-cache
+            readOnly: true
+    replicas: 1
+    runtimeVersionOverride: 1.8.0
+    sharedMemorySize: 64Gi
+    type: prefill
+  - multinode:
+      nodeCount: 2
+    name: decode
+    podTemplate:
+      spec:
+        affinity:
+          podAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchExpressions:
+                - key: nvidia.com/dynamo-graph-deployment-name
+                  operator: In
+                  values:
+                  - ergo-sglang-gb300-1p1d-agentic
+              topologyKey: nvidia.com/gpu.clique
+        containers:
+        - args:
+          - |
+            set -euo pipefail
+            ulimit -l unlimited
+            ulimit -n 1048576
+            mkdir -p "$HOME"
+
+            # No other line may mention the interpreter name before the exec: the operator injects the multinode flags (--dist-init-addr, --nnodes, --node-rank).
+            exec python3 -m dynamo.sglang \
+              --model-path "$MODEL_PATH" \
+              --disaggregation-mode decode \
+              --host 0.0.0.0 \
+              --load-format safetensors \
+              --served-model-name ergo \
+              --tp-size 8 \
+              --ep-size 8 \
+              --dtype bfloat16 \
+              --enable-fp32-lm-head \
+              --quantization mxfp8 \
+              --attention-backend trtllm_mha \
+              --sampling-backend pytorch \
+              --moe-runner-backend deep_gemm \
+              --moe-a2a-backend deepep_v2 \
+              --deepep-v2-mode direct \
+              --enable-shared-experts-attn-tp \
+              --dyn-reasoning-parser ergo --reasoning-parser ergo \
+              --dyn-tool-call-parser ergo \
+              --speculative-algorithm DSPARK \
+              --speculative-draft-model-path "$DRAFT_MODEL_PATH" \
+              --speculative-draft-load-format safetensors \
+              --speculative-draft-model-quantization unquant \
+              --speculative-dspark-block-size 7 \
+              --context-length 1048576 \
+              --json-model-override-args '{"max_position_embeddings":1048576}' \
+              --kv-cache-dtype fp8_e4m3 \
+              --speculative-draft-kv-cache-dtype bf16 \
+              --mem-fraction-static 0.85 \
+              --swa-full-tokens-ratio 0.03 \
+              --max-running-requests 128 \
+              --cuda-graph-max-bs-decode 128 \
+              --disaggregation-transfer-backend mooncake \
+              --enable-cache-report \
+              --enable-metrics \
+              --decode-log-interval 10 \
+              --watchdog-timeout 3600 \
+              --log-level info \
+              --random-seed 42
+          command:
+          - /bin/bash
+          - -lc
+          env:
+          - name: DYN_HEALTH_CHECK_ENABLED
+            value: "false"
+          - name: MODEL_PATH
+            value: /shared-model-cache/ergo/Ergo-mxfp8_hf
+          - name: DRAFT_MODEL_PATH
+            value: /shared-model-cache/ergo/dspark_hf
+          - name: HOME
+            value: /tmp/ergo-home
+          - name: PYTHONUNBUFFERED
+            value: "1"
+          - name: EP_DISABLE_GIN
+            value: "1"
+          - name: DYN_FORWARDPASS_METRIC_PORT
+            value: ""
+          - name: SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK
+            value: "2048"
+          - name: PYTORCH_ALLOC_CONF
+            value: graph_capture_record_stream_reuse:True,expandable_segments:True
+          - name: SGLANG_RAGGED_VERIFY_MODE
+            value: static
+          - name: SGLANG_ERGO_FUSE_QK_NORM
+            value: "1"
+          - name: SGLANG_ERGO_FUSE_ROUTE_PAD_MASK
+            value: "1"
+          - name: SGLANG_DSPARK_OVERLAP_COMMIT_PROJ
+            value: "1"
+          - name: SGLANG_DSPARK_FP8_COMMIT_FUSED_STORE
+            value: "1"
+          - name: SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV
+            value: "1"
+          - name: SGLANG_DSPARK_FUSE_VERIFY_KV
+            value: "1"
+          - name: SGLANG_OPT_ERGO_ROUTER_GEMV
+            value: "1"
+          - name: SGLANG_OPT_ERGO_FUSE_FFN_OUT_NORMS
+            value: "1"
+          - name: SGLANG_OPT_SPEC_VERIFY_FAST_PROBS
+            value: "1"
+          - name: SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS
+            value: "32"
+          - name: SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS_MIN_BS
+            value: "1"
+          - name: SGLANG_TRTLLM_MHA_ENCODER_VERIFY_KV_SPLITS
+            value: "32"
+          - name: SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND
+            value: python
+          - name: HF_HUB_OFFLINE
+            value: "1"
+          - name: TRANSFORMERS_OFFLINE
+            value: "1"
+          - name: OMP_NUM_THREADS
+            value: "8"
+          - name: SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN
+            value: "0"
+          - name: SGLANG_MAX_NEW_TOKENS_LIMIT
+            value: "131072"
+          - name: TORCH_DISTRIBUTED_DEFAULT_TIMEOUT
+            value: "1800"
+          - name: SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT
+            value: "3600"
+          - name: SGLANG_DISAGGREGATION_WAITING_TIMEOUT
+            value: "3600"
+          - name: SGLANG_DISAGGREGATION_HEARTBEAT_MAX_FAILURE
+            value: "100000"
+          - name: MC_FORCE_MNNVL
+            value: "1"
+          - name: SGLANG_MOONCAKE_CUSTOM_MEM_POOL
+            value: "True"
+          - name: NCCL_MNNVL_ENABLE
+            value: "1"
+          - name: NCCL_CUMEM_ENABLE
+            value: "1"
+          - name: DYN_SELF_HOST_METADATA
+            value: "1"
+          - name: DYN_REQUEST_PLANE
+            value: tcp
+          - name: ETCD_LEASE_TTL
+            value: "120"
+          image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.8.0-ergo-dev.1
+          imagePullPolicy: IfNotPresent
+          name: main
+          resources:
+            claims:
+            - name: compute-domain-channel
+            limits:
+              nvidia.com/gpu: "4"
+            requests:
+              cpu: "16"
+              ephemeral-storage: 64Gi
+              memory: 512Gi
+              nvidia.com/gpu: "4"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              add:
+              - IPC_LOCK
+              - SYS_PTRACE
+              - SYS_RESOURCE
+            runAsGroup: 0
+            runAsUser: 0
+          volumeMounts:
+          - mountPath: /shared-model-cache
+            name: shared-model-cache
+            readOnly: true
+        resourceClaims:
+        - name: compute-domain-channel
+          resourceClaimTemplateName: ergo-sglang-gb300-1p1d-agentic-compute-domain-channel
+        terminationGracePeriodSeconds: 60
+        volumes:
+        - name: shared-model-cache
+          persistentVolumeClaim:
+            claimName: shared-model-cache
+            readOnly: true
+    replicas: 1
+    runtimeVersionOverride: 1.8.0
+    sharedMemorySize: 64Gi
+    type: decode
+---
+apiVersion: resource.nvidia.com/v1beta1
+kind: ComputeDomain
+metadata:
+  name: ergo-sglang-gb300-1p1d-agentic-compute-domain
+spec:
+  channel:
+    allocationMode: Single
+    resourceClaimTemplate:
+      name: ergo-sglang-gb300-1p1d-agentic-compute-domain-channel
+  numNodes: 0

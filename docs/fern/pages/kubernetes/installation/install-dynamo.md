@@ -1,9 +1,13 @@
 ---
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-title: Installation Guide
+title: Install Dynamo on Kubernetes
 subtitle: Install accelerator support and the Dynamo Platform on Kubernetes.
 ---
+
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
 
 This guide walks you through installing everything needed to deploy models with Dynamo on Kubernetes. Follow the steps in order — each builds on the previous one.
 
@@ -195,7 +199,14 @@ kubectl get pods -n $NAMESPACE
 
 <Step title="Install Optional Components">
 
-The Dynamo install command above includes commented flags for each optional component. Install the component first, then uncomment the corresponding flag before running `helm install` in Step 2 (or run `helm upgrade --reuse-values` with the flag if you've already installed Dynamo).
+The Dynamo install command above includes commented flags for each optional component.
+Install the component first, then uncomment its flag for `helm install` in Step 2.
+To enable a component on an existing release, use `helm upgrade --reuse-values`
+with that flag and the same chart version.
+
+If you are also upgrading from Snapshot 0.2.0, follow the
+[Snapshot upgrade procedure](../model-deployment/model-loading/snapshot.mdx#upgrade-from-snapshot-020)
+before upgrading the platform.
 
 ### Multinode:
 
@@ -225,6 +236,16 @@ For the `enabled=true` path, install Grove and KAI Scheduler separately first. S
 > | 1.4.x           | >= v0.13.4    | >= v0.1.0-alpha.10 |
 > | 1.5.x           | >= v0.17.0    | >= v0.1.0-alpha.13 |
 > | 1.6.x           | >= v0.17.0    | >= v0.1.0-alpha.14 |
+>
+> Dynamo 1.7.x and 1.8.x bundle these subchart versions:
+>
+> | dynamo-platform | Bundled KAI Scheduler | Bundled Grove |
+> |---|---|---|
+> | 1.7.x | v0.17.0 | v0.2.0-beta1 |
+> | 1.8.x | 0.19.1 | v0.2.1-beta1 |
+>
+> Dynamo 1.8.x requires Kubernetes 1.30 or later. If you install Grove externally,
+> the 1.8.x preflight requires Grove v0.2.1-beta1 or later.
 >
 > Upgrade Grove in lockstep with Dynamo while the Grove APIs remain unstable. Dynamo 1.3.x expects
 > Grove's earlier `ClusterTopology` API and is incompatible with the newer

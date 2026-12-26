@@ -164,6 +164,10 @@ mod tests {
             NamespaceFilter::from_namespace_and_prefix(Some("my-namespace"), None),
             NamespaceFilter::Exact("my-namespace".to_string())
         );
+        assert_eq!(
+            NamespaceFilter::from_namespace_and_prefix(Some("DYNAMO"), None),
+            NamespaceFilter::Exact("DYNAMO".to_string())
+        );
     }
 
     #[test]

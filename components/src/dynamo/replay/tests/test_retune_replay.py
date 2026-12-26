@@ -941,6 +941,12 @@ def planner_adapter_calls(monkeypatch) -> list[dict]:
 
 
 @pytest.mark.unit
+def test_run_traffic_replay_rejects_a_trace_without_a_path(planner_adapter_calls):
+    with pytest.raises(Exception, match="requires at least one path"):
+        api.run_traffic_replay({"source_type": "trace"}, planner_config={"mode": "agg"})
+
+
+@pytest.mark.unit
 def test_sweep_candidate_engine_perf_config_reaches_native_call(native_calls):
     pinned = _pinned_router_perf_config("aggregated")
     engine = RetuneEngineSpec(

@@ -137,11 +137,41 @@ impl PrefillLoadEstimator for RustAisCallback {
 }
 
 #[cfg(feature = "ais-forward-pass")]
-fn build_model(config: &serde_json::Value) -> PyResult<RustAisCallback> {
-    let config: ForwardPassPerfModelConfig =
-        serde_json::from_value(config.clone()).map_err(|e| {
-            pyo3::exceptions::PyValueError::new_err(format!("invalid AIS perf config: {e}"))
-        })?;
+fn check_readiness(
+    readiness: ForwardPassPerfReadiness,
+    last_warning: Option<&str>,
+) -> Result<(), String> {
+    if readiness == ForwardPassPerfReadiness::Ready {
+        return Ok(());
+    }
+    let mut message = String::from(
+        "AIS estimator is not ready; Router/Mocker requires a ready model because it has no FPM training source",
+    );
+    if let Some(warning) = last_warning.filter(|s| !s.is_empty()) {
+        message.push_str(". ");
+        message.push_str(warning);
+    }
+    Err(message)
+}
+
+#[cfg(feature = "ais-forward-pass")]
+fn build_model(
+    py: Python<'_>,
+    config: &serde_json::Value,
+    resolved: bool,
+) -> PyResult<RustAisCallback> {
+    let config: serde_json::Value = if resolved {
+        config.clone()
+    } else {
+        let config = py.import("dynamo._internal.ais")?.call_method1(
+            "resolve_config_systems_paths",
+            (pythonize::pythonize(py, config)?,),
+        )?;
+        pythonize::depythonize(&config)?
+    };
+    let config: ForwardPassPerfModelConfig = serde_json::from_value(config).map_err(|e| {
+        pyo3::exceptions::PyValueError::new_err(format!("invalid AIS perf config: {e}"))
+    })?;
     let nextn = match config.speculation.as_ref() {
         None => config.nextn,
         Some(spec) if spec.kind == "ngram" => spec
@@ -163,11 +193,9 @@ fn build_model(config: &serde_json::Value) -> PyResult<RustAisCallback> {
     let model = ForwardPassPerfModel::best_available(config).map_err(|e| {
         pyo3::exceptions::PyRuntimeError::new_err(format!("AIS model construction failed: {e}"))
     })?;
-    if model.diagnostics().readiness != ForwardPassPerfReadiness::Ready {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "AIS estimator is not ready; Router/Mocker requires a ready model because it has no FPM training source",
-        ));
-    }
+    let diagnostics = model.diagnostics();
+    check_readiness(diagnostics.readiness, diagnostics.last_warning.as_deref())
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
     if nextn > 0
         && model.provenance().is_some_and(|p| {
             p.selected_estimation_mode == aisim_core::EstimationMode::FpmInterpolation
@@ -183,6 +211,8 @@ fn build_model(config: &serde_json::Value) -> PyResult<RustAisCallback> {
     })
 }
 
+/// `config` must already be resolved by `mocker_config_from_json`, so a replay
+/// verifies its dataset once.
 #[cfg_attr(not(feature = "ais-forward-pass"), allow(unused_variables))]
 pub(super) fn create_ais_callback(
     _py: Python<'_>,
@@ -190,7 +220,7 @@ pub(super) fn create_ais_callback(
 ) -> PyResult<Arc<dyn AisCallback>> {
     #[cfg(feature = "ais-forward-pass")]
     {
-        Ok(Arc::new(build_model(config)?))
+        Ok(Arc::new(build_model(_py, config, true)?))
     }
     #[cfg(not(feature = "ais-forward-pass"))]
     Err(pyo3::exceptions::PyRuntimeError::new_err(
@@ -205,7 +235,7 @@ pub(super) fn create_ais_prefill_load_estimator(
 ) -> PyResult<Arc<dyn PrefillLoadEstimator>> {
     #[cfg(feature = "ais-forward-pass")]
     {
-        Ok(Arc::new(build_model(config)?))
+        Ok(Arc::new(build_model(_py, config, false)?))
     }
     #[cfg(not(feature = "ais-forward-pass"))]
     Err(pyo3::exceptions::PyRuntimeError::new_err(
@@ -215,7 +245,21 @@ pub(super) fn create_ais_prefill_load_estimator(
 
 #[cfg(all(test, feature = "ais-forward-pass"))]
 mod tests {
-    use super::{decode_metrics, prefill_metrics};
+    use super::{ForwardPassPerfReadiness, check_readiness, decode_metrics, prefill_metrics};
+
+    #[test]
+    fn readiness_error_preserves_estimator_recovery_instructions() {
+        use ForwardPassPerfReadiness::{InsufficientData, Ready};
+
+        let warning = "Run aisim data fetch --category model-config --model org/model";
+        let generic = check_readiness(InsufficientData, None).unwrap_err();
+        assert!(generic.starts_with("AIS estimator is not ready"));
+        assert_eq!(
+            check_readiness(InsufficientData, Some(warning)).unwrap_err(),
+            format!("{generic}. {warning}")
+        );
+        assert!(check_readiness(Ready, Some(warning)).is_ok());
+    }
 
     #[test]
     fn scheduler_queries_preserve_prefix_and_local_attention_dp_batch() {

@@ -15,11 +15,13 @@ import (
 	api "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	common "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features/compatibility"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/testing/golden"
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // Keep fixture kind names independent of helpers added after the release cut.
@@ -219,9 +221,23 @@ func TestUpgradeScenarioNamespaces(t *testing.T) {
 }
 
 // Hash expectations come from the frozen golden spec, never from candidate output.
-func upgradeLatestVariables(t *testing.T, path, version string) golden.Variables {
+// The optional DGD UID binds MPI Secret names for multinode fixtures.
+func upgradeLatestVariables(t *testing.T, path, version string, dgdUID ...types.UID) golden.Variables {
 	t.Helper()
-	variables := golden.Variables{"operator-version": version, "worker-hash": "pending", "pcs-spec-hash": "pending", "ds-revision": "pending"}
+	uid := types.UID("")
+	if len(dgdUID) > 0 {
+		uid = dgdUID[0]
+	}
+	variables := golden.Variables{
+		"operator-version": version, "worker-hash": "pending", "pcs-spec-hash": "pending", "ds-revision": "pending",
+		"mpi-ssh-secret": "mpi-ssh-" + string(uid),
+	}
+
+	// Existing origins keep the shared key when the operator advances.
+	if !compatibility.TRTLLMPerDGDMPISSHKey.Enabled(map[string]string{"nvidia.com/dynamo-operator-origin-version": version}) {
+		variables["mpi-ssh-secret"] = "upgrade-mpi-ssh"
+	}
+
 	raw, err := golden.ReadManifests(path)
 	require.NoError(t, err)
 	for _, object := range raw {
@@ -232,6 +248,7 @@ func upgradeLatestVariables(t *testing.T, path, version string) golden.Variables
 
 	// Bind the version-dependent worker identity using the reviewed DGD input.
 	found := false
+	preserveListOrder := false
 	for _, object := range objects {
 		if object.GetKind() != upgradeDynamoGraphDeploymentKind {
 			continue
@@ -242,6 +259,7 @@ func upgradeLatestVariables(t *testing.T, path, version string) golden.Variables
 		spec, _, err := unstructured.NestedMap(object.Object, "spec")
 		require.NoError(t, err)
 		require.NoError(t, runtime.DefaultUnstructuredConverter.FromUnstructured(spec, &dgd.Spec))
+		preserveListOrder = compatibility.OrderedEnvironmentVariables.Enabled(dgd.Annotations)
 		variables["worker-hash"], err = dynamo.ComputeDGDWorkersSpecHash(&dgd)
 		require.NoError(t, err)
 		found = true
@@ -256,7 +274,7 @@ func upgradeLatestVariables(t *testing.T, path, version string) golden.Variables
 	require.NoError(t, err)
 	for _, object := range objects {
 		if object.GetKind() == upgradePodCliqueSetKind {
-			variables["pcs-spec-hash"], err = common.GetSpecHash(&object)
+			variables["pcs-spec-hash"], err = common.GetSpecHash(&object, common.WithPreservedListOrder(preserveListOrder))
 			require.NoError(t, err)
 		}
 		if object.GetKind() == "DisaggregatedSet" {
@@ -271,8 +289,8 @@ func upgradeLatestVariables(t *testing.T, path, version string) golden.Variables
 func TestUpgradeLatestVersionVariables(t *testing.T) {
 	t.Log("Version-dependent identities remain exact bindings derived from the reviewed golden")
 	path := "testdata/upgrade/latest/sglang-1.5/output.yaml"
-	previous := upgradeLatestVariables(t, path, "1.6.0")
-	current := upgradeLatestVariables(t, path, "1.7.0")
+	previous := upgradeLatestVariables(t, path, "1.6.0", "")
+	current := upgradeLatestVariables(t, path, "1.7.0", "")
 	require.Equal(t, "1.7.0", current["operator-version"])
 	require.NotEqual(t, previous["worker-hash"], current["worker-hash"])
 	require.NotEqual(t, previous["pcs-spec-hash"], current["pcs-spec-hash"])
@@ -282,9 +300,47 @@ func TestUpgradeLatestVersionVariables(t *testing.T) {
 	require.NoError(t, err)
 	updated := filepath.Join(t.TempDir(), "output.yaml")
 	require.NoError(t, os.WriteFile(updated, []byte(strings.ReplaceAll(string(data), "sglang-runtime:1.5.0", "sglang-runtime:1.5.1")), 0600))
-	changed := upgradeLatestVariables(t, updated, "1.7.0")
+	changed := upgradeLatestVariables(t, updated, "1.7.0", "")
 	require.NotEqual(t, current["worker-hash"], changed["worker-hash"])
 	require.NotEqual(t, current["pcs-spec-hash"], changed["pcs-spec-hash"])
+}
+
+func TestUpgradeLatestVersionVariablesEnvironmentOrder(t *testing.T) {
+	t.Log("Read a reviewed golden and reorder two environment entries in its Grove workload")
+	path := "testdata/upgrade/latest/sglang-1.5/output.yaml"
+	objects, err := golden.ReadManifests(path)
+	require.NoError(t, err)
+	for i := range objects {
+		if objects[i].GetKind() != upgradePodCliqueSetKind {
+			continue
+		}
+		cliques, found, err := unstructured.NestedSlice(objects[i].Object, "spec", "template", "cliques")
+		require.NoError(t, err)
+		require.True(t, found)
+		containers := cliques[0].(map[string]any)["spec"].(map[string]any)["podSpec"].(map[string]any)["containers"].([]any)
+		env := containers[0].(map[string]any)["env"].([]any)
+		env[0], env[1] = env[1], env[0]
+		require.NoError(t, unstructured.SetNestedSlice(objects[i].Object, cliques, "spec", "template", "cliques"))
+	}
+	updated := filepath.Join(t.TempDir(), "output.yaml")
+	require.NoError(t, golden.WriteManifests(updated, objects))
+
+	t.Log("Keep legacy hashes order-insensitive and preserve order for origins starting at 1.8")
+	for _, tc := range []struct {
+		version string
+		ordered bool
+	}{
+		{version: "1.7.0"},
+		{version: "1.8.0", ordered: true},
+	} {
+		t.Run(tc.version, func(t *testing.T) {
+			t.Log("Derive both expectations from the reviewed specs without candidate output")
+			before := upgradeLatestVariables(t, path, tc.version)
+			after := upgradeLatestVariables(t, updated, tc.version)
+			require.Equal(t, before["worker-hash"], after["worker-hash"])
+			require.Equal(t, tc.ordered, before["pcs-spec-hash"] != after["pcs-spec-hash"])
+		})
+	}
 }
 
 // Component names and status messages embed the version-dependent worker hash.

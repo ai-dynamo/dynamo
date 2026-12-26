@@ -9,10 +9,6 @@ you to.
 
 # vLLM sidecar
 
-> [!WARNING]
-> **Experimental.** The sidecars and their deployment examples are
-> experimental. Manifests, flags, and behavior may change without notice.
-
 `dynamo-vllm-sidecar` connects a Dynamo worker to vLLM's native gRPC server
 (`vllm-rs`). See the [sidecar overview](../README.md) for installation.
 
@@ -51,8 +47,7 @@ curl -s localhost:8000/v1/chat/completions \
 
 ## Deploy on Kubernetes
 
-Before applying, replace `<your-registry>/dynamo-sidecar` in the manifest with a
-[sidecar image](../README.md#docker).
+Before applying, replace each `<tag>` in the manifest: on the Dynamo images (`dynamo-frontend`, [`dynamo-sidecar`](../README.md#docker)) with a Dynamo release, and on the vLLM image with a release that meets the [protocol version requirements](../../../docs/fern/pages/reference/general/compatibility.mdx#sidecar-protocol-versions).
 
 See [`deploy/`](deploy/) for all manifests. For example, aggregated serving:
 
@@ -63,7 +58,7 @@ kubectl port-forward -n <namespace> svc/vllm-sidecar-agg-frontend 8000:8000
 
 Multinode deployments use complete `leader` and `worker` role PodTemplates. See
 [`multinode_tp.yaml`](deploy/multinode_tp.yaml), [`multinode_dp.yaml`](deploy/multinode_dp.yaml),
-and the [vLLM sidecar guide](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/developer-guide/knowledge-base/modular-components/backends/vllm/sidecar.md#deploy-on-kubernetes).
+and the [vLLM sidecar guide](https://docs.nvidia.com/dynamo/dev/knowledge-base/modular-components/backends/v-llm/sidecar#deploy-on-kubernetes).
 
 ## Topologies
 

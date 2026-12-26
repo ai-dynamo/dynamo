@@ -13,6 +13,7 @@ import multiprocessing
 import os
 import signal
 import time
+from multiprocessing.connection import Connection
 
 import pytest
 from _deps import HAS_GMS
@@ -100,7 +101,7 @@ async def test_two_engines_contention(lock_path):
 # ── Test 3: process death releases lock ──────────────────────────────
 
 
-def _child_acquire_and_hang(lock_path: str, ready_fd: int):
+def _child_acquire_and_hang(lock_path: str, ready_conn: Connection):
     """Child process: acquire flock, signal parent, then block forever."""
     import fcntl
 
@@ -109,44 +110,55 @@ def _child_acquire_and_hang(lock_path: str, ready_fd: int):
     os.write(fd, b"child")
 
     # Signal parent that we hold the lock
-    os.write(ready_fd, b"1")
-    os.close(ready_fd)
+    with ready_conn:
+        ready_conn.send(True)
 
     # Block forever (parent will SIGKILL us)
     time.sleep(3600)
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
 async def test_process_death_releases(lock_path):
     """SIGKILL a child holding the lock. Parent should acquire."""
-    read_fd, write_fd = os.pipe()
+    read_conn, write_conn = multiprocessing.Pipe(duplex=False)
 
     child = multiprocessing.Process(
-        target=_child_acquire_and_hang, args=(lock_path, write_fd)
+        target=_child_acquire_and_hang, args=(lock_path, write_conn)
     )
-    child.start()
-    os.close(write_fd)
+    with read_conn:
+        try:
+            with write_conn:
+                child.start()
 
-    # Wait for child to signal it holds the lock
-    os.read(read_fd, 1)
-    os.close(read_fd)
+            # Wait for child to signal it holds the lock
+            assert read_conn.poll(
+                timeout=10
+            ), "Timed out waiting for child to acquire lock"
+            assert read_conn.recv() is True
 
-    # Child holds the lock — verify we can't acquire immediately
-    lock = FlockFailoverLock(lock_path)
-    fd_check = os.open(lock_path, os.O_RDWR)
-    try:
-        import fcntl
+            # Child holds the lock — verify we can't acquire immediately
+            lock = FlockFailoverLock(lock_path)
+            fd_check = os.open(lock_path, os.O_RDWR)
+            try:
+                import fcntl
 
-        fcntl.flock(fd_check, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        pytest.fail("Should not have acquired — child holds the lock")
-    except BlockingIOError:
-        pass  # expected
-    finally:
-        os.close(fd_check)
+                fcntl.flock(fd_check, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                pytest.fail("Should not have acquired — child holds the lock")
+            except BlockingIOError:
+                pass  # expected
+            finally:
+                os.close(fd_check)
 
-    # Destroy the child process — kernel releases the flock
-    os.kill(child.pid, signal.SIGKILL)
-    child.join(timeout=5)
+            # Destroy the child process — kernel releases the flock
+            os.kill(child.pid, signal.SIGKILL)
+            child.join(timeout=5)
+            assert not child.is_alive()
+        finally:
+            if child.is_alive():
+                child.kill()
+            if child.pid is not None:
+                child.join(timeout=5)
 
     # Now parent should acquire
     await lock.acquire("parent", poll_interval=0.01)

@@ -147,7 +147,7 @@ func ResolvePodSnapshotForService(
 	version := annotations[consts.SnapshotCompatibilityVersionAnnotation]
 	if version != consts.SnapshotCompatibilityVersion {
 		return nil, fmt.Errorf(
-			"referenced PodSnapshot %s/%s has unsupported Dynamo compatibility version %q",
+			"referenced PodSnapshot %s/%s has unsupported Dynamo compatibility version %q; take the snapshot again with this operator",
 			namespace,
 			snapshotName,
 			version,

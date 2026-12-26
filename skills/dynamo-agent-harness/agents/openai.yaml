@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+interface:
+  display_name: "Dynamo Agent Harness"
+  short_description: "Drive coding agents through Dynamo over ACP"
+  default_prompt: "Use $dynamo-agent-harness to run a bounded coding-agent task against a configured Dynamo endpoint in read-only verify mode by default; keep secrets and unrelated host paths out of prompts and require explicit user confirmation before act mode or --auto-approve."

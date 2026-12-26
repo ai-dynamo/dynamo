@@ -17,7 +17,7 @@ metadata:
   name: green
   namespace: inference
 spec:
-  # Keep this logical cluster ID stable across Relay restarts.
+  # Keep this logical cluster ID, a DNS-1123 subdomain, stable across Relay restarts.
   clusterId: example-cluster
   replicas: 2
   podTemplate:

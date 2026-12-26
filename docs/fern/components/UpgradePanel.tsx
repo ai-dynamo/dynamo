@@ -27,6 +27,7 @@
  */
 
 import { RELEASES, CUDA_HISTORY, RELEASE_STATS, type BackendPins } from "./releases.data";
+import { VersionedLink } from "./VersionedLink";
 
 const UP_CSS = `
 .dynref-up-from {
@@ -245,7 +246,7 @@ export function UpgradePolicyNotice() {
       Supported upgrade path: within a minor release or to an adjacent minor. Upgrade from{" "}
       <span className="dynref-mono">N.M</span> to <span className="dynref-mono">N.(M+1)</span> and
       downgrade in the reverse direction. Apply every intermediate minor release in order. See{" "}
-      <a href="/dynamo/dev/kubernetes/installation/install-dynamo#upgrade-dynamo">Upgrade Dynamo</a>{" "}
+      <VersionedLink href="/dynamo/kubernetes/installation/install-dynamo#upgrade-dynamo">Upgrade Dynamo</VersionedLink>{" "}
       for commands, overrides, and enforcement limits.
     </p>
   );
@@ -275,13 +276,13 @@ function buildReadingChips(readingList: ReadingItem[]): { label: string; href: s
       ? [
           {
             label: `${item.version} breaking changes (${stats.breaking})`,
-            href: `/dynamo/dev/reference/releases/deprecations#${anchor}`,
+            href: `/dynamo/reference/releases/deprecations#${anchor}`,
           },
         ]
       : [
           {
             label: `${item.version} known issues (${stats.knownIssues})`,
-            href: `/dynamo/dev/reference/releases/known-issues#${anchor}`,
+            href: `/dynamo/reference/releases/known-issues#${anchor}`,
           },
         ];
   });
@@ -331,9 +332,9 @@ export function ReadingListFooter({ items }: { items: ReadingItem[] }) {
     <div className="dynref-up-footer">
       <span className="dynref-up-footerlabel">Read before upgrading</span>
       {readingChips.map((item) => (
-        <a className="dynref-up-read" href={item.href} key={item.href}>
+        <VersionedLink className="dynref-up-read" href={item.href} key={item.href}>
           {item.label}
-        </a>
+        </VersionedLink>
       ))}
     </div>
   );

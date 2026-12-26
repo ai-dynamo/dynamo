@@ -3,8 +3,10 @@
 
 use std::collections::BTreeSet;
 
-use dynamo_backend_common::RuntimeConfig;
-use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportArgs, HttpEndpoint};
+use dynamo_backend_common::transport::{GrpcEndpoint, HttpEndpoint};
+use dynamo_backend_common::{RuntimeConfig, WorkerConfig};
+use dynamo_sidecar_common::GrpcTransportArgs;
+use dynamo_triton::TritonEngineOptions;
 
 const GRPC_ENDPOINT_ENV: &str = "DYN_SIDECAR_GRPC_ENDPOINT";
 const HTTP_ENDPOINT_ENV: &str = "DYN_SIDECAR_HTTP_ENDPOINT";
@@ -207,26 +209,10 @@ pub(crate) struct Args {
     http_endpoint_source: Option<&'static str>,
 }
 
-/// Endpoint the sidecar registers for a Triton model.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Task {
-    Tensor,
-    Classify,
-    Embeddings,
-}
-
-impl Task {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Task::Tensor => "tensor",
-            Task::Classify => "classify",
-            Task::Embeddings => "embeddings",
-        }
-    }
-}
-
 impl Args {
-    /// Fold `--grpc-endpoint` and `--http-endpoint` into `--grpc` and `--http`, trim model names, and reject a model passed to both `--classify` and `--embeddings`.
+    /// Fold `--grpc-endpoint` and `--http-endpoint` into `--grpc` and `--http`, and trim model names.
+    ///
+    /// The engine options' `validate()` rejects a model passed to both `--classify` and `--embeddings`.
     pub(crate) fn validate(&mut self) -> Result<(), String> {
         self.validate_with_env(|name| std::env::var(name).ok())
     }
@@ -291,15 +277,6 @@ impl Args {
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
-        }
-        if let Some(model) = self
-            .classify_models
-            .iter()
-            .find(|model| self.embeddings_models.contains(model))
-        {
-            return Err(format!(
-                "Triton model '{model}' is passed to both --classify and --embeddings; serve it through one"
-            ));
         }
         Ok(())
     }
@@ -368,20 +345,22 @@ impl Args {
         endpoints.chain(models).collect()
     }
 
-    /// Endpoint `model` is served through.
-    pub(crate) fn task(&self, model: &str) -> Task {
-        if self.classify_models.iter().any(|name| name == model) {
-            Task::Classify
-        } else if self.embeddings_models.iter().any(|name| name == model) {
-            Task::Embeddings
-        } else {
-            Task::Tensor
+    /// The engine options these arguments describe; call this after [`Args::validate`], which resolves the endpoints and trims the model names.
+    pub(crate) fn engine_options(&self) -> TritonEngineOptions {
+        TritonEngineOptions {
+            grpc_endpoint: self.grpc_endpoint.clone(),
+            http_endpoint: self.http_endpoint.clone(),
+            transport: self.grpc.config(),
+            model_names: self.model_names.clone(),
+            classify_models: self.classify_models.clone(),
+            embeddings_models: self.embeddings_models.clone(),
+            worker: WorkerConfig {
+                namespace: self.namespace.clone(),
+                component: self.component.clone(),
+                runtime: self.runtime.clone(),
+                ..WorkerConfig::default()
+            },
         }
-    }
-
-    /// Models passed to `--classify` or `--embeddings`.
-    pub(crate) fn text_models(&self) -> impl Iterator<Item = &String> {
-        self.classify_models.iter().chain(&self.embeddings_models)
     }
 }
 
@@ -389,7 +368,7 @@ impl Args {
 mod tests {
     use clap::Parser;
 
-    use super::{Args, Task};
+    use super::Args;
 
     fn no_env(_: &str) -> Option<String> {
         None
@@ -774,11 +753,23 @@ mod tests {
     }
 
     #[test]
-    fn assigns_tasks_per_model() {
+    fn engine_options_carry_every_argument() {
         let mut args = Args::try_parse_from([
             "dynamo-triton-sidecar",
+            "--request-plane",
+            "tcp",
+            "--namespace",
+            "ns",
+            "--component",
+            "models",
             "--grpc",
             "localhost:8001",
+            "--http",
+            "triton:8000",
+            "--grpc-connections",
+            "3",
+            "--export",
+            "tensor_model",
             "--classify",
             "classifier",
             "--embeddings",
@@ -788,15 +779,23 @@ mod tests {
         ])
         .unwrap();
         args.validate_with_env(no_env).unwrap();
-        assert_eq!(args.classify_models, ["classifier"]);
-        assert_eq!(args.embeddings_models, ["embedder", "other_embedder"]);
-        assert_eq!(args.task("classifier"), Task::Classify);
-        assert_eq!(args.task("other_embedder"), Task::Embeddings);
-        assert_eq!(args.task("tensor_model"), Task::Tensor);
+        let options = args.engine_options();
+        options.validate().unwrap();
         assert_eq!(
-            args.text_models().collect::<Vec<_>>(),
-            ["classifier", "embedder", "other_embedder"]
+            options.grpc_endpoint.as_ref().unwrap().as_str(),
+            "http://localhost:8001"
         );
+        assert_eq!(
+            options.http_endpoint.as_ref().unwrap().as_str(),
+            "http://triton:8000/"
+        );
+        assert_eq!(options.transport.connections.get(), 3);
+        assert_eq!(options.model_names, ["tensor_model"]);
+        assert_eq!(options.classify_models, ["classifier"]);
+        assert_eq!(options.embeddings_models, ["embedder", "other_embedder"]);
+        assert_eq!(options.worker.namespace, "ns");
+        assert_eq!(options.worker.component, "models");
+        assert_eq!(options.worker.runtime.request_plane.as_deref(), Some("tcp"));
     }
 
     #[test]
@@ -811,7 +810,8 @@ mod tests {
             "b",
         ])
         .unwrap();
-        let error = args.validate_with_env(no_env).unwrap_err();
+        args.validate_with_env(no_env).unwrap();
+        let error = args.engine_options().validate().unwrap_err().to_string();
         assert!(error.contains("'b'"), "{error}");
         for removed in ["--task", "--classify-input-name"] {
             assert!(

@@ -255,6 +255,13 @@ class TestContextKeys:
 
         assert gen.backend_version(doc, framework("trtllm")) == "1.4.0rc3"
 
+    def test_reads_vllm_nightlies_from_before_the_cuda_13_2_move(self):
+        # Nightlies built before the move carry the cuda13.0 key. Without it the
+        # older vLLM rows drop out.
+        doc = {"vllm": {"cuda13.0": {"runtime_image_tag": "v0.34.0"}}}
+
+        assert gen.backend_version(doc, framework("vllm")) == "0.34.0"
+
 
 class TestMain:
     """The publish-time entry point, with both indexes faked."""

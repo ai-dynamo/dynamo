@@ -15,14 +15,13 @@ KUBERNETES_REQUIRED_ENV_NAMES = {
 KUBERNETES_OPTIONAL_ENV_NAMES = {"DYN_NAMESPACE_WORKER_SUFFIX"}
 SNAPSHOT_CONTROL_DIR_ENV = "DYN_SNAPSHOT_CONTROL_DIR"
 SNAPSHOT_CONTROL_DIR = "/snapshot-control"
-SNAPSHOT_RESTORE_CONTEXT_FILE = "restore-context.json"
 SNAPSHOT_RESTORE_STANDBY_ENV = "SNAPSHOT_RESTORE_STANDBY"
-SNAPSHOT_RESTORE_PROXY_BINARY = "snapshot-restore-proxy"
 
 # Must match the public file-name constants in
 # github.com/ai-dynamo/snapshot/api/podcontract.
 SNAPSHOT_COMPLETE_FILE = "snapshot-complete"
 RESTORE_COMPLETE_FILE = "restore-complete"
+SNAPSHOT_REFRESH_ENVIRONMENT_FILE = "refresh-environment"
 READY_FOR_SNAPSHOT_FILE = "ready-for-snapshot"
 
 RESTORE_RUNTIME_ENV_NAMES = {

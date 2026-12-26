@@ -37,6 +37,7 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/checkpoint"
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/components/planner"
 	grove "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/grove"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/discovery"
@@ -487,7 +488,28 @@ func normalizeDGDComponent(
 		}
 	}
 
+	// The lowering creates a global template only when no authored source exists.
+	if len(ComponentPodTemplates(normalized)) == 0 {
+		normalized.PodTemplate = &corev1.PodTemplateSpec{}
+	}
 	applyDGDTemplateDefaults(normalized, parentDGD, nil, GetComponentDynamoSidecar(normalized) != nil)
+	plannerName, retune, err := planner.ResolveRetuneConfiguration(parentDGD)
+	if err != nil {
+		return nil, err
+	}
+	if retune != nil && (normalized.ComponentName == plannerName || normalized.ComponentName == retune.FrontendComponentName) {
+		// Retune applies only after this lowering has selected and prepared its targets.
+		for _, template := range ComponentPodTemplates(normalized) {
+			main := GetMainContainerFromPodSpec(&template.Spec)
+			if main == nil {
+				template.Spec.Containers = append([]corev1.Container{{Name: commonconsts.MainContainerName}}, template.Spec.Containers...)
+				main = &template.Spec.Containers[0]
+			}
+			if err := retune.Apply(normalized, parentDGD.Name, &template.Spec, main); err != nil {
+				return nil, err
+			}
+		}
+	}
 
 	for _, podTemplate := range EnsureComponentPodTemplates(normalized) {
 		if IsWorkerComponent(string(normalized.ComponentType)) {
@@ -545,6 +567,14 @@ func generateSingleDCDFromNormalized(
 	}
 	deployment.Namespace = parentDGD.Namespace
 	component = &deployment.Spec.DynamoComponentDeploymentSharedSpec
+
+	// Keep graph-level power intent out of the child spec and worker identity.
+	if component.Experimental != nil {
+		component.Experimental.Power = nil
+		if *component.Experimental == (v1beta1.ExperimentalSpec{}) {
+			component.Experimental = nil
+		}
+	}
 
 	// Persist the policy snapshot only at the child API boundary; in-memory
 	// normalized components retain authored environment provenance.
@@ -1487,6 +1517,7 @@ func BackendFactory(
 	parentGraphDeploymentName string,
 	roleLaunchOwnership roleLaunchOwnership,
 	environment *podEnvironment,
+	mpiSSHSecretName string,
 ) Backend {
 	switch backendFramework {
 	case BackendFrameworkSGLang:
@@ -1500,6 +1531,7 @@ func BackendFactory(
 	case BackendFrameworkTRTLLM:
 		return &TRTLLMBackend{
 			MpiRunSecretName:    operatorConfig.MPI.SSHSecretName,
+			MPISSHSecretName:    mpiSSHSecretName,
 			roleLaunchOwnership: roleLaunchOwnership,
 			environment:         environment,
 		}
@@ -1586,6 +1618,10 @@ func applyDefaultSecurityContext(podSpec *corev1.PodSpec) {
 type GenerateBasePodSpecOptions struct {
 	GeneralEnvironment []corev1.EnvVar
 
+	// MPISSHSecretName selects the key for an operator-generated TRT-LLM volume.
+	// An empty name preserves the configured shared key.
+	MPISSHSecretName string
+
 	// KVTransferPolicy contains the compiled runtime bindings, if a graph policy
 	// owns them. The renderer removes authored policy inputs before registering
 	// this source; nil leaves standalone topology configuration user-owned.
@@ -1648,11 +1684,12 @@ func GenerateBasePodSpec(
 		nativeSidecar,
 		containerGPUs,
 		environment,
+		opts.MPISSHSecretName,
 	)
 	if err != nil {
 		return nil, err
 	}
-	if err := FinalizePodEnvironment(pod, environment.capture(pod), backendFramework, combinedRuntimeEngineContainerNames(component, nativeSidecar), containerGPUs); err != nil {
+	if err := FinalizePodEnvironment(pod, environment.capture(pod), backendFramework, GetPodTemplateAnnotations(component), combinedRuntimeEngineContainerNames(component, nativeSidecar), containerGPUs); err != nil {
 		return nil, err
 	}
 	return pod, nil
@@ -1701,6 +1738,7 @@ func generateBasePodSpecWithDefaults(
 		nativeSidecar,
 		containerGPUs,
 		environment,
+		options.MPISSHSecretName,
 	)
 	if err != nil {
 		return nil, nil, err
@@ -1724,6 +1762,7 @@ func generateBasePodSpec(
 	nativeSidecar bool,
 	containerGPUs ContainerGPUCount,
 	environment *podEnvironment,
+	mpiSSHSecretName string,
 ) (*corev1.PodSpec, error) {
 	return generateBasePodSpecWithDefaultsAndOwnership(
 		component,
@@ -1742,6 +1781,7 @@ func generateBasePodSpec(
 		nativeSidecar,
 		containerGPUs,
 		environment,
+		mpiSSHSecretName,
 	)
 }
 
@@ -1765,6 +1805,7 @@ func generateBasePodSpecWithDefaultsAndOwnership(
 	nativeSidecar bool,
 	containerGPUs ContainerGPUCount,
 	environment *podEnvironment,
+	mpiSSHSecretName string,
 ) (*corev1.PodSpec, error) {
 	// Use the selected runtime sidecar's image, or main in combined-runtime mode.
 	// A compute-only role's engine image does not describe a Dynamo version.
@@ -1870,7 +1911,7 @@ func generateBasePodSpecWithDefaultsAndOwnership(
 		environment.bind(&container, "operator.multinode", bindings)
 	}
 
-	backend := BackendFactory(backendFramework, operatorConfig, parentGraphDeploymentName, roleLaunchOwnership, environment)
+	backend := BackendFactory(backendFramework, operatorConfig, parentGraphDeploymentName, roleLaunchOwnership, environment, mpiSSHSecretName)
 	if backend == nil {
 		return nil, fmt.Errorf("unsupported backend framework: %s", backendFramework)
 	}
@@ -2404,12 +2445,39 @@ func generatePodSpecForComponent(
 	if shouldApplyKvTransferPolicyToWorkerComponent(component, dynamoDeployment) {
 		environment.ownKVTransferPolicy(component, nativeSidecar, KVTransferPolicyEnvironment(dynamoDeployment.Spec.Experimental.KvTransferPolicy))
 	}
+
+	// Direct rendering prepares its template before applying graph defaults or features.
+	if len(ComponentPodTemplates(component)) == 0 {
+		component.PodTemplate = &corev1.PodTemplateSpec{}
+	}
 	applyDGDTemplateDefaults(component, dynamoDeployment, groveClusterTopologyDomains, nativeSidecar)
+	plannerName, retune, err := planner.ResolveRetuneConfiguration(dynamoDeployment)
+	if err != nil {
+		return nil, err
+	}
+	if retune != nil && (component.ComponentName == plannerName || component.ComponentName == retune.FrontendComponentName) {
+		// Direct rendering owns the same explicit preparation as the child-DCD path.
+		for _, template := range ComponentPodTemplates(component) {
+			main := GetMainContainerFromPodSpec(&template.Spec)
+			if main == nil {
+				template.Spec.Containers = append([]corev1.Container{{Name: commonconsts.MainContainerName}}, template.Spec.Containers...)
+				main = &template.Spec.Containers[0]
+			}
+			if err := retune.Apply(component, dynamoDeployment.Name, &template.Spec, main); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if operatorConfig == nil {
 		operatorConfig = &configv1alpha1.OperatorConfiguration{}
 	}
 
-	podSpec, err := generateBasePodSpec(component, backendFramework, secretsRetriever, dynamoDeployment.Name, dynamoDeployment.Namespace, role, numberOfNodes, operatorConfig, multinodeDeploymentType, serviceName, deployerOverride, roleLaunchOwnership, nativeSidecar, containerGPUs, environment)
+	// Only generated TRT-LLM MPI volumes select the graph's owned key.
+	mpiSSHSecretName := ""
+	if backendFramework == BackendFrameworkTRTLLM && numberOfNodes > 1 && !nativeSidecar && dynamoDeployment.UID != "" && compatibility.TRTLLMPerDGDMPISSHKey.Enabled(dynamoDeployment.Annotations) {
+		mpiSSHSecretName = MPISSHSecretName(dynamoDeployment.UID)
+	}
+	podSpec, err := generateBasePodSpec(component, backendFramework, secretsRetriever, dynamoDeployment.Name, dynamoDeployment.Namespace, role, numberOfNodes, operatorConfig, multinodeDeploymentType, serviceName, deployerOverride, roleLaunchOwnership, nativeSidecar, containerGPUs, environment, mpiSSHSecretName)
 	if err != nil {
 		return nil, err
 	}
@@ -3295,7 +3363,7 @@ func generatePodSpecForRole(
 			return nil, fmt.Errorf("failed to get GPU count for GMS weight server: %w", err)
 		}
 		gmsPodSpec := gmsWeightServerPodSpec(basePodSpec, r.Rank, int(gpuCount), environment)
-		if err := FinalizePodEnvironment(gmsPodSpec, environment.capture(gmsPodSpec), backendFramework, nil, containerGPUs); err != nil {
+		if err := FinalizePodEnvironment(gmsPodSpec, environment.capture(gmsPodSpec), backendFramework, dynamoDeployment.Annotations, nil, containerGPUs); err != nil {
 			return nil, err
 		}
 		return gmsPodSpec, nil
@@ -3320,7 +3388,7 @@ func generatePodSpecForRole(
 	if isInterPodGMS {
 		augmentEngineForGMS(podSpec, r.Rank, component.IsInterPodFailoverEnabled(), environment)
 	}
-	if err := FinalizePodEnvironment(podSpec, environment.capture(podSpec), backendFramework, combinedRuntimeEngineContainerNames(component, nativeSidecar), containerGPUs); err != nil {
+	if err := FinalizePodEnvironment(podSpec, environment.capture(podSpec), backendFramework, dynamoDeployment.Annotations, combinedRuntimeEngineContainerNames(component, nativeSidecar), containerGPUs); err != nil {
 		return nil, err
 	}
 
@@ -3454,8 +3522,10 @@ func DetectBackendFrameworkFromArgs(command []string, args []string) (BackendFra
 		return BackendFrameworkNoop, nil
 	}
 
+	// Admission returns this error: keep the order stable and never echo the container command.
 	if len(detected) > 1 {
-		return "", fmt.Errorf("multiple backend frameworks detected from command: %v in %q", detected, fullCommand)
+		slices.Sort(detected)
+		return "", fmt.Errorf("multiple backend frameworks detected from command: %v", detected)
 	}
 
 	return detected[0], nil

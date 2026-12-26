@@ -3,7 +3,7 @@
 """Prepare the pinned vLLM recipe's raw schema and explicit SSE adapter.
 
 Run as a standalone script in the wheel environment documented in
-lib/llm/docs/dynamo-vllm-response-assessment.md. Only the standard library is
+lib/frontend/llm/docs/dynamo-vllm-response-assessment.md. Only the standard library is
 needed beyond vLLM's dependencies; no comparator or inference engine is started.
 The reviewed profile owns source identity and SSE semantics, not this helper.
 """

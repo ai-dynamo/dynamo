@@ -61,6 +61,32 @@ pub fn weights_for(
     }
 }
 
+/// The largest of `capacities` when the reported ones differ; `None` when they agree or none is
+/// reported.
+pub fn largest_of_differing(capacities: &[Option<u64>]) -> Option<u64> {
+    let mut reported = capacities.iter().flatten();
+    let first = *reported.next()?;
+    let (min, max) = reported.fold((first, first), |(min, max), &c| (min.min(c), max.max(c)));
+    (min != max).then_some(max)
+}
+
+/// What the spread adds for a worker with fewer sequence slots than the pool's largest worker.
+///
+/// `weights_for` adds `spread_weight = split × spread_active_request_weight` per in-flight request.
+/// That compares request counts, so among workers of different sizes it prefers a full small worker
+/// to a half-empty large one. Counting each request `reference_slots / slots` times compares how
+/// full the workers are instead. Zero for a worker of the reference size or of unknown `slots`.
+pub fn capacity_spread_cost(
+    spread_weight: f64,
+    active_requests: f64,
+    slots: Option<u64>,
+    reference_slots: u64,
+) -> f64 {
+    slots.map_or(0.0, |slots| {
+        spread_weight * active_requests * (reference_slots as f64 / slots as f64 - 1.0)
+    })
+}
+
 /// The default selector's device-cache and load terms, lower is better: prefill work left after
 /// the cache credit, plus memory in use, plus a per-request penalty.
 ///
@@ -129,6 +155,23 @@ mod tests {
         // The same total spread over every worker is not.
         let spread = imbalance(&[20.0, 20.0, 19.0, 19.0, 19.0, 19.0, 19.0, 19.0]);
         assert!(spread < 0.1, "got {spread}");
+    }
+
+    #[test]
+    fn largest_of_differing_needs_two_different_reported_capacities() {
+        assert_eq!(largest_of_differing(&[]), None);
+        assert_eq!(largest_of_differing(&[None, None]), None);
+        assert_eq!(largest_of_differing(&[Some(32), None, Some(32)]), None);
+        assert_eq!(largest_of_differing(&[Some(32), None, Some(64)]), Some(64));
+        assert_eq!(largest_of_differing(&[Some(64), Some(32)]), Some(64));
+    }
+
+    #[test]
+    fn capacity_spread_cost_counts_requests_relative_to_slots() {
+        // 32 requests on a 32-slot worker weigh as 64 do on the 64-slot reference: 32 more.
+        assert_eq!(capacity_spread_cost(10.0, 32.0, Some(32), 64), 320.0);
+        assert_eq!(capacity_spread_cost(10.0, 40.0, Some(64), 64), 0.0);
+        assert_eq!(capacity_spread_cost(10.0, 40.0, None, 64), 0.0);
     }
 
     #[test]

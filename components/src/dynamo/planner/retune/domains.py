@@ -179,6 +179,7 @@ def scaling_point_error(point: Mapping[str, Any], config: PlannerConfig) -> str 
 
     Checks only what ``PlannerConfig`` validation would reject and the point
     can be dropped for without validating a full candidate: both modes off,
+    a mode off under ``throughput_mode: feedforward`` (fixed at startup),
     a load interval not shorter than the throughput interval with both on,
     and an interval that ``scheduling.scale_interval_seconds`` (fixed at
     startup) does not divide. ``None`` when it can run.
@@ -190,6 +191,11 @@ def scaling_point_error(point: Mapping[str, Any], config: PlannerConfig) -> str 
     throughput_interval = _point_value(point, config, THROUGHPUT_INTERVAL)
     if not throughput and not load:
         return "turns both scaling modes off"
+    if config.throughput_mode == "feedforward" and not (throughput and load):
+        return (
+            "turns a scaling mode off, and throughput_mode 'feedforward' "
+            "(fixed at startup) needs both"
+        )
     if throughput and load and load_interval >= throughput_interval:
         return (
             f"has load_adjustment_interval_seconds {load_interval} not shorter "
@@ -324,7 +330,7 @@ def expand_router_domain(
     ``startup_load_model`` and ``zero_startup_credit`` need the startup
     ``KvRouterConfig``, so the retune controller passes them:
     a written ``prefill_load_model.type`` must equal the startup model (the
-    serde form ``"aic"`` reads as ``"ais"``), and a zero startup credit
+    older serde form ``"aic"`` reads as ``"ais"``), and a zero startup credit
     collapses an omitted ``overlap_score_credit`` to ``[0.0]``, since a live
     router rejects a positive credit then. A written positive credit is left
     for the caller to reject per candidate.

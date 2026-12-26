@@ -44,7 +44,11 @@ Internal responsibilities
    regression models. This is a planner-internal regression-fit path,
    distinct from delivering FPM to plugins that request
    ``observations.fpm``.
-4. **PipelineOutcome → PlannerEffects projection**:
+4. **Request flow observation**:
+   Feeds ``TickInput.request_flow`` into the shared scaling state for the
+   load gates. Planner-internal like the FPM regression path: not part of
+   ``ObservationData``, no plugin receives it.
+5. **PipelineOutcome → PlannerEffects projection**:
    Reads the orchestrator's ``final_proposal.targets``, detects "no
    change" against ``worker_counts``, applies final component minimum / GPU
    budget invariants, and projects to
@@ -521,6 +525,12 @@ class OrchestratorEngineAdapter:
     def plugins_bootstrapped(self) -> bool:
         return self._plugins_bootstrapped
 
+    def attach_live_signals(self, signals: Any) -> None:
+        """Hand the scaling state the frontend series the host feeds
+        (``core/live_signals.py``) for the ``burst_scaling`` options; None
+        detaches them."""
+        self._scaling_state.live_signals = signals
+
     def _builtin_registrations(self) -> dict[str, dict[str, Any]]:
         """``register_internal`` arguments (without the instance) of every
         builtin the current scaling policy runs, keyed by builtin name."""
@@ -593,6 +603,7 @@ class OrchestratorEngineAdapter:
         turns off, and when load scaling turns on: the throughput loop sets
         them only while load scaling runs, so a bound left from before load
         scaling went off would floor its first decisions at a stale target.
+        The state of the load gates is dropped when load scaling turns on.
         """
         load_was_running = "load_propose" in self._builtins
         throughput_was_running = "throughput_propose" in self._builtins
@@ -641,6 +652,7 @@ class OrchestratorEngineAdapter:
         # A loop restarts with its newly registered builtins, as at startup;
         # a kept loop keeps the phase its kept builtins fire at.
         if load_started:
+            self._scaling_state.reset_load_gates()
             self._last_load_loop_monotonic = self._last_tick_monotonic
         if self._config.enable_throughput_scaling and not throughput_was_running:
             self._last_throughput_loop_monotonic = self._last_tick_monotonic
@@ -934,6 +946,19 @@ class OrchestratorEngineAdapter:
                 self._clock.advance(delta)
 
         self._scaling_state.begin_tick()
+        self._scaling_state.observe_clock(tick_input.now_s)
+        flow = tick_input.request_flow
+        if flow is not None:
+            self._scaling_state.observe_request_flow(
+                tick_input.now_s if flow.end_s is None else flow.end_s,
+                flow.duration_s,
+                flow.arrivals,
+                flow.completions,
+            )
+            if flow.mean_request_duration_s is not None:
+                self._scaling_state.observe_request_duration(
+                    flow.mean_request_duration_s, flow.completions
+                )
         if tick_input.worker_counts is not None:
             self._scaling_state.observe_worker_counts(tick_input.worker_counts)
 
@@ -1871,6 +1896,21 @@ class OrchestratorEngineAdapter:
         publish_unchanged_demand = (
             self._config.global_planner_managed_allocation and not deployment_scaling
         )
+        # Managed demand treats a RECONCILE SET as explicit even without PROPOSE;
+        # AT_LEAST/AT_MOST only echo the ready-count baseline, so they are not.
+        reconcile_set_components = (
+            frozenset(
+                ComponentKey(sub_component_type=target.sub_component_type)
+                for result in outcome.reconcile_results or []
+                if isinstance(result.result, OverrideResult)
+                for target in result.result.targets
+                if target.type == OverrideType.SET and target.replicas is not None
+            )
+            if publish_unchanged_demand
+            else frozenset()
+        )
+        prefill_explicit = prefill_proposed or prefill_key in reconcile_set_components
+        decode_explicit = decode_proposed or decode_key in reconcile_set_components
         gpu_budget_reconcile = (
             not deployment_scaling and self._gpu_budget_reconcile_needed(worker_counts)
         )
@@ -2001,20 +2041,20 @@ class OrchestratorEngineAdapter:
         )
 
         if self._config.enable_power_awareness or publish_unchanged_demand:
-            # Restore the explicit PROPOSE-stage mask before the final budget
+            # Restore the explicit-target mask before the final budget
             # boundary. Omitted roles are still charged via ``current_*`` inside
             # the clamps, but can never become emitted targets. A disaggregated
             # floor repair temporarily keeps both roles adjustable so the paired
             # GPU/power clamps can first shrink a peer that occupies the budget.
             if (
-                not prefill_proposed
+                not prefill_explicit
                 and not prefill_floor_needed
                 and not floor_reconcile
                 and not gpu_budget_reconcile
             ):
                 num_p = None
             if (
-                not decode_proposed
+                not decode_explicit
                 and not decode_floor_needed
                 and not batch_floor_needed
                 and not batch_idle_target_needed
@@ -2039,14 +2079,14 @@ class OrchestratorEngineAdapter:
             if (
                 num_p is not None
                 and num_p == current_p
-                and not prefill_proposed
+                and not prefill_explicit
                 and not prefill_floor_needed
             ):
                 num_p = None
             if (
                 num_d is not None
                 and num_d == current_d
-                and not decode_proposed
+                and not decode_explicit
                 and not decode_floor_needed
                 and not batch_floor_needed
             ):

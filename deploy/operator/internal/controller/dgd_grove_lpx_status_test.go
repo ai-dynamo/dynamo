@@ -93,3 +93,29 @@ func TestLPXStatusUsesOneCurrentChild(t *testing.T) {
 		})
 	}
 }
+
+func TestLPXStatusKindFollowsWorkloadOwnership(t *testing.T) {
+	t.Log("Author two LPX components with no conductor role and no runtime sidecar")
+	source := newLPXHandoffSource(t, "node-local-v2-lpu-only")
+	first := source.GetComponentByName("lpx")
+	first.Roles = []v1beta1.ComponentRoleSpec{*first.ComponentRole(v1beta1.ComponentRoleLPXAgent)}
+	first.Roles[0].PodTemplate.Spec.InitContainers = nil
+	second := *first.DeepCopy()
+	second.ComponentName = "second"
+	source.Spec.Components = append(source.Spec.Components, second)
+	child := &v1alpha1.LPXGraphDeployment{}
+
+	t.Log("With no serving component, each one owns a scaling group")
+	result := mergeLPXChildStatus(source, child, ReconcileResult{})
+	require.Equal(t, v1beta1.ComponentKindPodCliqueScalingGroup, result.ComponentStatus["lpx"].ComponentKind)
+	require.Equal(t, v1beta1.ComponentKindPodCliqueScalingGroup, result.ComponentStatus["second"].ComponentKind)
+
+	t.Log("With one serving component, the other is one clique in the target's group")
+	target := source.GetComponentByName("second")
+	target.Roles[0].PodTemplate.Spec.InitContainers = []corev1.Container{
+		{Name: consts.RuntimeContainerName, Image: "sidecar", RestartPolicy: new(corev1.ContainerRestartPolicyAlways)},
+	}
+	result = mergeLPXChildStatus(source, child, ReconcileResult{})
+	require.Equal(t, v1beta1.ComponentKindPodClique, result.ComponentStatus["lpx"].ComponentKind)
+	require.Equal(t, v1beta1.ComponentKindPodCliqueScalingGroup, result.ComponentStatus["second"].ComponentKind)
+}

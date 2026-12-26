@@ -1,0 +1,148 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Synthetic Dynamo Debug Bundle Test Fixture (Offline Eval)
+# Bundle schema: scripts/collect_dynamo_debug_bundle.py --namespace dynamo-demo --deployment-name qwen-vllm-disagg
+# Synthetic test data only; not collected from a live cluster.
+
+=== context.txt ===
+$ kubectl config current-context
+
+RETURN_CODE=0
+
+STDOUT
+demo-cluster-synthetic
+
+STDERR
+
+=== namespace.txt ===
+$ kubectl get namespace dynamo-demo -o yaml
+
+RETURN_CODE=0
+
+STDOUT
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: dynamo-demo
+status:
+  phase: Active
+
+STDERR
+
+=== nodes.txt ===
+$ kubectl get nodes -o wide
+
+RETURN_CODE=0
+
+STDOUT
+NAME          STATUS   ROLES    AGE   VERSION   INTERNAL-IP   EXTERNAL-IP   OS-IMAGE             KERNEL-VERSION       CONTAINER-RUNTIME
+gpu-node-01   Ready    worker   42d   v1.31.4   10.0.1.11     <none>        Ubuntu 22.04.5 LTS   5.15.0-119-generic   containerd://1.7.20
+gpu-node-02   Ready    worker   42d   v1.31.4   10.0.1.12     <none>        Ubuntu 22.04.5 LTS   5.15.0-119-generic   containerd://1.7.20
+
+STDERR
+
+=== pvc.txt ===
+$ kubectl get pvc -n dynamo-demo -o wide
+
+RETURN_CODE=0
+
+STDOUT
+NAME          STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS   AGE
+model-cache   Bound    pvc-01a2b3c4-d5e6-7890-abcd-ef1234567890   200Gi      RWO            local-nvme     3h
+
+STDERR
+
+=== dgd.txt ===
+$ kubectl get dynamographdeployment -n dynamo-demo -o wide
+
+RETURN_CODE=0
+
+STDOUT
+NAME               READY   BACKEND   AGE
+qwen-vllm-disagg   False   vllm      9m
+
+STDERR
+
+=== pods.txt ===
+$ kubectl get pods -n dynamo-demo -o wide
+
+RETURN_CODE=0
+
+STDOUT
+NAME                                        READY   STATUS             RESTARTS      AGE   IP            NODE
+qwen-vllm-disagg-frontend-6d9f8c7b4-xk2p9   0/1     CrashLoopBackOff   5 (41s ago)   9m    10.244.1.24   gpu-node-01
+qwen-vllm-disagg-prefill-5c8b7d6f2-m4n8q    1/1     Running            0             9m    10.244.1.25   gpu-node-01
+qwen-vllm-disagg-decode-7f4e9a2c1-r9t3w     1/1     Running            0             9m    10.244.2.18   gpu-node-02
+
+STDERR
+
+=== services.txt ===
+$ kubectl get svc -n dynamo-demo -o wide
+
+RETURN_CODE=0
+
+STDOUT
+NAME                        TYPE        CLUSTER-IP     EXTERNAL-IP   PORT(S)             AGE
+qwen-vllm-disagg-frontend   ClusterIP   10.96.42.10    <none>        8000/TCP            9m
+dynamo-platform-nats        ClusterIP   10.96.18.22    <none>        4222/TCP,8222/TCP   12d
+dynamo-platform-etcd        ClusterIP   10.96.18.31    <none>        2379/TCP            12d
+
+STDERR
+
+=== events.txt ===
+$ kubectl get events -n dynamo-demo --sort-by=.lastTimestamp
+
+RETURN_CODE=0
+
+STDOUT
+LAST SEEN   TYPE      REASON      OBJECT                                          MESSAGE
+9m          Normal    Scheduled   pod/qwen-vllm-disagg-frontend-6d9f8c7b4-xk2p9   Successfully assigned dynamo-demo/qwen-vllm-disagg-frontend-6d9f8c7b4-xk2p9 to gpu-node-01
+9m          Normal    Pulled      pod/qwen-vllm-disagg-frontend-6d9f8c7b4-xk2p9   Container image "nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.0.0" already present on machine
+3m          Normal    Started     pod/qwen-vllm-disagg-frontend-6d9f8c7b4-xk2p9   Started container frontend
+41s         Warning   BackOff     pod/qwen-vllm-disagg-frontend-6d9f8c7b4-xk2p9   Back-off restarting failed container frontend in pod qwen-vllm-disagg-frontend-6d9f8c7b4-xk2p9
+
+STDERR
+
+=== describe_pod_qwen-vllm-disagg-frontend-6d9f8c7b4-xk2p9.txt ===
+$ kubectl describe pod qwen-vllm-disagg-frontend-6d9f8c7b4-xk2p9 -n dynamo-demo
+
+RETURN_CODE=0
+
+STDOUT
+Name:             qwen-vllm-disagg-frontend-6d9f8c7b4-xk2p9
+Namespace:        dynamo-demo
+Node:             gpu-node-01
+Status:           Running
+Containers:
+  frontend:
+    Image:        nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.0.0
+    Port:         8000/TCP
+    State:        Waiting
+      Reason:     CrashLoopBackOff
+    Last State:   Terminated
+      Reason:     Error
+      Exit Code:  1
+    Ready:        False
+    Restart Count: 5
+    Environment:
+      DYN_ROUTER_MODE:  kv
+      NATS_SERVER:      nats://dynamo-nats:4222
+      ETCD_ENDPOINTS:   http://dynamo-platform-etcd:2379
+
+STDERR
+
+=== logs_previous_container_qwen-vllm-disagg-frontend-6d9f8c7b4-xk2p9_frontend.txt ===
+$ kubectl logs qwen-vllm-disagg-frontend-6d9f8c7b4-xk2p9 -c frontend -n dynamo-demo --previous --tail=200
+
+RETURN_CODE=0
+
+STDOUT
+2026-12-04T06:51:10Z INFO dynamo_frontend: starting HTTP server on 0.0.0.0:8000 (router_mode=kv)
+2026-12-04T06:51:10Z INFO dynamo_runtime::transports::nats: connecting to nats://dynamo-nats:4222
+2026-12-04T06:51:15Z ERROR dynamo_runtime::transports::nats: failed to connect to nats://dynamo-nats:4222 (attempt 1/3): failed to lookup address information: Name or service not known
+2026-12-04T06:51:20Z ERROR dynamo_runtime::transports::nats: failed to connect to nats://dynamo-nats:4222 (attempt 2/3): failed to lookup address information: Name or service not known
+2026-12-04T06:51:25Z ERROR dynamo_runtime::transports::nats: failed to connect to nats://dynamo-nats:4222 (attempt 3/3): failed to lookup address information: Name or service not known
+2026-12-04T06:51:25Z ERROR dynamo_frontend: fatal startup error: NATS connection failed for nats://dynamo-nats:4222 (DNS lookup failed: Name or service not known); exiting with code 1
+
+STDERR
