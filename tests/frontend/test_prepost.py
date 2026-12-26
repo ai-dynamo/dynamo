@@ -7,6 +7,7 @@
 # mypy: ignore-errors
 
 import json
+from collections.abc import Sequence
 
 import pytest
 
@@ -14,7 +15,7 @@ from .common import check_module_available
 
 HAS_VLLM = check_module_available("vllm.entrypoints.openai.chat_completion.protocol")
 if HAS_VLLM:
-    from vllm.entrypoints.generate.base.protocol import FunctionDefinition
+    from vllm.entrypoints.generate.base.protocol import DeltaMessage, FunctionDefinition
     from vllm.entrypoints.openai.chat_completion.protocol import (
         ChatCompletionRequest,
         ChatCompletionToolsParam,
@@ -24,6 +25,7 @@ if HAS_VLLM:
     from vllm.tool_parsers.hermes_tool_parser import Hermes2ProToolParser
 
     from dynamo.frontend.prepost import StreamingPostProcessor, _prepare_request
+    from dynamo.frontend.token_id_prefix import TokenIdPrefix
 else:
     # Fake some types so that `pre-commit` passes
     class CompletionOutput:
@@ -1655,7 +1657,7 @@ def test_qwen3_streaming_buffers_function_marker_after_reasoning_end(
                 "NYC\n"
                 "</parameter>\n"
             ),
-            token_ids=[151667, 151668],
+            token_ids=[151667, 151668, 1001],
             cumulative_logprob=None,
             logprobs=None,
         ),
@@ -1682,7 +1684,11 @@ def test_qwen3_streaming_buffers_function_marker_after_reasoning_end(
         stream_response=True,
     )
 
-    results = _collect_results(proc, outputs)
+    first = proc.process_output(outputs[0])
+    assert proc.previous_token_ids._tokens == []
+    results = ([first] if first is not None else []) + _collect_results(
+        proc, outputs[1:]
+    )
     assert _collect_reasoning(results) == "Need the weather."
     all_content = "".join(r.get("delta", {}).get("content", "") for r in results)
     assert "<function=get_weather>" not in all_content
@@ -2295,3 +2301,478 @@ class TestReasoningParserAdjustRequest:
 
         req, _, _, _, _ = _prep(tokenizer, reasoning_parser_class=_PassThrough)
         assert req.skip_special_tokens is True
+
+
+class TestStreamingTokenIdPrefix:
+    """Verify StreamingPostProcessor shares an append-only token-id prefix."""
+
+    def test_streaming_reasoning_prefix_membership_and_reset(
+        self, tokenizer, sampling_params
+    ):
+        think_start = 151667
+        think_end = 151668
+        seen_calls: list[tuple[TokenIdPrefix, TokenIdPrefix, list[int]]] = []
+
+        class _TrackingReasoningParser:
+            engine_based_streaming = False
+
+            def __init__(self, tok, **kwargs):
+                self.tokenizer = tok
+
+            def is_reasoning_end(self, input_ids):
+                return False
+
+            def adjust_initial_state_from_prompt(self, prompt_token_ids):
+                pass
+
+            def extract_reasoning_streaming(
+                self,
+                previous_text,
+                current_text,
+                delta_text,
+                previous_token_ids,
+                current_token_ids,
+                delta_token_ids,
+            ):
+                assert isinstance(previous_token_ids, TokenIdPrefix)
+                assert isinstance(current_token_ids, TokenIdPrefix)
+                seen_calls.append(
+                    (previous_token_ids, current_token_ids, list(delta_token_ids))
+                )
+                if think_end in delta_token_ids:
+                    return DeltaMessage(content="after")
+                if think_start in previous_token_ids:
+                    return DeltaMessage(reasoning=delta_text)
+                return DeltaMessage(reasoning=delta_text)
+
+            def is_reasoning_end_streaming(self, current_token_ids, delta_token_ids):
+                return think_end in delta_token_ids
+
+            def extract_content_ids(self, delta_token_ids):
+                return [tid for tid in delta_token_ids if tid != think_end]
+
+            def count_reasoning_tokens(self, token_ids):
+                return len(token_ids)
+
+        request = ChatCompletionRequest.model_construct(
+            messages=[{"role": "user", "content": "hi"}],
+            model="test",
+            tools=None,
+            tool_choice=None,
+            chat_template=None,
+            chat_template_kwargs=None,
+            add_generation_prompt=True,
+            continue_final_message=False,
+            documents=None,
+            reasoning_effort=None,
+            skip_special_tokens=False,
+            include_reasoning=True,
+        )
+        post = StreamingPostProcessor(
+            tokenizer=tokenizer,
+            request_id="req-prefix",
+            request_for_sampling=request,
+            sampling_params=sampling_params,
+            prompt_token_ids=PROMPT_TOKEN_IDS,
+            tool_parser=None,
+            reasoning_parser_class=_TrackingReasoningParser,
+            chat_template_kwargs={"reasoning_effort": None},
+        )
+
+        chunks = [
+            CompletionOutput(
+                index=0,
+                text="<think>",
+                token_ids=[think_start],
+                cumulative_logprob=None,
+                logprobs=None,
+            ),
+            CompletionOutput(
+                index=0,
+                text="step1",
+                token_ids=[42],
+                cumulative_logprob=None,
+                logprobs=None,
+            ),
+            CompletionOutput(
+                index=0,
+                text="</think>after",
+                token_ids=[think_end, 99],
+                cumulative_logprob=None,
+                logprobs=None,
+            ),
+            CompletionOutput(
+                index=0,
+                text=" more",
+                token_ids=[100, 101],
+                cumulative_logprob=None,
+                logprobs=None,
+            ),
+            CompletionOutput(
+                index=0,
+                text="!",
+                token_ids=[102],
+                cumulative_logprob=None,
+                logprobs=None,
+                finish_reason="stop",
+            ),
+        ]
+        for chunk in chunks[:3]:
+            post.process_output(chunk)
+        empty_prefix = post.previous_token_ids
+        assert empty_prefix._tokens == []
+        assert empty_prefix._first_index == {}
+        assert empty_prefix._counts == {}
+        for chunk in chunks[3:]:
+            post.process_output(chunk)
+            assert post.previous_token_ids is empty_prefix
+
+        assert len(seen_calls) == 3
+        prev0, curr0, _ = seen_calls[0]
+        prev1, curr1, _ = seen_calls[1]
+        prev2, curr2, _ = seen_calls[2]
+
+        # All pre-reset snapshots share the same backing buffer without mutating
+        # earlier views or leaking post-reset state.
+        assert (
+            prev0._tokens
+            is curr0._tokens
+            is prev1._tokens
+            is curr1._tokens
+            is prev2._tokens
+            is curr2._tokens
+        )
+        assert list(prev0) == []
+        assert think_start not in prev0
+        assert think_start in curr0
+        assert list(prev1) == [think_start]
+        assert 42 not in prev1
+        assert 42 in curr1
+        assert list(prev2) == [think_start, 42]
+        assert think_end not in prev2
+        assert list(curr2) == [think_start, 42, think_end, 99]
+
+        assert isinstance(post.previous_token_ids, TokenIdPrefix)
+        assert post.previous_token_ids == []
+
+        post.previous_token_ids = [7, 8]
+        assert isinstance(post.previous_token_ids, TokenIdPrefix)
+        assert list(post.previous_token_ids) == [7, 8]
+
+    def test_token_id_prefix_skipped_without_streaming_consumer_and_released_on_finish(
+        self, tokenizer, qwen3_coder_request_for_sampling, sampling_params
+    ):
+        """Token-ID indexes advance only while a streaming parser needs them."""
+        # 1. Non-streaming tool request with reasoning disabled never indexes token IDs.
+        non_streaming = StreamingPostProcessor(
+            tokenizer=tokenizer,
+            request_id="req-non-streaming-no-reasoning",
+            request_for_sampling=qwen3_coder_request_for_sampling,
+            sampling_params=sampling_params,
+            prompt_token_ids=PROMPT_TOKEN_IDS,
+            tool_parser=_make_qwen3_tool_parser(
+                tokenizer, qwen3_coder_request_for_sampling.tools
+            ),
+            reasoning_parser_class=None,
+            chat_template_kwargs={"reasoning_effort": None},
+            stream_response=False,
+        )
+        non_streaming_chunks = [
+            CompletionOutput(
+                index=0,
+                text="<function=get_weather>\n<parameter=location>\nNYC\n</parameter>\n",
+                token_ids=[1001, 1002],
+                cumulative_logprob=None,
+                logprobs=None,
+            ),
+            CompletionOutput(
+                index=0,
+                text="</function>",
+                token_ids=[1003],
+                cumulative_logprob=None,
+                logprobs=None,
+                finish_reason="stop",
+            ),
+        ]
+        results = []
+        for chunk in non_streaming_chunks:
+            res = non_streaming.process_output(chunk)
+            assert non_streaming.previous_token_ids == []
+            assert non_streaming.previous_token_ids._tokens == []
+            assert non_streaming.previous_token_ids._first_index == {}
+            assert non_streaming.previous_token_ids._counts == {}
+            if res is not None:
+                results.append(res)
+        tool_calls = _collect_tool_calls(results)
+        assert len(tool_calls) == 1
+        assert tool_calls[0]["function"]["name"] == "get_weather"
+
+        # 2. Non-streaming tool request with reasoning indexes during reasoning,
+        # releases on reasoning end, and skips post-reasoning chunks.
+        think_end = 9001
+
+        class _SimpleReasoningParser:
+            engine_based_streaming = False
+
+            def __init__(self, tok, **kwargs):
+                self.tokenizer = tok
+
+            def is_reasoning_end(self, input_ids):
+                return False
+
+            def adjust_initial_state_from_prompt(self, prompt_token_ids):
+                pass
+
+            def extract_reasoning_streaming(
+                self,
+                previous_text,
+                current_text,
+                delta_text,
+                previous_token_ids,
+                current_token_ids,
+                delta_token_ids,
+            ):
+                if think_end in delta_token_ids:
+                    return DeltaMessage(content="")
+                return DeltaMessage(reasoning=delta_text)
+
+            def extract_reasoning(self, model_output, request=None):
+                reasoning, _, content = model_output.partition("</think>")
+                return reasoning, content
+
+            def is_reasoning_end_streaming(self, current_token_ids, delta_token_ids):
+                return think_end in delta_token_ids
+
+            def count_reasoning_tokens(self, token_ids):
+                return len(token_ids)
+
+        non_streaming_reasoning = StreamingPostProcessor(
+            tokenizer=tokenizer,
+            request_id="req-non-streaming-with-reasoning",
+            request_for_sampling=qwen3_coder_request_for_sampling,
+            sampling_params=sampling_params,
+            prompt_token_ids=PROMPT_TOKEN_IDS,
+            tool_parser=_make_qwen3_tool_parser(
+                tokenizer, qwen3_coder_request_for_sampling.tools
+            ),
+            reasoning_parser_class=_SimpleReasoningParser,
+            chat_template_kwargs={"reasoning_effort": None},
+            stream_response=False,
+        )
+        non_streaming_reasoning.process_output(
+            CompletionOutput(
+                index=0,
+                text="plan",
+                token_ids=[50],
+                cumulative_logprob=None,
+                logprobs=None,
+            )
+        )
+        assert list(non_streaming_reasoning.previous_token_ids) == [50]
+
+        non_streaming_reasoning.process_output(
+            CompletionOutput(
+                index=0,
+                text="</think>",
+                token_ids=[think_end],
+                cumulative_logprob=None,
+                logprobs=None,
+            )
+        )
+        assert non_streaming_reasoning.previous_token_ids._tokens == []
+        assert non_streaming_reasoning.previous_token_ids._first_index == {}
+        assert non_streaming_reasoning.previous_token_ids._counts == {}
+
+        non_streaming_reasoning.process_output(
+            CompletionOutput(
+                index=0,
+                text="<function=get_weather><parameter=location>NYC</parameter></function>",
+                token_ids=[60, 61],
+                cumulative_logprob=None,
+                logprobs=None,
+                finish_reason="stop",
+            )
+        )
+        assert non_streaming_reasoning.previous_token_ids._tokens == []
+        assert non_streaming_reasoning.previous_token_ids._first_index == {}
+        assert non_streaming_reasoning.previous_token_ids._counts == {}
+
+        # 3. Non-streaming multi-token fallback (_buffered_text_split) releases
+        # the prefix immediately.
+        non_streaming_mtp = StreamingPostProcessor(
+            tokenizer=tokenizer,
+            request_id="req-non-streaming-mtp",
+            request_for_sampling=qwen3_coder_request_for_sampling,
+            sampling_params=sampling_params,
+            prompt_token_ids=PROMPT_TOKEN_IDS,
+            tool_parser=_make_qwen3_tool_parser(
+                tokenizer, qwen3_coder_request_for_sampling.tools
+            ),
+            reasoning_parser_class=_SimpleReasoningParser,
+            chat_template_kwargs={"reasoning_effort": None},
+            stream_response=False,
+        )
+        non_streaming_mtp.process_output(
+            CompletionOutput(
+                index=0,
+                text="step",
+                token_ids=[70],
+                cumulative_logprob=None,
+                logprobs=None,
+            )
+        )
+        assert list(non_streaming_mtp.previous_token_ids) == [70]
+        non_streaming_mtp.process_output(
+            CompletionOutput(
+                index=0,
+                text="</think>done",
+                token_ids=[71, 72],
+                cumulative_logprob=None,
+                logprobs=None,
+            )
+        )
+        assert non_streaming_mtp.previous_token_ids._tokens == []
+        assert non_streaming_mtp.previous_token_ids._first_index == {}
+        assert non_streaming_mtp.previous_token_ids._counts == {}
+        empty_prefix = non_streaming_mtp.previous_token_ids
+        non_streaming_mtp.process_output(
+            CompletionOutput(
+                index=0,
+                text=" more",
+                token_ids=[73, 74],
+                cumulative_logprob=None,
+                logprobs=None,
+            )
+        )
+        assert non_streaming_mtp.previous_token_ids is empty_prefix
+
+        # 4. Qwen3 streams the tool call without needing accumulated token IDs.
+        streaming_tools = StreamingPostProcessor(
+            tokenizer=tokenizer,
+            request_id="req-streaming-tools",
+            request_for_sampling=qwen3_coder_request_for_sampling,
+            sampling_params=sampling_params,
+            prompt_token_ids=PROMPT_TOKEN_IDS,
+            tool_parser=_make_qwen3_tool_parser(
+                tokenizer, qwen3_coder_request_for_sampling.tools
+            ),
+            reasoning_parser_class=None,
+            chat_template_kwargs={"reasoning_effort": None},
+            stream_response=True,
+        )
+        empty_prefix = streaming_tools.previous_token_ids
+        results = []
+        for chunk in non_streaming_chunks:
+            result = streaming_tools.process_output(chunk)
+            assert streaming_tools.previous_token_ids is empty_prefix
+            assert empty_prefix._tokens == []
+            if result is not None:
+                results.append(result)
+        tool_calls = _collect_tool_calls(results)
+        assert len(tool_calls) == 1
+        assert tool_calls[0]["function"]["name"] == "get_weather"
+        assert json.loads(tool_calls[0]["function"]["arguments"]) == {"location": "NYC"}
+
+    @pytest.mark.parametrize("override_engine", [False, True])
+    def test_tool_streaming_overrides_still_receive_token_history(
+        self,
+        tokenizer,
+        qwen3_coder_request_for_sampling,
+        sampling_params,
+        monkeypatch,
+        override_engine,
+    ):
+        tool = _make_qwen3_tool_parser(
+            tokenizer, qwen3_coder_request_for_sampling.tools
+        )
+        target = tool._parser_engine if override_engine else tool
+        extract = target.extract_tool_calls_streaming
+        seen = []
+
+        def extract_with_history(
+            previous_text,
+            current_text,
+            delta_text,
+            previous_token_ids,
+            current_token_ids,
+            delta_token_ids,
+            request,
+        ):
+            seen.append((list(previous_token_ids), list(current_token_ids)))
+            return extract(
+                previous_text,
+                current_text,
+                delta_text,
+                previous_token_ids,
+                current_token_ids,
+                delta_token_ids,
+                request,
+            )
+
+        monkeypatch.setattr(
+            target, "extract_tool_calls_streaming", extract_with_history
+        )
+        post = StreamingPostProcessor(
+            tokenizer=tokenizer,
+            request_for_sampling=qwen3_coder_request_for_sampling,
+            sampling_params=sampling_params,
+            prompt_token_ids=PROMPT_TOKEN_IDS,
+            tool_parser=tool,
+            reasoning_parser_class=None,
+            chat_template_kwargs={},
+        )
+        for i, text in enumerate(("hello ", "world")):
+            post.process_output(
+                CompletionOutput(
+                    index=0,
+                    text=text,
+                    token_ids=[2001 + i],
+                    cumulative_logprob=None,
+                    logprobs=None,
+                    finish_reason="stop" if i else None,
+                )
+            )
+        assert seen == [([], [2001]), ([2001], [2001, 2002])]
+        assert post.previous_token_ids._tokens == []
+
+    def test_qwen3_streaming_tool_parser_reads_only_delta(
+        self, tokenizer, qwen3_coder_request_for_sampling
+    ):
+        class UnreadableHistory(Sequence[int]):
+            def __len__(self):
+                raise AssertionError("The parser read the history length")
+
+            def __getitem__(self, index):
+                raise AssertionError("The parser read a history token")
+
+        tool = _make_qwen3_tool_parser(
+            tokenizer, qwen3_coder_request_for_sampling.tools
+        )
+        history = UnreadableHistory()
+        previous_text = ""
+        results = []
+        chunks = (
+            "<function=get_weather>\n<parameter=location>\nNYC\n</parameter>\n",
+            "</function>",
+        )
+        for i, text in enumerate(chunks):
+            current_text = previous_text + text
+            delta = tool.extract_tool_calls_streaming(
+                previous_text=previous_text,
+                current_text=current_text,
+                delta_text=text,
+                previous_token_ids=history,
+                current_token_ids=history,
+                delta_token_ids=[1001 + i],
+                request=qwen3_coder_request_for_sampling,
+            )
+            if delta is not None:
+                results.append({"delta": delta.model_dump(exclude_none=True)})
+            previous_text = current_text
+        final = tool.finish_streaming()
+        if final is not None:
+            results.append({"delta": final.model_dump(exclude_none=True)})
+        tool_calls = _collect_tool_calls(results)
+        assert len(tool_calls) == 1
+        assert tool_calls[0]["function"]["name"] == "get_weather"
+        assert json.loads(tool_calls[0]["function"]["arguments"]) == {"location": "NYC"}

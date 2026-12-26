@@ -303,6 +303,8 @@ STUB_MODULES = [
     "vllm.multimodal.processing.inputs",
     "vllm.multimodal.processing.processor",
     "vllm.outputs",
+    "vllm.parser.engine.adapters",
+    "vllm.parser.engine.parser_engine",
     "vllm.renderers.base",
     "vllm.reasoning",
     "vllm.reasoning.glm47_moe_reasoning_parser",
