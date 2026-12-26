@@ -4,7 +4,7 @@
 """
 Test Execution Times (Last Run: 2025-12-13):
 - test_request_cancellation_trtllm_aggregated: ~45s (gpu_1)
-- test_request_cancellation_trtllm_decode_cancel: ~65s (gpu_1)
+- test_request_cancellation_trtllm_decode_cancel: ~192s on H100, 2026-12 (gpu_1)
 - test_request_cancellation_trtllm_prefill_cancel: ~65s (gpu_1)
 - test_request_cancellation_trtllm_decode_handoff_cancel: ~65s (gpu_1)
 - Total: ~240s x2 request planes = ~480s (0:08:00)
@@ -237,7 +237,9 @@ def test_request_cancellation_trtllm_aggregated(
                 )
 
 
-@pytest.mark.timeout(195)  # 3x average
+# 2 sequential worker starts at 300s health-check budget each, plus ~60s checks and
+# teardown, so a hung worker fails its health check before this marker fires.
+@pytest.mark.timeout(660)
 def test_request_cancellation_trtllm_decode_cancel(
     request, runtime_services_dynamic_ports, predownload_models
 ):
@@ -248,10 +250,10 @@ def test_request_cancellation_trtllm_decode_cancel(
     the system properly handles the cancellation and cleans up resources
     on the decode worker side in a disaggregated setup.
 
-    Timing (Last Run: 2025-12-09): ~115s total (2 workers at 45% GPU each)
-    - Engine initialization: ~92s (frontend: 2s, prefill worker: 45s, decode worker: 45s sequential)
-    - Testing stream cancellation during decode: ~20s
-    - Teardown: ~3s
+    Timing (H100 nightly, 2026-12): ~188-195s total (2 workers at 45% GPU each)
+    - Engine initialization: ~176s (frontend: <1s, prefill worker: ~88s, decode worker: ~88s sequential)
+    - Testing stream cancellation during decode: ~3s
+    - Teardown: ~17s (~8s per worker, frontend <1s)
     """
 
     # Step 1: Start the frontend (allocates its own frontend_port)
