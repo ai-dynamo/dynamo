@@ -91,6 +91,7 @@ else
 fi
 
 HTTP_PORT="${DYN_HTTP_PORT:-8000}"
+unset DYN_SYSTEM_PORT
 print_launch_banner "Launching Disaggregated on Same GPU (1 GPU)" "$MODEL" "$HTTP_PORT" \
     "Workers:     2 (prefill + decode, fraction is per worker)"
 
@@ -115,12 +116,8 @@ python3 -m "$WORKER_MODULE" \
   --disaggregation-mode prefill \
   "${OVERRIDE_ARGS[@]}" &
 
-# Wait for prefill worker to load model and allocate KV cache before starting
-# decode.  Both workers share one GPU; without this wait they compete for GPU
-# memory during model loading, which can cause OOM.
-# || true: don't let set -e kill the script on timeout (wait_for_ready returns 1).
 PREFILL_SYSTEM_PORT="${DYN_SYSTEM_PORT1:-8081}"
-wait_for_ready "http://localhost:${PREFILL_SYSTEM_PORT}/health" 45 || true
+wait_for_ready "http://localhost:${PREFILL_SYSTEM_PORT}/health" 300
 
 # run decode worker (shares GPU with prefill)
 OTEL_SERVICE_NAME=dynamo-worker-decode \

@@ -57,6 +57,9 @@ class ManagedEngineProcessMixin:
     init_delay_seconds = 5
     init_delay_reason = "initialize before starting next worker"
     cleanup_delay_seconds = 2
+    # Launch each worker only after the previous one passes its health checks;
+    # each then gets its full `process.timeout`, so setup times add up.
+    wait_for_ready_before_next_launch = False
 
     def __enter__(self):
         logger.info(
@@ -101,7 +104,9 @@ class ManagedEngineProcessMixin:
                 )
                 time.sleep(process.delayed_start)
 
-                if i < len(self.worker_processes) - 1:
+                if self.wait_for_ready_before_next_launch:
+                    self._check_worker_health(i, process)
+                elif i < len(self.worker_processes) - 1:
                     logger.info(
                         "[%s] Waiting %ss for worker %d to %s...",
                         self.__class__.__name__,
@@ -111,28 +116,19 @@ class ManagedEngineProcessMixin:
                     )
                     time.sleep(self.init_delay_seconds)
 
-            logger.info(
-                "[%s] All %d workers launched with sequential initialization.",
-                self.__class__.__name__,
-                len(self.worker_processes),
-            )
-            logger.info(
-                "[%s] Waiting for health checks to complete...",
-                self.__class__.__name__,
-            )
-
-            for i, process in enumerate(self.worker_processes):
+            if not self.wait_for_ready_before_next_launch:
                 logger.info(
-                    "[%s] Checking health for worker %d...",
+                    "[%s] All %d workers launched with sequential initialization.",
                     self.__class__.__name__,
-                    i,
+                    len(self.worker_processes),
                 )
-                elapsed = process._check_ports(process.timeout)
-                process._check_urls(process.timeout - elapsed)
-                process._check_funcs(process.timeout - elapsed)
                 logger.info(
-                    "[%s] Worker %d health checks passed", self.__class__.__name__, i
+                    "[%s] Waiting for health checks to complete...",
+                    self.__class__.__name__,
                 )
+
+                for i, process in enumerate(self.worker_processes):
+                    self._check_worker_health(i, process)
             self._process_exit_stack = stack.pop_all()
 
         logger.info(
@@ -140,6 +136,17 @@ class ManagedEngineProcessMixin:
             self.__class__.__name__,
         )
         return self
+
+    def _check_worker_health(self, i, process):
+        logger.info(
+            "[%s] Checking health for worker %d...",
+            self.__class__.__name__,
+            i,
+        )
+        elapsed = process._check_ports(process.timeout)
+        process._check_urls(process.timeout - elapsed)
+        process._check_funcs(process.timeout - elapsed)
+        logger.info("[%s] Worker %d health checks passed", self.__class__.__name__, i)
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         try:
