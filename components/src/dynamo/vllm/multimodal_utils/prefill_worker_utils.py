@@ -331,6 +331,7 @@ async def _fetch_from_encode_workers(
     with time_and_log_code_section(
         f"[PREFILL] request: {request_id} receive embeddings"
     ):
+        is_local = isinstance(receiver, LocalEmbeddingReceiver)
         transfer_group_indices = [
             idx
             for idx, group in enumerate(multimodal_groups)
@@ -344,9 +345,43 @@ async def _fetch_from_encode_workers(
             )
             for idx in transfer_group_indices
         ]
-        loaded = await asyncio.gather(*tasks)
+        try:
+            raw_results = await asyncio.gather(*tasks, return_exceptions=True)
+        except asyncio.CancelledError:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if not is_local:
+                for task in tasks:
+                    if not task.cancelled() and task.exception() is None:
+                        tid = task.result()[0]
+                        try:
+                            receiver.release_tensor(tid)
+                        except Exception:
+                            logger.exception(
+                                "Failed to release received embedding tensor %s during cancellation",
+                                tid,
+                            )
+            raise
 
-    is_local = isinstance(receiver, LocalEmbeddingReceiver)
+        errors = [res for res in raw_results if isinstance(res, BaseException)]
+        if errors:
+            if not is_local:
+                for res in raw_results:
+                    if not isinstance(res, BaseException):
+                        try:
+                            receiver.release_tensor(res[0])
+                        except Exception:
+                            logger.exception(
+                                "Failed to release sibling embedding tensor %s after batch failure",
+                                res[0],
+                            )
+            raise errors[0]
+
+        loaded: list[tuple[int, torch.Tensor]] = [
+            res for res in raw_results if not isinstance(res, BaseException)
+        ]
+
     pending: _PendingRelease | None = None if is_local else _PendingRelease(receiver)
     try:
         _attach_received_embedding_transfers(
