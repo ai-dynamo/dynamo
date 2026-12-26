@@ -15,6 +15,7 @@
 
 import logging
 import math
+import re
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -703,7 +704,23 @@ class TestPrometheusAPIClientRouterSource:
         assert client.prom.custom_query.call_count == 2
         queries = [str(call) for call in client.prom.custom_query.call_args_list]
         assert 'dynamo_namespace="myns_c76086f3"' in queries[0]
-        assert 'dynamo_namespace="myns"' in queries[1]
+        assert 'dynamo_namespace=~"myns(' in queries[1]
+
+    def test_kv_hit_rate_finds_router_with_pre_rollout_hash(self):
+        client = _mocked_frontend_client("myns")
+
+        def query_old_hash(query):
+            matcher = re.search(r'dynamo_namespace(=~?)"([^"]*)"', query)
+            op, value = matcher.groups()
+            old = "myns_c76086f3"
+            found = re.fullmatch(value, old) if op == "=~" else value == old
+            return [{"value": [0, "0.35"]}] if found else []
+
+        client.prom.custom_query.side_effect = query_old_hash
+
+        result = client.get_avg_kv_hit_rate("60s", "mymodel", namespace="myns-deadbeef")
+
+        assert result == 0.35
 
     def test_kv_hit_rate_does_not_fall_back_on_nan(self):
         """NaN means the series exist and the window was idle. Falling through
@@ -882,7 +899,7 @@ class TestPrometheusAPIClientRouterSource:
         if coalesced:
             query = router_client.prom.custom_query.call_args.kwargs["query"]
             assert "unless ignoring(__name__)" in query
-            assert query.count('dynamo_namespace="test_fe_namespace"') == 2
+            assert query.count('dynamo_namespace=~"test_fe_namespace(') == 2
 
     def test_router_zero_is_unknown_when_legacy_series_check_fails(self, router_client):
         router_client.prom.custom_query.side_effect = [
@@ -947,6 +964,23 @@ class TestPrometheusAPIClientRouterSource:
         router_client.prom.custom_query.return_value = [{"value": [0, "NaN"]}]
         result = router_client.get_avg_inter_token_latency("60s", "mymodel")
         assert result == 0
+
+    @pytest.mark.parametrize(
+        "method",
+        [
+            "get_avg_request_count",
+            "get_completed_request_count",
+            "get_avg_input_sequence_tokens",
+        ],
+    )
+    def test_router_queries_match_worker_hash_namespace(self, router_client, method):
+        getattr(router_client, method)("60s", "mymodel")
+        query = router_client.prom.custom_query.call_args.kwargs["query"]
+        pattern = re.search(r'dynamo_namespace=~"([^"]*)"', query).group(1)
+
+        assert re.fullmatch(pattern, "test_fe_namespace")
+        assert re.fullmatch(pattern, "test_fe_namespace_c76086f3")
+        assert not re.fullmatch(pattern, "test_fe_namespace_1")
 
     def test_warn_if_router_not_scraped_logs_warning_when_absent(
         self, router_client, caplog
