@@ -4,8 +4,8 @@
 # Independent compliance completeness audit. Syft-scans the FINAL pushed image,
 # subtracts the baseline SBOM, and reports any shipped component missing from the
 # build's unified osrb-deps.csv — the authoritative "did the generators miss
-# anything" check that verify_sbom_diff never was (it only compared our own
-# outputs). Runs as a sibling job (needs:[<fw>-build]) IN PARALLEL with the test
+# anything" check.
+# Runs as a sibling job (needs:[<fw>-build]) IN PARALLEL with the test
 # jobs so the slow syft pull+scan never blocks testing. SOFT GATE: report-only
 # (no --fail-on-findings) until the name-normalization is proven low-noise; the
 # job is not a required check.

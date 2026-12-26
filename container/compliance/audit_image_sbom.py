@@ -4,7 +4,7 @@
 
 The inline-compliance generators attribute what they can see (Python dist-info,
 Rust/Go SBOMs, dpkg metadata, the native_packages.yaml overlay). This script is
-the INDEPENDENT cross-check the older verify_sbom_diff never was: it takes an
+the INDEPENDENT cross-check of the generators' output: it takes an
 authoritative full syft scan of the FINAL pushed image, subtracts the baseline
 SBOM (what the base owns), and reports any delta component that does NOT appear
 in our unified osrb-deps.csv — i.e. something shipped that we failed to attribute

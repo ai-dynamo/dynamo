@@ -19,7 +19,6 @@ own filesystem; CI extracts `/legal` and `/sboms` from that stage with a warm ca
 | `osrb/` | Release-time OSRB submission packager (`package.py`) and its `distribution.yaml` / `linkage.yaml`. |
 | `overrides.py`, `license_overrides.yaml` | Authoritative `(ecosystem, name) → SPDX` overrides consulted before automatic detection. |
 | `native_packages.yaml` | From-source / binary components attributed via a hand-curated overlay (optional `license_text_path`). |
-| `verify_sbom_diff.py` | Cross-checks generated NOTICES against the base SBOM corpus; fails on drift. |
 | `resolve_diff_base.py` | Picks the baseline commit to diff a build's OSRB CSV against (PR→main / post-merge→main / release branch→prior release tag). |
 | `diff_osrb_csv.py` | Diffs two OSRB CSVs into a change-typed `*.diff.csv` (additions, version bumps, license changes, removals). |
 
@@ -81,7 +80,7 @@ architectures against the new tag and commits the refreshed corpus alongside the
 ## CI integration
 
 - **Inline extraction** — `.github/actions/compliance-extract` extracts `/legal` + `/sboms`
-  from the build's warm cache, runs `verify_sbom_diff.py`, and uploads the artifacts.
+  from the build's warm cache, writes the per-build OSRB diff, and uploads the artifacts.
 - **Drift check** — `.github/workflows/compliance-base-drift.yml` validates the corpus.
 - **OSRB bundle** — `osrb/package.py` stitches per-image artifacts into a release submission.
 
