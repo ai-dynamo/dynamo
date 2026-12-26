@@ -40,6 +40,7 @@ from dynamo.common.multimodal.media_source import (
     read_local_media_bytes,
 )
 from dynamo.common.multimodal.nvdec_decoder import (
+    _reject_incomplete_mp4,
     decode_video_nvdec,
     probe_video_codec,
     should_use_nvdec,
@@ -231,11 +232,25 @@ class VideoLoader:
         ``media_io_kwargs`` contract, so it is reached for royalty-free codecs,
         or for every clip when ``DYN_DISABLE_NVDEC=1``.
         """
+        result = await asyncio.to_thread(
+            self._decode_video_bytes_sync, content, media_io, source_url
+        )
+        if result is not None:
+            return result
+        return await asyncio.to_thread(
+            self._decode_video_fallback_sync, content, media_io, source_url
+        )
+
+    def _decode_video_bytes_sync(
+        self, content: bytes, media_io: Any, source_url: str
+    ) -> tuple[np.ndarray, Dict[str, Any]] | None:
+        # A cut moov can hide the codec marker. The fallback may also use
+        # PyNvVideoCodec, so reject an incomplete index before choosing a decoder.
+        _reject_incomplete_mp4(content)
         codec = probe_video_codec(content)
         if should_use_nvdec(codec):
             try:
-                return await asyncio.to_thread(
-                    decode_video_nvdec,
+                return decode_video_nvdec(
                     content,
                     **self._extract_nvdec_args(media_io),
                 )
@@ -245,11 +260,18 @@ class VideoLoader:
                     codec,
                     exc,
                 )
+                return None
+        return self._decode_video_fallback_sync(content, media_io, source_url)
+
+    def _decode_video_fallback_sync(
+        self, content: bytes, media_io: Any, source_url: str
+    ) -> tuple[np.ndarray, Dict[str, Any]]:
         try:
-            return await asyncio.to_thread(media_io.load_bytes, content)
+            return media_io.load_bytes(content)
         except ImportError as exc:
             if not _attributable_to_cv2(exc):
                 raise
+            codec = probe_video_codec(content)
             if _is_non_video(content, codec):
                 raise _unsupported_video_input(source_url, exc) from exc
             raise video_decoder_missing(
@@ -258,6 +280,7 @@ class VideoLoader:
         except (OSError, SystemError, ValueError) as exc:
             if not _attributable_to_cv2(exc, media_io):
                 raise
+            codec = probe_video_codec(content)
             # A failed open is "this is not a video" even when a backend exists.
             # A known container still gets install guidance below.
             if _is_non_video(content, codec) and (

@@ -42,8 +42,15 @@ _MEDIA_DIR = (
     / "media"
 )
 
-# Committed fixtures, re-encoded from the VP9 240p_10.mp4 clip.
-_FIXTURES = {"h264": "240p_10_h264.mp4", "hevc": "240p_10_h265.mp4"}
+# Committed fixtures, re-encoded from the VP9 240p_10.mp4 clip. *_frag: `empty_moov`
+# fragmented remux; h264_fk: `frag_keyframe` only, samples stay in `moov`, no `moof`.
+_FIXTURES = {
+    "h264": "240p_10_h264.mp4",
+    "hevc": "240p_10_h265.mp4",
+    "h264_frag": "240p_10_h264_frag.mp4",
+    "hevc_frag": "240p_10_h265_frag.mp4",
+    "h264_fk": "240p_10_h264_fk.mp4",
+}
 _WORKER_FLAG = "--nvdec-worker"
 _WORKER_SKIP = 77
 _WORKER_TIMEOUT_S = 60
@@ -109,6 +116,14 @@ def _decode_and_assert(codec: str) -> int:
     ]
     assert not np.array_equal(reference[0], reference[-1]), "fixture must vary"
     np.testing.assert_array_equal(frames, np.stack(reference))
+    if codec in ("h264", "hevc"):
+        # Only optional trailing udta metadata is missing; every frame still plays.
+        whole, _ = nd.decode_video_nvdec(data, num_frames=10)
+        assert whole.shape[0] == 10
+        metadata_start = data.index(b"udta") - 4
+        for clip in (data[:-1], *(data[: metadata_start + n] for n in range(9))):
+            trimmed, _ = nd.decode_video_nvdec(clip, num_frames=10)
+            np.testing.assert_array_equal(trimmed, whole)
     return 0
 
 
@@ -143,12 +158,37 @@ def _assert_cuda_frame_conversion() -> None:
             np.testing.assert_array_equal(result, expected)
 
 
+def _assert_rejects_truncated_index() -> None:
+    """Clips cut before their first sample must raise, not kill the process.
+
+    PyNvVideoCodec 2.2.4 segfaults opening a fragmented MP4 that ends before
+    its first ``moof``, and aborts opening an MP4 whose ``moov`` is cut short.
+    """
+    from dynamo.common.multimodal import nvdec_decoder as nd
+
+    cases = {}
+    for codec in ("h264_frag", "hevc_frag"):
+        data = (_MEDIA_DIR / _FIXTURES[codec]).read_bytes()
+        cases[f"{codec} without fragments"] = data[: data.index(b"moof") - 4]
+    data = (_MEDIA_DIR / _FIXTURES["h264"]).read_bytes()
+    cases["h264 with a cut moov"] = data[: data.index(b"moov") + 100]
+
+    for name, clip in cases.items():
+        print(f"Validating NVDEC rejects {name}", file=sys.stderr, flush=True)
+        try:
+            nd.decode_video_nvdec(clip, num_frames=8)
+        except ValueError:
+            continue
+        raise AssertionError(f"decode_video_nvdec accepted {name}")
+
+
 def _run_worker() -> int:
     for codec in sorted(_FIXTURES):
         print(f"Validating NVDEC {codec}", file=sys.stderr, flush=True)
         status = _decode_and_assert(codec)
         if status != 0:
             return status
+    _assert_rejects_truncated_index()
     _assert_cuda_frame_conversion()
     return 0
 
