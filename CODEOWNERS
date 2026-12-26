@@ -240,6 +240,7 @@
 /lib/frontend/llm/tests/                                                                                @ai-dynamo/dynamo-runtime-codeowners
 /lib/telemetry/src/perf/                                                                                @ai-dynamo/dynamo-runtime-codeowners
 /examples/custom_backend/                                                                               @ai-dynamo/dynamo-runtime-codeowners
+/lib/backends/openengine/                                                                               @ai-dynamo/dynamo-runtime-codeowners
 /lib/runtime/src/compute/                                                                               @ai-dynamo/dynamo-runtime-codeowners
 /lib/runtime/src/storage/                                                                               @ai-dynamo/dynamo-runtime-codeowners
 /examples/backends/sample/                                                                              @ai-dynamo/dynamo-runtime-codeowners
@@ -651,6 +652,7 @@ requirements.txt                                                                
 /lib/sidecar/Dockerfile                                                                                 @ai-dynamo/dynamo-ops-codeowners @ai-dynamo/dynamo-sidecar-codeowners
 /dev/observability/*xpu*                                                                                @ai-dynamo/dynamo-xpu-codeowners @ai-dynamo/dynamo-observability-codeowners
 /lib/runtime/src/nvtx.rs                                                                                @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-performance-codeowners
+/lib/sidecar/openengine/                                                                                @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-sidecar-codeowners
 /recipes/**/tokenspeed/**                                                                               @ai-dynamo/dynamo-performance-codeowners @ai-dynamo/dynamo-tokenspeed-codeowners
 /recipes/**/vllm/**/*xpu*                                                                               @ai-dynamo/dynamo-performance-codeowners @ai-dynamo/dynamo-backend-vllm-codeowners @ai-dynamo/dynamo-xpu-codeowners
 /tests/serve/test_vllm.py                                                                               @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-backend-vllm-codeowners

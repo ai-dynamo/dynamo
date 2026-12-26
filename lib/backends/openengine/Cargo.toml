@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "dynamo-openengine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-stream.workspace = true
+async-trait.workspace = true
+dynamo-backend-common = { workspace = true, features = ["tonic-v14"] }
+dynamo-kv-events.workspace = true
+dynamo-kv-hashing.workspace = true
+futures.workspace = true
+openengine.workspace = true
+prost-v14.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tonic-v14.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+dynamo-backend-common = { workspace = true, features = ["testing"] }
+tokio-stream = { workspace = true, features = ["net"] }

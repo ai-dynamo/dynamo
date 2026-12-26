@@ -10,6 +10,7 @@ use std::sync::Arc;
 use dynamo_backend_common::{
     DisaggregationMode, DynamoError, EngineConfig, LlmRegistration, WorkerConfig,
 };
+use dynamo_openengine::convert::{capacity_registration, positive_context_length};
 use dynamo_runtime::metrics::prometheus_names::labels;
 
 use crate::client::{UNIDENTIFIED_PEER, invalid_argument, protocol_error};
@@ -85,15 +86,12 @@ impl DiscoveredEngine {
             )));
         }
 
-        let context_length = model
-            .max_context_length
-            .filter(|length| *length > 0)
-            .ok_or_else(|| {
-                invalid_argument(format!(
-                    "{engine} reports no positive max_context_length; the worker has no context \
+        let context_length = positive_context_length(&model).ok_or_else(|| {
+            invalid_argument(format!(
+                "{engine} reports no positive max_context_length; the worker has no context \
                      window to register"
-                ))
-            })?;
+            ))
+        })?;
         let served_model_name = model.served_model_name.trim().to_owned();
         if served_model_name.is_empty() {
             return Err(invalid_argument(format!(
@@ -102,7 +100,7 @@ impl DiscoveredEngine {
         }
 
         let capacity = server.capacity.unwrap_or_default();
-        let kv_block_size = capacity.kv_block_size.filter(|size| *size > 0);
+        let registration = capacity_registration(&capacity, true, true);
         Ok(Self {
             engine_name: engine_name.into(),
             engine_version: server.engine_version,
@@ -116,11 +114,10 @@ impl DiscoveredEngine {
                 .filter(|alias| !alias.is_empty())
                 .collect(),
             context_length,
-            kv_block_size,
-            // Counted in `kv_block_size` blocks, so meaningless without one.
-            total_kv_blocks: kv_block_size.and(capacity.total_kv_blocks.filter(|count| *count > 0)),
-            max_running_requests: capacity.max_running_requests.filter(|count| *count > 0),
-            max_batched_tokens: capacity.max_batched_tokens.filter(|count| *count > 0),
+            kv_block_size: registration.kv_cache_block_size,
+            total_kv_blocks: registration.total_kv_blocks,
+            max_running_requests: registration.max_num_seqs,
+            max_batched_tokens: registration.max_num_batched_tokens,
             tool_call_parser: non_empty(model.tool_call_parser),
             reasoning_parser: non_empty(model.reasoning_parser),
             load: None,

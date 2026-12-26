@@ -10,8 +10,8 @@
 //! Object-safety: every instance method takes `&self`. `Arc<dyn LLMEngine>` is
 //! the handle `Worker` drives the lifecycle through.
 
-use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
 use std::sync::Arc;
 
@@ -685,10 +685,29 @@ pub struct MetricsBindings {
     pub on_publisher_ready: Option<OnSnapshotPublisherReady>,
 }
 
-/// Non-terminal chunk constructor. Terminal chunks come from upstream
-/// [`LLMEngineOutput::cancelled`] / `::stop` / `::length` / `::error`.
+/// Collect unique token IDs from every stop-token list.
+pub fn stop_token_ids(source: &PreprocessedRequest) -> BTreeSet<u32> {
+    let stop = &source.stop_conditions;
+    [
+        &stop.stop_token_ids,
+        &stop.stop_token_ids_hidden,
+        &stop.stop_token_ids_visible,
+    ]
+    .into_iter()
+    .flatten()
+    .flatten()
+    .copied()
+    .collect()
+}
+
+/// Constructors for streaming output chunks.
 pub mod chunk {
-    use super::LLMEngineOutput;
+    use super::{LLMEngineOutput, LLMEngineOutputExt, usage};
+
+    /// Terminal cancellation chunk with partial usage.
+    pub fn cancelled_with_usage((prompt, completion): (u32, u32)) -> LLMEngineOutput {
+        LLMEngineOutput::cancelled().with_usage(usage(prompt, completion))
+    }
 
     /// Non-terminal chunk carrying a single token.
     pub fn token(id: u32) -> LLMEngineOutput {
@@ -757,6 +776,16 @@ pub fn usage(prompt_tokens: u32, completion_tokens: u32) -> CompletionUsage {
         prompt_tokens_details: None,
         completion_tokens_details: None,
     }
+}
+
+pub fn prompt_tokens_details(
+    cached: Option<u32>,
+    limit: Option<u32>,
+) -> Option<PromptTokensDetails> {
+    cached.map(|count| PromptTokensDetails {
+        cached_tokens: Some(limit.map_or(count, |limit| count.min(limit))),
+        ..Default::default()
+    })
 }
 
 #[cfg(test)]

@@ -6,9 +6,9 @@
 use std::sync::Arc;
 
 use dynamo_backend_common::{
-    AsyncEngineContext, DynamoError, GenerateContext, LLMEngineOutput, LLMEngineOutputExt,
-    PreprocessedRequest, usage,
+    AsyncEngineContext, DynamoError, GenerateContext, LLMEngineOutput, PreprocessedRequest, chunk,
 };
+use dynamo_openengine::stream::{ResponseHandler, StreamPolicy, output_stream};
 use futures::stream::BoxStream;
 use tracing::Instrument;
 
@@ -58,12 +58,6 @@ impl Drop for EncoderHandoffCleanup {
             tracing::warn!("Runtime stopped before encoder handoff release");
         }
     }
-}
-
-/// Terminal output emitted when a request is cancelled, carrying the usage
-/// accumulated so far.
-fn cancelled(state: &ResponseState) -> LLMEngineOutput {
-    LLMEngineOutput::cancelled().with_usage(usage(state.prompt_tokens(), state.completion_tokens()))
 }
 
 impl TrtllmEngine {
@@ -215,7 +209,7 @@ impl TrtllmEngine {
                 "subagent affinity requires a stable child session ID",
             ));
         }
-        let mut state = ResponseState::new(&request, self.mode);
+        let state = ResponseState::new(&request, self.mode);
         let needs_cancellation_deferral = self.mode.is_decode() && request.prefill_result.is_some();
         let stopped_ctx = ctx.inner_arc();
         // Hoisted: `stopped()` is an async-trait method, so re-creating it per
@@ -247,58 +241,22 @@ impl TrtllmEngine {
                 ).await
             } => Some(result?),
         };
-        let Some(mut stream) = stream else {
-            let output = cancelled(&state);
+        let Some(stream) = stream else {
+            let output = chunk::cancelled_with_usage(state.token_counts());
             return Ok(Box::pin(futures::stream::once(async move { Ok(output) })));
         };
 
-        let max_message_size = self.transport.max_message_size_bytes.get();
-        Ok(Box::pin(async_stream::stream! {
-            let mut is_transfer_settled = false;
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = &mut request_cancellation, if !needs_cancellation_deferral || is_transfer_settled => {
-                        yield Ok(cancelled(&state));
-                        break;
-                    }
-                    _ = &mut shutdown_cancellation => {
-                        yield Ok(cancelled(&state));
-                        break;
-                    }
-                    message = stream.message() => {
-                        match message {
-                            Ok(Some(response)) => {
-                                let output = match state.convert(response) {
-                                    Ok(Some(output)) => output,
-                                    Ok(None) => continue,
-                                    Err(error) => {
-                                        yield Err(error);
-                                        break;
-                                    }
-                                };
-                                is_transfer_settled |= !output.token_ids.is_empty();
-                                let terminal = output.finish_reason.is_some();
-                                yield Ok(output);
-                                if terminal {
-                                    break;
-                                }
-                            },
-                            Ok(None) => {
-                                yield Err(client::stream_incomplete(
-                                    "TensorRT-LLM Generate ended before a terminal response",
-                                ));
-                                break;
-                            }
-                            Err(status) => {
-                                let status = dynamo_backend_common::transport::v14::response_status(status, max_message_size);
-                                yield Err(client::stream_status_to_dynamo("Generate", status));
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }))
+        Ok(output_stream(
+            stream,
+            state,
+            request_cancellation,
+            shutdown_cancellation,
+            StreamPolicy {
+                defer_stop_until_tokens: needs_cancellation_deferral,
+                drop_before_cancelled_chunk: false,
+                max_message_size: Some(self.transport.max_message_size_bytes.get()),
+                status: |status| client::stream_status_to_dynamo("Generate", status),
+            },
+        ))
     }
 }

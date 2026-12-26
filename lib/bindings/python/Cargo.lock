@@ -2844,6 +2844,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynamo-openengine"
+version = "1.9.0"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "dynamo-backend-common",
+ "dynamo-kv-events",
+ "dynamo-kv-hashing",
+ "futures",
+ "openengine",
+ "prost 0.14.4",
+ "serde",
+ "tokio",
+ "tokio-util",
+ "tonic 0.14.6",
+ "tracing",
+]
+
+[[package]]
 name = "dynamo-model-card-types"
 version = "1.9.0"
 dependencies = [
@@ -3705,11 +3724,11 @@ dependencies = [
  "dynamo-frontend-protocols",
  "dynamo-kv-events",
  "dynamo-model-card",
+ "dynamo-openengine",
  "dynamo-runtime",
  "dynamo-state-sync",
  "futures",
  "hmac 0.12.1",
- "openengine",
  "prost-types 0.14.4",
  "serde",
  "serde_json",

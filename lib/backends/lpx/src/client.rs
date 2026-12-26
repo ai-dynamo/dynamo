@@ -9,10 +9,9 @@ use std::time::Duration;
 
 use dynamo_backend_common::DynamoError;
 use dynamo_backend_common::error::connection_timeout;
-use dynamo_backend_common::transport::v14::GrpcChannelPool;
 use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
-use tokio::time::{Instant, sleep_until, timeout, timeout_at};
-use tonic::transport::Channel;
+use dynamo_openengine::client::Client;
+use tokio::time::{Instant, sleep_until, timeout_at};
 
 pub(crate) use dynamo_backend_common::error::{
     engine_shutdown, invalid_argument, stream_incomplete,
@@ -23,7 +22,6 @@ pub(crate) use dynamo_backend_common::transport::v14::{
 };
 
 use crate::pb;
-use crate::pb::control_client::ControlClient;
 
 /// Bound on a `Control` RPC or cleanup dispatch, so an unresponsive server
 /// cannot hang startup, cancellation, or rejection.
@@ -36,7 +34,7 @@ const WAIT_LOG_INTERVAL: Duration = Duration::from_secs(30);
 pub(crate) const UNIDENTIFIED_PEER: &str = "LPX OpenEngine";
 
 pub(crate) struct OpenEngineClient {
-    pool: GrpcChannelPool,
+    client: Client,
     /// The engine's name in errors and logs.
     peer: String,
 }
@@ -50,9 +48,9 @@ impl OpenEngineClient {
     ) -> Result<Self, DynamoError> {
         // `false`: retries are reported through tracing, which the sidecar
         // runner installs before discovery starts.
-        let pool = timeout_at(
+        let client = timeout_at(
             deadline,
-            GrpcChannelPool::connect(peer, endpoint, transport, false),
+            Client::connect(peer, endpoint, transport),
         )
         .await
         .map_err(|_| {
@@ -61,19 +59,13 @@ impl OpenEngineClient {
             ))
         })??;
         Ok(Self {
-            pool,
+            client,
             peer: peer.to_owned(),
         })
     }
 
     pub(crate) fn connection_count(&self) -> usize {
-        self.pool.len()
-    }
-
-    fn control(&self) -> ControlClient<Channel> {
-        ControlClient::new(self.pool.next_channel())
-            .max_decoding_message_size(self.pool.max_message_size())
-            .max_encoding_message_size(self.pool.max_message_size())
+        self.client.connection_count()
     }
 
     /// Opens a `Generate` stream. The status comes back raw because its code
@@ -97,13 +89,7 @@ impl OpenEngineClient {
                 Err(_) => tracing::debug!(key, "dropping trace metadata that is not ASCII"),
             }
         }
-        dynamo_trtllm::generate_stream(
-            self.pool.next_channel(),
-            request,
-            self.pool.max_message_size(),
-        )
-        .await
-        .map(tonic::Response::into_inner)
+        self.client.generate(request).await
     }
 
     pub(crate) async fn server_info(
@@ -111,24 +97,20 @@ impl OpenEngineClient {
         deadline: Instant,
     ) -> Result<pb::ServerInfo, DynamoError> {
         let attempt_deadline = deadline.min(Instant::now() + RPC_TIMEOUT);
-        timeout_at(
-            attempt_deadline,
-            self.control().get_server_info(pb::GetServerInfoRequest {}),
-        )
-        .await
-        .map_err(|_| {
-            let peer = &self.peer;
-            connection_timeout(if attempt_deadline < deadline {
-                format!("the {peer} server did not answer GetServerInfo within {RPC_TIMEOUT:?}")
-            } else {
-                format!(
-                    "the {peer} server did not answer GetServerInfo within \
+        timeout_at(attempt_deadline, self.client.server_info())
+            .await
+            .map_err(|_| {
+                let peer = &self.peer;
+                connection_timeout(if attempt_deadline < deadline {
+                    format!("the {peer} server did not answer GetServerInfo within {RPC_TIMEOUT:?}")
+                } else {
+                    format!(
+                        "the {peer} server did not answer GetServerInfo within \
                      --grpc-startup-deadline-secs"
-                )
-            })
-        })?
-        .map(tonic::Response::into_inner)
-        .map_err(|status| status_to_dynamo("GetServerInfo", status))
+                    )
+                })
+            })?
+            .map_err(|status| status_to_dynamo("GetServerInfo", status))
     }
 
     /// The engine's load per data-parallel rank, abandoned at `deadline`, or
@@ -137,11 +119,8 @@ impl OpenEngineClient {
         &self,
         deadline: Instant,
     ) -> Result<Option<pb::LoadInfo>, DynamoError> {
-        let request = pb::GetLoadRequest {
-            include_per_rank: true,
-        };
-        match timeout_at(deadline, self.control().get_load(request)).await {
-            Ok(Ok(response)) => Ok(Some(response.into_inner())),
+        match timeout_at(deadline, self.client.load(true)).await {
+            Ok(Ok(response)) => Ok(Some(response)),
             Ok(Err(status)) if status.code() == tonic::Code::Unimplemented => Ok(None),
             Ok(Err(status)) => Err(status_to_dynamo("GetLoad", status)),
             Err(_) => Err(connection_timeout(format!(
@@ -159,12 +138,7 @@ impl OpenEngineClient {
     /// sidecar does not know the name until this call returns it, so it asks
     /// for none.
     async fn get_model_info(&self) -> Result<pb::ModelInfo, tonic::Status> {
-        self.control()
-            .get_model_info(pb::GetModelInfoRequest {
-                model: String::new(),
-            })
-            .await
-            .map(tonic::Response::into_inner)
+        self.client.model_info(String::new()).await
     }
 
     /// Polls `GetModelInfo` until the engine answers or `deadline` passes.
@@ -225,27 +199,21 @@ impl OpenEngineClient {
     /// picked up keeps running in its scheduler until it ends on its own. The
     /// LPU-only engine's cancels the request.
     pub(crate) async fn abort(&self, request_id: String) -> Result<(), DynamoError> {
-        let response = timeout(
-            RPC_TIMEOUT,
-            self.control().abort(pb::AbortRequest {
-                target: Some(pb::abort_request::Target::RequestId(request_id)),
-            }),
-        )
-        .await
-        .map_err(|_| connection_timeout(format!("Abort did not respond within {RPC_TIMEOUT:?}")))?
-        .map(tonic::Response::into_inner)
-        .map_err(|status| status_to_dynamo("Abort", status))?;
-        // A request already gone is not an error; an unspecified status is drift.
-        match pb::AbortStatus::try_from(response.status) {
-            Ok(pb::AbortStatus::Aborted | pb::AbortStatus::AlreadyFinished) => Ok(()),
-            _ => Err(protocol_error(
-                &self.peer,
-                format!(
-                    "the server returned an unexpected abort status {}: {}",
-                    response.status, response.message
-                ),
-            )),
-        }
+        self.client
+            .abort_checked(
+                pb::abort_request::Target::RequestId(request_id),
+                RPC_TIMEOUT,
+                |response| {
+                    protocol_error(
+                        &self.peer,
+                        format!(
+                            "the server returned an unexpected abort status {}: {}",
+                            response.status, response.message
+                        ),
+                    )
+                },
+            )
+            .await
     }
 }
 

@@ -11,6 +11,7 @@ use super::*;
 use crate::client::{SupportedInputs, SupportedMedia};
 use crate::test_fixtures::*;
 use dynamo_backend_common::MultimodalItemRef;
+use dynamo_openengine::client::TokenIdsPrompt;
 use serde_json::json;
 
 #[test]

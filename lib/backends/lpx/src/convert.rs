@@ -14,13 +14,15 @@
 
 use tonic_v14 as tonic;
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use dynamo_backend_common::engine::prompt_tokens_details;
 use dynamo_backend_common::{
-    BackendError, CompletionUsage, DynamoError, ErrorType, FinishReason, LLMEngineOutput,
-    PrefillResult, PreprocessedRequest, PromptTokensDetails, StopReason, usage,
+    BackendError, CompletionUsage, DynamoError, ErrorType, LLMEngineOutput, PrefillResult,
+    PreprocessedRequest, usage,
 };
+
+use dynamo_openengine::convert::{self, SamplingPolicy};
 
 use crate::client::{
     engine_shutdown, invalid_argument, is_broken_stream, protocol_error, stream_incomplete,
@@ -37,8 +39,6 @@ pub(crate) fn build_generate_request(
 ) -> Result<pb::GenerateRequest, DynamoError> {
     validate_request(request)?;
 
-    let sampling = &request.sampling_options;
-    let stop = &request.stop_conditions;
     let kv = match request.prefill_result.as_ref() {
         Some(prefill) => Some(pb::KvOptions {
             session: Some(handoff::decode_session(prefill)?),
@@ -54,29 +54,16 @@ pub(crate) fn build_generate_request(
         input: Some(pb::generate_request::Input::TokenIds(pb::TokenIds {
             ids: request.token_ids.as_ref().clone(),
         })),
-        sampling: Some(pb::SamplingParams {
-            temperature: sampling.temperature.map(f64::from),
-            top_p: sampling.top_p.map(f64::from),
-            top_k: normalize_top_k(sampling.top_k),
-            min_p: sampling.min_p.map(f64::from),
-            frequency_penalty: sampling.frequency_penalty.map(f64::from),
-            presence_penalty: sampling.presence_penalty.map(f64::from),
-            repetition_penalty: sampling.repetition_penalty.map(f64::from),
-            seed: normalize_seed(sampling.seed)?,
-            num_sequences: Some(1),
-        }),
-        stopping: Some(pb::StoppingOptions {
-            max_tokens: Some(max_tokens(request, engine.context_length)),
-            // The hybrid engine holds back every stop condition, not only EOS,
-            // until the minimum; the LPU-only engine rejects one.
-            min_tokens: stop.min_tokens,
-            conditions: stop_conditions(request),
-            ignore_eos: stop.ignore_eos,
-            // Both engines reject `true`. The engine withholds the matched
-            // stop token and names it in the finish event, and
-            // `ResponseState` returns it when the frontend keeps its text.
-            include_stop_in_output: Some(false),
-        }),
+        sampling: Some(convert::sampling(
+            request,
+            SamplingPolicy::ForwardNegativeTopK,
+        )?),
+        stopping: Some(convert::stopping(
+            request,
+            Some(max_tokens(request, engine.context_length)),
+            Some(false),
+            false,
+        )),
         // Logprobs are rejected in `validate_request`.
         response: None,
         kv,
@@ -137,21 +124,6 @@ pub(crate) fn trace_headers() -> Vec<(&'static str, String)> {
     headers
 }
 
-/// -1 and 0 mean "all tokens" in Dynamo, as an unset top_k does in
-/// OpenEngine. Any other value is forwarded; the engine rejects a negative
-/// one.
-fn normalize_top_k(top_k: Option<i32>) -> Option<i32> {
-    top_k.filter(|top_k| !matches!(top_k, -1 | 0))
-}
-
-fn normalize_seed(seed: Option<i64>) -> Result<Option<u64>, DynamoError> {
-    seed.map(|seed| {
-        u64::try_from(seed)
-            .map_err(|_| invalid_argument(format!("seed must be non-negative; got {seed}")))
-    })
-    .transpose()
-}
-
 /// The output budget, sent with every request because the LPU-only engine
 /// rejects a request without a positive one.
 ///
@@ -165,31 +137,6 @@ fn max_tokens(request: &PreprocessedRequest, context_length: u32) -> u32 {
         let prompt_tokens = u32::try_from(request.token_ids.len()).unwrap_or(u32::MAX);
         context_length.saturating_sub(prompt_tokens).max(1)
     })
-}
-
-/// Stop token IDs only. Stop strings stay with the Dynamo frontend, which
-/// matches them on the detokenized stream. The LPU-only engine rejects stop
-/// strings and the hybrid engine ignores them, so sending them would only fail
-/// LPU-only requests.
-fn stop_conditions(request: &PreprocessedRequest) -> Vec<pb::StopCondition> {
-    let stop = &request.stop_conditions;
-    // Every list stops generation; see `KeptStops` for which matched tokens
-    // the output keeps.
-    let ids: BTreeSet<u32> = [
-        stop.stop_token_ids.as_ref(),
-        stop.stop_token_ids_hidden.as_ref(),
-        stop.stop_token_ids_visible.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    .flatten()
-    .copied()
-    .collect();
-    ids.into_iter()
-        .map(|id| pb::StopCondition {
-            condition: Some(pb::stop_condition::Condition::StopTokenId(id)),
-        })
-        .collect()
 }
 
 fn validate_request(request: &PreprocessedRequest) -> Result<(), DynamoError> {
@@ -394,16 +341,18 @@ impl ResponseState {
     pub(crate) fn stream_incomplete(&self, message: &str) -> DynamoError {
         stream_incomplete(format!("{} {message}", engine_label(&self.engine_name)))
     }
+}
 
-    pub(crate) fn prompt_tokens(&self) -> u32 {
-        self.prompt_tokens
+impl dynamo_openengine::stream::ResponseHandler for ResponseState {
+    fn token_counts(&self) -> (u32, u32) {
+        (self.prompt_tokens, self.completion_tokens)
     }
 
-    pub(crate) fn completion_tokens(&self) -> u32 {
-        self.completion_tokens
+    fn incomplete(&self) -> DynamoError {
+        self.stream_incomplete("Generate ended before a terminal response")
     }
 
-    pub(crate) fn convert(
+    fn convert(
         &mut self,
         response: pb::GenerateResponse,
     ) -> Result<Option<LLMEngineOutput>, DynamoError> {
@@ -428,13 +377,16 @@ impl ResponseState {
             )),
         }
     }
+}
 
+impl ResponseState {
     fn convert_token(
         &mut self,
         token: pb::TokenOutput,
     ) -> Result<Option<LLMEngineOutput>, DynamoError> {
-        self.check_output_index(token.output_index)?;
-        let token_ids: Vec<u32> = token.tokens.into_iter().map(|info| info.token_id).collect();
+        convert::check_output_index(token.output_index, |message| self.protocol_error(message))?;
+        let (token_ids, _, _) =
+            convert::map_tokens(token.tokens, None, |message| self.protocol_error(message))?;
         if token_ids.is_empty() {
             return Ok(None);
         }
@@ -453,19 +405,11 @@ impl ResponseState {
         finished: pb::GenerationFinished,
         reported: Option<pb::Usage>,
     ) -> Result<LLMEngineOutput, DynamoError> {
-        self.check_output_index(finished.output_index)?;
-        let finish_reason = match pb::FinishReason::try_from(finished.reason).map_err(|_| {
-            self.protocol_error(format!("unknown finish reason {}", finished.reason))
-        })? {
-            pb::FinishReason::Stop => FinishReason::Stop,
-            pb::FinishReason::Length => FinishReason::Length,
-            pb::FinishReason::Cancelled => FinishReason::Cancelled,
-            pb::FinishReason::Unspecified => {
-                return Err(
-                    self.protocol_error("terminal response has an unspecified finish reason")
-                );
-            }
-        };
+        convert::check_output_index(finished.output_index, |message| {
+            self.protocol_error(message)
+        })?;
+        let finish_reason =
+            convert::finish_reason(finished.reason, |message| self.protocol_error(message))?;
         let matched = finished
             .stop_match
             .and_then(|stop_match| stop_match.r#match);
@@ -493,12 +437,12 @@ impl ResponseState {
         // counts fewer tokens than the output carries: the hybrid engine counts
         // the stop token it withholds and the LPU-only engine does not.
         if let Some(reported) = reported {
-            if reported.prompt_tokens != 0 {
-                self.prompt_tokens = reported.prompt_tokens;
-            }
-            if reported.completion_tokens != 0 {
-                self.completion_tokens = reported.completion_tokens.max(self.completion_tokens);
-            }
+            convert::update_usage_counts(
+                &reported,
+                &mut self.prompt_tokens,
+                &mut self.completion_tokens,
+                true,
+            );
             if self.handoff_cached_tokens.is_none() {
                 cached_tokens = reported.cached_prompt_tokens;
             }
@@ -508,35 +452,16 @@ impl ResponseState {
             text,
             index: Some(0),
             finish_reason: Some(finish_reason),
-            stop_reason: matched.map(|matched| match matched {
-                pb::stop_match::Match::StopTokenId(id) | pb::stop_match::Match::EosTokenId(id) => {
-                    StopReason::Int(i64::from(id))
-                }
-                pb::stop_match::Match::StopText(text) => StopReason::String(text),
-            }),
+            stop_reason: matched.map(convert::stop_reason),
             completion_usage: Some(CompletionUsage {
-                prompt_tokens_details: cached_tokens.map(|cached| PromptTokensDetails {
-                    cached_tokens: Some(cached.min(self.prompt_tokens)),
-                    ..Default::default()
-                }),
+                prompt_tokens_details: prompt_tokens_details(
+                    cached_tokens,
+                    Some(self.prompt_tokens),
+                ),
                 ..usage(self.prompt_tokens, self.completion_tokens)
             }),
             ..Default::default()
         })
-    }
-
-    /// The engine streams one sequence and must name it, as the contract
-    /// requires.
-    fn check_output_index(&self, index: Option<u32>) -> Result<(), DynamoError> {
-        match index {
-            Some(0) => Ok(()),
-            Some(index) => {
-                Err(self.protocol_error(format!("received unsupported output index {index}")))
-            }
-            None => Err(self.protocol_error(
-                "response carried no output index; the OpenEngine contract requires one",
-            )),
-        }
     }
 }
 
@@ -584,12 +509,7 @@ pub(crate) fn stream_status(status: tonic::Status) -> DynamoError {
 /// engine sends these; the LPU-only engine reports every failure as a gRPC
 /// status.
 fn engine_error(error: pb::EngineError, engine: &str) -> DynamoError {
-    let code = pb::ErrorCode::try_from(error.code).unwrap_or(pb::ErrorCode::Unspecified);
-    let message = if error.message.trim().is_empty() {
-        format!("{engine} reported engine error {code:?}")
-    } else {
-        format!("{engine} engine error: {}", error.message)
-    };
+    let (code, message) = convert::engine_error_message(&error, engine);
     if error.retryable {
         return engine_shutdown(message);
     }

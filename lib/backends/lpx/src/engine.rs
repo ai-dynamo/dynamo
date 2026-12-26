@@ -11,9 +11,9 @@ use async_trait::async_trait;
 use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig, startup_deadline};
 use dynamo_backend_common::{
     AsyncEngineContext, DynamoError, EngineConfig, GenerateContext, LLMEngine, LLMEngineOutput,
-    LLMEngineOutputExt, MetricsBindings, MetricsCtx, PreprocessedRequest, WorkerConfig, usage,
+    MetricsBindings, MetricsCtx, PreprocessedRequest, WorkerConfig, chunk,
 };
-use futures::stream::BoxStream;
+use dynamo_openengine::stream::{OutputStream, ResponseHandler, StreamPolicy, output_stream};
 use tokio::sync::OnceCell;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -28,13 +28,6 @@ use crate::load;
 use crate::model::{DiscoveredEngine, engine_label, expected_role, role_name};
 
 const ALREADY_STARTED: &str = "the LPX sidecar has already started";
-
-type OutputStream = BoxStream<'static, Result<LLMEngineOutput, DynamoError>>;
-
-/// Terminal output for a cancelled request, with the usage so far.
-fn cancelled(state: &ResponseState) -> LLMEngineOutput {
-    LLMEngineOutput::cancelled().with_usage(usage(state.prompt_tokens(), state.completion_tokens()))
-}
 
 fn single(item: Result<LLMEngineOutput, DynamoError>) -> OutputStream {
     Box::pin(futures::stream::once(async move { item }))
@@ -279,7 +272,7 @@ impl LLMEngine for LpxEngine {
                 }
             }
         };
-        let mut state = ResponseState::new(&request, &self.discovered);
+        let state = ResponseState::new(&request, &self.discovered);
         // A decode leg must dispatch even after cancellation to release staged
         // prefill KV. Cancellation known before dispatch uses a one-token cleanup,
         // and every cleanup dispatch is abandoned after RPC_TIMEOUT.
@@ -320,8 +313,12 @@ impl LLMEngine for LpxEngine {
             drop(dispatched);
             return Ok(single(Err(error)));
         }
-        let mut stream = match dispatched {
-            None => return Ok(single(Ok(cancelled(&state)))),
+        let stream = match dispatched {
+            None => {
+                return Ok(single(Ok(chunk::cancelled_with_usage(
+                    state.token_counts(),
+                ))));
+            }
             Some(Ok(stream)) => stream,
             Some(Err(status)) => {
                 return match dispatch_failure(status) {
@@ -331,55 +328,18 @@ impl LLMEngine for LpxEngine {
             }
         };
 
-        let max_message_size = self.transport.max_message_size_bytes.get();
-        Ok(Box::pin(async_stream::stream! {
-            loop {
-                tokio::select! {
-                    biased;
-                    // Dropping the stream detaches the request in the hybrid
-                    // engine and cancels it in the LPU-only engine. It is
-                    // dropped before the terminal is yielded, so neither
-                    // waits for the consumer to poll again.
-                    _ = &mut request_cancellation => {
-                        drop(stream);
-                        yield Ok(cancelled(&state));
-                        break;
-                    }
-                    _ = &mut shutdown_cancellation => {
-                        drop(stream);
-                        yield Ok(cancelled(&state));
-                        break;
-                    }
-                    message = stream.message() => match message {
-                        Ok(Some(response)) => match state.convert(response) {
-                            Ok(Some(output)) => {
-                                let terminal = output.finish_reason.is_some();
-                                yield Ok(output);
-                                if terminal {
-                                    break;
-                                }
-                            }
-                            Ok(None) => {}
-                            Err(error) => {
-                                yield Err(error);
-                                break;
-                            }
-                        },
-                        Ok(None) => {
-                            yield Err(state.stream_incomplete(
-                                "Generate ended before a terminal response",
-                            ));
-                            break;
-                        }
-                        Err(status) => {
-                            let status = dynamo_backend_common::transport::v14::response_status(status, max_message_size);
-                            yield Err(stream_status(status));
-                            break;
-                        }
-                    },
-                }
-            }
-        }))
+        Ok(output_stream(
+            stream,
+            state,
+            request_cancellation,
+            shutdown_cancellation,
+            StreamPolicy {
+                defer_stop_until_tokens: false,
+                drop_before_cancelled_chunk: true,
+                max_message_size: Some(self.transport.max_message_size_bytes.get()),
+                status: stream_status,
+            },
+        ))
     }
 
     async fn abort(&self, ctx: Arc<dyn AsyncEngineContext>) {

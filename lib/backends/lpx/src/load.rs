@@ -7,8 +7,10 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use dynamo_backend_common::snapshot_publisher::{component_snapshot, snapshot_timestamp_is_fresh};
 use dynamo_backend_common::{ComponentSnapshot, DynamoError, SnapshotPublisher};
-use tokio::time::{Instant, MissedTickBehavior, sleep_until};
+use dynamo_openengine::telemetry::{LoadPollLogging, LoadPollPolicy, poll_load};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::client::{OpenEngineClient, protocol_error};
@@ -22,7 +24,6 @@ pub(crate) const STALENESS_LIMIT: Duration = Duration::from_secs(30);
 pub(crate) const GET_LOAD_TIMEOUT: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_AGE: Duration = Duration::from_secs(5);
-const MAX_CLOCK_SKEW: Duration = Duration::from_secs(1);
 
 /// Rank 0's load from a `GetLoad` answer. It must be fresh and carry exactly
 /// that rank, with no more blocks used than there are.
@@ -31,10 +32,9 @@ pub(crate) fn snapshot(peer: &str, load: pb::LoadInfo) -> Result<ComponentSnapsh
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let fresh = load.timestamp_unix_nanos.map(u128::from).is_some_and(|at| {
-        now.saturating_sub(at) <= MAX_AGE.as_nanos()
-            && at.saturating_sub(now) <= MAX_CLOCK_SKEW.as_nanos()
-    });
+    let fresh = load
+        .timestamp_unix_nanos
+        .is_some_and(|at| snapshot_timestamp_is_fresh(at, now, MAX_AGE));
     if !fresh {
         return Err(protocol_error(peer, "GetLoad returned no fresh load"));
     }
@@ -44,15 +44,8 @@ pub(crate) fn snapshot(peer: &str, load: pb::LoadInfo) -> Result<ComponentSnapsh
             rank.used_kv_blocks,
             rank.total_kv_blocks,
         ) {
-            (Some(RANK), Some(used), Some(total)) if total > 0 && used <= total => {
-                Ok(ComponentSnapshot {
-                    kv_used_blocks: used,
-                    kv_total_blocks: total,
-                    gpu_cache_usage: used as f32 / total as f32,
-                    kv_cache_hit_rate: None,
-                    dp_rank: RANK,
-                })
-            }
+            (Some(RANK), Some(used), Some(total)) => component_snapshot(RANK, used, total)
+                .ok_or_else(|| protocol_error(peer, "GetLoad returned invalid rank 0 counters")),
             _ => Err(protocol_error(
                 peer,
                 "GetLoad returned invalid rank 0 counters",
@@ -73,45 +66,22 @@ pub(crate) async fn poll(
     shutdown: CancellationToken,
     lost: CancellationToken,
 ) {
-    let mut interval = tokio::time::interval(POLL_INTERVAL);
-    interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut stale_at = Instant::now() + STALENESS_LIMIT;
-    let mut warned = false;
-    loop {
-        let load = tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => return,
-            _ = sleep_until(stale_at) => {
-                lost.cancel();
-                return;
-            }
-            load = async {
-                interval.tick().await;
-                client.load(Instant::now() + GET_LOAD_TIMEOUT).await
-            } => load,
-        };
-        let polled = load.and_then(|load| {
-            let load = load
+    poll_load(
+        LoadPollPolicy {
+            interval: POLL_INTERVAL,
+            staleness_limit: STALENESS_LIMIT,
+            logging: LoadPollLogging::Escaped,
+        },
+        publisher,
+        shutdown,
+        lost,
+        || async {
+            let load = client
+                .load(Instant::now() + GET_LOAD_TIMEOUT)
+                .await?
                 .ok_or_else(|| protocol_error(client.peer(), "GetLoad answered UNIMPLEMENTED"))?;
-            snapshot(client.peer(), load)
-        });
-        match polled {
-            Ok(snapshot) => {
-                warned = false;
-                stale_at = Instant::now() + STALENESS_LIMIT;
-                publisher.publish(RANK, snapshot);
-            }
-            // Escaped: the message can carry the engine's status text.
-            Err(error) if !warned => {
-                warned = true;
-                tracing::warn!(
-                    error = %error.to_string().escape_debug(),
-                    "GetLoad poll failed; suppressing repeated warnings"
-                );
-            }
-            Err(error) => {
-                tracing::debug!(error = %error.to_string().escape_debug(), "GetLoad poll failed")
-            }
-        }
-    }
+            snapshot(client.peer(), load).map(|snapshot| [snapshot])
+        },
+    )
+    .await;
 }

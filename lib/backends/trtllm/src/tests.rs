@@ -68,6 +68,7 @@ struct FakeTrtllm {
     kv_sources_served: Arc<AtomicUsize>,
     subagent_affinity: Arc<AtomicBool>,
     disable_events: Arc<AtomicBool>,
+    kv_sources_override: Option<Vec<pb::KvEventSource>>,
     disable_load: Arc<AtomicBool>,
     dp_size: Arc<AtomicU32>,
     hang_load: Arc<AtomicBool>,
@@ -416,6 +417,11 @@ impl pb::control_server::Control for FakeTrtllm {
         if self.disable_events.load(Ordering::SeqCst) {
             return Ok(Response::new(pb::GetKvEventSourcesResponse::default()));
         }
+        if let Some(sources) = &self.kv_sources_override {
+            return Ok(Response::new(pb::GetKvEventSourcesResponse {
+                sources: sources.clone(),
+            }));
+        }
         let dp_size = self.dp_size.load(Ordering::SeqCst).max(1);
         Ok(Response::new(pb::GetKvEventSourcesResponse {
             sources: (0..dp_size)
@@ -549,6 +555,16 @@ fn engine_with_kv_routing(endpoint: &str) -> TrtllmEngine {
         AGG,
     )
     .with_supervision(RoutingSupervision::default())
+}
+
+#[tokio::test]
+async fn openengine_conformance() {
+    let fake = FakeTrtllm::default();
+    fake.kv_routing.store(true, Ordering::SeqCst);
+    let server = FakeServer::start(fake).await;
+    dynamo_backend_common::testing::run_conformance(|| engine_with_kv_routing(&server.endpoint))
+        .await
+        .expect("TensorRT-LLM conformance");
 }
 
 async fn collect(
