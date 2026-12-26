@@ -63,6 +63,7 @@ fn setup_kv_publishers(
     kv_state_endpoint: &EndpointId,
     sources: Vec<KvEventSource>,
     kv_cache_block_size: u32,
+    hash_lookahead_tokens: u32,
     enable_local_indexer: bool,
 ) -> Result<Vec<Arc<KvEventPublisher>>, DynamoError> {
     let mut publishers = Vec::with_capacity(sources.len());
@@ -88,9 +89,7 @@ fn setup_kv_publishers(
                     mm_request_cache_scope: false,
                     idempotent_stores,
                     recurrent_groups: None,
-                    // The registration names only `enable_eagle`, which cannot
-                    // describe a wider lookahead, so nothing is checked here.
-                    hash_lookahead_tokens: None,
+                    hash_lookahead_tokens: Some(hash_lookahead_tokens),
                     recovery: None,
                 }),
                 None,
@@ -165,6 +164,7 @@ pub(crate) async fn setup_publishers(
     dp_ranks: Vec<u32>,
     on_publisher_ready: Option<crate::engine::OnSnapshotPublisherReady>,
     kv_cache_block_size: Option<u32>,
+    hash_lookahead_tokens: u32,
     enable_local_indexer: bool,
     first_token_source: Option<FirstTokenSource>,
 ) -> Result<PublisherHandles, DynamoError> {
@@ -177,6 +177,7 @@ pub(crate) async fn setup_publishers(
             kv_state_endpoint,
             kv_sources,
             block_size,
+            hash_lookahead_tokens,
             enable_local_indexer,
         )?
     } else {
