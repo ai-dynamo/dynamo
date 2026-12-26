@@ -84,7 +84,11 @@ pub fn duplicate_store_warning_count(metrics: &KvIndexerMetrics) -> u64 {
 pub fn stored_parent_not_found_count(metrics: &KvIndexerMetrics) -> u64 {
     metrics
         .kv_cache_events_applied
-        .get_metric_with_label_values(&[METRIC_EVENT_STORED, METRIC_STATUS_PARENT_NOT_FOUND])
+        .get_metric_with_label_values(&[
+            METRIC_EVENT_STORED,
+            METRIC_STATUS_PARENT_NOT_FOUND,
+            "device",
+        ])
         .expect("stored parent-not-found metric should exist")
         .get()
 }

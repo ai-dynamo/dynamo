@@ -536,7 +536,7 @@ Each rejected attempt is counted once in `dynamo_frontend_router_admission_rejec
 
 | Metric | Type | Labels | Description | Status |
 |---|---|---|---|---|
-| `dynamo_component_kv_cache_events_applied` | counter | `status`, `event_type` | KV cache events applied to the router's radix-tree index, including events for lower tiers such as host-pinned memory and disk. See [Metric-specific labels](metric-labels.mdx#metric-specific-labels). | |
+| `dynamo_component_kv_cache_events_applied` | counter | `status`, `event_type`, `tier` | KV cache events applied to the router's radix-tree index, including events for lower tiers such as host-pinned memory and disk, which `tier` tells apart. See [Metric-specific labels](metric-labels.mdx#metric-specific-labels). | |
 | `dynamo_component_kv_cache_event_warnings` | counter | `warning_kind` | Suspicious KV cache events seen by the index, such as duplicate stores. | |
 | `dynamo_component_router_kv_event_source_mismatch_workers` | gauge | `model`, `worker_type`, `target_namespace`, `target_component`, `target_endpoint` | Serving worker DP ranks whose KV event source is missing, ambiguous, or disabled, or that lack an expected recovery target. While the KV event subscription fails, every rank counts. | |
 | `dynamo_component_router_kv_zmq_ingress_sources` | gauge | `state` | KV event sources on the ZMQ event plane, by lifecycle state. | |
@@ -545,7 +545,7 @@ Each rejected attempt is counted once in `dynamo_frontend_router_admission_rejec
 | `dynamo_component_router_remote_indexer_query_failures_total` | counter | `router_id` | Failed overlap queries to a remote indexer. Only with `--use-remote-indexer`. | |
 | `dynamo_component_router_remote_indexer_write_failures_total` | counter | `router_id` | Failed routing-decision writes to a remote indexer. Only with `--use-remote-indexer`. | |
 
-`dynamo_component_kv_cache_events_applied` appears, at zero, once the router builds a local KV index: when the worker-selection policy requests `WorkerInputs::CACHE` or `WorkerInputs::KV_TRANSFER`, and either `--use-remote-indexer` is not set or `--router-predicted-ttl-secs` is set. It counts the KV events workers publish and the router's own predicted stores and expirations, which it makes with KV events disabled or with `--router-predicted-ttl-secs`. With `--router-event-threads 1`, TTL-based predicted events are not counted. The standalone indexer exposes the device-tier-only counter `dynamo_kvrouter_kv_cache_events_applied`; see [Standalone KV Indexer Metrics](#standalone-kv-indexer-metrics).
+`dynamo_component_kv_cache_events_applied` appears, at zero, once the router builds a local KV index: when the worker-selection policy requests `WorkerInputs::CACHE` or `WorkerInputs::KV_TRANSFER`, and either `--use-remote-indexer` is not set or `--router-predicted-ttl-secs` is set. Those are the `tier="device"` series; the series of a lower tier appear with its first event, because the router does not know beforehand which tiers the workers offload to. It counts the KV events workers publish and the router's own predicted stores and expirations, which it makes with KV events disabled or with `--router-predicted-ttl-secs`. With `--router-event-threads 1`, TTL-based predicted events are not counted. The standalone indexer exposes the device-tier-only counter `dynamo_kvrouter_kv_cache_events_applied`; see [Standalone KV Indexer Metrics](#standalone-kv-indexer-metrics).
 
 ### Shared KV Cache
 
@@ -732,7 +732,7 @@ Recorded when live retune is configured (`retune` in the planner configuration),
 | `dynamo_kvindexer_models` | gauge | — | Active model and routing-group indexers. | |
 | `dynamo_kvindexer_workers` | gauge | — | Registered worker instances. | |
 | `dynamo_kvindexer_listeners` | gauge | `status` | ZMQ listeners, by status. | |
-| `dynamo_kvrouter_kv_cache_events_applied` | counter | `event_type`, `status` | KV cache events applied to the index. Device tier only. | |
+| `dynamo_kvrouter_kv_cache_events_applied` | counter | `event_type`, `status`, `tier` | KV cache events applied to the index. Device tier only. | |
 | `dynamo_kvrouter_kv_cache_event_warnings` | counter | `warning_kind` | Suspicious KV cache events seen by the index. | |
 
 ## KV State Agent Metrics
