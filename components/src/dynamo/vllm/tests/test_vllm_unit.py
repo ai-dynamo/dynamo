@@ -3244,10 +3244,10 @@ class TestRealtimeWorkerFlag:
         assert config.realtime is True
         assert config.endpoint_types == "none"
 
-    @pytest.mark.parametrize("endpoint_types", ["realtime,bogus", "realtime,none,chat"])
-    def test_invalid_types_with_realtime_are_rejected(
-        self, mock_vllm_cli, endpoint_types
-    ):
+    @pytest.mark.parametrize(
+        "endpoint_types", ["realtime,bogus", "realtime,none,chat", "chat,completion"]
+    )
+    def test_invalid_types_are_rejected(self, mock_vllm_cli, endpoint_types):
         mock_vllm_cli("--model", "Qwen/Qwen3-0.6B", "--endpoint-types", endpoint_types)
 
         with pytest.raises(ValueError, match="(?i)endpoint type"):
