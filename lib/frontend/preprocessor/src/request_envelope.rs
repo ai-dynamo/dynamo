@@ -371,6 +371,7 @@ impl RequestScope {
             router_config_override: _,
             prefill_result: _,
             encoder_result: _,
+            uuid_peer_cache: _,
             migration_link: _,
             jail_seed: _,
             bootstrap_info: _,

@@ -295,7 +295,11 @@ impl Migration {
 
     /// The retries `request` may make on this pipeline.
     fn retry_limit(&self, request: &PreprocessedRequest) -> u32 {
-        if self.requires_continuation && request.continuation.is_none() {
+        // A replacement stream would wait on the session lock the UUID peer cache holds
+        // for the failed stream, whatever routing mode the workers advertised.
+        if (self.requires_continuation && request.continuation.is_none())
+            || crate::routing_host::uuid_peer_cache_enabled()
+        {
             0
         } else {
             self.migration_limit
