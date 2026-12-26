@@ -193,6 +193,8 @@ These flags control which role this worker plays in a disaggregated deployment. 
   <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>local</Badge> <Badge intent="note" minimal>nixl-write</Badge> <Badge intent="note" minimal>nixl-read</Badge></span>
 
   Environment variable: `DYN_VLLM_EMBEDDING_TRANSFER_MODE`
+
+  With `nixl-write`, the encode worker holds each embedding until a prefill worker claims it. If no claim arrives within `DYN_NIXL_WRITE_UNCLAIMED_TIMEOUT_S` seconds (default `120`), the encode worker frees the embedding and logs `Reclaiming tensor_id ...`. This covers requests that were cancelled or failed, and prefill workers that died. A prefill worker claims an embedding as soon as the encode response arrives, but can then wait up to 60 seconds for buffer space before the claim completes. The value must therefore be finite and greater than 60, or the encode worker fails to start. The default of 120 doubles that wait as a safety margin. It is not a measured latency. If prefill workers log `Timeout while waiting for transfer completion` and encode workers log `Ignoring handshake for reclaimed tensor_id`, raise it. A lower value frees encode GPU memory sooner after a failure.
 </ParamField>
 
 <ParamField path="--embedding-worker" type="boolean" default="false">

@@ -2139,7 +2139,10 @@ class WorkerFactory:
             logger.error(f"Failed to serve encode worker endpoint: {e}")
             raise
         finally:
-            handler.cleanup()
+            try:
+                await handler.drain_pending_sends()
+            finally:
+                handler.cleanup()
 
     async def _create_transcription_worker(
         self,

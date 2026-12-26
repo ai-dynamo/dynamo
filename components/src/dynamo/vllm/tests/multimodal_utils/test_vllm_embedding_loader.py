@@ -3,6 +3,7 @@
 
 """Unit tests for load_multimodal_embeddings in prefill_worker_utils."""
 
+import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -89,34 +90,47 @@ def test_attach_coalesced_embedding_rejects_token_count_mismatch():
         )
 
 
+class _Response:
+    def __init__(self, payload: str):
+        self._payload = payload
+
+    def data(self) -> str:
+        return self._payload
+
+
+async def _encode_response_stream(
+    request_payload: str, transfer: str, ready: asyncio.Event | None = None
+):
+    """Echo the encode request back with a transfer named ``transfer`` per group."""
+    if ready is not None:
+        await ready.wait()
+    response = json.loads(request_payload)
+    for group in response["multimodal_inputs"]:
+        group["serialized_request"] = {
+            "embeddings_shape": [1, 2, 3],
+            "embedding_dtype_str": "float16",
+            "serialized_request": transfer,
+        }
+    yield _Response(json.dumps(response))
+
+
+def _encode_client(round_robin, workers: int = 1) -> Mock:
+    client = Mock()
+    client.instance_ids.return_value = [f"encode-{i}" for i in range(workers)]
+    client.round_robin = AsyncMock(side_effect=round_robin)
+    return client
+
+
 @pytest.mark.asyncio
 async def test_encode_worker_request_carries_image_cache_scope():
     """The prefill-to-encode hop must preserve frontend cache isolation."""
     captured_payloads = []
 
-    class _Response:
-        def __init__(self, payload: str):
-            self._payload = payload
-
-        def data(self) -> str:
-            return self._payload
-
-    async def _response_stream(payload: str):
-        yield _Response(payload)
-
     async def _round_robin(payload: str, *, context=None):
         captured_payloads.append(payload)
-        response = json.loads(payload)
-        response["multimodal_inputs"][0]["serialized_request"] = {
-            "embeddings_shape": [1, 2, 3],
-            "embedding_dtype_str": "float16",
-            "serialized_request": "opaque",
-        }
-        return _response_stream(json.dumps(response))
+        return _encode_response_stream(payload, "opaque")
 
-    client = Mock()
-    client.instance_ids.return_value = ["encode-0"]
-    client.round_robin = AsyncMock(side_effect=_round_robin)
+    client = _encode_client(_round_robin)
 
     receiver = SimpleNamespace(
         receive_embeddings=AsyncMock(
@@ -136,6 +150,87 @@ async def test_encode_worker_request_carries_image_cache_scope():
     assert pending is not None
     assert json.loads(captured_payloads[0])["image_cache_scope"] == "session-42"
     pending.release_all()
+    receiver.release_tensor.assert_called_once_with(7)
+
+
+IMAGES = ["https://example.com/a.png", "https://example.com/b.png"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("slow_batch", [0, 1])
+async def test_finished_batch_is_claimed_while_another_is_still_encoding(
+    monkeypatch, slow_batch
+):
+    """A NIXL-write sender reclaims a transfer left unclaimed too long, so the
+    prefill worker must claim each batch's transfer as soon as it responds."""
+    monkeypatch.setattr(mod, "SPLIT_ENCODE", 1)
+    other_claimed = asyncio.Event()
+    dispatched: list[str] = []
+
+    async def round_robin(payload: str, *, context=None):
+        batch = len(dispatched)
+        dispatched.append(f"batch-{batch}")
+        # The slow batch can only respond after the other batch is claimed.
+        ready = other_claimed if batch == slow_batch else None
+        return _encode_response_stream(payload, f"batch-{batch}", ready)
+
+    claimed: list[str] = []
+
+    async def receive(request):
+        claimed.append(request.serialized_request)
+        if request.serialized_request != f"batch-{slow_batch}":
+            other_claimed.set()
+        tensor_id = int(request.serialized_request[-1])
+        return tensor_id, torch.full((1, 2, 3), tensor_id, dtype=DTYPE)
+
+    receiver = SimpleNamespace(
+        receive_embeddings=AsyncMock(side_effect=receive), release_tensor=Mock()
+    )
+    groups, pending = await asyncio.wait_for(
+        mod._fetch_from_encode_workers(
+            _encode_client(round_robin, workers=2), IMAGES, "req-1", receiver
+        ),
+        timeout=5,
+    )
+
+    assert claimed == [f"batch-{1 - slow_batch}", f"batch-{slow_batch}"]
+    # Groups keep dispatch order whatever order the batches respond in.
+    assert [int(g.loaded_embedding[0, 0, 0]) for g in groups] == [0, 1]
+    assert pending is not None
+    pending.release_all()
+    assert sorted(c.args[0] for c in receiver.release_tensor.call_args_list) == [0, 1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("failure", ["encode", "receive"])
+async def test_failure_releases_embeddings_already_received(monkeypatch, failure):
+    monkeypatch.setattr(mod, "SPLIT_ENCODE", 1)
+
+    async def failed_stream():
+        raise RuntimeError("encode failed")
+        yield  # pragma: no cover - makes this an async generator
+
+    async def round_robin(payload: str, *, context=None):
+        if failure == "encode" and "b.png" in payload:
+            return failed_stream()
+        transfer = "batch-1" if "b.png" in payload else "batch-0"
+        return _encode_response_stream(payload, transfer)
+
+    async def receive(request):
+        if request.serialized_request == "batch-1":
+            raise RuntimeError("receive failed")
+        return 7, torch.zeros(1, 2, 3, dtype=DTYPE)
+
+    receiver = SimpleNamespace(
+        receive_embeddings=AsyncMock(side_effect=receive), release_tensor=Mock()
+    )
+    with pytest.raises(RuntimeError, match=f"{failure} failed"):
+        await mod._fetch_from_encode_workers(
+            _encode_client(round_robin, workers=2), IMAGES, "req-1", receiver
+        )
+
     receiver.release_tensor.assert_called_once_with(7)
 
 

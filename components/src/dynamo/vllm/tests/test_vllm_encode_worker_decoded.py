@@ -3,9 +3,12 @@
 
 """Unit tests for encode-worker multimodal helpers."""
 
+import asyncio
 import base64
+import gc
 import importlib.util
 import logging
+import weakref
 from io import BytesIO
 from types import SimpleNamespace
 
@@ -121,7 +124,87 @@ async def test_encode_worker_image_cache_capacity_follows_env(
             assert keys[-1] in loader._image_cache
     finally:
         handler.cleanup()
-        await handler.send_complete_checker_task
+        assert not handler._pending_sends
+
+
+async def test_stuck_transfer_does_not_pin_later_transfer_buffers():
+    handler = EncodeWorkerHandler.__new__(EncodeWorkerHandler)
+    handler._pending_sends = set()
+    loop = asyncio.get_running_loop()
+    stuck_future, sent_future = loop.create_future(), loop.create_future()
+    stuck, sent = torch.empty(4), torch.empty(4)
+    stuck_ref, sent_ref = weakref.ref(stuck), weakref.ref(sent)
+    handler._keep_alive_until_sent(stuck_future, stuck)
+    handler._keep_alive_until_sent(sent_future, sent)
+    del stuck, sent
+
+    sent_future.set_result(None)
+    for _ in range(3):
+        await asyncio.sleep(0)
+    gc.collect()
+
+    assert sent_ref() is None
+    assert stuck_ref() is not None
+    pending = list(handler._pending_sends)
+    handler.cleanup()
+    await asyncio.gather(*pending, return_exceptions=True)
+    assert not handler._pending_sends
+
+
+async def test_failed_transfer_is_logged_and_released(caplog):
+    handler = EncodeWorkerHandler.__new__(EncodeWorkerHandler)
+    handler._pending_sends = set()
+    failed = asyncio.get_running_loop().create_future()
+    handler._keep_alive_until_sent(failed, torch.empty(4))
+    (task,) = handler._pending_sends
+
+    failed.set_exception(RuntimeError("nixl write failed"))
+    with caplog.at_level(logging.ERROR, logger=encode_worker_handler.__name__):
+        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.sleep(0)
+
+    assert not handler._pending_sends
+    assert "Embedding transfer failed" in caplog.text
+    assert "nixl write failed" in caplog.text
+
+
+class _FakeReadableOperation:
+    """Like ``ReadableOperation``: deregisters its source when collected."""
+
+    def __init__(self, name: str, events: list[str]):
+        self.name, self.events, self.read_done = name, events, asyncio.Event()
+        weakref.finalize(self, events.append, f"{name} deregistered")
+
+    async def wait_for_completion(self) -> None:
+        await self.read_done.wait()
+        self.events.append(f"{self.name} read")
+
+
+async def test_drain_keeps_read_sources_registered_until_read_or_timeout(caplog):
+    handler = EncodeWorkerHandler.__new__(EncodeWorkerHandler)
+    handler._pending_sends = set()
+    events: list[str] = []
+    finished = _FakeReadableOperation("finished", events)
+    stuck = _FakeReadableOperation("stuck", events)
+    # As with NIXL_READ, the pending wait is the only owner of each operation.
+    handler._keep_alive_until_sent(finished.wait_for_completion(), torch.empty(4))
+    handler._keep_alive_until_sent(stuck.wait_for_completion(), torch.empty(4))
+    asyncio.get_running_loop().call_later(0.05, finished.read_done.set)
+    del finished, stuck
+
+    with caplog.at_level(logging.WARNING, logger=encode_worker_handler.__name__):
+        await handler.drain_pending_sends(timeout=0.5)
+    gc.collect()
+
+    # The finished source outlived its read; the stuck one is still registered.
+    assert events == ["finished read", "finished deregistered"]
+    assert "1 embedding transfer(s) still pending" in caplog.text
+
+    (stuck_wait,) = handler._pending_sends
+    handler.cleanup()
+    await asyncio.gather(stuck_wait, return_exceptions=True)
+    assert stuck_wait.cancelled()
+    assert not handler._pending_sends
 
 
 @pytest.mark.asyncio
