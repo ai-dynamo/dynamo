@@ -30,7 +30,7 @@ Each process creates its own runtime. Components in one deployment use the same 
 
 ### Local Worker Inhibition
 
-After a routed request fails, the local runtime temporarily inhibits the failed worker while service discovery catches up. `DYN_RUNTIME_INHIBITED_DURATION_SECS` controls this interval and defaults to 5 seconds. Discovery remains authoritative and can restore or remove the worker before the timer expires.
+After a routed request fails, the local runtime inhibits the failed worker while service discovery catches up. `DYN_RUNTIME_INHIBITED_DURATION_SECS` sets how long, and defaults to 5 seconds. Each worker's timer starts at its own failure, and discovery can remove the worker earlier but does not restore it early. When the timer expires, the worker receives one probe request. The probe succeeds when its first response item has no error, and the worker then takes its full share of traffic again. If the probe fails with an error that inhibits workers, the worker is inhibited for another full interval. If the probe ends any other way, such as a cancellation, a different error, or a response with no items, the next request probes the worker. While the probe is in flight, other requests go to the other workers, or to the probing worker when it is the only one left.
 
 ## Discovery Plane
 

@@ -8,11 +8,11 @@ use serde::{Deserialize, Serialize};
 use tracing::Instrument;
 
 use super::{
-    PinnedRoute, PushRouter, RouterMode, occupancy::track_occupancy_stream,
-    transport::TransportFallback,
+    PinnedRoute, PushRouter, RouterMode, fault_detection::track_probe,
+    occupancy::track_occupancy_stream, transport::TransportFallback,
 };
 use crate::{
-    component::Instance,
+    component::{Instance, InstanceProbe},
     dynamo_nvtx_request_range,
     engine::{AsyncEngine, AsyncEngineContextProvider, Data},
     metrics::frontend_perf::{STAGE_DURATION_SECONDS, STAGE_ROUTE},
@@ -76,7 +76,7 @@ where
     where
         F: FnOnce(&mut T, &Instance) -> anyhow::Result<M>,
     {
-        let selected = self.select_by(mode, Some(request.content()))?;
+        let (selected, probe) = self.select_claiming(mode, Some(request.content()))?;
         tracing::info!(
             router_mode = mode.telemetry_label(),
             worker_id = selected.instance_id,
@@ -84,8 +84,14 @@ where
             load = selected.load,
             "Selected worker"
         );
-        self.dispatch_selected(selected.instance_id, request, selected.reservation, prepare)
-            .await
+        self.dispatch_selected(
+            selected.instance_id,
+            request,
+            selected.reservation,
+            probe,
+            prepare,
+        )
+        .await
     }
 
     /// Issue a request to exactly one endpoint without transport fallback.
@@ -293,6 +299,7 @@ where
         instance_id: u64,
         request: SingleIn<T>,
         mut reservation: Option<OccupancyReservation>,
+        mut probe: Option<InstanceProbe>,
         prepare: F,
     ) -> anyhow::Result<(M, ManyOut<U>)>
     where
@@ -308,6 +315,8 @@ where
                     if let Some(reservation) = reservation.as_mut() {
                         reservation.retarget(instance.id());
                     }
+                    // A transport fallback to another worker does not probe this one.
+                    probe = probe.take().filter(|_| instance.id() == instance_id);
                     prepare(request, instance)
                 },
             )
@@ -316,7 +325,7 @@ where
             Some(reservation) => track_occupancy_stream(reservation, stream),
             None => stream,
         };
-        Ok((metadata, stream))
+        Ok((metadata, track_probe(stream, probe)))
     }
 
     async fn dispatch_unprepared(
@@ -411,13 +420,14 @@ where
             .observe(route_start.elapsed().as_secs_f64());
 
         let _nvtx_transport = dynamo_nvtx_request_range!(transport_kind, &request_id);
+        let probe = self.client.begin_probe(instance_id).into_probe();
         let stream = self
             .addressed
             .generate(request)
             .instrument(route_span.clone())
             .await;
         let stream = self.wrap_with_fault_detection(stream, instance_id, route_span)?;
-        Ok((metadata, stream))
+        Ok((metadata, track_probe(stream, probe)))
     }
 
     /// Bidirectional sibling of [`Self::dispatch_with_fault_detection`].
@@ -426,7 +436,9 @@ where
         instance_id: u64,
         input: ManyIn<T>,
         mut reservation: Option<OccupancyReservation>,
+        probe: Option<InstanceProbe>,
     ) -> anyhow::Result<ManyOut<U>> {
+        let selected_id = instance_id;
         let route_start = Instant::now();
         let request_id = input.context().id().to_string();
         let route_trace_context = get_route_trace_context(&input);
@@ -473,11 +485,18 @@ where
             .observe(route_start.elapsed().as_secs_f64());
 
         let _nvtx_transport = dynamo_nvtx_request_range!(transport_kind, &request_id);
+        // A transport fallback to another worker does not probe the selected one.
+        let probe = probe
+            .filter(|_| instance_id == selected_id)
+            .or_else(|| self.client.begin_probe(instance_id).into_probe());
         let setup = self
             .addressed
             .generate_bidirectional(instance, address, input);
         let stream = instrument_bidirectional_setup(&route_span, setup).await;
-        let stream = self.wrap_with_fault_detection(stream, instance_id, route_span)?;
+        let stream = track_probe(
+            self.wrap_with_fault_detection(stream, instance_id, route_span)?,
+            probe,
+        );
         Ok(match reservation {
             Some(reservation) => track_occupancy_stream(reservation, stream),
             None => stream,
@@ -544,7 +563,7 @@ where
             }
         };
 
-        let selected = self.select_by(mode, None)?;
+        let (selected, probe) = self.select_claiming(mode, None)?;
         // The route span that `bidirectional_dispatch` opens records the worker and the mode.
         tracing::debug!(
             router_mode = mode.telemetry_label(),
@@ -553,7 +572,7 @@ where
             load = selected.load,
             "Selected worker"
         );
-        self.bidirectional_dispatch(selected.instance_id, input, selected.reservation)
+        self.bidirectional_dispatch(selected.instance_id, input, selected.reservation, probe)
             .await
     }
 }
@@ -570,7 +589,7 @@ mod tests {
     use super::*;
     use crate::{
         DistributedRuntime, Runtime,
-        component::Client,
+        component::{Client, ProbeClaim},
         distributed::DistributedConfig,
         error::{ErrorType, match_error_chain},
         pipeline::{
@@ -872,7 +891,7 @@ mod tests {
         let input: ManyIn<u64> =
             Context::new(RequestStream::new(Box::pin(tokio_stream::iter(vec![1u64]))));
         let session = router
-            .bidirectional_dispatch(stale_id, input, Some(reservation))
+            .bidirectional_dispatch(stale_id, input, Some(reservation), None)
             .await
             .unwrap();
 
@@ -1251,5 +1270,322 @@ mod tests {
             None,
             "routers without fault detection must not bound dispatch"
         );
+    }
+
+    /// Fails, or holds open, every request to one worker; answers the others at once.
+    struct FlakyWorkerDispatch {
+        broken: u64,
+        fail: std::sync::atomic::AtomicBool,
+        hits: std::sync::Mutex<std::collections::HashMap<u64, usize>>,
+        held: std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<TestResponse>>>,
+    }
+
+    impl FlakyWorkerDispatch {
+        fn hits(&self, instance_id: u64) -> usize {
+            self.hits
+                .lock()
+                .unwrap()
+                .get(&instance_id)
+                .copied()
+                .unwrap_or(0)
+        }
+
+        /// Answer every held request to the broken worker with one successful item.
+        fn answer_held(&self) {
+            for tx in self.held.lock().unwrap().drain(..) {
+                let _ = tx.send(TestResponse { error: None });
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl StreamingDispatch<u64, TestResponse> for FlakyWorkerDispatch {
+        async fn generate(
+            &self,
+            request: SingleIn<AddressedRequest<u64>>,
+        ) -> Result<ManyOut<TestResponse>, Error> {
+            let (addressed, _ctx) = request.transfer(());
+            let instance_id = addressed.into_parts().2.unwrap().id();
+            *self.hits.lock().unwrap().entry(instance_id).or_default() += 1;
+            if instance_id != self.broken {
+                return Ok(RecordingDispatch::canned_stream());
+            }
+            if self.fail.load(Ordering::Relaxed) {
+                return Err(crate::error::DynamoError::builder()
+                    .error_type(ErrorType::CannotConnect)
+                    .message("worker still broken")
+                    .build()
+                    .into());
+            }
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            self.held.lock().unwrap().push(tx);
+            let ctx: Arc<dyn crate::engine::AsyncEngineContext> =
+                Arc::new(crate::pipeline::context::Controller::default());
+            Ok(crate::pipeline::ResponseStream::new(
+                Box::pin(tokio_stream::wrappers::UnboundedReceiverStream::new(rx)),
+                ctx,
+            ))
+        }
+
+        async fn generate_bidirectional(
+            &self,
+            _instance: Instance,
+            _address: String,
+            _input: ManyIn<u64>,
+        ) -> Result<ManyOut<TestResponse>, Error> {
+            Ok(RecordingDispatch::canned_stream())
+        }
+    }
+
+    const INHIBIT: std::time::Duration = std::time::Duration::from_millis(500);
+    const HEALTHY: u64 = 1;
+    const BROKEN: u64 = 2;
+
+    struct FlakyPair {
+        rt: Runtime,
+        client: Client,
+        router: Arc<PushRouter<u64, TestResponse>>,
+        dispatch: Arc<FlakyWorkerDispatch>,
+        _source: tokio::sync::watch::Sender<Vec<Instance>>,
+    }
+
+    /// A round-robin router over a healthy and a broken worker, inhibiting for `INHIBIT`.
+    async fn flaky_pair(namespace: &str) -> FlakyPair {
+        flaky_workers(namespace, &[HEALTHY, BROKEN]).await
+    }
+
+    async fn flaky_workers(namespace: &str, instance_ids: &[u64]) -> FlakyPair {
+        let rt = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let endpoint = drt
+            .namespace(namespace.to_string())
+            .unwrap()
+            .component("backend".to_string())
+            .unwrap()
+            .endpoint("generate".to_string());
+        let instance = |instance_id| Instance {
+            namespace: namespace.to_string(),
+            component: "backend".into(),
+            endpoint: "generate".into(),
+            instance_id,
+            transport: crate::component::TransportType::Nats("test.subject".into()),
+            device_type: None,
+            request_plane_codec: None,
+        };
+        let (client, source) = Client::for_test_instances(
+            endpoint,
+            instance_ids.iter().map(|id| instance(*id)).collect(),
+            INHIBIT,
+        );
+        let dispatch = Arc::new(FlakyWorkerDispatch {
+            broken: BROKEN,
+            fail: Default::default(),
+            hits: Default::default(),
+            held: Default::default(),
+        });
+        let router = PushRouter::<u64, TestResponse>::from_client_with_options(
+            client.clone(),
+            RouterMode::RoundRobin,
+            PushRouterOptions {
+                selectors: Some(test_selectors()),
+                dispatch: Some(dispatch.clone()),
+                ..PushRouterOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        FlakyPair {
+            rt,
+            client,
+            router: Arc::new(router),
+            dispatch,
+            _source: source,
+        }
+    }
+
+    impl FlakyPair {
+        async fn inhibit_and_wait_for_return(&self) -> std::time::Duration {
+            let down_at = tokio::time::Instant::now();
+            self.client.report_instance_down(BROKEN);
+            assert!(!self.client.instance_ids_free().contains(&BROKEN));
+            self.wait_until_free().await;
+            down_at.elapsed()
+        }
+
+        /// Wait, at most 5 s, until the broken worker is free for selection.
+        async fn wait_until_free(&self) {
+            let wait = async {
+                while !self.client.instance_ids_free().contains(&BROKEN) {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(5), wait)
+                .await
+                .expect("the broken worker never returned to routing");
+        }
+
+        /// Route `n` requests before any of them returns, keeping their streams open.
+        async fn burst(&self, n: usize) -> Vec<anyhow::Result<ManyOut<TestResponse>>> {
+            let mut streams = Vec::with_capacity(n);
+            for _ in 0..n {
+                streams.push(self.router.generate(SingleIn::new(0u64)).await);
+            }
+            streams
+        }
+    }
+
+    /// The inhibit lasts its configured duration even when the failure lands late in the
+    /// shared reconcile tick.
+    #[tokio::test]
+    async fn inhibit_lasts_the_configured_duration_whatever_the_tick_phase() {
+        let pair = flaky_pair("inhibit_tick_phase").await;
+        // The monitor's first pass ran at construction; fail 390 ms into its 500 ms sleep.
+        tokio::time::sleep(INHIBIT - std::time::Duration::from_millis(110)).await;
+        for cycle in 0..3 {
+            let inhibited = pair.inhibit_and_wait_for_return().await;
+            assert!(
+                inhibited >= INHIBIT,
+                "cycle {cycle}: inhibited for {inhibited:?}, configured {INHIBIT:?}"
+            );
+        }
+        pair.rt.shutdown();
+    }
+
+    /// Right after the inhibit expires, a burst sends one probe to the worker, not its full
+    /// share. A dropped probe lets one more through; a successful one restores the share.
+    #[tokio::test]
+    async fn half_open_worker_takes_one_request_until_the_probe_succeeds() {
+        let pair = flaky_pair("half_open_one_probe").await;
+        pair.inhibit_and_wait_for_return().await;
+        let probe = pair.burst(100).await;
+        assert_eq!(pair.dispatch.hits(BROKEN), 1, "one probe in flight");
+        assert_eq!(pair.dispatch.hits(HEALTHY), 99);
+
+        drop(probe);
+        let streams = pair.burst(10).await;
+        assert_eq!(pair.dispatch.hits(BROKEN), 2, "a dropped probe reopens it");
+
+        pair.dispatch.answer_held();
+        for stream in streams {
+            let item = stream.unwrap().next().await.expect("one item");
+            assert!(item.error.is_none());
+        }
+        let _streams = pair.burst(100).await;
+        assert_eq!(
+            pair.dispatch.hits(BROKEN),
+            2 + 50,
+            "full share after success"
+        );
+        pair.rt.shutdown();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_probe_inhibits_again_for_the_full_duration() {
+        let pair = flaky_pair("probe_failure").await;
+        pair.inhibit_and_wait_for_return().await;
+        // Fail the probe late in the shared reconcile tick.
+        tokio::time::sleep(INHIBIT * 3 / 5).await;
+        pair.dispatch.fail.store(true, Ordering::Relaxed);
+        let failed_at = tokio::time::Instant::now();
+        let results = pair.burst(2).await;
+        assert_eq!(pair.dispatch.hits(BROKEN), 1);
+        assert_eq!(results.iter().filter(|result| result.is_err()).count(), 1);
+        assert!(
+            !pair.client.instance_ids_free().contains(&BROKEN),
+            "inhibited again"
+        );
+
+        pair.wait_until_free().await;
+        let inhibited = failed_at.elapsed();
+        assert_eq!(pair.dispatch.hits(BROKEN), 1, "no traffic while inhibited");
+        assert!(
+            inhibited >= INHIBIT,
+            "inhibited again for {inhibited:?}, configured {INHIBIT:?}"
+        );
+        pair.rt.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn concurrent_burst_sends_at_most_one_probe() {
+        let pair = flaky_pair("half_open_concurrent_burst").await;
+        pair.inhibit_and_wait_for_return().await;
+        let start = Arc::new(tokio::sync::Barrier::new(100));
+        let tasks: Vec<_> = (0..100)
+            .map(|_| {
+                let (router, start) = (pair.router.clone(), start.clone());
+                tokio::spawn(async move {
+                    start.wait().await;
+                    router.generate(SingleIn::new(0u64)).await
+                })
+            })
+            .collect();
+        let streams = futures::future::try_join_all(tasks).await.unwrap();
+        assert!(streams.iter().all(|stream| stream.is_ok()));
+        assert_eq!(
+            pair.dispatch.hits(BROKEN),
+            1,
+            "one probe in a concurrent burst"
+        );
+        pair.rt.shutdown();
+    }
+
+    #[tokio::test]
+    async fn lone_probing_worker_still_takes_requests() {
+        let pair = flaky_workers("half_open_lone_worker", &[BROKEN]).await;
+        pair.inhibit_and_wait_for_return().await;
+        let streams = pair.burst(3).await;
+        assert!(streams.iter().all(|stream| stream.is_ok()));
+        assert_eq!(pair.dispatch.hits(BROKEN), 3);
+        pair.rt.shutdown();
+    }
+
+    /// A probe from before a re-inhibit must not release the claim of the newer probe.
+    #[tokio::test(start_paused = true)]
+    async fn stale_probe_does_not_release_a_newer_claim() {
+        let pair = flaky_pair("stale_probe_claim").await;
+        pair.inhibit_and_wait_for_return().await;
+        let ProbeClaim::Claimed(first) = pair.client.begin_probe(BROKEN) else {
+            panic!("the half-open worker should be claimable");
+        };
+        assert!(
+            pair.router.ensure_routable(BROKEN).is_ok(),
+            "pinned requests still reach it"
+        );
+
+        pair.inhibit_and_wait_for_return().await;
+        let ProbeClaim::Claimed(second) = pair.client.begin_probe(BROKEN) else {
+            panic!("the half-open worker should be claimable again");
+        };
+        drop(first);
+        assert!(matches!(pair.client.begin_probe(BROKEN), ProbeClaim::Busy));
+        assert!(!pair.client.instance_ids_free().contains(&BROKEN));
+        drop(second);
+        assert!(pair.client.instance_ids_free().contains(&BROKEN));
+        pair.rt.shutdown();
+    }
+
+    /// A probe stream that never yields stops holding the worker back after the inhibit
+    /// duration; the next request probes it, and the old stream's drop changes nothing.
+    #[tokio::test(start_paused = true)]
+    async fn silent_probe_expires_after_the_inhibit_duration() {
+        let pair = flaky_pair("silent_probe_expiry").await;
+        pair.inhibit_and_wait_for_return().await;
+        let silent = pair.burst(2).await;
+        assert_eq!(pair.dispatch.hits(BROKEN), 1);
+        assert!(!pair.client.instance_ids_free().contains(&BROKEN));
+
+        tokio::time::sleep(INHIBIT).await;
+        let _next = pair.burst(2).await;
+        assert_eq!(
+            pair.dispatch.hits(BROKEN),
+            2,
+            "a fresh probe after the deadline"
+        );
+        drop(silent);
+        assert!(matches!(pair.client.begin_probe(BROKEN), ProbeClaim::Busy));
+        assert!(!pair.client.instance_ids_free().contains(&BROKEN));
+        pair.rt.shutdown();
     }
 }

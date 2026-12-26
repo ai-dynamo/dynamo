@@ -9,6 +9,7 @@ use tokio_stream::StreamExt;
 
 use super::PushRouter;
 use crate::{
+    component::InstanceProbe,
     engine::{AsyncEngineContextProvider, Data, ResponseStream},
     error::{BackendError, DynamoError, ErrorType, match_error_chain},
     pipeline::{
@@ -18,6 +19,32 @@ use crate::{
     },
     protocols::maybe_error::MaybeError,
 };
+
+/// Resolve the probe of a half-open worker at its first item: a successful item restores
+/// the worker. An error item, EOF or a dropped stream leaves it half-open for the next
+/// request, unless an inhibiting error has already inhibited it again.
+pub(super) fn track_probe<U: Data + MaybeError>(
+    stream: ManyOut<U>,
+    probe: Option<InstanceProbe>,
+) -> ManyOut<U> {
+    let Some(probe) = probe else {
+        return stream;
+    };
+    let engine_ctx = stream.context();
+    let stream = async_stream::stream! {
+        let mut stream = stream;
+        let mut probe = Some(probe);
+        while let Some(res) = stream.next().await {
+            if let Some(probe) = probe.take()
+                && res.err().is_none()
+            {
+                probe.succeeded();
+            }
+            yield res;
+        }
+    };
+    ResponseStream::new(Box::pin(stream), engine_ctx)
+}
 
 /// The stable reason of a worker's overload refusal.
 ///
