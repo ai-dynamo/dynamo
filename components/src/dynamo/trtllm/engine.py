@@ -3,8 +3,9 @@
 
 import enum
 import logging
+import os
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
 from typing import Any, Optional
 
@@ -21,6 +22,45 @@ logger = logging.getLogger(__name__)
 # (missing @register_vision_encoder). These handle vision encoding
 # inside the main model (prefill/decode) instead.
 _UNSUPPORTED_STANDALONE_ENCODER_ARCHS = {"Llama4ForConditionalGeneration"}
+STATIC_PROFILE_SCHEDULE_ENV = "TLLM_PROFILE_START_STOP"
+
+
+def _controller_has_static_profile_schedule(llm: Any) -> Optional[bool]:
+    executor = getattr(llm, "_executor", None)
+    engine = getattr(executor, "engine", None)
+    controller = getattr(engine, "_profile_controller", None)
+    if controller is None:
+        controller = getattr(engine, "_profiler", None)
+    if controller is None:
+        return None
+    env_starts = getattr(controller, "_env_start_iters", None)
+    env_stops = getattr(controller, "_env_stop_iters", None)
+    if isinstance(env_starts, (set, frozenset)) or isinstance(
+        env_stops, (set, frozenset)
+    ):
+        return bool(env_starts) or bool(env_stops)
+    starts = getattr(controller, "profile_start_iters", None)
+    stops = getattr(controller, "profile_stop_iters", None)
+    if isinstance(starts, (set, frozenset)) or isinstance(stops, (set, frozenset)):
+        return bool(starts) or bool(stops)
+    return None
+
+
+def _resolve_initialized_static_profile_schedule(
+    llm: Any = None,
+    env_overrides: Any = None,
+) -> bool:
+    if (
+        isinstance(env_overrides, Mapping)
+        and STATIC_PROFILE_SCHEDULE_ENV in env_overrides
+    ):
+        override_value = env_overrides[STATIC_PROFILE_SCHEDULE_ENV]
+        env_configured = (
+            bool(str(override_value)) if override_value is not None else False
+        )
+    else:
+        env_configured = bool(os.environ.get(STATIC_PROFILE_SCHEDULE_ENV))
+    return env_configured or bool(_controller_has_static_profile_schedule(llm))
 
 
 class Backend(str, enum.Enum):
@@ -37,6 +77,7 @@ class TensorRTLLMEngine:
     ) -> None:
         self._llm: Optional[LLM] = None
         self._health_monitor: Optional[TrtllmEngineMonitor] = None
+        self._static_profile_schedule_configured: Optional[bool] = None
         self.disaggregation_mode = (
             disaggregation_mode
             if disaggregation_mode is not None
@@ -59,6 +100,11 @@ class TensorRTLLMEngine:
     def encoder_available(self) -> bool:
         """Whether the multimodal encoder LLM is initialized."""
         return self._llm is not None
+
+    @property
+    def static_profile_schedule_configured(self) -> Optional[bool]:
+        """Whether TLLM_PROFILE_START_STOP was set when the engine initialized."""
+        return self._static_profile_schedule_configured
 
     async def initialize(self) -> None:
         if not self._llm:
@@ -94,10 +140,21 @@ class TensorRTLLMEngine:
                 # MultimodalEncoder and LLM both inherit from BaseLLM in TRT-LLM,
                 # so storing either in self._llm is valid.
                 self._llm = MultimodalEncoder(**encoder_kwargs)
+                self._static_profile_schedule_configured = (
+                    _resolve_initialized_static_profile_schedule(self._llm)
+                )
             else:
                 # Prefill/decode workers: initialize standard TRT-LLM `LLM` with full engine_args
                 # (model path, backend settings, KV cache config, disaggregation settings, etc.)
                 self._llm = self._llm_cls(**self.engine_args)
+                # Snapshot after construction so TRT-LLM's env_overrides and cached
+                # in-process ProfileController state are both reflected.
+                self._static_profile_schedule_configured = (
+                    _resolve_initialized_static_profile_schedule(
+                        self._llm,
+                        self.engine_args.get("env_overrides"),
+                    )
+                )
 
     async def cleanup(self) -> None:
         await self.stop_health_monitor()
@@ -111,6 +168,7 @@ class TensorRTLLMEngine:
                 logging.error(f"Error during shutdown: {e}")
             finally:
                 self._llm = None
+                self._static_profile_schedule_configured = None
 
     @property
     def llm(self) -> BaseLLM:
