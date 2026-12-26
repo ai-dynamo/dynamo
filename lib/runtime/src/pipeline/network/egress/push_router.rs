@@ -102,6 +102,7 @@ where
     /// Optional cache index for direct multimodal embedding cache lookups.
     /// Read only by `RouterMode::DeviceAwareWeighted`, before its selector runs.
     multimodal_cache_indexer: Option<Arc<dyn MultimodalCacheIndex>>,
+    _cache_watcher: Option<Arc<watchers::CacheWatcher>>,
 
     /// Optional typed request extractor for multimodal embedding cache keys.
     multimodal_cache_key_extractor: Option<MultimodalCacheKeyExtractor<T>>,
@@ -319,13 +320,13 @@ where
         );
 
         // Drop stale cache-index entries when workers leave discovery.
-        if let Some(indexer) = multimodal_cache_indexer.clone() {
+        let cache_watcher = multimodal_cache_indexer.as_ref().map(|indexer| {
             spawn_multimodal_cache_cleanup_watcher(
                 client.endpoint.clone(),
                 indexer,
                 client.endpoint.drt().primary_token(),
-            );
-        }
+            )
+        });
         Ok(Self {
             client,
             addressed,
@@ -335,6 +336,7 @@ where
             response_timeout: response_inactivity_timeout(),
             establish_timeout: response_stream_establish_timeout(),
             occupancy_state,
+            _cache_watcher: cache_watcher,
             multimodal_cache_indexer,
             multimodal_cache_key_extractor,
             _phantom: PhantomData,

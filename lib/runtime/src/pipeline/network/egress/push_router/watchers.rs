@@ -1,7 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{future::Future, hash::Hash, sync::Arc};
+use std::{
+    future::Future,
+    hash::Hash,
+    sync::{Arc, Weak},
+};
 
 use serde::{Deserialize, Serialize};
 use tokio_stream::StreamExt as _;
@@ -38,9 +42,11 @@ impl RuntimeEndpointId {
     }
 }
 
-/// At most one multimodal cache cleanup watcher per runtime endpoint.
+type CacheWatcherKey = (RuntimeEndpointId, usize);
+
+/// Routers share a cleanup watcher only for the same endpoint and index.
 static ENDPOINT_CACHE_INDEXER_WATCHER_ACTIVE: std::sync::OnceLock<
-    dashmap::DashMap<RuntimeEndpointId, ()>,
+    dashmap::DashMap<CacheWatcherKey, Weak<CacheWatcher>>,
 > = std::sync::OnceLock::new();
 
 /// Releases a watcher dedup entry on every exit path, including panic.
@@ -57,35 +63,24 @@ impl<K: Eq + Hash + 'static> Drop for GuardRelease<K> {
     }
 }
 
-fn spawn_endpoint_watcher<K, F, Fut>(
-    active_map: &'static std::sync::OnceLock<dashmap::DashMap<K, ()>>,
-    key: K,
+fn spawn_endpoint_watcher<F, Fut>(
+    guard: impl Send + 'static,
     endpoint: Endpoint,
     cancel_token: tokio_util::sync::CancellationToken,
     label: &'static str,
     reconnect_on_err: bool,
     on_event: F,
-) where
-    K: Clone + Eq + Hash + std::fmt::Debug + Send + Sync + 'static,
+) -> tokio::task::JoinHandle<()>
+where
     F: Fn(DiscoveryEvent) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send,
 {
-    let guard = active_map.get_or_init(dashmap::DashMap::new);
-    if guard.insert(key.clone(), ()).is_some() {
-        tracing::debug!(?key, "{label} already running, skipping");
-        return;
-    }
-
     let endpoint_name = endpoint.name().to_string();
     let namespace = endpoint.component().namespace().name();
     let component = endpoint.component().name().to_string();
 
     tokio::spawn(async move {
-        let _release = GuardRelease {
-            map: active_map,
-            key,
-        };
-
+        let _release = guard;
         'reconnect: loop {
             let query = DiscoveryQuery::Endpoint {
                 namespace: namespace.clone(),
@@ -93,7 +88,15 @@ fn spawn_endpoint_watcher<K, F, Fut>(
                 endpoint: endpoint_name.clone(),
             };
 
-            let mut stream = match endpoint.drt().discovery().list_and_watch(query, None).await {
+            // A quiet discovery backend may never notice its receiver disappearing.
+            let stream_token = cancel_token.child_token();
+            let _stream_guard = stream_token.clone().drop_guard();
+            let mut stream = match endpoint
+                .drt()
+                .discovery()
+                .list_and_watch(query, Some(stream_token))
+                .await
+            {
                 Ok(stream) => stream,
                 Err(error) => {
                     tracing::warn!(
@@ -136,7 +139,7 @@ fn spawn_endpoint_watcher<K, F, Fut>(
         }
 
         tracing::debug!(endpoint = %endpoint_name, "{label} exiting");
-    });
+    })
 }
 
 /// Watch discovery for instance removals and cancel pending response-stream
@@ -153,9 +156,16 @@ pub(super) fn spawn_instance_removal_watcher<T, U>(
     U: Data + for<'de> Deserialize<'de> + MaybeError + 'static,
 {
     let key = endpoint.id();
+    let map = ENDPOINT_WATCHER_ACTIVE.get_or_init(dashmap::DashMap::new);
+    if map.insert(key.clone(), ()).is_some() {
+        tracing::debug!(?key, "Instance removal watcher already running, skipping");
+        return;
+    }
     spawn_endpoint_watcher(
-        &ENDPOINT_WATCHER_ACTIVE,
-        key,
+        GuardRelease {
+            map: &ENDPOINT_WATCHER_ACTIVE,
+            key,
+        },
         endpoint,
         cancel_token,
         "Instance removal watcher",
@@ -181,29 +191,69 @@ pub(super) fn spawn_instance_removal_watcher<T, U>(
     );
 }
 
+/// Shared only by live routers, never by the discovery task.
+pub(super) struct CacheWatcher {
+    key: CacheWatcherKey,
+    // Pin the allocation so its address cannot be reused while this watcher is registered.
+    _indexer: Weak<dyn MultimodalCacheIndex>,
+    pub(super) task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for CacheWatcher {
+    fn drop(&mut self) {
+        self.task.abort();
+        if let Some(map) = ENDPOINT_CACHE_INDEXER_WATCHER_ACTIVE.get() {
+            // Another router may already have replaced this generation.
+            map.remove_if(&self.key, |_, current| std::ptr::eq(current.as_ptr(), self));
+        }
+    }
+}
+
 /// Watch discovery removals for cache-aware routers and drop stale worker cache entries.
 pub(super) fn spawn_multimodal_cache_cleanup_watcher(
     endpoint: Endpoint,
-    indexer: Arc<dyn MultimodalCacheIndex>,
+    indexer: &Arc<dyn MultimodalCacheIndex>,
     cancel_token: tokio_util::sync::CancellationToken,
-) {
-    let key = RuntimeEndpointId::for_endpoint(&endpoint);
-    spawn_endpoint_watcher(
-        &ENDPOINT_CACHE_INDEXER_WATCHER_ACTIVE,
-        key,
+) -> Arc<CacheWatcher> {
+    let key = (
+        RuntimeEndpointId::for_endpoint(&endpoint),
+        Arc::as_ptr(indexer).addr(),
+    );
+    let map = ENDPOINT_CACHE_INDEXER_WATCHER_ACTIVE.get_or_init(dashmap::DashMap::new);
+    let indexer = Arc::downgrade(indexer);
+    // Drop the previous watcher outside the entry lock: its destructor also takes the lock.
+    let mut entry = map.entry(key.clone()).or_default();
+    let previous = entry.upgrade();
+    if let Some(watcher) = previous.as_ref()
+        && !watcher.task.is_finished()
+    {
+        return Arc::clone(watcher);
+    }
+
+    let task_indexer = indexer.clone();
+    let task = spawn_endpoint_watcher(
+        (),
         endpoint,
         cancel_token,
         "Multimodal cache cleanup watcher",
         true,
         move |event| {
-            let indexer = indexer.clone();
-            async move {
-                if let DiscoveryEvent::Removed(DiscoveryInstanceId::Endpoint(eid)) = event {
-                    indexer.remove_worker(eid.instance_id);
-                }
+            if let DiscoveryEvent::Removed(DiscoveryInstanceId::Endpoint(eid)) = event
+                && let Some(indexer) = task_indexer.upgrade()
+            {
+                indexer.remove_worker(eid.instance_id);
             }
+            std::future::ready(())
         },
     );
+    let watcher = Arc::new(CacheWatcher {
+        key,
+        _indexer: indexer,
+        task,
+    });
+    *entry = Arc::downgrade(&watcher);
+    drop(entry);
+    watcher
 }
 
 #[cfg(test)]
