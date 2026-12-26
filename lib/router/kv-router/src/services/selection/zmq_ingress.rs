@@ -120,6 +120,7 @@ impl KvEventIngress for ZmqDirectIngress {
                         == record.mm_request_cache_scope.unwrap_or(false)
                     && previous.idempotent_stores.unwrap_or(false)
                         == record.idempotent_stores.unwrap_or(false)
+                    && previous.has_recurrent_checkpoints == record.has_recurrent_checkpoints
                 {
                     retained.insert(rank);
                 } else if listener_present {
@@ -146,7 +147,7 @@ impl KvEventIngress for ZmqDirectIngress {
         endpoints.sort_by_key(|(rank, _)| *rank);
         for (dp_rank, endpoint) in endpoints {
             registry
-                .register(
+                .register_with_layout(
                     record.worker_id,
                     endpoint,
                     dp_rank,
@@ -157,6 +158,7 @@ impl KvEventIngress for ZmqDirectIngress {
                     record.engine_owned_mm_identity.unwrap_or(false),
                     record.mm_request_cache_scope.unwrap_or(false),
                     record.idempotent_stores.unwrap_or(false),
+                    record.has_recurrent_checkpoints,
                 )
                 .await
                 .map_err(|error| SelectionError::BadRequest(error.to_string()))?;

@@ -647,6 +647,7 @@ mod tests {
             kv_event_publishing_enabled: HashMap::from([(7, capability)]),
             kv_event_source_mode: HashMap::new(),
             recovery_expected: HashMap::from([(worker, false)]),
+            recurrent_workers: Default::default(),
         }
     }
 

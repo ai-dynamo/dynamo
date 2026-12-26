@@ -149,6 +149,8 @@ pub struct KvSourceMembershipView<S = KvEventSource> {
     /// Whether the serving runtime config expects a worker-local recovery target.
     /// This is expectation/readiness metadata only and never admits a serving worker.
     pub recovery_expected: HashMap<WorkerWithDpRank, bool>,
+    /// Workers whose serving config advertises recurrent checkpoint events.
+    pub recurrent_workers: HashSet<WorkerId>,
 }
 
 impl<S> KvSourceMembershipView<S> {
@@ -408,6 +410,10 @@ where
             .iter()
             .map(|(&worker_id, config)| (worker_id, config.kv_event_source_mode.clone()))
             .collect();
+        let recurrent_workers = runtime_configs
+            .iter()
+            .filter_map(|(&worker, config)| has_recurrent_checkpoints(config).then_some(worker))
+            .collect();
 
         KvSourceMembershipView {
             serving_endpoint: serving_endpoint.clone(),
@@ -416,8 +422,18 @@ where
             kv_event_publishing_enabled,
             kv_event_source_mode,
             sources,
+            recurrent_workers,
         }
     }
+}
+
+pub fn has_recurrent_checkpoints(config: &ModelRuntimeConfig) -> bool {
+    config
+        .runtime_data
+        .get("kv_cache_group_layout_v1")
+        .and_then(|layout| layout.get("recurrent_groups"))
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|groups| !groups.is_empty())
 }
 
 fn expected_workers(

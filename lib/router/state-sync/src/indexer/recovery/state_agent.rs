@@ -2923,6 +2923,7 @@ mod tests {
             kv_event_publishing_enabled: HashMap::from([(worker.worker_id, Some(true))]),
             kv_event_source_mode: HashMap::new(),
             recovery_expected: HashMap::from([(worker, false)]),
+            recurrent_workers: Default::default(),
         };
         let filtered = suppress_recognized(view, &HashSet::from([worker]));
         assert_eq!(filtered.status(&worker), Some(&KvSourceStatus::Suppressed));
@@ -2942,6 +2943,7 @@ mod tests {
                 Some("state_agent_v2".to_string()),
             )]),
             recovery_expected: HashMap::new(),
+            recurrent_workers: Default::default(),
         };
         let recognized = source_mode_suppressed_workers(&view);
         assert_eq!(recognized, HashSet::from([worker]));
@@ -3046,6 +3048,7 @@ mod tests {
             kv_event_publishing_enabled: HashMap::new(),
             kv_event_source_mode: HashMap::new(),
             recovery_expected: HashMap::new(),
+            recurrent_workers: Default::default(),
         }
     }
 
