@@ -102,6 +102,7 @@ from dynamo.llm import (
 from dynamo.llm.exceptions import (
     Cancelled,
     EngineShutdown,
+    HttpError,
     InvalidArgument,
     WorkerOverloaded,
 )
@@ -1087,6 +1088,19 @@ def _translate_vllm_client_errors(
     from .errors import _translate_vllm_client_errors as translate
 
     return translate(generator, request, request_id)
+
+
+def engine_error_finish(request_id: str) -> HttpError:
+    """Log vLLM's bare finish_reason="error" and return its public 500."""
+    logger.error(
+        "vLLM ended request %s with finish_reason=error and gave no reason. "
+        "Check the vLLM engine log for details.",
+        request_id,
+    )
+    # Keep exception imports lazy for optional-SDK module discovery.
+    from .errors import ENGINE_ERROR_FINISH_MESSAGE
+
+    return HttpError(500, ENGINE_ERROR_FINISH_MESSAGE)
 
 
 def _as_exact_int(value: object) -> Optional[int]:
@@ -3571,10 +3585,12 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                         if finish_reason
                         else None
                     )
-                    failed_artifact_terminal = normalized_finish_reason in (
-                        "cancelled",
-                        "error",
-                    ) or (normalized_finish_reason or "").startswith("error:")
+                    if normalized_finish_reason == "error":
+                        raise engine_error_finish(request_id)
+                    failed_artifact_terminal = (
+                        normalized_finish_reason == "cancelled"
+                        or (normalized_finish_reason or "").startswith("error:")
+                    )
                     if artifact_session is not None and not failed_artifact_terminal:
                         await artifact_session.observe_async(
                             output, res.prompt_token_ids
@@ -4384,6 +4400,8 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                         break
 
                     for output in res.outputs:
+                        if output.finish_reason == "error":
+                            raise engine_error_finish(request_id)
                         if not first_token_output_seen and getattr(
                             output, "token_ids", None
                         ):
@@ -4631,6 +4649,8 @@ class PrefillWorkerHandler(BaseWorkerHandler):
                     if nvtx_stages.first_output_pending:
                         nvtx_stages.first_output()
                     logger.debug(f"kv transfer params: {res.kv_transfer_params}")
+                    if any(output.finish_reason == "error" for output in res.outputs):
+                        raise engine_error_finish(request_id)
 
                     token_ids = res.outputs[0].token_ids if res.outputs else []
 

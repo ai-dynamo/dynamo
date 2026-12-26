@@ -116,6 +116,12 @@ class Qwen3ASRTranscriber:
                 if result is None:
                     return
                 generated, input_tokens, finish_reason = result
+                if finish_reason == "error":
+                    # vLLM gives no reason; its engine log has the cause.
+                    raise RuntimeError(
+                        f"vLLM ended request {turn.request_id}-{passes} with "
+                        "finish_reason=error"
+                    )
                 if ended and finish_reason == "length":
                     raise RuntimeError(
                         "Qwen3-ASR final transcription exceeded token budget"

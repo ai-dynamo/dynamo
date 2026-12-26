@@ -401,12 +401,14 @@ pub(crate) fn http_like_error_to_dynamo(py: Python<'_>, err: &PyErr) -> Option<D
 /// Exact `.message` values safe to show clients. Fetch errors repeat URLs, so
 /// anything else stays diagnostic and the renderer uses the class catalog.
 /// Python producers must use the same text: the Python test
-/// `test_video_public_message_matches_binding_allowlist` fails if they diverge.
+/// `test_public_message_matches_binding_allowlist` fails if they diverge.
 const PUBLIC_HTTP_MESSAGES: &[&str] = &[
     "Unsupported video media",
     IMAGE_FETCH_FORBIDDEN_MESSAGE,
     IMAGE_FETCH_NOT_FOUND_MESSAGE,
     "Image exceeds the decoded pixel limit",
+    // vLLM's bare finish_reason="error"; producer in components/src/dynamo/vllm/errors.py.
+    "The engine ended the request with an internal error. Check the vLLM engine log for details.",
 ];
 
 fn build_http_like_error(code: u16, message: String) -> DynamoError {
