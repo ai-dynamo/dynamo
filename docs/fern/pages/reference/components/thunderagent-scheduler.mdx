@@ -23,7 +23,7 @@ The ThunderAgent scheduler uses the program working set as a fraction of each wo
 | `--resume-timeout-seconds` | `DYN_THUNDERAGENT_RESUME_TIMEOUT_SECONDS` | `1800.0` | Forced-resume cap that bounds starvation. |
 | `--scheduler-interval-seconds` | `DYN_THUNDERAGENT_SCHEDULER_INTERVAL_SECONDS` | `5.0` | Scheduler tick period. |
 | `--soft-demote-priority-jump` | `DYN_THUNDERAGENT_SOFT_DEMOTE_PRIORITY_JUMP` | `-2.0` | Priority seconds applied to soft-demoted programs. |
-| `--acting-token-weight` | `DYN_THUNDERAGENT_ACTING_TOKEN_WEIGHT` | `1.0` | Multiplier on `token_total` for acting programs in the pause-side working set. |
+| `--acting-token-weight` | `DYN_THUNDERAGENT_ACTING_TOKEN_WEIGHT` | `1.0` | Multiplier on `token_total` for acting programs in non-decayed working-set accounting. |
 | `--acting-decay-tau-seconds` | `DYN_THUNDERAGENT_ACTING_DECAY_TAU_SECONDS` | `1.0` | Exponential-decay time constant for acting tokens in the resume-side working set. |
 
 All `KvRouter` flags accepted by `dynamo.router`, including `--router-temperature`, `--use-kv-events`, and `--router-track-output-blocks`, are also accepted and forwarded.
