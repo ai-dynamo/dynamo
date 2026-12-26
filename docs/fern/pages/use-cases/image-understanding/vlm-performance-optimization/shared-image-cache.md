@@ -37,7 +37,7 @@ Set the following environment variables on every participating worker:
 | `DYN_MM_SHARED_IMAGE_CACHE_CONNECT_TIMEOUT_SECS` | `0.1` | Positive connection timeout in seconds. |
 | `DYN_MM_SHARED_IMAGE_CACHE_IO_TIMEOUT_SECS` | `2.0` | Positive Redis operation timeout in seconds. |
 | `DYN_MM_MAX_FILE_SIZE_MB` | `64` | Maximum encoded image size downloaded from the origin, in MiB. The limit applies whether or not the shared cache is enabled, so oversized images are never stored in it. |
-| `DYN_MM_IMAGE_CACHE_SESSION_SCOPED` | `0` | Set to `1` to partition Dynamo image and image-embedding caches by session affinity. |
+| `DYN_MM_IMAGE_CACHE_SESSION_SCOPED` | `0` | Set to `1` to partition Dynamo image and multimodal embedding caches by session affinity. |
 
 Store the full connection URL in a Kubernetes Secret and inject it into each
 worker rather than placing credentials in a manifest:
@@ -137,8 +137,12 @@ as secrets. A caller that learns another identifier can reuse cached content
 stored under that scope for the same URL.
 </Warning>
 
-When session scoping is enabled, a missing or blank scope bypasses the local
-decoded-image cache, in-flight request deduplication, the shared encoded-image
-cache, and Dynamo-owned image embedding caches. A valid scope partitions all of
-those caches. The scope does not partition backend KV cache keys; affinity can
+When session scoping is enabled, a missing or blank scope bypasses the worker
+`ImageLoader` decoded-image cache, in-flight request deduplication, the shared
+encoded-image cache, Dynamo-owned image embedding caches, and the SGLang E/PD
+video embedding cache. A valid scope partitions all of those caches. The
+optional Rust frontend decoded-image cache (`--frontend-decoding` with a
+positive `DYN_MULTIMODAL_LOADER_CACHE_GB`) is keyed by URL only and does not
+honor the scope, so keep it disabled when sessions need isolation. The scope
+does not partition backend KV cache keys; affinity can
 route a session back to the same worker, but KV identity remains content-based.
