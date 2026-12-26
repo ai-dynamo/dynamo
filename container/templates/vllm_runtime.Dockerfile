@@ -311,6 +311,13 @@ RUN --mount=type=bind,source=./container/deps/vllm/protected_packages.txt,target
     export UV_CACHE_DIR=/root/.cache/uv; \
     export VLLM_OMNI_TARGET_DEVICE={{ device }}; \
     bash /tmp/install_vllm_omni.sh
+{% else -%}
+# Without vLLM-Omni, install the vLLM audio dependency it would bring.
+RUN --mount=type=bind,source=./container/deps/requirements.vllm.no-omni.txt,target=/tmp/requirements.vllm.no-omni.txt \
+    --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.cache/uv,sharing=locked \
+    export UV_CACHE_DIR=/root/.cache/uv && \
+    uv pip install {{ "--system" if device == "cuda" else "--python /opt/venv/bin/python" }} --no-deps \
+        --requirement /tmp/requirements.vllm.no-omni.txt
 {% endif -%}
 
 {% if device == "xpu" %}

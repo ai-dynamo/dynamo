@@ -15,12 +15,13 @@ CONTEXT = """
 vllm:
   cuda13.0: {{runtime_image: vllm/vllm-openai, runtime_image_tag: {vllm}}}
   cuda12.9: {{runtime_image: vllm/vllm-openai, runtime_image_tag: old}}
+  cuda13.5: {{runtime_image: vllm/vllm-openai, runtime_image_tag: {vllm_nightly}, mocker_parity: false}}
 sglang:
   cuda13.0: {{runtime_image: lmsysorg/sglang, runtime_image_tag: {sglang}}}
 trtllm:
   cuda13.4: {{runtime_image: nvcr.io/nvidia/tensorrt-llm/release, runtime_image_tag: {trtllm}}}
 """
-PINS = {"vllm": "v1", "sglang": "s1", "trtllm": "t1"}
+PINS = {"vllm": "v1", "vllm_nightly": "n1", "sglang": "s1", "trtllm": "t1"}
 
 
 def run_plan(changed, head_pins=None):
@@ -49,6 +50,17 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(
             matrix,
             [{"engine": "sglang", "image": "mirror/dockerhub/lmsysorg/sglang:s2"}],
+        )
+
+    def test_opted_out_image_is_not_used(self):
+        self.assertEqual(
+            engines(run_plan(["container/context.yaml"], {"vllm_nightly": "n2"})),
+            [],
+        )
+        matrix = run_plan(["container/context.yaml"], {"vllm": "v2"})
+        self.assertEqual(
+            matrix,
+            [{"engine": "vllm", "image": "mirror/dockerhub/vllm/vllm-openai:v2"}],
         )
 
     def test_mocker_server_selects_that_engine(self):
