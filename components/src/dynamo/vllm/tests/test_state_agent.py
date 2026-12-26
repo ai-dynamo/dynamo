@@ -97,6 +97,7 @@ def test_state_agent_worker_rejects_recurrent_kv_events(monkeypatch):
     config.realtime = False
     config.embedding_worker = False
     config.classify_worker = False
+    config.rerank_worker = False
     config.disaggregation_mode = state_agent.DisaggregationMode.AGGREGATED
 
     monkeypatch.delenv("DYN_VLLM_RECURRENT_KV_EVENTS", raising=False)

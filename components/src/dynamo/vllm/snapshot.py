@@ -106,6 +106,14 @@ async def prepare_snapshot_engine(
             "(DYN_SNAPSHOT_CONTROL_DIR is set). "
             "Remove --headless or unset DYN_SNAPSHOT_CONTROL_DIR."
         )
+    if config.rerank_worker:
+        # The rerank worker builds its own engine, so a restore would load the
+        # model a second time next to the restored one.
+        raise ValueError(
+            "--rerank-worker is incompatible with snapshot mode "
+            "(DYN_SNAPSHOT_CONTROL_DIR is set). "
+            "Remove --rerank-worker or unset DYN_SNAPSHOT_CONTROL_DIR."
+        )
 
     configure_snapshot_capture_env()
     logger.info("Snapshot mode enabled (watcher-driven signals)")
