@@ -1713,6 +1713,119 @@ async def test_repeated_data_url_is_decoded_once() -> None:
     assert await loader.load_image(reference) is first
 
 
+async def test_inline_disabled_cache_skips_hash_and_sharing() -> None:
+    loader = ImageLoader(cache_size=0)
+    url = _noise_png_data_url(8)
+    with patch.object(il_mod, "sha256_hex", wraps=il_mod.sha256_hex) as digest:
+        first, second = await asyncio.gather(
+            loader.load_image(url), loader.load_image(url)
+        )
+    assert first is not second
+    assert loader.cache_entries == 0
+    digest.assert_not_called()
+
+
+async def test_inline_inflight_respects_changing_byte_limit() -> None:
+    loader = ImageLoader(cache_size=4, session_scoped_cache=False)
+    url = f"data:image/png;base64,{base64.b64encode(PNG_BYTES).decode()}"
+    with patch.object(
+        loader, "_max_bytes", side_effect=[len(PNG_BYTES), len(PNG_BYTES) - 1]
+    ):
+        accepted, rejected = await asyncio.gather(
+            loader.load_image(url), loader.load_image(url), return_exceptions=True
+        )
+    assert isinstance(accepted, Image.Image)
+    assert isinstance(rejected, ValueError) and "exceeds the maximum" in str(rejected)
+
+
+async def test_inline_batch_shares_cold_loads_and_preserves_slots() -> None:
+    loader = ImageLoader(cache_size=4, session_scoped_cache=False)
+    first, second = _noise_png_data_url(8), _noise_png_data_url(12)
+    with patch.object(
+        il_mod, "decode_data_uri", wraps=il_mod.decode_data_uri
+    ) as decode:
+        images = await loader.load_image_batch(
+            [{"Url": first}, {"UuidOnly": "cached"}, {"Url": second}, {"Url": first}],
+            preserve_uuid_slots=True,
+        )
+    assert [image.size if image else None for image in images] == [
+        (8, 8),
+        None,
+        (12, 12),
+        (8, 8),
+    ]
+    assert images[0] is images[3]
+    assert decode.call_count == 2
+    assert not loader._inflight
+
+
+@pytest.mark.parametrize(
+    "scopes,expected",
+    [(("a", "a"), 1), (("a", "b"), 2), ((None, None), 2)],
+)
+async def test_inline_inflight_respects_scope(scopes, expected) -> None:
+    loader = ImageLoader(cache_size=4, session_scoped_cache=True)
+    url = _noise_png_data_url(8)
+    with patch.object(loader, "_open_image", wraps=loader._open_image) as decode:
+        await asyncio.gather(*(loader.load_image(url, cache_scope=s) for s in scopes))
+    assert decode.await_count == expected
+
+
+async def test_inline_cancelled_waiter_leaves_peer_running() -> None:
+    loader = ImageLoader(cache_size=4, session_scoped_cache=False)
+    url = _noise_png_data_url(8)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    original = loader._open_image
+
+    async def blocked(*args):
+        entered.set()
+        await release.wait()
+        return await original(*args)
+
+    with patch.object(loader, "_open_image", side_effect=blocked) as decode:
+        first = asyncio.create_task(loader.load_image(url))
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        peer = asyncio.create_task(loader.load_image(url))
+        first.cancel()
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await first
+        finally:
+            release.set()
+        assert (await peer).size == (8, 8)
+    assert decode.await_count == 1
+    assert not loader._inflight
+
+
+async def test_inline_failure_wakes_waiters_and_allows_retry() -> None:
+    loader = ImageLoader(cache_size=4, session_scoped_cache=False)
+    url = _noise_png_data_url(8)
+    with patch.object(loader, "_open_image", side_effect=OSError()) as decode:
+        errors = await asyncio.gather(
+            loader.load_image(url), loader.load_image(url), return_exceptions=True
+        )
+    assert all(isinstance(e, HttpStatusError) and e.status == 400 for e in errors)
+    assert decode.await_count == 1
+    assert not loader._inflight and loader.cache_entries == 0
+    assert (await loader.load_image(url)).size == (8, 8)
+
+
+async def test_inline_inflight_keeps_private_decode_options() -> None:
+    loader = ImageLoader(cache_size=4, session_scoped_cache=False)
+    url = _noise_png_data_url(8)
+    normal, limited, converted = await asyncio.gather(
+        loader.load_image(url),
+        loader.load_image(url, max_pixels=63),
+        loader.load_image(url, to_rgb=lambda image: Image.new("RGB", image.size)),
+        return_exceptions=True,
+    )
+    assert isinstance(limited, HttpStatusError) and limited.status == 413
+    assert isinstance(normal, Image.Image) and isinstance(converted, Image.Image)
+    assert converted.tobytes() == bytes(8 * 8 * 3) != normal.tobytes()
+    assert await loader.load_image(url) is normal
+
+
 def _noise_png_data_url(side: int) -> str:
     """An incompressible PNG, so the URL length tracks ``side``."""
     pixels = random.Random(side).randbytes(side * side * 3)
