@@ -72,7 +72,11 @@ def normalize_video_frames(images: list) -> list:
     Returns:
         List of frames suitable for diffusers export_to_video.
     """
-    frames = images[0] if len(images) == 1 else images
+    # Only unwrap a single item when it represents a full video, not an
+    # individual HWC/CHW frame or PIL image.
+    frames = (
+        images[0] if len(images) == 1 and getattr(images[0], "ndim", 0) >= 4 else images
+    )
 
     if isinstance(frames, np.ndarray):
         if frames.ndim == 5:

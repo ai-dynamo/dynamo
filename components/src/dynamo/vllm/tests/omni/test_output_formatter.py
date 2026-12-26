@@ -453,6 +453,26 @@ class TestImageOutputFormat:
 
 
 class TestDiffusionFormatterVideo:
+    @pytest.mark.parametrize("frame_type", ["numpy", "pil", "torch"])
+    def test_single_frame_list_preserves_frame_dimension(self, frame_type):
+        frame = np.zeros((8, 8, 3), dtype=np.uint8)
+        frame[0, 0] = [255, 64, 32]
+        if frame_type == "pil":
+            payload = Image.fromarray(frame)
+        elif frame_type == "torch":
+            payload = torch.from_numpy(frame).float() / 255
+        else:
+            payload = frame
+
+        result = DiffusionFormatter._video_to_numpy_frames([payload])
+
+        np.testing.assert_array_equal(result, frame[None, ...])
+
+    def test_single_video_array_is_unwrapped(self):
+        frames = np.arange(2 * 8 * 8 * 3, dtype=np.uint8).reshape(2, 8, 8, 3)
+        result = DiffusionFormatter._video_to_numpy_frames([frames])
+        np.testing.assert_array_equal(result, frames)
+
     @pytest.mark.asyncio
     async def test_empty_frames_returns_video_error(self):
         from dynamo.common.utils.output_modalities import RequestType
