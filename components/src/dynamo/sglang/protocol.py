@@ -58,6 +58,17 @@ class PreprocessedRequest(BaseModel):
     @field_validator("token_ids", mode="before")
     @classmethod
     def _unpack_token_ids(cls, value: Any) -> Any:
+        """Decode the request plane's packed token-id form before validation.
+
+        With ``DYN_TOKEN_IDS_AS_BYTES`` the ingress serializes ``token_ids`` as a
+        single packed little-endian int32 blob on the msgpack request plane, so
+        the worker receives ``bytes`` rather than a sequence. Mirror the Rust
+        reader (``deserialize_token_ids`` in
+        ``lib/frontend/protocols/src/worker/preprocessor.rs``), which accepts
+        both wire forms, so the ``List`` field validates either. Plain lists,
+        ``bytes``/``bytearray``/``memoryview`` and array-likes are all handled by
+        ``token_ids_to_list``.
+        """
         return token_ids_to_list(value)
 
 
