@@ -90,6 +90,66 @@ func newTestDGDResourceSyncer(reconciler *DynamoGraphDeploymentReconciler) dgdRe
 	return newDGDResourceSyncer(reconciler.Client, reconciler.Recorder)
 }
 
+func TestDynamoGraphDeploymentReconcileReportsIncompatibleSnapshot(t *testing.T) {
+	t.Log("Store a worker update that changes the configuration captured by its explicit snapshot")
+	ctx := t.Context()
+	ref := "original-snapshot"
+	dgd := &v1beta1.DynamoGraphDeployment{
+		Name: "test-dgd", Namespace: "default", UID: "dgd-uid", Generation: 2,
+		Annotations: map[string]string{
+			commonconsts.KubeAnnotationWorkloadProvider: commonconsts.WorkloadProviderComponent,
+		},
+		Spec: v1beta1.DynamoGraphDeploymentSpec{
+			BackendFramework: string(dynamo.BackendFrameworkVLLM),
+			Components: []v1beta1.DynamoComponentDeploymentSharedSpec{{
+				ComponentName: "worker",
+				ComponentType: v1beta1.ComponentTypeWorker,
+				PodTemplate: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
+					Name: commonconsts.MainContainerName, Image: "registry.example/runtime:old",
+				}}}},
+				Experimental: &v1beta1.ExperimentalSpec{Checkpoint: &v1beta1.ComponentCheckpointConfig{
+					Enabled: true, CheckpointRef: &ref,
+				}},
+			}},
+		},
+		Status: v1beta1.DynamoGraphDeploymentStatus{ObservedGeneration: 1},
+	}
+	snapshot := dgdTestPodSnapshot(ref, dgdTestSnapshotCompatibilityHash(t, dgd), true)
+	dgd.Spec.Components[0].PodTemplate.Spec.Containers[0].Image = "registry.example/runtime:new"
+	kubeClient := fake.NewClientBuilder().
+		WithScheme(newDynamoGraphDeploymentControllerTestScheme(t)).
+		WithObjects(dgd, snapshot).
+		WithStatusSubresource(dgd).
+		Build()
+	reconciler := &DynamoGraphDeploymentReconciler{
+		Client: kubeClient, Recorder: events.NewFakeRecorder(10),
+		Config: &configv1alpha1.OperatorConfiguration{
+			Namespace: configv1alpha1.NamespaceConfiguration{Restricted: dgd.Namespace},
+		},
+		RuntimeConfig: &controller_common.RuntimeConfig{Gate: features.Gates{Checkpoint: true}},
+	}
+
+	t.Log("Reconcile the incompatible generation and read its persisted status")
+	key := client.ObjectKeyFromObject(dgd)
+	_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+	require.ErrorIs(t, err, checkpoint.ErrSnapshotCompatibilityMismatch)
+	var stored v1beta1.DynamoGraphDeployment
+	require.NoError(t, kubeClient.Get(ctx, key, &stored))
+
+	t.Log("Verify that the status identifies the blocked component and explains recovery")
+	ready := meta.FindStatusCondition(stored.Status.Conditions, "Ready")
+	require.NotNil(t, ready)
+	assert.Equal(t, metav1.ConditionFalse, ready.Status)
+	assert.Equal(t, "SnapshotIncompatible", ready.Reason)
+	assert.Equal(t, dgd.Generation, ready.ObservedGeneration)
+	assert.Contains(t, ready.Message, `component "worker" cannot restore from checkpointRef "original-snapshot"`)
+	assert.Contains(t, ready.Message, "set checkpointRef to a PodSnapshot captured with the new configuration")
+	assert.Equal(t, int64(1), stored.Status.ObservedGeneration)
+	dcds := &v1beta1.DynamoComponentDeploymentList{}
+	require.NoError(t, kubeClient.List(ctx, dcds, client.InNamespace(dgd.Namespace)))
+	assert.Empty(t, dcds.Items)
+}
+
 func TestDynamoGraphDeploymentReconcileLocksProviderBeforeRejectingStoredCheckpointIncompatibility(t *testing.T) {
 	t.Log("Store a DGD with an incompatible checkpoint configuration")
 	dgd := &v1beta1.DynamoGraphDeployment{
