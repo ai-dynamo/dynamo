@@ -764,6 +764,8 @@ async def test_kv_cache_config_override_merges_into_yaml(monkeypatch, tmp_path):
         [
             "--model",
             "fake-model",
+            "--free-gpu-memory-fraction",
+            "0.8",
             "--publish-kv-events",
             "--extra-engine-args",
             str(yaml_file),
