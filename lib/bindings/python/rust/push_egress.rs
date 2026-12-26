@@ -773,6 +773,7 @@ impl PythonPushEngine {
         let span = tracing::Span::current();
         tokio::spawn(async move {
             let mut driver = driver;
+            let mut rejected = None;
 
             // Advanced exactly once: a push-mode handler yields nothing, so
             // that single `__anext__` runs the whole request and then ends the
@@ -783,7 +784,8 @@ impl PythonPushEngine {
                 // Forwarding a yielded frame instead would silently reintroduce
                 // the per-response GIL acquisition this module exists to
                 // remove, so fail the request loudly.
-                Some(Ok(_)) => {
+                Some(Ok(item)) => {
+                    rejected = Some(item);
                     tracing::error!(
                         request_id,
                         "push egress: handler yielded a response instead of pushing it"
@@ -795,10 +797,30 @@ impl PythonPushEngine {
                     );
                 }
                 Some(Err(error)) => {
-                    let error = span.in_scope(|| map_python_exception(error));
-                    sink.close_with_dynamo_error(error)
+                    // Classifying the exception reads it under the GIL.
+                    match tokio::task::spawn_blocking(move || {
+                        span.in_scope(|| map_python_exception(error))
+                    })
+                    .await
+                    {
+                        Ok(error) => sink.close_with_dynamo_error(error),
+                        Err(e) => {
+                            tracing::error!(
+                                request_id,
+                                error = %e,
+                                "push egress: failed to offload the python exception classification"
+                            );
+                            sink.close_with_error(format!(
+                                "critical error: failed to offload the python exception \
+                                 classification to a blocking task: {e}"
+                            ));
+                        }
+                    }
                 }
             }
+            tokio::task::spawn_blocking(move || {
+                Python::attach(|_| drop((driver, rejected)));
+            });
         });
 
         Ok(ResponseStream::new(Box::pin(stream), context.context()))

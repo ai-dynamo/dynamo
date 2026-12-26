@@ -23,16 +23,23 @@ must keep getting `/v1/models` answered within PROBE_TIMEOUT_S.
 import asyncio
 import contextlib
 import json
+import os
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 from typing import AsyncGenerator, Dict
 
 import pytest
 
-from dynamo.llm import HttpAsyncEngine, HttpService
+from dynamo._core import backend
+from dynamo.common.backend.engine import EngineConfig, LLMEngine
+from dynamo.llm import HttpAsyncEngine, HttpService, ModelInput
+from dynamo.llm.exceptions import InvalidArgument
 from dynamo.runtime import DistributedRuntime
+from tests.utils.constants import DefaultPort
+from tests.utils.port_utils import reserved_ports
 
 pytestmark = [
     pytest.mark.gpu_0,
@@ -261,3 +268,399 @@ async def test_gil_hold_does_not_stall_http_routes(
             await _cancel(reader)
         await _kill(backend)
         runtime.shutdown()
+
+
+FAILING_STREAMS = 8
+FAILING_ENDPOINT = "gil_fail_test.backend.generate"
+
+# Sends FAILING_STREAMS requests from a process with a GIL of its own, probes the serving
+# process's system `/live` until every stream ends, then prints the probes and the stream ends.
+FAILING_CLIENT_SCRIPT = textwrap.dedent(
+    """
+    import asyncio, http.client, json, sys, threading, time
+    from concurrent.futures import ThreadPoolExecutor
+    from dynamo.llm.exceptions import InvalidArgument
+    from dynamo.runtime import DistributedRuntime
+
+    endpoint, port, streams, probe_timeout = (
+        sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), float(sys.argv[4]))
+    probes, done = [], threading.Event()
+
+    def probe():
+        while not done.is_set():
+            started_at, t0, error = time.time(), time.monotonic(), None
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=probe_timeout)
+            try:
+                # Any status will do: it is the route answering that counts, not readiness.
+                c.request("GET", "/live")
+                c.getresponse().read()
+            except (OSError, http.client.HTTPException) as e:
+                error = repr(e)
+            finally:
+                c.close()
+            probes.append([started_at, error, time.monotonic() - t0])
+            time.sleep(0.05)
+
+    def management_request():
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+        try:
+            c.request("POST", endpoint, "{}", {"content-type": "application/json"})
+            response = c.getresponse()
+            return [response.status, response.read().decode()]
+        finally:
+            c.close()
+
+    async def stream(client):
+        if endpoint.startswith("/engine/"):
+            return await asyncio.to_thread(management_request)
+        try:
+            async for _ in await client.generate({"token_ids": [1, 2, 3]}):
+                pass
+        except InvalidArgument as e:
+            return [type(e).__name__, str(e)]
+        return None
+
+    async def main():
+        runtime = client = None
+        if endpoint.startswith("/engine/"):
+            asyncio.get_running_loop().set_default_executor(
+                ThreadPoolExecutor(max_workers=streams))
+        else:
+            runtime = DistributedRuntime(asyncio.get_running_loop(), "file", "tcp", event_plane="zmq")
+            client = await runtime.endpoint(endpoint).client()
+            await asyncio.wait_for(client.wait_for_instances(), timeout=30)
+        prober = threading.Thread(target=probe, daemon=True)
+        prober.start()
+        try:
+            ends = await asyncio.wait_for(
+                asyncio.gather(*(stream(client) for _ in range(streams))), timeout=60)
+        finally:
+            done.set()
+            prober.join()
+        print(json.dumps({"probes": probes, "ends": ends}), flush=True)
+        if runtime is not None:
+            runtime.shutdown()
+
+    asyncio.run(main())
+    """
+)
+
+
+class RenderHold:
+    """One test case's GIL hold: taken once, with its start and end times."""
+
+    def __init__(self) -> None:
+        self.once = threading.Lock()
+        self.window: list[float] = []
+
+
+class SlowToRenderError(InvalidArgument):
+    """Holds the GIL for HOLD_S the first time any error sharing its hold is rendered
+    off the event loop thread.
+
+    Rendering is what classifying the exception does, so the hold happens while the
+    other failing streams wait to be classified.
+    """
+
+    def __init__(self, message: str, hold: RenderHold) -> None:
+        super().__init__(message)
+        self.hold = hold
+
+    def __str__(self) -> str:
+        if threading.current_thread() is not threading.main_thread() and (
+            self.hold.once.acquire(blocking=False)
+        ):
+            self.hold.window.append(time.time())
+            _hold_gil(HOLD_S)
+            self.hold.window.append(time.time())
+        return super().__str__()
+
+
+class FailingEngine(LLMEngine):
+    """Waits until every request has arrived, then fails them all at once.
+
+    Serves the token and raw paths through `generate` and the push path through `push`.
+    """
+
+    def __init__(self) -> None:
+        self.arrived = 0
+        self.all_arrived = asyncio.Event()
+        self.hold = RenderHold()
+
+    @classmethod
+    async def from_args(cls, argv=None):
+        raise NotImplementedError
+
+    async def start(self, worker_id: int) -> EngineConfig:
+        return EngineConfig(model="gil_fail_test_model")
+
+    async def fail(self) -> None:
+        self.arrived += 1
+        if self.arrived == FAILING_STREAMS:
+            self.all_arrived.set()
+        await self.all_arrived.wait()
+        raise SlowToRenderError("engine rejected the request", self.hold)
+
+    async def generate(self, request, context):
+        await self.fail()
+        yield {}
+
+    async def push(self, request, context, response_sender):
+        await self.fail()
+        yield  # an async generator, as push handlers are
+
+    async def cleanup(self) -> None:
+        pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.forked
+@pytest.mark.timeout(90)
+@pytest.mark.parametrize("path", ["token", "raw", "push", "route", "http_handler"])
+async def test_failing_streams_do_not_stall_runtime_workers(
+    path, tmp_path, monkeypatch
+):
+    """Classifying a Python exception takes the GIL, so it must not park a runtime thread."""
+    monkeypatch.setenv("DYN_FILE_KV", str(tmp_path))
+    monkeypatch.setenv("DYN_RUNTIME_NUM_WORKER_THREADS", str(WORKER_THREADS))
+    # The client must not bind this process's system port.
+    client_env = dict(os.environ)
+    client_env.pop("DYN_SYSTEM_PORT", None)
+    loop = asyncio.get_running_loop()
+    engine = FailingEngine()
+    runtime = server = client = None
+    with reserved_ports(1, DefaultPort.SYSTEM1.value) as (system_port,):
+        monkeypatch.setenv("DYN_SYSTEM_PORT", str(system_port))
+        try:
+            client_endpoint = FAILING_ENDPOINT
+            if path in ("route", "http_handler"):
+                runtime = DistributedRuntime(loop, "file", "tcp", event_plane="zmq")
+
+                async def failing_callback(request):
+                    await engine.fail()
+                    return {}
+
+                if path == "route":
+                    runtime.register_engine_route("gil_fail", failing_callback)
+                else:
+                    runtime.register_engine_http_handler("gil_fail", failing_callback)
+                client_endpoint = "/engine/gil_fail"
+            elif path == "push":
+                runtime = DistributedRuntime(loop, "file", "tcp", event_plane="zmq")
+                server = asyncio.ensure_future(
+                    runtime.endpoint(FAILING_ENDPOINT).serve_endpoint(engine.push)
+                )
+            else:
+                namespace, component, endpoint = FAILING_ENDPOINT.split(".")
+                config = backend.WorkerConfig(
+                    namespace,
+                    component,
+                    endpoint,
+                    model_input=ModelInput.Text if path == "raw" else ModelInput.Tokens,
+                    enable_local_indexer=False,
+                    enable_kv_routing=False,
+                    runtime=backend.RuntimeConfig("file", "tcp", "zmq"),
+                )
+                worker = backend.Worker(engine, config, loop, raw=path == "raw")
+                server = asyncio.ensure_future(worker.run())
+
+            client = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-c",
+                FAILING_CLIENT_SCRIPT,
+                client_endpoint,
+                str(system_port),
+                str(FAILING_STREAMS),
+                str(PROBE_TIMEOUT_S),
+                stdout=subprocess.PIPE,
+                env=client_env,
+            )
+            assert client.stdout is not None
+            line = await asyncio.wait_for(client.stdout.readline(), timeout=80)
+            assert line, f"the client exited without a report: {await client.wait()}"
+            report = json.loads(line)
+
+            assert (
+                len(engine.hold.window) == 2
+            ), "no exception was rendered off the event loop"
+            hold_start, hold_end = engine.hold.window
+            during = [p for p in report["probes"] if hold_start <= p[0] <= hold_end]
+            assert during, "no probe ran while the GIL was held"
+            failed = [p for p in during if p[1] is not None]
+            slowest = max(p[2] for p in during)
+            assert not failed and slowest < PROBE_TIMEOUT_S, (
+                f"/live stalled while the GIL was held: {len(failed)}/{len(during)} "
+                f"probes failed, slowest {slowest:.2f}s, first failure {failed[:1]}"
+            )
+            if path in ("route", "http_handler"):
+                assert len(report["ends"]) == FAILING_STREAMS
+                for status, body in report["ends"]:
+                    assert status == 500, body
+                    if path == "route":
+                        assert json.loads(body) == {
+                            "error": "Handler error",
+                            "message": "Python callback failed: SlowToRenderError: engine rejected the request",
+                        }
+                    else:
+                        assert body == ""
+            else:
+                assert (
+                    report["ends"]
+                    == [["InvalidArgument", "engine rejected the request"]]
+                    * FAILING_STREAMS
+                ), report["ends"]
+        finally:
+            if client is not None:
+                await _kill(client)
+            if server is not None:
+                await _cancel(server)
+            if runtime is not None:
+                runtime.shutdown()
+
+
+DROPPED_STREAMS = 8
+DROPPED_ENDPOINT = "gil_drop_test.backend.generate"
+TOKENS_READ = 10
+FINALIZE_TIMEOUT_S = 3.0
+
+# Reads TOKENS_READ tokens from each of DROPPED_STREAMS streams, from a process with a GIL of
+# its own, then drops them all and prints how many tokens each stream read.
+DROPPING_CLIENT_SCRIPT = textwrap.dedent(
+    """
+    import asyncio, json, sys
+    from dynamo.runtime import DistributedRuntime
+
+    endpoint, streams, read = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+    adapter = sys.argv[4]
+
+    async def stream(client):
+        n = 0
+        try:
+            async for _ in await client.generate({"token_ids": [1, 2, 3]}):
+                n += 1
+                if n == read:
+                    break
+        except ValueError as error:
+            if adapter == "push":
+                return str(error)
+            raise
+        return n
+
+    async def main():
+        runtime = DistributedRuntime(asyncio.get_running_loop(), "file", "tcp", event_plane="zmq")
+        client = await runtime.endpoint(endpoint).client()
+        await asyncio.wait_for(client.wait_for_instances(), timeout=30)
+        reads = await asyncio.wait_for(
+            asyncio.gather(*(stream(client) for _ in range(streams))), timeout=60)
+        print(json.dumps(reads), flush=True)
+        runtime.shutdown()
+
+    asyncio.run(main())
+    """
+)
+
+
+class EndlessEngine(LLMEngine):
+    """Yields a token every 5 ms until its generator is closed, and counts the closes."""
+
+    def __init__(self) -> None:
+        self.finalized = 0
+
+    @classmethod
+    async def from_args(cls, argv=None):
+        raise NotImplementedError
+
+    async def start(self, worker_id: int) -> EngineConfig:
+        return EngineConfig(model="gil_drop_test_model")
+
+    async def generate(self, request, context):
+        try:
+            while True:
+                await asyncio.sleep(0.005)
+                yield {"token_ids": [1]}
+        finally:
+            self.finalized += 1
+
+    async def push(self, request, context, response_sender):
+        try:
+            yield {"token_ids": [1]}
+        finally:
+            self.finalized += 1
+
+    async def cleanup(self) -> None:
+        pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.forked
+@pytest.mark.timeout(90)
+@pytest.mark.parametrize("adapter", ["worker", "endpoint", "push"])
+async def test_dropped_worker_streams_close_their_generators(
+    adapter, tmp_path, monkeypatch
+):
+    """A dropped stream or rejected push yield closes its generator on an idle worker.
+
+    The generator must be released under the GIL; released without it, pyo3 defers the release
+    to the next time Rust takes the GIL, and the handler's `finally` waits for the next request.
+    """
+    monkeypatch.setenv("DYN_FILE_KV", str(tmp_path))
+    monkeypatch.delenv("DYN_SYSTEM_PORT", raising=False)
+    loop = asyncio.get_running_loop()
+    engine = EndlessEngine()
+    runtime = server = client = None
+    try:
+        if adapter in ("endpoint", "push"):
+            runtime = DistributedRuntime(loop, "file", "tcp", event_plane="zmq")
+            server = asyncio.ensure_future(
+                runtime.endpoint(DROPPED_ENDPOINT).serve_endpoint(
+                    engine.push if adapter == "push" else engine.generate
+                )
+            )
+        else:
+            namespace, component, endpoint = DROPPED_ENDPOINT.split(".")
+            config = backend.WorkerConfig(
+                namespace,
+                component,
+                endpoint,
+                model_input=ModelInput.Tokens,
+                enable_local_indexer=False,
+                enable_kv_routing=False,
+                runtime=backend.RuntimeConfig("file", "tcp", "zmq"),
+            )
+            server = asyncio.ensure_future(backend.Worker(engine, config, loop).run())
+        client = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            DROPPING_CLIENT_SCRIPT,
+            DROPPED_ENDPOINT,
+            str(DROPPED_STREAMS),
+            str(TOKENS_READ),
+            adapter,
+            stdout=subprocess.PIPE,
+        )
+        assert client.stdout is not None
+        line = await asyncio.wait_for(client.stdout.readline(), timeout=80)
+        assert line, f"the client exited without a report: {await client.wait()}"
+        expected = (
+            "Internal: critical error: push-mode handler yielded a response instead of "
+            "pushing it to its response_sender"
+            if adapter == "push"
+            else TOKENS_READ
+        )
+        assert json.loads(line) == [expected] * DROPPED_STREAMS
+
+        # Nothing else runs on the worker while the generators close.
+        deadline = time.monotonic() + FINALIZE_TIMEOUT_S
+        while engine.finalized < DROPPED_STREAMS and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        assert engine.finalized == DROPPED_STREAMS, (
+            f"{engine.finalized} of {DROPPED_STREAMS} dropped streams closed their "
+            f"generators within {FINALIZE_TIMEOUT_S}s"
+        )
+    finally:
+        if client is not None:
+            await _kill(client)
+        if server is not None:
+            await _cancel(server)
+        if runtime is not None:
+            runtime.shutdown()
