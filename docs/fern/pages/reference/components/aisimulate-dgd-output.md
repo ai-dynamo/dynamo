@@ -42,7 +42,7 @@ A scalar manifest configuration:
 dgd:
   name: qwen
   output_file: deployment.yaml
-  runtime_image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.0
+  runtime_image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
   num_gpus_per_node: 8
 ```
 
@@ -53,7 +53,7 @@ dgd:
   name: qwen-{index}
   format: kustomize
   output_dir: candidate-{index}
-  runtime_image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.0
+  runtime_image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
   num_gpus_per_node: 8
 ```
 
@@ -65,7 +65,7 @@ dgd:
   format: kustomize
   output_file: deployment.yaml
   output_dir: deployment
-  runtime_image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.0
+  runtime_image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
   num_gpus_per_node: 8
 ```
 
@@ -76,7 +76,7 @@ dgd:
   name: qwen
   output_file: deployment.yaml
   runtime_image: registry.example.com/dynamo-vllm:custom
-  runtime_version_override: 1.7.0
+  runtime_version_override: 1.8.0
   num_gpus_per_node: 8
 ```
 

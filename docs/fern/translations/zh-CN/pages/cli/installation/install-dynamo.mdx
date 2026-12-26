@@ -58,13 +58,13 @@ import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
 
     ```bash
     # SGLang
-    docker run --gpus all --network host --rm -it nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.7.1
+    docker run --gpus all --network host --rm -it nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.8.0
 
     # TensorRT-LLM
-    docker run --gpus all --network host --rm -it nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:1.7.1
+    docker run --gpus all --network host --rm -it nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:1.8.0
 
     # vLLM
-    docker run --gpus all --network host --rm -it nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.1
+    docker run --gpus all --network host --rm -it nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
     ```
 
   </Tab>
@@ -283,10 +283,10 @@ curl localhost:8000/v1/chat/completions \
 
     ```bash
     # Correct
-    docker run --gpus all --network host --rm -it nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.7.1
+    docker run --gpus all --network host --rm -it nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.8.0
 
     # Wrong -- no GPU access
-    docker run --network host --rm -it nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.7.1
+    docker run --network host --rm -it nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.8.0
     ```
 
     **vLLM worker 启动失败：FlashInfer sampler 的 JIT 与 CUDA 13 wheels**

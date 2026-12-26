@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: Dynamo v1.7.0
-subtitle: Release notes for Dynamo v1.7.0 (GA Nov 23, 2026), including patch release v1.7.1
+subtitle: Release notes for Dynamo v1.7.0 (GA Nov 23, 2026), including v1.7.1 and the frontend-only v1.7.1.post1 prerelease
 ---
 
 import { ReferenceStyles } from "@/components/ReferenceStyles";
@@ -530,6 +530,12 @@ For how to contribute code, docs, and recipes, see the [Contribution Guide](../.
 </Accordion>
 
 ## Patch releases
+
+<a id="v171post1"></a>
+
+### v1.7.1.post1 - Dec 4, 2026
+
+The [v1.7.1.post1 prerelease](https://github.com/ai-dynamo/dynamo/releases/tag/v1.7.1.post1) ships only the Frontend container, `nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.7.1.post1`. It updates the Go dependencies in the bundled Helm upgrade-preflight module ([#20079](https://github.com/ai-dynamo/dynamo/pull/20079)), in `go.mod` and `go.sum` under [`deploy/helm/charts/platform/tests/upgrade-preflight/helm-upgrade/`](https://github.com/ai-dynamo/dynamo/tree/v1.7.1.post1/deploy/helm/charts/platform/tests/upgrade-preflight/helm-upgrade). All other containers, wheels, crates, and Helm charts remain on v1.7.1.
 
 <a id="v171"></a>
 

@@ -237,6 +237,16 @@ For the `enabled=true` path, install Grove and KAI Scheduler separately first. S
 > | 1.5.x           | >= v0.17.0    | >= v0.1.0-alpha.13 |
 > | 1.6.x           | >= v0.17.0    | >= v0.1.0-alpha.14 |
 >
+> Dynamo 1.7.x and 1.8.x bundle these subchart versions:
+>
+> | dynamo-platform | Bundled KAI Scheduler | Bundled Grove |
+> |---|---|---|
+> | 1.7.x | v0.17.0 | v0.2.0-beta1 |
+> | 1.8.x | 0.19.1 | v0.2.1-beta1 |
+>
+> Dynamo 1.8.x requires Kubernetes 1.30 or later. If you install Grove externally,
+> the 1.8.x preflight requires Grove v0.2.1-beta1 or later.
+>
 > Upgrade Grove in lockstep with Dynamo while the Grove APIs remain unstable. Dynamo 1.3.x expects
 > Grove's earlier `ClusterTopology` API and is incompatible with the newer
 > `ClusterTopologyBinding` API. Dynamo 1.4.x expects `ClusterTopologyBinding`.

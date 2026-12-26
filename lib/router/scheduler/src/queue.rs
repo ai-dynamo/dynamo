@@ -3510,6 +3510,7 @@ mod tests {
         impl DispatchGate for Gate {
             fn prepare(
                 &self,
+                _is_lane_head: &dyn Fn(LaneKey, &str) -> bool,
                 can_dispatch: &mut dyn FnMut(LaneKey, &str, Option<WorkerWithDpRank>) -> bool,
             ) {
                 let fits = self.open.load(Ordering::Relaxed)
@@ -3560,6 +3561,60 @@ mod tests {
             rx.try_recv().unwrap().unwrap().response.best_worker,
             WorkerWithDpRank::new(0, 0)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prepare_reports_the_lane_head_the_queue_would_dispatch() {
+        /// Holds every head and records, on each pass, which of the two requests heads the lane.
+        #[derive(Default)]
+        struct Gate(parking_lot::Mutex<Vec<(bool, bool, bool)>>);
+        impl DispatchGate for Gate {
+            fn prepare(
+                &self,
+                is_lane_head: &dyn Fn(LaneKey, &str) -> bool,
+                _can_dispatch: &mut dyn FnMut(LaneKey, &str, Option<WorkerWithDpRank>) -> bool,
+            ) {
+                let lane = LaneKey::new("session");
+                self.0.lock().push((
+                    is_lane_head(lane, "older"),
+                    is_lane_head(lane, "urgent"),
+                    is_lane_head(LaneKey::new("other"), "older"),
+                ));
+            }
+
+            fn check(&self, _: &DispatchHead<'_>) -> DispatchDecision {
+                DispatchDecision::Hold { until: None }
+            }
+        }
+
+        let (queue, slots) = make_queue(1, 16, 256, Some(0.5));
+        let gate = Arc::new(Gate::default());
+        assert!(
+            queue
+                .install_dispatch_gate(Arc::clone(&gate) as Arc<dyn DispatchGate>)
+                .is_some()
+        );
+        let mut actor = actor_for_test(&queue, &slots);
+        let mut receivers = Vec::new();
+        for (request_id, strict_priority) in [("older", 0), ("urgent", 1)] {
+            let (mut request, rx) = make_request(request_id, 16);
+            request.caller_hints.strict_priority = strict_priority;
+            receivers.push(rx);
+            let mut metadata = queue
+                .default_queue_metadata_with_refresh(&request, Instant::now(), None)
+                .unwrap();
+            metadata.lane_key = Some(LaneKey::new("session"));
+            actor.handle_enqueue(request, None, None, None, None, None, metadata, None);
+            actor.handle_update(None);
+        }
+
+        let passes = gate.0.lock();
+        // Alone in the lane, the older request heads it.
+        assert_eq!(passes.first(), Some(&(true, false, false)));
+        // The newer request outranks it, so only the newer one heads the lane now.
+        assert_eq!(passes.last(), Some(&(false, true, false)));
+        drop(passes);
+        assert_eq!(actor.pending.pending_count(), 2);
     }
 
     /// A gate that holds every head until a test-set instant; `None` holds with no deadline.

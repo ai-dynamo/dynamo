@@ -831,10 +831,16 @@ fn observe_response_tokens(
         return;
     };
     lifecycle.observe_output_tokens(data.token_ids.len());
+    // As on the decode path: the first choice's token IDs, for a classifier that asked for
+    // output tokens.
     if data.index.unwrap_or(0) == 0 && !data.token_ids.is_empty() {
         lifecycle.observe_output_token_ids(&data.token_ids);
     }
     if let Some(usage) = data.completion_usage.as_ref() {
+        lifecycle.observe_mm_usage(
+            usage.prompt_tokens as usize,
+            usage.completion_tokens as usize,
+        );
         lifecycle.observe_context_tokens(usage.total_tokens as usize);
     }
 }
@@ -971,7 +977,7 @@ impl PrefillRouter {
         let Some(mut lifecycle) = self.take_parked_lifecycle(&request) else {
             return next.generate(request).await;
         };
-        lifecycle.observe_prompt_tokens(&request.token_ids);
+        crate::routing_host::observe_request_inputs(&mut lifecycle, &request);
         lifecycle.observe_context_tokens(request.expanded_prompt_token_count());
         if let Some(tracker) = request.tracker.as_ref() {
             tracker.set_classifier_progress(lifecycle.progress_updater());
@@ -1057,7 +1063,7 @@ impl PrefillRouter {
         // `forward_decode` takes below, which every retryable request has.
         let mut lifecycle_retry_state = None;
         if let Some(lifecycle) = request_lifecycle.as_mut() {
-            lifecycle.observe_prompt_tokens(&req.token_ids);
+            crate::routing_host::observe_request_inputs(lifecycle, &req);
             lifecycle.observe_context_tokens(req.expanded_prompt_token_count());
             tracker.set_classifier_progress(lifecycle.progress_updater());
             lifecycle_retry_state = req

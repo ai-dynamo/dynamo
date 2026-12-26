@@ -51,6 +51,7 @@ func Run(t *testing.T, newStore Factory) {
 		{"ClusterReregisterMintsNewEpoch", clusterReregisterMintsNewEpoch},
 		{"ClusterReregisterSameMillisecond", clusterReregisterSameMillisecond},
 		{"ClusterReregisterClockBehind", clusterReregisterClockBehind},
+		{"ClusterIDInUseByAnotherInstance", clusterIDInUse},
 		{"ClusterHeartbeat", clusterHeartbeat},
 		{"ClusterHeartbeatEpochMismatch", clusterHeartbeatEpochMismatch},
 		{"ClusterHeartbeatUnknown", clusterHeartbeatUnknown},
@@ -286,6 +287,30 @@ func clusterReregisterMintsNewEpoch(t *testing.T, st store.Store, cs string) {
 	stored, err := st.GetCluster(ctx(t), rec.Key)
 	require.NoError(t, err)
 	assertRecord(t, second, stored)
+}
+
+func clusterIDInUse(t *testing.T, st store.Store, cs string) {
+	rec := clusterRecord(cs, "c1")
+	rec.InstanceID = "instance-a"
+	first, err := st.PutCluster(ctx(t), rec, t0)
+	require.NoError(t, err)
+	assert.Equal(t, "instance-a", first.InstanceID)
+
+	other := rec.Clone()
+	other.InstanceID = "instance-b"
+	_, err = st.PutCluster(ctx(t), other, t0.Add(10*time.Second))
+	require.ErrorIs(t, err, store.ErrClusterIDInUse)
+	stored, err := st.GetCluster(ctx(t), rec.Key)
+	require.NoError(t, err)
+	assertRecord(t, first, stored)
+
+	again, err := st.PutCluster(ctx(t), rec, t0.Add(10*time.Second))
+	require.NoError(t, err, "the same instance registers again")
+	expired := again.Lease.RenewedAt.Add(again.Lease.TTL + time.Millisecond)
+	took, err := st.PutCluster(ctx(t), other, expired)
+	require.NoError(t, err, "another instance registers once the lease expired")
+	assert.Equal(t, "instance-b", took.InstanceID)
+	assert.Greater(t, took.Lease.Epoch, again.Lease.Epoch)
 }
 
 func clusterReregisterSameMillisecond(t *testing.T, st store.Store, cs string) {

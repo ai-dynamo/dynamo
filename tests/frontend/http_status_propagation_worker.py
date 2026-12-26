@@ -13,6 +13,10 @@ different frontend pipelines:
 ``PASSTHROUGH_MODEL_NAME`` (``ModelInput.Text``)
     The frontend forwards the OpenAI request without Rust token or media
     preprocessing. This lets the test exercise Python's ``ImageLoader``.
+
+``UNCLASSIFIED_MODELS`` (``ModelInput.Text``)
+    Each raises an exception Dynamo does not classify, on the pull path, on
+    the push path, or when the handler is called.
 """
 
 from __future__ import annotations
@@ -32,6 +36,8 @@ from tests.frontend.test_http_status_propagation import (
     MODEL_NAME,
     PASSTHROUGH_ENDPOINT_PATH,
     PASSTHROUGH_MODEL_NAME,
+    UNCLASSIFIED_MESSAGE,
+    UNCLASSIFIED_MODELS,
 )
 from tests.utils.constants import QWEN
 
@@ -64,6 +70,28 @@ async def generate_passthrough(request, context):
     yield  # unreachable; needed to make this an async generator
 
 
+async def generate_unclassified(request, context):
+    raise RuntimeError(UNCLASSIFIED_MESSAGE)
+    yield  # unreachable; needed to make this an async generator
+
+
+async def generate_unclassified_push(request, context, response_sender):
+    # The `response_sender` parameter selects push egress.
+    raise RuntimeError(UNCLASSIFIED_MESSAGE)
+    yield  # unreachable; needed to make this an async generator
+
+
+def generate_unclassified_on_call(request, context):
+    raise RuntimeError(UNCLASSIFIED_MESSAGE)
+
+
+UNCLASSIFIED_HANDLERS = {
+    "pull": generate_unclassified,
+    "push": generate_unclassified_push,
+    "on_call": generate_unclassified_on_call,
+}
+
+
 async def main():
     runtime = DistributedRuntime(asyncio.get_running_loop(), "etcd", "tcp")
     endpoint = runtime.endpoint(ENDPOINT_PATH)
@@ -86,9 +114,27 @@ async def main():
         worker_type=WorkerType.Aggregated,
     )
 
+    unclassified = []
+    for path, model_name in UNCLASSIFIED_MODELS.items():
+        unclassified_endpoint = runtime.endpoint(
+            f"test.http_status_prop.unclassified_{path}"
+        )
+        await register_model(
+            ModelInput.Text,
+            ModelType.Chat,
+            unclassified_endpoint,
+            QWEN,
+            model_name=model_name,
+            worker_type=WorkerType.Aggregated,
+        )
+        unclassified.append(
+            unclassified_endpoint.serve_endpoint(UNCLASSIFIED_HANDLERS[path])
+        )
+
     await asyncio.gather(
         endpoint.serve_endpoint(generate),
         passthrough_endpoint.serve_endpoint(generate_passthrough),
+        *unclassified,
     )
 
 

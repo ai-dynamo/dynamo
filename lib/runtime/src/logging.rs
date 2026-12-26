@@ -710,6 +710,29 @@ pub fn current_span_request_id() -> Option<String> {
         .flatten()
 }
 
+/// Capture the worker request span on an offloaded thread after entering the caller's
+/// captured span. Entering an ancestor already active on the caller's thread would
+/// leave an OTel-only lifecycle span current. Other callers keep their current span.
+pub fn current_handle_payload_span() -> Span {
+    let current = Span::current();
+    current
+        .with_subscriber(|(id, dispatch)| {
+            let registry = dispatch.downcast_ref::<Registry>()?;
+            let request_id = registry
+                .span(id)?
+                .scope()
+                .find_map(|span| (span.metadata().name() == "handle_payload").then(|| span.id()))?;
+            Some(tracing::dispatcher::with_default(dispatch, || {
+                dispatch.enter(&request_id);
+                let request = Span::current();
+                dispatch.exit(&request_id);
+                request
+            }))
+        })
+        .flatten()
+        .unwrap_or(current)
+}
+
 /// Create a span for system endpoints (health, metrics, models, engine, loras, etc.).
 ///
 /// Same structure as `make_inference_request_span` but uses `target: "system_span"`

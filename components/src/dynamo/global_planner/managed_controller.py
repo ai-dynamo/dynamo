@@ -249,7 +249,14 @@ class ManagedAllocationController:
                 raise ManagedCapacityError(f"enrollment identity changed for {pool_id}")
         observed = {p: s.observed_replicas for p, s in snapshots.items()}
         if self._gpus(observed) > self.policy.max_total_gpus:
-            raise ManagedCapacityError("observed capacity exceeds the shared ceiling")
+            # Outside a transfer, a deleted worker overlaps its replacement
+            # until it exits. It stays charged and keeps the pool unsettled,
+            # so only capacity beyond the terminating Pods is unexpected.
+            live = {p: _live_replicas(s) for p, s in snapshots.items()}
+            if self.active is not None or self._gpus(live) > self.policy.max_total_gpus:
+                raise ManagedCapacityError(
+                    "observed capacity exceeds the shared ceiling"
+                )
 
     def _recover(self, snapshots: Mapping[str, ManagedPoolSnapshot]) -> None:
         """Adopt a settled, in-bounds allocation as the baseline, or wait."""
@@ -280,9 +287,14 @@ class ManagedAllocationController:
                 raise ManagedCapacityError(f"unexpected target drift for {pool_id}")
             # During a transfer a donor may still hold its pre-reduction workers.
             maximum = expected[pool_id]
+            present = snap.observed_replicas
             if transfer is not None:
                 maximum = max(maximum, transfer.before[pool_id])
-            if snap.observed_replicas > maximum:
+            else:
+                # A restarted worker only delays planning: its terminating Pod
+                # keeps the pool unsettled until it exits.
+                present = _live_replicas(snap)
+            if present > maximum:
                 raise ManagedCapacityError(f"unexpected extra workers for {pool_id}")
 
     def _choose_plan(self) -> None:
@@ -369,6 +381,10 @@ class ManagedAllocationController:
             replicas * self.pools[pool_id].gpu_per_replica
             for pool_id, replicas in replicas_by_pool.items()
         )
+
+
+def _live_replicas(snapshot: ManagedPoolSnapshot) -> int:
+    return snapshot.observed_replicas - snapshot.terminating_replicas
 
 
 def _all_settled(snapshots: Mapping[str, ManagedPoolSnapshot]) -> bool:

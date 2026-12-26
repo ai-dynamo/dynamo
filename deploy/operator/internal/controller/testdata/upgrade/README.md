@@ -168,9 +168,22 @@ the published, non-draft, non-prerelease GitHub release and rejects tracked or
 untracked production changes. `gh` access is required for capture, not ordinary
 checks. The selected module runs with `GOWORK=off`.
 
+## v1.8.0 capture
+
+The active history was reconciled by published `v1.8.0`, revision
+`96860ccd59476b3531cde661bd4e381aab0fd16f`. The released operator
+replayed 45 existing historical inputs and both compatibility fixtures.
+It also promoted the 27 required scenarios into `history/1.8.0`. Both
+locks record the release revision, and the existing historical and
+compatibility manifests are byte-identical to their predecessors.
+
+Capture the history in a dedicated upstream `v1.8.0` checkout with
+`make -C deploy/operator clustertest-upgrade-fixtures-regen UPGRADE_RELEASE_TAG=v1.8.0`.
+The new history provides the released baseline for the next Operator minor.
+
 ## v1.7.0 capture
 
-The active history was reconciled by published `v1.7.0`, revision
+The preceding history capture used published `v1.7.0`, revision
 `1a96a04cc606e5f36c5a473f5127cf9b860679c2`. The released operator advanced all
 16 existing historical inputs and admitted the complete 27-scenario required
 matrix in its final historical namespaces. The resulting 43 inputs and both
@@ -180,7 +193,7 @@ The golden writer quotes numeric-looking hash strings, including leading-zero
 decimal values, to preserve their Kubernetes string type in Go's YAML parser.
 The recorded API inputs and their provenance hashes remain frozen.
 
-Operator 1.8 consumes this released 1.7 baseline. Historical origins, their
+The initial Operator 1.8 upgrade tests used this released 1.7 baseline. Historical origins, their
 absence where applicable, and runtime images remain unchanged. Current `latest`
 goldens use origin 1.8 and its environment ordering; their Grove spec-hash
 bindings use the same origin-gated list-order policy as production.
@@ -373,9 +386,9 @@ writes `output.yaml.new`, and that diff is the semantic review. Accept it only
 after the independent safety assertion has passed. Release regeneration
 rewrites the compatibility goldens together with the history goldens.
 
-Main already reports operator 1.7.0. The complete released-1.6 history replaces the
-one-time 1.7-on-1.5 history exception from #17153; subsequent minor transitions
-must use the immediately preceding published baseline. Do not hand-edit captured inputs
+The complete released-1.6 history replaced the one-time 1.7-on-1.5 history
+exception from #17153. Each minor transition uses the immediately preceding
+published baseline. Do not hand-edit captured inputs
 or relax safety assertions; verify takeover with the development operator
 before accepting this capture.
 

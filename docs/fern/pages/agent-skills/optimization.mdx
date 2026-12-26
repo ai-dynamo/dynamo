@@ -12,10 +12,9 @@ import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
 
 These skills form the optimization workflow: capture a workload contract, benchmark a confirmed
 baseline, then challenge it with one candidate at a time until the Service Level Objectives (SLOs)
-are met or the budget runs out. The loop also uses
-[`dynamo-deploy-recipe`](https://github.com/ai-dynamo/dynamo/tree/main/skills/dynamo-deploy-recipe),
-listed on the [Deployment and Operations](deployment.mdx) page, to deploy the confirmed baseline and
-each approved candidate.
+are met or the budget runs out. For baseline selection, use `dynamo-find-serving-recipe`. Once you confirm a baseline, use
+`dynamo-deploy-recipe` to deploy it and each approved candidate. Both skills are listed on
+[Deployment and Operations](deployment.mdx).
 
 A prompt that reaches them: "Optimize this deployment for output tokens per second per user under a
 200 ms time-to-first-token SLO. Budget 8 GPU-hours and stop after three failed deployments."
@@ -34,6 +33,10 @@ A prompt that reaches them: "Optimize this deployment for output tokens per seco
 | Adversarial review | [`perform-adversarial-review`](https://github.com/ai-dynamo/dynamo/tree/main/skills/perform-adversarial-review) | Review a candidate for correctness, comparability, feasibility, attribution, and worthwhile GPU spend. |
 
 </SearchableTable>
+
+Use [`report-skillpack-issue`](https://github.com/ai-dynamo/dynamo/tree/main/skills/report-skillpack-issue)
+to report a defect in the optimization skills or their instructions after the operator approves
+the report. Do not use it for Dynamo runtime bugs.
 
 See the
 [optimization loop](https://github.com/ai-dynamo/dynamo/blob/main/agent-docs/guides/optimization/optimize-loop.md)

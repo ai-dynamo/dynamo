@@ -58,7 +58,8 @@ type ClusterStore interface {
 	// epoch max(stored epoch + 1, now.UnixMilli()), sets Lease.RenewedAt and
 	// UpdatedAt to now, increments Generation, keeps the RegisteredAt of an
 	// existing registration (now for a new one) and stores rec.Lease.TTL.
-	// It returns the stored record.
+	// It returns the stored record. It returns ErrClusterIDInUse, writing
+	// nothing, when ClusterIDInUse holds for the stored record.
 	PutCluster(ctx context.Context, rec ClusterRecord, now time.Time) (ClusterRecord, error)
 	// RenewClusterLease sets Lease.RenewedAt to now when epoch equals the
 	// stored lease epoch. It returns ErrNotFound for an unknown cluster and
@@ -161,7 +162,10 @@ type ClusterRecord struct {
 	Labels       map[string]string
 	AgentID      string
 	AgentVersion string
-	Lease        Lease
+	// InstanceID identifies the cluster instance that registered, for
+	// example the UID of its kube-system namespace.
+	InstanceID string
+	Lease      Lease
 	// Generation is incremented by the store on every registration.
 	Generation   uint64
 	RegisteredAt time.Time

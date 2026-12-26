@@ -30,6 +30,7 @@ import (
 	networkingv1beta1 "istio.io/client-go/pkg/apis/networking/v1beta1"
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/rest"
@@ -71,6 +72,7 @@ const (
 // DynamoGraphDeploymentReconciler reconciles a DynamoGraphDeployment object
 type DynamoGraphDeploymentReconciler struct {
 	client.Client
+	APIReader             client.Reader
 	Config                *configv1alpha1.OperatorConfiguration
 	RuntimeConfig         *commoncontroller.RuntimeConfig
 	RestConfig            *rest.Config
@@ -238,9 +240,12 @@ func (r *DynamoGraphDeploymentReconciler) persistWorkloadProgramResult(
 	dgd *nvidiacomv1beta1.DynamoGraphDeployment,
 	result workloadProgramResult,
 ) error {
-	dgd.Status = result.Status
-	if err := r.Status().Update(ctx, dgd); err != nil {
-		return fmt.Errorf("update DynamoGraphDeployment status: %w", err)
+	// Metadata-only progress needs no status write when the stored status already matches.
+	if !equality.Semantic.DeepEqual(dgd.Status, result.Status) {
+		dgd.Status = result.Status
+		if err := r.Status().Update(ctx, dgd); err != nil {
+			return fmt.Errorf("update DynamoGraphDeployment status: %w", err)
+		}
 	}
 	if r.Recorder != nil {
 		for _, event := range result.Events {
@@ -284,6 +289,8 @@ func (r *DynamoGraphDeploymentReconciler) SetupWithManager(mgr ctrl.Manager) err
 
 // controllerBuilder shares production watches and indexes with instrumented reconcilers.
 func (r *DynamoGraphDeploymentReconciler) controllerBuilder(mgr ctrl.Manager) (*builder.Builder, error) {
+	// Use the API server to confirm key loss or ownership when the Secret cache lags.
+	r.APIReader = mgr.GetAPIReader()
 	if err := mgr.GetFieldIndexer().IndexField(
 		context.Background(),
 		&corev1.Pod{},
@@ -315,6 +322,8 @@ func (r *DynamoGraphDeploymentReconciler) controllerBuilder(mgr ctrl.Manager) (*
 			handler.EnqueueRequestsFromMapFunc(mapDGDWorkerPodToRequests),
 			builder.WithPredicates(dgdWorkerPodEventPredicate()),
 		).
+		// Key creation and deletion must enqueue the graph even when its spec is unchanged.
+		Owns(&corev1.Secret{}).
 		Owns(&nvidiacomv1beta1.DynamoComponentDeployment{}, builder.WithPredicates(predicate.Funcs{
 			CreateFunc:  func(ce event.CreateEvent) bool { return true },
 			DeleteFunc:  func(de event.DeleteEvent) bool { return true },

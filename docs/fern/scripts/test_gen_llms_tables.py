@@ -11,6 +11,7 @@ supplies the marker registrations.
 
 import json
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -173,6 +174,14 @@ class TestPostTrainInheritance:
         assert "0.8.1.post3" in table
         assert "0.8.1.post2" not in table
 
+    def test_partial_post_train_does_not_replace_its_runtime_base(self) -> None:
+        fixture = data([], ["2.0.0.post1", "2.0.0", "1.0.0.post1", "1.0.0"])
+        fixture["RELEASES"][0]["partial"] = True
+        assert gen.newest_release_per_base(fixture) == {
+            "2.0.0": "2.0.0",
+            "1.0.0": "1.0.0.post1",
+        }
+
     def test_a_base_without_post_trains_is_left_alone(self):
         table = gen.driver_floor_table(
             data(
@@ -184,11 +193,123 @@ class TestPostTrainInheritance:
 
 
 class TestAgainstRealData:
+    def test_main_sidecar_protocol_versions_match_workspace(self) -> None:
+        manifest = gen.SCRIPT_DIR.parents[2] / "Cargo.toml"
+        pins = tomllib.loads(manifest.read_text())["workspace"]["dependencies"]
+        page = (gen.REFERENCE_DIR / "compatibility.mdx").read_text()
+        row = next(
+            line
+            for line in page.splitlines()
+            if line.startswith("| main (ToT) | `vllm-proto`")
+        )
+        for crate in ("vllm-proto", "sglang-api-types", "openengine"):
+            version = pins[crate]["version"].removeprefix("=")
+            assert f"`{crate}` {version} " in row
+
+    def test_release_notes_are_relative_only_in_mdx(self) -> None:
+        real = gen.parse_data_module(gen.DATA_TS)
+        page = gen.render_releases_data(real)
+        assert "[release notes](releases/dynamo-v1-7-0.mdx#v171post1)" in page
+        assert "[release notes](releases/dynamo-v1-7-0.mdx)" in page
+        assert (
+            "[release notes](https://github.com/ai-dynamo/dynamo/releases/tag/v1.1.0-dev.2)"
+            in page
+        )
+        url = "https://docs.nvidia.com/dynamo/reference/releases/v1-7-0#v171post1"
+        assert url in gen.build_json(real)
+        assert url in gen.build_atom(real)
+
+    def test_mdx_release_links_accept_legacy_dev_hrefs(self) -> None:
+        real = gen.parse_data_module(gen.DATA_TS)
+        real["RELEASES"] = [
+            {
+                "version": "v9.9.0",
+                "kind": "stable",
+                "notesHref": "/dynamo/dev/reference/releases/v9-9-0#v990",
+            }
+        ]
+        page = gen.render_releases_data(real)
+        assert "[release notes](releases/dynamo-v9-9-0.mdx#v990)" in page
+
+    def test_feeds_link_release_notes_on_latest(self) -> None:
+        real = gen.parse_data_module(gen.DATA_TS)
+        feed = json.loads(gen.build_json(real))
+        atom = gen.build_atom(real)
+        notes_urls = [r["notesUrl"] for r in feed["releases"] if "notesUrl" in r]
+        assert notes_urls
+        assert "/dynamo/dev/reference/releases" not in gen.build_json(real)
+        docs_urls = [u for u in notes_urls if u.startswith("https://docs.nvidia.com/")]
+        assert docs_urls
+        assert all(
+            u.startswith("https://docs.nvidia.com/dynamo/reference/releases/v")
+            for u in docs_urls
+        )
+        # Releases without a docs page keep their GitHub fallback.
+        assert any(
+            u.startswith("https://github.com/ai-dynamo/dynamo/releases/tag/")
+            for u in notes_urls
+        )
+        assert (
+            '<link rel="alternate" href="https://docs.nvidia.com/dynamo/reference/releases"/>'
+            in atom
+        )
+        assert 'href="https://docs.nvidia.com/dynamo/dev/reference/releases' not in atom
+        # Atom ids are permanent; the feed id keeps its original URL.
+        assert (
+            "  <id>https://docs.nvidia.com/dynamo/dev/reference/releases</id>" in atom
+        )
+
     def test_renders_from_the_checked_in_module(self):
         real = gen.parse_data_module(gen.DATA_TS)
         table = gen.driver_floor_table(real)
         assert table.startswith("| Driver |")
         assert "TensorRT-LLM" in table
+
+    def test_compatibility_table_excludes_frontend_only_release(self) -> None:
+        real = gen.parse_data_module(gen.DATA_TS)
+        table = gen.render_compatibility(real)
+        assert "| v1.7.1 | patch |" in table
+        assert "| v1.7.1.post1 |" not in table
+
+    @pytest.mark.parametrize(
+        "version",
+        [
+            "v1.2.0-deepseek-v4-dev.3",
+            "v1.2.0-deepseek-v4-dev.2",
+            "v1.1.0-dev.3",
+            "v1.1.0-dev.2",
+        ],
+    )
+    def test_compatibility_table_keeps_backend_previews(self, version: str) -> None:
+        real = gen.parse_data_module(gen.DATA_TS)
+        assert f"| {version} |" in gen.render_compatibility(real)
+
+    def test_compatibility_table_omits_releases_without_engine_pins(self) -> None:
+        real = gen.parse_data_module(gen.DATA_TS)
+        real["RELEASES"].append(
+            {
+                "version": "v0.0.1",
+                "kind": "model-build",
+                "pins": {"pinsNote": "unavailable"},
+            }
+        )
+        assert "| v0.0.1 |" not in gen.render_compatibility(real)
+
+    def test_frontend_only_post_release_precedes_its_base(self) -> None:
+        real = gen.parse_data_module(gen.DATA_TS)
+        versions = [r["version"] for r in real["RELEASES"]]
+        assert versions.index("v1.7.1.post1") < versions.index("v1.7.1")
+
+    def test_frontend_only_post_release_keeps_base_runtime_artifacts(self) -> None:
+        real = gen.parse_data_module(gen.DATA_TS)
+        releases = {r["version"]: r for r in real["RELEASES"]}
+        base = releases["v1.7.1"]
+        post = releases["v1.7.1.post1"]
+        assert post["partial"]
+        assert "enterprise" not in post
+        assert post["pins"] == base["pins"]
+        assert post["wheel"] == base["version"].removeprefix("v")
+        assert "1.7.1.post1" not in gen.driver_floor_table(real)
 
 
 class TestEnterpriseArtifacts:
@@ -247,6 +368,14 @@ class TestEnterpriseArtifacts:
         assert body.count("-enterprise") == len(artifacts) - excluded
         assert (f"dynamo-sidecar-enterprise:{tag}`" in body) == has_sidecar
         assert "{tag}" not in body
+
+    def test_v180_enterprise_images_and_chart(self) -> None:
+        data = gen.parse_data_module(gen.DATA_TS)
+        data["RELEASES"] = [r for r in data["RELEASES"] if r["version"] == "v1.8.0"]
+        body = gen.render_enterprise_artifacts(data)
+        assert body.count("-enterprise:1.8.0`") == 6
+        assert "dynamo-sidecar-enterprise:1.8.0`" in body
+        assert body.count("-enterprise-1.8.0.tgz`") == 1
 
     def test_json_gives_enterprise_dates_an_iso_twin(self):
         real = gen.parse_data_module(gen.DATA_TS)

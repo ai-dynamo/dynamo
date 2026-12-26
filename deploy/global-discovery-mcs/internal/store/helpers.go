@@ -20,6 +20,14 @@ func NextEpoch(stored uint64, now time.Time) uint64 {
 	return next
 }
 
+// ClusterIDInUse reports whether a registration of rec must be refused:
+// both it and the stored registration name a cluster instance, they differ,
+// and the stored lease has not expired at now.
+func ClusterIDInUse(stored ClusterRecord, exists bool, rec ClusterRecord, now time.Time) bool {
+	return exists && stored.InstanceID != "" && rec.InstanceID != "" && stored.InstanceID != rec.InstanceID &&
+		!now.After(stored.Lease.RenewedAt.Add(stored.Lease.TTL))
+}
+
 // Sort orders every slice of the snapshot by key.
 func (s *ClusterSetSnapshot) Sort() {
 	slices.SortFunc(s.Clusters, func(a, b ClusterRecord) int { return CompareClusterKeys(a.Key, b.Key) })

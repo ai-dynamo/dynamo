@@ -7,7 +7,7 @@ subtitle: How the Dynamo Operator, Grove and KAI Scheduler turn a deployment int
 
 Orchestration turns the `DynamoGraphDeployment` (DGD) you apply into pods on your GPU nodes, and keeps them in that shape while the Planner scales them and you change them. It handles three things a plain Kubernetes Deployment does not: a worker that spans several nodes starts all of its pods or none of them, those pods start in the order the engine needs, and they land close together on the network.
 
-These pages describe Dynamo 1.8 with Grove v0.2.0-beta1, the version the Dynamo platform chart has bundled since Dynamo 1.7.0. To install the platform and its orchestrators, see [Install Dynamo](../../../../kubernetes/installation/install-dynamo.md) and [Multinode Orchestration](../../../../kubernetes/installation/multinode-orchestration.md).
+These pages describe Dynamo 1.8 with Grove v0.2.1-beta1, the version bundled with its platform chart. To install the platform and its orchestrators, see [Install Dynamo](../../../../kubernetes/installation/install-dynamo.md) and [Multinode Orchestration](../../../../kubernetes/installation/multinode-orchestration.md).
 
 ## What It Does in a Deployment
 

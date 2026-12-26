@@ -95,6 +95,9 @@ func TestErrorHelpers(t *testing.T) {
 	assert.False(t, IsClusterNotRegistered(epoch.Err()))
 	notReg, _ := status.New(codes.NotFound, "nope").WithDetails(&errdetails.ErrorInfo{Reason: api.ReasonClusterNotRegistered, Domain: api.ErrorDomain})
 	assert.True(t, IsClusterNotRegistered(notReg.Err()))
+	inUse, _ := status.New(codes.AlreadyExists, "in use").WithDetails(&errdetails.ErrorInfo{Reason: api.ReasonClusterIDInUse, Domain: api.ErrorDomain})
+	assert.True(t, IsClusterIDInUse(inUse.Err()))
+	assert.False(t, IsClusterIDInUse(notReg.Err()))
 
 	assert.Empty(t, Reason(nil))
 	assert.Empty(t, Reason(assert.AnError))

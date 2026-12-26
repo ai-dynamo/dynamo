@@ -201,8 +201,16 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeployment(
 	alphaServices map[string]*nvidiacomv1alpha1.DynamoComponentDeploymentSharedSpec,
 ) field.ErrorList {
 	allErrs := field.ErrorList{}
+
+	// Metadata rules distinguish first creation from later provisioning.
+	var oldObjectMeta *metav1.ObjectMeta
+	if oldDGD != nil {
+		oldObjectMeta = &oldDGD.ObjectMeta
+	}
+
 	allErrs = append(allErrs, v.validateObjectMeta(
 		&dgd.ObjectMeta,
+		oldObjectMeta,
 		field.NewPath("metadata"),
 		hasIntraPodFailover(&dgd.Spec),
 		dgd.HasLPXComponent(),
@@ -285,8 +293,10 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeployment(
 }
 
 // validateObjectMeta validates DGD objectMeta. objectMeta and fldPath must not be nil.
+// oldObjectMeta is nil for creation and otherwise supplies the stored metadata.
 func (v *dynamoGraphDeploymentValidation) validateObjectMeta(
 	objectMeta *metav1.ObjectMeta,
+	oldObjectMeta *metav1.ObjectMeta,
 	fldPath *field.Path,
 	hasIntraPodFailover bool,
 	hasLPXComponent bool,
@@ -294,6 +304,15 @@ func (v *dynamoGraphDeploymentValidation) validateObjectMeta(
 	allErrs := field.ErrorList{}
 	annotationsPath := fldPath.Child("annotations")
 	allErrs = append(allErrs, v.sharedValidation.validateObjectMeta(objectMeta, nil, fldPath)...)
+
+	// A key can only be recorded after the operator provisions it for a stored DGD.
+	if _, exists := objectMeta.Annotations[consts.KubeAnnotationMPISSHKeyCreated]; oldObjectMeta == nil && exists {
+		allErrs = append(allErrs, field.Forbidden(
+			annotationsPath.Key(consts.KubeAnnotationMPISSHKeyCreated),
+			"may only be set by the Dynamo operator after creation",
+		))
+	}
+
 	if value, invalid := invalidVLLMDistributedExecutorBackendAnnotation(objectMeta.Annotations); invalid {
 		allErrs = append(allErrs, field.Invalid(
 			annotationsPath.Key(consts.KubeAnnotationVLLMDistributedExecutorBackend),
@@ -932,6 +951,38 @@ func (v *dynamoGraphDeploymentValidation) validateObjectMetaUpdate(
 	oldProvider, oldProviderExists := oldObjectMeta.Annotations[consts.KubeAnnotationWorkloadProvider]
 
 	allErrs = append(allErrs, v.sharedValidation.validateObjectMetaUpdate(newObjectMeta, oldObjectMeta, fldPath)...)
+
+	// The operator records provisioning once for the current DGD incarnation.
+	newKeyUID, newKeyExists := newObjectMeta.Annotations[consts.KubeAnnotationMPISSHKeyCreated]
+	oldKeyUID, oldKeyExists := oldObjectMeta.Annotations[consts.KubeAnnotationMPISSHKeyCreated]
+	if !oldKeyExists && newKeyExists {
+		if v.operatorPrincipal == "" || v.userInfo == nil || v.userInfo.Username != v.operatorPrincipal {
+			allErrs = append(allErrs, field.Forbidden(
+				annotationsPath.Key(consts.KubeAnnotationMPISSHKeyCreated),
+				"may only be set by the Dynamo operator",
+			))
+		}
+		if newKeyUID != string(oldObjectMeta.UID) {
+			allErrs = append(allErrs, field.Invalid(
+				annotationsPath.Key(consts.KubeAnnotationMPISSHKeyCreated),
+				newKeyUID,
+				"must match the DGD UID",
+			))
+		}
+	}
+
+	// A recorded key cannot be replaced or removed by any caller.
+	if oldKeyExists && (!newKeyExists || newKeyUID != oldKeyUID) {
+		var invalidValue any
+		if newKeyExists {
+			invalidValue = newKeyUID
+		}
+		allErrs = append(allErrs, field.Invalid(
+			annotationsPath.Key(consts.KubeAnnotationMPISSHKeyCreated),
+			invalidValue,
+			apivalidation.FieldImmutableErrorMsg,
+		))
+	}
 
 	// Reserve the initial legacy-provider materialization for the configured operator identity.
 	if !oldProviderExists && newProviderExists && v.operatorPrincipal != "" &&

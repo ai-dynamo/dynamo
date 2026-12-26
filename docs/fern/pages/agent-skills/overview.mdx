@@ -10,7 +10,7 @@ import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
 
 <DeploymentPathSwitch />
 
-Dynamo includes agent skills for development, documentation, deployment, operations, and
+NVIDIA Dynamo includes 34 repository skills for development, documentation, deployment, operations, and
 performance optimization. Compatible coding agents discover the skills from the repository and
 select them based on your request. Describe the outcome you want; you do not normally need to name
 a skill explicitly.
@@ -34,6 +34,20 @@ false, which is common on Windows, set it to true and check out again, or point 
     Investigate bugs, file enhancement proposals, review Rust changes, audit CI, and author docs.
   </Card>
 </CardGroup>
+
+## NVIDIA Verified Skills
+
+The [NVIDIA Verified Skills catalog](https://github.com/NVIDIA/skills) publishes eight of the
+34 repository skills. Its [Dynamo manifest](https://github.com/NVIDIA/skills/blob/main/components.d/dynamo.yml)
+lists `dynamo-agent-harness`, `dynamo-deploy-recipe`, `dynamo-find-serving-recipe`,
+`dynamo-frontend-benchmark`, `dynamo-interconnect-check`, `dynamo-profile-with-nsight-operator`,
+`dynamo-router-starter`, and `dynamo-troubleshoot`.
+
+To install the verified deployment skill for Codex without cloning Dynamo, run:
+
+```bash
+npx skills@latest add nvidia/skills --skill dynamo-deploy-recipe --agent codex
+```
 
 ## Example Prompts
 

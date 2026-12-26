@@ -125,12 +125,12 @@ function buildFromLines(): FromLine[] {
     .map(({ release: base, index: baseIdx }) => {
       /* Latest stable/patch on the line: first RELEASES entry (array order is
          newest-first) sharing the "vA.B." prefix. Dev/model builds share the
-         prefix but are not what operators run — exclude by kind. */
+         prefix, and a partial patch need not ship backend images. */
       const linePrefix = base.version.replace(/\d+$/, "");
       const latest =
         RELEASES.find(
           (r) =>
-            (r.kind === "stable" || r.kind === "patch") && r.version.startsWith(linePrefix),
+            !r.partial && (r.kind === "stable" || r.kind === "patch") && r.version.startsWith(linePrefix),
         ) ?? base;
 
       /* Every stable strictly newer than the line's base, up to and including

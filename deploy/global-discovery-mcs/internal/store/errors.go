@@ -14,6 +14,9 @@ var (
 	// ErrLeaseEpochMismatch reports a heartbeat with an epoch other than the
 	// current lease epoch. The writer must register again.
 	ErrLeaseEpochMismatch = errors.New("store: lease epoch mismatch")
+	// ErrClusterIDInUse reports a registration refused because another
+	// cluster instance holds an active lease on the cluster id.
+	ErrClusterIDInUse = errors.New("store: cluster id in use by another instance")
 	// ErrTooLarge reports a record above a store limit.
 	ErrTooLarge = errors.New("store: record too large")
 	// ErrUnavailable reports that the backend cannot be reached or the store

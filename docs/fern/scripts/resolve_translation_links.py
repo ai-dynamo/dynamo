@@ -86,15 +86,16 @@ def slugify(name: str) -> str:
     return s.strip("-")
 
 
-def build_slug_map(nav_file: Path) -> dict[str, str]:
-    """Map nav `path` entries (relative to docs/fern/) to site slugs.
+def _nav_routes(nav_file: Path) -> list[tuple[str | None, str]]:
+    """Return every `(path, slug)` route in nav order, one per nav entry.
 
     Handles tabs, tab variants, sections, folders (by 'path'), and pages. The
     tab/variant walk mirrors how Fern composes URL segments: a tab or variant
     contributes a slug segment unless it is skip-slug'd; the first (default)
-    variant with no explicit slug contributes nothing.
+    variant with no explicit slug contributes nothing. A file mounted twice
+    yields two entries; `path` is None for a page without one.
     """
-    mapping: dict[str, str] = {}
+    routes: list[tuple[str | None, str]] = []
 
     def walk(node, prefix):
         if isinstance(node, list):
@@ -106,8 +107,7 @@ def build_slug_map(nav_file: Path) -> dict[str, str]:
         if "page" in node:
             slug = node.get("slug") or slugify(node["page"])
             full = prefix + [slug] if slug else prefix
-            if "path" in node:
-                mapping[node["path"]] = "/".join(full)
+            routes.append((node.get("path"), "/".join(full)))
             return
         if "section" in node:
             slug = node.get("slug")
@@ -115,7 +115,7 @@ def build_slug_map(nav_file: Path) -> dict[str, str]:
                 slug = "" if node.get("skip-slug") else slugify(node["section"])
             new_prefix = prefix + [slug] if slug else prefix
             if "path" in node:
-                mapping[node["path"]] = "/".join(new_prefix)
+                routes.append((node["path"], "/".join(new_prefix)))
             walk(node.get("contents", []), new_prefix)
             return
         if "tab" in node:
@@ -153,7 +153,21 @@ def build_slug_map(nav_file: Path) -> dict[str, str]:
     data = yaml.safe_load(nav_file.read_text(encoding="utf-8"))
     tabs = data.get("tabs") or {}
     walk(data.get("navigation", data), [])
-    return mapping
+    return routes
+
+
+def build_slug_map(nav_file: Path) -> dict[str, str]:
+    """Map nav `path` entries (relative to docs/fern/) to site slugs.
+
+    A file mounted at several routes keeps its last one; use
+    `build_route_set` when every route matters.
+    """
+    return {path: slug for path, slug in _nav_routes(nav_file) if path}
+
+
+def build_route_set(nav_file: Path) -> set[str]:
+    """Every live site slug in the nav, including each mount of a reused file."""
+    return {slug for _, slug in _nav_routes(nav_file)}
 
 
 def _alt_ext(rel: str) -> str | None:

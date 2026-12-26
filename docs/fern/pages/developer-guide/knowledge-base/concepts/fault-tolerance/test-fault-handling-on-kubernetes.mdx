@@ -20,7 +20,7 @@ Set your namespace and the Dynamo version once:
 
 ```bash
 export NAMESPACE=<your-namespace>
-export DYNAMO_VERSION=<version>   # for example 1.7.1
+export DYNAMO_VERSION=<version>   # for example 1.8.0
 ```
 
 ## Deploy a Frontend and Two Workers

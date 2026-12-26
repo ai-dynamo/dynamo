@@ -1,17 +1,17 @@
 {
   "exportNormalization": {
-    "baselineRef": "v1.7.0",
-    "baselineRevision": "1a96a04cc606e5f36c5a473f5127cf9b860679c2",
+    "baselineRef": "v1.8.0",
+    "baselineRevision": "96860ccd59476b3531cde661bd4e381aab0fd16f",
     "inputs": {
       "compatibility/frontend-sidecar-probes/input.yaml": {
         "baselineInputSHA256": "decc42f683598a5ad129f0755ee0de24f1177e3ce31f24145ae796ede543ef46",
-        "capturedInputSHA256": "b0e977be3bf5e9150e572163e0e3ce759c13d88741ab6dbdf9e6783dcddf16fc",
+        "capturedInputSHA256": "1b65d871eaaeee1ac83cb321760d9352208c210c4f62b1e8764da2deec6abf5c",
         "preservedServices": 2,
         "publishedInputSHA256": "decc42f683598a5ad129f0755ee0de24f1177e3ce31f24145ae796ede543ef46"
       },
       "compatibility/missing-origin/input.yaml": {
         "baselineInputSHA256": "cb1ffc0f6529e1d3535a62917ec560f1868fbd8f1563c19d95902a1e5397c193",
-        "capturedInputSHA256": "00a8d1f387a646d2eee9e647c00ac57542236fab554d3f3146b3737968250962",
+        "capturedInputSHA256": "de5cdd3710a8eac02031d472a9e06213cd00677fdd228616381d419e6a51e247",
         "preservedServices": 2,
         "publishedInputSHA256": "cb1ffc0f6529e1d3535a62917ec560f1868fbd8f1563c19d95902a1e5397c193"
       }
@@ -22,8 +22,8 @@
     "compatibility/frontend-sidecar-probes/input.yaml": "decc42f683598a5ad129f0755ee0de24f1177e3ce31f24145ae796ede543ef46",
     "compatibility/missing-origin/input.yaml": "cb1ffc0f6529e1d3535a62917ec560f1868fbd8f1563c19d95902a1e5397c193"
   },
-  "reconciledVersion": "1.7.0",
+  "reconciledVersion": "1.8.0",
   "sourceKind": "release-tag",
-  "sourceRef": "v1.7.0",
-  "sourceRevision": "1a96a04cc606e5f36c5a473f5127cf9b860679c2"
+  "sourceRef": "v1.8.0",
+  "sourceRevision": "96860ccd59476b3531cde661bd4e381aab0fd16f"
 }
