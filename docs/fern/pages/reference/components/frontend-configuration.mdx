@@ -7,7 +7,7 @@ subtitle: Field reference for the Dynamo Frontend CLI arguments, environment var
 
 This page documents the configuration options for the Dynamo Frontend (`python -m dynamo.frontend`).
 
-Every CLI argument has a corresponding environment variable. The CLI argument takes precedence; the environment variable is the fallback.
+Every CLI argument has a corresponding environment variable. The CLI argument takes precedence; the environment variable is the fallback. The exception is `--frontend-route-extension`: its values are added to the providers in `DYN_FRONTEND_ROUTE_EXTENSIONS` rather than replacing them; see [Python route extensions](#python-route-extensions).
 
 <Note>
   These are the frontend-specific flags. The frontend also parses the shared Dynamo runtime flags (namespace, discovery, planes, parsing); see [Runtime Configuration](runtime-configuration.mdx). For the router cost model and tuning guidance behind the router flags below, see [Configuration and Tuning](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md).
@@ -1132,10 +1132,14 @@ curl -s localhost:8000/metrics | grep dynamo_frontend_inter_token_latency_second
   Load a trusted HTTP route provider by a name registered in the `dynamo.frontend.routes` entry-point
   group or by an importable `module:function` path. Repeat the option to load multiple providers.
   Providers can add static-path routes but cannot override built-in routes; invalid or duplicate
-  routes fail startup. Extensions apply only to the HTTP frontend. See
+  routes fail startup. Extensions apply only to the HTTP frontend: an extension from the flag or the
+  environment variable fails startup with `--interactive` or `--kserve-grpc-server`. See
   [Python Route Extensions](../../developer-guide/knowledge-base/modular-components/frontend/python-route-extensions.md) for a packaged and direct-load example.
 
-  Environment variable: `DYN_FRONTEND_ROUTE_EXTENSIONS` accepts whitespace-separated values.
+  Environment variable: `DYN_FRONTEND_ROUTE_EXTENSIONS` accepts whitespace-separated values. Unlike
+  other flags, `--frontend-route-extension` does not replace the environment variable: flag values
+  are added after the environment values, and each distinct name loads once, in first-seen order. To
+  drop a provider set by the environment variable, change or unset the variable.
 </ParamField>
 
 #### Handler contract

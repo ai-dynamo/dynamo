@@ -14,7 +14,7 @@ The frontend starts with working defaults: plain HTTP on port 8000, the OpenAI-c
 
 ## Set an Option as a Flag or an Environment Variable
 
-Every frontend flag has an environment variable, and a few settings exist only as environment variables. The flag wins when both are set. These two commands start the same frontend:
+Every frontend flag has an environment variable, and a few settings exist only as environment variables. The flag wins when both are set, except for `--frontend-route-extension`, which adds to the providers in `DYN_FRONTEND_ROUTE_EXTENSIONS`; see [Python route extensions](../../../../reference/components/frontend-configuration.mdx#python-route-extensions). These two commands start the same frontend:
 
 ```bash
 python3 -m dynamo.frontend --discovery-backend file --http-port 8030 --router-mode least-loaded

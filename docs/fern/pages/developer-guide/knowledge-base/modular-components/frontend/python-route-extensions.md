@@ -223,8 +223,10 @@ DYN_FRONTEND_ROUTE_EXTENSIONS="health-routes metadata-routes" \
   python -m dynamo.frontend
 ```
 
-Provider names are de-duplicated. An unknown name fails startup and reports the available registered
-extensions.
+When both are set, the frontend loads the providers from `DYN_FRONTEND_ROUTE_EXTENSIONS` and then the
+ones from `--frontend-route-extension`; the flag does not replace the environment variable. Provider
+names are de-duplicated, so a name given in both places loads once. An unknown name fails startup and
+reports the available registered extensions.
 
 For the complete flag and handler contract reference, see
 [Frontend Configuration Reference](../../../../reference/components/frontend-configuration.mdx#python-route-extensions).

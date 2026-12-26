@@ -804,7 +804,8 @@ class FrontendArgGroup(ArgGroup):
                 "Trusted frontend route extension: a name registered under the "
                 "'dynamo.frontend.routes' entry-point group, or a 'module:function' "
                 "path. May be repeated. DYN_FRONTEND_ROUTE_EXTENSIONS accepts "
-                "whitespace-separated values."
+                "whitespace-separated values; flag values are added to those "
+                "providers rather than replacing them."
             ),
             env=self.env,
         )
