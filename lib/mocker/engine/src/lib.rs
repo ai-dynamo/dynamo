@@ -1272,6 +1272,13 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
                         if let Some(cached) = signal.cached_tokens {
                             cached_prefix_tokens = Some(cached);
                         }
+                        // The prompt counts with the first output, also on a decode worker,
+                        // whose first output carries no cache hit.
+                        native_timing.record_prompt(
+                            prompt_tokens_count,
+                            signal.cached_tokens,
+                            is_local_prefill,
+                        );
 
                         let token_ids = if effective_max_output_tokens == 0 {
                             Vec::new()
@@ -1289,6 +1296,9 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
                             vec![token_id]
                         };
                         let emitted_token_count = token_ids.len();
+                        if emitted_token_count > 0 {
+                            native_timing.record_generated_token();
+                        }
 
                         // The first chunk carries the admission cache truth; the
                         // final chunk repeats cumulative totals (OpenAI convention).
@@ -1439,6 +1449,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
             }
 
             if !request_completed_normally {
+                native_timing.record_abort();
                 handoff_cancel.cancel();
                 if let Some(control) = destination_cleanup.as_ref() {
                     cancel_destination(control, handoff_session_timeout).await;
@@ -1859,6 +1870,17 @@ mod tests {
         let prepared = prefill.prepare_bootstrap().await.unwrap().unwrap();
         prefill.commit_bootstrap(prepared);
         let decode = start(WorkerType::Decode);
+        let decode_metrics = dynamo_runtime::MetricsRegistry::new();
+        let dynamo_labels = DynamoLabelValues {
+            namespace: "dynamo".to_string(),
+            component: "backend".to_string(),
+            endpoint: "generate".to_string(),
+            worker_id: "1".to_string(),
+        };
+        decode
+            .native_metrics
+            .register(&decode_metrics, "mock", &dynamo_labels)
+            .unwrap();
 
         let prompt_tokens = 12;
         let mut request = decode_request(prompt_tokens, 2);
@@ -1902,6 +1924,16 @@ mod tests {
                 .and_then(|data| data.get("kv_cache_hit"))
                 .is_none()
         );
+        // The decode worker still counts the prompt it received, as vLLM does.
+        let decode_prompt_tokens: f64 = decode_metrics
+            .get_prometheus_registry()
+            .gather()
+            .iter()
+            .filter(|family| family.name() == "vllm:prompt_tokens_total")
+            .flat_map(|family| family.get_metric())
+            .map(|metric| metric.counter.as_ref().unwrap().value())
+            .sum();
+        assert_eq!(decode_prompt_tokens, prompt_tokens as f64);
     }
 
     #[tokio::test]
