@@ -196,6 +196,7 @@ impl ResidentBlockTracker {
 
     /// Sets every count from `ranks`, the thread's full holdings; a counted rank missing from
     /// them reads 0.
+    #[cfg_attr(not(feature = "rattle"), allow(dead_code))]
     pub(crate) fn resync(&mut self, ranks: &[(WorkerWithDpRank, usize)]) {
         let held: FxHashMap<_, _> = ranks.iter().copied().collect();
         for (worker, counter) in &self.owned {
