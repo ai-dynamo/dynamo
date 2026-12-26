@@ -15,7 +15,7 @@ import publish_latest
 import pytest
 from build_leaderboards import make_report
 from extract_timelines import exclusive, lock_path
-from publish_latest import refresh, write
+from publish_latest import PER_CASE, per_case_settings, refresh, write
 from test_evidence import completed_record
 
 pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
@@ -74,6 +74,9 @@ def replacement(tmp_path):
         average_gpus=saved["metrics"]["gpu_hours"] * 3600 / case["test_duration_s"],
         p95_e2e_latency_ms=1.0,
     )
+    saved["runtime"].setdefault("autoscaler_config", {}).update(
+        per_case_settings()["mpc"]["A-HT-S01"]
+    )
     return exported(tmp_path / "exports", record), record
 
 
@@ -117,33 +120,41 @@ def test_a_rejected_replacement_leaves_the_snapshot_as_it_was(
     assert make_report(inputs)["counts"] == {"completed": 360}
 
 
-def test_dynamo_planner_is_replaced_only_by_a_run_with_its_per_case_configuration(
-    inputs, tmp_path
+@pytest.mark.parametrize(
+    "tuned_job, key",
+    [
+        (TUNED, "load_scale_cooldown_seconds"),
+        ("A-HT-L01-keda", "queue_threshold"),
+        ("A-HT-L01-reactive", "agg_queue_up"),
+        ("A-HT-S02-mpc", "rho_scale"),
+    ],
+)
+def test_a_planner_is_replaced_only_by_a_run_with_its_per_case_configuration(
+    inputs, tmp_path, tuned_job, key
 ):
-    tuned = saved_record(inputs, TUNED)
+    tuned = saved_record(inputs, tuned_job)
+    planner, case = tuned["plan_job"]["planner"], tuned["plan_job"]["case_id"]
+    field = PER_CASE[planner][1]
     before = snapshot(inputs)
     untuned = copy.deepcopy(tuned)
-    ran = untuned["report"]["results"][0]["runtime"]["planner_config"]
-    cooldown = ran.pop("load_scale_cooldown_seconds")
-    assert cooldown == 900
-    with pytest.raises(ValueError, match=TUNED + ".*load_scale_cooldown_seconds"):
+    ran = untuned["report"]["results"][0]["runtime"][field]
+    assert ran.pop(key) == per_case_settings()[planner][case][key]
+    with pytest.raises(ValueError, match=f"{tuned_job}.*per-case {planner}.*{key}"):
         refresh(inputs, [exported(tmp_path / "untuned", untuned)])
-    with pytest.raises(ValueError, match="No per-case planner configuration"):
+    with pytest.raises(ValueError, match=f"No per-case {planner} configuration"):
         refresh(
             inputs,
             [exported(tmp_path / "untuned", untuned)],
-            settings={"A-HT-S01": {}},
+            settings={planner: {"A-HT-S01": {}}},
         )
     assert snapshot(inputs) == before
     report = refresh(inputs, [exported(tmp_path / "tuned", tuned)])
     assert report["counts"] == {"completed": 360}
-    # Without per-case settings in the policy, every Dynamo-planner run qualifies.
+    # Without per-case settings in the policy, every run of the planner qualifies.
     refresh(inputs, [exported(tmp_path / "untuned", untuned)], settings={})
     assert (
-        "load_scale_cooldown_seconds"
-        not in saved_record(inputs, TUNED)["report"]["results"][0]["runtime"][
-            "planner_config"
-        ]
+        key
+        not in saved_record(inputs, tuned_job)["report"]["results"][0]["runtime"][field]
     )
 
 

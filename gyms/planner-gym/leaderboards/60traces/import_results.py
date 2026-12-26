@@ -15,7 +15,6 @@ import yaml
 from autoscaling_arena.worker_limits import WorkerLimits
 from build_leaderboards import (
     KNOWLINE_MODEL,
-    KNOWLINE_REVISION,
     simulator_version,
     validate_record,
     validate_static_latency,
@@ -295,7 +294,7 @@ def import_campaign(campaign, inputs, knowline_campaign=None):
         if job["planner"] == "knowline31b":
             record["decision_model"] = {
                 "model": KNOWLINE_MODEL,
-                "revision": KNOWLINE_REVISION,
+                "revision": report["match"]["labels"]["model_revision"],
                 "provider": "self_hosted",
             }
             record["decision_summary"] = copy.deepcopy(

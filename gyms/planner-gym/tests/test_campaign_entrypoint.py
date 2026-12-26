@@ -91,7 +91,7 @@ def gpu_campaign(monkeypatch, tmp_path):
     monkeypatch.setattr(core, "BASE", tmp_path)
     monkeypatch.setattr(core, "ROOT", tmp_path / "campaign")
     monkeypatch.setattr(parallel, "PLAN", tmp_path / "campaign/parallel-plan.json")
-    manifest = tmp_path / "models/KnowLine-31B-Gen1-8f052a8/model-manifest.json"
+    manifest = tmp_path / "models/KnowLine-31B-Gen1-7d21f78/model-manifest.json"
     manifest.parent.mkdir(parents=True)
     manifest.write_text("{}")
     cases = [

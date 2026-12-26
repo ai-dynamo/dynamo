@@ -272,7 +272,7 @@ def submit_knowline(workspace, policy_path, account, partition, **shape):
     submit it again; it restarts the shards that lost their job.
     """
     core, parallel = knowline_modules(workspace)
-    model = core.BASE / "models/KnowLine-31B-Gen1-8f052a8/model-manifest.json"
+    model = core.BASE / "models/KnowLine-31B-Gen1-7d21f78/model-manifest.json"
     if not model.exists():
         raise FileNotFoundError(
             "Prepare the pinned KnowLine model first; see docs/comparison-60.md"

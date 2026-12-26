@@ -170,7 +170,7 @@ def export(campaign, output, knowline=False):
             value.update(
                 decision_model={
                     "model": "PelaAI/KnowLine-31B-Gen1",
-                    "revision": "8f052a8130e599b53e5324c34f0f5ff90696e1c6",
+                    "revision": report["match"]["labels"]["model_revision"],
                     "provider": "self_hosted",
                 },
                 decision_summary=receipt["decision_summary"],
