@@ -423,10 +423,164 @@ fn strip_unsupported_patterns(schema: &mut serde_json::Value) -> Result<(), &'st
     }
 }
 
-/// Leave regexes XGrammar cannot compile out of schemas Dynamo enforces on its
-/// own: omitted `strict` under schema mode `auto`, which OpenAI treats as
-/// non-strict. Otherwise one bad `pattern` fails the whole request. Explicit
-/// `strict` and schema mode `strict` are left for the backend to reject.
+const SCHEMA_COMBINATORS: [&str; 6] = ["$ref", "const", "enum", "anyOf", "oneOf", "allOf"];
+const OBJECT_SHAPE_KEYS: [&str; 4] = [
+    "properties",
+    "patternProperties",
+    "additionalProperties",
+    "unevaluatedProperties",
+];
+const ARRAY_SHAPE_KEYS: [&str; 3] = ["items", "prefixItems", "unevaluatedItems"];
+const SCHEMA_CHILD_KEYS: [&str; 16] = [
+    "items",
+    "prefixItems",
+    "additionalItems",
+    "contains",
+    "additionalProperties",
+    "unevaluatedProperties",
+    "unevaluatedItems",
+    "propertyNames",
+    "allOf",
+    "anyOf",
+    "oneOf",
+    "not",
+    "if",
+    "then",
+    "else",
+    "contentSchema",
+];
+
+fn schema_type_includes(
+    map: &serde_json::Map<String, serde_json::Value>,
+    expected: &str,
+) -> bool {
+    match map.get("type") {
+        Some(serde_json::Value::String(schema_type)) => schema_type == expected,
+        Some(serde_json::Value::Array(types)) => {
+            types.iter().any(|value| value.as_str() == Some(expected))
+        }
+        _ => false,
+    }
+}
+
+fn is_object_schema(map: &serde_json::Map<String, serde_json::Value>) -> bool {
+    if map.contains_key("type") {
+        schema_type_includes(map, "object")
+    } else {
+        OBJECT_SHAPE_KEYS.iter().any(|key| map.contains_key(*key))
+    }
+}
+
+fn is_array_schema(map: &serde_json::Map<String, serde_json::Value>) -> bool {
+    if map.contains_key("type") {
+        schema_type_includes(map, "array")
+    } else {
+        ARRAY_SHAPE_KEYS.iter().any(|key| map.contains_key(*key))
+    }
+}
+
+fn schema_needs_open_rewrite(schema: &serde_json::Value) -> bool {
+    match schema {
+        serde_json::Value::Array(items) => items.iter().any(schema_needs_open_rewrite),
+        serde_json::Value::Object(map) => {
+            if !SCHEMA_COMBINATORS.iter().any(|key| map.contains_key(*key)) {
+                if is_object_schema(map)
+                    && !map.contains_key("additionalProperties")
+                    && !map.contains_key("unevaluatedProperties")
+                {
+                    return true;
+                }
+                if is_array_schema(map)
+                    && !map.contains_key("items")
+                    && !map.contains_key("unevaluatedItems")
+                {
+                    return true;
+                }
+            }
+            map.iter().any(|(key, value)| {
+                if INSTANCE_KEYWORDS.contains(&key.as_str()) {
+                    return false;
+                }
+                if SUBSCHEMA_MAPS.contains(&key.as_str()) {
+                    if let Some(subschemas) = value.as_object() {
+                        return subschemas.values().any(schema_needs_open_rewrite);
+                    }
+                }
+                if SCHEMA_CHILD_KEYS.contains(&key.as_str()) {
+                    return schema_needs_open_rewrite(value);
+                }
+                false
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Keep XGrammar's strict JSON-schema mode from closing open shapes.
+///
+/// Structural-tag conversion compiles every JSON schema in strict mode, where an
+/// object without `additionalProperties` or properties becomes only `{}` and an
+/// array without `items` becomes only `[]`. Non-strict schemas (the default for
+/// omitted `strict`) allow arbitrary members/items, so spell out those defaults
+/// in the guidance copy.
+fn preserve_open_schema_semantics(schema: &mut serde_json::Value) {
+    match schema {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                preserve_open_schema_semantics(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            if !SCHEMA_COMBINATORS.iter().any(|key| map.contains_key(*key)) {
+                if is_object_schema(map)
+                    && !map.contains_key("additionalProperties")
+                    && !map.contains_key("unevaluatedProperties")
+                {
+                    map.insert(
+                        "additionalProperties".to_string(),
+                        serde_json::Value::Bool(true),
+                    );
+                }
+                if is_array_schema(map)
+                    && !map.contains_key("items")
+                    && !map.contains_key("unevaluatedItems")
+                {
+                    map.insert(
+                        "items".to_string(),
+                        serde_json::Value::Object(Default::default()),
+                    );
+                }
+            }
+            let keys: Vec<String> = map.keys().cloned().collect();
+            for key in keys {
+                if INSTANCE_KEYWORDS.contains(&key.as_str()) {
+                    continue;
+                }
+                if SUBSCHEMA_MAPS.contains(&key.as_str()) {
+                    if let Some(serde_json::Value::Object(subschemas)) = map.get_mut(&key) {
+                        for subschema in subschemas.values_mut() {
+                            preserve_open_schema_semantics(subschema);
+                        }
+                        continue;
+                    }
+                }
+                if SCHEMA_CHILD_KEYS.contains(&key.as_str()) {
+                    if let Some(value) = map.get_mut(&key) {
+                        preserve_open_schema_semantics(value);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Adapt schemas Dynamo enforces automatically: omitted `strict` under schema
+/// mode `auto`, which OpenAI treats as non-strict. Besides leaving out regexes
+/// XGrammar cannot compile, keep open objects/arrays from becoming only `{}` /
+/// `[]` under XGrammar's strict structural-tag conversion. Otherwise one bad
+/// schema fails the whole request. Explicit `strict` and schema mode `strict`
+/// are left for the backend to reject.
 fn adapt_unsupported_auto_schemas<'a>(
     parser_name: &str,
     tools: &'a [ToolDefinition],
@@ -435,17 +589,14 @@ fn adapt_unsupported_auto_schemas<'a>(
     if !matches!(schema_mode, StructuralTagSchemaMode::Auto) {
         return Cow::Borrowed(tools);
     }
-    let unsupported = |tool: &ToolDefinition| {
-        tool.strict
-            .is_none()
-            .then(|| {
-                tool.parameters
-                    .as_ref()
-                    .and_then(unsupported_schema_construct)
+    let needs_adaptation = |tool: &ToolDefinition| {
+        tool.strict.is_none()
+            && tool.parameters.as_ref().is_some_and(|parameters| {
+                unsupported_schema_construct(parameters).is_some()
+                    || schema_needs_open_rewrite(parameters)
             })
-            .flatten()
     };
-    if !tools.iter().any(|tool| unsupported(tool).is_some()) {
+    if !tools.iter().any(needs_adaptation) {
         return Cow::Borrowed(tools);
     }
     Cow::Owned(
@@ -454,26 +605,47 @@ fn adapt_unsupported_auto_schemas<'a>(
             .map(|tool| {
                 let mut parameters = tool.parameters.clone();
                 let mut strict = tool.strict;
-                if let Some(construct) = unsupported(tool) {
-                    match parameters.as_mut().map(strip_unsupported_patterns) {
-                        Some(Err(construct)) => {
-                            tracing::debug!(
+                if tool.strict.is_none() {
+                    if let Some(construct) = tool
+                        .parameters
+                        .as_ref()
+                        .and_then(unsupported_schema_construct)
+                    {
+                        match parameters.as_mut().map(strip_unsupported_patterns) {
+                            Some(Err(construct)) => {
+                                tracing::debug!(
+                                    parser = parser_name,
+                                    tool = %tool.name,
+                                    construct,
+                                    "patternProperties uses a regex the grammar backend cannot \
+                                     compile; not enforcing the tool's arguments"
+                                );
+                                parameters = tool.parameters.clone();
+                                strict = Some(false);
+                            }
+                            _ => tracing::debug!(
                                 parser = parser_name,
                                 tool = %tool.name,
                                 construct,
-                                "patternProperties uses a regex the grammar backend cannot \
-                                 compile; not enforcing the tool's arguments"
-                            );
-                            parameters = tool.parameters.clone();
-                            strict = Some(false);
+                                "Leaving a pattern the grammar backend cannot compile out of \
+                                 the tool's argument grammar"
+                            ),
                         }
-                        _ => tracing::debug!(
+                    }
+                    if strict.is_none()
+                        && parameters
+                            .as_ref()
+                            .is_some_and(schema_needs_open_rewrite)
+                    {
+                        if let Some(parameters) = parameters.as_mut() {
+                            preserve_open_schema_semantics(parameters);
+                        }
+                        tracing::debug!(
                             parser = parser_name,
                             tool = %tool.name,
-                            construct,
-                            "Leaving a pattern the grammar backend cannot compile out of \
-                             the tool's argument grammar"
-                        ),
+                            "Preserving open JSON Schema objects and arrays in automatic \
+                             tool guidance"
+                        );
                     }
                 }
                 ToolDefinition {
@@ -2504,6 +2676,81 @@ mod tests {
             let arguments = record_value_arguments(preprocessor, tool);
             assert_eq!(arguments_kind(&arguments), expected, "{case}: {arguments}");
         }
+    }
+
+    fn open_schema_tool(strict: Option<bool>) -> ToolDefinition {
+        ToolDefinition {
+            name: "record_value".to_string(),
+            parameters: Some(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "attachments": {
+                        "type": "array",
+                        "items": {"type": "object"}
+                    },
+                    "bare_array": {"type": "array"},
+                    "metadata": {"type": "object"}
+                },
+                "required": ["attachments"]
+            })),
+            strict,
+        }
+    }
+
+    #[test]
+    fn automatic_argument_enforcement_preserves_open_objects_and_arrays() {
+        let arguments = record_value_arguments(
+            &qwen3_coder_preprocessor(StructuralTagSchemaMode::Auto),
+            open_schema_tool(None),
+        );
+        assert_eq!(arguments["additionalProperties"], serde_json::json!(true));
+        assert_eq!(
+            arguments["properties"]["attachments"]["items"]["additionalProperties"],
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            arguments["properties"]["bare_array"]["items"],
+            serde_json::json!({})
+        );
+        assert_eq!(
+            arguments["properties"]["metadata"]["additionalProperties"],
+            serde_json::json!(true)
+        );
+
+        for (case, preprocessor, tool) in [
+            (
+                "explicit strict",
+                qwen3_coder_preprocessor(StructuralTagSchemaMode::Auto),
+                open_schema_tool(Some(true)),
+            ),
+            (
+                "global strict mode",
+                qwen3_coder_preprocessor(StructuralTagSchemaMode::Strict),
+                open_schema_tool(None),
+            ),
+        ] {
+            let arguments = record_value_arguments(&preprocessor, tool);
+            assert!(
+                arguments.get("additionalProperties").is_none(),
+                "{case}: {arguments}"
+            );
+            assert!(
+                arguments["properties"]["attachments"]["items"]
+                    .get("additionalProperties")
+                    .is_none(),
+                "{case}: {arguments}"
+            );
+            assert!(
+                arguments["properties"]["bare_array"].get("items").is_none(),
+                "{case}: {arguments}"
+            );
+        }
+
+        let unconstrained = record_value_arguments(
+            &qwen3_coder_preprocessor(StructuralTagSchemaMode::Auto),
+            open_schema_tool(Some(false)),
+        );
+        assert_eq!(unconstrained, serde_json::json!(true));
     }
 
     #[test]

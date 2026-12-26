@@ -163,7 +163,9 @@ _STRIPPED = {
     "type": "object",
     "properties": {"value": {"type": "string"}},
     "required": ["value"],
+    "additionalProperties": True,
 }
+_SUPPORTED_AUTO = {**_SUPPORTED, "additionalProperties": True}
 _UNSUPPORTED_NAMES = {
     "type": "object",
     "patternProperties": {_LOOKAHEAD: {"type": "string"}},
@@ -180,7 +182,7 @@ _UNSUPPORTED_NAMES = {
         (False, "auto", _UNSUPPORTED, (_UNSUPPORTED, False)),
         (None, "strict", _UNSUPPORTED, (_UNSUPPORTED, True)),
         (False, "strict", _UNSUPPORTED, (_UNSUPPORTED, True)),
-        (None, "auto", _SUPPORTED, (_SUPPORTED, True)),
+        (None, "auto", _SUPPORTED, (_SUPPORTED_AUTO, True)),
         (None, "auto", _UNSUPPORTED_NAMES, (_UNSUPPORTED_NAMES, False)),
         (None, "auto", None, (None, True)),
     ],
@@ -196,6 +198,59 @@ def test_guidance_tool_schema_adapts_only_automatic_enforcement(
         == expected
     )
     assert parameters == client_schema
+
+
+def test_guidance_tool_schema_preserves_open_objects_and_arrays():
+    parameters = {
+        "type": "object",
+        "properties": {
+            "subject": {"type": "string"},
+            "attachments": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {"source": {"type": "string"}},
+                    "required": ["source"],
+                },
+            },
+            "bare_items": {"type": "array", "items": {"type": "object"}},
+            "labels": {"type": "array"},
+            "metadata": {"type": "object"},
+            "closed": {
+                "type": "object",
+                "properties": {"value": {"type": "string"}},
+                "additionalProperties": False,
+            },
+        },
+        "required": ["subject", "attachments"],
+    }
+    client_schema = copy.deepcopy(parameters)
+
+    adjusted, strict = guidance_tool_schema(
+        None, "auto", parameters, tool_name="send_email"
+    )
+
+    assert strict is True
+    assert adjusted["additionalProperties"] is True
+    attachments = adjusted["properties"]["attachments"]
+    assert attachments["items"]["additionalProperties"] is True
+    assert adjusted["properties"]["bare_items"]["items"] == {
+        "additionalProperties": True
+    }
+    assert adjusted["properties"]["labels"]["items"] == {}
+    assert adjusted["properties"]["metadata"]["additionalProperties"] is True
+    assert adjusted["properties"]["closed"]["additionalProperties"] is False
+    assert parameters == client_schema
+
+    for request_strict, schema_mode in (
+        (True, "auto"),
+        (False, "auto"),
+        (None, "strict"),
+    ):
+        unchanged, _ = guidance_tool_schema(
+            request_strict, schema_mode, parameters, tool_name="send_email"
+        )
+        assert unchanged == client_schema
 
 
 def test_runtime_structural_tag_options_are_conservative_when_absent():
