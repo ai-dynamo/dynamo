@@ -22,6 +22,7 @@ from dynamo.common.constants import DisaggregationMode
 from dynamo.common.utils.endpoint_types import parse_endpoint_types
 from dynamo.llm import ModelInput, ModelType, WorkerType
 from dynamo.runtime import DistributedRuntime
+from dynamo.sglang._disagg import get_sglang_worker_group_id
 from dynamo.sglang.args import Config
 from dynamo.sglang.drain_controls import (
     configure_worker_drain,
@@ -33,8 +34,11 @@ from dynamo.sglang.gateway import (
     gateway_child_index,
     gateway_worker_count,
     is_gateway_child,
+    owns_engine_metrics,
     serve_via_gateway_children,
 )
+from dynamo.sglang.gpu_metrics import GpuMetrics
+from dynamo.sglang.gpu_metrics_route import snapshot_endpoint
 from dynamo.sglang.health_check import (
     SglangDisaggHealthCheckPayload,
     SglangHealthCheckPayload,
@@ -50,6 +54,26 @@ from dynamo.sglang.register import register_model_with_readiness_gate
 from dynamo.sglang.request_handlers import DecodeWorkerHandler, PrefillWorkerHandler
 from dynamo.sglang.snapshot import warmup_engine
 from dynamo.sglang.state_agent import StateAgentLifecycle
+
+
+def _gpu_metrics_endpoints(
+    runtime: DistributedRuntime, config: Config
+) -> list[Awaitable]:
+    """Share one reader across the model's names on each engine node."""
+    args = config.dynamo_args
+    if not args.enable_worker_gpu_metrics or not owns_engine_metrics():
+        return []
+
+    reader = GpuMetrics(
+        config.server_args, get_sglang_worker_group_id(config.server_args)
+    )
+    names = {config.server_args.served_model_name, *(args.served_model_aliases or [])}
+    return [
+        runtime.endpoint(snapshot_endpoint(args.namespace, name)).serve_endpoint(
+            reader.snapshot, graceful_shutdown=False
+        )
+        for name in sorted(names)
+    ]
 
 
 async def _warmup_prefill_engine(
@@ -322,7 +346,13 @@ async def init_decode(
         logging.debug(f"SGLang model load time: {load_time:.2f}s")
 
     if server_args.node_rank >= 1:
-        await handle_non_leader_node(runtime, engine, publisher, metrics_task)
+        await handle_non_leader_node(
+            runtime,
+            engine,
+            publisher,
+            metrics_task,
+            diagnostics=lambda: _gpu_metrics_endpoints(runtime, config),
+        )
         return
 
     ready_event = asyncio.Event()
@@ -387,6 +417,7 @@ async def init_decode(
             handler.follow_shared_pause_state()
         await state_agent.start(engine, config, generate_endpoint)
         gather_tasks = [
+            *_gpu_metrics_endpoints(runtime, config),
             generate_endpoint.serve_endpoint(
                 drain.wrap(handler.generate),
                 graceful_shutdown=True,
@@ -537,7 +568,13 @@ async def init_prefill(
         publisher.component_gauges.set_model_load_time(load_time)
 
     if server_args.node_rank >= 1:
-        await handle_non_leader_node(runtime, engine, publisher, metrics_task)
+        await handle_non_leader_node(
+            runtime,
+            engine,
+            publisher,
+            metrics_task,
+            diagnostics=lambda: _gpu_metrics_endpoints(runtime, config),
+        )
         return
 
     await _warmup_prefill_engine(engine, server_args, metrics_task)
@@ -566,6 +603,7 @@ async def init_prefill(
             handler.follow_shared_pause_state()
         await state_agent.start(engine, config, generate_endpoint)
         await asyncio.gather(
+            *_gpu_metrics_endpoints(runtime, config),
             generate_endpoint.serve_endpoint(
                 drain.wrap(handler.generate),
                 graceful_shutdown=True,

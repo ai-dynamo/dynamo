@@ -61,6 +61,15 @@ impl FrontendExtensionContext {
         self.catalog.model_display_names()
     }
 
+    /// Limit extension RPCs to deployments visible in this frontend's catalog.
+    pub fn model_namespaces(&self, model: &str) -> Vec<String> {
+        self.catalog
+            .get_committed_model(model)
+            .filter(|model| model.is_displayable())
+            .map(|model| model.distinct_namespaces_sorted())
+            .unwrap_or_default()
+    }
+
     pub fn serving_ready_display_names(&self) -> HashSet<String> {
         self.catalog.serving_ready_display_names()
     }

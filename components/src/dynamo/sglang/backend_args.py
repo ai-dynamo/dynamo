@@ -189,6 +189,14 @@ class DynamoSGLangArgGroup(ArgGroup):
 
         add_negatable_bool_argument(
             g,
+            flag_name="--enable-worker-gpu-metrics",
+            env_var="DYN_SGL_ENABLE_WORKER_GPU_METRICS",
+            default=False,
+            help="Offer on-demand per-device GPU utilization to the frontend GPU metrics route on SGLang LLM workers.",
+        )
+
+        add_negatable_bool_argument(
+            g,
             flag_name="--freeze-gc-after-init",
             env_var="DYN_SGL_FREEZE_GC_AFTER_INIT",
             default=False,
@@ -232,6 +240,7 @@ class DynamoSGLangConfig(ConfigBase):
     video_generation_worker: bool
     enable_rl: bool
     engine_routes: list[str]
+    enable_worker_gpu_metrics: bool = False
     frontend_decoding: bool = False
     freeze_gc_after_init: bool = False
     sglang_trace_level: int

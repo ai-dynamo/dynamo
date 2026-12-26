@@ -122,6 +122,7 @@ def _health_ready(ctx):
 - `has_any_ready_model()`
 - `is_model_ready_to_serve(name)`
 - `model_display_names()`
+- `model_namespaces(model)` returns the sorted namespaces of a visible model, or an empty list for an unknown model.
 - `serving_ready_display_names()`
 
 ## Read the request and call workers
@@ -131,6 +132,8 @@ await request-plane calls to workers. The context also carries the request and t
 runtime:
 
 - `body`: the raw request body as `bytes`, empty when the request has none.
+- `query_string`: the raw URL query as a string without the leading `?`, or an empty string.
+  Use `urllib.parse.parse_qs` to decode values and preserve repeated parameters.
 - `headers`: the request headers as a `dict` with lower-case names. Repeated headers are joined
   with `", "`.
 - `runtime`: the Frontend's own `DistributedRuntime`, for clients to worker endpoints. Its async
