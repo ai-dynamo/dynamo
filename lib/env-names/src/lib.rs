@@ -685,10 +685,17 @@ pub mod llm {
             "DYN_REQUEST_TRACE_TOOL_EVENTS_ZMQ_TOPIC";
 
         /// Comma/whitespace-separated allowlist of HTTP request header names to
-        /// record in request payload records. Unset/empty captures none. Values
+        /// record in request payload records. Unset/empty captures none. An entry
+        /// ending in `*` matches every header name with that prefix. Values
         /// are recorded unredacted; avoid credential-bearing headers.
         pub const DYN_REQUEST_TRACE_HTTP_HEADER_CAPTURE_LIST: &str =
             "DYN_REQUEST_TRACE_HTTP_HEADER_CAPTURE_LIST";
+
+        /// Comma/whitespace-separated denylist of HTTP request header names that
+        /// are never recorded, applied after the capture list matches. Accepts the
+        /// same trailing-`*` prefix entries. Unset/empty subtracts nothing.
+        pub const DYN_REQUEST_TRACE_HTTP_HEADER_DENY_LIST: &str =
+            "DYN_REQUEST_TRACE_HTTP_HEADER_DENY_LIST";
 
         /// Lowest-cost candidates retained per `router_selection` record. `0`
         /// retains every scored candidate. The selected worker is always
@@ -1235,6 +1242,7 @@ mod tests {
             llm::request_trace::DYN_REQUEST_TRACE_TOOL_EVENTS_ZMQ_ENDPOINT,
             llm::request_trace::DYN_REQUEST_TRACE_TOOL_EVENTS_ZMQ_TOPIC,
             llm::request_trace::DYN_REQUEST_TRACE_HTTP_HEADER_CAPTURE_LIST,
+            llm::request_trace::DYN_REQUEST_TRACE_HTTP_HEADER_DENY_LIST,
             llm::request_trace::DYN_REQUEST_TRACE_PAYLOAD_SAMPLE_RATIO,
             llm::audit::DYN_AUDIT_OTEL_MAX_PAYLOAD_BYTES,
             // Model
