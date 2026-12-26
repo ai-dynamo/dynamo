@@ -4159,8 +4159,10 @@ async fn inspect_loads_reports_oldest_request_age_and_expired_requests() {
     // Pause only now: a paused clock jumps ahead while the runtime waits on an
     // indexer's event threads, as the Rattle primary's selection does.
     tokio::time::pause();
+    let (_, booked_age, _) = inspect();
+    let booked_age = booked_age.expect("the reservation is active");
     tokio::time::advance(Duration::from_secs(40)).await;
-    assert_eq!(inspect(), (1, Some(40), 0));
+    assert_eq!(inspect(), (1, Some(booked_age + 40), 0));
 
     // The periodic sweep removes the request once it is past the expiry age.
     tokio::task::yield_now().await;
