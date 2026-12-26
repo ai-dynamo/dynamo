@@ -1255,16 +1255,15 @@ async fn process_server_frame(
                 bail!("QUIC response Reset frame carried a payload");
             }
             let registration = state.registration(frame.registration_id).lock();
-            let registered_bundle = registration
-                .pending
-                .get(&frame.registration_id)
-                .and_then(|pending| pending.bundle_id)
-                .or_else(|| {
-                    registration
-                        .active
-                        .get(&frame.registration_id)
-                        .map(|active| active.bundle_id)
-                });
+            let registered_bundle =
+                if let Some(pending) = registration.pending.get(&frame.registration_id) {
+                    pending.bundle_id
+                } else if let Some(active) = registration.active.get(&frame.registration_id) {
+                    Some(active.bundle_id)
+                } else {
+                    // The frontend may have dropped the registration before this reset arrived.
+                    return Ok(());
+                };
             if registered_bundle != Some(bundle_id) {
                 bail!(
                     "QUIC response registration {} was not registered to bundle {}",
@@ -2751,6 +2750,39 @@ mod tests {
         let mut sibling_sender = pool.sender(sibling.context(), info).await.unwrap();
         sibling_sender.send_prologue(None).await.unwrap();
         sibling_sender.finish().await.unwrap();
+        let mut receiver = provider.await.unwrap().unwrap();
+        assert!(receiver.rx.recv().await.is_none());
+        assert!(only_bundle(&pool).is_healthy());
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn reset_after_dropped_registration_keeps_sibling_alive() {
+        let (shutdown, server) = test_server(RESPONSE_BUFFER_CAPACITY);
+        let pool = test_pool();
+
+        let cancelled = PipelineContext::new(());
+        let registered = server.register_response(cancelled.context());
+        let mut sender = pool
+            .sender(cancelled.context(), registered.connection_info.clone())
+            .await
+            .unwrap();
+
+        // The same request ID puts both responses on one lane, so the server
+        // handles the reset before the sibling's frames.
+        let sibling = PipelineContext::with_id_and_metadata(
+            (),
+            cancelled.id().to_string(),
+            Default::default(),
+        );
+        let (info, provider) = server.register_response(sibling.context()).into_parts();
+        let mut sibling_sender = pool.sender(sibling.context(), info).await.unwrap();
+
+        drop(registered);
+        sender.abort().await.unwrap();
+        sibling_sender.send_prologue(None).await.unwrap();
+        sibling_sender.finish().await.unwrap();
+
         let mut receiver = provider.await.unwrap().unwrap();
         assert!(receiver.rx.recv().await.is_none());
         assert!(only_bundle(&pool).is_healthy());
