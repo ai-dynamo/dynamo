@@ -234,7 +234,7 @@ def validate_args(args):
         raise ValueError(
             f"--enable-rattle requires --platform linux/amd64, got '{args.platform}'"
         )
-    if args.enable_rattle and args.target in ("dev", "local-dev"):
+    if args.enable_rattle and args.target in ("base", "dev", "local-dev"):
         raise ValueError(
             f"--enable-rattle builds the Rattle wheel, which target '{args.target}' doesn't use"
         )
