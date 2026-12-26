@@ -251,6 +251,36 @@ def test_raise_that_is_still_starting_is_no_decision():
     assert tick.decision is None
 
 
+def test_inflight_veto_holds_a_repeated_cancellation_of_pending_startups():
+    # 4 decode replicas of 8 GPUs and one starting: hold 2 ticks. The host
+    # confirms a cancellation on a later tick, so the passed one is repeated.
+    fleet = _fleet(INFLIGHT, "decode", (0, 4), load_scale_down_hold_share_ticks=0.5)
+    starting = dict(d=4, expected=(0, 5), pending=(0, 1))
+
+    ticks = fleet.run(10, **starting)
+    ticks += [fleet.tick(**starting, flow=(10000, 0))]  # in-flight work grows
+    ticks += [fleet.tick(**starting, flow=(0, 20000))]  # completions caught up
+    ticks += [fleet.tick(**starting)]
+
+    # The veto ends the repeat: the cancellation waits the full hold again.
+    assert _reasons(ticks) == [PENDING, None, INFLIGHT, PENDING, None]
+    assert [tick.decision for tick in ticks] == [None, (None, 4), None, None, (None, 4)]
+
+
+def test_repeated_cancellation_of_pending_startups_does_not_hold_the_other_pool():
+    # Hold 4 ticks. The host never applies the decode cancellation (a floor
+    # or the GPU budget keeps the starting replica), so it is repeated.
+    fleet = _fleet(PENDING)
+    starting = dict(d=4, expected=(4, 5), pending=(0, 1))
+
+    first = fleet.run(20, **starting)
+    later = fleet.run(20, p=DOWN, **starting)
+
+    # Prefill counts its hold while decode repeats.
+    assert [tick.decision for tick in first] == [None] * 3 + [(None, 4)]
+    assert [tick.decision for tick in later] == [(None, 4)] * 3 + [(3, 4)]
+
+
 @pytest.mark.parametrize("managed", [False, True])
 def test_cooldown_is_given_back_when_the_host_applied_nothing(managed):
     # Also a change the Global Planner has not granted: the fleet is the same.
