@@ -178,10 +178,6 @@ pub enum ZmqEventFilterReason {
     /// placeholder payload of a publisher without self-describing offload
     /// events. It names no checkpoint.
     RecurrentPlaceholder,
-    /// A declared recurrent group's store whose block size is not the
-    /// indexer's. A checkpoint is named by an indexer block hash, so this
-    /// store names nothing a router can match.
-    RecurrentBlockSize,
     /// A declared recurrent group's store that repeats a hash or names its
     /// own parent. It is malformed, and it changes no checkpoint.
     RecurrentDuplicateHash,
@@ -208,7 +204,6 @@ impl ZmqEventFilterReason {
             Self::UnscopedMultimodalRequest => "unscoped_multimodal_request",
             Self::CheckpointUnchanged => "checkpoint_unchanged",
             Self::RecurrentPlaceholder => "recurrent_placeholder",
-            Self::RecurrentBlockSize => "recurrent_block_size",
             Self::RecurrentDuplicateHash => "recurrent_duplicate_hash",
             Self::LookaheadMismatch => "lookahead_mismatch",
         }
@@ -461,12 +456,13 @@ impl ZmqEventNormalizer {
                 if *block_size == 0 {
                     return Err(ZmqEventFilterReason::RecurrentPlaceholder);
                 }
-                // Decided here, apart from the worker's full-block history:
-                // that history is about the routed attention group, and a
-                // recurrent store must neither prove it nor be judged by it.
-                if *block_size != self.kv_block_size as usize {
-                    return Err(ZmqEventFilterReason::RecurrentBlockSize);
-                }
+                // A recurrent store is not judged by the indexer block size.
+                // vLLM names every group block by the chain hash at its last
+                // hash unit, so a smaller recurrent block (decode context
+                // parallelism scales only the attention block) that ends where
+                // an attention block ends carries that block's hash. One that
+                // ends inside an attention block names nothing the router
+                // matches, which is conservative.
                 // A store that repeats a hash, or names its own parent, is
                 // malformed. It is filtered here, before the join, so its
                 // group is not remembered as resident.
