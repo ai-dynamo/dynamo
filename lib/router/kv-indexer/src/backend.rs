@@ -4220,23 +4220,10 @@ mod rattle_tests {
     use super::*;
     use crate::approximate_lru::ApproximateAcquireMode;
     use crate::prelude::{
-        ExternalSequenceBlockHash, KvCacheEvent, KvCacheEventData, KvCacheRemoveData,
-        LocalBlockHash, StorageTier, WorkerWithDpRank, compute_seq_hash_for_block,
+        ExternalSequenceBlockHash, LocalBlockHash, StorageTier, WorkerWithDpRank,
+        compute_seq_hash_for_block,
     };
     use dynamo_router_protocol::attempt::AttemptId;
-
-    fn remove_event(worker_id: u64, event_id: u64, block_hash: u64) -> RouterEvent {
-        RouterEvent::new(
-            worker_id,
-            KvCacheEvent {
-                event_id,
-                data: KvCacheEventData::Removed(KvCacheRemoveData {
-                    block_hashes: vec![ExternalSequenceBlockHash(block_hash)],
-                }),
-                dp_rank: 0,
-            },
-        )
-    }
 
     async fn score(indexer: &Indexer, query: &[LocalBlockHash], worker_id: u64) -> Option<u32> {
         let scores = indexer.find_matches(query.to_vec()).await.unwrap();
@@ -4269,7 +4256,12 @@ mod rattle_tests {
 
         let hashes = compute_seq_hash_for_block(&query);
         source
-            .apply_event_routed(remove_event(1, 2, hashes[1]))
+            .apply_event_routed(crate::testing::remove_event(
+                1,
+                2,
+                0,
+                vec![ExternalSequenceBlockHash(hashes[1])],
+            ))
             .await
             .unwrap();
         flush(&source).await;
