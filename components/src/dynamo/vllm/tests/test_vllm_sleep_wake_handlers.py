@@ -163,6 +163,179 @@ async def test_snapshot_prepare_failure_leaves_controller_unpaused():
     assert controller.is_paused is False
 
 
+def _lifecycle_controller(*states):
+    """An engine with vLLM's process checkpoint lifecycle and its controller."""
+    engine_client = AsyncMock()
+    engine_client.checkpoint_prepare.return_value = None
+    engine_client.checkpoint_state.side_effect = list(states)
+    controller = VllmEnginePauseController(
+        engine_client,
+        prepare_for_process_checkpoint=True,
+        checkpoint_lifecycle=True,
+    )
+    return engine_client, controller
+
+
+@pytest.mark.asyncio
+async def test_snapshot_with_checkpoint_lifecycle_leaves_pause_and_resume_to_vllm(
+    monkeypatch,
+):
+    """vLLM's checkpoint_prepare drains the engine and releases the KV cache;
+    its checkpoint_restore wakes the KV cache and resumes scheduling."""
+    monkeypatch.setattr("dynamo.vllm.handlers._CHECKPOINT_STATE_POLL_INTERVAL_SEC", 0)
+    engine_client, controller = _lifecycle_controller(
+        ("preparing", None), ("prepared", None), ("running", None)
+    )
+
+    assert await controller.pause(None) is True
+    assert await controller.resume() is True
+
+    assert engine_client.mock_calls == [
+        call.checkpoint_prepare(),
+        call.checkpoint_state(),
+        call.checkpoint_state(),
+        call.checkpoint_restore(),
+        call.checkpoint_state(),
+    ]
+
+
+async def _assert_prepare_failure_leaves_the_engine_to_vllm(engine_client, controller):
+    """The controller never paused or released anything itself, so it has
+    nothing to undo: vLLM keeps an engine it started preparing paused."""
+    engine_client.pause_generation.assert_not_awaited()
+    engine_client.sleep.assert_not_awaited()
+    assert controller.is_paused is False
+    assert controller.needs_resume_recovery is False
+
+    assert await controller.resume() is False
+    engine_client.checkpoint_restore.assert_not_awaited()
+    engine_client.wake_up.assert_not_awaited()
+    engine_client.resume_generation.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_snapshot_with_checkpoint_lifecycle_prepare_refusal_is_raised():
+    """A refusal changes nothing in vLLM, so nothing else may be called."""
+    engine_client, controller = _lifecycle_controller()
+    engine_client.checkpoint_prepare.return_value = (
+        "NixlConnector does not support process checkpoints"
+    )
+
+    with pytest.raises(RuntimeError, match="does not support process checkpoints"):
+        await controller.pause(None)
+
+    assert engine_client.mock_calls == [call.checkpoint_prepare()]
+    await _assert_prepare_failure_leaves_the_engine_to_vllm(engine_client, controller)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "state",
+    [
+        ("failed", "discard failed"),
+        # vLLM reports data-parallel ranks in different states as restoring.
+        ("restoring", None),
+        ("running", None),
+    ],
+)
+async def test_snapshot_with_checkpoint_lifecycle_unexpected_state_is_raised(state):
+    engine_client, controller = _lifecycle_controller(state)
+
+    with pytest.raises(RuntimeError, match=f"ended in state {state[0]}"):
+        await controller.pause(None)
+
+    await _assert_prepare_failure_leaves_the_engine_to_vllm(engine_client, controller)
+
+
+@pytest.mark.asyncio
+async def test_snapshot_with_checkpoint_lifecycle_prepare_times_out(monkeypatch):
+    monkeypatch.setattr("dynamo.vllm.handlers._CHECKPOINT_STATE_POLL_INTERVAL_SEC", 0)
+    monkeypatch.setattr("dynamo.vllm.handlers._CHECKPOINT_PREPARE_TIMEOUT_SEC", 0)
+    engine_client, controller = _lifecycle_controller(
+        ("preparing", None), ("preparing", None)
+    )
+
+    with pytest.raises(TimeoutError, match="did not finish"):
+        await controller.pause(None)
+
+    await _assert_prepare_failure_leaves_the_engine_to_vllm(engine_client, controller)
+
+    # A later pause repeats the prepare, which vLLM treats as a no-op.
+    monkeypatch.setattr("dynamo.vllm.handlers._CHECKPOINT_PREPARE_TIMEOUT_SEC", 300)
+    engine_client.checkpoint_state.side_effect = [("prepared", None)]
+    assert await controller.pause(None) is True
+    assert controller.is_paused is True
+    assert engine_client.checkpoint_prepare.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_snapshot_with_checkpoint_lifecycle_engine_timeout_keeps_its_message():
+    """Only the controller's own deadline is reported as "did not finish"."""
+    engine_client, controller = _lifecycle_controller()
+    engine_client.checkpoint_prepare.side_effect = TimeoutError("engine RPC timed out")
+
+    with pytest.raises(TimeoutError, match="engine RPC timed out"):
+        await controller.pause(None)
+
+    await _assert_prepare_failure_leaves_the_engine_to_vllm(engine_client, controller)
+
+
+@pytest.mark.asyncio
+async def test_snapshot_with_checkpoint_lifecycle_stalled_engine_call_times_out(
+    monkeypatch,
+):
+    """A prepare call that never returns is bounded too."""
+    monkeypatch.setattr("dynamo.vllm.handlers._CHECKPOINT_PREPARE_TIMEOUT_SEC", 0.05)
+    engine_client, controller = _lifecycle_controller()
+
+    async def stall(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    engine_client.checkpoint_prepare.side_effect = stall
+
+    with pytest.raises(TimeoutError, match="did not finish"):
+        await controller.pause(None)
+
+    await _assert_prepare_failure_leaves_the_engine_to_vllm(engine_client, controller)
+
+
+@pytest.mark.asyncio
+async def test_snapshot_with_checkpoint_lifecycle_cancelled_prepare_is_not_paused():
+    engine_client, controller = _lifecycle_controller()
+    polling = asyncio.Event()
+
+    async def stall(*args, **kwargs):
+        polling.set()
+        await asyncio.Event().wait()
+
+    engine_client.checkpoint_state.side_effect = stall
+    pause = asyncio.create_task(controller.pause(None))
+    await polling.wait()
+    pause.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await pause
+
+    await _assert_prepare_failure_leaves_the_engine_to_vllm(engine_client, controller)
+
+
+@pytest.mark.asyncio
+async def test_snapshot_with_checkpoint_lifecycle_incomplete_restore_is_raised():
+    """vLLM resumes scheduling only once all memory is back; an engine left
+    restoring must not be reported as resumed."""
+    engine_client, controller = _lifecycle_controller(
+        ("prepared", None), ("restoring", None)
+    )
+    assert await controller.pause(None) is True
+
+    with pytest.raises(RuntimeError, match="restore ended in state restoring"):
+        await controller.resume()
+
+    engine_client.wake_up.assert_not_awaited()
+    engine_client.resume_generation.assert_not_awaited()
+    assert controller.is_paused is True
+
+
 @pytest.mark.asyncio
 async def test_wake_up_passes_explicit_tags_from_request():
     handler = _make_handler()
