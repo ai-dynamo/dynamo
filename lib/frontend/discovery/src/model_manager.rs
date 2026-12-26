@@ -1095,7 +1095,7 @@ impl ModelManager {
             .load()
             .models
             .iter()
-            .filter(|(_, model)| model.has_chat_engine())
+            .filter(|(_, model)| model.engine_model_types().supports_chat())
             .map(|(name, _)| name.clone())
             .collect()
     }
@@ -1105,7 +1105,7 @@ impl ModelManager {
             .load()
             .models
             .iter()
-            .filter(|(_, model)| model.has_completions_engine())
+            .filter(|(_, model)| model.engine_model_types().supports_completions())
             .map(|(name, _)| name.clone())
             .collect()
     }
@@ -1175,7 +1175,7 @@ impl ModelManager {
             .load()
             .models
             .iter()
-            .filter(|(_, model)| model.has_audios_engine())
+            .filter(|(_, model)| model.engine_model_types().supports_audios())
             .map(|(name, _)| name.clone())
             .collect()
     }
@@ -1185,7 +1185,7 @@ impl ModelManager {
             .load()
             .models
             .iter()
-            .filter(|(_, model)| model.has_transcriptions_engine())
+            .filter(|(_, model)| model.engine_model_types().supports_transcriptions())
             .map(|(name, _)| name.clone())
             .collect()
     }
@@ -1205,7 +1205,7 @@ impl ModelManager {
             .load()
             .models
             .iter()
-            .filter(|(_, model)| model.has_realtime_engine())
+            .filter(|(_, model)| model.engine_model_types().supports_realtime())
             .map(|(name, _)| name.clone())
             .collect()
     }
@@ -1417,33 +1417,41 @@ impl ModelManager {
             .get_transcriptions_engine()
     }
 
-    /// Select the action policy a session is for: the one `name` names, as a model or as
-    /// an alias, or with no name the only policy registered.
-    ///
-    /// - `ModelNotFound`: `name` is unknown or is not an action policy.
-    /// - `NoModelRegistered`: no name was given and no policy is registered.
-    /// - `ModelNameRequired`: no name was given and several policies are registered.
-    /// - `ModelUnavailable`: the policy has no worker set that can serve now.
-    ///
-    /// Without a name, every registered policy counts, also one that cannot serve now: a
-    /// session must not go to another policy because the one it was meant for is down.
-    pub fn select_action_engine(
+    /// Select a named model (or alias), or the only primary frame model of this type.
+    /// Without a name, unavailable models still count. A session must not switch
+    /// policies just because its intended policy is down.
+    pub fn select_frame_engine(
         &self,
         name: Option<&str>,
-    ) -> Result<FrameStreamEngine, ModelManagerError> {
+        model_type: ModelType,
+    ) -> Result<(String, FrameStreamEngine), ModelManagerError> {
         let catalog = self.catalog.load();
-        let model = match name {
-            Some(name) => catalog
+        let model = if let Some(name) = name {
+            // An alias may be advertised by only a subset of the primary's worker sets.
+            catalog
                 .models
                 .get(name)
-                .ok_or_else(|| ModelManagerError::ModelNotFound(name.to_string()))?,
-            None => match catalog.action_policies() {
+                .ok_or_else(|| ModelManagerError::ModelNotFound(name.to_owned()))?
+        } else if model_type == ModelType::Actions {
+            match catalog.action_policies() {
                 [] => return Err(ModelManagerError::NoModelRegistered),
                 [only] => only,
                 _ => return Err(ModelManagerError::ModelNameRequired),
-            },
+            }
+        } else {
+            let mut candidates = catalog.models.iter().filter(|(name, model)| {
+                model.has_frame_engine(model_type) && !catalog.aliases.contains_key(*name)
+            });
+            let (_, model) = candidates
+                .next()
+                .ok_or(ModelManagerError::NoModelRegistered)?;
+            if candidates.next().is_some() {
+                return Err(ModelManagerError::ModelNameRequired);
+            }
+            model
         };
-        model.get_action_engine()
+        let engine = model.get_frame_engine(model_type)?;
+        Ok((catalog.canonical_name(model.name()).to_owned(), engine))
     }
 
     pub fn get_realtime_engine(
@@ -5204,11 +5212,12 @@ mod tests {
     }
 
     fn commit_action_policy(manager: &ModelManager, name: &str, aliases: &[&str]) {
-        commit_action_policy_with(manager, name, aliases, |_| {});
+        commit_action_policy_with(manager, name, name, aliases, |_| {});
     }
 
     fn commit_action_policy_with(
         manager: &ModelManager,
+        deployment: &str,
         name: &str,
         aliases: &[&str],
         configure: impl FnOnce(&mut WorkerSet),
@@ -5217,13 +5226,20 @@ mod tests {
         card.model_type = ModelType::Actions;
         card.model_input = dynamo_model_card::model_type::ModelInput::Text;
         card.worker_type = Some(WorkerType::Aggregated);
+        card.enable_frame_input();
         card.aliases = aliases.iter().map(|name| name.to_string()).collect();
         let mut workers =
-            WorkerSet::new("deployment".into(), card.mdcsum().to_string(), card.clone());
-        workers.action_engine = Some(Arc::new(UncalledEngine));
+            WorkerSet::new(deployment.into(), card.mdcsum().to_string(), card.clone());
+        workers.frame_engine = Some(Arc::new(UncalledEngine));
         configure(&mut workers);
         manager
-            .commit_discovery_group(name, name, workers, vec![(name.to_string(), card)], vec![])
+            .commit_discovery_group(
+                deployment,
+                deployment,
+                workers,
+                vec![(deployment.to_string(), card)],
+                vec![],
+            )
             .unwrap();
     }
 
@@ -5231,7 +5247,7 @@ mod tests {
     fn action_policy_selection_counts_primary_models_and_accepts_explicit_aliases() {
         fn not_found(manager: &ModelManager, name: &str) -> bool {
             matches!(
-                manager.select_action_engine(Some(name)),
+                manager.select_frame_engine(Some(name), ModelType::Actions),
                 Err(ModelManagerError::ModelNotFound(_))
             )
         }
@@ -5241,38 +5257,69 @@ mod tests {
             .add_completions_model("text", "ck", Arc::new(UncalledEngine))
             .unwrap();
         assert!(matches!(
-            manager.select_action_engine(None),
+            manager.select_frame_engine(None, ModelType::Actions),
             Err(ModelManagerError::NoModelRegistered)
         ));
         assert!(not_found(&manager, "text"));
 
         commit_action_policy(&manager, "first", &["first-alias", "another-alias"]);
-        let first = manager.select_action_engine(Some("first")).unwrap();
+        let first = manager
+            .select_frame_engine(Some("first"), ModelType::Actions)
+            .unwrap()
+            .1;
         for name in [None, Some("first-alias"), Some("another-alias")] {
-            assert!(Arc::ptr_eq(
-                &first,
-                &manager.select_action_engine(name).unwrap()
-            ));
+            let (primary, engine) = manager
+                .select_frame_engine(name, ModelType::Actions)
+                .unwrap();
+            assert_eq!(primary, "first");
+            assert!(Arc::ptr_eq(&first, &engine));
         }
         assert!(not_found(&manager, "missing"));
 
         commit_action_policy(&manager, "second", &[]);
-        let second = manager.select_action_engine(Some("second")).unwrap();
+        let second = manager
+            .select_frame_engine(Some("second"), ModelType::Actions)
+            .unwrap()
+            .1;
         assert!(!Arc::ptr_eq(&first, &second));
         assert!(matches!(
-            manager.select_action_engine(None),
+            manager.select_frame_engine(None, ModelType::Actions),
             Err(ModelManagerError::ModelNameRequired)
         ));
         assert!(Arc::ptr_eq(
             &first,
-            &manager.select_action_engine(Some("first-alias")).unwrap()
+            &manager
+                .select_frame_engine(Some("first-alias"), ModelType::Actions)
+                .unwrap()
+                .1
         ));
 
         manager.remove_discovery_group("first").unwrap();
         assert!(not_found(&manager, "first-alias"));
         assert!(Arc::ptr_eq(
             &second,
-            &manager.select_action_engine(None).unwrap()
+            &manager
+                .select_frame_engine(None, ModelType::Actions)
+                .unwrap()
+                .1
+        ));
+    }
+
+    #[test]
+    fn action_alias_only_routes_to_deployments_that_advertise_it() {
+        let manager = ModelManager::new();
+        let (_workers, no_workers) = tokio::sync::watch::channel(Vec::new());
+        commit_action_policy_with(&manager, "v1", "policy", &[], |_| {});
+        commit_action_policy_with(&manager, "v2", "policy", &["canary"], |workers| {
+            workers.set_instance_watcher(no_workers)
+        });
+
+        manager
+            .select_frame_engine(Some("policy"), ModelType::Actions)
+            .unwrap();
+        assert!(matches!(
+            manager.select_frame_engine(Some("canary"), ModelType::Actions),
+            Err(ModelManagerError::ModelUnavailable(_))
         ));
     }
 
@@ -5282,22 +5329,24 @@ mod tests {
     fn action_policy_without_workers_is_unavailable_and_still_counted() {
         let manager = ModelManager::new();
         let (_workers, no_workers) = tokio::sync::watch::channel(Vec::new());
-        commit_action_policy_with(&manager, "down", &[], |workers| {
+        commit_action_policy_with(&manager, "down", "down", &[], |workers| {
             workers.set_instance_watcher(no_workers)
         });
         for name in [None, Some("down")] {
             assert!(matches!(
-                manager.select_action_engine(name),
+                manager.select_frame_engine(name, ModelType::Actions),
                 Err(ModelManagerError::ModelUnavailable(model)) if model == "down"
             ));
         }
 
         commit_action_policy(&manager, "up", &[]);
         assert!(matches!(
-            manager.select_action_engine(None),
+            manager.select_frame_engine(None, ModelType::Actions),
             Err(ModelManagerError::ModelNameRequired)
         ));
-        manager.select_action_engine(Some("up")).unwrap();
+        manager
+            .select_frame_engine(Some("up"), ModelType::Actions)
+            .unwrap();
     }
 
     /// Registers one model that occupies `model_type`. Returns false when this test has no

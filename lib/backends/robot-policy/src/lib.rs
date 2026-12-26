@@ -16,7 +16,7 @@ use bytes::Bytes;
 use dynamo_backend_common::{
     DynamoError, EngineConfig,
     error::{cannot_connect, engine_shutdown, invalid_argument},
-    experimental::frames::{Frame, FrameEngine, FrameKind, FrameResponse},
+    experimental::frames::{Frame, FrameEngine, FrameKind, FrameResponse, ModelType},
     transport::{GrpcEndpoint, lazy_channel},
 };
 use dynamo_runtime::{
@@ -204,6 +204,9 @@ where
 
 #[async_trait::async_trait]
 impl FrameEngine for PolicyReplica {
+    fn model_type(&self) -> ModelType {
+        ModelType::Actions
+    }
     async fn start(&self, _: u64) -> Result<EngineConfig, DynamoError> {
         // Not through `observed`: the host logs what each probe finds, and builds a new
         // replica for the next one.

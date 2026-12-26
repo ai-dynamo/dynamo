@@ -4,6 +4,7 @@
 //! A direct engine that owns its application protocol.
 
 use async_trait::async_trait;
+pub use dynamo_model_card::model_type::ModelType;
 use dynamo_runtime::pipeline::{ManyIn, ManyOut};
 
 pub use dynamo_frontend_protocols::types::experimental::frames::{Frame, FrameKind, FrameResponse};
@@ -16,6 +17,9 @@ use crate::error::DynamoError;
 /// upstream protocol and must signal setup failure before returning a stream.
 #[async_trait]
 pub trait FrameEngine: Send + Sync + 'static {
+    /// Model types this replica advertises for discovery and route activation.
+    fn model_type(&self) -> ModelType;
+
     /// Start the engine, or check that it serves, and return what it serves. See
     /// [`LLMEngine::start`](crate::LLMEngine::start).
     async fn start(&self, worker_id: u64) -> Result<EngineConfig, DynamoError>;

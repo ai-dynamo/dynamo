@@ -88,6 +88,7 @@ impl FrontendInput for HttpInput {
             .require_generate_capabilities(service_v2::generate_engine_capabilities(
                 ENABLE_ENGINE_APIS,
             )?)
+            .enable_frame_types(ModelType::Actions)
             .enable_systemone(config.frontend_api_config().systemone_enabled())
             .enable_chat_engine_factory()
             .embed_system_routes();

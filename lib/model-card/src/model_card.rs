@@ -1586,6 +1586,13 @@ impl ModelDeploymentCard {
                     append_contract_checksum(&mut bytes_to_hash, crate::decision::DECISION_WORKER_V1, &normalized);
                 }
 
+                // Replicas sharing a frame router must advertise the same model types.
+                // Keep the checksum of existing worker cards unchanged.
+                if self.uses_frame_input() {
+                    bytes_to_hash.extend_from_slice(b"\0frames_v1\0");
+                    bytes_to_hash.extend_from_slice(&self.model_type.bits().to_le_bytes());
+                }
+
                 // Opaque JSON cannot be dispatched to older workers that ignore it.
                 if self.runtime_config.runtime_flag_enabled(
                     crate::local_model::runtime_config::JSON_MULTIMODAL_CAPABILITY,
@@ -2051,6 +2058,20 @@ impl ModelDeploymentCard {
         custom_template_path: Option<&Path>,
     ) -> anyhow::Result<ModelDeploymentCard> {
         Self::from_local_path(config_path.as_ref(), custom_template_path)
+    }
+
+    /// Mark every advertised model type as using the experimental frame protocol.
+    pub fn enable_frame_input(&mut self) {
+        self.runtime_config.runtime_data.insert(
+            crate::local_model::runtime_config::FRAME_CAPABILITY.into(),
+            true.into(),
+        );
+    }
+
+    /// Whether this worker serves all its model types over frames.
+    pub fn uses_frame_input(&self) -> bool {
+        self.runtime_config
+            .supports_runtime_capability(crate::local_model::runtime_config::FRAME_CAPABILITY)
     }
 
     pub fn requires_preprocessing(&self) -> bool {
@@ -4116,6 +4137,23 @@ mod ownership_tests {
                 .map(|config| config.name.as_str()),
             Some("tensor")
         );
+    }
+
+    #[test]
+    fn frame_capability_separates_worker_sets_without_changing_text_input() {
+        let mut typed = ModelDeploymentCard::with_name_only("model");
+        typed.model_type = ModelType::Realtime;
+        let mut frames = typed.clone();
+        frames.enable_frame_input();
+        let mut mixed = frames.clone();
+        mixed.model_type |= ModelType::Transcriptions;
+
+        assert_ne!(typed.mdcsum(), frames.mdcsum());
+        assert_ne!(frames.mdcsum(), mixed.mdcsum());
+        let value = serde_json::to_value(&frames).unwrap();
+        assert_eq!(value["model_input"], "Text");
+        let restored: ModelDeploymentCard = serde_json::from_value(value).unwrap();
+        assert_eq!(restored.mdcsum(), frames.mdcsum());
     }
 
     #[test]

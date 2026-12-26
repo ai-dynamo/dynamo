@@ -47,7 +47,7 @@ use dynamo_discovery::{ModelManager, ModelUpdate, ModelWatcher, engines::Streami
 use dynamo_http_server::lifecycle::echo_request_id_header;
 use dynamo_http_server::server::{HttpServer, listen_socket_addr};
 use dynamo_kv_router::plugins::host::RouterPlugins;
-use dynamo_model_card::local_model::LocalModel;
+use dynamo_model_card::{local_model::LocalModel, model_type::ModelType};
 use dynamo_router_host::plugins::RouterPluginBuilder;
 use dynamo_runtime::config::env_is_truthy;
 use dynamo_runtime::metrics::MetricsHierarchy;
@@ -98,6 +98,7 @@ pub(crate) enum InProcessModelName {
 /// What a [`FrontendInput`] declares to the host during [`FrontendInput::configure`].
 pub(crate) struct InputSetup {
     generate_engine_capabilities: Vec<&'static str>,
+    supported_frame_types: ModelType,
     systemone_enabled: bool,
     chat_engine_factory: bool,
     graceful_shutdown: bool,
@@ -111,6 +112,7 @@ impl Default for InputSetup {
     fn default() -> Self {
         Self {
             generate_engine_capabilities: Vec::new(),
+            supported_frame_types: ModelType::empty(),
             systemone_enabled: false,
             chat_engine_factory: false,
             graceful_shutdown: true,
@@ -128,6 +130,11 @@ impl InputSetup {
         capabilities: Vec<&'static str>,
     ) -> &mut Self {
         self.generate_engine_capabilities.extend(capabilities);
+        self
+    }
+
+    pub(crate) fn enable_frame_types(&mut self, types: ModelType) -> &mut Self {
+        self.supported_frame_types |= types;
         self
     }
 
@@ -316,6 +323,7 @@ async fn start_models(
                 .set_tokenizer_fallback_enabled(model.runtime_config().tokenizer_fallback_enabled);
             watch_obj.set_native_parser_overrides(model.native_parser_overrides().clone());
             watch_obj.set_generate_engine_capabilities(setup.generate_engine_capabilities.clone());
+            watch_obj.set_supported_frame_types(setup.supported_frame_types);
             watch_obj.set_systemone_enabled(setup.systemone_enabled);
             tracing::debug!("Waiting for remote model");
             let discovery_stream = runtime
