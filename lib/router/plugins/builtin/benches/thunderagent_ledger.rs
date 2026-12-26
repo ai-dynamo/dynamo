@@ -79,9 +79,6 @@ request_classifier:
     max_tracked_requests: 1000000
 {}worker_selection:
   aggregated: thunderagent
-  instances:
-    - name: thunderagent
-      type: thunderagent
 "#,
             RETENTION.as_secs(),
             thresholds

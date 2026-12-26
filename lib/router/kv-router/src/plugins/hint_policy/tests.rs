@@ -189,11 +189,6 @@ fn config_rejects_invalid_hints() {
             entry("      - type: kv_fetch\n        hints: []\n"),
             "unknown field `hints`",
         ),
-        // The deprecated `instances` form takes no hints.
-        (
-            "worker_selection:\n  prefill: legacy\n  instances:\n    - name: legacy\n      type: dynamo-default-cost-fn\n      hints: []\n".to_string(),
-            "unknown field `hints`",
-        ),
     ] {
         let error = RouterPolicyConfig::from_yaml(&yaml)
             .unwrap_err()
@@ -279,10 +274,6 @@ worker_selection:
   prefill: kvcr
   decode:
     type: alpha
-  encode: legacy
-  instances:
-    - name: legacy
-      type: kvcr
 "#,
     );
     let factory = registry.resolve_hint_policies(&config).unwrap();
@@ -296,11 +287,6 @@ worker_selection:
         ["first", "kvcr_only", "last"]
     );
     assert_eq!(factory.names(WorkerType::Decode), ["first", "last"]);
-    // A deprecated instance name runs under its type.
-    assert_eq!(
-        factory.names(WorkerType::Encode),
-        ["first", "kvcr_only", "last"]
-    );
 }
 
 #[test]

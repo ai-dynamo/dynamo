@@ -57,6 +57,10 @@ Upgrading? Pick the version you run today to see the dependency migration and th
 
   > **Migrate:** Upgrade workers that publish these tuples to a supported release. Supported vLLM, SGLang, and TensorRT-LLM workers publish named-map events.
 
+<span className="dynref-badge dynref-badge--red">Removed</span> **Removed `worker_selection.instances` from the router policy YAML**, deprecated since v1.8.0. A role (`aggregated`, `prefill`, `decode`, `encode`) can no longer name an entry of an `instances` list. A policy file that still has `instances` fails at startup with an unknown-field error. `DYN_ROUTER_WORKER_SELECTION_POLICY`, `DYN_ROUTER_PREFILL_POLICY`, `DYN_ROUTER_DECODE_POLICY`, `--router-prefill-policy`, and `--router-decode-policy` accept `default` or a registered policy type; a value that named an instance now fails at startup as an unknown policy type.
+
+  > **Migrate:** Replace `aggregated: my-instance` plus its `instances` entry with `aggregated: {type: <type>, parameters: {...}}`, or just `aggregated: <type>` when the type needs no parameters, and delete the `instances` list. An environment variable or flag that named a tuned instance cannot carry its parameters: unset it and write the tuned policy inline for that role. See [Worker Selection Policies](../../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#worker-selection-policies).
+
 <span className="dynref-badge dynref-badge--blue">Behavioral</span> **`CaseWorker` in the Router plugin test harness is no longer `Copy`** ([#20812](https://github.com/ai-dynamo/dynamo/pull/20812)). `dynamo_kv_router::plugins::testing::CaseWorker` now holds the routing taints a worker advertises, set with `CaseWorker::taint`, so it implements `Clone` but not `Copy`. A plugin test that passes one `CaseWorker` value to more than one `SelectionCase::worker` or `SelectionCase::set_worker` call no longer compiles.
 
   > **Migrate (Rust):** Call `.clone()` on a `CaseWorker` value that a test uses more than once.
@@ -502,7 +506,7 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
 
   > **Migrate:** A `DYN_LOG` filter scoped to `dynamo_llm`, `dynamo_llm::http`, `dynamo_llm::http::service`, or one of the modules in the table must also name `dynamo_http_server` or the new target, for example `dynamo_http_server=<level>`. There is no runtime alias, so the old directive no longer selects these lines.
 
-<span className="dynref-badge dynref-badge--amber">Deprecated</span> **Deprecated `worker_selection.instances` in the router policy YAML** in favor of writing each role's policy inline. A role (`aggregated`, `prefill`, `decode`, `encode`) is now a policy type name, or a mapping with `type` and `parameters`. The `instances` list and name references still load with a warning and are scheduled for removal in v1.8.0. `DYN_ROUTER_WORKER_SELECTION_POLICY`, `DYN_ROUTER_PREFILL_POLICY`, and `DYN_ROUTER_DECODE_POLICY` now accept a policy type as well as an instance name.
+<span className="dynref-badge dynref-badge--amber">Deprecated</span> **Deprecated `worker_selection.instances` in the router policy YAML** in favor of writing each role's policy inline. A role (`aggregated`, `prefill`, `decode`, `encode`) is now a policy type name, or a mapping with `type` and `parameters`. The `instances` list and name references still load with a warning and are scheduled for removal in v1.9.0. `DYN_ROUTER_WORKER_SELECTION_POLICY`, `DYN_ROUTER_PREFILL_POLICY`, and `DYN_ROUTER_DECODE_POLICY` now accept a policy type as well as an instance name.
 
   > **Migrate:** Replace `aggregated: my-instance` plus its `instances` entry with `aggregated: {type: <type>, parameters: {...}}`, or just `aggregated: <type>` when the type needs no parameters.
 

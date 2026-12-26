@@ -19,9 +19,8 @@
 //! A role whose entry lists no `hints` runs its default hints; `hints: []` runs none.
 //!
 //! The older `instances:` list, which named a `{type, parameters}` pair once and referenced it
-//! from each role by name, is deprecated and still accepted.
-
-use std::collections::HashMap;
+//! from each role by name, was removed in v1.9; a file that still has it fails to load with an
+//! unknown-field error.
 
 use serde::Deserialize;
 
@@ -37,7 +36,6 @@ pub struct WorkerSelectionConfig {
     prefill: Option<WorkerSelectionPolicySelection>,
     decode: Option<WorkerSelectionPolicySelection>,
     encode: Option<WorkerSelectionPolicySelection>,
-    instances: HashMap<String, WorkerSelectionInstance>,
 }
 
 impl WorkerSelectionConfig {
@@ -69,25 +67,12 @@ impl WorkerSelectionConfig {
         }
         .and_then(WorkerSelectionPolicySelection::hints)
     }
-
-    /// Look up one named instance from the deprecated `instances:` list.
-    pub fn instance(&self, name: &str) -> Option<&WorkerSelectionInstance> {
-        self.instances.get(name)
-    }
-
-    /// Return configured instance names in stable order for diagnostics.
-    pub fn instance_names(&self) -> Vec<String> {
-        let mut names = self.instances.keys().cloned().collect::<Vec<_>>();
-        names.sort_unstable();
-        names
-    }
 }
 
 /// One role's worker-selection policy selection.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WorkerSelectionPolicySelection {
-    /// A bare string: the reserved `default`, a registered policy type with default parameters,
-    /// or (deprecated) the name of an entry in `instances:`.
+    /// A bare string: the reserved `default` or a registered policy type with default parameters.
     Named(String),
     /// An inline `{type, parameters}` spec.
     Inline(WorkerSelectionInstance),
@@ -149,8 +134,6 @@ pub(crate) struct RawWorkerSelectionConfig {
     prefill: Option<serde_yaml::Value>,
     decode: Option<serde_yaml::Value>,
     encode: Option<serde_yaml::Value>,
-    #[serde(default)]
-    instances: Vec<RawWorkerSelectionInstance>,
 }
 
 enum RawRoleSelection {
@@ -190,8 +173,7 @@ struct RawInlineSelection {
 
 impl RawWorkerSelectionConfig {
     pub(crate) fn resolve(self) -> Result<WorkerSelectionConfig, RouterPolicyConfigError> {
-        if self.instances.is_empty()
-            && self.aggregated.is_none()
+        if self.aggregated.is_none()
             && self.prefill.is_none()
             && self.decode.is_none()
             && self.encode.is_none()
@@ -200,34 +182,6 @@ impl RawWorkerSelectionConfig {
                 "worker_selection must select a policy for aggregated, prefill, decode, or encode"
                     .to_string(),
             ));
-        }
-
-        if !self.instances.is_empty() {
-            tracing::warn!(
-                "worker_selection.instances is deprecated for removal in v1.8; write each role's policy inline as a type name or a {{type, parameters}} mapping"
-            );
-        }
-
-        let mut instances = HashMap::with_capacity(self.instances.len());
-        for raw in self.instances {
-            validate_identifier(&raw.name, "instance", "worker_selection")?;
-            if raw.name == "default" {
-                return Err(RouterPolicyConfigError::Validation(
-                    "worker_selection instance name 'default' is reserved for Dynamo's built-in selector".to_string(),
-                ));
-            }
-            let instance = resolve_instance(
-                raw.policy_type,
-                raw.parameters,
-                None,
-                &format!("worker_selection instance {:?}", raw.name),
-            )?;
-            if instances.insert(raw.name.clone(), instance).is_some() {
-                return Err(RouterPolicyConfigError::Validation(format!(
-                    "worker_selection contains duplicate instance {:?}",
-                    raw.name
-                )));
-            }
         }
 
         let resolve_role = |role: &str,
@@ -271,7 +225,6 @@ impl RawWorkerSelectionConfig {
             prefill: resolve_role("prefill", self.prefill)?,
             decode: resolve_role("decode", self.decode)?,
             encode: resolve_role("encode", self.encode)?,
-            instances,
         })
     }
 }
@@ -293,16 +246,6 @@ fn resolve_instance(
         parameters,
         hints,
     })
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawWorkerSelectionInstance {
-    name: String,
-    #[serde(rename = "type")]
-    policy_type: String,
-    #[serde(default = "empty_parameters")]
-    parameters: serde_yaml::Value,
 }
 
 fn empty_parameters() -> serde_yaml::Value {
