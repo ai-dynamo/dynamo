@@ -175,7 +175,7 @@ const (
 )
 
 // GPUSKUType identifies a supported GPU for discovery and profiling.
-// +kubebuilder:validation:Enum=vr_nvl72;gb200;gb200_sxm;gb10;b300_sxm;b200_sxm;h200_sxm;h100_sxm;h100_pcie;a100_sxm;a100_pcie;a30;l40s;l40;l4;v100_sxm;v100_pcie;t4;mi200;mi300
+// +kubebuilder:validation:Enum=vr_nvl72;gb200;gb200_sxm;gb10;b300_sxm;b200_sxm;rtx_pro_6000_server;h200_sxm;h100_sxm;h100_pcie;a100_sxm;a100_pcie;a30;l40s;l40;l4;v100_sxm;v100_pcie;t4;mi200;mi300
 type GPUSKUType string
 
 const (
@@ -189,6 +189,9 @@ const (
 	GPUSKUTypeGB10     GPUSKUType = "gb10"
 	GPUSKUTypeB300SXM  GPUSKUType = "b300_sxm"
 	GPUSKUTypeB200SXM  GPUSKUType = "b200_sxm"
+	// RTX PRO 6000 Blackwell. Discovery also maps the Workstation and Max-Q Workstation
+	// editions here because the AISimulate catalog has only the server profile.
+	GPUSKUTypeRTXPRO6000Server GPUSKUType = "rtx_pro_6000_server"
 	// --- Hopper ---
 	GPUSKUTypeH200SXM  GPUSKUType = "h200_sxm"
 	GPUSKUTypeH100SXM  GPUSKUType = "h100_sxm"
