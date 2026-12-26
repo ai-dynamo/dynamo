@@ -350,12 +350,14 @@ class TestHandlerBaseMetricsInstrumentation(unittest.TestCase):
         """DYN-2781 regression test.
 
         record_kv_transfer_success() must not be guarded by
-        DisaggregationMode.PREFILL inside generate_locally, because
+        DisaggregationMode.PREFILL inside the transfer recorder, because
         record_kv_transfer_perf() only returns True on the decode worker.
         Gating the success counter on PREFILL makes the two conditions
         mutually exclusive and the counter never increments.
         """
-        source = textwrap.dedent(inspect.getsource(HandlerBase._generate_locally_impl))
+        source = textwrap.dedent(
+            inspect.getsource(HandlerBase._record_kv_transfer_metrics)
+        )
         tree = ast.parse(source)
         found_success_call = False
         for node in ast.walk(tree):
@@ -380,7 +382,7 @@ class TestHandlerBaseMetricsInstrumentation(unittest.TestCase):
         self.assertTrue(
             found_success_call,
             "record_kv_transfer_success() was not found in "
-            "HandlerBase._generate_locally_impl — the instrumentation the "
+            "HandlerBase._record_kv_transfer_metrics — the instrumentation the "
             "regression test is meant to verify has moved or been removed.",
         )
 
