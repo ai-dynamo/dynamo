@@ -343,6 +343,12 @@ podTemplate:
       args: [--source-key, <checkpoint>]
 ```
 
+The `mx` loader reads only the allocation IDs and sizes from the checkpoint's
+weight artifact. Checkpoints restored only from peers can be saved with
+`gpu_memory_service.cli.snapshot.saver --layout-only`, which writes the
+manifest without the weight bytes. Only `mx` restores such an artifact; the
+other backends reject it.
+
 The source waits until the weights are committed, then holds a read-only
 lease on them until it stops. A pod running it cannot be checkpointed:
 checkpoint prepare refuses while the lease is held, and the pod keeps serving.
