@@ -568,6 +568,23 @@ impl RoutingHost {
         (start..end).contains(&dp_rank)
     }
 
+    /// The worker a serving request of `session_id` is bound to on this host: its binding is
+    /// unexpired and the worker is still a discovered member. Read-only: it takes no hold and
+    /// refreshes nothing.
+    ///
+    /// Discovery asks this before it picks a worker set, so that a session with a worker
+    /// stays on that worker's set while several sets serve one model. Pass the id from
+    /// [`serving_affinity_id`](crate::session_affinity::serving_affinity_id).
+    pub fn session_binding(&self, session_id: &SessionAffinityId) -> Option<AffinityTarget> {
+        let target = self
+            .affinity
+            .as_ref()?
+            .peek_target(session_id)
+            .ok()
+            .flatten()?;
+        self.affinity_target_is_valid(target).then_some(target)
+    }
+
     /// Take a session-affinity slot under the same cleanup policy as every other
     /// routing stage.
     ///

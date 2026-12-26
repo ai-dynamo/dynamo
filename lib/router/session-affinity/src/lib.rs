@@ -716,6 +716,25 @@ impl SessionAffinity {
         session_id: &str,
         requested_target: Option<AffinityTarget>,
     ) -> Result<Option<AffinityTarget>, AffinityError> {
+        let target = self.peek_target(session_id, requested_target)?;
+        if let Some(target) = target {
+            tracing::debug!(
+                session_id = %session_id,
+                worker_id = target.worker_id,
+                dp_rank = ?target.dp_rank,
+                "Session affinity hit: reusing pinned worker"
+            );
+        }
+        Ok(target)
+    }
+
+    /// [`Self::query_target`] without its hit event, for a caller that may not route to the
+    /// target it reads.
+    pub fn peek_target(
+        &self,
+        session_id: &str,
+        requested_target: Option<AffinityTarget>,
+    ) -> Result<Option<AffinityTarget>, AffinityError> {
         self.validate_session_id(session_id)?;
         let Some(entry) = self.inner.entries.get(&SessionKey::new(session_id)) else {
             return Ok(None);
@@ -733,12 +752,6 @@ impl SessionAffinity {
             return Ok(None);
         }
         validate_bound_target(session_id, *target, requested_target)?;
-        tracing::debug!(
-            session_id = %session_id,
-            worker_id = target.worker_id,
-            dp_rank = ?target.dp_rank,
-            "Session affinity hit: reusing pinned worker"
-        );
         Ok(Some(*target))
     }
 

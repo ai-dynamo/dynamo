@@ -23,6 +23,7 @@ use axum::{
 };
 use base64::Engine as _;
 use bytes::Bytes;
+use dynamo_router_host::session_affinity::serving_affinity_id;
 use dynamo_runtime::config::{env_is_truthy, environment_names::llm as env_llm};
 use dynamo_runtime::error::{DynamoError, ErrorClass};
 use dynamo_runtime::telemetry::{
@@ -1384,6 +1385,41 @@ pub(super) fn preprocessed_context_from_headers(
     })
 }
 
+/// The session whose worker WorkerSet selection follows: the id the request will bind
+/// under in the selected set's router.
+///
+/// `None` for a request without a session, and for one that names its worker or DP rank:
+/// the router validates that target against the selected set, so a binding must not
+/// choose the set for it.
+pub(super) fn selection_session<T: Send + Sync + 'static>(
+    request: &Context<T>,
+    nvext: Option<&CommonNvExt>,
+) -> Option<Arc<SessionAffinityId>> {
+    if nvext.is_some_and(|nvext| {
+        nvext.decode_worker_id.is_some()
+            || nvext.backend_instance_id.is_some()
+            || nvext.prefill_worker_id.is_some()
+            || nvext.dp_rank.is_some()
+    }) {
+        return None;
+    }
+    let session = request
+        .get_optional::<SessionAffinityId>(SESSION_AFFINITY_CONTEXT_KEY)
+        .ok()
+        .flatten()?;
+    let agent = request
+        .get_optional::<AgentContext>(AGENT_CONTEXT_CONTEXT_KEY)
+        .ok()
+        .flatten();
+    match agent
+        .as_deref()
+        .and_then(|agent| agent.parent_session_id.as_deref())
+    {
+        Some(parent) => Some(Arc::new(serving_affinity_id(&session, Some(parent)))),
+        None => Some(session),
+    }
+}
+
 fn copy_context_metadata<T: Send + Sync + 'static, U: Send + Sync + 'static>(
     source: &Context<T>,
     target: &mut Context<U>,
@@ -1768,13 +1804,16 @@ async fn completions_single(
 
     // todo - error handling should be more robust
     let nvtx_lookup = dynamo_nvtx_keyed_range!("frontend.http.completions.engine_lookup", nvtx_key);
+    let session = selection_session(&request, request.nvext.as_ref());
     let (engine, parsing_options) = if let Some(catalog) = runtime_catalog
         .as_deref()
         .filter(|_| runtime_lora.is_some())
     {
-        catalog::completions_selection(catalog, &model)
+        catalog::completions_selection(catalog, &model, session.as_deref())
     } else {
-        state.manager().get_completions_engine_with_parsing(&model)
+        state
+            .manager()
+            .get_completions_engine_with_parsing(&model, session.as_deref())
     }
     .map_err(|e| {
         let err_response = model_engine_error_response(&e, runtime_lora.is_some());
@@ -2092,13 +2131,16 @@ async fn completions_batch(
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
 
     let nvtx_lookup = dynamo_nvtx_keyed_range!("frontend.http.completions.engine_lookup", nvtx_key);
+    let session = selection_session(&request, request.nvext.as_ref());
     let (engine, parsing_options) = if let Some(catalog) = runtime_catalog
         .as_deref()
         .filter(|_| runtime_lora.is_some())
     {
-        catalog::completions_selection(catalog, &model)
+        catalog::completions_selection(catalog, &model, session.as_deref())
     } else {
-        state.manager().get_completions_engine_with_parsing(&model)
+        state
+            .manager()
+            .get_completions_engine_with_parsing(&model, session.as_deref())
     }
     .map_err(|e| {
         let err_response = model_engine_error_response(&e, runtime_lora.is_some());
@@ -4811,19 +4853,20 @@ async fn chat_completions(
     // same selection.
     let capability = dynamo_preprocessor::has_custom_content(request.content())
         .then_some(dynamo_model_card::local_model::runtime_config::JSON_MULTIMODAL_CAPABILITY);
+    let session = selection_session(&request, request.nvext.as_ref());
     let (model, engine_selection) = if let Some(catalog) = runtime_catalog
         .as_deref()
         .filter(|_| runtime_lora.is_some())
     {
-        catalog::chat_selection(catalog, &model, capability)
+        catalog::chat_selection(catalog, &model, capability, session.as_deref())
     } else if let Some(capability) = capability {
         state
             .manager()
-            .get_chat_completions_selection_for_capability(&model, capability)
+            .get_chat_completions_selection_for_capability(&model, capability, session.as_deref())
     } else {
         state
             .manager()
-            .get_chat_completions_selection(&model)
+            .get_chat_completions_selection(&model, session.as_deref())
             .map(Some)
     }
     .map_err(|e| model_engine_error_response(&e, runtime_lora.is_some()))
@@ -5659,7 +5702,10 @@ async fn responses(
     }
     // Image omission and conversion can turn multimodal input into text.
     let auto_truncate = auto_truncation_requested && media_content_type.is_none();
-    let engine_selection = state.manager().get_chat_completions_selection(&model);
+    let engine_selection = state.manager().get_chat_completions_selection(
+        &model,
+        selection_session(&request, request.nvext.as_ref()).as_deref(),
+    );
     if let Ok((canonical, _)) = &engine_selection {
         request.inner.model = Some(canonical.clone());
     }
@@ -8430,6 +8476,48 @@ mod tests {
             agent_context.agent_headers["x-codex-turn-metadata"],
             [headers["x-codex-turn-metadata"].to_str().unwrap()]
         );
+    }
+
+    #[test]
+    fn selection_session_is_the_id_the_request_binds_under() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-dynamo-session-id", "session-1".parse().unwrap());
+        let request = context_from_headers((), "request-1".to_string(), &headers).unwrap();
+        assert_eq!(
+            selection_session(&request, None).as_deref(),
+            Some(&SessionAffinityId::new("session-1"))
+        );
+
+        // A subagent binds under its parent's group, not under its own session.
+        headers.insert("x-dynamo-parent-session-id", "parent-1".parse().unwrap());
+        let subagent = context_from_headers((), "request-2".to_string(), &headers).unwrap();
+        assert_eq!(
+            selection_session(&subagent, None).as_deref(),
+            Some(&serving_affinity_id(
+                &SessionAffinityId::new("session-1"),
+                Some("parent-1")
+            ))
+        );
+        assert_ne!(
+            selection_session(&subagent, None),
+            selection_session(&request, None)
+        );
+
+        // A request that names its worker or rank keeps the weighted choice.
+        for pinned in [
+            CommonNvExt::builder().decode_worker_id(7).build().unwrap(),
+            CommonNvExt::builder()
+                .backend_instance_id(7)
+                .build()
+                .unwrap(),
+            CommonNvExt::builder().prefill_worker_id(7).build().unwrap(),
+            CommonNvExt::builder().dp_rank(1).build().unwrap(),
+        ] {
+            assert_eq!(selection_session(&request, Some(&pinned)), None);
+        }
+
+        let no_session = context_from_headers((), "request-3".to_string(), &HeaderMap::new());
+        assert_eq!(selection_session(&no_session.unwrap(), None), None);
     }
 
     #[test]
@@ -13051,7 +13139,7 @@ mod tests {
                     assert_eq!(selection.base_model_name, "base");
                     assert_eq!(selection.source_uri.as_str(), "opaque-private-reference");
                     let result =
-                        catalog::completions_selection(&catalog, &selection.base_model_name);
+                        catalog::completions_selection(&catalog, &selection.base_model_name, None);
                     if available {
                         assert!(result.is_ok());
                     } else {

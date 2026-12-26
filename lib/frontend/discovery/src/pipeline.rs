@@ -67,6 +67,7 @@ pub type ChatEngineFactoryCallback = Arc<
 pub struct PreprocessedRouting {
     backend_engine:
         ServiceEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutput>>>,
+    routing_host: Arc<RoutingHost>,
     prefill_router: Arc<PrefillRouter>,
     encoder_router: Arc<EncoderRouter>,
 }
@@ -282,15 +283,21 @@ pub(super) async fn build_preprocessed_routing_with_session_affinity_mode(
             .set_decode_routing_host(routing_host.clone())
             .context("install conditional-disagg decode RoutingHost")?;
     }
-    let backend_engine: ServiceEngine<_, _> = routing_host;
+    let backend_engine: ServiceEngine<_, _> = routing_host.clone();
     Ok(PreprocessedRouting {
         backend_engine,
+        routing_host,
         prefill_router,
         encoder_router,
     })
 }
 
 impl PreprocessedRouting {
+    /// The router that binds this set's sessions.
+    pub(super) fn session_bindings(&self) -> Arc<dyn super::worker_set::SessionBindings> {
+        self.routing_host.clone()
+    }
+
     /// The normal way to build an inference pipeline. Connect this directly to HTTP layer.
     pub fn build_pipeline<Req, Resp>(
         &self,

@@ -173,6 +173,18 @@ impl AffinityCoordinator {
             .map_err(affinity_error)
     }
 
+    /// [`Self::query_target`] without the table's hit event.
+    pub(crate) fn peek_target(
+        &self,
+        session_id: &SessionAffinityId,
+    ) -> Result<Option<AffinityTarget>, Error> {
+        self.inner
+            .table
+            .peek_target(session_id.as_str(), None)
+            .map(|target| target.map(from_table))
+            .map_err(affinity_error)
+    }
+
     pub(crate) fn mode(&self) -> SessionAffinityMode {
         self.inner.table.mode()
     }

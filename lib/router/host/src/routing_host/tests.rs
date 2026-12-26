@@ -6256,6 +6256,63 @@ async fn parent_group_binding_resolves_siblings_to_one_key() {
     runtime.shutdown();
 }
 
+/// What discovery reads before it picks a worker set: the worker bound under the id a
+/// serving request binds with, and only while that worker is still discovered.
+#[tokio::test]
+#[serial_test::serial]
+async fn session_binding_reports_the_live_worker_of_a_serving_request() {
+    let (runtime, host) = affinity_mode_host("session-binding-lookup").await;
+    let worker_id = host.available_worker_ids().into_iter().next().unwrap();
+    let worker = AffinityTarget::worker(worker_id);
+
+    for (session, parent) in [("parent-1", None), ("child-1", Some("parent-1"))] {
+        // The id discovery looks a request up under is the id dispatch binds it under.
+        let request = subagent_request(session, parent);
+        let bound_under = host
+            .group_binding_id(&request, None, RequestPhase::Decode)
+            .unwrap_or_else(|| {
+                crate::session_affinity::affinity_id(&request)
+                    .unwrap()
+                    .unwrap()
+            });
+        let lookup =
+            crate::session_affinity::serving_affinity_id(&SessionAffinityId::new(session), parent);
+        assert_eq!(lookup, *bound_under);
+
+        assert_eq!(host.session_binding(&lookup), None);
+        bind_affinity_target(&host, &lookup, worker).await;
+        assert_eq!(host.session_binding(&lookup), Some(worker));
+    }
+
+    // A binding to a worker that left discovery must not keep its session on this set.
+    let stale = SessionAffinityId::new("stale");
+    bind_affinity_target(&host, &stale, AffinityTarget::worker(worker_id + 1)).await;
+    assert_eq!(host.session_binding(&stale), None);
+
+    runtime.shutdown();
+}
+
+/// A binding to a data-parallel rank its worker no longer has is not a live binding, so it
+/// must not keep the session on this set.
+#[tokio::test]
+async fn session_binding_ignores_a_rank_the_worker_no_longer_has() {
+    let (router, runtime) = router(Some(Duration::from_secs(10))).await;
+
+    let live = SessionAffinityId::new("live-rank");
+    bind_affinity_target(&router, &live, AffinityTarget::new(7, Some(0))).await;
+    assert_eq!(
+        router.session_binding(&live),
+        Some(AffinityTarget::new(7, Some(0)))
+    );
+
+    let stale = SessionAffinityId::new("stale-rank");
+    bind_affinity_target(&router, &stale, AffinityTarget::new(7, Some(1))).await;
+    assert_eq!(router.session_binding(&stale), None);
+
+    drop(router);
+    runtime.shutdown();
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn parent_group_binding_offers_siblings_the_committed_worker() {

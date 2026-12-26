@@ -487,7 +487,7 @@ async fn handler_anthropic_messages(
     }
     let engine_selection = state
         .manager()
-        .get_chat_completions_selection(resolved_model);
+        .get_chat_completions_selection(resolved_model, None);
     let mut request = request.into_request(&headers).map_err(|error| {
         AnthropicHandlerError::validation(error).into_marked_response(&mut inflight_guard)
     })?;
@@ -1637,7 +1637,9 @@ mod tests {
                 .unwrap();
         }
         assert!(state.manager().register_alias("alias", "original"));
-        let selection = state.manager().get_chat_completions_selection("alias");
+        let selection = state
+            .manager()
+            .get_chat_completions_selection("alias", None);
         state
             .manager()
             .unregister_alias_if_empty("alias", "original");

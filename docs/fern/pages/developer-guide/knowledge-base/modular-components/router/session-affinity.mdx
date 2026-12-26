@@ -26,6 +26,8 @@ The same setting is `DYN_ROUTER_SESSION_AFFINITY_TTL_SECS`, from `1` through `31
 
 In disaggregated serving, prefill and decode keep separate bindings.
 
+Several worker sets can serve one model at the same time, for example the old and the new workers of a rolling update. The frontend then selects the worker set that holds a live binding for the session, and chooses between the sets by worker count only for a session that none of them has bound. A binding is live while it is unexpired and its worker is still registered. This applies to HTTP Chat Completions, Completions, and Responses requests that set no explicit worker or data-parallel rank. Anthropic Messages, native `/generate`, and gRPC requests still choose a set by worker count. If the first requests of a session arrive together, more than one set can bind it; later requests follow the binding with the lowest worker ID, and the other binding expires after the TTL.
+
 ## Hard and Soft Affinity
 
 Set `--router-session-affinity-mode` or `DYN_ROUTER_SESSION_AFFINITY_MODE`:
