@@ -3305,7 +3305,7 @@ data:
           ],
           "title": "Component Throughput (bytes/sec)",
           "type": "timeseries",
-          "description": "Component-level request and response throughput in bytes per second, scoped to the `generate` endpoint. Useful for spotting payload-size regressions or unusually large prompts/responses."
+          "description": "Component-level request bytes received and response bytes passed to the response publisher per second, scoped to the `generate` endpoint. Response bytes are counted before each send, including failed sends; they do not measure bytes delivered to the client. Useful for spotting payload-size regressions or unusually large prompts/responses."
         }
       ],
       "preload": false,

@@ -87,7 +87,7 @@ These metrics track request processing across all worker pods (prefill and decod
 | Panel | Metric | Formula | Description |
 |-------|--------|---------|-------------|
 | **Worker Request Throughput** | `dynamo_component_requests_total{dynamo_endpoint="generate"}` | `rate(...[5m])` | Requests per second processed by each worker, broken down by component type (prefill, backend). Shows overall system throughput |
-| **Worker Data Transfer** | `dynamo_component_request_bytes_total` & `dynamo_component_response_bytes_total` | `rate(...[5m])` | Bytes per second transferred in requests (IN) and responses (OUT). Shows data throughput across worker pods |
+| **Worker Data Transfer** | `dynamo_component_request_bytes_total` & `dynamo_component_response_bytes_total` | `rate(...[5m])` | Request bytes received per second (IN) and response bytes handed to the transport per second (OUT; counted before each send, so failed sends are included). Shows data throughput across worker pods |
 
 ## Metric Label Filters
 

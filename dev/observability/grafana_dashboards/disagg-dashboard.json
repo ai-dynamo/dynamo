@@ -1831,7 +1831,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Worker data transfer - request/response bytes per second",
+      "description": "Worker data transfer - request bytes received and response bytes handed to the transport per second (response bytes are counted before each send, so failed sends are included)",
       "fieldConfig": {
         "defaults": {
           "color": {
