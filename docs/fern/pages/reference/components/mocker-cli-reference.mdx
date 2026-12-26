@@ -48,8 +48,19 @@ mode.
 
 <ParamField path="--extra-engine-args" type="path" default="null">
   Path to a JSON file with canonical AISimulate launch configuration and optional `dynamo` runtime options.
-  Engine fields belong under `engine`. This file overrides individual CLI arguments; see
-  [Canonical Python Engine Configuration](dynosim-replay-cli-reference.mdx#canonical-python-engine-configuration).
+  Engine fields belong under `engine`. When you pass this file, Mocker ignores the engine
+  flags and uses the file's engine settings, with these exceptions:
+
+  - `--kv-bytes-per-token` replaces `engine.kv_transfer_bytes_per_token`. If you omit the flag and
+    pass `--model-path`, the value computed from the model's `config.json` and `--kv-cache-dtype`
+    replaces it instead. When that `config.json` cannot be read, the file's value stays.
+  - `--bootstrap-ports`, `--zmq-kv-events-ports`, and `--zmq-replay-ports` replace the per-worker
+    ports under `dynamo`.
+  - `--ais-perf-model VALUE` (or `DYN_AIS_PERF_MODEL`) sets `engine.timing_model`; the file must
+    leave it out. The deprecated `--ais-perf-model` without a value does not change the file's
+    timing model. See [AIS performance model](#ais-performance-model).
+
+  See [Canonical Python Engine Configuration](dynosim-replay-cli-reference.mdx#canonical-python-engine-configuration).
 </ParamField>
 
 ## KV cache
@@ -77,7 +88,8 @@ mode.
 </ParamField>
 
 <ParamField path="--kv-bytes-per-token" type="integer" default="auto-computed">
-  KV cache bytes per token. Overrides the auto-computation.
+  KV cache bytes per token. Overrides the auto-computation. The value, given or computed, also
+  replaces `engine.kv_transfer_bytes_per_token` in an `--extra-engine-args` file.
 </ParamField>
 
 ## Native G2 host offload
