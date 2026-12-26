@@ -35,10 +35,12 @@ adjusted_prefill_blocks = max(0, (
     - shared_cache_multiplier * (shared_beyond_blocks + fetchable_blocks)
 ))
 active_request_blocks = decode_active_request_weight * active_requests
+prefix_affinity_blocks = prefix_affinity_weight * missing_prefix_blocks
 cost = (
     prefill_load_scale * adjusted_prefill_blocks
     + potential_decode_blocks
     + active_request_blocks
+    + prefix_affinity_blocks
 )
 ```
 
@@ -47,6 +49,7 @@ cost = (
 - `fetchable_blocks` are prompt blocks a worker could fetch from a peer through a [KV fetch hint](topology-aware-kv-transfer.md#kv-fetch-hints), beyond what it holds. Only the `kvcr` policy credits them.
 - The combined cache credit is clamped, so adjusted prefill blocks never go below zero.
 - `decode_active_request_weight` defaults to `0`. Use a positive value only when decode step latency depends on batch size.
+- `prefix_affinity_weight` defaults to `0`. `missing_prefix_blocks` is the number of prompt blocks the worker does not hold on device. The overlap credit only offsets a request's own prefill cost, so one extra in-flight sequence on the cache holder can send the next turn of a session to a cold worker that recomputes the whole prefix. The affinity term is not capped, so a session stays on its cache holder until the load gap exceeds the weighted cost of the missing blocks, and that tolerance grows with the prompt: with no host or disk credit, the holder keeps the next turn until it is roughly `(1 + prefix_affinity_weight)` times the prompt's block count more loaded than an idle worker. At weight `4` and 64-token blocks, a 3K-token session moves at a gap of about 230 blocks, while a 128K-token session stays until about 10,000 blocks, close to a pin. For long-context traffic use a smaller weight, or set busy thresholds so an overloaded holder is filtered out first. Weights from `1` to `4` worked well in a mocker replay of 16 sessions with 12 turns and a 3K-token prefix. Cache-aware decode scoring (conditional disaggregation, and aggregated routing without prefill tracking) charges the term the same way; load-only decode routing ignores it.
 - In experimental conditional disaggregation, a decode worker that does not track prefill tokens, with positive overlap credit, scores `max(0, potential_decode_blocks - overlap_credit_blocks) + active_request_blocks`, without the prefill term.
 
 The router picks the lowest-cost worker. With a nonzero `router_temperature`, it samples with softmax over the normalized costs instead, which spreads load. In the example above, with `overlap_score_credit = 1.0`, worker 2 costs `5 + 5 = 10` and wins over worker 3 (`2 + 9 = 11`) and worker 1 (`8 + 10 = 18`).

@@ -677,6 +677,7 @@ When a new block would exceed the limit, Duru keeps only the longest prefix of t
 | `overlap_score_credit_decay` | `0.0` | `--router-kv-overlap-score-credit-decay` |
 | `prefill_load_scale` | `1.0` | `--router-prefill-load-scale` |
 | `decode_active_request_weight` | `0.0` | `--router-decode-active-request-weight` |
+| `prefix_affinity_weight` | `0.0` | No flag; set it in `parameters` |
 | `shared_cache_multiplier` | `0.5` with shared cache, else `0` | `--shared-cache-multiplier` |
 | `router_temperature` | `0.0` | `--router-temperature` |
 | `host_cache_hit_weight` | `0.75` | Changes only this policy's scoring |
@@ -1595,7 +1596,7 @@ recompute the busy set and does not change startup-only router options such as `
 
 `GET /router_policy?model=<name>` lists router instances. Each entry has `router_id`, `model`, `namespace`, `component`, `endpoint`, `worker_type` and `configuration`, which holds a `revision` and the resolved `parameters`. A null `configuration` means the policy does not support runtime updates. Non-KV routers are not listed, and routers that have stopped or do not answer within five seconds are left out.
 
-`PATCH /router_policy` takes `router_id`, `expected_revision`, and either `parameters` or `reset: true`. The default policy accepts finite, non-negative `overlap_score_credit`, `overlap_score_credit_decay`, `prefill_load_scale`, `decode_active_request_weight`, `host_cache_hit_weight`, `disk_cache_hit_weight`, `shared_cache_multiplier` and `router_temperature`.
+`PATCH /router_policy` takes `router_id`, `expected_revision`, and either `parameters` or `reset: true`. The default policy accepts finite, non-negative `overlap_score_credit`, `overlap_score_credit_decay`, `prefill_load_scale`, `decode_active_request_weight`, `prefix_affinity_weight`, `host_cache_hit_weight`, `disk_cache_hit_weight`, `shared_cache_multiplier` and `router_temperature`.
 
 - Omitted parameters keep their values, `null` restores a parameter's startup value, and `reset: true` restores all of them. Each success advances the revision and returns the target and its applied configuration.
 - The new scorer applies between routing decisions. Requests that already have a worker keep it; later selections, including queued requests, use the new values. The queue, KV index, active bookings, host-owned load accounting and queue settings do not change.
