@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, Mock, patch
 
 import pytest
+from vllm.config import ProfilerConfig
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 
 from dynamo.common.utils.endpoint_types import parse_endpoint_types
@@ -36,6 +37,7 @@ from dynamo.vllm.worker_factory import (
     _benchmark_engine_identity,
     _benchmark_worker_probe_path,
     _merge_benchmark_rank_results,
+    _profiler_enabled,
     _register_request_cache_metrics,
     _restore_benchmark_workers,
     _stop_worker_gc_policy,
@@ -2543,6 +2545,7 @@ def _decode_benchmark_factory(monkeypatch, tmp_path, register_fn):
         },
         cache_config=SimpleNamespace(num_gpu_blocks=1),
         model_config=SimpleNamespace(max_model_len=1024),
+        profiler_config=ProfilerConfig(),
         shutdown_timeout=5.0,
     )
     engine_setup: EngineSetupResult = (
@@ -5271,3 +5274,33 @@ async def test_transcription_worker_publishes_metrics_and_cleans_up(
     factory.setup_metrics_collection.assert_called_once_with(config, endpoint, ANY)
     handler.cleanup.assert_called_once()
     prometheus_temp_dir.cleanup.assert_called_once()
+
+
+_PROFILE_ROUTES = {"control/start_profile", "control/stop_profile"}
+
+
+@pytest.mark.parametrize(
+    ("profiler_config", "expected"),
+    [
+        (ProfilerConfig(), False),
+        (ProfilerConfig(profiler="torch", torch_profiler_dir="/tmp/profiles"), True),
+    ],
+    ids=["no-profiler", "torch-profiler"],
+)
+def test_profile_routes_require_a_vllm_profiler(profiler_config, expected):
+    # vllm serve mounts /start_profile and /stop_profile only with a profiler
+    # configured; without one, the routes must 404 instead of returning an error.
+    profiler_enabled = _profiler_enabled(
+        SimpleNamespace(profiler_config=profiler_config)
+    )
+    runtime = Mock()
+
+    _make_factory().register_engine_routes(
+        runtime, Mock(), Mock(), profiler_enabled=profiler_enabled
+    )
+
+    registered = {call.args[0] for call in runtime.register_engine_route.call_args_list}
+    assert (
+        _PROFILE_ROUTES <= registered if expected else not _PROFILE_ROUTES & registered
+    )
+    assert {"control/sleep", "control/wake_up"} <= registered
