@@ -29,10 +29,19 @@ from huggingface_hub import constants as hf_constants
 from huggingface_hub import snapshot_download
 from transformers import AutoTokenizer
 from vllm.config import DeviceConfig
-from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionToolsParam
+from vllm.entrypoints.openai.chat_completion.protocol import (
+    ChatCompletionRequest,
+    ChatCompletionToolsParam,
+)
 from vllm.reasoning import ReasoningParserManager
-from vllm.sampling_params import SamplingParams, StructuredOutputsParams
+from vllm.sampling_params import (
+    RequestOutputKind,
+    SamplingParams,
+    StructuredOutputsParams,
+)
 from vllm.tool_parsers import ToolParser, ToolParserManager
+from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
+from vllm.v1.engine.output_processor import OutputProcessor
 
 from dynamo._core import _raise_routed_http_error
 from dynamo.common.constants import IMAGE_FETCH_ERROR_MESSAGES
@@ -8188,3 +8197,255 @@ async def test_kimi_k3_sparse_result_native_renderer(
         model_config=model_config,
     )
     assert reversed_result.prompt_token_ids == canonical_result.prompt_token_ids
+
+
+_STOP_BUFFER_CALL = (
+    '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Paris"}}\n</tool_call>'
+)
+_STOP_BUFFER_XML_CALL = (
+    "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n"
+    "</function>\n</tool_call>"
+)
+
+
+class TestStopBufferedText:
+    """With a stop string, vLLM sends token ids before the text they decode to.
+
+    The chunks come from vLLM's own OutputProcessor, so the text is held back
+    exactly as in production.
+    """
+
+    STOP = ["\nObservation:"]
+
+    @staticmethod
+    def _run(
+        tokenizer,
+        text,
+        *,
+        reasoning_parser,
+        tool_parser=None,
+        stop=None,
+        stop_as_string=False,
+        stream_interval=1,
+        step_tokens=1,
+        stream_response=True,
+        include_reasoning=True,
+        prompt="<|im_start|>assistant\n",
+    ):
+        request = ChatCompletionRequest.model_validate(
+            {
+                **TOOL_REQUEST,
+                "tool_choice": "auto" if tool_parser else "none",
+                "include_reasoning": include_reasoning,
+            }
+        )
+        prompt_token_ids = tokenizer.encode(prompt, add_special_tokens=False)
+        sampling_params = SamplingParams(
+            stop=stop,
+            skip_special_tokens=False,
+            output_kind=RequestOutputKind.DELTA,
+        )
+        if stop_as_string:
+            # The constructor turns a string into a list. The frontend copies
+            # the request's value with setattr, so a plain string reaches here.
+            (sampling_params.stop,) = stop
+        # vLLM 0.33 and 0.34 call it log_stats; remove once every image ships 0.35.
+        stats_kwarg = (
+            "collect_stats"
+            if "collect_stats" in inspect.signature(OutputProcessor.__init__).parameters
+            else "log_stats"
+        )
+        output_processor = OutputProcessor(
+            tokenizer, stream_interval=stream_interval, **{stats_kwarg: False}
+        )
+        output_processor.add_request(
+            EngineCoreRequest(
+                request_id="r",
+                external_req_id="r",
+                prompt_token_ids=prompt_token_ids,
+                mm_features=None,
+                sampling_params=sampling_params,
+                pooling_params=None,
+                arrival_time=0.0,
+                lora_request=None,
+                cache_salt=None,
+                data_parallel_rank=None,
+            ),
+            None,
+        )
+        post = StreamingPostProcessor(
+            tokenizer=tokenizer,
+            request_for_sampling=request,
+            sampling_params=sampling_params,
+            prompt_token_ids=prompt_token_ids,
+            tool_parser=(
+                ToolParserManager.get_tool_parser(tool_parser)(tokenizer, request.tools)
+                if tool_parser
+                else None
+            ),
+            reasoning_parser_class=ReasoningParserManager.get_reasoning_parser(
+                reasoning_parser
+            ),
+            chat_template_kwargs={},
+            stream_response=stream_response,
+        )
+        ids = tokenizer.encode(text, add_special_tokens=False)
+        ids.append(tokenizer.eos_token_id)
+        content, reasoning, names, arguments = [], [], [], []
+        finish_reason = None
+        for start in range(0, len(ids), step_tokens):
+            last = start + step_tokens >= len(ids)
+            processed = output_processor.process_outputs(
+                [
+                    EngineCoreOutput(
+                        request_id="r",
+                        new_token_ids=ids[start : start + step_tokens],
+                        finish_reason=FinishReason.STOP if last else None,
+                    )
+                ]
+            )
+            for request_output in processed.request_outputs:
+                for output in request_output.outputs:
+                    choice = post.process_output(output)
+                    if choice is None:
+                        continue
+                    delta = choice["delta"]
+                    content.append(delta.get("content") or "")
+                    reasoning.append(delta.get("reasoning_content") or "")
+                    for call in delta.get("tool_calls") or []:
+                        function = call.get("function") or {}
+                        names.append(function.get("name") or "")
+                        arguments.append(function.get("arguments") or "")
+                    finish_reason = choice["finish_reason"] or finish_reason
+        return {
+            "content": "".join(content),
+            "reasoning": "".join(reasoning),
+            "names": [name for name in names if name],
+            "arguments": "".join(arguments),
+            "finish_reason": finish_reason,
+        }
+
+    @pytest.mark.parametrize("stream_response", [True, False])
+    @pytest.mark.parametrize("stream_interval", [1, 3, 8, 20])
+    @pytest.mark.parametrize("step_tokens", [1, 4])
+    @pytest.mark.parametrize(
+        ("tool_parser", "call"),
+        [("hermes", _STOP_BUFFER_CALL), ("qwen3_coder", _STOP_BUFFER_XML_CALL)],
+        ids=["hermes", "qwen3_coder"],
+    )
+    @pytest.mark.parametrize("lead", ["", "Let me check.\n"], ids=["call", "text"])
+    def test_tool_call_survives_the_stop_buffer(
+        self,
+        tokenizer,
+        lead,
+        tool_parser,
+        call,
+        step_tokens,
+        stream_interval,
+        stream_response,
+    ):
+        result = self._run(
+            tokenizer,
+            f"<think>\nI need the 🤔 weather.\n</think>\n\n{lead}{call}",
+            reasoning_parser="qwen3",
+            tool_parser=tool_parser,
+            stop=self.STOP,
+            stream_interval=stream_interval,
+            step_tokens=step_tokens,
+            stream_response=stream_response,
+        )
+
+        assert result["reasoning"].strip() == "I need the 🤔 weather."
+        assert result["content"].strip() == lead.strip()
+        assert result["names"] == ["get_weather"]
+        assert json.loads(result["arguments"]) == {"city": "Paris"}
+        assert result["finish_reason"] == "tool_calls"
+
+    @pytest.mark.parametrize("stream_response", [True, False])
+    @pytest.mark.parametrize("stream_interval", [1, 3, 20])
+    def test_tool_call_survives_a_plain_string_stop(
+        self, tokenizer, stream_interval, stream_response
+    ):
+        """The OpenAI API allows ``"stop": "\\nObservation:"``."""
+        result = self._run(
+            tokenizer,
+            f"<think>\nI need the weather.\n</think>\n\n{_STOP_BUFFER_CALL}",
+            reasoning_parser="qwen3",
+            tool_parser="hermes",
+            stop=self.STOP,
+            stop_as_string=True,
+            stream_interval=stream_interval,
+            stream_response=stream_response,
+        )
+
+        assert result["names"] == ["get_weather"]
+        assert json.loads(result["arguments"]) == {"city": "Paris"}
+        assert result["finish_reason"] == "tool_calls"
+
+    @pytest.mark.parametrize("stop", [None, ["\nObservation:"]])
+    @pytest.mark.parametrize("stream_interval", [1, 3, 20])
+    def test_every_engine_based_parser_ignores_chunk_boundaries(
+        self, tokenizer, stream_interval, stop
+    ):
+        """Every engine-based parser vLLM registers splits the output the
+        same way, whatever the chunks and whether or not text is held back."""
+        text = f"<think>\nCần 🤔 xem.\n</think>\n\nĐể tôi xem 😀.\n{_STOP_BUFFER_CALL}"
+        checked, different = [], {}
+        for name in ReasoningParserManager.list_registered():
+            try:
+                parser_class = ReasoningParserManager.get_reasoning_parser(name)
+                parser_class(tokenizer)
+            except Exception:
+                continue  # Needs an optional package or another tokenizer.
+            if not parser_class.engine_based_streaming:
+                continue
+            single = self._run(
+                tokenizer, text, reasoning_parser=name, tool_parser="hermes"
+            )
+            if single["names"] != ["get_weather"]:
+                continue  # Not a parser for this format.
+            result = self._run(
+                tokenizer,
+                text,
+                reasoning_parser=name,
+                tool_parser="hermes",
+                stop=stop,
+                stream_interval=stream_interval,
+            )
+            checked.append(name)
+            if result != single:
+                different[name] = (result, single)
+
+        assert "qwen3" in checked
+        assert different == {}
+
+    @pytest.mark.parametrize("stream_interval", [1, 3, 20])
+    def test_matched_stop_string_is_trimmed(self, tokenizer, stream_interval):
+        result = self._run(
+            tokenizer,
+            "<think>\nHm.\n</think>\n\nAnswer.\nObservation: ignored",
+            reasoning_parser="qwen3",
+            tool_parser="hermes",
+            stop=self.STOP,
+            stream_interval=stream_interval,
+        )
+
+        assert result["content"].strip() == "Answer."
+        assert result["reasoning"].strip() == "Hm."
+        assert result["finish_reason"] == "stop"
+
+    @pytest.mark.parametrize("stream_interval", [1, 3, 20])
+    def test_stop_at_the_tool_call_marker(self, tokenizer, stream_interval):
+        """The marker's id comes with the trimmed text. It must not add a marker."""
+        result = self._run(
+            tokenizer,
+            f"<think>\nHm.\n</think>\n\nAnswer.\n{_STOP_BUFFER_CALL}",
+            reasoning_parser="qwen3",
+            tool_parser="hermes",
+            stop=["<tool_call>"],
+            stream_interval=stream_interval,
+        )
+
+        assert result["content"].strip() == "Answer."
+        assert result["names"] == []
+        assert result["finish_reason"] == "stop"

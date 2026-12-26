@@ -8,9 +8,10 @@ import logging
 import os
 import re
 import weakref
+from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass
 from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, cast
@@ -42,6 +43,8 @@ from vllm.tool_parsers.structural_tag_registry import (
 )
 from vllm.tool_parsers.utils import get_json_schema_from_tools
 from vllm.utils.async_utils import make_async
+from vllm.v1.engine import EngineCoreRequest
+from vllm.v1.engine.detokenizer import IncrementalDetokenizer
 from vllm.v1.structured_output.backend_xgrammar import (
     has_xgrammar_unsupported_json_features,
 )
@@ -1376,6 +1379,82 @@ def _compile_marker_strip_re(strippable: tuple[str, ...]) -> "re.Pattern[str] | 
     return re.compile("|".join(re.escape(m) for m in ordered))
 
 
+class _TokenTextAligner:
+    """Pair each output token with the text it decodes to.
+
+    With a stop string, vLLM holds back the last characters of the text but not
+    the token ids. Parsers split on ids, so an id that comes before its text
+    makes them split at the wrong place. This holds ids back until their text
+    arrives, and text back until its token is complete.
+    """
+
+    def __init__(
+        self,
+        tokenizer: TokenizerLike,
+        sampling_params: SamplingParams,
+        prompt_token_ids: Sequence[int],
+    ) -> None:
+        # vLLM's own detokenizer without the stop strings, so each token gets
+        # exactly the text it has in the output.
+        self._detokenizer = IncrementalDetokenizer.from_new_request(
+            tokenizer,
+            EngineCoreRequest(
+                request_id="",
+                prompt_token_ids=list(prompt_token_ids),
+                mm_features=None,
+                sampling_params=SamplingParams(
+                    skip_special_tokens=sampling_params.skip_special_tokens,
+                    spaces_between_special_tokens=(
+                        sampling_params.spaces_between_special_tokens
+                    ),
+                ),
+                pooling_params=None,
+                arrival_time=0.0,
+                lora_request=None,
+                cache_salt=None,
+                data_parallel_rank=None,
+            ),
+        )
+        self._held: deque[tuple[int, int]] = deque()  # (token id, text length)
+        self._text = ""
+
+    def align(self, output: Any) -> tuple[Any, list[str]]:
+        """Return a copy of output with only complete tokens, and their texts."""
+        for token_id in output.token_ids or ():
+            self._detokenizer.update([token_id], False)
+            text = self._detokenizer.get_next_output_text(finished=True, delta=True)
+            self._held.append((token_id, len(text)))
+        self._text += output.text or ""
+
+        stop_string_matched = isinstance(getattr(output, "stop_reason", None), str)
+        token_ids: list[int] = []
+        texts: list[str] = []
+        position = 0
+        while self._held:
+            token_id, length = self._held[0]
+            # The last output carries all the text there is.
+            if not output.finish_reason and position + length > len(self._text):
+                break
+            self._held.popleft()
+            # A token of a trimmed stop string has no text in the output.
+            if stop_string_matched and length and position >= len(self._text):
+                continue
+            token_ids.append(token_id)
+            texts.append(self._text[position : position + length])
+            position += length
+        if output.finish_reason:
+            # Never drop text, even if a token decoded differently here.
+            if texts:
+                texts[-1] += self._text[position:]
+            position = len(self._text)
+
+        aligned = copy(output)
+        aligned.token_ids = token_ids
+        aligned.text = self._text[:position]
+        self._text = self._text[position:]
+        return aligned, texts
+
+
 class _StructuredJsonDocument:
     """Finds the end of a structured response's leading JSON document.
 
@@ -1555,6 +1634,18 @@ class StreamingPostProcessor:
             and self.reasoning_parser is None
             and not self._uses_dynamo_json_tool_call_fallback
         )
+        self._token_text_aligner = (
+            _TokenTextAligner(tokenizer, sampling_params, prompt_token_ids)
+            if self._vllm_holds_back_text() and not self._fast_plain_text
+            # TODO: a parser that is not engine-based reads one token per call,
+            # and aligned chunks can carry several.
+            and (
+                self.reasoning_parser is None
+                or self.reasoning_is_done
+                or self.reasoning_parser.engine_based_streaming
+            )
+            else None
+        )
         self._reasoning_parser_streaming_started = False
         self._tool_parser_streaming_started = False
 
@@ -1661,6 +1752,15 @@ class StreamingPostProcessor:
         self._buffered_content = ""
         # Set when that path falls back to the text split of the whole output.
         self._buffered_text_split = False
+
+    def _vllm_holds_back_text(self) -> bool:
+        """Whether vLLM sends token ids before their text (stop strings)."""
+        stop = self.sampling_params.stop
+        # The request's `stop` may be a plain string: it is copied as is.
+        stops = [stop] if isinstance(stop, str) else stop or ()
+        return not self.sampling_params.include_stop_str_in_output and any(
+            len(s) > 1 for s in stops
+        )
 
     @property
     def previous_token_ids(self) -> TokenIdPrefix:
@@ -2291,6 +2391,10 @@ class StreamingPostProcessor:
         """Parse one engine chunk into a response choice, or wait for buffered output."""
         if self.reasoning_parser is not None:
             self._reasoning_token_ids.extend(output.token_ids or [])
+        if self._token_text_aligner is not None:
+            output, _ = self._token_text_aligner.align(output)
+            if not output.token_ids and not output.finish_reason:
+                return None
         # Fallback JSON skips the reasoning parser unless output may still open
         # with reasoning (GLM prompt state, or a worker that defers the grammar).
         if self._uses_dynamo_json_tool_call_fallback and (
