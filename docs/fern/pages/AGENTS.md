@@ -23,7 +23,7 @@ directory for a new page, then add it to the tab's section in `docs/fern/index.y
 |---|---|---|
 | Home (`home`) | The landing page. Do not add pages here. | `home/` |
 | Deployment (`deployment`) | Installing Dynamo and deploying a model or feature. Two variants: **Kubernetes** and **Local**. | `kubernetes/` (Kubernetes variant), `cli/` (Local variant) |
-| Recipes (`recipes`) | Model recipes, deployment templates, feature benchmarks | `recipes/` |
+| Recipes (`recipes`) | Model recipes, topic-first examples, feature benchmarks | `recipes/` |
 | Use Cases (`use-cases`) | Workload-shaped guides (agents, multimodal, diffusion, RL) | `use-cases/` |
 | Architecture (`architecture`) | How each part of Dynamo works, how to configure, verify, troubleshoot, and extend it, and design documents | `developer-guide/` (mostly `developer-guide/knowledge-base/`) |
 | Operations (`operations`) | Running an existing deployment: observe, recover, tune, secure | `kubernetes/operations/`, `kubernetes/fault-tolerance/`, `cli/operations/`, `operations/` |
@@ -66,9 +66,10 @@ Work down this list and stop at the first match:
 1. Is it an exact contract (flag, field, endpoint, metric, CRD, version matrix)? → `reference/`
 2. Is it a dated announcement or narrative post? → `blog/`
 3. Is it about contributing to Dynamo itself? → `community/`
-4. Is it a model recipe, a deployment template, or a benchmark? → `recipes/`, and follow
-   [`recipes/_catalog/README.md`](recipes/_catalog/README.md) — those pages are a triple (page +
-   catalog entry + nav), never a lone file.
+4. Is it a model recipe, a deployment example, or a benchmark? → `recipes/`. Follow
+   [`recipes/_catalog/README.md`](recipes/_catalog/README.md) for model recipes and benchmarks, or
+   [`recipes/examples/_catalog/README.md`](recipes/examples/_catalog/README.md) for source-file examples.
+   Each is a triple (page + catalog entry + nav), never a lone file.
 5. Is it organized around a workload rather than a deployment step? → `use-cases/`
 6. Is it about one part of Dynamo (router, KV cache, NIXL, engines, planner, frontend, and so on):
    how it works, or how to configure, verify, troubleshoot, or extend it? → `developer-guide/`,
