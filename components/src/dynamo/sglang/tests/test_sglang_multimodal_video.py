@@ -851,14 +851,14 @@ async def test_nvdec_video_metadata_shim_stamps_valid_metadata():
         )
     saved = encoder_preprocessor.preprocess_video
     try:
-        _install_nvdec_video_metadata_shim()
+        _install_nvdec_video_metadata_shim(encoder_preprocessor)
         assert getattr(
             encoder_preprocessor.preprocess_video, "_dynamo_nvdec_shim", False
         )
 
         # Idempotent: a second install must not double-wrap.
         wrapped = encoder_preprocessor.preprocess_video
-        _install_nvdec_video_metadata_shim()
+        _install_nvdec_video_metadata_shim(encoder_preprocessor)
         assert encoder_preprocessor.preprocess_video is wrapped
 
         frames = np.zeros((5, 8, 8, 3), dtype=np.uint8)

@@ -11,8 +11,11 @@ against ``VideoDecoderWrapper``, then ``len()``, ``avg_fps`` and
 
 from __future__ import annotations
 
+import errno
 import os
+import runpy
 import sys
+import weakref
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -34,6 +37,22 @@ pytestmark = [
 ]
 
 _WIDTH, _HEIGHT, _TOTAL, _FPS = 8, 6, 50, 10.0
+
+
+@pytest.mark.parametrize("error", [MemoryError(), OSError(errno.EMFILE, "fd limit")])
+def test_video_wrapper_import_preserves_resource_error(monkeypatch, error):
+    class UnavailableDecoder:
+        @property
+        def VideoDecoderWrapper(self):
+            raise error
+
+    monkeypatch.setitem(
+        sys.modules, "sglang.srt.utils.video_decoder", UnavailableDecoder()
+    )
+    # Execute the import probe without replacing the live decoder class.
+    with pytest.raises(type(error)) as raised:
+        runpy.run_path(mod.__file__)
+    assert raised.value is error
 
 
 class _FakeSimpleDecoder:
@@ -116,6 +135,98 @@ def test_get_frames_as_tensor_returns_exactly_the_requested_frames(decoder) -> N
     assert decoder._decoder.requested == indices
     # Pixel value encodes the source index, proving identity rather than count.
     assert [int(out[i, 0, 0, 0]) for i in range(len(indices))] == indices
+
+
+@pytest.mark.parametrize(
+    "failure", [None, ImportError(), MemoryError(), ValueError(), "short"]
+)
+@pytest.mark.parametrize("use_errno", [False, True], ids=["MemoryError", "ENOMEM"])
+def test_frame_resource_error_retries_same_indices(
+    decoder, monkeypatch, failure, use_errno
+):
+    hardware_error = (
+        OSError(errno.ENOMEM, "stack") if use_errno else MemoryError("stack")
+    )
+    refs = []
+    live_at_retry = []
+
+    def fail_stack(frames):
+        refs.extend(weakref.ref(frame) for frame in frames)
+        raise hardware_error
+
+    def open_software(source):
+        live_at_retry.extend(ref() is not None for ref in refs)
+        return wrapper.return_value
+
+    monkeypatch.setattr(np, "stack", fail_stack)
+    monkeypatch.setattr(mod, "SGLANG_VIDEO_DECODER_AVAILABLE", True)
+    wrapper = MagicMock(side_effect=open_software)
+    monkeypatch.setattr(mod, "VideoDecoderWrapper", wrapper)
+    software = wrapper.return_value.__enter__.return_value
+    frames = torch.zeros((2, _HEIGHT, _WIDTH, 3), dtype=torch.uint8)
+    software.get_frames_as_tensor.return_value = frames
+    if failure == "short":
+        software.get_frames_as_tensor.return_value = frames[:1]
+    else:
+        software.get_frames_as_tensor.side_effect = failure
+
+    if failure is None:
+        assert decoder.get_frames_as_tensor([1, 17]) is frames
+    else:
+        expected = failure if isinstance(failure, MemoryError) else hardware_error
+        with pytest.raises(type(expected)) as raised:
+            decoder.get_frames_as_tensor([1, 17])
+        assert raised.value is expected
+    assert live_at_retry == [False, False]
+    wrapper.assert_called_once_with(b"fake-mp4-bytes")
+    software.get_frames_as_tensor.assert_called_once_with([1, 17])
+    wrapper.return_value.__exit__.assert_called_once()
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_failed_software_retry_releases_decoder(fake_nvc, monkeypatch, wrapped):
+    def fail_nvdec(self, indices):
+        raise MemoryError("NVDEC")
+
+    def fail_software(source):
+        if wrapped:
+            raise ValueError("bad input") from MemoryError("software")
+        raise ValueError("bad input")
+
+    monkeypatch.setattr(NvdecVideoDecoder, "_nvdec_frames", fail_nvdec)
+    monkeypatch.setattr(mod, "SGLANG_VIDEO_DECODER_AVAILABLE", True)
+    monkeypatch.setattr(mod, "VideoDecoderWrapper", fail_software)
+    with NvdecVideoDecoder(b"video") as decoder:
+        ref = weakref.ref(decoder)
+        with pytest.raises(MemoryError, match="software" if wrapped else "NVDEC"):
+            decoder.get_frames_as_tensor([1])
+    del decoder
+    assert ref() is None
+
+
+def test_software_retry_releases_recovered_frames(decoder, monkeypatch):
+    monkeypatch.setattr(decoder, "_nvdec_frames", MagicMock(side_effect=MemoryError))
+    monkeypatch.setattr(mod, "SGLANG_VIDEO_DECODER_AVAILABLE", True)
+    wrapper = MagicMock()
+    monkeypatch.setattr(mod, "VideoDecoderWrapper", wrapper)
+    software = wrapper.return_value.__enter__.return_value
+    software.get_frames_as_tensor.side_effect = lambda _: torch.zeros((1, 2, 2, 3))
+
+    result = decoder.get_frames_as_tensor([1])
+    frames = weakref.ref(result)
+    del result
+    assert frames() is None
+
+
+def test_frame_io_error_does_not_retry(decoder, monkeypatch):
+    error = OSError(errno.EIO, "I/O failed")
+    monkeypatch.setattr(mod, "_frame_to_rgb_hwc", MagicMock(side_effect=error))
+    wrapper = MagicMock()
+    monkeypatch.setattr(mod, "VideoDecoderWrapper", wrapper)
+    with pytest.raises(OSError) as raised:
+        decoder.get_frames_as_tensor([1])
+    assert raised.value is error
+    wrapper.assert_not_called()
 
 
 def test_get_frames_as_tensor_rejects_empty_indices(decoder) -> None:

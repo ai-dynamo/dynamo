@@ -5,9 +5,11 @@
 
 from __future__ import annotations
 
+import errno
 import logging
 import sys
 import types
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -127,6 +129,20 @@ def _force_import_failure(monkeypatch, exc):
     monkeypatch.setattr(builtins, "__import__", fake_import)
 
 
+@pytest.mark.parametrize("error", [MemoryError(), OSError(errno.EMFILE, "fd limit")])
+def test_nvdec_probe_retries_after_resource_error(monkeypatch, error):
+    monkeypatch.delenv(nd.DISABLE_ENV, raising=False)
+    with monkeypatch.context() as m:
+        _force_import_failure(m, error)
+        with pytest.raises(type(error)) as raised:
+            nd.nvdec_available()
+        assert raised.value is error
+
+    # The failed import must not have cached False for the rest of the worker.
+    monkeypatch.setitem(sys.modules, "PyNvVideoCodec", _fake_pynv())
+    assert nd.nvdec_available() is True
+
+
 def test_installed_but_unimportable_warns_about_video_capability(monkeypatch, caplog):
     """A misconfigured container must not fail silently.
 
@@ -167,6 +183,42 @@ def test_should_use_nvdec_routes_only_h264_hevc(monkeypatch):
 def test_should_use_nvdec_false_when_unavailable(monkeypatch):
     monkeypatch.setenv(nd.DISABLE_ENV, "1")
     assert nd.should_use_nvdec("h264") is False
+
+
+@pytest.fixture
+def torch_mock(monkeypatch):
+    torch = Mock()
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    return torch
+
+
+@pytest.mark.parametrize(
+    "dlpack_error, alternate_error, keep_dlpack",
+    [
+        (MemoryError(), TypeError(), True),
+        (OSError(errno.ENOMEM, "out of memory"), RuntimeError(), True),
+        (MemoryError(), OSError(errno.EMFILE, "fd limit"), False),
+        (TypeError(), ValueError(), False),
+    ],
+)
+def test_frame_conversion_error_priority(
+    torch_mock, dlpack_error, alternate_error, keep_dlpack
+):
+    torch_mock.from_dlpack.side_effect = dlpack_error
+    torch_mock.as_tensor.side_effect = alternate_error
+    expected = dlpack_error if keep_dlpack else alternate_error
+    with pytest.raises(type(expected)) as raised:
+        nd._frame_to_rgb_hwc(object())
+    assert raised.value is expected
+    if keep_dlpack:
+        assert raised.value.__cause__ is alternate_error
+
+
+def test_frame_conversion_allows_recovery_after_resource_error(torch_mock):
+    torch_mock.from_dlpack.side_effect = MemoryError()
+    pixels = np.zeros((2, 3, 3), dtype=np.uint8)
+    torch_mock.as_tensor.return_value.cpu.return_value.numpy.return_value = pixels
+    np.testing.assert_array_equal(nd._frame_to_rgb_hwc(object()), pixels)
 
 
 # These regressions exercise real Torch/DLPack; select the vLLM CPU CI lane.

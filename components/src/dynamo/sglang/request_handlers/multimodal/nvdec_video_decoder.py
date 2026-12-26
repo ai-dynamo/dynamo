@@ -51,6 +51,11 @@ from dynamo.common.multimodal.nvdec_decoder import (
     _gpu_id,
     _source_fps,
 )
+from dynamo.common.resource_errors import (
+    is_host_resource_error,
+    nvdec_error_for_retry,
+    raise_video_resource_error,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +63,9 @@ try:
     from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
     SGLANG_VIDEO_DECODER_AVAILABLE = True
-except Exception:  # noqa: BLE001 - SGLang absent (unit tests) or interface moved
+except Exception as exc:  # noqa: BLE001 - SGLang absent or interface moved
+    if is_host_resource_error(exc):
+        raise
     VideoDecoderWrapper = object  # type: ignore[assignment,misc]
     SGLANG_VIDEO_DECODER_AVAILABLE = False
 
@@ -158,10 +165,36 @@ class NvdecVideoDecoder(VideoDecoderWrapper):  # type: ignore[misc,valid-type]
         decord branch and keeps the tensor off the GPU, which also avoids the
         ``pin_memory()`` failure that a CUDA-resident tensor would raise.
         """
-        import torch
-
         if not indices:
             raise ValueError("get_frames_as_tensor requires at least one index")
+        try:
+            return self._nvdec_frames(indices)
+        except (MemoryError, OSError) as exc:
+            if not SGLANG_VIDEO_DECODER_AVAILABLE:
+                raise
+            nvdec_error = nvdec_error_for_retry(exc)
+            if nvdec_error is None:
+                raise
+
+        # NVDEC reads lazily. Retry only the frames SGLang selected for this clip.
+        try:
+            with VideoDecoderWrapper(self._source_bytes) as software:
+                frames = software.get_frames_as_tensor(indices)
+                if frames.shape[0] != len(indices):
+                    raise ValueError(
+                        "Software decoder returned an incomplete frame batch"
+                    )
+                return frames
+        except Exception as exc:
+            raise_video_resource_error(exc, nvdec_error)
+            raise
+        finally:
+            # Keep the error through __exit__, then break the traceback cycle.
+            del nvdec_error
+
+    def _nvdec_frames(self, indices: list):
+        import torch
+
         frames = [_frame_to_rgb_hwc(self._decoder[int(i)]) for i in indices]
         arr = np.ascontiguousarray(np.stack(frames)).astype(np.uint8, copy=False)
         if arr.ndim != 4 or arr.shape[-1] != 3:

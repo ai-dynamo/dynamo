@@ -7,11 +7,13 @@ None."""
 
 import asyncio
 import base64
+import errno
 import http.server
 import io
 import json
 import threading
 import time
+import weakref
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call
 
@@ -544,6 +546,108 @@ async def test_h264_video_routes_through_nvdec(monkeypatch) -> None:
     nvdec.assert_called_once()  # the NVDEC transform ran ...
     assert nvdec.call_args.args[0] == b"h264 bytes"
     load_video.assert_not_awaited()  # ... and the vendor decoder was bypassed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stage", "software_error", "expected"),
+    [
+        ("vendor", MemoryError(), "software"),
+        ("tempfile", OSError(errno.EMFILE, "fd limit"), "software"),
+        ("nvdec", ValueError("decode failed"), "hardware"),
+        ("nvdec", ImportError("cv2 is required"), "hardware"),
+        ("nvdec", OSError(errno.ENOMEM, "out of memory"), "software"),
+        ("nvdec", None, "success"),
+        ("probe", ValueError("decode failed"), "hardware"),
+        ("vendor", ValueError("invalid video"), "client"),
+    ],
+)
+async def test_video_resource_error_during_decode(
+    image_video_processor, monkeypatch, stage, software_error, expected
+) -> None:
+    processor, _ = image_video_processor(None)
+    video = object()
+    _route_video(monkeypatch, stage, video)
+    nvdec_error = OSError(errno.ENFILE, "file table full")
+    mmp._nvdec_video_data.side_effect = nvdec_error
+    if stage == "probe":
+        monkeypatch.setattr(mmp, "should_use_nvdec", MagicMock(side_effect=nvdec_error))
+    if stage == "tempfile":
+        monkeypatch.setattr(
+            mmp,
+            "tempfile",
+            SimpleNamespace(NamedTemporaryFile=MagicMock(side_effect=software_error)),
+        )
+    else:
+        mmp.async_load_video.side_effect = software_error
+
+    result = processor.process_openai_request(
+        _request(image=False), embeddings=None, ep_disaggregated_params=None
+    )
+    if expected == "success":
+        assert (await result)["multi_modal_data"]["video"] == [video]
+    elif expected == "client":
+        with pytest.raises(HttpStatusError) as raised:
+            await result
+        assert raised.value.status == 400
+    else:
+        error = nvdec_error if expected == "hardware" else software_error
+        with pytest.raises(type(error)) as raised:
+            await result
+        assert raised.value is error
+        if isinstance(software_error, ValueError):
+            assert raised.value.__cause__ is software_error
+
+    if stage == "nvdec":
+        mmp._nvdec_video_data.assert_called_once()
+    assert mmp.async_load_video.await_count == (0 if stage == "tempfile" else 1)
+
+
+@pytest.mark.asyncio
+async def test_software_retry_releases_recovered_frames(
+    image_video_processor, monkeypatch
+):
+    processor, _ = image_video_processor(None)
+    _route_video(monkeypatch, "nvdec", None)
+    mmp._nvdec_video_data.side_effect = MemoryError
+    mmp.async_load_video.side_effect = lambda *_: _pt_video(_decoded_frames())
+
+    result = await processor.process_openai_request(
+        _request(image=False), embeddings=None, ep_disaggregated_params=None
+    )
+    frame = weakref.ref(result["multi_modal_data"]["video"][0].frames[0])
+    del result
+    assert frame() is None
+    mmp._nvdec_video_data.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_nvdec_frames_released_before_software_retry(
+    image_video_processor, monkeypatch
+):
+    processor, _ = image_video_processor(None)
+    _route_video(monkeypatch, "nvdec", None)
+    error = MemoryError("stack")
+    refs = []
+    live_at_retry = []
+
+    def decode(content, num_frames):
+        frames = _decoded_frames()
+        refs.append(weakref.ref(frames))
+        raise error
+
+    def retry(path, num_frames):
+        live_at_retry.extend(ref() is not None for ref in refs)
+        raise ValueError("software failed")
+
+    mmp._nvdec_video_data.side_effect = decode
+    mmp.async_load_video.side_effect = retry
+    with pytest.raises(MemoryError) as raised:
+        await processor.process_openai_request(
+            _request(image=False), embeddings=None, ep_disaggregated_params=None
+        )
+    assert live_at_retry == [False]
+    assert raised.value is error
 
 
 def _decoded_frames(n: int = 2, h: int = 4, w: int = 5) -> np.ndarray:
