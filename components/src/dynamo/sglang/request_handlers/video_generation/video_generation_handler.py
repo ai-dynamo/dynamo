@@ -10,8 +10,6 @@ import time
 from contextlib import AsyncExitStack
 from typing import Any, AsyncGenerator, Optional
 
-import torch
-
 from dynamo._core import Context
 from dynamo.common.http.media_reference import local_media_reference
 from dynamo.common.http.url_validator import UrlValidationPolicy
@@ -21,6 +19,7 @@ from dynamo.common.storage import upload_to_fs
 from dynamo.sglang.args import Config
 from dynamo.sglang.media_protocol import SGLangCreateVideoRequest
 from dynamo.sglang.publisher import DynamoSglangPublisher
+from dynamo.sglang.request_handlers.diffusion_memory import release_diffusion_cache
 from dynamo.sglang.request_handlers.handler_base import BaseGenerativeHandler
 
 logger = logging.getLogger(__name__)
@@ -65,8 +64,8 @@ class VideoGenerationWorkerHandler(BaseGenerativeHandler):
     def cleanup(self) -> None:
         """Cleanup generator resources"""
         if self.generator is not None:
-            del self.generator
-        torch.cuda.empty_cache()
+            self.generator = None
+            release_diffusion_cache()
         logger.info("Video generation generator cleanup complete")
         # Call parent cleanup for any base class cleanup
         super().cleanup()

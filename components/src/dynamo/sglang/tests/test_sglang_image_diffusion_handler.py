@@ -104,14 +104,17 @@ class TestImageDiffusionWorkerHandler:
         assert handler.base_url == "http://localhost:8008/images"
         assert handler.fs_url == "s3://my-bucket/images"
 
-    @patch("torch.cuda.empty_cache")
-    def test_cleanup(self, mock_empty_cache, handler):
-        """Test cleanup method."""
-        _original_generator = handler.generator
-        handler.cleanup()
-        # Generator should be set to None after cleanup
-        # Note: We can't assert it's None because the attribute gets deleted
-        mock_empty_cache.assert_called_once()
+    def test_cleanup(self, handler):
+        with (
+            patch("torch.npu", create=True) as npu,
+            patch("torch.cuda.empty_cache") as cuda,
+        ):
+            npu.is_initialized.return_value = False
+            handler.cleanup()
+            assert handler.generator is None
+            handler.cleanup()
+            cuda.assert_called_once()
+            npu.empty_cache.assert_not_called()
 
     def test_parse_size(self, handler):
         """Test _parse_size method."""
