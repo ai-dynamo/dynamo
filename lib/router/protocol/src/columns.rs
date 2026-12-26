@@ -12,7 +12,7 @@ use crate::worker::{WorkerCapacity, WorkerWithDpRank};
 /// Optional worker-signal groups a stage component declares: a classifier, filter, scorer,
 /// or picker asks for the columns it reads, and the kernel builds rows with exactly those.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct WorkerInputs(u8);
+pub struct WorkerInputs(u16);
 
 impl WorkerInputs {
     /// Request no optional worker inputs.
@@ -45,6 +45,7 @@ impl WorkerInputs {
     /// | --- | --- | --- | --- | --- |
     /// | `CACHE`, `LOAD`, `PREFERRED_TAINT` | Yes | Yes | Yes | Rejected |
     /// | `ACTIVE_REQUESTS` | No | No | Yes | Rejected |
+    /// | `WORKER_METRICS` | Yes | Yes | Yes | Rejected |
     /// | `KV_COPY` | No | Yes | No | The booked worker's copy source |
     ///
     /// A scorer that reads it commits the selected worker to its offer: the copy becomes the
@@ -55,6 +56,12 @@ impl WorkerInputs {
     /// the KV path rejects any policy that declares it.
     #[doc(hidden)]
     pub const DEVICE: Self = Self(1 << 7);
+    /// Request each worker's custom metric samples, read from the pool snapshot the host lends
+    /// to a selection. Experimental: plugins read them through the worker-selection stage's
+    /// `experimental::pool_state` module. Rows carry custom metrics only: sampled loads and
+    /// engine-reported used KV blocks are not row inputs, and a policy reads those from the
+    /// pool-state handle its factory takes.
+    pub const WORKER_METRICS: Self = Self(1 << 8);
 
     #[inline]
     pub const fn contains(self, other: Self) -> bool {

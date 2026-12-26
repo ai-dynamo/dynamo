@@ -212,10 +212,25 @@ fn input_names(inputs: WorkerInputs) -> String {
         (WorkerInputs::PREFERRED_TAINT, "PREFERRED_TAINT"),
         (WorkerInputs::ACTIVE_REQUESTS, "ACTIVE_REQUESTS"),
         (WorkerInputs::DEVICE, "DEVICE"),
+        (WorkerInputs::WORKER_METRICS, "WORKER_METRICS"),
     ]
     .into_iter()
     .filter(|(input, _)| inputs.contains(*input))
     .map(|(_, name)| format!("WorkerInputs::{name}"))
     .collect::<Vec<_>>()
     .join(" | ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The error for a hint policy that declares an input it can't read names that input.
+    #[test]
+    fn input_names_lists_worker_metrics() {
+        assert_eq!(
+            input_names(WorkerInputs::LOAD | WorkerInputs::WORKER_METRICS),
+            "WorkerInputs::LOAD | WorkerInputs::WORKER_METRICS"
+        );
+    }
 }

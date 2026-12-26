@@ -56,6 +56,38 @@ token budget then bounds the observed requests. Apply a freshness limit and
 account for the unknown requests in your policy. See the [API guide](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/developer-guide/knowledge-base/modular-components/router/custom-routing-api-reference.md#experimental-decode-progress)
 for field semantics.
 
+
+### Read Experimental Worker Metrics
+
+A filter, scorer, or picker declaring `WORKER_METRICS` can read a custom metric that
+workers report, such as an estimated wait. Resolve the metric name once, in the factory:
+
+```rust
+use dynamo_kv_router::plugins::experimental::pool_state::{
+    MetricId, PoolStateContext, WORKER_METRICS, WorkerMetrics,
+};
+use dynamo_kv_router::plugins::worker_selection::WorkerCandidate;
+
+// In the factory: `None` when the host lends no pool state or the registry is full.
+let wait_ms: Option<MetricId> = context
+    .worker_metric_id("est_wait_ms")
+    .and_then(Result::ok);
+
+// In a scorer whose `required_worker_inputs()` returns `WORKER_METRICS`.
+fn wait_cost(candidate: WorkerCandidate<'_>, wait_ms: Option<MetricId>) -> f64 {
+    wait_ms
+        .and_then(|id| candidate.worker_metric(id))
+        .map_or(0.0, |sample| sample.value())
+}
+```
+
+`None` requires a fallback: no host in this repository feeds worker metrics yet, a worker
+may not have reported the metric, and a sample has no expiry, so check
+`sample.is_fresh(now_ms, max_age_ms)` where age matters. `context.pool_state()` returns a
+handle that streams whole-pool snapshots to a background task; taking it makes the router
+sample worker loads, so a policy that only reads rows leaves it. See the [API guide](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/developer-guide/knowledge-base/modular-components/router/custom-routing-api-reference.md#experimental-pool-state-and-worker-metrics)
+for the snapshot's values and the cases that return `None`.
+
 ## Pick a Starting Point
 
 | Crate | Use it for |

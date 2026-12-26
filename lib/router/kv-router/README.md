@@ -71,6 +71,10 @@ without any transport crate. Each adapter is a feature:
   state (`services::common::replica_sync`)
 - `peer-recovery`: the HTTP client that replays a peer indexer's state on startup
   (`services::indexer::recovery`)
+- `worker-metrics-grpc`: the DataLayer's gRPC worker-metrics ingest
+  (`dynamo_router_data_layer::grpc_ingest`). No router code uses it yet; it builds the live
+  demo `examples/qwenjamin_data_layer_poc.rs`, which needs workers that serve
+  `dynamo.metrics.v1.WorkerMetrics`
 
 A service is a combination: the standalone indexer is `http` + `ingest-zmq` + `peer-recovery`;
 the slot tracker is `http` + `replica-sync-zmq`. The selection service (`services::selection`)

@@ -3144,6 +3144,7 @@ dependencies = [
  "dynamo-kv-hashing",
  "dynamo-kv-hints",
  "dynamo-kv-indexer",
+ "dynamo-router-data-layer",
  "dynamo-router-protocol",
  "dynamo-scheduler",
  "dynamo-session-affinity",
@@ -3897,6 +3898,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynamo-router-data-layer"
+version = "1.9.0"
+dependencies = [
+ "arc-swap",
+ "async-trait",
+ "dynamo-router-data-layer",
+ "dynamo-router-protocol",
+ "dynamo-state-sync-core",
+ "http 1.4.1",
+ "parking_lot",
+ "prost 0.13.5",
+ "rustc-hash 2.1.2",
+ "serde",
+ "tokio",
+ "tokio-util",
+ "tonic 0.13.1",
+ "tracing",
+]
+
+[[package]]
 name = "dynamo-router-host"
 version = "1.9.0"
 dependencies = [
@@ -4084,6 +4105,7 @@ dependencies = [
  "dynamo-kv-hashing",
  "dynamo-kv-hints",
  "dynamo-kv-indexer",
+ "dynamo-router-data-layer",
  "dynamo-router-protocol",
  "dynamo-session-affinity",
  "dynamo-slot-tracker",
@@ -4715,6 +4737,7 @@ version = "1.9.0"
 dependencies = [
  "async-trait",
  "crossbeam-queue",
+ "dynamo-router-data-layer",
  "dynamo-router-protocol",
  "dynamo-session-affinity",
  "dynamo-slot-tracker",
