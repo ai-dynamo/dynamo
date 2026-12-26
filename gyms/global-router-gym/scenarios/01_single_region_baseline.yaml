@@ -1,0 +1,64 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+schema_version: "0.1"
+name: single-region-baseline
+description: Two homogeneous pools in one region serving single-tenant coding sessions.
+duration_ms: 120000
+
+topology:
+  regions: [us-east-2]
+  network:
+    defaults:
+      same_zone: { rtt_ms: 0.5, bandwidth_gbps: 100.0 }
+      client_to_ingress: { rtt_ms: 10.0, per_conn_mbps: 100.0 }
+
+fleet:
+  pools:
+    - id: us-east-2/dynamo/pool-a
+      region: us-east-2
+      model: Qwen/Qwen3-0.6B
+      frontends: 2
+      engine: { mode: aggregated, hardware: h100_sxm, backend: vllm, replicas: 2 }
+      local_router: { mode: kv_router }
+      relay: { report_window_ms: 1000, fresh_windows: 3 }
+    - id: us-east-2/dynamo/pool-b
+      region: us-east-2
+      model: Qwen/Qwen3-0.6B
+      frontends: 2
+      engine: { mode: aggregated, hardware: h100_sxm, backend: vllm, replicas: 2 }
+      local_router: { mode: kv_router }
+      relay: { report_window_ms: 1000, fresh_windows: 3 }
+
+global_router:
+  policy:
+    type: affinity
+    headroom_factor: 2.0
+    session_idle_secs: 1800
+    affinity_store: { type: dynamodb, scope: baseline-v1, read_latency_ms: 3.0, write_latency_ms: 6.0, cache_ttl_ms: 1000 }
+  ingresses:
+    - { id: gr-east, region: us-east-2, replicas: 2, replica_lb: round_robin }
+  endpoints:
+    main: { routing: { fixed: gr-east } }
+
+tenants:
+  - { id: coding-default, tier: enterprise, credential_id: tok_coding_default }
+
+traffic:
+  streams:
+    - id: coding-sessions
+      tenant: coding-default
+      endpoint: main
+      client_regions: { us-east-2: 1.0 }
+      model: { fixed: Qwen/Qwen3-0.6B }
+      session_header: x-dynamo-session-id
+      source: { kind: aiperf_synthetic, generator: agentic_code, num_sessions: 80, turns_per_session: 6 }
+      execution:
+        mode: closed_loop_sessions
+        session_arrival: { type: poisson, rate_per_sec: 4.0, seed: 1 }
+
+objectives:
+  global:
+    ttft_p95_ms: 500
+    error_rate_max: 0.005
+    session_stickiness_min: 0.90

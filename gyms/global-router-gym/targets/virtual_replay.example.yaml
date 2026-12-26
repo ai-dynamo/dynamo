@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+schema_version: "0.1"
+mode: virtual_replay
+unsupported_events: fail
+
+virtual_replay:
+  determinism: canonical_v1
+  seed: 42
+  max_sim_time_ms: 300000
+  capture_per_request: true
+  telemetry_interval_ms: 1000

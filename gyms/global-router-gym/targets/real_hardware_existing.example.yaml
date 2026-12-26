@@ -1,0 +1,20 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+schema_version: "0.1"
+mode: real_hardware
+unsupported_events: fail
+
+live:
+  infrastructure:
+    provider: existing
+    endpoints:
+      main: http://localhost:8000
+      global: http://localhost:8000
+    regional_endpoints:
+      us-east-2: http://east-router.internal:8000
+      us-west-2: http://west-router.internal:8000
+  aiperf:
+    coordinator: local
+    start_barrier_sec: 5.0
+    timeout_sec: 60.0
