@@ -30,6 +30,8 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features/compatibility"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/provideroverride"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/events"
@@ -49,6 +51,7 @@ type groveWorkloadsReconciler struct {
 	syncer          dgdResourceSyncer
 	rollout         *dgdWorkerRolloutReconciler
 	reader          client.Reader
+	apiReader       client.Reader
 	renderer        *groveWorkloadRenderer
 	scaler          *groveScaler
 	stableResources *groveStableResourcesReconciler
@@ -107,9 +110,16 @@ func (r *groveWorkloadsReconciler) Reconcile(
 		checkpointInfos,
 		workerHashTransition.hashChanged,
 	)
+	if err == nil {
+		err = r.prepareRuntimeUpdate(ctx, req.DGD, renderedPodCliqueSet)
+	}
 	if err != nil {
 		logger.Error(err, "failed to generate the Grove GangSet")
-		return groveWorkloadResult{}, fmt.Errorf("failed to generate the Grove GangSet: %w", err)
+		// A rejected revision must not leave an earlier drain authorization active.
+		return groveWorkloadResult{}, errors.Join(
+			fmt.Errorf("failed to generate the Grove GangSet: %w", err),
+			r.revokeSidecarAuthorization(ctx, req),
+		)
 	}
 
 	// Converge the ordinary PCS before rollout or readiness observation.
@@ -170,6 +180,27 @@ func (r *groveWorkloadsReconciler) Reconcile(
 	return groveWorkloadResult{ReconcileResult: result, ScalingDeferred: scalingDeferred}, scaleErr
 }
 
+func (r *groveWorkloadsReconciler) prepareRuntimeUpdate(ctx context.Context, dgd *nvidiacomv1beta1.DynamoGraphDeployment, rendered *grovePodCliqueSetRender) error {
+	// Resolve the revision against the template after replica preservation.
+	update, err := dynamo.ResolveGroveRuntimeUpdate(dgd, rendered.desired, rendered.existing)
+	if err != nil || update == nil {
+		return err
+	}
+	liveWorker, err := observeGroveRuntimeWorker(ctx, r.reader, rendered.existing, update.WorkerName)
+	if err != nil {
+		return err
+	}
+
+	// Run normal workload reconciliation while the revision waits for capacity.
+	hasCapacity := update.HasSpareCapacity(rendered.existing, liveWorker)
+	update.Stage(rendered.existing, hasCapacity)
+	rendered.runtimeStatuses = dynamo.ResolveGroveComponentRuntimeStatuses(dgd, rendered.desired)
+	if hasCapacity && rendered.existing != nil {
+		rendered.sidecarAuthorization = update.Authorization()
+	}
+	return nil
+}
+
 // reconcilePodCliqueSet returns the current PCS and whether it was created or updated.
 // The rendered desired PCS must be non-nil.
 func (r *groveWorkloadsReconciler) reconcilePodCliqueSet(
@@ -180,18 +211,39 @@ func (r *groveWorkloadsReconciler) reconcilePodCliqueSet(
 	// Compose opaque provider fields only at the serialization boundary.
 	desiredProviderObject, err := provideroverride.ComposeGroveOverrides(dgd, rendered.desired)
 	if err != nil {
-		return nil, false, fmt.Errorf("compose Grove provider overrides: %w", err)
+		_, revokeErr := r.revokeObservedSidecarAuthorization(ctx, dgd, rendered.existing)
+		return nil, false, errors.Join(fmt.Errorf("compose Grove provider overrides: %w", err), revokeErr)
 	}
 
 	// Serialize the exact typed observation selected during rendering.
+	observed := rendered.existing
+	want := rendered.sidecarAuthorization
+	options := []commoncontroller.SyncOption{
+		commoncontroller.WithPreservedListOrder(compatibility.OrderedEnvironmentVariables.Enabled(dgd.Annotations)),
+	}
 	var observedProviderObject *unstructured.Unstructured
-	if rendered.existing != nil {
-		object, conversionErr := runtime.DefaultUnstructuredConverter.ToUnstructured(rendered.existing)
+	var revoked bool
+	if observed != nil {
+		object, conversionErr := runtime.DefaultUnstructuredConverter.ToUnstructured(observed)
 		if conversionErr != nil {
 			return nil, false, fmt.Errorf("convert observed Grove PodCliqueSet to unstructured: %w", conversionErr)
 		}
 		observedProviderObject = &unstructured.Unstructured{Object: object}
 		observedProviderObject.SetGroupVersionKind(desiredProviderObject.GroupVersionKind())
+
+		// A structural write must not carry old drain permission, even for the same UID.
+		if current := observed.Annotations[dynamo.GroveSidecarRequestAnnotation]; current != "" {
+			change, changeErr := commoncontroller.GetSpecChangeResult(observedProviderObject, desiredProviderObject, options...)
+			if changeErr != nil || current != want || change.SpecNeedsUpdate {
+				observed = observed.DeepCopy()
+				revoked, err = r.revokeObservedSidecarAuthorization(ctx, dgd, observed)
+				if err != nil || changeErr != nil {
+					return nil, revoked, errors.Join(changeErr, err)
+				}
+				observedProviderObject.SetAnnotations(observed.GetAnnotations())
+				observedProviderObject.SetResourceVersion(observed.ResourceVersion)
+			}
+		}
 	}
 
 	// Synchronize without rereading or mutating the render observation.
@@ -201,7 +253,7 @@ func (r *groveWorkloadsReconciler) reconcilePodCliqueSet(
 		dgd,
 		observedProviderObject,
 		desiredProviderObject,
-		commoncontroller.WithPreservedListOrder(compatibility.OrderedEnvironmentVariables.Enabled(dgd.Annotations)),
+		options...,
 	)
 	if err != nil {
 		return nil, false, fmt.Errorf("sync Grove PodCliqueSet: %w", err)
@@ -212,7 +264,24 @@ func (r *groveWorkloadsReconciler) reconcilePodCliqueSet(
 	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(synced.Object, podCliqueSet); err != nil {
 		return nil, false, fmt.Errorf("convert synchronized Grove PodCliqueSet: %w", err)
 	}
-	return podCliqueSet, wasWritten, nil
+
+	// Only publish a request for an eligible worker in the synchronized PCS.
+	if want != "" && podCliqueSet.Annotations[dynamo.GroveSidecarRequestAnnotation] != want {
+		var eligible string
+		eligible, err = r.currentRuntimeAuthorization(ctx, dgd, podCliqueSet)
+		if err != nil {
+			return nil, false, err
+		}
+		if eligible != want {
+			want = ""
+		}
+	}
+	authWritten, err := r.syncSidecarAuthorization(ctx, podCliqueSet, want)
+	if err != nil {
+		return nil, false, err
+	}
+
+	return podCliqueSet, wasWritten || revoked || authWritten, nil
 }
 
 // observePodCliqueSetReadiness takes the authoritative Grove snapshot after
@@ -251,4 +320,105 @@ func checkGroveResourcesReadiness(
 		result.Reason = Reason(classification)
 	}
 	return result
+}
+
+// revokeSidecarAuthorization clears the previous request when there is no valid render.
+func (r *groveWorkloadsReconciler) revokeSidecarAuthorization(ctx context.Context, req groveReconcileRequest) error {
+	pcs, err := observeGrovePodCliqueSet(ctx, r.reader, req)
+	if err != nil {
+		return err
+	}
+	_, err = r.revokeObservedSidecarAuthorization(ctx, req.DGD, pcs)
+	return err
+}
+
+func (r *groveWorkloadsReconciler) revokeStaleSidecarAuthorization(ctx context.Context, req groveReconcileRequest) (bool, error) {
+	// Only DGDs with an active grant need revision or capacity checks before rendering.
+	pcs, err := observeGrovePodCliqueSet(ctx, r.reader, req)
+	if err != nil || pcs == nil || pcs.Annotations[dynamo.GroveSidecarRequestAnnotation] == "" {
+		return false, err
+	}
+	want, checkErr := groveRuntimeAuthorization(ctx, r.reader, req.DGD, pcs)
+	if checkErr == nil && pcs.Annotations[dynamo.GroveSidecarRequestAnnotation] == want {
+		return false, nil
+	}
+	revoked, revokeErr := r.revokeObservedSidecarAuthorization(ctx, req.DGD, pcs)
+	return revoked, errors.Join(checkErr, revokeErr)
+}
+
+func (r *groveWorkloadsReconciler) currentRuntimeAuthorization(ctx context.Context, dgd *nvidiacomv1beta1.DynamoGraphDeployment, pcs *grovev1alpha1.PodCliqueSet) (string, error) {
+	// Before publishing new permission, bypass the cache for its independent DGD
+	// and PodClique inputs. The PCS resource version guards its own write only.
+	reader := r.apiReader
+	if reader == nil {
+		reader = r.reader
+	}
+	current := &nvidiacomv1beta1.DynamoGraphDeployment{}
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(dgd), current); err != nil {
+		return "", client.IgnoreNotFound(err)
+	}
+	if current.UID != dgd.UID || current.Generation != dgd.Generation || !current.DeletionTimestamp.IsZero() {
+		return "", nil
+	}
+	return groveRuntimeAuthorization(ctx, reader, current, pcs)
+}
+
+func groveRuntimeAuthorization(ctx context.Context, reader client.Reader, dgd *nvidiacomv1beta1.DynamoGraphDeployment, pcs *grovev1alpha1.PodCliqueSet) (string, error) {
+	// Compare the DGD request with the effective PCS before accepting any authorization.
+	update, err := dynamo.ResolveGroveRuntimeUpdate(dgd, pcs, pcs)
+	if err != nil || update == nil {
+		return "", nil
+	}
+	authorization := update.Authorization()
+	if authorization == "" {
+		return "", nil
+	}
+	hash, err := dynamo.ComputeDGDWorkersSpecHash(dgd)
+	if err != nil || hash != update.WorkerHash {
+		return "", err
+	}
+
+	// Recheck the owned child's capacity instead of relying on the rendered replica count.
+	liveWorker, err := observeGroveRuntimeWorker(ctx, reader, pcs, update.WorkerName)
+	if err != nil || !update.HasSpareCapacity(pcs, liveWorker) {
+		return "", err
+	}
+	return authorization, nil
+}
+
+func (r *groveWorkloadsReconciler) revokeObservedSidecarAuthorization(ctx context.Context, dgd *nvidiacomv1beta1.DynamoGraphDeployment, pcs *grovev1alpha1.PodCliqueSet) (bool, error) {
+	if pcs == nil || pcs.Annotations[dynamo.GroveSidecarRequestAnnotation] == "" {
+		return false, nil
+	}
+
+	// Require exact controller ownership before writing parent-owned permission.
+	if !metav1.IsControlledBy(pcs, dgd) {
+		return false, fmt.Errorf("cannot revoke sidecar authorization on PodCliqueSet %s without its DGD owner", client.ObjectKeyFromObject(pcs))
+	}
+	return r.syncSidecarAuthorization(ctx, pcs, "")
+}
+
+func (r *groveWorkloadsReconciler) syncSidecarAuthorization(ctx context.Context, pcs *grovev1alpha1.PodCliqueSet, want string) (bool, error) {
+	// Only the request key belongs to this controller.
+	const key = dynamo.GroveSidecarRequestAnnotation
+	if pcs.Annotations[key] == want {
+		return false, nil
+	}
+
+	// Reject a stale write if the template or authorization changed concurrently.
+	before := pcs.DeepCopy()
+	if want == "" {
+		delete(pcs.Annotations, key)
+	} else {
+		metav1.SetMetaDataAnnotation(&pcs.ObjectMeta, key, want)
+	}
+	if err := r.syncer.Patch(ctx, pcs, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+		return false, fmt.Errorf("sync Grove sidecar authorization: %w", err)
+	}
+
+	// Record the metadata update only after the authorization write succeeds.
+	if recorder := r.syncer.GetRecorder(); recorder != nil {
+		recorder.Eventf(pcs, nil, corev1.EventTypeNormal, "UpdatePodCliqueSet", "Update", "Updated runtime sidecar authorization")
+	}
+	return true, nil
 }

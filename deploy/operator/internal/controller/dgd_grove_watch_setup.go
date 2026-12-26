@@ -24,12 +24,14 @@ import (
 
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	commoncontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
+	groveconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	grovev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -82,8 +84,8 @@ func (s *groveWatchSetup) addTo(ctrlBuilder *builder.Builder) *builder.Builder {
 
 func podCliqueEventPredicates() predicate.Funcs {
 	return predicate.Funcs{
-		CreateFunc: func(event.CreateEvent) bool { return false },
-		DeleteFunc: func(event.DeleteEvent) bool { return false },
+		CreateFunc: func(event.CreateEvent) bool { return true },
+		DeleteFunc: func(event.DeleteEvent) bool { return true },
 		UpdateFunc: func(updateEvent event.UpdateEvent) bool {
 			oldPodClique, oldOK := updateEvent.ObjectOld.(*grovev1alpha1.PodClique)
 			newPodClique, newOK := updateEvent.ObjectNew.(*grovev1alpha1.PodClique)
@@ -91,6 +93,7 @@ func podCliqueEventPredicates() predicate.Funcs {
 			return oldOK &&
 				newOK &&
 				(commoncontroller.PodCliqueStatusChangeIsSignificant(oldPodClique, newPodClique) ||
+					!ptr.Equal(oldPodClique.Spec.MinAvailable, newPodClique.Spec.MinAvailable) ||
 					(oldPodClique.Status.UpdateProgress != nil && oldPodClique.Status.UpdateProgress.UpdateEndedAt != nil) !=
 						(newPodClique.Status.UpdateProgress != nil && newPodClique.Status.UpdateProgress.UpdateEndedAt != nil))
 		},
@@ -164,7 +167,7 @@ func (s *groveWatchSetup) resolveOwningPodCliqueSet(
 	}
 
 	switch controllerRef.Kind {
-	case "PodCliqueSet":
+	case groveconstants.KindPodCliqueSet:
 		return s.getPodCliqueSet(ctx, podClique.Namespace, controllerRef)
 	case "PodCliqueScalingGroup":
 		pcsg := &grovev1alpha1.PodCliqueScalingGroup{}
@@ -189,7 +192,7 @@ func (s *groveWatchSetup) resolvePodCliqueSetOwner(
 	if controllerRef == nil ||
 		(controllerRef.APIVersion != grovev1alpha1.SchemeGroupVersion.String() &&
 			controllerRef.APIVersion != grovev1beta1.SchemeGroupVersion.String()) ||
-		controllerRef.Kind != "PodCliqueSet" {
+		controllerRef.Kind != groveconstants.KindPodCliqueSet {
 		return nil, false
 	}
 	return s.getPodCliqueSet(ctx, pcsg.Namespace, controllerRef)

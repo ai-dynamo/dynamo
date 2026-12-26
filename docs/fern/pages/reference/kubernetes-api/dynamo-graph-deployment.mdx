@@ -146,6 +146,58 @@ Set `maxUnavailable` through a component-level provider override; see [Grove rol
   Adding, removing, or migrating a minimum availability field does not select Coherent. Removing the Coherent annotation returns to RollingRecreate after any active Grove update finishes.
 </Note>
 
+### In-place runtime digest updates (experimental)
+
+This prototype requires a Grove controller that implements `grove.io/in-place-sidecar-update`.
+An unmodified Grove controller can apply the target template to new Pods while leaving existing
+Pods on the old image. Verify provider support before draining a worker.
+
+Use a Grove DGD already configured for `OnDelete`, with one standalone aggregated worker pool,
+at least two replicas, and a minimum availability below its replica count. Each Pod must have
+one `main` container and a native `runtime` sidecar with `restartPolicy: Always` and no restart
+rules. Other components, such as the frontend, can belong to Grove scaling groups. Pin the
+runtime image by version tag and digest. Only the digest can change.
+
+For an existing pool, Dynamo uses the standalone PodClique's replica count and availability
+minimum, including autoscaler changes. If the pool lacks a spare replica, ordinary scaling
+continues while Dynamo waits to stage the requested digest. A previously staged digest stays
+in the template while waiting if it still belongs to the same worker generation and runtime
+version.
+
+The following DGD metadata stages a compatible digest for new Pods. Replace the example hash
+with the worker's current `nvidia.com/dynamo-worker-hash` label and use a verified digest.
+Only Grove DGDs accept `nvidia.com/grove-runtime-update`.
+
+```yaml
+metadata:
+  annotations:
+    nvidia.com/grove-update-strategy: OnDelete
+    nvidia.com/grove-runtime-update: >-
+      {"workerHash":"12345678","digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+```
+
+After draining one worker, set `drainedPodUID` to its Pod UID in the `nvidia.com/grove-runtime-update`
+annotation. Replace the example hash, digest, and Pod UID with your worker's values.
+
+```json
+{
+  "workerHash": "12345678",
+  "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "drainedPodUID": "4d898070-30c4-45ea-9eac-44b7f4e76b88"
+}
+```
+
+After staging the digest and rechecking the effective replica budget, Dynamo writes the
+`grove.io/in-place-sidecar-update` annotation on the PodCliqueSet. This authorizes Grove to
+update the specified Pod's `runtime` sidecar.
+
+Grove checks container status and the engine container ID. Verify runtime registration,
+routing state, and inference manually before restoring traffic or authorizing another UID.
+Remove only `drainedPodUID` to revoke further writes and retain the staged digest for new Pods.
+Dynamo withdraws old permission before reconciling PVCs or a changed PodCliqueSet spec.
+To roll back, set the previous digest and authorize each affected UID individually.
+Removing the entire annotation restores the base template without updating running Pods.
+
 ### GPU capacity during worker replacement
 
 With Grove and KAI, a worker pod can remain running during graceful termination while Grove

@@ -289,6 +289,12 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeployment(
 	}
 	allErrs = append(allErrs, validateGroveMultinodeRestartAnnotation(dgd, grovePathway, grovePathwayRequirement)...)
 
+	// Only the Grove workload program can apply a runtime digest update.
+	if _, exists := dgd.Annotations[consts.KubeAnnotationGroveRuntimeUpdate]; exists && !grovePathway {
+		annotationPath := field.NewPath("metadata", "annotations").Key(consts.KubeAnnotationGroveRuntimeUpdate)
+		allErrs = append(allErrs, field.Forbidden(annotationPath, grovePathwayRequirement))
+	}
+
 	return allErrs
 }
 
