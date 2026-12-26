@@ -78,6 +78,11 @@ _STARTUP_OVERLAP_ACCOUNTING = (
     "accounting (effective cached tokens), which a runtime update does not "
     "change, so a candidate replay would score a router no update can produce"
 )
+_ENGINE_SPF_ADMISSION = (
+    "it prices the engine's shortest-prefill-first admission, which a "
+    "candidate replay's engine does not model (its SGLang schedule policies "
+    "are fifo and lpm), so retune keeps it at its startup value"
+)
 # ``PolicyParameters`` retune rejects, mapped to the reason its error gives.
 ROUTER_NOT_RETUNABLE: dict[str, str] = {
     "host_cache_hit_weight": _STARTUP_OVERLAP_ACCOUNTING,
@@ -86,6 +91,8 @@ ROUTER_NOT_RETUNABLE: dict[str, str] = {
         "a router started with it at 0 builds no KV fetch inputs and a runtime "
         "update cannot add them, so retune keeps it at its startup value"
     ),
+    "prefill_small_request_tokens": _ENGINE_SPF_ADMISSION,
+    "prefill_demotion_blocks": _ENGINE_SPF_ADMISSION,
 }
 
 

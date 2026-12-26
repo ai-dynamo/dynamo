@@ -681,11 +681,31 @@ When a new block would exceed the limit, Duru keeps only the longest prefix of t
 | `router_temperature` | `0.0` | `--router-temperature` |
 | `host_cache_hit_weight` | `0.75` | Changes only this policy's scoring |
 | `disk_cache_hit_weight` | `0.25` | Changes only this policy's scoring |
+| `prefill_small_request_tokens` | `0` | Policy parameter only. See [Shortest-prefill-first admission](#shortest-prefill-first-admission). |
+| `prefill_demotion_blocks` | `1024` | Policy parameter only. See [Shortest-prefill-first admission](#shortest-prefill-first-admission). |
 
 - An omitted parameter inherits the router configuration. When the resolved `overlap_score_credit` is zero, omitted host, disk and shared-cache weights resolve to zero.
 - Any nonzero cache-scoring weight needs cache inputs. An explicit nonzero host, disk or shared-cache weight therefore turns cache inputs on even with `overlap_score_credit: 0`, which changed startup for older YAML that used zero device credit to suppress them. Set all four weights to zero to keep a policy load-only.
 - Plain disaggregated decode resolves all four cache weights to zero and skips cache inputs.
 - Per-request score and temperature overrides do not apply to this policy.
+
+<a id="shortest-prefill-first-admission"></a>
+
+#### Shortest-prefill-first admission
+
+The default prefill cost assumes each worker admits prefills in arrival order, so a request waits for all the prefill work already booked there. An engine that admits short prefills first does not work that way. SGLang's `--schedule-policy shortest-prefill-first` with `--shortest-prefill-small-bypass-tokens S` admits a request with at most `S` uncached tokens ahead of longer ones, and a longer request waits behind the short ones that keep arriving. Under arrival-order pricing, a mostly cached request leaves the worker that holds its prefix whenever a long prefill is booked there, even though that worker would admit it at once. On the new worker it recomputes the prefix and waits as a long request.
+
+Set `prefill_small_request_tokens` to the engine's `S` to price prefills the way the engine admits them. The cost keeps its form, prefill blocks ahead of the request plus its prompt minus its cache credit, with the blocks ahead taken from the request's uncached size on each worker. Device, host and disk hits all count as cached, as in SGLang:
+
+| Request's uncached size | Blocks ahead of it |
+|---|---|
+| At most `S` tokens on this worker | The booked blocks, capped at active requests × its own uncached blocks |
+| Over `S` on this worker, at most `S` on another candidate | The booked blocks plus `prefill_demotion_blocks` |
+| Over `S` on every candidate | The booked blocks, as in the default cost |
+
+With a cache credit above one per cached block, every worker that holds enough of the prompt clamps at a cost of zero. Under this pricing those ties go to the worker that holds more of the prompt over every tier, not to a random pick. Because the engine treats host and disk hits as cached, raise `host_cache_hit_weight` and `disk_cache_hit_weight` with `overlap_score_credit`; otherwise a prefix offloaded to host memory earns less credit than a shorter device-resident prefix on another worker.
+
+`0` keeps arrival-order pricing. Plain disaggregated decode resolves `prefill_small_request_tokens` to `0`. Both values must be finite and non-negative, and both can be changed at runtime.
 
 #### Two-tier and sticky parameters
 
@@ -1595,7 +1615,7 @@ recompute the busy set and does not change startup-only router options such as `
 
 `GET /router_policy?model=<name>` lists router instances. Each entry has `router_id`, `model`, `namespace`, `component`, `endpoint`, `worker_type` and `configuration`, which holds a `revision` and the resolved `parameters`. A null `configuration` means the policy does not support runtime updates. Non-KV routers are not listed, and routers that have stopped or do not answer within five seconds are left out.
 
-`PATCH /router_policy` takes `router_id`, `expected_revision`, and either `parameters` or `reset: true`. The default policy accepts finite, non-negative `overlap_score_credit`, `overlap_score_credit_decay`, `prefill_load_scale`, `decode_active_request_weight`, `host_cache_hit_weight`, `disk_cache_hit_weight`, `shared_cache_multiplier` and `router_temperature`.
+`PATCH /router_policy` takes `router_id`, `expected_revision`, and either `parameters` or `reset: true`. The default policy accepts finite, non-negative `overlap_score_credit`, `overlap_score_credit_decay`, `prefill_load_scale`, `decode_active_request_weight`, `host_cache_hit_weight`, `disk_cache_hit_weight`, `shared_cache_multiplier`, `router_temperature`, `prefill_small_request_tokens` and `prefill_demotion_blocks`.
 
 - Omitted parameters keep their values, `null` restores a parameter's startup value, and `reset: true` restores all of them. Each success advances the revision and returns the target and its applied configuration.
 - The new scorer applies between routing decisions. Requests that already have a worker keep it; later selections, including queued requests, use the new values. The queue, KV index, active bookings, host-owned load accounting and queue settings do not change.

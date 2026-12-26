@@ -26,6 +26,13 @@ POLICY_PARAMETER_NAMES = {
     "disk_cache_hit_weight",
     "shared_cache_multiplier",
     "router_temperature",
+    "prefill_small_request_tokens",
+    "prefill_demotion_blocks",
+}
+# Policy-only parameters, with no KvRouterConfig field: their defaults.
+POLICY_ONLY_DEFAULTS = {
+    "prefill_small_request_tokens": 0.0,
+    "prefill_demotion_blocks": 1024.0,
 }
 CACHE_CREDIT_NAMES = (
     "overlap_score_credit",
@@ -86,15 +93,19 @@ def test_policy_parameters_resolve_every_worker_type() -> None:
         parameters = config.policy_parameters(worker_type)
         assert set(parameters) == POLICY_PARAMETER_NAMES
         assert all(isinstance(value, float) for value in parameters.values())
-        assert parameters == pytest.approx(NON_DEFAULT_PARAMETERS), worker_type
+        assert parameters == pytest.approx(
+            {**NON_DEFAULT_PARAMETERS, **POLICY_ONLY_DEFAULTS}
+        ), worker_type
 
-    # A plain decode worker has no cache inputs, so its cache credits are zero.
+    # A plain decode worker has no cache inputs and admits no prefill, so its cache
+    # credits and shortest-prefill-first class are zero.
     decode = config.policy_parameters("decode")
     assert set(decode) == POLICY_PARAMETER_NAMES
-    for name in CACHE_CREDIT_NAMES:
+    for name in (*CACHE_CREDIT_NAMES, "prefill_small_request_tokens"):
         assert decode[name] == 0.0, name
-    for name in POLICY_PARAMETER_NAMES.difference(CACHE_CREDIT_NAMES):
+    for name in NON_DEFAULT_PARAMETERS.keys() - set(CACHE_CREDIT_NAMES):
         assert decode[name] == pytest.approx(NON_DEFAULT_PARAMETERS[name]), name
+    assert decode["prefill_demotion_blocks"] == 1024.0
 
     for worker_type in ("encode", "Aggregated"):
         with pytest.raises(ValueError, match="worker_type"):

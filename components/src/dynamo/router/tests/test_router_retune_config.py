@@ -40,9 +40,9 @@ def test_every_policy_parameter_is_public_an_extension_or_not_retunable() -> Non
     public = set(ROUTER_PUBLIC_TO_LIVE.values())
     extensions = set(ROUTER_RETUNE_EXTENSIONS)
     not_retunable = set(ROUTER_NOT_RETUNABLE)
-    assert len(policy_parameters) == 8
+    assert len(policy_parameters) == 10
     assert public | extensions | not_retunable == policy_parameters
-    assert len(public) + len(extensions) + len(not_retunable) == 8
+    assert len(public) + len(extensions) + len(not_retunable) == 10
     assert list(ROUTER_KNOB_DEFAULTS) == list(ROUTER_PUBLIC_TO_LIVE)
     # The retune schema has no field for them; writing one names the reason.
     assert not not_retunable & set(RouterRetuneConfig.model_fields)

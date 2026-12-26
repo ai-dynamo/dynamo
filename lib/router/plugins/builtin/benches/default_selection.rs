@@ -109,6 +109,47 @@ fn bench(c: &mut Criterion) {
         group.finish();
     }
 
+    // Shortest-prefill-first pricing (`prefill_small_request_tokens`) adds one pass over the
+    // candidates per prefill selection, for the request's smallest uncached size. A 1,920-token
+    // class puts the fixture's candidates on both sides of it, so every pricing branch runs.
+    let mut group = c.benchmark_group("default_selection/shortest_prefill");
+    group
+        .warm_up_time(Duration::from_millis(200))
+        .measurement_time(Duration::from_millis(500))
+        .sample_size(30)
+        .nresamples(1_000);
+    for count in [64, 1024, 4096] {
+        let (workers, request) = support::fixture(count, 2048);
+        for (arm, small_request_tokens) in [("off", 0.0), ("on", 1920.0)] {
+            let mut plugin = default_policy(
+                SelectionConfig::from(&KvRouterConfig {
+                    router_temperature: 0.0,
+                    ..Default::default()
+                }),
+                "prefill",
+            );
+            plugin
+                .update_runtime_config(RuntimePolicyUpdate::patch(
+                    0,
+                    serde_json::Map::from_iter([(
+                        "prefill_small_request_tokens".to_owned(),
+                        small_request_tokens.into(),
+                    )]),
+                ))
+                .unwrap();
+            group.bench_function(BenchmarkId::new(arm, count), |b| {
+                b.iter(|| {
+                    black_box(
+                        plugin
+                            .select_worker(support::selection_input(&workers, &request, 16))
+                            .unwrap(),
+                    )
+                })
+            });
+        }
+    }
+    group.finish();
+
     // Selection-trace capture (`DYN_REQUEST_TRACE_RECORDS=router_selection`): the disabled arm
     // is the production default and must match `plugin` above; `top16` is the default capture.
     let mut group = c.benchmark_group("default_selection/trace");
