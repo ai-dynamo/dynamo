@@ -659,6 +659,40 @@ class TestValidateCustomEncoder:
         config._validate_custom_encoder()
 
 
+class TestValidateMediaRender:
+    """--media-render-url serves only an aggregated token-mode multimodal worker."""
+
+    def _config(self):
+        config = create_config()
+        config.media_render_url = "http://127.0.0.1:8100"
+        config.enable_multimodal = True
+        config.route_to_encoder = False
+        config.disaggregation_mode = DisaggregationMode.AGGREGATED
+        return config
+
+    def test_accepted_when_agg_and_multimodal(self):
+        self._config()._validate_media_render()
+
+    @pytest.mark.parametrize(
+        ("field", "value", "match"),
+        [
+            ("enable_multimodal", False, "enable-multimodal"),
+            ("use_vllm_tokenizer", True, "use-vllm-tokenizer"),
+            ("frontend_decoding", True, "frontend-decoding"),
+            ("custom_encoder_class", "my_pkg.MyEncoder", "custom-encoder-class"),
+            ("route_to_encoder", True, "route-to-encoder"),
+            ("headless", True, "headless"),
+            ("disaggregation_mode", DisaggregationMode.PREFILL, "agg"),
+            ("disaggregation_mode", DisaggregationMode.DECODE, "agg"),
+        ],
+    )
+    def test_rejected(self, field, value, match):
+        config = self._config()
+        setattr(config, field, value)
+        with pytest.raises(ValueError, match=match):
+            config._validate_media_render()
+
+
 class TestEmbeddingWorkerProcesses:
     @pytest.fixture(autouse=True)
     def clear_port_and_failover_env(self, monkeypatch):
