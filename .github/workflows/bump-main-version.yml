@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # After a stable release/X.Y.Z branch is created, open a PR that moves main
-# from X.Y.0 to X.(Y+1).0; a patch cut finds main already ahead. The only push
-# is chore/bump-version-X.Y.Z, with the release bot's app token. That app is
-# not a bypass actor on main's rulesets, so this can never write or merge main.
+# from X.Y.0 to X.(Y+1).0; a patch cut finds main already ahead. Once the stable
+# images are public, a separate job advances the N-2 window. Both jobs use the
+# release bot's app token to push PR branches. Main still requires review.
 
 name: Bump Main Version
 
@@ -48,7 +48,7 @@ jobs:
   # OPS GATE — a person's dispatch and every re-run need an active devops or
   # release-managers member. The schedule and start-on-main's dispatch (actor
   # github-actions[bot]) run unattended and ignore the inputs. The steps are
-  # anchors, repeated in bump so "re-run failed jobs" re-checks whoever re-ran it.
+  # anchors, repeated in both jobs so "re-run failed jobs" re-checks whoever re-ran it.
   authorize:
     name: Ops gate
     if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
@@ -312,9 +312,130 @@ jobs:
           curl -sSf --retry 3 --retry-all-errors -X POST -H "Content-Type: application/json" \
             -d "$(jq -n --arg t "$MSG" '{text: $t}')" "${SLACK_WEBHOOK_URL}"
 
+  bump-n2:
+    name: Advance the nightly N-2 window
+    needs: [authorize]
+    if: github.repository == 'ai-dynamo/dynamo'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: automated-release
+    permissions:
+      contents: read
+    concurrency:
+      group: bump-n2-window
+      cancel-in-progress: false
+    steps:
+      - *ops-token
+      - *ops-check
+      - name: Checkout main
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Check stable releases and public NGC manifests
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' \
+            | python3 -m tests.deploy.n2_update > "$RUNNER_TEMP/n2-plan.json"
+          jq -r .message "$RUNNER_TEMP/n2-plan.json" | tee -a "$GITHUB_STEP_SUMMARY"
+          jq -r '"line=\(.line)", "bump_needed=\(.changed)"' "$RUNNER_TEMP/n2-plan.json" >> "$GITHUB_OUTPUT"
+
+      - name: Preview the N-2 update
+        if: steps.plan.outputs.bump_needed == 'true' && github.event_name == 'workflow_dispatch' && github.actor != 'github-actions[bot]' && inputs.dry_run
+        run: |
+          {
+            echo '### Dry run: would propose this N-2 update'
+            echo '```diff'
+            git diff -- tests/deploy/n2_matrix.py tests/deploy/n2/releases.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Mint app token
+        id: app-token
+        if: steps.plan.outputs.bump_needed == 'true' && !(github.event_name == 'workflow_dispatch' && github.actor != 'github-actions[bot]' && inputs.dry_run)
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Open or refresh the N-2 PR
+        if: steps.app-token.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          LINE: ${{ steps.plan.outputs.line }}
+          RECREATE: ${{ github.event_name == 'workflow_dispatch' && github.actor != 'github-actions[bot]' && inputs.recreate }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          [[ "$LINE" =~ ^[0-9]+\.[0-9]+$ ]]
+          branch="chore/bump-n2-window-${LINE}"
+          title="test(deploy): advance the SGLang N-2 window to ${LINE}"
+          bot='aidynamo-release-bot[bot]'
+          prs=$(gh api --paginate "repos/${GH_REPO}/pulls?head=${GH_REPO%%/*}:${branch}&base=main&state=all&per_page=100" | jq -s 'add // []')
+          number=$(jq -r 'first(.[] | select(.state == "open") | .number) // empty' <<<"$prs")
+          lease=""
+          if [[ -n "$number" ]]; then
+            url=$(gh pr view "$number" --json url --jq .url)
+            echo "N-2 window PR: $url" >> "$GITHUB_STEP_SUMMARY"
+            if [[ "$(gh pr view "$number" --json mergeable --jq .mergeable)" != CONFLICTING ]]; then
+              exit 0
+            fi
+            lease=$(jq -r --argjson number "$number" '.[] | select(.number == $number) | .head.sha' <<<"$prs")
+            authors=$(gh api --paginate "repos/${GH_REPO}/pulls/${number}/commits" \
+              --jq '.[] | "\(.author.login // "unknown")/\(.committer.login // "unknown")"' | sort -u)
+            if [[ "$authors" != "${bot}/${bot}" ]]; then
+              echo "::warning::$url conflicts with main and has commits from someone other than the release bot."
+              exit 0
+            fi
+          elif [[ "$(jq length <<<"$prs")" != 0 && "$RECREATE" != true ]]; then
+            echo "The N-2 PR for $LINE was closed. Use recreate to propose it again." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          else
+            # A previous run may have pushed the branch before PR creation failed.
+            lease=$(git ls-remote origin "refs/heads/$branch" |
+              awk -v ref="refs/heads/$branch" '$2 == ref {print $1}')
+            if [[ -n "$lease" ]]; then
+              gh api "repos/${GH_REPO}/commits/${lease}" | jq -e --arg bot "$bot" '
+                .author.login == $bot and .committer.login == $bot and
+                ([.files[].filename] | sort) ==
+                  ["tests/deploy/n2/releases.json", "tests/deploy/n2_matrix.py"]
+              ' >/dev/null
+            fi
+          fi
+
+          git switch -c "$branch"
+          git add -- tests/deploy/n2_matrix.py tests/deploy/n2/releases.json
+          git -c user.name="$bot" -c user.email="292185679+${bot}@users.noreply.github.com" \
+            commit -s -m "$title"
+          cat > "$RUNNER_TEMP/n2-pr.md" <<EOF_BODY
+          The [Bump Main Version run]($RUN_URL) verified the public NGC manifests
+          for both preceding minors of the \`${LINE}\` nightly window.
+
+          To run full CI, a maintainer can vet the current head and comment
+          \`/ok to test <head SHA>\`.
+
+          Part of #14685
+          Refs #20644
+          EOF_BODY
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+            push --force-with-lease="refs/heads/${branch}:${lease}" \
+            "https://github.com/${GH_REPO}.git" "HEAD:refs/heads/${branch}"
+          if [[ -z "$number" ]]; then
+            url=$(gh pr create --base main --head "$branch" --title "$title" --body-file "$RUNNER_TEMP/n2-pr.md")
+          fi
+          echo "N-2 window PR: $url" >> "$GITHUB_STEP_SUMMARY"
+
   notify-slack:
     name: Notify Slack
-    needs: [start-on-main, authorize, bump]
+    needs: [start-on-main, authorize, bump, bump-n2]
     if: failure()
     runs-on: test-runner
     timeout-minutes: 5
@@ -324,8 +445,10 @@ jobs:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_NOTIFY_NIGHTLY_WEBHOOK_URL }}
           OPS_SUPPORT_GROUP_ID: ${{ secrets.OPS_SUPPORT_SLACK_GROUP_ID }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          JOB_RESULTS: ${{ toJSON(needs) }}
         run: |
           set -euo pipefail
-          MSG=":alert: *GitHub Bump Main Version Pipeline Failure*  <${RUN_URL}|Workflow Summary>  <!subteam^${OPS_SUPPORT_GROUP_ID}> main was not moved to the next version; please take a look."
+          FAILED_JOBS=$(jq -r '[to_entries[] | select(.value.result == "failure") | .key] | join(", ")' <<< "$JOB_RESULTS")
+          MSG=":alert: *Bump Main Version* failed in ${FAILED_JOBS}. <${RUN_URL}|View workflow run> <!subteam^${OPS_SUPPORT_GROUP_ID}>"
           curl -sSf --retry 3 --retry-all-errors -X POST -H "Content-Type: application/json" \
             -d "$(jq -n --arg t "$MSG" '{text: $t}')" "${SLACK_WEBHOOK_URL}"

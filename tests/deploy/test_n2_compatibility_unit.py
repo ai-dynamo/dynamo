@@ -15,6 +15,7 @@ import requests
 import yaml
 from kubernetes_asyncio.client import exceptions
 
+from tests.deploy import n2_update
 from tests.deploy import test_n2_compatibility as suite
 from tests.deploy.dgd_utils import (
     DeploymentSpec,
@@ -29,6 +30,7 @@ from tests.deploy.n2_matrix import (
     historical_images,
     nightly_release_line,
     runtime_version,
+    validate_candidate_images,
     version_matrix,
 )
 from tests.deploy.n2_utils import MODELS, compatibility_spec
@@ -128,6 +130,64 @@ def test_nightly_rejects_stale_window_after_a_stable_release():
 
     with pytest.raises(ValueError, match=rf"expected {major}\.{minor + 1}, configured"):
         nightly_release_line([preceding_stable, f"v{major}.{minor}.0"])
+
+
+def test_candidate_images_match_effective_release_line():
+    validate_candidate_images("1.8", "acr/fe:1.8.0-ci-abc", "acr/wk:1.8.1-ci-def")
+
+    with pytest.raises(
+        ValueError, match=r"frontend candidate .*1\.10.*selected window is 1\.9"
+    ):
+        validate_candidate_images("1.9", "acr/fe:1.10.0-ci-abc", "acr/wk:1.10.0-ci-abc")
+
+    with pytest.raises(
+        ValueError, match=r"worker candidate .*1\.7.*selected window is 1\.8"
+    ):
+        validate_candidate_images("1.8", "acr/fe:1.8.0-ci-abc", "acr/wk:1.7.1-ci-def")
+
+
+def test_n2_update_waits_for_stable_release_and_both_public_images(monkeypatch):
+    monkeypatch.setattr(n2_update.n2_matrix, "DEFAULT_RELEASE_LINE", "1.9")
+    releases = {
+        "1.8": {
+            "frontend": f"{n2_update.NGC}/dynamo-frontend:1.8.0",
+            "worker": f"{n2_update.NGC}/sglang-runtime:1.8.0",
+        }
+    }
+    worker = f"{n2_update.NGC}/sglang-runtime:1.9.1"
+    missing = {worker}
+    monkeypatch.setattr(
+        n2_update, "manifest_available", lambda image: image not in missing
+    )
+
+    updated, message = n2_update.plan_update(
+        "1.10", ["v1.8.0", "v1.9.0-rc.1"], releases
+    )
+    assert updated is None
+    assert "Waiting for main (1.10)" in message
+
+    stable = ["v1.8.0", "v1.8.1", "v1.9.0", "v1.9.1"]
+    updated, message = n2_update.plan_update("1.10", stable, releases)
+    assert updated is None
+    assert worker in message
+
+    missing.clear()
+    updated, _ = n2_update.plan_update("1.10", stable, releases)
+    assert updated == {
+        **releases,
+        "1.9": {
+            "frontend": f"{n2_update.NGC}/dynamo-frontend:1.9.1",
+            "worker": worker,
+        },
+    }
+    assert "1.9" not in releases
+
+
+def test_n2_update_is_unchanged_when_current_window_matches(monkeypatch):
+    monkeypatch.setattr(n2_update.n2_matrix, "DEFAULT_RELEASE_LINE", "1.10")
+    updated, message = n2_update.plan_update("1.10", ["v1.9.1"], {})
+    assert updated is None
+    assert "already 1.10" in message
 
 
 def test_historical_images_rejects_a_pin_from_another_release_line():

@@ -42,9 +42,10 @@ See the [SGLang 1.5.x compatibility requirement](https://github.com/ai-dynamo/dy
 
 ## Run
 
-Use Linux amd64 candidate image tags beginning with their runtime version, such
-as `1.5.0-ci-<sha>-...`. The test requires a shared PVC accessible to both
-frontend and worker Pods. Prepare the pinned snapshots in `model-download.yaml`
+Use Linux amd64 candidate image tags beginning with their runtime version, in
+the form `MAJOR.MINOR.PATCH-ci-<sha>-...`. Choose images from the selected
+release line. The test requires a shared PVC accessible to both frontend and
+worker Pods. Prepare the pinned snapshots in `model-download.yaml`
 using a candidate SGLang image, then run:
 
 ```bash
@@ -59,20 +60,25 @@ cache and uses offline snapshot paths. The ordinary deploy controls use the same
 model IDs and request checks, but do not enforce these snapshot revisions, so
 they are functional prerequisites rather than a strict experimental control.
 
-The default compatibility baseline is `DEFAULT_RELEASE_LINE` in
-`tests/deploy/n2_matrix.py`, independently of the development version in
-`Cargo.toml`. The default `1.9` window tests development images from `main`
-against published 1.8.0 and 1.7.1 components. The CI log records the effective
-window and each frontend and worker image pair.
-To qualify a release, pass candidate image tags from that release branch and
-set the workflow's `release_line` input, or `N2_RELEASE_LINE` for a local run.
-For example, `release_line=1.8` selects the published 1.7.1 and 1.6.2 components.
-Before starting GPU deployments, CI checks that the default
-window is one minor ahead of the latest published stable GitHub release and that
-all four historical image manifests are available. An explicit window checks
-its own image pins and skips the nightly default-window check. After a new
-stable minor ships, add the published image pins to `releases.json` and advance
-`DEFAULT_RELEASE_LINE` together. The matrix selects predecessors within one major
+Nightly uses development images from `main` and the default window in
+`tests/deploy/n2_matrix.py`. The CI log records the effective window and each
+frontend and worker image pair. To qualify a release, pass candidate image tags
+from that release branch and set the workflow's `release_line` input, or
+`N2_RELEASE_LINE` for a local run. For example, `release_line=1.8` selects
+the published 1.7.1 and 1.6.2 components.
+
+Before scheduling GPU deployments, CI checks both candidate tag prefixes
+against the selected minor and verifies the four historical image manifests.
+For the default window, it also checks that the window is one minor ahead of
+the latest published stable Dynamo release.
+
+The [Bump Main Version workflow](../../../.github/workflows/bump-main-version.yml)
+proposes the next window after the `main` version, the stable release, and the
+historical NGC manifests are ready. The release bot opens one PR per window
+and keeps the old pins available for explicit overrides. Use the workflow's
+`dry_run` input to preview the proposed changes without pushing a branch.
+
+The matrix selects predecessors within one major
 version. Crossing a major-version boundary requires explicit release ordering.
 Image tags supply
 `runtimeVersionOverride` separately for each component, keeping operator health
