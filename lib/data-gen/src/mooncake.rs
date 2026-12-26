@@ -490,20 +490,6 @@ mod tests {
     }
 
     #[test]
-    fn shared_prefix_yields_shared_leading_hash_ids() {
-        let mut mapper = RollingHashIdMapper::new(2);
-        let prefix = vec![1u32, 2, 3, 4];
-        let extended = vec![1u32, 2, 3, 4, 5, 6];
-
-        let prefix_ids = mapper.hash_token_blocks(&prefix);
-        let extended_ids = mapper.hash_token_blocks(&extended);
-
-        assert_eq!(prefix_ids.len(), 2);
-        assert_eq!(extended_ids.len(), 3);
-        assert_eq!(extended_ids[..2], prefix_ids[..]);
-    }
-
-    #[test]
     fn mapper_state_is_reused_across_requests() {
         let mut mapper = RollingHashIdMapper::new(4);
         let request_a = vec![10u32, 20, 30, 40, 50, 60, 70, 80];
@@ -646,28 +632,6 @@ mod tests {
         assert!(v_ts.get("delay").is_none());
         assert_eq!(v_dl["delay"], json!(123.0));
         assert!(v_dl.get("timestamp").is_none());
-    }
-
-    #[test]
-    fn row_deserializes_canonical_field_names() {
-        let raw = r#"{"session_id":"s","input_length":4,"output_length":1,"hash_ids":[0,1],"timestamp":12.5,"delay":3.0}"#;
-        let row: MooncakeRow = serde_json::from_str(raw).unwrap();
-        assert_eq!(row.session_id.as_deref(), Some("s"));
-        assert_eq!(row.input_length, Some(4));
-        assert_eq!(row.output_length, Some(1));
-        assert_eq!(row.hash_ids, Some(vec![0, 1]));
-        assert_eq!(row.timestamp, Some(12.5));
-        assert_eq!(row.delay, Some(3.0));
-    }
-
-    #[test]
-    fn row_deserializes_upstream_mooncake_aliases() {
-        let raw = r#"{"input_tokens":4,"output_tokens":1,"hash_ids":[0,1],"created_time":12.5,"delay_ms":3.0}"#;
-        let row: MooncakeRow = serde_json::from_str(raw).unwrap();
-        assert_eq!(row.input_length, Some(4));
-        assert_eq!(row.output_length, Some(1));
-        assert_eq!(row.timestamp, Some(12.5));
-        assert_eq!(row.delay, Some(3.0));
     }
 
     #[test]

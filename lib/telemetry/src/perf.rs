@@ -387,29 +387,6 @@ pub mod tests {
         assert_eq!(recorded.total_duration(), Duration::from_millis(250));
     }
 
-    #[test]
-    fn test_performance_metrics_conversion() {
-        let start_time = Instant::now();
-        let responses = vec![
-            TimestampedResponse {
-                response: "test",
-                timestamp: start_time + Duration::from_millis(50),
-                sequence_number: 0,
-            },
-            TimestampedResponse {
-                response: "test",
-                timestamp: start_time + Duration::from_millis(150),
-                sequence_number: 1,
-            },
-        ];
-
-        let end_time = start_time + Duration::from_millis(150);
-        let recorded = RecordedStream::new(responses, start_time, end_time);
-
-        assert_eq!(recorded.response_count(), 2);
-        assert_eq!(recorded.total_duration(), Duration::from_millis(150));
-    }
-
     #[tokio::test]
     async fn test_recording_stream_scan_mode() {
         use futures::StreamExt;

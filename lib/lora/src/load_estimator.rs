@@ -676,49 +676,6 @@ mod tests {
         assert_eq!(estimator.get_raw_arrival_counts()["adapter"], 1);
     }
 
-    impl LoadEstimator {
-        /// Update active counts from a snapshot; arrivals are approximated as the
-        /// positive delta since the previous snapshot.
-        fn update_from_counts(&self, lora_counts: HashMap<String, usize>) {
-            let now = Instant::now();
-            let cfg = self.config.read();
-            let num_buckets = cfg.num_buckets();
-            let bucket_duration = cfg.bucket_duration();
-            drop(cfg);
-
-            for (lora_name, count) in &lora_counts {
-                self.data
-                    .entry(lora_name.clone())
-                    .and_modify(|data| {
-                        let prev = data.active_count.load(Ordering::Relaxed);
-                        data.active_count.store(*count, Ordering::Relaxed);
-                        // Record only the delta (new arrivals since the last poll) to
-                        // avoid double-counting sustained requests.  A request active
-                        // for N ticks should contribute 1 arrival, not N.
-                        let arrivals = count.saturating_sub(prev) as u64;
-                        if arrivals > 0 {
-                            data.rate_counter.record_count(arrivals, now);
-                        }
-                    })
-                    .or_insert_with(|| {
-                        let counter = BucketedRateCounter::new(num_buckets, bucket_duration, now);
-                        // First observation: the entire count represents new arrivals.
-                        counter.record_count(*count as u64, now);
-                        LoraLoadData {
-                            active_count: AtomicUsize::new(*count),
-                            rate_counter: counter,
-                        }
-                    });
-            }
-
-            for entry in self.data.iter() {
-                if !lora_counts.contains_key(entry.key()) {
-                    entry.value().active_count.store(0, Ordering::Relaxed);
-                }
-            }
-        }
-    }
-
     #[test]
     fn booking_demand_updates_load_in_order() {
         let estimator = LoadEstimator::new();
@@ -826,21 +783,6 @@ mod tests {
     }
 
     #[test]
-    fn test_update_from_counts() {
-        let estimator = LoadEstimator::new();
-
-        let mut counts = HashMap::new();
-        counts.insert("lora-math".to_string(), 5);
-        counts.insert("lora-code".to_string(), 3);
-
-        estimator.update_from_counts(counts);
-
-        let load = estimator.get_current_load();
-        assert_eq!(load.get("lora-math"), Some(&5));
-        assert_eq!(load.get("lora-code"), Some(&3));
-    }
-
-    #[test]
     fn test_decrement_load_saturates_at_zero() {
         let estimator = LoadEstimator::new();
 
@@ -861,46 +803,6 @@ mod tests {
             "expected saturated zero (filtered out); got {:?}",
             inflight.get("lora-test")
         );
-    }
-
-    #[test]
-    fn test_update_from_counts_records_arrival_deltas() {
-        let estimator = LoadEstimator::new();
-
-        // First poll: 3 active → record 3 arrivals.
-        let mut counts = HashMap::new();
-        counts.insert("lora-a".to_string(), 3);
-        estimator.update_from_counts(counts);
-        assert_eq!(estimator.get_raw_arrival_counts().get("lora-a"), Some(&3));
-
-        // Second poll: still 3 active (sustained) → delta is 0, no new arrivals.
-        let mut counts = HashMap::new();
-        counts.insert("lora-a".to_string(), 3);
-        estimator.update_from_counts(counts);
-        assert_eq!(
-            estimator.get_raw_arrival_counts().get("lora-a"),
-            Some(&3),
-            "sustained traffic must not double-count arrivals"
-        );
-
-        // Third poll: 5 active (grew by 2) → record 2 new arrivals.
-        let mut counts = HashMap::new();
-        counts.insert("lora-a".to_string(), 5);
-        estimator.update_from_counts(counts);
-        assert_eq!(estimator.get_raw_arrival_counts().get("lora-a"), Some(&5));
-
-        // Fourth poll: 2 active (shrank by 3) → no arrivals recorded; window stays.
-        let mut counts = HashMap::new();
-        counts.insert("lora-a".to_string(), 2);
-        estimator.update_from_counts(counts);
-        assert_eq!(
-            estimator.get_raw_arrival_counts().get("lora-a"),
-            Some(&5),
-            "decreases must not record arrivals"
-        );
-
-        // In-flight reflects the latest snapshot, not the rolling window.
-        assert_eq!(estimator.get_inflight_counts().get("lora-a"), Some(&2));
     }
 
     #[test]

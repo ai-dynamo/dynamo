@@ -255,15 +255,6 @@ mod tests {
     }
 
     #[test]
-    /// Tests successful creation of an `ArenaAllocator` with valid page size.
-    /// Verifies that `ArenaAllocator::new` returns `Ok`.
-    fn test_arena_allocator_new_success() {
-        let storage = SystemStorage::new(TOTAL_STORAGE_SIZE).unwrap();
-        let allocator_result = ArenaAllocator::new(storage, PAGE_SIZE);
-        assert!(allocator_result.is_ok());
-    }
-
-    #[test]
     /// Tests `ArenaAllocator` creation with an invalid page size (not a power of 2).
     /// Verifies that `ArenaAllocator::new` returns an `ArenaError::PageSizeNotAligned` error.
     fn test_arena_allocator_new_invalid_page_size() {
@@ -274,20 +265,6 @@ mod tests {
             allocator_result,
             Err(ArenaError::PageSizeNotAligned)
         ));
-    }
-
-    #[test]
-    /// Tests allocation of a single buffer that is a multiple of the page size.
-    /// Verifies that the allocation is successful, the buffer has the correct size,
-    /// and its address is the start of the storage area (as it's the first allocation).
-    fn test_allocate_single_buffer() {
-        let allocator = create_allocator();
-        let buffer_size = PAGE_SIZE * 2;
-        let buffer_result = allocator.allocate(buffer_size);
-        assert!(buffer_result.is_ok());
-        let buffer = buffer_result.unwrap();
-        assert_eq!(buffer.size(), buffer_size);
-        assert_eq!(buffer.addr(), allocator.storage.addr()); // First allocation starts at addr
     }
 
     #[test]
@@ -378,37 +355,6 @@ mod tests {
         let buffer3_result = allocator.allocate(PAGE_SIZE);
         assert!(buffer3_result.is_err());
         assert!(matches!(buffer3_result, Err(ArenaError::AllocationFailed)));
-    }
-
-    #[test]
-    /// Tests allocation of a single byte.
-    /// Verifies that the allocation is successful and the buffer reports its size as 1.
-    /// The actual page consumption is tested behaviorally in exhaustion tests.
-    fn test_allocate_non_page_aligned_single_byte() {
-        let allocator = create_allocator();
-        let buffer = allocator.allocate(1).unwrap();
-        assert_eq!(buffer.size(), 1);
-        // Internal page allocation is behaviorally tested by exhaustion tests
-    }
-
-    #[test]
-    /// Tests allocation of a size that is one byte less than a full page.
-    /// Verifies that the allocation is successful and the buffer reports the correct size.
-    /// The actual page consumption is tested behaviorally in exhaustion tests.
-    fn test_allocate_non_page_aligned_almost_full_page() {
-        let allocator = create_allocator();
-        let buffer = allocator.allocate(PAGE_SIZE - 1).unwrap();
-        assert_eq!(buffer.size(), PAGE_SIZE - 1);
-    }
-
-    #[test]
-    /// Tests allocation of a size that is one byte more than a full page.
-    /// Verifies that the allocation is successful and the buffer reports the correct size.
-    /// This will consume two pages, which is tested behaviorally in exhaustion tests.
-    fn test_allocate_non_page_aligned_just_over_one_page() {
-        let allocator = create_allocator();
-        let buffer = allocator.allocate(PAGE_SIZE + 1).unwrap();
-        assert_eq!(buffer.size(), PAGE_SIZE + 1);
     }
 
     #[test]

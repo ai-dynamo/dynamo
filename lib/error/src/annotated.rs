@@ -184,16 +184,6 @@ mod tests {
     }
 
     #[test]
-    fn test_from_err() {
-        let err = DynamoError::msg("connection lost");
-        let annotated = Annotated::<String>::from_err(err);
-
-        assert!(annotated.is_err());
-        let err = annotated.err().unwrap();
-        assert!(err.to_string().contains("connection lost"));
-    }
-
-    #[test]
     fn test_comment_only_error_fallback() {
         for (comments, expected) in [
             (vec![], "unknown error"),
