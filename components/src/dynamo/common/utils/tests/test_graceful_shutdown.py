@@ -271,3 +271,43 @@ def test_cleanup_callback_timeout_does_not_block_shutdown(monkeypatch):
 
     asyncio.run(_run())
     mock_runtime.shutdown.assert_called_once()
+
+
+@pytest.mark.timeout(5)
+def test_drain_timeout_comes_from_environment(monkeypatch):
+    monkeypatch.setenv("DYN_GRACEFUL_SHUTDOWN_DRAIN_TIMEOUT_SECS", "0.05")
+    mock_runtime = MagicMock()
+
+    async def drain():
+        # Never finishes, so only the configured bound lets shutdown go on.
+        await asyncio.Event().wait()
+
+    async def _run():
+        mock_endpoint = AsyncMock()
+        mock_endpoint.unregister_endpoint_instance = AsyncMock(return_value=None)
+        await graceful_shutdown_with_discovery(
+            runtime=mock_runtime,
+            endpoints=[mock_endpoint],
+            grace_period_s=0,
+            drain_callback=drain,
+        )
+
+    asyncio.run(_run())
+    mock_runtime.shutdown.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("", 30.0),
+        ("800", 800.0),
+        ("x", 30.0),
+        ("-1", 0.0),
+        ("inf", 30.0),
+        ("nan", 30.0),
+        ("1e309", 30.0),
+    ],
+)
+def test_drain_timeout_parsing(monkeypatch, value, expected):
+    monkeypatch.setenv("DYN_GRACEFUL_SHUTDOWN_DRAIN_TIMEOUT_SECS", value)
+    assert _gs.get_drain_timeout_seconds() == expected
