@@ -133,11 +133,12 @@ jobs:
           digest=$(skopeo inspect --raw "docker://$image" | jq -er '
             .manifests[] | select(.platform.os == "linux" and .platform.architecture == "arm64") | .digest')
           export RUNTIME_IMAGE="$image@$digest"
-          yq -i '.spec.services[].extraPodSpec.mainContainer.image = strenv(RUNTIME_IMAGE) |
-            .spec.services[].extraPodSpec.imagePullSecrets = [{"name": strenv(ACR_SECRET)}]' "$OVERLAY/patch-deploy.yaml"
+          yq -i '(.spec.components[].podTemplate.spec.containers[] | select(.name == "main")).image = strenv(RUNTIME_IMAGE) |
+            .spec.components[].podTemplate.spec.imagePullSecrets = [{"name": strenv(ACR_SECRET)}]' "$OVERLAY/patch-deploy.yaml"
           for worker in ${WORKERS//,/ }; do
             export WORKER="$worker"
-            yq -i '.spec.services[strenv(WORKER)].envFromSecret = strenv(HF_SECRET)' "$OVERLAY/patch-deploy.yaml"
+            yq -i '(.spec.components[] | select(.name == strenv(WORKER)) | .podTemplate.spec.containers[] | select(.name == "main")).envFrom =
+              [{"secretRef": {"name": strenv(HF_SECRET)}}]' "$OVERLAY/patch-deploy.yaml"
           done
           yq -i '.commonLabels.ci-run = strenv(RUN_KEY) |
             .commonLabels.ci-workflow = strenv(RECIPE)' "$OVERLAY/kustomization.yaml"
@@ -153,6 +154,10 @@ jobs:
             .spec.template.spec.containers[0].command[3] = "aiperf-ci" |
             .spec.template.spec.containers[0].command[2] = strenv(PERF_LIFECYCLE) + "\ntimeout --kill-after=30s \"$AIPERF_BENCHMARK_TIMEOUT\" /bin/bash -c \"$1\"")' "$ARTIFACTS/rendered.yaml"
           yq 'select(.kind == "DynamoGraphDeployment")' "$ARTIFACTS/rendered.yaml" > "$ARTIFACTS/deploy.yaml"
+          yq -e '[.spec.components[].podTemplate.spec.containers[] | select(.name == "main").image] | (length > 0 and all_c(. == strenv(RUNTIME_IMAGE)))' "$ARTIFACTS/deploy.yaml" >/dev/null
+          for worker in ${WORKERS//,/ }; do
+            WORKER="$worker" yq -e '.spec.components[] | select(.name == strenv(WORKER)).podTemplate.spec.containers[] | select(.name == "main").envFrom[] | select(.secretRef.name == strenv(HF_SECRET))' "$ARTIFACTS/deploy.yaml" >/dev/null
+          done
           yq 'select(.kind == "Job" and .metadata.name == strenv(BENCHMARK))' "$ARTIFACTS/rendered.yaml" > "$ARTIFACTS/perf.yaml"
           yq 'select(.kind != "DynamoGraphDeployment" and .metadata.name != strenv(BENCHMARK))' "$ARTIFACTS/rendered.yaml" > "$ARTIFACTS/prerequisites.yaml"
           git rev-parse HEAD > "$ARTIFACTS/source-sha.txt"
