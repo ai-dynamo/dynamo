@@ -24,7 +24,9 @@ use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_preprocessor::OpenAIPreprocessor;
 use dynamo_protocols::types::Prompt;
 use dynamo_router_host::prefill_router::PrefillReservation;
-use dynamo_router_host::{FindBestMatchOutcome, ManagedKvRouter, PrefillRouter};
+use dynamo_router_host::{
+    FindBestMatchOutcome, ManagedKvRouter, OutputBlockTracker, PrefillRouter,
+};
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_runtime::discovery::{
@@ -60,6 +62,7 @@ struct TokenizeResult {
     cache_namespace: Option<String>,
     priority_jump: f64,
     strict_priority: u32,
+    expected_output_tokens: Option<u32>,
     routing_constraints: RoutingConstraints,
     tokens_safe_to_inject: bool,
     timings: TokenizeTimings,
@@ -448,11 +451,12 @@ impl Router {
         request: dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionRequest,
         headers: &[(String, String)],
     ) -> Result<TokenizeResult> {
-        // TODO(epp-request-routing): Reuse shared preprocessing so expected output
-        // length, LoRA, pins, sessions, topology constraints, additional protocols,
-        // and multimodal routing hashes are preserved.
+        // TODO(epp-request-routing): Reuse shared preprocessing so LoRA, pins,
+        // sessions, topology constraints, additional protocols, and multimodal
+        // routing hashes are preserved.
         let priority_jump = extract_priority_jump(request.nvext.as_ref());
         let strict_priority = extract_strict_priority(request.nvext.as_ref());
+        let expected_output_tokens = extract_expected_output_tokens(request.nvext.as_ref());
         let routing_constraints = extract_routing_constraints(request.nvext.as_ref());
         let cache_namespace = cache_namespace_from_request(&request, headers);
 
@@ -463,6 +467,7 @@ impl Router {
             cache_namespace,
             priority_jump,
             strict_priority,
+            expected_output_tokens,
             routing_constraints,
             tokens_safe_to_inject: true,
             timings,
@@ -489,6 +494,7 @@ impl Router {
     ) -> Result<TokenizeResult> {
         let priority_jump = extract_priority_jump(request.nvext.as_ref());
         let strict_priority = extract_strict_priority(request.nvext.as_ref());
+        let expected_output_tokens = extract_expected_output_tokens(request.nvext.as_ref());
         let routing_constraints = extract_routing_constraints(request.nvext.as_ref());
         let cache_namespace = cache_namespace_from_request(&request, headers);
 
@@ -513,6 +519,7 @@ impl Router {
             cache_namespace,
             priority_jump,
             strict_priority,
+            expected_output_tokens,
             routing_constraints,
             tokens_safe_to_inject,
             timings,
@@ -698,6 +705,7 @@ impl Router {
     }
 
     /// Register a request with the decode router for bookkeeping.
+    #[expect(clippy::too_many_arguments)]
     pub async fn add_request(
         &self,
         request_id: &str,
@@ -706,6 +714,7 @@ impl Router {
         dp_rank: u32,
         is_disaggregated: bool,
         cache_namespace: Option<String>,
+        expected_output_tokens: Option<u32>,
     ) -> Result<()> {
         let decode_router = self.decode_router.clone();
         let request_id = request_id.to_owned();
@@ -728,7 +737,7 @@ impl Router {
                     &tokens,
                     None,
                     cached_tokens,
-                    None,
+                    expected_output_tokens,
                     worker,
                     None,
                     cache_namespace,
@@ -814,6 +823,14 @@ fn extract_strict_priority(nvext: Option<&NvExt>) -> u32 {
         .and_then(|n| n.agent_hints.as_ref())
         .and_then(|h| h.strict_priority)
         .unwrap_or(0)
+}
+
+/// The caller's expected output length (`nvext.agent_hints.osl`), which decays
+/// tracked output blocks as the request nears its end.
+fn extract_expected_output_tokens(nvext: Option<&NvExt>) -> Option<u32> {
+    nvext
+        .and_then(|n| n.agent_hints.as_ref())
+        .and_then(|h| h.osl)
 }
 
 /// Extract the router's `RoutingConstraints` from a request's
@@ -1677,6 +1694,7 @@ impl EndpointPicker for Router {
             cache_namespace,
             priority_jump,
             strict_priority,
+            expected_output_tokens,
             routing_constraints,
             tokens_safe_to_inject,
             timings: tokenize_timings,
@@ -1761,6 +1779,7 @@ impl EndpointPicker for Router {
                 decode_worker.dp_rank,
                 is_disaggregated,
                 cache_namespace.clone(),
+                expected_output_tokens,
             )
             .await
         {
@@ -1848,6 +1867,9 @@ impl EndpointPicker for Router {
             select,
             book,
         };
+        let output_tracker = self
+            .decode_router
+            .output_block_tracker(tokens.len(), expected_output_tokens);
         let token_ids = tokens_safe_to_inject.then_some(tokens);
 
         Ok(PickResult {
@@ -1863,6 +1885,7 @@ impl EndpointPicker for Router {
             cache_salt_forwarding: CacheSaltForwarding::Preserve,
             strip_nvext: false,
             reservation_id: Some(reservation_id),
+            output_tracker,
             timings: Some(timings),
         })
     }
@@ -1877,6 +1900,24 @@ impl EndpointPicker for Router {
                 reservation_id = booking_id,
                 error = %e,
                 "Failed to mark prefill complete in router bookkeeping"
+            );
+        }
+    }
+
+    fn on_output_tokens(
+        &self,
+        booking_id: &str,
+        tracker: &mut OutputBlockTracker,
+        output_tokens: usize,
+    ) {
+        if let Err(e) = self
+            .decode_router
+            .record_output_tokens(booking_id, tracker, output_tokens)
+        {
+            tracing::debug!(
+                reservation_id = booking_id,
+                error = %e,
+                "Failed to record output tokens in router bookkeeping"
             );
         }
     }

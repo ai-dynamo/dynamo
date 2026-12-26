@@ -348,6 +348,16 @@ impl RequestLeaseManager {
         }
     }
 
+    /// Touch the request's current lease and return its booking.
+    pub(crate) fn touch_current_booking(
+        &self,
+        request_id: &str,
+    ) -> Option<SchedulerBookingDescriptor> {
+        let record = self.inner.current_record(request_id)?;
+        record.clock.touch();
+        Some(record.booking.clone())
+    }
+
     pub(crate) async fn finish_request(&self, request_id: &str) -> bool {
         let Some(record) = self.inner.current_record(request_id) else {
             return false;

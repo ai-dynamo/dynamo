@@ -403,14 +403,18 @@ impl RequestObservability {
     }
 }
 
-struct OutputBlockUpdate {
-    num_blocks: usize,
-    decay_fraction: Option<f64>,
+pub(crate) struct OutputBlockUpdate {
+    pub(crate) num_blocks: usize,
+    pub(crate) decay_fraction: Option<f64>,
     progress: Option<DecodeProgressUpdate>,
 }
 
 /// Tracks when streamed output grows into a new scheduler accounting block.
-struct OutputBlockTracker {
+///
+/// A host that relays responses itself gets one per booking from
+/// [`KvRouter::output_block_tracker`].
+#[derive(Clone, Debug)]
+pub struct OutputBlockTracker {
     track_output_blocks: bool,
     current_total_blocks: usize,
     isl_tokens: usize,
@@ -566,7 +570,7 @@ impl RequestCleanup {
 }
 
 impl OutputBlockTracker {
-    fn new(
+    pub(crate) fn new(
         track_output_blocks: bool,
         isl_tokens: usize,
         block_size: usize,
@@ -594,7 +598,7 @@ impl OutputBlockTracker {
         }
     }
 
-    fn observe(&mut self, cumulative_osl: usize) -> Option<OutputBlockUpdate> {
+    pub(crate) fn observe(&mut self, cumulative_osl: usize) -> Option<OutputBlockUpdate> {
         if !self.track_output_blocks && self.progress_limit.is_none() && !self.progress_invalid {
             return None;
         }
