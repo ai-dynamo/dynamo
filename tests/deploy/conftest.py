@@ -16,6 +16,7 @@ import pytest
 
 from tests.deploy.dgd_utils import DeploymentSpec, _get_workspace_dir
 from tests.deploy.dgdr_utils import DGDRTestConfig, ManagedDGDR
+from tests.deploy.n2_utils import configure_sglang_embedding_canary
 
 
 # Shared CLI options (--image, --namespace, --skip-service-restart) are defined in tests/conftest.py.
@@ -440,6 +441,8 @@ def deployment_spec(
     image: Optional[str],
     namespace: str,
     request,
+    framework: str,
+    profile: str,
 ) -> DeploymentSpec:
     """Create DeploymentSpec from YAML with optional image override.
 
@@ -448,6 +451,8 @@ def deployment_spec(
         image: Optional container image override
         namespace: Kubernetes namespace for deployment
         request: Pytest request object (for --model-cache-* options)
+        framework: Backend of the selected deployment
+        profile: Deployment profile within the backend
 
     Returns:
         Configured DeploymentSpec ready for deployment
@@ -460,6 +465,8 @@ def deployment_spec(
     # Override image if provided
     if image:
         spec.set_image(image)
+        if framework == "sglang" and profile == "agg_embed":
+            configure_sglang_embedding_canary(spec, image)
 
     frontend_image = request.config.getoption("--frontend-image")
     if frontend_image:

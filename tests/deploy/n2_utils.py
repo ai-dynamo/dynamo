@@ -18,6 +18,25 @@ MODELS = {
 }
 
 
+def configure_sglang_embedding_canary(spec: DeploymentSpec, image: str) -> None:
+    """Use an embedding request for the legacy SGLang worker's active check."""
+    try:
+        version = runtime_version(image)
+    except ValueError:
+        # Ordinary deploy tests also accept images without version-prefixed tags.
+        return
+    if not version.startswith("1.5."):
+        return
+
+    args = spec["decode"]._get_args()
+    model = args[args.index("--served-model-name") + 1]
+    spec.set_service_env_var(
+        "decode",
+        "DYN_HEALTH_CHECK_PAYLOAD",
+        json.dumps({"model": model, "input": "Test"}),
+    )
+
+
 def compatibility_spec(
     root: Path, pair: VersionPair, scenario: str, name: str, pvc: str, mount: str
 ) -> DeploymentSpec:
@@ -46,14 +65,8 @@ def compatibility_spec(
         spec.set_service_env_var(service, "HF_HUB_OFFLINE", "1")
         spec.set_service_env_var(service, "TRANSFORMERS_OFFLINE", "1")
         spec.set_service_env_var(service, "DYN_REQUEST_PLANE", "tcp")
-    # Dynamo 1.5.x embedding canaries need the explicit DGD payload documented
-    # in the compatibility guide; its default payload has a generation shape.
-    if scenario == "embedding" and runtime_version(pair.worker).startswith("1.5."):
-        spec.set_service_env_var(
-            "decode",
-            "DYN_HEALTH_CHECK_PAYLOAD",
-            json.dumps({"model": model, "input": "Test"}),
-        )
+    if scenario == "embedding":
+        configure_sglang_embedding_canary(spec, pair.worker)
     # Check the mounted snapshot before starting the worker. Reading a byte also
     # catches missing blob targets behind Hugging Face snapshot symlinks.
     worker = next(c for c in spec.spec()["spec"]["components"] if c["name"] == "decode")
