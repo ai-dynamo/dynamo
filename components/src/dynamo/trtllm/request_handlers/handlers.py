@@ -10,7 +10,7 @@ from dynamo.common.memory.multimodal_embedding_cache_manager import (
     MultimodalEmbeddingCacheManager,
 )
 from dynamo.common.multimodal.cache_uuid import reject_unsupported_multimodal_uuids
-from dynamo.common.utils.token_ids import normalize_request_token_ids
+from dynamo.common.utils.token_ids import normalize_request_token_ids, token_ids_len
 from dynamo.runtime.logging import configure_dynamo_logging
 from dynamo.trtllm.encode_helper import EncodeHelper
 from dynamo.trtllm.multimodal.embedding_fetcher import fetch_embeddings_from_encoder
@@ -155,9 +155,11 @@ class PrefillHandler(HandlerBase):
         reject_unsupported_multimodal_uuids(request.get("multi_modal_uuids"))
         logging.debug(f"Prefill Request ID: {context.id()}")
         request_token_ids = request.get("token_ids")
+        # The ingress may hand token ids over as packed int32 bytes
+        # (DYN_TOKEN_IDS_AS_BYTES); token_ids_len counts them without decoding.
         logging.debug(
             "PrefillHandler.generate received request: token_ids=%s keys=%s",
-            len(request_token_ids) if isinstance(request_token_ids, list) else None,
+            token_ids_len(request_token_ids),
             len(request),
         )
         embeddings_tensor = None
