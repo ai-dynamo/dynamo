@@ -664,7 +664,7 @@ impl LLMEngine for SglangEngine {
         let mut prefill_handoff = if is_prefill { rendezvous } else { None };
         let cancel = self.cancel.child_token();
         let mut converter = ResponseConverter::new(
-            is_prefill,
+            mode,
             return_tokens_as_ids,
             request.stop_conditions,
             prompt_tokens,

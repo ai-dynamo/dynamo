@@ -70,7 +70,16 @@ fn stream_error(code: u32, message: &str) -> pb::GenerateStreamError {
 }
 
 fn converter() -> ResponseConverter {
-    ResponseConverter::new(false, false, StopConditions::default(), 4)
+    ResponseConverter::new(
+        DisaggregationMode::Aggregated,
+        false,
+        StopConditions::default(),
+        4,
+    )
+}
+
+fn kv_cache_hit(prompt_tokens: u64, reused_tokens: u64) -> Value {
+    json!({"prompt_tokens": prompt_tokens, "reused_tokens": reused_tokens})
 }
 
 #[test]
@@ -252,7 +261,10 @@ fn frames_without_output_ids_are_skipped_until_the_terminal() {
         panic!("expected a terminal");
     };
     assert!(terminal.token_ids.is_empty());
-    assert!(terminal.engine_data.is_none());
+    assert_eq!(
+        terminal.engine_data,
+        Some(Box::new(json!({"kv_cache_hit": kv_cache_hit(4, 0)})))
+    );
     let usage = terminal.completion_usage.unwrap();
     assert_eq!((usage.prompt_tokens, usage.completion_tokens), (4, 2));
 }
@@ -315,7 +327,12 @@ fn terminal_usage_preserves_a_bounded_reasoning_token_count() {
 fn prompt_logprobs_from_the_first_frame_attach_to_the_terminal_only() {
     // Rust incremental streams send input logprobs once, on the first frame,
     // and empty lists afterwards.
-    let mut converter = ResponseConverter::new(false, false, StopConditions::default(), 3);
+    let mut converter = ResponseConverter::new(
+        DisaggregationMode::Aggregated,
+        false,
+        StopConditions::default(),
+        3,
+    );
     let first = pb::GenerateMetaInfo {
         prompt_tokens: 3,
         output_token_logprobs: Some(entries(vec![entry(Some(-0.5), 101, None)])),
@@ -358,11 +375,14 @@ fn prompt_logprobs_from_the_first_frame_attach_to_the_terminal_only() {
     assert_eq!(terminal.log_probs, Some(vec![-0.7]));
     assert_eq!(
         terminal.engine_data,
-        Some(Box::new(json!({"prompt_logprobs": [
-            null,
-            {"2": {"logprob": -0.1}, "9": {"logprob": -0.4}},
-            {"3": {"logprob": -0.2}},
-        ]})))
+        Some(Box::new(json!({
+            "prompt_logprobs": [
+                null,
+                {"2": {"logprob": -0.1}, "9": {"logprob": -0.4}},
+                {"3": {"logprob": -0.2}},
+            ],
+            "kv_cache_hit": kv_cache_hit(3, 0),
+        })))
     );
     let usage = terminal.completion_usage.unwrap();
     assert_eq!((usage.prompt_tokens, usage.completion_tokens), (3, 3));
@@ -448,7 +468,12 @@ fn terminal_engine_data_handles_prompt_logprob_encodings() {
 
 #[test]
 fn prefill_reports_only_its_terminal_without_tokens() {
-    let mut converter = ResponseConverter::new(true, false, StopConditions::default(), 4);
+    let mut converter = ResponseConverter::new(
+        DisaggregationMode::Prefill,
+        false,
+        StopConditions::default(),
+        4,
+    );
     assert!(matches!(
         converter
             .frame(frame(&[7], pb::GenerateMetaInfo::default()))
@@ -463,11 +488,43 @@ fn prefill_reports_only_its_terminal_without_tokens() {
         panic!("expected a terminal");
     };
     assert!(terminal.token_ids.is_empty());
-    assert!(terminal.engine_data.is_none());
+    assert_eq!(
+        terminal.engine_data,
+        Some(Box::new(json!({"kv_cache_hit": kv_cache_hit(4, 0)})))
+    );
     assert_eq!(terminal.finish_reason, Some(FinishReason::Length));
     let usage = terminal.completion_usage.unwrap();
     assert_eq!((usage.prompt_tokens, usage.completion_tokens), (4, 0));
     assert!(usage.completion_tokens_details.is_none());
+}
+
+#[test]
+fn terminal_reports_engine_prompt_and_cached_tokens_except_on_decode() {
+    // SGLang's own counts are reported unclamped; the router drops a report
+    // whose prompt length differs from its own.
+    let meta = || pb::GenerateMetaInfo {
+        prompt_tokens: 6,
+        cached_tokens: 5,
+        ..meta_with_finish(length())
+    };
+    for (mode, expected) in [
+        (
+            DisaggregationMode::Aggregated,
+            Some(Box::new(json!({"kv_cache_hit": kv_cache_hit(6, 5)}))),
+        ),
+        (
+            DisaggregationMode::Prefill,
+            Some(Box::new(json!({"kv_cache_hit": kv_cache_hit(6, 5)}))),
+        ),
+        // Decode's cached_tokens is prefill's, which prefill already reported.
+        (DisaggregationMode::Decode, None),
+    ] {
+        let mut converter = ResponseConverter::new(mode, false, StopConditions::default(), 4);
+        let FrameOutput::Terminal(terminal) = converter.frame(frame(&[9], meta())).unwrap() else {
+            panic!("expected a terminal");
+        };
+        assert_eq!(terminal.engine_data, expected, "{mode:?}");
+    }
 }
 
 #[test]
