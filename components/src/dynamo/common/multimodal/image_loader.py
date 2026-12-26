@@ -9,7 +9,7 @@ import os
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from io import BytesIO
-from typing import Any, Coroutine, Dict, Final, List, Literal, overload
+from typing import Any, Dict, Final, List, Literal, overload
 from urllib.parse import urlsplit
 
 import numpy as np
@@ -231,6 +231,7 @@ class ImageLoader:
         self._session_scoped_cache = session_scoped_cache
         self._image_cache: OrderedDict[str, Image.Image] = OrderedDict()
         self._inflight: dict[str, asyncio.Task[Image.Image]] = {}
+        self._inflight_waiters: dict[asyncio.Task[Image.Image], int] = {}
         self._shared_image_cache = SharedImageCache.from_env()
         self._enable_frontend_decoding = enable_frontend_decoding
         self._url_policy = url_policy or UrlValidationPolicy.from_env()
@@ -489,7 +490,8 @@ class ImageLoader:
             self._cache_put(key, image)
             return image
         finally:
-            self._inflight.pop(key, None)
+            if self._inflight.get(key) is asyncio.current_task():
+                del self._inflight[key]
 
     async def _read_and_convert_nixl_image(
         self, metadata: Dict[str, Any]
@@ -561,15 +563,29 @@ class ImageLoader:
                 self._cache_put(key, image)
                 return image
 
-            if key not in self._inflight:
+            task = self._inflight.get(key)
+            if task is None:
                 task = asyncio.create_task(self._fetch_and_cache(key, normalized_url))
                 # Suppress "exception was never retrieved" if all waiters cancel
                 task.add_done_callback(
                     lambda t: t.exception() if not t.cancelled() else None
                 )
                 self._inflight[key] = task
+                self._inflight_waiters[task] = 0
 
-            return await asyncio.shield(self._inflight[key])
+            self._inflight_waiters[task] = self._inflight_waiters.get(task, 0) + 1
+            try:
+                return await asyncio.shield(task)
+            finally:
+                remaining = self._inflight_waiters.get(task, 0) - 1
+                if remaining <= 0:
+                    self._inflight_waiters.pop(task, None)
+                    if not task.done():
+                        if self._inflight.get(key) is task:
+                            del self._inflight[key]
+                        task.cancel()
+                else:
+                    self._inflight_waiters[task] = remaining
 
         if scheme == "data":
             # Inline images repeat across the turns of a conversation, so key
@@ -704,17 +720,18 @@ class ImageLoader:
             ValueError: If enable_frontend_decoding=True but nixl_connector is None
             ValueError: If a UUID-only slot is received without opting in
         """
-        image_futures: list[Coroutine[Any, Any, Image.Image]] = []
-        slot_to_future_idx: list[int | None] = []
+        # Validate every slot before starting any task so a bad slot never leaves
+        # unawaited coroutines or stray fetches behind.
+        image_tasks: list[asyncio.Task[Image.Image]] = []
+        task_sources: list[str] = []
+        slot_to_task_idx: list[int | None] = []
+        validated_ops: list[tuple[str, Any]] = []
 
         for idx, item in enumerate(image_mm_items):
             if isinstance(item, dict) and URL_VARIANT_KEY in item:
-                # URL path: download and decode in Python backend
                 url = item[URL_VARIANT_KEY]
-                slot_to_future_idx.append(len(image_futures))
-                image_futures.append(
-                    self.load_image(url, cache_scope=cache_scope, to_rgb=to_rgb)
-                )
+                slot_to_task_idx.append(len(validated_ops))
+                validated_ops.append((URL_VARIANT_KEY, url))
                 if logger.isEnabledFor(logging.DEBUG):
                     logger.debug(
                         "Preparing to load image from URL: %s",
@@ -725,8 +742,8 @@ class ImageLoader:
                     metadata = item[DECODED_VARIANT_KEY]
                     if self._nixl_connector is None:
                         raise RuntimeError("NIXL connector is not initialized")
-                    slot_to_future_idx.append(len(image_futures))
-                    image_futures.append(self._read_and_convert_nixl_image(metadata))
+                    slot_to_task_idx.append(len(validated_ops))
+                    validated_ops.append((DECODED_VARIANT_KEY, metadata))
                 else:
                     logger.error(
                         "Received Decoded multimodal data but enable_frontend_decoding=False. "
@@ -738,70 +755,97 @@ class ImageLoader:
                     raise ValueError(
                         "UUID-only image slots require preserve_uuid_slots=True"
                     )
-                slot_to_future_idx.append(None)
+                slot_to_task_idx.append(None)
             else:
                 raise ValueError(
                     f"Invalid image multimodal item at index {idx}. "
                     "Expected dict with 'Url', 'Decoded', or 'UuidOnly' key."
                 )
 
-        # Process images in parallel
-        results = await asyncio.gather(*image_futures, return_exceptions=True)
-        loaded_images: list[Image.Image | None] = []
-        collective_exceptions = ""
-        status_error: HttpStatusError | None = None
-        url_error: UrlValidationError | None = None
-        value_error: ValueError | None = None
-        for media_item, future_idx in zip(
-            image_mm_items, slot_to_future_idx, strict=True
-        ):
-            if future_idx is None:
-                loaded_images.append(None)
-                continue
-            result = results[future_idx]
-            if isinstance(result, BaseException):
-                # asyncio.gather(..., return_exceptions=True) may return a
-                # cancellation (a BaseException, but not an Exception). Keep
-                # cancellation semantics instead of folding it into a batch
-                # image-loading error.
-                if not isinstance(result, Exception):
-                    raise result
-                source = describe_media_source(
-                    media_item.get(URL_VARIANT_KEY, "decoded")
+        if not validated_ops:
+            return [None] * len(image_mm_items)
+
+        for kind, payload in validated_ops:
+            if kind == URL_VARIANT_KEY:
+                coro = self.load_image(payload, cache_scope=cache_scope, to_rgb=to_rgb)
+                task_sources.append(describe_media_source(payload))
+            else:
+                coro = self._read_and_convert_nixl_image(payload)
+                task_sources.append("decoded")
+            image_tasks.append(asyncio.create_task(coro))
+
+        def _cancel_pending(remaining_tasks: set[asyncio.Task[Image.Image]]) -> None:
+            while remaining_tasks:
+                pending_task = remaining_tasks.pop()
+                pending_task.add_done_callback(
+                    lambda t: t.exception() if not t.cancelled() else None
                 )
-                logger.error(
-                    "Failed to load image from %s: %s", source, type(result).__name__
+                pending_task.cancel()
+
+        pending: set[asyncio.Task[Image.Image]] = set(image_tasks)
+        try:
+            while pending:
+                done, pending = await asyncio.wait(
+                    pending, return_when=asyncio.FIRST_COMPLETED
                 )
-                collective_exceptions += (
-                    f"Failed to load image from {source}: {result}\n"
-                )
-                # Preserve HTTP status semantics (e.g. 415 Unsupported Media Type).
-                # Folding an HttpStatusError into a generic Exception below would
-                # strip the status and force the frontend back to a 500. Surface
-                # the first one so single-item batches keep their client-error code.
-                if status_error is None and isinstance(result, HttpStatusError):
-                    status_error = result
-                # Same for a rejected URL (UrlValidationError is a ValueError):
-                # preserve it so the frontend still gets a 4xx, not a 500.
-                elif url_error is None and isinstance(result, UrlValidationError):
-                    url_error = result
-                # The bindings map ValueError to Backend(InvalidArgument) → 400,
-                # so preserve the type so the frontend still gets a 4xx.
-                elif value_error is None and isinstance(result, ValueError):
-                    value_error = result
-                continue
-            loaded_images.append(result)
+                failed = [
+                    (idx, image_tasks[idx])
+                    for idx in range(len(image_tasks))
+                    if image_tasks[idx] in done
+                    and (
+                        image_tasks[idx].cancelled()
+                        or image_tasks[idx].exception() is not None
+                    )
+                ]
+                if not failed:
+                    continue
 
-        if status_error is not None:
-            raise status_error
+                _cancel_pending(pending)
+                collective_exceptions = ""
+                base_error: BaseException | None = None
+                status_error: HttpStatusError | None = None
+                url_error: UrlValidationError | None = None
+                value_error: ValueError | None = None
+                for idx, failed_task in failed:
+                    if failed_task.cancelled():
+                        if base_error is None:
+                            base_error = asyncio.CancelledError()
+                        continue
+                    exc = failed_task.exception()
+                    assert exc is not None
+                    if not isinstance(exc, Exception):
+                        if base_error is None:
+                            base_error = exc
+                        continue
+                    source = task_sources[idx]
+                    logger.error(
+                        "Failed to load image from %s: %s", source, type(exc).__name__
+                    )
+                    collective_exceptions += (
+                        f"Failed to load image from {source}: {exc}\n"
+                    )
+                    # Preserve HTTP status semantics (e.g. 415 Unsupported Media Type).
+                    if status_error is None and isinstance(exc, HttpStatusError):
+                        status_error = exc
+                    elif url_error is None and isinstance(exc, UrlValidationError):
+                        url_error = exc
+                    elif value_error is None and isinstance(exc, ValueError):
+                        value_error = exc
 
-        if url_error is not None:
-            raise url_error
+                if base_error is not None:
+                    raise base_error
+                if status_error is not None:
+                    raise status_error
+                if url_error is not None:
+                    raise url_error
+                if value_error is not None:
+                    raise value_error
+                raise Exception(collective_exceptions)
+        except BaseException:
+            _cancel_pending(pending)
+            raise
 
-        if value_error is not None:
-            raise value_error
-
-        if collective_exceptions:
-            raise Exception(collective_exceptions)
-
-        return loaded_images
+        return [
+            None if task_idx is None else image_tasks[task_idx].result()
+            for task_idx in slot_to_task_idx
+        ]
