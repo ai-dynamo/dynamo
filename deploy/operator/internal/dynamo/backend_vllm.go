@@ -228,9 +228,13 @@ def leader_pod_is_healthy():
             headers=_k8s_headers(),
         )
         resp = json.loads(urllib.request.urlopen(req, context=_k8s_ctx(), timeout=5).read())
-        pods = resp.get("items", [])
+        # A Succeeded or Failed pod keeps its old podIP, which may now belong to the leader.
+        pods = [
+            p for p in resp.get("items", [])
+            if p.get("status", {}).get("phase") not in ("Succeeded", "Failed")
+        ]
         if not pods:
-            return False, f"no pod found with IP {ip}", None, ip
+            return False, f"no running or pending pod found with IP {ip}", None, ip
         pod = pods[0]
         name = pod["metadata"].get("name", "unknown")
         uid = pod["metadata"].get("uid", "unknown")
