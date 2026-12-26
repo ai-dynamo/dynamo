@@ -142,8 +142,8 @@ The following Kubernetes and local workflows use vLLM. For the aggregated SGLang
     |----------|-------------|---------|
     | `DYN_LORA_ENABLED` | Enable LoRA adapter support | `false` |
     | `DYN_LORA_PATH` | Local cache directory for downloaded LoRAs | `~/.cache/dynamo_loras` |
-    | `DYN_SYSTEM_PORT` | System API port. Set a positive port to expose the worker load/unload API; a negative value disables it. | `-1` (disabled) |
-    | `DYN_SYSTEM_ENABLED` | Deprecated and ignored. `DYN_SYSTEM_PORT` controls the system API. | — |
+    | `DYN_SYSTEM_PORT` | System API port. A port from `1` to `32767` exposes the worker load/unload API on that port, `0` uses a random free port, and a negative value disables it. | `9090`, set by the operator. A worker started without the operator defaults to `-1` (disabled). |
+    | `DYN_SYSTEM_ENABLED` | Deprecated. It has no effect on the system API; `DYN_SYSTEM_PORT` controls it. A nonempty value must still be a valid boolean. | — |
     | `AWS_ACCESS_KEY_ID` | S3 access key from the environment credential provider | — |
     | `AWS_SECRET_ACCESS_KEY` | S3 secret key from the environment credential provider | — |
     | `AWS_PROFILE` | Shared AWS configuration and credentials profile | `default` |
