@@ -542,7 +542,13 @@ For the user-facing workflow, see [Multimodal KV Routing](../../../../use-cases/
 
 Dynamo supports multimodal image and video requests for Vision Language Models (VLMs). `Qwen/Qwen3-VL-2B-Instruct` is a good example because the same model can handle both `image_url` and `video_url` requests through the standard OpenAI chat endpoint.
 
-The vLLM worker pastes a transparent image on a white background, as vLLM does. A separate encode worker and the Python chat processor do the same. A request can choose another colour, as in vLLM, with `"media_io_kwargs": {"image": {"rgba_background_color": [255, 0, 0]}}`. With a separate encode worker, the vLLM worker then loads that image itself. With `--frontend-decoding`, the frontend rejects the option with a 400 when the request has a media URL, including a `data:` URL, and ignores it when the request's only media are UUID-only images. vLLM then uses the cached image.
+The vLLM worker pastes a transparent image on a white background, as vLLM does. A separate encode worker and the Python chat processor do the same. A request can choose another colour, as in vLLM, with `"media_io_kwargs": {"image": {"rgba_background_color": [255, 0, 0]}}`.
+
+The worker also uses a colour set on it with vLLM's `--media-io-kwargs '{"image": {"rgba_background_color": [255, 0, 0]}}'`, and a request colour overrides it. A separate encode worker uses the colour set with its own `--media-io-kwargs`, so set the same option on both workers. The vLLM worker sends an image to the encode worker only when both its own colour and the request's colour are white. Otherwise it loads the image itself.
+
+For Inkling 2, the vLLM worker uses a gray checkerboard when no server colour is set. An explicit server colour replaces it, including white.
+
+With `--frontend-decoding`, the frontend rejects a request's `media_io_kwargs` image option with a 400 when the request has a media URL, including a `data:` URL, and ignores it when the request's only media are UUID-only images. vLLM then uses the cached image.
 
 #### Aggregated Serving
 

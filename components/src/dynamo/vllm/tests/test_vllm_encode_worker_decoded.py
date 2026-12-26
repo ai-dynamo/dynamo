@@ -71,7 +71,9 @@ def _image_loader_class_reading_current_env() -> type:
     return module.ImageLoader
 
 
-def _encode_handler_with_cache_env(monkeypatch, cache_size_env) -> EncodeWorkerHandler:
+def _encode_handler_with_cache_env(
+    monkeypatch, cache_size_env, media_io_kwargs: dict | None = None
+) -> EncodeWorkerHandler:
     """Run the real ``EncodeWorkerHandler.__init__`` with the heavy parts stubbed."""
     monkeypatch.setenv("DYN_MM_IMAGE_CACHE_SIZE", cache_size_env)
 
@@ -94,6 +96,7 @@ def _encode_handler_with_cache_env(monkeypatch, cache_size_env) -> EncodeWorkerH
         model="model",
         trust_remote_code=False,
         enforce_eager=True,
+        media_io_kwargs=media_io_kwargs or {},
     )
     return EncodeWorkerHandler(engine_args, EmbeddingTransferMode.LOCAL)
 
@@ -125,8 +128,15 @@ async def test_encode_worker_image_cache_capacity_follows_env(
 
 
 @pytest.mark.asyncio
-async def test_encode_worker_image_matches_vllm_loader(monkeypatch):
-    handler = _encode_handler_with_cache_env(monkeypatch, "8")
+@pytest.mark.parametrize(
+    "image_kwargs",
+    [{}, {"rgba_background_color": [255, 0, 0]}],
+    ids=["default", "server_red"],
+)
+async def test_encode_worker_image_matches_vllm_loader(monkeypatch, image_kwargs):
+    handler = _encode_handler_with_cache_env(
+        monkeypatch, "8", media_io_kwargs={"image": image_kwargs}
+    )
     image = Image.new("RGBA", (4, 2))
     image.putpixel((0, 0), (0, 0, 0, 255))
     buf = BytesIO()
@@ -134,10 +144,30 @@ async def test_encode_worker_image_matches_vllm_loader(monkeypatch):
     content = buf.getvalue()
     url = "data:image/png;base64," + base64.b64encode(content).decode()
 
-    loaded = await handler.image_loader.load_image(url)
+    try:
+        loaded = await handler.image_loader.load_image(url)
+    finally:
+        handler.cleanup()
+        await handler.send_complete_checker_task
 
-    expected = ImageMediaIO(image_mode="RGB").load_bytes(content).media
+    expected = ImageMediaIO(image_mode="RGB", **image_kwargs).load_bytes(content).media
     assert (loaded.mode, loaded.tobytes()) == (expected.mode, expected.tobytes())
+
+
+@pytest.mark.parametrize(
+    "image_kwargs",
+    [
+        pytest.param({"rgba_background_color": [256, 0, 0]}, id="out_of_range"),
+        pytest.param({"image_mode": "RGBA"}, id="keep_alpha"),
+    ],
+)
+def test_encode_worker_rejects_malformed_server_image_media_io_kwargs(
+    monkeypatch, image_kwargs
+):
+    with pytest.raises(ValueError, match="--media-io-kwargs"):
+        _encode_handler_with_cache_env(
+            monkeypatch, "8", media_io_kwargs={"image": image_kwargs}
+        )
 
 
 def test_prepare_embedding_transfers_coalesces_uneven_images():
