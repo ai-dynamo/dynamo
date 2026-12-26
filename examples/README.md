@@ -49,6 +49,7 @@ If you want to see advanced, framework-specific deployment patterns and best pra
 ## Use Case Examples
 
 - **[Nemotron Speech Cascaded Pipeline](nemotron_speech_cascaded_pipeline/README.md)** - OpenAI-compatible realtime ASR and streaming TTS adapters for NVIDIA Speech NIMs serving Nemotron models
+- **[Rollout Pools per GPU Type](rl/gpu-type-pools/README.md)** - Experimental: serves one reinforcement learning (RL) policy from one Dynamo pool per GPU type and updates every pool's weights in one cycle
 
 ## Deployment Examples
 

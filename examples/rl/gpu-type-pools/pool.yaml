@@ -1,0 +1,138 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# One rollout pool: a frontend plus vLLM workers on one GPU type.
+# Render once per GPU type with envsubst; see README.md.
+#
+# Variables:
+#   POOL_NAME          short pool name, unique in the Kubernetes namespace, for
+#                      example h100 or gb200.
+#   GPU_PRODUCT        value of the nvidia.com/gpu.product node label for this pool.
+#   FRONTEND_IMAGE     Dynamo frontend image, 1.8.0 or later, for example
+#                      nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.8.0.
+#   DYNAMO_IMAGE       Dynamo vLLM runtime image of the same version, for example
+#                      nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0.
+#   WORKERS_PER_POOL   number of single-GPU workers in this pool.
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: rl-pool-${POOL_NAME}
+spec:
+  backendFramework: vllm
+  components:
+    - name: Frontend
+      type: frontend
+      replicas: 1
+      podTemplate:
+        metadata:
+          labels:
+            dynamo.nvidia.com/rl-pool: ${POOL_NAME}
+            dynamo.nvidia.com/rl-role: frontend
+        spec:
+          containers:
+            - name: main
+              image: ${FRONTEND_IMAGE}
+              env:
+                # Serve GET /v1/rl/workers on a separate port so the harness can
+                # find every worker of this pool and its control URL.
+                - name: DYN_ENABLE_RL
+                  value: "true"
+                - name: DYN_RL_PORT
+                  value: "8001"
+    - name: worker
+      type: worker
+      replicas: ${WORKERS_PER_POOL}
+      podTemplate:
+        spec:
+          nodeSelector:
+            nvidia.com/gpu.product: ${GPU_PRODUCT}
+          tolerations:
+            - key: nvidia.com/gpu
+              operator: Exists
+              effect: NoSchedule
+            # Some clusters taint Arm nodes, for example GB200 nodes.
+            - key: kubernetes.io/arch
+              operator: Exists
+              effect: NoSchedule
+          initContainers:
+            # Two public checkpoints stand in for two policy versions. In a real run,
+            # mount the volume your trainer writes checkpoints to instead.
+            - name: fetch-checkpoints
+              image: ${DYNAMO_IMAGE}
+              command:
+                - python3
+                - -c
+                - |
+                  from huggingface_hub import snapshot_download
+                  snapshot_download("Qwen/Qwen3-0.6B-Base", local_dir="/checkpoints/v1")
+                  snapshot_download("Qwen/Qwen3-0.6B", local_dir="/checkpoints/v2")
+              env:
+                - name: HF_HOME
+                  value: /checkpoints/.hf-home
+              envFrom:
+                - secretRef:
+                    name: hf-token-secret
+                    optional: true
+              volumeMounts:
+                - name: checkpoints
+                  mountPath: /checkpoints
+          containers:
+            - name: main
+              image: ${DYNAMO_IMAGE}
+              command:
+                - python3
+                - -m
+                - dynamo.vllm
+              args:
+                - --model
+                - /checkpoints/v1
+                - --served-model-name
+                - policy
+                - --dtype
+                - bfloat16
+                # Registers the worker for /v1/rl/workers discovery.
+                - --enable-rl
+              env:
+                # The operator turns on canary health checks. A paused worker
+                # rejects the canary request, so its liveness probe fails and
+                # Kubernetes restarts it about 30 s into a pause. The restarted
+                # worker is no longer paused and serves its startup checkpoint.
+                - name: DYN_HEALTH_CHECK_ENABLED
+                  value: "false"
+              resources:
+                limits:
+                  nvidia.com/gpu: "1"
+              volumeMounts:
+                - name: checkpoints
+                  mountPath: /checkpoints
+          volumes:
+            - name: checkpoints
+              emptyDir:
+                sizeLimit: 10Gi
+---
+# The operator's frontend Service exposes only port 8000. This Service exposes
+# the RL discovery port of this pool's frontend.
+apiVersion: v1
+kind: Service
+metadata:
+  name: rl-pool-${POOL_NAME}-rl
+spec:
+  selector:
+    dynamo.nvidia.com/rl-pool: ${POOL_NAME}
+    dynamo.nvidia.com/rl-role: frontend
+  ports:
+    - name: rl
+      port: 8001
+      targetPort: 8001

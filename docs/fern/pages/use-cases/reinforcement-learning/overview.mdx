@@ -67,6 +67,9 @@ Kubernetes is optional for these RL integrations. Use it only when the selected 
   <Card title="Distribute and Update Rollout Weights" icon="regular database" href="weight-updates.md">
     Choose a trainer, artifact, or inference-peer source, then coordinate policy refresh and recovery.
   </Card>
+  <Card title="Run Rollouts Across GPU Types" icon="regular microchip" href="gpu-type-pools.mdx">
+    Give each GPU type its own frontend and workers, send each group to one of them, and update every worker to the same weight version.
+  </Card>
   <Card title="Profile RL Rollouts" icon="regular chart-line" href="operations-and-simulation.md">
     Join framework records with Dynamo traces and metrics, inspect Perfetto timelines, and replay or simulate the serving workload.
   </Card>
