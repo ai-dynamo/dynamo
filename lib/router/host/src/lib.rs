@@ -94,7 +94,7 @@ pub use managed::ManagedKvRouter;
 pub use prefill_router::PrefillRouter;
 pub use routing_host::{EVERY_ROLE, check_hint_policies_route_on_kv_path};
 pub use routing_host::{
-    KvPushRouter, LlmDispatch, MultimodalCache, RoutingHost, RoutingHostBuilder,
+    KvPushRouter, LlmDispatch, MultimodalCache, OutputBlockTracker, RoutingHost, RoutingHostBuilder,
 };
 
 use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
@@ -1951,6 +1951,46 @@ impl KvRouter {
         Ok(())
     }
 
+    /// The output-block tracker for one booked request, or `None` when
+    /// `router_track_output_blocks` is off.
+    pub fn output_block_tracker(
+        &self,
+        isl_tokens: usize,
+        expected_output_tokens: Option<u32>,
+    ) -> Option<OutputBlockTracker> {
+        self.kv_router_config.router_track_output_blocks.then(|| {
+            OutputBlockTracker::new(
+                true,
+                isl_tokens,
+                self.block_size as usize,
+                expected_output_tokens,
+            )
+        })
+    }
+
+    /// Report the output tokens generated so far for a request booked with
+    /// [`Self::add_request`]. The booking's worker gains load each time the
+    /// output fills into a new block. Never waits for the scheduler's admission
+    /// actor, so a caller can report from its response stream; a request that
+    /// is already freed is left alone.
+    pub fn record_output_tokens(
+        &self,
+        request_id: &str,
+        tracker: &mut OutputBlockTracker,
+        output_tokens: usize,
+    ) -> Result<(), SequenceError> {
+        let Some(update) = tracker.observe(output_tokens) else {
+            return Ok(());
+        };
+        let Some(booking) = self.request_leases.touch_current_booking(request_id) else {
+            return Ok(());
+        };
+        self.selection
+            .scheduler()
+            .add_output_blocks_if_booking_sync(&booking, update.num_blocks, update.decay_fraction)
+            .map(|_| ())
+    }
+
     pub async fn free(&self, request_id: &str) -> Result<(), SequenceError> {
         if self.request_leases.finish_request(request_id).await {
             return Ok(());
@@ -3200,6 +3240,49 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    /// Output reported by request id lands on that request's booking, and a
+    /// report that arrives after the request was freed changes nothing.
+    #[tokio::test]
+    async fn record_output_tokens_updates_only_a_live_booking() {
+        let router = make_router(
+            "record-output-tokens",
+            HashMap::from([(0, ModelRuntimeConfig::default())]),
+            16,
+            SelectionPolicySource::Registry,
+            None,
+            None,
+            "decode",
+            KvRouterConfig {
+                use_kv_events: false,
+                skip_initial_worker_wait: true,
+                router_track_output_blocks: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let blocks = || async {
+            let loads = router
+                .get_potential_loads(&[], None, None, None, None)
+                .await
+                .unwrap();
+            loads[0].potential_decode_blocks
+        };
+        let tokens: Vec<u32> = (0..16).collect();
+        let worker = WorkerWithDpRank::new(0, 0);
+        router
+            .add_request("r".into(), &tokens, None, 0, None, worker, None, None, None)
+            .await;
+        let mut tracker = router.output_block_tracker(tokens.len(), None).unwrap();
+        assert_eq!(blocks().await, 1);
+        router.record_output_tokens("r", &mut tracker, 17).unwrap();
+        assert_eq!(blocks().await, 3);
+
+        router.free("r").await.unwrap();
+        router.record_output_tokens("r", &mut tracker, 64).unwrap();
+        assert_eq!(blocks().await, 0);
     }
 
     #[tokio::test]

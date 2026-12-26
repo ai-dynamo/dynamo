@@ -36,6 +36,8 @@ use crate::proto::envoy::r#type::v3::StatusCode;
 use crate::tokio_runtime::{self, TaskKind};
 use dynamo_frontend_protocols::nvext::HEADER_ELAPSED_SINCE_ARRIVAL_MS;
 use dynamo_kv_events::zmq_wire::DYNAMO_CACHE_SALT_PREFIX;
+use dynamo_router_host::OutputBlockTracker;
+use serde::{Deserialize, de::IgnoredAny};
 use serde_json::value::RawValue;
 
 /// State machine phases for the ext_proc stream.
@@ -92,6 +94,13 @@ struct RequestContext {
     /// Incomplete trailing SSE bytes awaiting the next chunk / EOS.
     sse_usage_buf: Vec<u8>,
 
+    /// From [`crate::picker::PickResult::output_tracker`]; output tokens are
+    /// counted only when it is set.
+    output_tracker: Option<OutputBlockTracker>,
+    /// Output tokens counted so far, and how many the picker was told of.
+    output_tokens: usize,
+    reported_output_tokens: usize,
+
     /// When the request headers arrived, for [`Stage::ReceiveBody`].
     headers_received_at: Option<Instant>,
     /// When the routing decision was ready, for [`Stage::FirstResponse`].
@@ -132,6 +141,9 @@ impl RequestContext {
             resp_trailer_resp: None,
             parsed_usage: None,
             sse_usage_buf: Vec::new(),
+            output_tracker: None,
+            output_tokens: 0,
+            reported_output_tokens: 0,
             headers_received_at: None,
             routed_at: None,
             connection_id: None,
@@ -608,6 +620,7 @@ impl<P: EndpointPicker> ExtProcServer<P> {
 
         ctx.body_routed = true;
         ctx.booking_id = result.reservation_id.clone();
+        ctx.output_tracker = result.output_tracker;
         ctx.target_endpoint = result.endpoint.clone();
         ctx.incoming_model_name = model;
         ctx.target_model_name = ctx.incoming_model_name.clone();
@@ -802,15 +815,7 @@ fn parse_unary_usage(body: &[u8]) -> Option<ResponseUsage> {
 /// Buffer SSE bytes across chunks; parse complete lines, keep the incomplete suffix.
 fn ingest_streaming_usage(ctx: &mut RequestContext, chunk: &[u8], end_of_stream: bool) {
     if end_of_stream {
-        if ctx.sse_usage_buf.is_empty() {
-            update_streaming_usage(ctx, chunk);
-        } else {
-            ctx.sse_usage_buf.extend_from_slice(chunk);
-            if let Some(usage) = parse_streaming_usage(&ctx.sse_usage_buf) {
-                ctx.parsed_usage = Some(usage);
-            }
-            ctx.sse_usage_buf.clear();
-        }
+        ingest_complete_sse(ctx, chunk);
         return;
     }
 
@@ -819,21 +824,126 @@ fn ingest_streaming_usage(ctx: &mut RequestContext, chunk: &[u8], end_of_stream:
         return;
     };
 
-    if ctx.sse_usage_buf.is_empty() {
-        update_streaming_usage(ctx, &chunk[..complete_len]);
-    } else {
-        ctx.sse_usage_buf.extend_from_slice(&chunk[..complete_len]);
-        if let Some(usage) = parse_streaming_usage(&ctx.sse_usage_buf) {
-            ctx.parsed_usage = Some(usage);
-        }
-        ctx.sse_usage_buf.clear();
-    }
+    ingest_complete_sse(ctx, &chunk[..complete_len]);
     buffer_incomplete_sse(&mut ctx.sse_usage_buf, &chunk[complete_len..]);
 }
 
-fn update_streaming_usage(ctx: &mut RequestContext, complete: &[u8]) {
-    if let Some(usage) = parse_streaming_usage(complete) {
+/// Read complete SSE lines, joined to the incomplete line buffered before them.
+fn ingest_complete_sse(ctx: &mut RequestContext, complete: &[u8]) {
+    if ctx.sse_usage_buf.is_empty() {
+        read_sse_events(ctx, complete);
+        return;
+    }
+    let mut buffered = std::mem::take(&mut ctx.sse_usage_buf);
+    buffered.extend_from_slice(complete);
+    read_sse_events(ctx, &buffered);
+    buffered.clear();
+    ctx.sse_usage_buf = buffered;
+}
+
+fn read_sse_events(ctx: &mut RequestContext, events: &[u8]) {
+    if let Some(usage) = parse_streaming_usage(events) {
         ctx.parsed_usage = Some(usage);
+    }
+    if ctx.output_tracker.is_some() {
+        ctx.output_tokens = count_output_tokens(ctx.output_tokens, events);
+    }
+}
+
+/// The fields of a streamed chat or text completion event that show how many
+/// tokens it carries.
+#[derive(Deserialize)]
+struct OutputEvent<'a> {
+    #[serde(borrow, default)]
+    choices: Vec<OutputChoice<'a>>,
+    usage: Option<OutputUsage>,
+    nvext: Option<OutputNvExt>,
+}
+
+#[derive(Deserialize)]
+struct OutputChoice<'a> {
+    #[serde(borrow)]
+    text: Option<&'a RawValue>,
+    #[serde(borrow)]
+    delta: Option<OutputDelta<'a>>,
+}
+
+#[derive(Deserialize)]
+struct OutputDelta<'a> {
+    #[serde(borrow)]
+    content: Option<&'a RawValue>,
+    #[serde(borrow)]
+    reasoning_content: Option<&'a RawValue>,
+    #[serde(borrow)]
+    tool_calls: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct OutputUsage {
+    completion_tokens: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct OutputNvExt {
+    completion_token_ids: Option<Vec<IgnoredAny>>,
+}
+
+impl OutputChoice<'_> {
+    fn has_output(&self) -> bool {
+        let delta = self.delta.as_ref();
+        [
+            self.text,
+            delta.and_then(|delta| delta.content),
+            delta.and_then(|delta| delta.reasoning_content),
+            delta.and_then(|delta| delta.tool_calls),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|value| !matches!(value.get(), "\"\"" | "[]"))
+    }
+}
+
+/// Advance `total` by the output tokens in complete SSE `data:` lines.
+///
+/// `usage.completion_tokens` is a running total and settles the count when an
+/// event carries it. Otherwise an event adds its `nvext.completion_token_ids`,
+/// or, without those, one token per choice with output: a lower bound, because
+/// one event can carry several tokens.
+fn count_output_tokens(mut total: usize, events: &[u8]) -> usize {
+    let Ok(text) = std::str::from_utf8(events) else {
+        return total;
+    };
+    for line in text.lines() {
+        let Some(payload) = line.trim_start().strip_prefix("data:") else {
+            continue;
+        };
+        let Ok(event) = serde_json::from_str::<OutputEvent>(payload.trim()) else {
+            continue;
+        };
+        if let Some(completion_tokens) = event.usage.and_then(|usage| usage.completion_tokens) {
+            total = total.max(completion_tokens);
+        } else if let Some(ids) = event.nvext.and_then(|nvext| nvext.completion_token_ids) {
+            total += ids.len();
+        } else {
+            total += event
+                .choices
+                .iter()
+                .filter(|choice| choice.has_output())
+                .count();
+        }
+    }
+    total
+}
+
+/// Tell the picker how much output the response has generated, if that grew.
+fn report_output_tokens<P: EndpointPicker>(picker: &P, ctx: &mut RequestContext) {
+    if ctx.output_tokens == ctx.reported_output_tokens {
+        return;
+    }
+    ctx.reported_output_tokens = ctx.output_tokens;
+    if let Some(tracker) = ctx.output_tracker.as_mut() {
+        let booking_id = ctx.booking_id.as_deref().unwrap_or(&ctx.request_id);
+        picker.on_output_tokens(booking_id, tracker, ctx.output_tokens);
     }
 }
 
@@ -1092,8 +1202,6 @@ impl<P: EndpointPicker> ExternalProcessor for ExtProcServer<P> {
                                 });
                             }
 
-                            // TODO(epp-output-tracking): Parse generated-token progress and
-                            // update router output blocks instead of tracking only phase changes.
                             if ctx.model_server_streaming {
                                 ExtProcServer::<P>::handle_response_body(&mut ctx, body);
                             } else {
@@ -1135,6 +1243,8 @@ impl<P: EndpointPicker> ExternalProcessor for ExtProcServer<P> {
                             return Ok(());
                         }
                     }
+                    // After the chunk is forwarded, so bookkeeping never delays it.
+                    report_output_tokens(&*picker, &mut ctx);
 
                     if ctx.state == StreamState::RequestEvicted {
                         ctx.trace.outcome = Some(Outcome::Evicted);
@@ -1663,6 +1773,255 @@ mod tests {
         assert_eq!(usage.cached_tokens, Some(4));
     }
 
+    #[test]
+    fn count_output_tokens_prefers_exact_counts() {
+        for (total, events, expected) in [
+            // The role-only first event and the finish event carry no output.
+            (
+                0,
+                r#"data: {"choices":[{"delta":{"role":"assistant","content":""}}]}"#,
+                0,
+            ),
+            (
+                3,
+                r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":null}"#,
+                3,
+            ),
+            (
+                3,
+                r#"data: {"choices":[{"delta":{"content":"a \"b\""}}]}"#,
+                4,
+            ),
+            (
+                3,
+                r#"data: {"choices":[{"delta":{"content":null,"reasoning_content":"x"}}]}"#,
+                4,
+            ),
+            (
+                3,
+                r#"data: {"choices":[{"text":"a"},{"text":"b"},{"text":""}]}"#,
+                5,
+            ),
+            // One event that groups several tokens.
+            (
+                3,
+                r#"data: {"choices":[{"delta":{"content":"abc"}}],"nvext":{"completion_token_ids":[1,2,3]}}"#,
+                6,
+            ),
+            // `usage` is a running total, not an increment.
+            (
+                3,
+                r#"data: {"choices":[{"delta":{"content":"a"}}],"usage":{"completion_tokens":9}}"#,
+                9,
+            ),
+            (
+                9,
+                "data: {\"choices\":[{\"text\":\"a\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"completion_tokens\":40}}\n\ndata: [DONE]",
+                40,
+            ),
+            (3, "event: ping\ndata: not json", 3),
+        ] {
+            assert_eq!(
+                count_output_tokens(total, events.as_bytes()),
+                expected,
+                "{events}"
+            );
+        }
+    }
+
+    /// Books every request on worker 7 of a real `KvRouter`.
+    struct RouterPicker {
+        router: dynamo_router_host::KvRouter,
+        expected_output_tokens: Option<u32>,
+    }
+
+    impl RouterPicker {
+        async fn new(track_output_blocks: bool, expected_output_tokens: Option<u32>) -> Self {
+            use dynamo_kv_router::config::KvRouterConfig;
+            use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
+            use dynamo_router_host::{KvRouter, SelectionPolicySource};
+            use dynamo_router_protocol::worker_type::WorkerType;
+            use dynamo_runtime::{
+                DistributedRuntime, Runtime, distributed::DistributedConfig,
+                traits::DistributedRuntimeProvider,
+            };
+
+            let runtime = Runtime::from_current().unwrap();
+            let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local())
+                .await
+                .unwrap();
+            let endpoint = drt
+                .drt()
+                .namespace(format!("epp-output-blocks-{}", uuid::Uuid::new_v4()))
+                .unwrap()
+                .component("workers")
+                .unwrap()
+                .endpoint("generate");
+            let client = endpoint.client().await.unwrap();
+            let (_workers_tx, workers_rx) =
+                tokio::sync::watch::channel(HashMap::from([(7, ModelRuntimeConfig::default())]));
+            let config = KvRouterConfig {
+                use_kv_events: false,
+                skip_initial_worker_wait: true,
+                router_track_output_blocks: track_output_blocks,
+                ..Default::default()
+            };
+            let router = KvRouter::new_with_worker_role(
+                endpoint,
+                client,
+                workers_rx,
+                None,
+                16,
+                SelectionPolicySource::Registry,
+                Some(config),
+                None,
+                Some(WorkerType::Decode),
+                "decode",
+                None,
+                0,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            Self {
+                router,
+                expected_output_tokens,
+            }
+        }
+
+        async fn decode_blocks(&self) -> usize {
+            let loads = self
+                .router
+                .get_potential_loads(&[], None, None, None, None)
+                .await
+                .unwrap();
+            loads[0].potential_decode_blocks
+        }
+    }
+
+    #[tonic::async_trait]
+    impl EndpointPicker for RouterPicker {
+        async fn pick(&self, _: &RequestInfo, _: &[Endpoint]) -> Result<PickResult, PickError> {
+            let tokens: Vec<u32> = (0..16).collect();
+            self.router
+                .add_request(
+                    "booking".into(),
+                    &tokens,
+                    None,
+                    0,
+                    self.expected_output_tokens,
+                    dynamo_router_protocol::worker::WorkerWithDpRank::new(7, 0),
+                    None,
+                    None,
+                    None,
+                )
+                .await;
+            Ok(PickResult {
+                endpoint: "1.2.3.4:80".into(),
+                reservation_id: Some("booking".into()),
+                output_tracker: self
+                    .router
+                    .output_block_tracker(tokens.len(), self.expected_output_tokens),
+                ..Default::default()
+            })
+        }
+        fn on_output_tokens(
+            &self,
+            booking_id: &str,
+            tracker: &mut OutputBlockTracker,
+            output_tokens: usize,
+        ) {
+            self.router
+                .record_output_tokens(booking_id, tracker, output_tokens)
+                .unwrap();
+        }
+        async fn on_request_complete(&self, booking_id: &str) {
+            self.router.free(booking_id).await.unwrap();
+        }
+    }
+
+    /// The worker's load grows while a streamed response generates, decays with
+    /// the expected output length, and drains when the stream ends.
+    #[tokio::test]
+    async fn streamed_output_grows_the_booked_workers_load() {
+        use crate::proto::envoy::service::ext_proc::v3::processing_response::Response;
+
+        // A 16-token prompt fills one 16-token block and 33 output tokens add
+        // three; an expected length of 66 is then half done.
+        for (track, expected_output_tokens, blocks) in
+            [(true, None, 4), (true, Some(66), 2), (false, None, 1)]
+        {
+            let picker = Arc::new(RouterPicker::new(track, expected_output_tokens).await);
+            let (requests, rx) = mpsc::channel(8);
+            let mut responses = connect(picker.clone())
+                .await
+                .process(ReceiverStream::new(rx))
+                .await
+                .unwrap()
+                .into_inner();
+
+            let ids = (0..32)
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let output = format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"a\"}}}}],\"nvext\":{{\"completion_token_ids\":[{ids}]}}}}\n\n\
+                 data: {{\"choices\":[{{\"delta\":{{\"content\":\"b\"}}}}]}}\n\n"
+            );
+            let body = |body: &str| ProcessingRequest {
+                request: Some(ProcReq::ResponseBody(HttpBody {
+                    body: body.as_bytes().to_vec(),
+                    end_of_stream: false,
+                })),
+                ..Default::default()
+            };
+            for request in request_only_stream("r1") {
+                requests.send(request).await.unwrap();
+            }
+            requests
+                .send(ProcessingRequest {
+                    request: Some(ProcReq::ResponseHeaders(HttpHeaders {
+                        headers: Some(HeaderMap {
+                            headers: vec![HeaderValue {
+                                key: "content-type".into(),
+                                value: "text/event-stream".into(),
+                                raw_value: vec![],
+                            }],
+                        }),
+                        end_of_stream: false,
+                    })),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            // The server reports a chunk before it reads the next message, so
+            // the second chunk's reply means the first one was counted.
+            requests.send(body(&output)).await.unwrap();
+            requests.send(body(": ping\n\n")).await.unwrap();
+            let mut body_replies = 0;
+            while body_replies < 2 {
+                let reply = tokio::time::timeout(Duration::from_secs(5), responses.message())
+                    .await
+                    .expect("ext_proc reply")
+                    .unwrap()
+                    .expect("open stream");
+                if matches!(reply.response, Some(Response::ResponseBody(_))) {
+                    body_replies += 1;
+                }
+            }
+            assert_eq!(
+                picker.decode_blocks().await,
+                blocks,
+                "track={track} osl={expected_output_tokens:?}"
+            );
+
+            drop(requests);
+            while responses.message().await.unwrap().is_some() {}
+            assert_eq!(picker.decode_blocks().await, 0);
+        }
+    }
+
     /// RAII probe that records, on drop, that a `pick` future was torn down. A
     /// blocked `pick` that never resolves only drops when the server cancels it,
     /// so this observes the disconnect-cancellation path.
@@ -1775,7 +2134,9 @@ mod tests {
     }
 
     // Spin up a GRPC server and create a gRPC bi-directional stream
-    async fn connect(t: Arc<Tracker>) -> ExternalProcessorClient<tonic::transport::Channel> {
+    async fn connect<P: EndpointPicker>(
+        t: Arc<P>,
+    ) -> ExternalProcessorClient<tonic::transport::Channel> {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let svc = ExtProcServer::new(t).into_service();

@@ -67,6 +67,7 @@ pub(crate) use hosted::hosted_request;
 pub(crate) use kv::observe_request_inputs;
 use kv_selection::{RoutingRequestParts, SelectionOptions, WorkerSelection};
 use occupancy::HostedOccupancy;
+pub use request_guard::OutputBlockTracker;
 pub(crate) use request_guard::prompt_private_blocks;
 use request_guard::{KvRequestCleanup, RequestGuard};
 

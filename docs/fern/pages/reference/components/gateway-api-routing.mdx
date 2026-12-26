@@ -127,7 +127,12 @@ Gateway topology.
 </ParamField>
 
 <ParamField path="DYN_ROUTER_TRACK_OUTPUT_BLOCKS" type="boolean" default="false">
-  Predicts output blocks during generation and decays them as requests make progress.
+  Adds the KV blocks a streamed response generates to its worker's load until the request ends. With
+  `nvext.agent_hints.osl`, those blocks decay as the request nears that length. Requires
+  `DYN_ROUTER_TRACK_ACTIVE_BLOCKS`. The EPP reads the token count from `usage` or
+  `nvext.completion_token_ids` when a response event carries one, and otherwise counts one token per
+  event, which undercounts events that group several tokens. Set `stream_options.continuous_usage_stats`
+  on requests for exact counts throughout the stream.
 </ParamField>
 
 <ParamField path="DYN_ROUTER_TRACK_PREFILL_TOKENS" type="boolean" default="true">
