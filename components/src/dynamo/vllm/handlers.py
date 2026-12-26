@@ -1126,6 +1126,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
 
     _benchmark_results: Optional[dict] = None
     max_output_tokens: int | None = None
+    _endpoint_unregistered: bool = False
     _scale_ep_in_progress: bool = False
     # get_ep_capacity single-flight state; see the comment at its call site.
     # run_in_executor hands back an asyncio Future, not a concurrent.futures one.
@@ -1223,6 +1224,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         self.dp_range = get_dp_range_for_worker(self.engine_client.vllm_config)
         self._pause_controller = VllmEnginePauseController(self.engine_client)
         self._pause_lock = asyncio.Lock()
+        self._endpoint_unregistered = False
         self._multimodal_request_processor = VllmMultimodalRequestProcessor(
             model=config.model_source_path,
             engine_client=engine,
@@ -1432,12 +1434,13 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                     "message": "wake_up required before retrying sleep",
                 }
 
-            unregistered = False
             try:
                 # Step 1: Unregister endpoint instance before memory transitions.
                 if self.generate_endpoint is not None:
+                    # Set before awaiting: a discovery write can apply removal
+                    # and still raise, so rollback must attempt re-registration.
+                    self._endpoint_unregistered = True
                     await self.generate_endpoint.unregister_endpoint_instance()
-                    unregistered = True
                     logger.info(
                         "[Sleep] Unregistered endpoint from discovery - worker removed from routing pool"
                     )
@@ -1457,16 +1460,18 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             except Exception as e:
                 logger.error(f"Failed to sleep engine: {e}")
                 # If pause rolled back cleanly the engine is serving-safe again,
-                # but discovery still shows us unregistered and wake_up will
-                # early-return. Re-register so the worker rejoins the routing pool.
+                # but discovery still shows us unregistered. Re-register so the
+                # worker rejoins the routing pool; if re-registration fails,
+                # _endpoint_unregistered stays True so wake_up can retry it.
                 if (
-                    unregistered
+                    self._endpoint_unregistered
                     and not self._pause_controller.is_paused
                     and not self._pause_controller.needs_resume_recovery
                     and self.generate_endpoint is not None
                 ):
                     try:
                         await self.generate_endpoint.register_endpoint_instance()
+                        self._endpoint_unregistered = False
                         logger.info(
                             "[Sleep] Re-registered endpoint after failed sleep rollback"
                         )
@@ -1795,14 +1800,20 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         tags = body.get("tags")
         async with self._pause_lock:
             needs_recovery = self._pause_controller.needs_resume_recovery
-            if not self._pause_controller.is_paused and not needs_recovery:
+            if (
+                not self._pause_controller.is_paused
+                and not needs_recovery
+                and not self._endpoint_unregistered
+            ):
                 return {"status": "ok", "message": "Engine already awake"}
 
             try:
                 # Step 1: Wake engine first - must be ready before accepting requests
-                await self._pause_controller.resume(tags)
+                if self._pause_controller.is_paused or needs_recovery:
+                    await self._pause_controller.resume(tags)
                 if self.generate_endpoint is not None:
                     await self.generate_endpoint.register_endpoint_instance()
+                    self._endpoint_unregistered = False
                     logger.info(
                         "[Wake] Re-registered endpoint to discovery - worker added back to routing pool"
                     )

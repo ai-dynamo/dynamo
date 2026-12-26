@@ -333,6 +333,7 @@ class HandlerBase(BaseGenerativeHandler):
     """
 
     max_output_tokens: Optional[int] = None
+    _endpoint_unregistered: bool = False
 
     def __init__(self, config: RequestHandlerConfig):
         self.engine = config.engine
@@ -375,6 +376,7 @@ class HandlerBase(BaseGenerativeHandler):
         self._no_inflight_requests.set()
         self._pause_controller = TRTLLMEnginePauseController(config.engine)
         self._reject_new_requests = False
+        self._endpoint_unregistered = False
         self._engine_death_shutdown: Optional[asyncio.Task] = None
 
     def check_error(self, result: dict) -> bool:
@@ -453,6 +455,9 @@ class HandlerBase(BaseGenerativeHandler):
                 await self._set_reject_new_requests(True)
 
                 if self.generate_endpoint is not None:
+                    # Set before awaiting: a discovery write can apply removal
+                    # and still raise, so rollback must attempt re-registration.
+                    self._endpoint_unregistered = True
                     await self.generate_endpoint.unregister_endpoint_instance()
 
                 timeout_s = float(body.get("timeout_s", 30.0))
@@ -479,8 +484,21 @@ class HandlerBase(BaseGenerativeHandler):
                             "status": "error",
                             "message": (f"{exc}; rollback resume failed: {resume_exc}"),
                         }
-                if self.generate_endpoint is not None:
-                    await self.generate_endpoint.register_endpoint_instance()
+                if self._endpoint_unregistered and self.generate_endpoint is not None:
+                    try:
+                        await self.generate_endpoint.register_endpoint_instance()
+                        self._endpoint_unregistered = False
+                    except Exception as reg_exc:
+                        logger.error(
+                            "release_memory_occupation rollback re-register failed: %s",
+                            reg_exc,
+                        )
+                        return {
+                            "status": "error",
+                            "message": (
+                                f"{exc}; rollback re-register failed: {reg_exc}"
+                            ),
+                        }
                 await self._set_reject_new_requests(False)
                 return {"status": "error", "message": str(exc)}
 
@@ -493,14 +511,21 @@ class HandlerBase(BaseGenerativeHandler):
             needs_recovery = self._controller_needs_resume_recovery(
                 self._pause_controller
             )
-            if not self._pause_controller.is_paused and not needs_recovery:
+            if (
+                not self._pause_controller.is_paused
+                and not needs_recovery
+                and not self._endpoint_unregistered
+                and not self._reject_new_requests
+            ):
                 return {"status": "ok", "message": "Memory already resumed"}
 
             try:
-                await self._pause_controller.resume(tags)
+                if self._pause_controller.is_paused or needs_recovery:
+                    await self._pause_controller.resume(tags)
 
                 if self.generate_endpoint is not None:
                     await self.generate_endpoint.register_endpoint_instance()
+                    self._endpoint_unregistered = False
 
                 await self._set_reject_new_requests(False)
                 self._pause_controller.mark_resumed()
