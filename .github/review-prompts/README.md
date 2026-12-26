@@ -65,3 +65,17 @@ guideline rule it enforces. The guideline owns the rules: change a rule there fi
 then update the check that cites it. The prompt also defines what a finding must
 contain, so that each one names the correction, and it keeps questions that only the
 author can answer, such as a metric's reader, separate from defects.
+
+## CI workflow review prompt
+
+The [CI workflow](ci-workflows.md) prompt is an advisory pilot for changes under
+`.github/workflows/`. In `.coderabbit.yaml`, a `path_instructions` entry and a
+`knowledge_base` entry with `applyTo` load it only for files matching
+`.github/workflows/**`, so other pull requests do not load it. The external review bot's
+routing is configured outside this repository. The concerns come from merged CI fixes
+rather than from review comments: a `skipped` check run passing a required check
+([#20368](https://github.com/ai-dynamo/dynamo/pull/20368)), deploy jobs running after a
+skipped upstream job ([#15394](https://github.com/ai-dynamo/dynamo/pull/15394)), and
+superseded docs runs that a missing `concurrency:` group let finish
+([#21055](https://github.com/ai-dynamo/dynamo/pull/21055)). Its findings are advisory
+and must be tied to changed lines.
