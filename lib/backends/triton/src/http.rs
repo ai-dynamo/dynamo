@@ -44,12 +44,24 @@ impl HttpClient {
                 "invalid Triton HTTP endpoint `{endpoint}`: {error}"
             ))
         })?;
-        let client = reqwest::Client::builder()
-            .connect_timeout(transport.connect_attempt_timeout)
-            .build()
-            .map_err(|error| {
-                invalid_argument(format!("could not configure Triton HTTP client: {error}"))
-            })?;
+        let mut builder =
+            reqwest::Client::builder().connect_timeout(transport.connect_attempt_timeout);
+        if endpoint.is_loopback() {
+            let default_policy = reqwest::redirect::Policy::default();
+            builder = builder
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                    if HttpEndpoint::is_loopback_url(attempt.url()) {
+                        default_policy.redirect(attempt)
+                    } else {
+                        attempt
+                            .error("Triton loopback client refused a redirect to non-loopback host")
+                    }
+                }));
+        }
+        let client = builder.build().map_err(|error| {
+            invalid_argument(format!("could not configure Triton HTTP client: {error}"))
+        })?;
         let client = Self {
             client,
             base,
@@ -486,6 +498,34 @@ pub(crate) mod tests {
             "{error}"
         );
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn loopback_http_client_keeps_redirects_local() {
+        let redirect = |location: &str| Reply {
+            status: "307 Temporary Redirect",
+            headers: vec![("Location", location.to_string())],
+            body: Vec::new(),
+        };
+        let (client, server) = http_client(vec![
+            redirect("/triton/ready"),
+            Reply::json("200 OK", serde_json::json!({})),
+            redirect("http://triton.example.invalid/ready"),
+        ])
+        .await;
+
+        assert!(client.model_ready("local").await.unwrap());
+        let error = tokio::time::timeout(Duration::from_secs(5), client.model_ready("remote"))
+            .await
+            .expect("remote redirect should fail promptly")
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("redirect to non-loopback"),
+            "{error}"
+        );
+
+        let requests = server.await.unwrap();
+        assert_eq!(requests[2].0, "GET /triton/ready HTTP/1.1");
     }
 
     #[tokio::test]
