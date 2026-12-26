@@ -280,6 +280,8 @@ spec:
             value: /hf-cache
           - name: DYN_HEALTH_CHECK_REQUEST_TIMEOUT
             value: '300'
+          - name: DYN_TCP_MAX_MESSAGE_SIZE
+            value: '2147483648'
           - name: SGLANG_FORCE_COARSE_WAR_BARRIER
             value: '1'
           - name: DYN_SELF_HOST_METADATA
@@ -512,6 +514,8 @@ spec:
             value: /hf-cache
           - name: DYN_HEALTH_CHECK_REQUEST_TIMEOUT
             value: '300'
+          - name: DYN_TCP_MAX_MESSAGE_SIZE
+            value: '2147483648'
           - name: SGLANG_FORCE_COARSE_WAR_BARRIER
             value: '1'
           - name: DYN_SELF_HOST_METADATA
