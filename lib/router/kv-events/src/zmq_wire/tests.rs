@@ -19,6 +19,8 @@ use dynamo_router_protocol::worker::WorkerWithDpRank;
 use super::filter::KvCacheSpecKind;
 use super::*;
 
+mod universal;
+
 #[test]
 fn sglang_map_with_wide_tokens_and_spans_decodes() {
     let wide = 1_u64 << 61;
