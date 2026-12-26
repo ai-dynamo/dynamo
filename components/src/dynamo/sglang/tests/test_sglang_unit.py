@@ -59,6 +59,7 @@ from dynamo.sglang.args import (
     _export_output_token_limit,
     _forward_pass_metrics_source,
     _normalize_multimodal_disaggregation_args,
+    _validate_native_chat_protocol,
     parse_args,
     should_fetch_model,
     use_modelexpress_remote_instance,
@@ -752,6 +753,184 @@ def _dcp_server_args_stub(**overrides):
     for name, value in overrides.items():
         setattr(stub, name, value)
     return stub
+
+
+@pytest.mark.parametrize("mode", ["null", "prefill", "decode"])
+@pytest.mark.parametrize(
+    "hf_config",
+    [
+        SimpleNamespace(model_type="ergo", architectures=[]),
+        SimpleNamespace(architectures=["ErgoForCausalLM"]),
+        SimpleNamespace(tokenizer_class="ErgoTokenizer"),
+    ],
+    ids=["model-type", "architecture", "tokenizer-class"],
+)
+def test_ergo_requires_initialized_worker_tokenizer(mode, hf_config):
+    server_args = _dcp_server_args_stub(
+        disaggregation_mode=mode,
+        skip_tokenizer_init=True,
+        served_model_name="neutral-served-name",
+        get_model_config=lambda: SimpleNamespace(hf_config=hf_config),
+    )
+
+    with pytest.raises(ValueError, match="--skip-tokenizer-init.*Ergo"):
+        _validate_native_chat_protocol(server_args)
+
+
+@pytest.mark.parametrize(
+    ("override", "error"),
+    [
+        ({"skip_tokenizer_init": True}, "--skip-tokenizer-init.*Ergo"),
+        ({"reasoning_parser": "qwen3"}, "Ergo requires the native ergo"),
+        ({"tool_call_parser": "qwen25"}, "Ergo requires the native ergo"),
+    ],
+)
+@pytest.mark.parametrize("path_field", ["tokenizer_path", "model_path"])
+def test_ergo_tokenizer_metadata_enforces_worker_protocol(
+    tmp_path, override, error, path_field
+):
+    (tmp_path / "tokenizer_config.json").write_text(
+        '{"tokenizer_class":"ErgoTokenizer"}'
+    )
+    server_args = _dcp_server_args_stub(
+        **{path_field: str(tmp_path)},
+        get_model_config=lambda: SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="llama")
+        ),
+        **override,
+    )
+    with pytest.raises(ValueError, match=error):
+        _validate_native_chat_protocol(server_args)
+
+
+def test_ergo_worker_tokenizer_requirement_does_not_use_served_model_name():
+    server_args = _dcp_server_args_stub(
+        skip_tokenizer_init=True,
+        served_model_name="ergo",
+        get_model_config=lambda: SimpleNamespace(
+            hf_config=SimpleNamespace(
+                model_type="llama", architectures=["LlamaForCausalLM"]
+            )
+        ),
+    )
+
+    _validate_native_chat_protocol(server_args)
+
+
+@pytest.mark.parametrize("field", ["reasoning_parser", "tool_call_parser"])
+def test_ergo_rejects_incompatible_native_worker_parsers(monkeypatch, field):
+    server_args = _dcp_server_args_stub(
+        **{field: "qwen3"},
+        get_model_config=lambda: SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["ErgoForCausalLM"])
+        ),
+    )
+    monkeypatch.setattr(sglang_args, "resolved_server_args", lambda args: args)
+
+    with pytest.raises(ValueError, match="Ergo requires the native ergo"):
+        _validate_native_chat_protocol(server_args)
+
+
+@pytest.mark.parametrize("parser", [None, "ergo"])
+def test_ergo_accepts_native_worker_defaults_and_explicit_parsers(monkeypatch, parser):
+    config_getter = Mock(side_effect=AssertionError("config should not be loaded"))
+    server_args = _dcp_server_args_stub(
+        reasoning_parser=parser, tool_call_parser=parser, get_model_config=config_getter
+    )
+    monkeypatch.setattr(sglang_args, "resolved_server_args", lambda args: args)
+
+    _validate_native_chat_protocol(server_args)
+
+    config_getter.assert_not_called()
+
+
+def test_ergo_worker_parser_validation_uses_resolved_auto_selection(monkeypatch):
+    server_args = _dcp_server_args_stub(
+        reasoning_parser="auto", tool_call_parser="auto"
+    )
+    monkeypatch.setattr(
+        sglang_args,
+        "resolved_server_args",
+        lambda _: SimpleNamespace(reasoning_parser="ergo", tool_call_parser="ergo"),
+    )
+
+    _validate_native_chat_protocol(server_args)
+
+
+def test_ergo_worker_parser_validation_preserves_other_model_parsers(monkeypatch):
+    server_args = _dcp_server_args_stub(
+        reasoning_parser="qwen3",
+        tool_call_parser="qwen25",
+        served_model_name="ergo",
+        get_model_config=lambda: SimpleNamespace(
+            hf_config=SimpleNamespace(
+                model_type="qwen3", architectures=["Qwen3ForCausalLM"]
+            )
+        ),
+    )
+    monkeypatch.setattr(sglang_args, "resolved_server_args", lambda args: args)
+
+    _validate_native_chat_protocol(server_args)
+
+
+@pytest.mark.parametrize("tokenizer_metadata", [b"{", b"[]", b"\xff"])
+def test_native_protocol_ignores_unusable_other_model_tokenizer_metadata(
+    tmp_path, tokenizer_metadata
+):
+    (tmp_path / "tokenizer_config.json").write_bytes(tokenizer_metadata)
+    server_args = _dcp_server_args_stub(
+        tokenizer_path=str(tmp_path),
+        skip_tokenizer_init=True,
+        reasoning_parser="qwen3",
+        get_model_config=lambda: SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="qwen3")
+        ),
+    )
+
+    _validate_native_chat_protocol(server_args)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["null", "prefill", "decode"])
+async def test_parse_args_rejects_ergo_skipped_worker_tokenizer(
+    monkeypatch, mock_sglang_cli, tmp_path, mode
+):
+    server_args = _dcp_server_args_stub(
+        disaggregation_mode=mode,
+        skip_tokenizer_init=True,
+        get_model_config=lambda: SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="ergo")
+        ),
+    )
+    monkeypatch.setattr(
+        "dynamo.sglang.args.ServerArgs.from_cli_args", lambda _: server_args
+    )
+    mock_sglang_cli(
+        "--model-path",
+        str(tmp_path),
+        "--disaggregation-mode",
+        mode,
+        "--skip-tokenizer-init",
+    )
+
+    with pytest.raises(ValueError, match="--skip-tokenizer-init.*Ergo"):
+        await parse_args(sys.argv[1:])
+
+
+@pytest.mark.parametrize("mode", ["null", "prefill", "decode"])
+def test_resolved_engine_args_reject_ergo_skipped_worker_tokenizer(mode):
+    server_args = _dcp_server_args_stub(disaggregation_mode=mode)
+    config = sglang_args.Config(server_args, _make_sglang_config())
+    engine_args = _dcp_server_args_stub(
+        disaggregation_mode=mode,
+        skip_tokenizer_init=True,
+        get_model_config=lambda: SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["ErgoForCausalLM"])
+        ),
+    )
+
+    with pytest.raises(ValueError, match="--skip-tokenizer-init.*Ergo"):
+        config.validate_engine_server_args(engine_args)
 
 
 @pytest.mark.asyncio
@@ -3851,6 +4030,50 @@ def _import_sglang_main_without_reconfiguring_logging(monkeypatch):
 
     sglang_main.configure_dynamo_logging = configure_dynamo_logging
     return sglang_main
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("invalid_flag", "error"),
+    [
+        ("--skip-tokenizer-init", "--skip-tokenizer-init.*Ergo"),
+        ("--reasoning-parser=qwen3", "Ergo requires the native ergo"),
+    ],
+)
+async def test_fpm_validates_ergo_protocol_after_resolution(
+    monkeypatch, tmp_path, invalid_flag, error
+):
+    monkeypatch.delenv(SNAPSHOT_CONTROL_DIR_ENV, raising=False)
+    main_mod = _import_sglang_main_without_reconfiguring_logging(monkeypatch)
+    events = []
+    monkeypatch.setattr(main_mod, "load_plugins", lambda: events.append("plugins"))
+
+    def resolve_once(server_args):
+        events.append("resolve")
+        override_server_args(server_args, "test.native_ergo", quantization=None)
+
+    def model_config(server_args):
+        events.append("model_config")
+        assert resolved_server_args(server_args).quantization is None
+        return SimpleNamespace(hf_config=SimpleNamespace(model_type="ergo"))
+
+    monkeypatch.setattr(sglang_args.ServerArgs, "resolve_once", resolve_once)
+    monkeypatch.setattr(sglang_args, "get_sglang_model_config", model_config)
+    config = await parse_args(
+        [
+            "--model",
+            str(tmp_path),
+            "--quantization=unquant",
+            "--enable-forward-pass-metrics",
+            invalid_flag,
+        ]
+    )
+    assert events == []
+
+    with pytest.raises(ValueError, match=error):
+        main_mod._resolve_server_args_for_fpm(config)
+
+    assert events == ["plugins", "resolve", "model_config"]
 
 
 @pytest.mark.asyncio

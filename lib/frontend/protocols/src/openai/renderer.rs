@@ -56,11 +56,17 @@ impl OAIChatLikeRequest for NvCreateChatCompletionRequest {
     }
 
     fn template_tools(&self) -> Option<minijinja::value::Value> {
-        self.native_template_tools()
+        self.renderer_template_tools()
     }
 
     fn raw_tools(&self) -> Option<Value> {
-        self.inner.tools.as_ref().map(Value::from_serialize)
+        if let Some(tools) = self.declared_template_tools() {
+            return Some(Value::from_serialize(tools));
+        }
+        self.chat_template_tools
+            .as_deref()
+            .or(self.inner.tools.as_deref())
+            .map(Value::from_serialize)
     }
 
     fn tool_choice(&self) -> Option<Value> {
@@ -75,6 +81,10 @@ impl OAIChatLikeRequest for NvCreateChatCompletionRequest {
             .response_format
             .as_ref()
             .map(Value::from_serialize)
+    }
+
+    fn continue_final_message(&self) -> bool {
+        self.common.continue_final_message == Some(true)
     }
 
     fn should_add_generation_prompt(&self) -> bool {

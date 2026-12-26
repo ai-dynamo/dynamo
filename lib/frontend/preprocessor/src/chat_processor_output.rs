@@ -99,6 +99,7 @@ impl ParsedOutput {
             engine_data: self.engine_data,
             routing_data: None,
             jailed_text: None,
+            token_parser_output: None,
         };
         let parts = MessageParts {
             delta: self.delta,

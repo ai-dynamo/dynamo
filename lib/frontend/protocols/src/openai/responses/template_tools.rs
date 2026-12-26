@@ -663,6 +663,13 @@ impl NvCreateChatCompletionRequest {
             }
         }
         if let Some(context) = &self.responses_tools {
+            // Preserve canonical prompt aliases separately from the native view
+            // and the allowlist-restricted callable tools.
+            if let Some(catalog) = self.declared_template_tools()
+                && value.get("tools") != Some(&catalog)
+            {
+                value["responses_declared_template_tools"] = catalog;
+            }
             if let Some(template_tools) = self.native_template_tools() {
                 // This catalog is renderer-only: Python chooses it after resolving
                 // the active template. Keep worker serialization unchanged and
@@ -736,11 +743,16 @@ impl NvCreateChatCompletionRequest {
 
     pub(crate) fn declared_template_tools(&self) -> Option<serde_json::Value> {
         let context = self.responses_tools.as_ref()?;
-        let declared: Vec<_> = self
-            .template_catalog()?
+        // Loaded tools share the same resolved aliases as callable tools. Keep
+        // the complete catalog here; allowed_tools limits only inner.tools.
+        let declared: Vec<_> = context
+            .tools
             .iter()
             .map(|tool| tool.inner.clone())
             .collect();
+        if declared.is_empty() {
+            return None;
+        }
         let names = if context.native {
             context.names.native()
         } else {
@@ -748,6 +760,22 @@ impl NvCreateChatCompletionRequest {
         };
         let tools = super::convert_tools(&declared, &names).expect("validated declared registry");
         Some(serde_json::to_value(tools).expect("typed tools serialize"))
+    }
+
+    pub(crate) fn renderer_template_tools(&self) -> Option<minijinja::Value> {
+        if self
+            .responses_tools
+            .as_ref()
+            .is_some_and(|context| !context.native)
+        {
+            // Flattened renderers need loaded tools and their resolved aliases,
+            // even when they prefer this view over raw_tools. Native renderers
+            // retain declarations with loaded schemas at their history position.
+            return self
+                .declared_template_tools()
+                .map(minijinja::Value::from_serialize);
+        }
+        self.native_template_tools()
     }
 
     pub(crate) fn native_template_tools(&self) -> Option<minijinja::Value> {

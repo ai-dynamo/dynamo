@@ -936,6 +936,7 @@ mod tests {
                 llm_metrics: None,
                 tool_call_completion: Vec::new(),
                 model_eos: Vec::new(),
+                token_parsed_choices: Default::default(),
             }),
             Annotated::from_data(NvCreateChatCompletionStreamResponse {
                 message_boundary: None,
@@ -967,6 +968,7 @@ mod tests {
                 llm_metrics: None,
                 tool_call_completion: Vec::new(),
                 model_eos: Vec::new(),
+                token_parsed_choices: Default::default(),
             }),
         ];
         for response in &responses {

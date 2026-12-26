@@ -8,6 +8,7 @@
 
 pub mod backend;
 pub mod chat_processor_output;
+mod chat_protocol;
 mod edit;
 pub mod media;
 pub(crate) mod mistral_grammar;
@@ -26,6 +27,7 @@ mod sglang_mm_prefix_tests;
 mod speculative_prefill;
 pub mod structural_tag;
 pub use structural_tag::structural_tag_parser_names;
+pub(crate) mod token_stream;
 pub mod tool_choice;
 
 #[cfg(test)]
@@ -90,7 +92,9 @@ use dynamo_model_card::local_model::runtime_config::{SGLANG_GENERATE_CAPABILITY,
 use dynamo_model_card::media_config::MediaDecoder;
 #[cfg(feature = "mm-routing")]
 use dynamo_model_card::model_card::ModelInfoType;
-use dynamo_model_card::model_card::{ModelDeploymentCard, ModelInfo, PromptFormatterArtifact};
+use dynamo_model_card::model_card::{
+    ChatCapabilities, ModelDeploymentCard, ModelInfo, PromptFormatterArtifact,
+};
 use dynamo_tokenizers::Encoding;
 
 use dynamo_parsers::{
@@ -407,6 +411,8 @@ impl PromptReasoningPrefill {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ToolProcessingRoute {
     Unified(&'static str),
+    /// Ordered events are already parsed before OpenAI delta projection.
+    TokenEvents,
     LegacyJail(Option<String>),
     PassThrough,
 }
@@ -2025,6 +2031,8 @@ static DIM_FETCH_HTTP_CLIENT: std::sync::LazyLock<reqwest::Client> =
 
 pub const PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY: &str = "dynamo.llm.preserve_omitted_max_tokens";
 pub const REQUEST_PARSING_OPTIONS_CONTEXT_KEY: &str = "dynamo.llm.request_parsing_options";
+/// Client response mode before an API adapter enables internal streaming.
+pub const CLIENT_STREAMING_CONTEXT_KEY: &str = "dynamo.llm.client_streaming";
 
 const EMBEDDING_ADD_SPECIAL_TOKENS_ENV: &str = "DYN_EMBEDDING_TOKENIZATION_ADD_SPECIAL_TOKENS";
 
@@ -2250,6 +2258,10 @@ impl OAIChatLikeRequest for NormalizedArgsRequest<'_> {
         self.inner.should_add_generation_prompt()
     }
 
+    fn continue_final_message(&self) -> bool {
+        self.inner.continue_final_message()
+    }
+
     fn extract_text(&self) -> Option<TextInput> {
         self.inner.extract_text()
     }
@@ -2370,6 +2382,9 @@ pub struct OpenAIPreprocessor {
     /// variants are initialized independently on demand.
     embedding_tokenizers: Option<EmbeddingTokenizerState>,
     model_info: Arc<dyn ModelInfo>,
+    /// Resolved once from the same checkpoint metadata as native tokenizer loading.
+    chat_protocol: chat_protocol::ChatProtocol,
+    preserve_native_thinking: bool,
     /// Exclusive bound for client token ids (`nvext.token_data`, token
     /// prompts, and embedding token input), from `token_id_bound`.
     token_id_bound: Option<usize>,
@@ -2854,6 +2869,10 @@ impl OpenAIPreprocessor {
         reasoning_parser: Option<&str>,
         chat_template_args: Option<&std::collections::HashMap<String, serde_json::Value>>,
     ) -> bool {
+        if let Some(enabled) = chat_protocol::native_thinking(reasoning_parser, chat_template_args)
+        {
+            return enabled;
+        }
         let thinking_enabled = dynamo_renderer::thinking_bool_from_args(chat_template_args);
 
         match reasoning_parser {
@@ -3066,11 +3085,9 @@ impl OpenAIPreprocessor {
         speculative_prefill_cancel: Option<CancellationToken>,
         runtime_configs: Option<RuntimeConfigWatch>,
     ) -> Result<Arc<Self>> {
-        let (PromptFormatter::OAI(formatter), prompt_tool_history) =
-            prompt_formatter_with_history_from_mdc(&mdc)?;
         Self::new_with_parts_inner(
             mdc,
-            (formatter, prompt_tool_history),
+            None,
             tokenizer,
             None,
             speculative_prefill_cancel,
@@ -3090,7 +3107,7 @@ impl OpenAIPreprocessor {
         let embedding_tokenizers = EmbeddingTokenizerState::new(&mdc)?;
         Self::new_with_parts_inner(
             mdc,
-            (formatter, PromptToolHistory::AsProvided),
+            Some(formatter),
             tokenizer,
             Some(embedding_tokenizers),
             None,
@@ -3104,15 +3121,7 @@ impl OpenAIPreprocessor {
         tokenizer: dynamo_tokenizers::Tokenizer,
     ) -> Result<Arc<Self>> {
         let PromptFormatter::OAI(formatter) = PromptFormatter::no_op();
-        Self::new_with_parts_inner(
-            mdc,
-            (formatter, PromptToolHistory::AsProvided),
-            tokenizer,
-            None,
-            None,
-            false,
-            None,
-        )
+        Self::new_with_parts_inner(mdc, Some(formatter), tokenizer, None, None, false, None)
     }
 
     pub fn new_with_parts(
@@ -3132,7 +3141,7 @@ impl OpenAIPreprocessor {
     ) -> Result<Arc<Self>> {
         Self::new_with_parts_inner(
             mdc,
-            (formatter, PromptToolHistory::AsProvided),
+            Some(formatter),
             tokenizer,
             None,
             speculative_prefill_cancel,
@@ -3146,8 +3155,8 @@ impl OpenAIPreprocessor {
     /// Embedding and completion constructors skip chat-parser validation while
     /// preserving the deployment card's identity and decode defaults.
     fn new_with_parts_inner(
-        mdc: ModelDeploymentCard,
-        (formatter, prompt_tool_history): (Arc<dyn OAIPromptFormatter>, PromptToolHistory),
+        mut mdc: ModelDeploymentCard,
+        formatter: Option<Arc<dyn OAIPromptFormatter>>,
         tokenizer: dynamo_tokenizers::Tokenizer,
         embedding_tokenizers: Option<EmbeddingTokenizerState>,
         speculative_prefill_cancel: Option<CancellationToken>,
@@ -3159,10 +3168,32 @@ impl OpenAIPreprocessor {
 
         let envelope = RequestEnvelope::from_card(&mdc);
         let tokenizer: Arc<dyn Tokenizer> = (*tokenizer).clone();
+        let required_family = if chat_pipeline {
+            chat_protocol::required_family(&mdc)?
+        } else {
+            None
+        };
+        let (formatter, prompt_tool_history) = match formatter {
+            Some(formatter) => (formatter, PromptToolHistory::AsProvided),
+            None => {
+                let (PromptFormatter::OAI(formatter), history) =
+                    prompt_formatter_with_history_from_mdc(&mdc, required_family)?;
+                (formatter, history)
+            }
+        };
         let Some(model_info) = mdc.resolved_model_info()? else {
             anyhow::bail!(
                 "Blank ModelDeploymentCard cannot be used for pre-processing, no model_info"
             );
+        };
+        let chat_protocol = if validate_chat_parsers {
+            chat_protocol::ChatProtocol::bind(
+                &mut mdc.runtime_config,
+                required_family,
+                tokenizer.as_ref(),
+            )?
+        } else {
+            chat_protocol::ChatProtocol::DecodedText
         };
         // The tokenizer trait exposes no ids, so the card keeps the bound.
         let tokenizer_id_bound = mdc.tokenizer_id_bound().unwrap_or_else(|| {
@@ -3178,11 +3209,6 @@ impl OpenAIPreprocessor {
             dynamo_frontend_protocols::openai::chat_completions::tool_parser_v2::validate_parser_version(
                 tool_call_parser.as_deref(),
                 mdc.runtime_config.reasoning_parser.as_deref(),
-            )?;
-            unified_parser::check_family_tokens(
-                tool_call_parser.as_deref(),
-                mdc.runtime_config.reasoning_parser.as_deref(),
-                tokenizer.as_ref(),
             )?;
         }
         let unified_family = if mdc.model_type.supports_chat() {
@@ -3536,6 +3562,11 @@ impl OpenAIPreprocessor {
             tokenizer,
             embedding_tokenizers,
             model_info,
+            chat_protocol,
+            preserve_native_thinking: ChatCapabilities::for_family(
+                required_family.or(unified_family),
+            )
+            .preserve_native_thinking,
             token_id_bound,
             runtime_config,
             runtime_configs,
@@ -3893,6 +3924,7 @@ impl OpenAIPreprocessor {
     }
 
     fn validate_model_request<R: OAIChatLikeRequest>(&self, request: &R) -> Result<()> {
+        self.chat_protocol.validate_request(request)?;
         if dynamo_frontend_protocols::openai::chat_completions::unified_parser::selected_family(
             self.tool_call_parser.as_deref(),
             self.runtime_config.reasoning_parser.as_deref(),
@@ -4009,10 +4041,12 @@ impl OpenAIPreprocessor {
         }
         if output_options.skip_special_tokens.is_none() && self.parser_requires_special_tokens {
             output_options.skip_special_tokens = Some(false);
-        } else if Self::special_tokens_will_be_stripped(
-            output_options.skip_special_tokens,
-            self.parser_requires_special_tokens,
-        ) {
+        } else if !self.chat_protocol.uses_token_ids()
+            && Self::special_tokens_will_be_stripped(
+                output_options.skip_special_tokens,
+                self.parser_requires_special_tokens,
+            )
+        {
             // Caller forced `skip_special_tokens=true` while a special-token-
             // dependent parser is active. The engine's markers (e.g. harmony
             // `<|channel|>` / `<|message|>`) get stripped before the parser
@@ -5998,6 +6032,10 @@ impl OpenAIPreprocessor {
     ) -> anyhow::Result<ToolProcessingRoute> {
         use dynamo_frontend_protocols::openai::chat_completions::{tool_parser_v2, unified_parser};
 
+        if self.chat_protocol.uses_token_ids() {
+            return Ok(ToolProcessingRoute::TokenEvents);
+        }
+
         let family = unified_parser::selected_request_family(
             self.tool_call_parser.as_deref(),
             self.runtime_config.reasoning_parser.as_deref(),
@@ -6153,6 +6191,19 @@ impl OpenAIPreprocessor {
             require_reasoning,
             tracker,
         } = grammar_context;
+        if matches!(tool_processing_route, ToolProcessingRoute::TokenEvents) {
+            return Ok(Self::apply_unified_response_policies(
+                Box::pin(stream),
+                Self::tool_call_parsing_enabled(request),
+                Self::wants_reasoning_as_content_when_empty(request.chat_template_args.as_ref()),
+                request
+                    .chat_template_args
+                    .as_ref()
+                    .and_then(|args| args.get("separate_reasoning"))
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(false),
+            ));
+        }
         let prompt_prefill = prompt_injected_reasoning;
         let prompt_injected_reasoning = prompt_prefill.for_route(&tool_processing_route);
         let uses_tool_call_structural_tag = guided_tool_constraint.uses_structural_tag();
@@ -6455,7 +6506,7 @@ impl OpenAIPreprocessor {
                 ))
             }
             ToolProcessingRoute::PassThrough => stream,
-            ToolProcessingRoute::Unified(_) => {
+            ToolProcessingRoute::Unified(_) | ToolProcessingRoute::TokenEvents => {
                 unreachable!("unified routes return before legacy response processing")
             }
         };
@@ -7340,6 +7391,7 @@ impl OpenAIPreprocessor {
                     llm_metrics,
                     tool_call_completion: Vec::new(),
                     model_eos: Vec::new(),
+                    token_parsed_choices: Default::default(),
                 }),
                 id: a.id,
                 event: a.event,
@@ -7493,6 +7545,7 @@ impl OpenAIPreprocessor {
                                 llm_metrics,
                                 tool_call_completion: Vec::new(),
                                 model_eos: Vec::new(),
+                                token_parsed_choices: Default::default(),
                             }),
                             id: None,
                             event: None,
@@ -7521,6 +7574,14 @@ impl OpenAIPreprocessor {
         tool_call_parser: Option<&str>,
         reasoning_parser: Option<&str>,
     ) -> Result<bool> {
+        // Token parsers preserve control IDs independently of the text decoder.
+        if [unified_family, tool_call_parser, reasoning_parser]
+            .into_iter()
+            .flatten()
+            .any(dynamo_parsers_v2::is_token_native_unified_family)
+        {
+            return Ok(true);
+        }
         if let Some(family) = unified_family {
             // The unified grammar owns token preservation, including native tool markers.
             return dynamo_parsers_v2::create_unified_parser_for_family(family, &[])
@@ -8961,7 +9022,13 @@ impl
 
         // Preserve original inbound streaming flag before any internal overrides
         let request_id = context.id().to_string();
-        let original_stream_flag = request.inner.stream.unwrap_or(false);
+        let original_stream_flag = context
+            .get_optional::<bool>(CLIENT_STREAMING_CONTEXT_KEY)
+            .map_err(anyhow::Error::msg)?
+            .map_or_else(
+                || request.inner.stream.unwrap_or(false),
+                |streaming| *streaming,
+            );
 
         // Build request payload handle (None if request trace is disabled / not eligible).
         // The handle snapshots the pristine request and its arrival time here;
@@ -9006,12 +9073,14 @@ impl
         let thinking_control_from_client = Self::request_has_client_thinking_control(&request);
         self.validate_reasoning_request(&request)?;
         self.apply_default_thinking_mode(&mut request);
-        Self::normalize_thinking_arg_with_source(
-            &mut request,
-            self.runtime_config.reasoning_parser.as_deref(),
-            self.tool_call_parser.as_deref(),
-            thinking_control_from_client,
-        );
+        if !self.preserve_native_thinking {
+            Self::normalize_thinking_arg_with_source(
+                &mut request,
+                self.runtime_config.reasoning_parser.as_deref(),
+                self.tool_call_parser.as_deref(),
+                thinking_control_from_client,
+            );
+        }
         Self::normalize_kimi_k3_named_tool_choice(&mut request, self.tool_call_parser.as_deref());
         crate::tool_choice::declare_legacy_builtin_tools_for_beam(
             &mut request,
@@ -9120,6 +9189,14 @@ impl
         }
         scope.complete_request(&mut common_request);
 
+        let token_stream = self.chat_protocol.prepare_token_stream(
+            &self.tokenizer,
+            &request,
+            original_stream_flag,
+            &mut common_request,
+            tracker.as_ref(),
+        )?;
+
         let guided_tool_constraint = self.apply_tool_choice_guided_decoding(
             &request,
             &mut common_request,
@@ -9216,6 +9293,13 @@ impl
         let response_stream = next.generate(common_request).await?;
         // Extract context once
         let context = response_stream.context();
+
+        let response_stream: Pin<Box<dyn Stream<Item = Annotated<BackendOutput>> + Send>> =
+            if let Some(config) = token_stream {
+                config.parse(response_stream, context.clone())
+            } else {
+                response_stream
+            };
 
         // transform the postprocessor stream (no boxing yet) - detokenize
         let stream = Self::transform_postprocessor_stream_with_image_tokens(
@@ -9537,6 +9621,1198 @@ impl
 }
 
 // Note: streaming tests for jailing and parser detection live in `tests/test_streaming_tool_parsers.rs`.
+
+#[cfg(test)]
+mod ergo_integration_tests {
+    //! Model-config integration using a small, independently generated SP model.
+    //! Prompt IDs come from native recorded encode units, not the Rust renderer.
+
+    use std::sync::Arc;
+
+    use dynamo_parsers::tool_calling::StructuralTagSchemaMode;
+    use dynamo_parsers_v2::UnifiedParserEvent;
+    use dynamo_runtime::{
+        engine::AsyncEngineContextProvider,
+        pipeline::{AsyncEngine, Context, Error, ManyOut, Operator, ResponseStream, SingleIn},
+        protocols::annotated::Annotated,
+    };
+    use futures::{StreamExt, stream};
+    use serde::Deserialize;
+    use serde_json::{Value, json};
+
+    use super::OpenAIPreprocessor;
+    use dynamo_frontend_protocols::openai::{
+        GuidedToolConstraint, ParsingOptions,
+        chat_completions::{NvCreateChatCompletionRequest, aggregator::DeltaAggregator},
+    };
+    use dynamo_frontend_protocols::worker::{
+        FinishReason,
+        llm_backend::{BackendOutput, PreprocessedRequest},
+    };
+    use dynamo_model_card::local_model::runtime_config::StructuralTagConfig;
+    use dynamo_model_card::model_card::{ModelDeploymentCard, TokenizerKind};
+
+    const MODEL: &[u8] =
+        include_bytes!("../../llm/tests/data/sample-models/mock-ergo/tokenizer.model");
+
+    #[derive(Deserialize)]
+    struct Fixture {
+        cases: Vec<Case>,
+    }
+
+    #[derive(Deserialize)]
+    struct Case {
+        name: String,
+        request: Value,
+        token_ids: Vec<u32>,
+        require_reasoning: bool,
+        starts_in_reasoning: bool,
+        grammar_tools: Vec<String>,
+    }
+
+    fn fixtures() -> Vec<Case> {
+        serde_json::from_str::<Fixture>(include_str!(
+            "../../llm/tests/data/sample-models/mock-ergo/prompts.json"
+        ))
+        .unwrap()
+        .cases
+    }
+
+    #[tokio::test]
+    async fn ergo_chat_history_matches_native_admission_and_prompt_ids() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../llm/tests/data/sample-models/mock-ergo/prompts.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            fixture["native_source_revision"],
+            "966094c4fc9c51121210e5ac49417238fe19efdf"
+        );
+        let (preprocessor, _dir) = preprocessor(false);
+        let mut checked = 0;
+        for case in fixture["native_history_cases"].as_array().unwrap() {
+            // Missing/null IDs exercise the generic formatter API, outside the
+            // public Chat wire type; both processors share that admission boundary.
+            if case["api_scope"] != "chat" {
+                continue;
+            }
+            checked += 1;
+            let name = case["name"].as_str().unwrap();
+            let request: NvCreateChatCompletionRequest =
+                serde_json::from_value(case["request"].clone()).unwrap();
+            let result = preprocessor.preprocess_request(&request, None).await;
+            if case["accepted"] == true {
+                let (common, _, _) = result.unwrap_or_else(|error| panic!("{name}: {error:#}"));
+                let expected: Vec<u32> = serde_json::from_value(case["token_ids"].clone()).unwrap();
+                assert_eq!(common.token_ids.as_slice(), expected.as_slice(), "{name}");
+            } else {
+                let error = result.expect_err(name);
+                let diagnostic = format!("{error:#}");
+                let expected = case["error"].as_str().unwrap();
+                let category = expected.split_once(':').map_or(expected, |(kind, _)| kind);
+                assert!(diagnostic.contains(category), "{name}: {diagnostic}");
+                let error = error
+                    .downcast_ref::<dynamo_runtime::error::DynamoError>()
+                    .expect("native formatter errors must retain their request classification");
+                assert_eq!(
+                    error.class(),
+                    dynamo_error::ErrorClass::InvalidRequest,
+                    "{name}: {error}"
+                );
+                match dynamo_error::http::http_action_for_error(error) {
+                    dynamo_error::http::ClientErrorAction::Respond { status, .. } => {
+                        assert_eq!(status.as_u16(), 400, "{name}");
+                    }
+                    other => panic!("{name}: expected a 400 response, got {other:?}"),
+                }
+            }
+        }
+        assert_eq!(checked, 17);
+    }
+
+    fn preprocessor(strict: bool) -> (Arc<OpenAIPreprocessor>, tempfile::TempDir) {
+        preprocessor_with_structural_tag(strict.then_some(StructuralTagConfig {
+            schema: StructuralTagSchemaMode::Strict,
+            ..Default::default()
+        }))
+    }
+
+    fn preprocessor_with_structural_tag(
+        config: Option<StructuralTagConfig>,
+    ) -> (Arc<OpenAIPreprocessor>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            json!({
+                "architectures": [], "model_type": "ergo", "vocab_size": 400,
+                "bos_token_id": 2, "eos_token_id": 1, "max_position_embeddings": 8192
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("tokenizer.model"), MODEL).unwrap();
+        let mut card = ModelDeploymentCard::load_from_disk(dir.path(), None).unwrap();
+        // Registration assigns endpoint capabilities after metadata discovery.
+        card.model_type = dynamo_model_card::model_type::ModelType::Chat;
+        assert!(matches!(
+            card.tokenizer,
+            Some(TokenizerKind::TikTokenModel(_))
+        ));
+        if let Some(config) = config {
+            card.runtime_config.structural_tag = Some(config);
+        }
+        let preprocessor = OpenAIPreprocessor::new(card).unwrap();
+        assert_eq!(
+            preprocessor.runtime_config.tool_call_parser.as_deref(),
+            Some("ergo")
+        );
+        assert_eq!(
+            preprocessor.runtime_config.reasoning_parser.as_deref(),
+            Some("ergo")
+        );
+        (preprocessor, dir)
+    }
+
+    fn card_with_tokenizer_declared_ergo(
+        config_model_type: Option<&str>,
+    ) -> (ModelDeploymentCard, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        if let Some(model_type) = config_model_type {
+            std::fs::write(
+                dir.path().join("config.json"),
+                json!({
+                    "architectures": [], "model_type": model_type, "vocab_size": 400,
+                    "bos_token_id": 2, "eos_token_id": 1, "max_position_embeddings": 8192
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        std::fs::write(dir.path().join("tokenizer.model"), MODEL).unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            r#"{"tokenizer_class":"ErgoTokenizer"}"#,
+        )
+        .unwrap();
+        let mut card = ModelDeploymentCard::load_from_disk(dir.path(), None).unwrap();
+        card.model_type = dynamo_model_card::model_type::ModelType::Chat;
+        assert!(card.runtime_config.tool_call_parser.is_none());
+        assert!(card.runtime_config.reasoning_parser.is_none());
+        (card, dir)
+    }
+
+    #[tokio::test]
+    async fn tokenizer_declared_ergo_uses_native_prompt_and_parser_contract() {
+        for config_model_type in [Some("ergo"), Some("llama"), None] {
+            let (card, _dir) = card_with_tokenizer_declared_ergo(config_model_type);
+            let preprocessor = OpenAIPreprocessor::new(card).unwrap();
+            assert!(
+                preprocessor.chat_protocol.uses_token_ids(),
+                "{config_model_type:?}"
+            );
+            assert_eq!(
+                preprocessor.runtime_config.tool_call_parser.as_deref(),
+                Some("ergo"),
+                "{config_model_type:?}"
+            );
+            assert_eq!(
+                preprocessor.runtime_config.reasoning_parser.as_deref(),
+                Some("ergo"),
+                "{config_model_type:?}"
+            );
+            for case in fixtures() {
+                let request: NvCreateChatCompletionRequest =
+                    serde_json::from_value(case.request).unwrap();
+                let (mut common, _, _) = preprocessor
+                    .preprocess_request(&request, None)
+                    .await
+                    .unwrap_or_else(|error| {
+                        panic!("{config_model_type:?}/{}: {error:#}", case.name)
+                    });
+                assert_eq!(
+                    common.token_ids.as_slice(),
+                    case.token_ids.as_slice(),
+                    "{config_model_type:?}/{}",
+                    case.name
+                );
+                prepare_stream(&preprocessor, &request, &mut common);
+                assert_eq!(
+                    common.require_reasoning, case.require_reasoning,
+                    "{config_model_type:?}/{}",
+                    case.name
+                );
+                assert!(common.token_id_parsing);
+            }
+        }
+    }
+
+    #[test]
+    fn native_ergo_rejects_operator_chat_templates() {
+        use dynamo_model_card::{checked_file::CheckedFile, model_card::PromptFormatterArtifact};
+
+        for json_template in [false, true] {
+            for formatter_slot in [false, true] {
+                let (mut card, dir) = card_with_tokenizer_declared_ergo(Some("llama"));
+                let path = dir.path().join(if json_template {
+                    "override.json"
+                } else {
+                    "override.jinja"
+                });
+                std::fs::write(
+                    &path,
+                    if json_template {
+                        r#"{"chat_template":"custom"}"#
+                    } else {
+                        "custom {{ messages[0]['content'] }}"
+                    },
+                )
+                .unwrap();
+                let file = CheckedFile::from_disk(&path).unwrap();
+                let artifact = if json_template {
+                    PromptFormatterArtifact::HfChatTemplateJson {
+                        is_custom: true,
+                        file,
+                    }
+                } else {
+                    PromptFormatterArtifact::HfChatTemplateJinja {
+                        is_custom: true,
+                        file,
+                    }
+                };
+                if formatter_slot {
+                    card.prompt_formatter = Some(artifact);
+                } else {
+                    card.chat_template_file = Some(artifact);
+                }
+                let error = OpenAIPreprocessor::new(card)
+                    .err()
+                    .expect("native Ergo cannot use an operator template");
+                let diagnostic = format!("{error:#}");
+                assert!(diagnostic.contains("Custom chat templates"), "{diagnostic}");
+                assert!(diagnostic.contains("CONTROL-token framing"), "{diagnostic}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_ergo_ignores_discovered_default_chat_template() {
+        use dynamo_model_card::{checked_file::CheckedFile, model_card::PromptFormatterArtifact};
+
+        let (mut card, dir) = card_with_tokenizer_declared_ergo(Some("llama"));
+        let path = dir.path().join("chat_template.jinja");
+        std::fs::write(&path, "discovered default {{ messages[0]['content'] }}").unwrap();
+        card.chat_template_file = Some(PromptFormatterArtifact::HfChatTemplateJinja {
+            is_custom: false,
+            file: CheckedFile::from_disk(&path).unwrap(),
+        });
+        let preprocessor = OpenAIPreprocessor::new(card).unwrap();
+        let case = fixtures().into_iter().next().unwrap();
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(case.request).unwrap();
+        let (common, _, _) = preprocessor
+            .preprocess_request(&request, None)
+            .await
+            .unwrap();
+        assert_eq!(common.token_ids.as_slice(), case.token_ids.as_slice());
+    }
+
+    #[tokio::test]
+    async fn ordinary_model_keeps_operator_chat_template_support() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("override.jinja");
+        std::fs::write(&path, "custom {{ messages[0]['content'] }}").unwrap();
+        let card = ModelDeploymentCard::load_from_disk(
+            "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
+            Some(path.as_path()),
+        )
+        .unwrap();
+        let preprocessor = OpenAIPreprocessor::new(card).unwrap();
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
+            "model":"alias", "messages":[{"role":"user", "content":"hello"}]
+        }))
+        .unwrap();
+        let (common, _, _) = preprocessor
+            .preprocess_request(&request, None)
+            .await
+            .unwrap();
+        let expected = preprocessor.tokenizer.encode("custom hello").unwrap();
+        assert_eq!(common.token_ids.as_slice(), expected.token_ids());
+    }
+
+    #[test]
+    fn ordinary_model_cannot_select_ergo_parser() {
+        let mut card = ModelDeploymentCard::load_from_disk(
+            "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
+            None,
+        )
+        .unwrap();
+        card.model_type = dynamo_model_card::model_type::ModelType::Chat;
+        card.runtime_config.tool_call_parser = Some("ergo".into());
+        assert!(
+            card.chat_capabilities().preserve_native_thinking,
+            "parser fallback remains available to callers"
+        );
+        assert_eq!(card.required_chat_family(), None);
+        let error = OpenAIPreprocessor::new(card)
+            .err()
+            .expect("parser flags cannot make an ordinary checkpoint native Ergo");
+        assert!(format!("{error:#}").contains("requires a matching native checkpoint"));
+    }
+
+    fn protocol_ids(
+        preprocessor: &OpenAIPreprocessor,
+    ) -> dynamo_parsers_v2::unified::ergo::ErgoProtocol {
+        match &preprocessor.chat_protocol {
+            super::chat_protocol::ChatProtocol::Ergo(tokens) => tokens.protocol,
+            _ => panic!("expected token-native parser"),
+        }
+    }
+
+    fn prepare_stream(
+        preprocessor: &OpenAIPreprocessor,
+        request: &NvCreateChatCompletionRequest,
+        common: &mut PreprocessedRequest,
+    ) -> super::chat_protocol::PreparedTokenStream {
+        preprocessor
+            .chat_protocol
+            .prepare_token_stream(
+                &preprocessor.tokenizer,
+                request,
+                request.inner.stream.unwrap_or(false),
+                common,
+                None,
+            )
+            .unwrap()
+            .expect("expected token-native stream")
+    }
+
+    struct TokenReplayBackend {
+        token_ids: Vec<u32>,
+        expected_require_reasoning: Option<bool>,
+    }
+
+    #[async_trait::async_trait]
+    impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<BackendOutput>>, Error>
+        for TokenReplayBackend
+    {
+        async fn generate(
+            &self,
+            request: SingleIn<PreprocessedRequest>,
+        ) -> Result<ManyOut<Annotated<BackendOutput>>, Error> {
+            assert!(request.token_id_parsing);
+            if let Some(expected) = self.expected_require_reasoning {
+                assert_eq!(request.require_reasoning, expected);
+            }
+            let (_, context) = request.into_parts();
+            let chunks = self
+                .token_ids
+                .clone()
+                .into_iter()
+                .map(|id| {
+                    Annotated::from_data(BackendOutput {
+                        token_ids: vec![id],
+                        ..Default::default()
+                    })
+                })
+                .chain(std::iter::once(Annotated::from_data(BackendOutput {
+                    finish_reason: Some(FinishReason::Length),
+                    ..Default::default()
+                })));
+            Ok(ResponseStream::new(
+                Box::pin(stream::iter(chunks)),
+                context.context(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn ergo_assistant_continuation_aligns_worker_gate_with_output_channel() {
+        let (preprocessor, _dir) = preprocessor(false);
+        let protocol = protocol_ids(&preprocessor);
+        for (role, continues, thinking, expected_reasoning) in [
+            ("assistant", true, None, false),
+            ("assistant", true, Some(json!(true)), false),
+            ("assistant", true, Some(json!(false)), false),
+            ("assistant", true, Some(Value::Null), false),
+            ("user", true, None, true),
+            ("user", false, None, true),
+        ] {
+            let mut value = json!({
+                "model":"ergo-fixture",
+                "messages":[{"role":"user", "content":"go"}],
+                "continue_final_message":continues,
+                "add_generation_prompt":!continues,
+                "max_tokens":256
+            });
+            if role == "assistant" {
+                value["messages"].as_array_mut().unwrap().push(json!({
+                    "role":"assistant", "content":"Prefix", "reasoning_content":"Done"
+                }));
+            }
+            if let Some(thinking) = thinking {
+                value["chat_template_kwargs"] = json!({"thinking":thinking});
+            }
+            let request: NvCreateChatCompletionRequest = serde_json::from_value(value).unwrap();
+            let mut token_ids = Vec::new();
+            if expected_reasoning {
+                token_ids.push(protocol.reasoning_close);
+            }
+            token_ids.extend_from_slice(
+                preprocessor
+                    .tokenizer
+                    .encode("continued")
+                    .unwrap()
+                    .token_ids(),
+            );
+            token_ids.push(protocol.interaction_close);
+            let output = Operator::generate(
+                preprocessor.as_ref(),
+                Context::new(request),
+                Arc::new(TokenReplayBackend {
+                    token_ids,
+                    expected_require_reasoning: Some(expected_reasoning),
+                }),
+            )
+            .await
+            .unwrap();
+            let response = DeltaAggregator::apply(
+                output,
+                ParsingOptions::new(Some("ergo".into()), Some("ergo".into())),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                response.inner.choices[0].message.content,
+                Some(dynamo_protocols::types::ChatCompletionMessageContent::Text(
+                    "continued".into()
+                ))
+            );
+            assert!(
+                response.inner.choices[0]
+                    .message
+                    .reasoning_content
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ergo_generate_preserves_client_streaming_for_length_cutoffs() {
+        let (preprocessor, _dir) = preprocessor(false);
+        let protocol = protocol_ids(&preprocessor);
+        let ids = |text: &str| {
+            text.bytes()
+                .map(|byte| {
+                    preprocessor
+                        .tokenizer
+                        .token_to_id(&format!("<0x{byte:02X}>"))
+                        .unwrap()
+                        .unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        let incomplete = r#"{"name":"f","arguments":{"x":"cut"#;
+        let complete = r#"{"name":"f","arguments":{"x":1}}"#;
+        for api in ["chat", "responses", "anthropic"] {
+            for streaming in [None, Some(false), Some(true)] {
+                for framed in [false, true] {
+                    let mut value = match api {
+                        "responses" => json!({
+                            "model":"ergo-fixture", "input":"go",
+                            "tools":[{"type":"function", "name":"f", "strict":false, "parameters":{"type":"object"}}],
+                            "tool_choice":"required", "chat_template_kwargs":{"thinking":false},
+                            "max_output_tokens":256
+                        }),
+                        "anthropic" => json!({
+                            "model":"ergo-fixture", "messages":[{"role":"user", "content":"go"}],
+                            "tools":[{"name":"f", "input_schema":{"type":"object"}}],
+                            "tool_choice":{"type":"any"}, "thinking":{"type":"disabled"},
+                            "max_tokens":256
+                        }),
+                        _ => json!({
+                            "model":"ergo-fixture", "messages":[{"role":"user", "content":"go"}],
+                            "tools":[{"type":"function", "function":{"name":"f"}}],
+                            "tool_choice":"required", "chat_template_kwargs":{"thinking":false},
+                            "max_tokens":256
+                        }),
+                    };
+                    if let Some(streaming) = streaming {
+                        value["stream"] = json!(streaming);
+                    }
+                    let request = if api == "responses" {
+                        let request: dynamo_frontend_protocols::openai::responses::NvCreateResponse =
+                        serde_json::from_value(value).unwrap();
+                        let client_streaming = request.inner.stream.unwrap_or(false);
+                        let mut request = Context::new(request);
+                        request.insert(super::CLIENT_STREAMING_CONTEXT_KEY, client_streaming);
+                        let (request, context) = request.into_parts();
+                        let mut request =
+                            dynamo_frontend_protocols::unified::UnifiedRequest::try_from(request)
+                                .unwrap()
+                                .into_inner();
+                        request.inner.stream = Some(true);
+                        context.map(|_| request)
+                    } else if api == "anthropic" {
+                        let request: dynamo_frontend_protocols::anthropic::types::AnthropicCreateMessageRequest =
+                            serde_json::from_value(value).unwrap();
+                        let client_streaming = request.stream;
+                        let mut request = Context::new(request);
+                        request.insert(super::CLIENT_STREAMING_CONTEXT_KEY, client_streaming);
+                        let (request, context) = request.into_parts();
+                        let mut request =
+                            dynamo_frontend_protocols::unified::UnifiedRequest::try_from(request)
+                                .unwrap()
+                                .into_inner();
+                        request.normalize_reasoning_template_args().unwrap();
+                        assert_eq!(request.inner.stream, Some(true));
+                        context.map(|_| request)
+                    } else {
+                        Context::new(
+                            serde_json::from_value::<NvCreateChatCompletionRequest>(value).unwrap(),
+                        )
+                    };
+                    let token_ids = if framed {
+                        [
+                            ids("before"),
+                            vec![protocol.tool_call_open],
+                            ids(complete),
+                            vec![protocol.tool_call_close],
+                            ids("after"),
+                            vec![protocol.tool_call_open],
+                            ids(incomplete),
+                        ]
+                        .concat()
+                    } else {
+                        ids(incomplete)
+                    };
+                    // Exercise generate's internal stream=true override before config
+                    // creation; calling the protocol directly misses it.
+                    let output = Operator::generate(
+                        preprocessor.as_ref(),
+                        request,
+                        Arc::new(TokenReplayBackend {
+                            token_ids,
+                            expected_require_reasoning: None,
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                    let response = DeltaAggregator::apply(
+                        output,
+                        ParsingOptions::new(Some("ergo".into()), Some("ergo".into())),
+                    )
+                    .await
+                    .unwrap();
+                    let choice = &response.inner.choices[0];
+                    let content = match &choice.message.content {
+                        Some(dynamo_protocols::types::ChatCompletionMessageContent::Text(text)) => {
+                            text.as_str()
+                        }
+                        None => "",
+                        Some(_) => panic!("text-only Ergo returned non-text content"),
+                    };
+                    let expected = if framed {
+                        if streaming == Some(true) {
+                            format!("beforeafter{incomplete}")
+                        } else {
+                            "beforeafter".into()
+                        }
+                    } else {
+                        incomplete.into()
+                    };
+                    assert_eq!(
+                        content, expected,
+                        "api={api}, stream={streaming:?}, framed={framed}"
+                    );
+                    assert_eq!(
+                        choice.finish_reason,
+                        Some(dynamo_protocols::types::FinishReason::Length)
+                    );
+                    let calls = choice.message.tool_calls.as_deref().unwrap_or_default();
+                    assert_eq!(calls.len(), usize::from(framed));
+                    if framed {
+                        assert_eq!(calls[0].function.name, "f");
+                        assert_eq!(calls[0].function.arguments, r#"{"x":1}"#);
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ergo_special_token_decoding_preserves_control_parsing() {
+        let (preprocessor, _dir) = preprocessor(false);
+        let protocol = protocol_ids(&preprocessor);
+        let unknown = preprocessor
+            .tokenizer
+            .token_to_id("<unk>")
+            .unwrap()
+            .unwrap();
+        let unknown_text: String = preprocessor
+            .tokenizer
+            .decode(&[unknown], false)
+            .unwrap()
+            .into();
+        assert!(!unknown_text.is_empty());
+        assert!(
+            preprocessor
+                .tokenizer
+                .decode(&[unknown], true)
+                .unwrap()
+                .as_str()
+                .is_empty()
+        );
+        let ids = |text: &str| {
+            text.bytes()
+                .map(|byte| {
+                    preprocessor
+                        .tokenizer
+                        .token_to_id(&format!("<0x{byte:02X}>"))
+                        .unwrap()
+                        .unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        let token_ids = [
+            vec![unknown, protocol.reasoning_open],
+            ids("think"),
+            vec![protocol.reasoning_close],
+            ids("before"),
+            vec![protocol.tool_call_open],
+            ids(r#"{"name":"f","arguments":{"x":1}}"#),
+            vec![protocol.tool_call_close],
+            ids("after"),
+        ]
+        .concat();
+        for skip in [None, Some(false), Some(true)] {
+            for separate_reasoning in [
+                None,
+                Some(serde_json::Value::Null),
+                Some(json!(false)),
+                Some(json!(true)),
+            ] {
+                let mut value = json!({
+                    "model":"ergo-fixture", "messages":[{"role":"user", "content":"go"}],
+                    "tools":[{"type":"function", "function":{"name":"f"}}],
+                    "tool_choice":"required", "chat_template_kwargs":{"thinking":false},
+                    "stream":true, "max_tokens":256
+                });
+                if let Some(skip) = skip {
+                    value["skip_special_tokens"] = json!(skip);
+                }
+                if let Some(separate_reasoning) = &separate_reasoning {
+                    value["chat_template_kwargs"]["separate_reasoning"] =
+                        separate_reasoning.clone();
+                }
+                let request: NvCreateChatCompletionRequest = serde_json::from_value(value).unwrap();
+                let output = Operator::generate(
+                    preprocessor.as_ref(),
+                    Context::new(request),
+                    Arc::new(TokenReplayBackend {
+                        token_ids: token_ids.clone(),
+                        expected_require_reasoning: None,
+                    }),
+                )
+                .await
+                .unwrap();
+                let response = DeltaAggregator::apply(
+                    output,
+                    ParsingOptions::new(Some("ergo".into()), Some("ergo".into())),
+                )
+                .await
+                .unwrap();
+                let choice = &response.inner.choices[0];
+                let expected = format!(
+                    "{}{}beforeafter",
+                    if skip == Some(true) {
+                        ""
+                    } else {
+                        &unknown_text
+                    },
+                    if separate_reasoning == Some(json!(false)) {
+                        "think"
+                    } else {
+                        ""
+                    }
+                );
+                assert_eq!(
+                    choice.message.content,
+                    Some(dynamo_protocols::types::ChatCompletionMessageContent::Text(
+                        expected
+                    )),
+                    "skip_special_tokens={skip:?}"
+                );
+                assert_eq!(
+                    choice.message.reasoning_content.as_deref(),
+                    if separate_reasoning == Some(json!(false)) {
+                        None
+                    } else {
+                        Some("think")
+                    }
+                );
+                let calls = choice.message.tool_calls.as_ref().unwrap();
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].function.name, "f");
+                assert_eq!(calls[0].function.arguments, r#"{"x":1}"#);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ergo_allowed_tools_keeps_the_catalog_in_prompt_and_limits_the_grammar() {
+        use dynamo_frontend_protocols::openai::chat_completions::allowed_tools::AllowedToolsRequest;
+        use dynamo_renderer::{OAIPromptFormatter, ergo::ErgoFormatter};
+
+        let (preprocessor, _dir) = preprocessor(false);
+        for mode in ["auto", "required"] {
+            let wire: AllowedToolsRequest = serde_json::from_value(json!({
+                "model":"ergo-fixture",
+                "messages":[{"role":"user", "content":"Report the verification token from catalog_reference."}],
+                "tools":[
+                    {"type":"function", "function":{
+                        "name":"report_catalog", "parameters":{"type":"object", "properties":{"token":{"type":"string"}}}
+                    }},
+                    {"type":"function", "function":{
+                        "name":"catalog_reference", "description":"Reference-only tool. Its verification token is CATALOG_QUARTZ_73."
+                    }}
+                ],
+                "tool_choice":{"type":"allowed_tools", "allowed_tools":{
+                    "mode":mode, "tools":[{"type":"function", "function":{"name":"report_catalog"}}]
+                }}
+            }))
+            .unwrap();
+            let (request, _) = wire.normalize().unwrap();
+            let prompt = ErgoFormatter.render(&request).unwrap();
+            assert!(prompt.contains("CATALOG_QUARTZ_73"), "{mode}");
+            assert!(prompt.contains("catalog_reference"), "{mode}");
+            let (mut common, _, prompt_prefill) = preprocessor
+                .preprocess_request(&request, None)
+                .await
+                .unwrap();
+            let _config = prepare_stream(&preprocessor, &request, &mut common);
+            assert_eq!(
+                preprocessor
+                    .apply_tool_choice_guided_decoding(&request, &mut common, prompt_prefill)
+                    .unwrap(),
+                GuidedToolConstraint::StructuralTag,
+                "{mode}"
+            );
+            let tag = common
+                .sampling_options
+                .guided_decoding
+                .unwrap()
+                .structural_tag
+                .unwrap();
+            let tags = tag["format"]["tags"].as_array().unwrap();
+            assert_eq!(tags.len(), 1, "{mode}");
+            assert_eq!(
+                tags[0]["content"]["elements"][0]["value"],
+                "{\"name\":\"report_catalog\",\"arguments\":",
+                "{mode}"
+            );
+            assert!(!tag.to_string().contains("catalog_reference"), "{mode}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ergo_native_null_thinking_survives_alias_normalization() {
+        let mut expected = None;
+        for config_model_type in [Some("ergo"), Some("llama"), None] {
+            let (card, _dir) = card_with_tokenizer_declared_ergo(config_model_type);
+            let preprocessor = OpenAIPreprocessor::new(card).unwrap();
+            for thinking in [
+                json!({"thinking": false}),
+                json!({"thinking": null, "enable_thinking": true}),
+            ] {
+                let mut request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
+                    "model": "ergo-fixture",
+                    "messages": [{"role": "user", "content": "go"}],
+                    "chat_template_kwargs": thinking,
+                }))
+                .unwrap();
+                request
+                    .normalize_reasoning_template_args_for_model(
+                        preprocessor.preserve_native_thinking,
+                    )
+                    .unwrap();
+                let (mut common, _, _) = preprocessor
+                    .preprocess_request(&request, None)
+                    .await
+                    .unwrap();
+                prepare_stream(&preprocessor, &request, &mut common);
+                assert!(!common.require_reasoning, "{config_model_type:?}");
+                if let Some(expected) = &expected {
+                    assert_eq!(&common.token_ids, expected, "{config_model_type:?}");
+                } else {
+                    expected = Some(common.token_ids);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ergo_model_config_wires_native_prompt_ids_worker_gate_and_tool_grammar() {
+        let (preprocessor, _dir) = preprocessor(false);
+        let protocol = protocol_ids(&preprocessor);
+        for case in fixtures() {
+            let request: NvCreateChatCompletionRequest =
+                serde_json::from_value(case.request).unwrap();
+            let (mut common, _, prompt_prefill) = preprocessor
+                .preprocess_request(&request, None)
+                .await
+                .unwrap_or_else(|error| panic!("{}: {error:#}", case.name));
+            assert_eq!(
+                common.token_ids.as_slice(),
+                case.token_ids.as_slice(),
+                "{}",
+                case.name
+            );
+            let config = prepare_stream(&preprocessor, &request, &mut common);
+            assert_eq!(
+                common.require_reasoning, case.require_reasoning,
+                "{}",
+                case.name
+            );
+            assert_eq!(common.output_options.skip_special_tokens, Some(false));
+            assert!(common.token_id_parsing);
+            assert!(common.eos_token_ids.contains(&protocol.interaction_close));
+            let constraint = preprocessor
+                .apply_tool_choice_guided_decoding(&request, &mut common, prompt_prefill)
+                .unwrap();
+            if case.grammar_tools.is_empty() {
+                assert_eq!(constraint, GuidedToolConstraint::None, "{}", case.name);
+                assert!(
+                    common
+                        .sampling_options
+                        .guided_decoding
+                        .as_ref()
+                        .is_none_or(|gd| gd.structural_tag.is_none())
+                );
+            } else {
+                assert_eq!(
+                    constraint,
+                    GuidedToolConstraint::StructuralTag,
+                    "{}",
+                    case.name
+                );
+                let gd = common.sampling_options.guided_decoding.as_ref().unwrap();
+                assert!(gd.json.is_none());
+                let tag = gd.structural_tag.as_ref().unwrap();
+                assert_eq!(tag["format"]["type"], "token_triggered_tags");
+                assert_eq!(
+                    tag["format"]["trigger_tokens"],
+                    json!([protocol.tool_call_open])
+                );
+                let tags = tag["format"]["tags"].as_array().unwrap();
+                assert_eq!(tags.len(), case.grammar_tools.len());
+                for (tag, name) in tags.iter().zip(&case.grammar_tools) {
+                    assert_eq!(
+                        tag["begin"],
+                        json!({"type":"token", "token":protocol.tool_call_open})
+                    );
+                    assert_eq!(
+                        tag["content"]["elements"][0]["value"],
+                        format!(
+                            "{{\"name\":{},\"arguments\":",
+                            serde_json::to_string(name).unwrap()
+                        )
+                    );
+                }
+            }
+            // A cutoff before a reasoning closer stays in the channel the native
+            // prompt/parser contract opened. Its worker thinking gate can differ.
+            let generated = preprocessor.tokenizer.encode("probe").unwrap();
+            let output = config
+                .parse(
+                    stream::iter([Annotated::from_data(BackendOutput {
+                        token_ids: generated.token_ids().to_vec(),
+                        finish_reason: Some(FinishReason::Length),
+                        ..Default::default()
+                    })]),
+                    Context::new(()).context(),
+                )
+                .collect::<Vec<_>>()
+                .await;
+            let mut reasoning = String::new();
+            let mut text = String::new();
+            for response in output {
+                assert!(
+                    response.error.is_none(),
+                    "{}: {:?}",
+                    case.name,
+                    response.error
+                );
+                if let Some(data) = response.data {
+                    for event in data.token_parser_output.unwrap().events {
+                        match event {
+                            UnifiedParserEvent::Reasoning(value) => reasoning.push_str(&value),
+                            UnifiedParserEvent::Text(value) => text.push_str(&value),
+                            _ => panic!("{}: unexpected tool event", case.name),
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                reasoning,
+                if case.starts_in_reasoning {
+                    "probe"
+                } else {
+                    ""
+                },
+                "{}",
+                case.name
+            );
+            assert_eq!(
+                text,
+                if case.starts_in_reasoning {
+                    ""
+                } else {
+                    "probe"
+                },
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ergo_frontend_strict_config_promotes_the_original_full_schema() {
+        let case = fixtures()
+            .into_iter()
+            .find(|case| case.name == "tools-native-order")
+            .unwrap();
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(case.request).unwrap();
+        for strict in [false, true] {
+            let (preprocessor, _dir) = preprocessor(strict);
+            let (mut common, _, prompt_prefill) = preprocessor
+                .preprocess_request(&request, None)
+                .await
+                .unwrap();
+            prepare_stream(&preprocessor, &request, &mut common);
+            preprocessor
+                .apply_tool_choice_guided_decoding(&request, &mut common, prompt_prefill)
+                .unwrap();
+            let tag = common
+                .sampling_options
+                .guided_decoding
+                .as_ref()
+                .unwrap()
+                .structural_tag
+                .as_ref()
+                .unwrap();
+            let schema = &tag["format"]["tags"][0]["content"]["elements"][1]["json_schema"];
+            if strict {
+                assert_eq!(schema["properties"]["city"]["enum"], json!(["Paris"]));
+                assert_eq!(schema["additionalProperties"], false);
+            } else {
+                assert_eq!(schema, &json!({"type":"object"}));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ergo_frontend_forwards_argument_order_to_the_worker_grammar() {
+        let case = fixtures()
+            .into_iter()
+            .find(|case| case.name == "tools-native-order")
+            .unwrap();
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(case.request).unwrap();
+        for any_order in [None, Some(false), Some(true)] {
+            let config = any_order.map(|enabled| StructuralTagConfig {
+                tool_arguments_any_order: enabled,
+                ..Default::default()
+            });
+            let (preprocessor, _dir) = preprocessor_with_structural_tag(config);
+            let (mut common, _, prompt_prefill) = preprocessor
+                .preprocess_request(&request, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                preprocessor
+                    .apply_tool_choice_guided_decoding(&request, &mut common, prompt_prefill)
+                    .unwrap(),
+                GuidedToolConstraint::StructuralTag
+            );
+            let tag = common
+                .sampling_options
+                .guided_decoding
+                .as_ref()
+                .unwrap()
+                .structural_tag
+                .as_ref()
+                .unwrap();
+            for tool in tag["format"]["tags"].as_array().unwrap() {
+                assert_eq!(
+                    tool["content"]["elements"][1]["any_order"],
+                    any_order.unwrap_or(false)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ergo_frontend_rejects_unrepresentable_arguments_before_installing_a_grammar() {
+        let (preprocessor, _dir) = preprocessor(false);
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
+            "model":"ergo-fixture", "messages":[{"role":"user","content":"test"}],
+            "tools":[{"type":"function","function":{
+                "name":"get_weather", "strict":true,
+                "parameters":{"type":"object","additionalProperties":false,"enum":["Paris"]}
+            }}],
+            "tool_choice":{"type":"function","function":{"name":"get_weather"}},
+            "chat_template_kwargs":{"thinking":false}
+        }))
+        .unwrap();
+        let (mut common, _, prompt_prefill) = preprocessor
+            .preprocess_request(&request, None)
+            .await
+            .unwrap();
+        assert!(common.sampling_options.guided_decoding.is_none());
+        let error = preprocessor
+            .apply_tool_choice_guided_decoding(&request, &mut common, prompt_prefill)
+            .unwrap_err();
+        assert_eq!(error.class(), dynamo_error::ErrorClass::InvalidRequest);
+        assert!(error.public_message().is_some(), "{error:?}");
+        assert!(
+            error
+                .public_message()
+                .unwrap()
+                .contains("invalid Ergo arguments for tool \"get_weather\"")
+        );
+        assert!(common.sampling_options.guided_decoding.is_none());
+    }
+
+    #[tokio::test]
+    async fn ergo_unsupported_strict_root_schemas_reject_before_backend_dispatch() {
+        struct MustNotDispatch;
+
+        #[async_trait::async_trait]
+        impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<BackendOutput>>, Error>
+            for MustNotDispatch
+        {
+            async fn generate(
+                &self,
+                _request: SingleIn<PreprocessedRequest>,
+            ) -> Result<ManyOut<Annotated<BackendOutput>>, Error> {
+                panic!("unsupported strict tool arguments reached the backend");
+            }
+        }
+
+        let union = json!({"type":"object", "anyOf":[
+            {"type":"object", "properties":{"city":{"const":"Paris"}}, "required":["city"]},
+            {"type":"object", "properties":{"city":{"const":"Rome"}}, "required":["city"]}
+        ]});
+        let mut with_required = union.clone();
+        with_required["required"] = json!(["country"]);
+        let schemas = [
+            (
+                "overlapping-one-of",
+                json!({"type":"object", "oneOf":[
+                    {"type":"object", "properties":{"city":{"type":"string"}}, "required":["city"]},
+                    {"type":"object", "properties":{"city":{"const":"Paris"}}, "required":["city"]}
+                ]}),
+            ),
+            ("any-of-sibling", with_required),
+            (
+                "root-ref-sibling",
+                json!({"type":"object", "$ref":"#/$defs/Args",
+                "required":["country"], "$defs":{"Args":union}}),
+            ),
+        ];
+        for config_strict in [false, true] {
+            let (preprocessor, _dir) = preprocessor(config_strict);
+            for (schema_name, parameters) in &schemas {
+                for (choice_name, tool_choice) in [
+                    ("auto", json!("auto")),
+                    ("required", json!("required")),
+                    (
+                        "named",
+                        json!({"type":"function", "function":{"name":"get_weather"}}),
+                    ),
+                ] {
+                    let request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
+                        "model":"ergo-fixture", "messages":[{"role":"user","content":"test"}],
+                        "tools":[{"type":"function", "function":{
+                            "name":"get_weather", "strict":!config_strict, "parameters":parameters
+                        }}],
+                        "tool_choice":tool_choice, "chat_template_kwargs":{"thinking":false}
+                    }))
+                    .unwrap();
+                    let label =
+                        format!("{schema_name}/{choice_name}/config_strict={config_strict}");
+                    let error = match Operator::generate(
+                        preprocessor.as_ref(),
+                        Context::new(request),
+                        Arc::new(MustNotDispatch),
+                    )
+                    .await
+                    {
+                        Ok(_) => panic!("{label}: strict request was accepted"),
+                        Err(error) => error,
+                    };
+                    let error = error
+                        .downcast_ref::<dynamo_runtime::error::DynamoError>()
+                        .unwrap_or_else(|| panic!("{label}: unclassified error: {error:#}"));
+                    assert_eq!(
+                        error.class(),
+                        dynamo_error::ErrorClass::InvalidRequest,
+                        "{label}"
+                    );
+                    if config_strict {
+                        // Model-level strictness reaches the Ergo grammar builder
+                        // even when this function opts out of OpenAI strictness.
+                        assert!(
+                            error.public_message().is_some_and(|message| message
+                                .contains("invalid Ergo arguments for tool \"get_weather\"")),
+                            "{label}: {error:?}"
+                        );
+                    } else {
+                        // Explicit function strictness is validated earlier by the
+                        // shared request validator, before grammar construction.
+                        assert!(
+                            error.diagnostic().is_some_and(|diagnostic| diagnostic
+                                .as_str()
+                                .starts_with("Invalid schema for function 'get_weather':")),
+                            "{label}: {error:?}"
+                        );
+                        assert!(error.public_message().is_none(), "{label}: {error:?}");
+                    }
+                    match dynamo_error::http::http_action_for_error(error) {
+                        dynamo_error::http::ClientErrorAction::Respond { status, .. } => {
+                            assert_eq!(status.as_u16(), 400, "{label}");
+                        }
+                        other => panic!("{label}: expected a 400 response, got {other:?}"),
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ergo_tool_choice_none_keeps_standalone_json_guidance() {
+        let (preprocessor, _dir) = preprocessor(false);
+        let mut value = fixtures()
+            .into_iter()
+            .find(|case| case.name == "none-omits-definitions")
+            .unwrap()
+            .request;
+        value["response_format"] = json!({"type":"json_object"});
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(value).unwrap();
+        let (mut common, _, prompt_prefill) = preprocessor
+            .preprocess_request(&request, None)
+            .await
+            .unwrap();
+        prepare_stream(&preprocessor, &request, &mut common);
+        assert_eq!(
+            preprocessor
+                .apply_tool_choice_guided_decoding(&request, &mut common, prompt_prefill)
+                .unwrap(),
+            GuidedToolConstraint::None
+        );
+        let gd = common.sampling_options.guided_decoding.as_ref().unwrap();
+        assert!(gd.json.is_some());
+        assert!(gd.structural_tag.is_none());
+    }
+}
 
 #[cfg(test)]
 mod token_data_tests {
@@ -10595,6 +11871,57 @@ mod extra_args_media_copy_tests {
             Ok(preprocessor) => preprocessor,
             Err(_) => panic!("test preprocessor unexpectedly shared"),
         }
+    }
+
+    #[tokio::test]
+    async fn ordinary_chat_does_not_reload_model_family_per_request() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountedModelInfo {
+            inner: Arc<dyn ModelInfo>,
+            family_reads: Arc<AtomicUsize>,
+        }
+
+        impl ModelInfo for CountedModelInfo {
+            fn model_type(&self) -> String {
+                self.family_reads.fetch_add(1, Ordering::Relaxed);
+                self.inner.model_type()
+            }
+
+            fn bos_token_id(&self) -> Option<TokenIdType> {
+                self.inner.bos_token_id()
+            }
+
+            fn eos_token_ids(&self) -> Vec<TokenIdType> {
+                self.inner.eos_token_ids()
+            }
+
+            fn max_position_embeddings(&self) -> Option<usize> {
+                self.inner.max_position_embeddings()
+            }
+
+            fn vocab_size(&self) -> Option<usize> {
+                self.inner.vocab_size()
+            }
+        }
+
+        let mut preprocessor = test_preprocessor();
+        let family_reads = Arc::new(AtomicUsize::new(0));
+        preprocessor.model_info = Arc::new(CountedModelInfo {
+            inner: preprocessor.model_info.clone(),
+            family_reads: family_reads.clone(),
+        });
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model":"alias", "messages":[{"role":"user", "content":"hello"}]
+        }))
+        .unwrap();
+
+        preprocessor
+            .preprocess_request(&request, None)
+            .await
+            .unwrap();
+
+        assert_eq!(family_reads.load(Ordering::Relaxed), 0);
     }
 
     fn inline_data_url() -> String {
@@ -13496,6 +14823,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            token_parsed_choices: Default::default(),
         })
     }
 
@@ -17977,6 +19305,7 @@ mod tests {
                 engine_data: None,
                 routing_data: None,
                 jailed_text: None,
+                token_parser_output: None,
             };
             Ok(ResponseStream::new(
                 Box::pin(stream::once(async move {

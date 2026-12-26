@@ -173,19 +173,29 @@ pub(crate) fn prompt_formatter_from_mdc_with(
     mdc: &ModelDeploymentCard,
     request_control_tokens_as_text: bool,
 ) -> Result<PromptFormatter> {
-    prompt_formatter_with_history_from_mdc_with(mdc, request_control_tokens_as_text)
-        .map(|(formatter, _)| formatter)
+    prompt_formatter_with_history_from_mdc_with(
+        mdc,
+        request_control_tokens_as_text,
+        crate::chat_protocol::required_family(mdc)?,
+    )
+    .map(|(formatter, _)| formatter)
 }
 
 pub(super) fn prompt_formatter_with_history_from_mdc(
     mdc: &ModelDeploymentCard,
+    required_family: Option<&str>,
 ) -> Result<(PromptFormatter, PromptToolHistory)> {
-    prompt_formatter_with_history_from_mdc_with(mdc, *REQUEST_CONTROL_TOKENS_AS_TEXT)
+    prompt_formatter_with_history_from_mdc_with(
+        mdc,
+        *REQUEST_CONTROL_TOKENS_AS_TEXT,
+        required_family,
+    )
 }
 
 fn prompt_formatter_with_history_from_mdc_with(
     mdc: &ModelDeploymentCard,
     request_control_tokens_as_text: bool,
+    required_family: Option<&str>,
 ) -> Result<(PromptFormatter, PromptToolHistory)> {
     // Keep model-card eligibility and verification here. The renderer only
     // needs version/settings, not the tokenizer or its deployment card.
@@ -195,7 +205,9 @@ fn prompt_formatter_with_history_from_mdc_with(
         .and_then(TokenizerKind::tekken_file)
         .map(TekkenMetadata::from_checked_file)
         .transpose()?;
-    let model_type = if tekken.is_none() {
+    let model_type = if let Some(family) = required_family {
+        Some(family.to_owned())
+    } else if tekken.is_none() {
         mdc.model_info
             .as_ref()
             .and_then(|info| info.get_model_info().ok())
