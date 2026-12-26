@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use futures::{SinkExt, StreamExt};
 use rustls::pki_types::ServerName;
+use socket2::SockRef;
 use tokio::io::AsyncReadExt;
 use tokio::{
     net::TcpStream,
@@ -19,6 +20,7 @@ type BoxWrite = Box<dyn tokio::io::AsyncWrite + Unpin + Send>;
 use prometheus::IntCounter;
 use tracing::Instrument;
 
+use super::server::CallHomeKeepalive;
 use super::{CallHomeHandshake, ControlMessage, TcpStreamConnectionInfo};
 use crate::engine::AsyncEngineContext;
 use crate::pipeline::network::{
@@ -48,13 +50,23 @@ impl TcpClient {
         TcpClient {}
     }
 
-    async fn connect(address: &str) -> std::io::Result<TcpStream> {
+    /// Keepalive goes on the raw socket before any TLS wrap. No `TCP_USER_TIMEOUT`:
+    /// a zero window on a worker's bulk request or response stream is normal.
+    async fn connect(
+        address: &str,
+        keepalive: Option<CallHomeKeepalive>,
+    ) -> std::io::Result<TcpStream> {
         // try to connect to the address; retry with linear backoff if AddrNotAvailable
         let backoff = std::time::Duration::from_millis(200);
         loop {
             match TcpStream::connect(address).await {
                 Ok(socket) => {
                     socket.set_nodelay(true)?;
+                    if let Some(keepalive) = keepalive
+                        && let Err(e) = keepalive.apply(SockRef::from(&socket))
+                    {
+                        tracing::warn!(error = %e, "failed to set tcp keepalive");
+                    }
                     return Ok(socket);
                 }
                 Err(e) => {
@@ -85,7 +97,7 @@ impl TcpClient {
         address: &str,
         connector: Option<&TlsConnector>,
     ) -> anyhow::Result<(BoxRead, BoxWrite)> {
-        let stream = TcpClient::connect(address).await?;
+        let stream = TcpClient::connect(address, call_home_keepalive()).await?;
         if let Some(connector) = connector {
             let server_name = tls_server_name(address)?;
             let tls_stream = tokio::time::timeout(
@@ -272,6 +284,27 @@ impl TcpClient {
             rx: bytes_rx.into(),
         })
     }
+}
+
+/// Keepalive policy for outbound call-home sockets, read once per process.
+/// `None` means disabled.
+static CALL_HOME_KEEPALIVE: once_cell::sync::OnceCell<Option<CallHomeKeepalive>> =
+    once_cell::sync::OnceCell::new();
+
+fn call_home_keepalive() -> Option<CallHomeKeepalive> {
+    *CALL_HOME_KEEPALIVE.get_or_init(|| {
+        let keepalive = CallHomeKeepalive::from_env();
+        match keepalive {
+            Some(ka) => tracing::debug!(
+                idle_secs = ka.idle.as_secs(),
+                interval_secs = ka.interval.as_secs(),
+                retries = ka.retries,
+                "tcp keepalive enabled on outbound call-home streams"
+            ),
+            None => tracing::info!("tcp keepalive disabled on outbound call-home streams"),
+        }
+        keepalive
+    })
 }
 
 /// Cached TCP TLS connector — built once from env vars on first TCP connection, reused for every
@@ -2197,5 +2230,31 @@ mod tests {
                 ));
             },
         );
+    }
+
+    #[tokio::test]
+    async fn client_keepalive_set_on_outbound_socket() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let ka = CallHomeKeepalive {
+            idle: Duration::from_secs(7),
+            interval: Duration::from_secs(2),
+            retries: 4,
+        };
+
+        let socket = TcpClient::connect(&addr, Some(ka)).await.unwrap();
+        let sock = SockRef::from(&socket);
+        assert!(sock.keepalive().unwrap());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            assert_eq!(sock.keepalive_time().unwrap(), Duration::from_secs(7));
+            assert_eq!(sock.keepalive_interval().unwrap(), Duration::from_secs(2));
+            assert_eq!(sock.keepalive_retries().unwrap(), 4);
+        }
+        #[cfg(target_os = "linux")]
+        assert_eq!(sock.tcp_user_timeout().unwrap(), None);
+
+        let disabled = TcpClient::connect(&addr, None).await.unwrap();
+        assert!(!SockRef::from(&disabled).keepalive().unwrap());
     }
 }

@@ -47,10 +47,11 @@ use anyhow::{Result, anyhow as error};
 
 pub use crate::utils::ip_resolver::{DefaultIpResolver, IpResolver};
 
-/// Kernel TCP keepalive for accepted call-home response-stream sockets.
+/// Kernel TCP keepalive for call-home sockets: the response streams the
+/// frontend accepts, and the request and response streams a worker opens.
 ///
-/// The frontend only reads these sockets, and a non-streaming worker sends
-/// nothing between the prologue and its single final frame, which can take
+/// The frontend only reads the sockets it accepts, and a non-streaming worker
+/// sends nothing between the prologue and its single final frame, which can take
 /// minutes to hours. A worker host that vanishes without FIN or RST would
 /// therefore leave the read pending forever. Keepalive probes are answered by
 /// a live peer's kernel regardless of application activity, so only an
@@ -58,10 +59,10 @@ pub use crate::utils::ip_resolver::{DefaultIpResolver, IpResolver};
 /// path: the stream ends without `complete_final` and surfaces as
 /// `Disconnected`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CallHomeKeepalive {
-    idle: Duration,
-    interval: Duration,
-    retries: u32,
+pub(super) struct CallHomeKeepalive {
+    pub(super) idle: Duration,
+    pub(super) interval: Duration,
+    pub(super) retries: u32,
 }
 
 impl CallHomeKeepalive {
@@ -69,7 +70,7 @@ impl CallHomeKeepalive {
     const DEFAULT_INTERVAL_SECS: u64 = 10;
     const DEFAULT_RETRIES: u32 = 3;
 
-    fn from_env() -> Option<Self> {
+    pub(super) fn from_env() -> Option<Self> {
         Self::from_lookup(|name| std::env::var(name).ok())
     }
 
@@ -124,10 +125,9 @@ impl CallHomeKeepalive {
         self.idle + self.interval * self.retries
     }
 
-    /// Applied to every accepted socket. Probes are answered by a live peer's
-    /// kernel even when its receive window is full, so keepalive alone never
-    /// closes a healthy request or response stream.
-    fn apply(&self, socket: SockRef<'_>) -> std::io::Result<()> {
+    /// Applied to call-home sockets on both ends. A live peer's kernel answers
+    /// probes even with a full receive window, so a healthy stream stays open.
+    pub(super) fn apply(&self, socket: SockRef<'_>) -> std::io::Result<()> {
         let params = TcpKeepalive::new()
             .with_time(self.idle)
             .with_interval(self.interval);
