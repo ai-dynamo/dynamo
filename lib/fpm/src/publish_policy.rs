@@ -537,6 +537,7 @@ mod tests {
             iteration_id: None,
             dp_rank: 0,
             counter_id: 1,
+            passes: Default::default(),
         }
     }
 
@@ -623,7 +624,16 @@ mod tests {
         let last = Frame::from_direct(&pending);
         let check = |pending: &PendingFpm| {
             let mut bytes = Vec::new();
-            serialize_fpm_into(&mut bytes, &pending.snapshot, "worker", 0, 2, None).unwrap();
+            serialize_fpm_into(
+                &mut bytes,
+                &pending.snapshot,
+                "worker",
+                0,
+                2,
+                None,
+                pending.passes,
+            )
+            .unwrap();
             for frame in [
                 Frame::from_direct(pending),
                 Frame::from_relay(&bytes).unwrap(),
@@ -737,8 +747,16 @@ mod tests {
                 pending.counter_id = counter;
                 pending.dp_rank = rank;
                 pending.snapshot.wall_time_secs = wall;
-                serialize_fpm_into(&mut payload, &pending.snapshot, "w", rank, counter, None)
-                    .unwrap();
+                serialize_fpm_into(
+                    &mut payload,
+                    &pending.snapshot,
+                    "w",
+                    rank,
+                    counter,
+                    None,
+                    pending.passes,
+                )
+                .unwrap();
                 let frame = if relay {
                     Frame::from_relay(&payload).unwrap()
                 } else {
