@@ -117,52 +117,54 @@ class AdditionalMetricsCollector:
     """
 
     def __init__(self, labels: dict):
-        self._labelnames = list(labels.keys())
-        self._labelvalues = list(labels.values())
+        labelnames = list(labels)
+
+        # The label values are fixed for the life of the worker. Bind each child here so
+        # that every metric is exported from the first scrape, not from its first event.
 
         # --- Abort tracking ---
         self.num_aborted_requests = Counter(
             metric_names.NUM_ABORTED_REQUESTS_TOTAL,
             "Total number of aborted/cancelled requests",
-            labelnames=self._labelnames,
-        )
+            labelnames=labelnames,
+        ).labels(**labels)
 
         # --- Request type counters ---
         self.request_type_image = Counter(
             metric_names.REQUEST_TYPE_IMAGE_TOTAL,
             "Total number of requests containing image content",
-            labelnames=self._labelnames,
-        )
+            labelnames=labelnames,
+        ).labels(**labels)
         self.request_type_structured_output = Counter(
             metric_names.REQUEST_TYPE_STRUCTURED_OUTPUT_TOTAL,
             "Total number of requests using guided/structured decoding",
-            labelnames=self._labelnames,
-        )
+            labelnames=labelnames,
+        ).labels(**labels)
 
         # --- KV cache transfer metrics ---
         self.kv_transfer_success = Counter(
             metric_names.KV_TRANSFER_SUCCESS_TOTAL,
             "Total number of successful KV cache transfers",
-            labelnames=self._labelnames,
-        )
+            labelnames=labelnames,
+        ).labels(**labels)
         self.kv_transfer_latency = Histogram(
             metric_names.KV_TRANSFER_LATENCY_SECONDS,
             "KV cache transfer latency per request in seconds",
-            labelnames=self._labelnames,
+            labelnames=labelnames,
             buckets=KV_TRANSFER_LATENCY_BUCKETS,
-        )
+        ).labels(**labels)
         self.kv_transfer_bytes = Histogram(
             metric_names.KV_TRANSFER_BYTES,
             "KV cache transfer size per request in bytes",
-            labelnames=self._labelnames,
+            labelnames=labelnames,
             buckets=KV_TRANSFER_BYTES_BUCKETS,
-        )
+        ).labels(**labels)
         self.kv_transfer_speed = Histogram(
             metric_names.KV_TRANSFER_SPEED_GB_S,
             "KV cache transfer speed per request in GB/s",
-            labelnames=self._labelnames,
+            labelnames=labelnames,
             buckets=KV_TRANSFER_SPEED_BUCKETS,
-        )
+        ).labels(**labels)
 
         # --- KV event buffer telemetry ---
         # TRT-LLM exposes drained event batches, not its live internal queue depth.
@@ -171,19 +173,19 @@ class AdditionalMetricsCollector:
         self.kv_event_buffer_capacity = Gauge(
             metric_names.KV_EVENT_BUFFER_CAPACITY,
             "Configured maximum TRT-LLM KV events buffered before older events are dropped",
-            labelnames=self._labelnames,
-        )
+            labelnames=labelnames,
+        ).labels(**labels)
         self.kv_event_drain_batch_size = Histogram(
             metric_names.KV_EVENT_DRAIN_BATCH_SIZE,
             "Number of TRT-LLM KV events returned to Dynamo in one polling drain",
-            labelnames=self._labelnames,
+            labelnames=labelnames,
             buckets=KV_EVENT_DRAIN_BATCH_BUCKETS,
-        )
+        ).labels(**labels)
         self.kv_event_id_gap_events = Counter(
             metric_names.KV_EVENT_ID_GAP_EVENTS_TOTAL,
             "Total number of missing TRT-LLM KV event IDs detected by Dynamo",
-            labelnames=self._labelnames,
-        )
+            labelnames=labelnames,
+        ).labels(**labels)
 
         logger.info("AdditionalMetricsCollector initialized")
 
@@ -191,23 +193,23 @@ class AdditionalMetricsCollector:
 
     def record_request_abort(self):
         """Increment aborted requests counter."""
-        self.num_aborted_requests.labels(*self._labelvalues).inc()
+        self.num_aborted_requests.inc()
 
     # --- Request type tracking ---
 
     def record_request_type_image(self):
         """Increment the image request type counter."""
-        self.request_type_image.labels(*self._labelvalues).inc()
+        self.request_type_image.inc()
 
     def record_request_type_structured_output(self):
         """Increment the structured output request type counter."""
-        self.request_type_structured_output.labels(*self._labelvalues).inc()
+        self.request_type_structured_output.inc()
 
     # --- KV transfer ---
 
     def record_kv_transfer_success(self):
         """Increment the KV transfer success counter."""
-        self.kv_transfer_success.labels(*self._labelvalues).inc()
+        self.kv_transfer_success.inc()
 
     def record_kv_transfer_perf(self, timing_metrics) -> bool:
         """Record KV transfer performance from RequestPerfMetrics.timing_metrics.
@@ -235,12 +237,12 @@ class AdditionalMetricsCollector:
 
         kv_bytes = timing_metrics.kv_cache_size
 
-        self.kv_transfer_latency.labels(*self._labelvalues).observe(latency_s)
-        self.kv_transfer_bytes.labels(*self._labelvalues).observe(kv_bytes)
+        self.kv_transfer_latency.observe(latency_s)
+        self.kv_transfer_bytes.observe(kv_bytes)
 
         if kv_bytes > 0:
             speed_gb_s = kv_bytes / (latency_s * 1e9)
-            self.kv_transfer_speed.labels(*self._labelvalues).observe(speed_gb_s)
+            self.kv_transfer_speed.observe(speed_gb_s)
 
         return True
 
@@ -248,13 +250,13 @@ class AdditionalMetricsCollector:
 
     def set_kv_event_buffer_capacity(self, capacity: int):
         """Publish the configured TRT-LLM KV event buffer limit."""
-        self.kv_event_buffer_capacity.labels(*self._labelvalues).set(capacity)
+        self.kv_event_buffer_capacity.set(capacity)
 
     def record_kv_event_drain_batch(self, batch_size: int):
         """Record one non-empty batch drained from TRT-LLM by Dynamo."""
-        self.kv_event_drain_batch_size.labels(*self._labelvalues).observe(batch_size)
+        self.kv_event_drain_batch_size.observe(batch_size)
 
     def record_kv_event_id_gap(self, missing_events: int):
         """Record TRT-LLM event IDs skipped between two observed events."""
         if missing_events > 0:
-            self.kv_event_id_gap_events.labels(*self._labelvalues).inc(missing_events)
+            self.kv_event_id_gap_events.inc(missing_events)

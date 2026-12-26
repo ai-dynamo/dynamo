@@ -41,6 +41,11 @@ class TestAdditionalMetricsCollector(unittest.TestCase):
     def setUp(self):
         """Create a fresh registry and collector for each test."""
         self.registry = CollectorRegistry()
+        self.labels = {
+            "model_name": "test-model",
+            "disaggregation_mode": "prefill_and_decode",
+            "engine_type": "trtllm",
+        }
 
         # Patch prometheus_client metrics to use our test registry
         with patch("dynamo.trtllm.metrics.Counter") as MockCounter, patch(
@@ -77,46 +82,37 @@ class TestAdditionalMetricsCollector(unittest.TestCase):
             MockHistogram.side_effect = make_histogram
             MockGauge.side_effect = make_gauge
 
-            self.collector = AdditionalMetricsCollector(
-                labels={
-                    "model_name": "test-model",
-                    "disaggregation_mode": "prefill_and_decode",
-                    "engine_type": "trtllm",
-                },
-            )
+            self.collector = AdditionalMetricsCollector(labels=self.labels)
 
-    def _get_metric_value(self, name, _labels=None):
-        """Get a metric value from the registry."""
-        output = generate_latest(self.registry).decode()
-        for line in output.splitlines():
-            if line.startswith("#"):
-                continue
-            if line.startswith(name):
-                # Extract value (last token)
-                parts = line.split()
-                if len(parts) >= 2:
-                    return float(parts[-1])
-        return None
+    def _value(self, sample_name):
+        return self.registry.get_sample_value(sample_name, self.labels)
+
+    def test_all_metrics_are_exported_before_the_first_event(self):
+        """A fresh worker reports zero for every metric, not a missing series."""
+        families = list(self.registry.collect())
+        self.assertTrue(families)
+        for family in families:
+            suffix = {"counter": "_total", "histogram": "_count"}.get(family.type, "")
+            self.assertEqual(self._value(family.name + suffix), 0.0, family.name)
 
     def test_abort_counter(self):
         """Test abort tracking."""
         self.collector.record_request_abort()
-        output = generate_latest(self.registry).decode()
-        self.assertIn("trtllm_num_aborted_requests_total", output)
+        self.assertEqual(self._value("trtllm_num_aborted_requests_total"), 1.0)
 
     def test_request_type_counters(self):
         """Test request type counters."""
         self.collector.record_request_type_image()
         self.collector.record_request_type_structured_output()
-        output = generate_latest(self.registry).decode()
-        self.assertIn("trtllm_request_type_image_total", output)
-        self.assertIn("trtllm_request_type_structured_output_total", output)
+        self.assertEqual(self._value("trtllm_request_type_image_total"), 1.0)
+        self.assertEqual(
+            self._value("trtllm_request_type_structured_output_total"), 1.0
+        )
 
     def test_kv_transfer_success_counter(self):
         """Test KV transfer success counter."""
         self.collector.record_kv_transfer_success()
-        output = generate_latest(self.registry).decode()
-        self.assertIn("trtllm_kv_transfer_success_total", output)
+        self.assertEqual(self._value("trtllm_kv_transfer_success_total"), 1.0)
 
     def test_kv_transfer_perf_metrics(self):
         """Test KV transfer latency/bytes/speed from timing_metrics."""
@@ -127,10 +123,9 @@ class TestAdditionalMetricsCollector(unittest.TestCase):
 
         result = self.collector.record_kv_transfer_perf(tm)
         self.assertTrue(result)
-        output = generate_latest(self.registry).decode()
-        self.assertIn("trtllm_kv_transfer_latency_seconds", output)
-        self.assertIn("trtllm_kv_transfer_bytes_bucket", output)
-        self.assertIn("trtllm_kv_transfer_speed_gb_s", output)
+        self.assertEqual(self._value("trtllm_kv_transfer_latency_seconds_count"), 1.0)
+        self.assertEqual(self._value("trtllm_kv_transfer_bytes_count"), 1.0)
+        self.assertEqual(self._value("trtllm_kv_transfer_speed_gb_s_count"), 1.0)
 
     def test_kv_transfer_perf_skipped_when_no_transfer(self):
         """Test that KV transfer perf is not recorded when no transfer occurred."""
@@ -141,11 +136,7 @@ class TestAdditionalMetricsCollector(unittest.TestCase):
 
         result = self.collector.record_kv_transfer_perf(tm)
         self.assertFalse(result)
-        # Histogram is defined but should have no observations
-        sample = self.registry.get_sample_value(
-            "trtllm_kv_transfer_latency_seconds_count"
-        )
-        self.assertIn(sample, (None, 0.0))
+        self.assertEqual(self._value("trtllm_kv_transfer_latency_seconds_count"), 0.0)
 
     def test_kv_transfer_perf_return_values(self):
         """Verify record_kv_transfer_perf returns True on record, False on skip."""
@@ -223,18 +214,7 @@ class TestAdditionalMetricsCollector(unittest.TestCase):
         if self.collector.record_kv_transfer_perf(tm):
             self.collector.record_kv_transfer_success()
 
-        # Counter should not exist / be 0 for these labels.
-        count = self.registry.get_sample_value(
-            "trtllm_kv_transfer_success_total",
-            {
-                "model_name": "test-model",
-                "disaggregation_mode": "prefill_and_decode",
-                "engine_type": "trtllm",
-            },
-        )
-        # None means unobserved; Prometheus counters without .inc() do not
-        # appear as a sample row.
-        self.assertIn(count, (None, 0.0))
+        self.assertEqual(self._value("trtllm_kv_transfer_success_total"), 0.0)
 
     def test_kv_event_buffer_telemetry(self):
         """KV event drains report capacity, distribution, and ID loss."""
