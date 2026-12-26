@@ -1,0 +1,165 @@
+---
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+title: Install and Set Up NeMo RL with Dynamo on Kubernetes
+subtitle: Install KubeRay, get the NeMo RL image, and stage the model and dataset on a shared volume
+---
+
+## Prerequisites
+
+- A [Kubernetes](https://kubernetes.io/docs/setup/) cluster with a node that has 3 free NVIDIA H100 or H200 GPUs, NVIDIA driver 580 or later, and the [NVIDIA GPU Operator](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/getting-started.html)
+- [`kubectl`](https://kubernetes.io/docs/tasks/tools/)
+- [Helm](https://helm.sh/docs/intro/install/)
+- A container registry that your cluster can pull from, and [Docker Buildx](https://docs.docker.com/build/install-buildx/) if you build the NeMo RL image yourself
+
+You don't need the Dynamo Kubernetes platform. NeMo RL starts Dynamo from the Python packages in its own image.
+
+## Install KubeRay
+
+KubeRay runs the NeMo RL trainer as a `RayJob`. Follow [Install KubeRay](../../../../kubernetes/installation/install-kuberay.mdx). These pages were validated with KubeRay 1.7.1.
+
+## Build the NeMo RL Image
+
+The training job runs in a NeMo RL image that supports the `dynamo: true` setting. Set `IMAGE` to the image's name in a registry that your cluster can pull from. The other pages use this variable:
+
+```bash
+export IMAGE=<registry>/nemo-rl:d51b2842-dynamo
+```
+
+If that image exists already, for example because you built it for the [Slurm](../slurm/installation.mdx) or [single-machine](../single-machine/installation.mdx) tutorial, skip to [Create the Shared Volume](#create-the-shared-volume). Otherwise, build and push it:
+
+<Markdown src="../_snippets/build-image.mdx" />
+
+## Create the Shared Volume
+
+<Steps toc={true}>
+  <Step title="Choose a StorageClass" id="choose-a-storageclass">
+
+The setup Job and the Ray head share one volume for the model, the dataset, NeMo RL's converted copy of the model, and vLLM's compile cache. List the StorageClasses in your cluster:
+
+```bash
+kubectl get storageclass
+```
+
+Pick one that your GPU nodes can mount. The tutorial runs on one node, so the volume needs only the `ReadWriteOnce` access mode. Some providers, such as Azure Premium SSD, raise a disk's throughput with its size, and a faster disk loads the dataset faster. Set the StorageClass and the namespace that the rest of these pages use:
+
+```bash
+export NAMESPACE=nemo-rl-dynamo
+export STORAGE_CLASS=<storage-class>
+```
+
+  </Step>
+  <Step title="Create the namespace and shared volume" id="create-the-namespace-and-shared-volume">
+
+Create the namespace and a 100 GiB claim on the StorageClass. The setup Job and the Ray head mount this claim at `/data`:
+
+```bash
+kubectl create namespace "$NAMESPACE"
+kubectl apply -n "$NAMESPACE" -f - <<EOF
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: nemo-rl-data
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: ${STORAGE_CLASS}
+  resources:
+    requests:
+      storage: 100Gi
+EOF
+```
+
+Depending on the StorageClass, the claim can stay `Pending` until the setup Job mounts it. With a zonal StorageClass, that first Pod also fixes the volume's zone.
+
+  </Step>
+</Steps>
+
+## Download the Model and Dataset
+
+The training job reads Qwen2.5-1.5B and the prepared OpenMathInstruct-2 dataset from the Hugging Face cache on the volume, `/data/hf-home`. If the volume has them already, for example from an earlier run, skip to [Next Steps](#next-steps). Otherwise, download them with a one-time setup Job:
+
+<Accordion title="Download the model and dataset" defaultOpen={true}>
+
+Run a Job in the NeMo RL image that fills the Hugging Face cache on the volume:
+
+1. Downloads `Qwen/Qwen2.5-1.5B`.
+2. Loads the `train_1M` split of `nvidia/OpenMathInstruct-2` with NeMo RL's own dataset class, which also splits off 5% of the problems, as the training job does. The training job then finds the prepared dataset in the cache instead of preparing it while it holds its GPUs.
+
+```bash
+kubectl apply -n "$NAMESPACE" -f - <<EOF
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: nemo-rl-setup
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        nvidia.com/gpu.present: "true"
+      containers:
+        - name: setup
+          image: ${IMAGE}
+          command: ["/opt/nemo_rl_venv/bin/python", "-c"]
+          args:
+            - |
+              from huggingface_hub import snapshot_download
+              from nemo_rl.data.datasets.response_datasets.openmathinstruct2 import OpenMathInstruct2Dataset
+
+              snapshot_download("Qwen/Qwen2.5-1.5B")
+              data = OpenMathInstruct2Dataset(split="train_1M", split_validation_size=0.05, seed=42)
+              print(f"OpenMathInstruct-2: {len(data.dataset):,} training and {len(data.val_dataset):,} held-out problems")
+          env:
+            - name: HF_HOME
+              value: /data/hf-home
+          resources:
+            requests:
+              cpu: "8"
+              memory: 64Gi
+            limits:
+              cpu: "8"
+              memory: 64Gi
+          volumeMounts:
+            - name: nemo-rl-data
+              mountPath: /data
+      volumes:
+        - name: nemo-rl-data
+          persistentVolumeClaim:
+            claimName: nemo-rl-data
+EOF
+```
+
+The Job needs no GPU. Its node selector, a label that the GPU Operator adds to GPU nodes, still runs it on a GPU node: a zonal volume is then created in the GPU nodes' zone, and the node already has the image if the Ray head starts there later. If your GPU nodes have taints, add matching tolerations.
+
+Wait for the Job to finish, then read the end of its log:
+
+```bash
+kubectl wait -n "$NAMESPACE" --for=condition=complete job/nemo-rl-setup --timeout=90m
+kubectl logs -n "$NAMESPACE" job/nemo-rl-setup --tail=1
+```
+
+Pulling the image takes 12 to 20 minutes on a node that doesn't have it. The model downloads in about a minute. The dataset takes about 10 minutes, because `datasets` downloads and prepares all four splits of OpenMathInstruct-2, about 38 GB, to load one. The log ends with the number of problems in the training split and in the 5% split off from it:
+
+```text
+OpenMathInstruct-2: 950,000 training and 50,000 held-out problems
+```
+
+</Accordion>
+
+## Included in the Image
+
+<Markdown src="../_snippets/image-contents.mdx" />
+
+KubeRay runs `ray job submit` from Ray's own image, `rayproject/ray:2.58.0-py313`, so you don't need Ray on your workstation.
+
+The Kubernetes tutorial was validated with this image and KubeRay 1.7.1 on Azure Kubernetes Service (AKS) with Kubernetes 1.34, H100 80 GB GPUs, and an Azure Premium SSD volume.
+
+## Hugging Face Access
+
+The setup Job fetches the public `Qwen/Qwen2.5-1.5B` model and `nvidia/OpenMathInstruct-2` dataset, so it needs no token. For a gated model, create a Secret with your token and expose it as `HF_TOKEN` to the setup Job and the Ray head.
+
+## Next Steps
+
+[Train with NeMo RL on KubeRay](train.mdx) to run GRPO with rollouts served by Dynamo.

@@ -1,0 +1,26 @@
+---
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+subtitle: What the NeMo RL training command runs; shared by the NeMo RL Kubernetes, Slurm, and single-machine pages
+---
+
+The training command runs NeMo RL's SingleController GRPO launcher with `grpo_math_1B_dynamo_single_controller.yaml`, NeMo RL's example config for Dynamo. That config inherits NeMo RL's `grpo_math_1B_megatron_single_controller.yaml` and turns on `policy.generation.dynamo: true`, which sends the rollouts through a Dynamo frontend that NeMo RL manages. It also spells out the defaults of the optional `dynamo_cfg` block, such as the KV router:
+
+```yaml
+policy:
+  generation:
+    dynamo: true
+    dynamo_cfg:
+      startup_timeout_s: 600     # Time for etcd, NATS, the frontend, and every engine to start
+      request_timeout_s: null    # No deadline for one rollout request
+      frontend_args:
+        router_mode: kv          # Route each request by the engines' KV caches and load
+        extra_cli_args: []       # More dynamo.frontend flags
+```
+
+The base config sets up GRPO on OpenMathInstruct-2: 32 prompts per step with 16 answers each, at most 512 tokens for a prompt and its answer, and Qwen2.5-1.5B trained by Megatron Core. The training command's overrides change only the run's size and layout:
+
+- `cluster.gpus_per_node=3` has NeMo RL use 3 GPUs.
+- `policy.generation.colocated.resources.gpus_per_node=2` gives 2 of them to vLLM engines, one engine each, and leaves the third to the trainer.
+- `grpo.max_num_steps=25` stops after 25 training steps.
+- `logger.monitor_gpus=false` turns off GPU monitoring, which reports only to logging backends that the config doesn't enable.

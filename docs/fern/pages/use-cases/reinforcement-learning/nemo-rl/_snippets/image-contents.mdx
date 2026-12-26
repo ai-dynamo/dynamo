@@ -1,0 +1,12 @@
+---
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+subtitle: What the NeMo RL image contains; shared by the NeMo RL Kubernetes, Slurm, and single-machine pages
+---
+
+You don't install Dynamo, vLLM, Megatron Core, Ray, etcd, or NATS. The image that you built has NeMo RL in `/opt/nemo-rl`, and it keeps a separate Python environment for each kind of NeMo RL worker:
+
+- The driver environment, `/opt/nemo_rl_venv`, has Ray 2.58.0, PyTorch 2.13 with CUDA 13.0, and Transformers 5.16.1. The image's `PATH` starts with it.
+- The vLLM worker environment has vLLM 0.29.0 and `ai-dynamo` 1.5.1. NeMo RL starts the Dynamo frontend from this environment, so the frontend and the engines run the same Dynamo release.
+- The Megatron worker environment has Megatron Core 0.20.0, Megatron-Bridge 0.7.0, and Transformer Engine 2.18.0.
+- `/opt/dynamo/bin` has etcd 3.5.21 and NATS Server 2.11.6.
