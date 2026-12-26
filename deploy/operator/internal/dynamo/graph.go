@@ -2894,16 +2894,10 @@ func buildCliqueFromTemplate(p cliqueParams, template corev1.PodTemplateSpec) (*
 		minAvailable = p.r.Replicas
 	}
 	replicas := p.r.Replicas
-	// if checkpoint is enabled and not ready, set replicas to 0
-	// to prevent the engine clique from being scheduled
-	if p.r.Role != RoleGMS &&
-		p.checkpointInfo != nil &&
-		p.checkpointInfo.Enabled &&
-		p.checkpointInfo.StartupPolicy == v1alpha1.CheckpointStartupPolicyWaitForCheckpoint &&
-		!p.checkpointInfo.Ready {
-		replicas = 0
+	// Grove requires a positive template even when the scaler holds the live clique at zero.
+	if !p.usesPCSG && isWaitingForCheckpoint(p.checkpointInfo) {
+		replicas = minAvailable
 	}
-
 	clique := &grovev1alpha1.PodCliqueTemplateSpec{
 		Name: strings.ToLower(p.r.Name),
 		Spec: grovev1alpha1.PodCliqueSpec{
@@ -2944,11 +2938,14 @@ func buildCliqueFromTemplate(p cliqueParams, template corev1.PodTemplateSpec) (*
 	if p.r.Role != RoleGMS && shouldApplyKvTransferPolicyToWorkerComponent(p.component, p.dynamoDeployment) {
 		applyKvTransferPolicyTopologyAnnotations(annotations, p.dynamoDeployment.Spec.Experimental.KvTransferPolicy)
 	}
-	if p.r.Role != RoleGMS {
-		if p.runtimeConfig.Gate.Enabled(features.Checkpoint) {
-			if err := checkpoint.ApplyRestoreCandidateMetadata(annotations, p.checkpointInfo); err != nil {
-				return nil, fmt.Errorf("failed to apply checkpoint candidate metadata for role %s: %w", p.r.Name, err)
-			}
+	if p.r.Role != RoleGMS && p.runtimeConfig.Gate.Enabled(features.Checkpoint) {
+		if err := checkpoint.ApplyRestoreCandidateMetadata(annotations, p.checkpointInfo); err != nil {
+			return nil, fmt.Errorf("failed to apply checkpoint candidate metadata for role %s: %w", p.r.Name, err)
+		}
+
+		// Grove can create Pods before the scaler runs, even before a restore source exists.
+		if isWaitingForCheckpoint(p.checkpointInfo) {
+			annotations[commonconsts.CheckpointStartupPolicyAnnotation] = string(p.checkpointInfo.StartupPolicy)
 		}
 	}
 	annotations = applyRestartAnnotation(annotations, p.componentName, p.restartState, p.existingRestartAnnotations)
@@ -3304,15 +3301,16 @@ func buildGroveScalingGroupConfig(
 	isInterPodGMS bool,
 ) grovev1alpha1.PodCliqueScalingGroupConfig {
 	replicas := component.Replicas
-	minAvailable := new(provideroverride.EffectiveGroveMinAvailable(component))
-	if shouldGateGroveScalingGroupReplicas(checkpointInfo) {
-		replicas = new(int32(0))
+	minAvailable := provideroverride.EffectiveGroveMinAvailable(component)
+	// Grove validates the group seed against its minimum before the scaler can run.
+	if isWaitingForCheckpoint(checkpointInfo) {
+		replicas = new(minAvailable)
 	}
 	pcsg := grovev1alpha1.PodCliqueScalingGroupConfig{
 		Name:               strings.ToLower(componentName),
 		CliqueNames:        cliqueNames,
 		Replicas:           replicas,
-		MinAvailable:       minAvailable,
+		MinAvailable:       new(minAvailable),
 		TopologyConstraint: toGroveTopologyConstraint(component.TopologyConstraint, deploymentTopologyConstraint),
 	}
 	if isInterPodGMS {
@@ -3321,7 +3319,7 @@ func buildGroveScalingGroupConfig(
 	return pcsg
 }
 
-func shouldGateGroveScalingGroupReplicas(checkpointInfo *checkpoint.CheckpointInfo) bool {
+func isWaitingForCheckpoint(checkpointInfo *checkpoint.CheckpointInfo) bool {
 	return checkpointInfo != nil &&
 		checkpointInfo.Enabled &&
 		checkpointInfo.StartupPolicy == v1alpha1.CheckpointStartupPolicyWaitForCheckpoint &&

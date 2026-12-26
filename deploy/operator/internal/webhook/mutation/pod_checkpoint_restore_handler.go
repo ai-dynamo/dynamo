@@ -93,6 +93,10 @@ func (h *PodCheckpointRestoreMutator) Handle(ctx context.Context, req admission.
 	isCandidate := pod.Annotations != nil &&
 		pod.Annotations[consts.CheckpointRestoreCandidateAnnotation] == consts.KubeLabelValueTrue
 	if !isCandidate {
+		// A Grove template can precede its first SnapshotJob or a ready explicit PodSnapshot.
+		if pod.Annotations[consts.CheckpointStartupPolicyAnnotation] == string(nvidiacomv1alpha1.CheckpointStartupPolicyWaitForCheckpoint) {
+			return admission.Denied("WaitForCheckpoint requires a restore source before the worker can start")
+		}
 		return admission.Allowed("pod is not a checkpoint restore candidate")
 	}
 	checkpointName := pod.Annotations[consts.CheckpointNameAnnotation]

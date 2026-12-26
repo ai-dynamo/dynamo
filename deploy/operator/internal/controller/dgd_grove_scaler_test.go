@@ -91,6 +91,24 @@ func TestGroveScaler_ReconcileTargetsExpectedGroveChildren(t *testing.T) {
 	assert.Equal(t, int32(2), frontend.Spec.Replicas)
 	assert.Equal(t, int32(3), worker.Spec.Replicas)
 	assert.Equal(t, int32(0), gated.Spec.Replicas)
+
+	t.Log("Hold the multinode group at zero while its checkpoint is pending")
+	scaler := newGroveScaler(kubeClient)
+	req := groveReconcileRequest{DGD: dgd}
+	infos := map[string]*checkpoint.CheckpointInfo{
+		"worker": {Enabled: true, StartupPolicy: nvidiacomv1alpha1.CheckpointStartupPolicyWaitForCheckpoint},
+	}
+	_, err = scaler.Reconcile(t.Context(), req, infos, false)
+	require.NoError(t, err)
+	require.NoError(t, kubeClient.Get(t.Context(), client.ObjectKeyFromObject(worker), worker))
+	require.Zero(t, worker.Spec.Replicas)
+
+	t.Log("Restore the requested group count when the checkpoint becomes ready")
+	infos["worker"].Ready = true
+	_, err = scaler.Reconcile(t.Context(), req, infos, false)
+	require.NoError(t, err)
+	require.NoError(t, kubeClient.Get(t.Context(), client.ObjectKeyFromObject(worker), worker))
+	require.Equal(t, int32(3), worker.Spec.Replicas)
 }
 
 func groveScaleInterceptor(funcs interceptor.Funcs, onUpdate func()) interceptor.Funcs {
