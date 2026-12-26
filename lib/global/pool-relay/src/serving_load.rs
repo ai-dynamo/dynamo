@@ -205,7 +205,7 @@ impl ServingLoadAggregator {
                 ),
             };
             let has_pools = !snapshot.pools.is_empty();
-            silent_frontends.check(
+            if silent_frontends.needs_warning(
                 has_pools
                     && !frontend_rosters.any_registered()
                     && snapshot
@@ -213,8 +213,16 @@ impl ServingLoadAggregator {
                         .iter()
                         .all(|model| model.observed_frontends == 0),
                 now,
-            );
-            silent_routers.check(
+            ) {
+                tracing::warn!(
+                    stream = silent_frontends.stream,
+                    silent_secs = SILENT_STREAM_WARNING.as_secs(),
+                    namespaces = ?namespaces,
+                    "Pool Relay has no serving-load publishers for frontend load. With DYN_SERVING_LOAD_PUBLISH=1, \
+                     frontends publish in their configured namespace, falling back to DYN_NAMESPACE then dynamo"
+                );
+            }
+            if silent_routers.needs_warning(
                 has_pools
                     && !scheduler_rosters.any_registered()
                     && snapshot
@@ -222,7 +230,13 @@ impl ServingLoadAggregator {
                         .iter()
                         .all(|pool| matches!(pool.scheduler.coverage, Coverage::Missing)),
                 now,
-            );
+            ) {
+                tracing::warn!(
+                    stream = silent_routers.stream,
+                    silent_secs = SILENT_STREAM_WARNING.as_secs(),
+                    "Pool Relay has no serving-load publishers; set DYN_SERVING_LOAD_PUBLISH=1 on frontends and routers"
+                );
+            }
             self.snapshots.send_replace(Some(Arc::new(snapshot)));
             // From the end of the build, so a slow one cannot crowd out events.
             due = tokio::time::Instant::now() + window;
@@ -271,7 +285,7 @@ async fn next_wake(
     }
 }
 
-/// Warns once when the catalog has pools but a stream has had no publisher,
+/// Tracks when the catalog has pools but a stream has had no publisher,
 /// registered or heard, for [`SILENT_STREAM_WARNING`]: producers publish only
 /// with `DYN_SERVING_LOAD_PUBLISH` set.
 struct SilentStream {
@@ -289,7 +303,8 @@ impl SilentStream {
         }
     }
 
-    fn check(&mut self, silent: bool, now: Instant) {
+    /// Returns true once per continuous period of silence.
+    fn needs_warning(&mut self, silent: bool, now: Instant) -> bool {
         if !silent {
             if self.warned {
                 tracing::info!(
@@ -299,17 +314,14 @@ impl SilentStream {
             }
             self.since = None;
             self.warned = false;
-            return;
+            return false;
         }
         let since = *self.since.get_or_insert(now);
-        if !self.warned && now.saturating_duration_since(since) >= SILENT_STREAM_WARNING {
-            self.warned = true;
-            tracing::warn!(
-                stream = self.stream,
-                silent_secs = SILENT_STREAM_WARNING.as_secs(),
-                "Pool Relay has no serving-load publishers; set DYN_SERVING_LOAD_PUBLISH=1 on frontends and routers"
-            );
+        if self.warned || now.saturating_duration_since(since) < SILENT_STREAM_WARNING {
+            return false;
         }
+        self.warned = true;
+        true
     }
 }
 
@@ -320,6 +332,23 @@ mod tests {
     use super::*;
 
     const WINDOW: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn a_silent_stream_warns_once_and_rearms_after_recovery() {
+        let mut stream = SilentStream::new("frontend_load");
+        let start = Instant::now();
+        let due = start + SILENT_STREAM_WARNING;
+        assert!(!stream.needs_warning(true, start));
+        assert!(!stream.needs_warning(true, due - WINDOW));
+        assert!(stream.needs_warning(true, due));
+        assert!(!stream.needs_warning(true, due + WINDOW));
+
+        let recovered = due + 2 * WINDOW;
+        assert!(!stream.needs_warning(false, recovered));
+        let silent_again = recovered + WINDOW;
+        assert!(!stream.needs_warning(true, silent_again));
+        assert!(stream.needs_warning(true, silent_again + SILENT_STREAM_WARNING));
+    }
 
     async fn wake(
         due: tokio::time::Instant,

@@ -182,7 +182,10 @@ if your workers run elsewhere.
 > Kubernetes backend watches only the Relay pod's Kubernetes namespace. Workers in other
 > Kubernetes namespaces are invisible even with `--watch-all` and cluster-wide RBAC.
 
-`DYN_NAMESPACE` names Relay's own runtime endpoints and does not select the watched workers.
+`DYN_NAMESPACE` names the Relay's runtime endpoints and adds a namespace for frontend load.
+The Relay also listens for frontend load in the namespaces of catalog pools and served models.
+Worker discovery is separate. Even with `--watch-all`, a frontend can publish outside that set
+when the operator adds a revision suffix to worker namespaces.
 To narrow the visible logical scope, replace `--watch-all` with `--namespaces <dynamo-namespace>`.
 Use the namespace in the workers' advertised endpoint identities, not an assumed Kubernetes name.
 
@@ -204,6 +207,20 @@ discovery modes without checking the workers' registration mode.
 
 Save the following manifest as `pool-relay.yaml`. Replace `REPLACE_WITH_RELAY_IMAGE` with your
 image and set `--cluster-id` to your stable logical data-center name. Add `imagePullSecrets` if needed.
+
+For an operator-managed DGD, replace `REPLACE_WITH_FRONTEND_DYN_NAMESPACE` with the
+frontend Pod's `DYN_NAMESPACE`. Read it from the Pod because the operator replaces dots
+and shortens long names. Substitute your frontend Pod name for `FRONTEND_POD`.
+
+```bash
+kubectl -n dynamo get pod FRONTEND_POD \
+  -o jsonpath='{.spec.containers[?(@.name=="main")].env[?(@.name=="DYN_NAMESPACE")].value}{"\n"}'
+```
+
+Set `DYN_SERVING_LOAD_PUBLISH=1` on the frontend. If the frontend uses an explicit
+publishing namespace, use that value for the Relay instead. If you do not collect frontend
+load, replace the placeholder with the namespace for the Relay's own runtime endpoints.
+
 The manifest uses TCP requests and NATS events. For a deployment without NATS, apply the
 [TCP-only settings](#tcp-only-local-planes-no-nats) below before deploying. Otherwise, replace
 the sample NATS address with the workers' address and supply any credentials through Secrets.
@@ -270,7 +287,7 @@ spec:
           args: ["--cluster-id", "cluster-a", "--watch-all", "--bind", "0.0.0.0:5561"]
           env:
             - name: DYN_NAMESPACE
-              value: relay
+              value: REPLACE_WITH_FRONTEND_DYN_NAMESPACE
             - name: DYN_DISCOVERY_BACKEND
               value: kubernetes
             - name: DYN_KUBE_DISCOVERY_MODE
@@ -547,11 +564,23 @@ tunnel, not the externally exposed mTLS path.
 | Running pod, empty catalog | Check the Kubernetes namespace, logical filters, ready discovery-labeled EndpointSlices, metadata, KV event advertisements, and recovery endpoints. |
 | NATS connection failure | Match workers' NATS address and credentials; allow DNS and event-plane egress. |
 | Missing events or load with ZMQ | Check worker/Relay event-plane settings, publisher discovery metadata, and reachability of advertised pod addresses and ports. |
+| Global Frontend treats a pool as full because its load is unknown | Check `DYN_SERVING_LOAD_PUBLISH=1` on the frontend, then [compare the frontend and Relay namespaces](#unknown-frontend-load). |
 | TCP recovery timeout | Check Relay-to-worker recovery connectivity and the worker-to-Relay response-stream address/port. |
 | Catalog present, model not ready | Inspect the readiness stream's missing roles and member availability. Pool presence alone is not readiness. |
 | Listener unavailable | Check bind errors, pod logs, Service selectors, network connectivity, and whether a sidecar requires TLS. |
 | Client reports an oversized message | Raise client/proxy receive limits to match the Relay message limit. |
 | Resource exhaustion | Inspect the machine-readable error reason; distinguish admission limits from lag or snapshot progress timeout. |
+
+### Unknown frontend load
+
+If the Relay logs a `frontend_load` warning, look for the frontend's publishing namespace
+in the `namespaces` field. If it's missing, follow the steps for your deployment.
+
+- For a manual Deployment, set the Relay's `DYN_NAMESPACE` to the frontend's publishing
+  namespace and redeploy the Relay.
+- For a `DynamoPoolRelay`, check that the resource matches the DGD's name and Kubernetes
+  namespace. Remove any unintended `--namespace` override on the frontend so it uses the
+  DGD's base namespace. The operator reserves `DYN_NAMESPACE` in the Relay's `podTemplate`.
 
 ## Clean Up
 
