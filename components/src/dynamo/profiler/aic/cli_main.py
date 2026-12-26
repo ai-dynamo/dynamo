@@ -20,9 +20,11 @@ from aisim_core.sdk.errors import (
 from aisim_core.sdk.rust_engine_step import validate_engine_step_backend
 
 from dynamo.profiler.aic.cli_utils import (
+    load_match_rank,
     merge_experiment_results_by_mode,
     process_experiment_result,
 )
+from dynamo.profiler.aic.picking import _extract_best_latencies
 from dynamo.profiler.aic.task_v2 import Task, _warn_large_ep_flag
 
 logger = logging.getLogger(__name__)
@@ -700,9 +702,23 @@ def _execute_tasks(
             tasks, best_configs, pareto_fronts, pareto_x_axis, top_n
         )
 
-    chosen_exp = (
-        max(best_throughputs, key=best_throughputs.get) if best_throughputs else "none"
-    )
+        best_latencies = {
+            name: _extract_best_latencies(df)
+            for name, df in best_configs.items()
+            if not df.empty
+        }
+
+    if target_request_rate is not None or target_concurrency is not None:
+        ranks = {}
+        for name, df in best_configs.items():
+            if not df.empty:
+                row = df.iloc[0]
+                ranks[name] = load_match_rank(row, tasks[row.get("_task_key", name)])
+        chosen_exp = min(ranks, key=ranks.__getitem__, default="none")
+    else:
+        chosen_exp = max(
+            best_throughputs, key=best_throughputs.__getitem__, default="none"
+        )
 
     end_time = time.time()
     logger.info("All experiments completed in %.2f seconds", end_time - start_time)
