@@ -14,7 +14,6 @@ from dynamo.profiler.utils.config import (
     append_argument,
     break_arguments,
     get_component_by_name,
-    get_component_name_by_type,
     get_main_container,
     get_worker_component_from_config,
     parse_override_engine_args,
@@ -318,34 +317,10 @@ class TrtllmConfigModifier(BaseConfigModifier):
         # set metadata name
         cfg.metadata.name = f"trtllm-agg-{uuid4().hex[:8]}"
 
-        cfg.spec.components = [
-            component
-            for component in cfg.spec.components
-            if component.component_type != "planner"
-        ]
+        cls._remove_planner_components(cfg)
+        cls._select_profiled_worker(cfg, target)
 
         if target == EngineType.PREFILL:
-            prefill_component_name = get_component_name_by_type(
-                cfg, "trtllm", SubComponentType.PREFILL
-            )
-            decode_component_name = get_component_name_by_type(
-                cfg, "trtllm", SubComponentType.DECODE
-            )
-
-            prefill_component = get_component_by_name(cfg, prefill_component_name)
-            if prefill_component is None:
-                raise ValueError(
-                    f"Missing prefill component {prefill_component_name!r}"
-                )
-            if prefill_component_name != decode_component_name:
-                cfg.spec.components = [
-                    component
-                    for component in cfg.spec.components
-                    if component.name != decode_component_name
-                ]
-            prefill_component.name = decode_component_name
-            prefill_component.component_type = "decode"
-
             worker_service = get_worker_component_from_config(
                 cfg,
                 backend="trtllm",
@@ -370,24 +345,6 @@ class TrtllmConfigModifier(BaseConfigModifier):
             get_main_container(worker_service).args = args
 
         elif target == EngineType.DECODE:
-            prefill_component_name = get_component_name_by_type(
-                cfg, "trtllm", SubComponentType.PREFILL
-            )
-            decode_component_name = get_component_name_by_type(
-                cfg, "trtllm", SubComponentType.DECODE
-            )
-
-            if prefill_component_name != decode_component_name:
-                cfg.spec.components = [
-                    component
-                    for component in cfg.spec.components
-                    if component.name != prefill_component_name
-                ]
-            decode_component = get_component_by_name(cfg, decode_component_name)
-            if decode_component is None:
-                raise ValueError(f"Missing decode component {decode_component_name!r}")
-            decode_component.component_type = "decode"
-
             # Decode worker already has the correct name
             worker_service = get_worker_component_from_config(
                 cfg,
@@ -411,17 +368,7 @@ class TrtllmConfigModifier(BaseConfigModifier):
 
             get_main_container(worker_service).args = args
 
-        # Set num workers to 1
-        # Use the inferred decode service name
-        final_decode_component_name = get_component_name_by_type(
-            cfg, "trtllm", SubComponentType.DECODE
-        )
-        decode_component = get_component_by_name(cfg, final_decode_component_name)
-        if decode_component is None:
-            raise ValueError(
-                f"Missing decode component {final_decode_component_name!r}"
-            )
-        decode_component.replicas = 1
+        cls._set_single_decode_replica(cfg)
 
         return cfg.model_dump()
 

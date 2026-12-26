@@ -249,16 +249,84 @@ def test_convert_aggregate_template_preserves_single_worker(
     backend: str, worker_name: str, target: EngineType
 ) -> None:
     modifier = CONFIG_MODIFIERS[backend]
+    config = modifier.load_default_config("agg")
+    config["spec"]["components"].append(_make_component("Planner", "planner"))
+    _worker_components(config)[0]["replicas"] = 4
 
-    converted = modifier.convert_config(
-        modifier.load_default_config("agg"),
-        target=target,
-    )
+    converted = modifier.convert_config(config, target=target)
     workers = _worker_components(converted)
 
     assert len(workers) == 1
     assert workers[0]["name"] == worker_name
     assert workers[0]["type"] == "decode"
+    assert workers[0]["replicas"] == 1
+    assert [component["name"] for component in converted["spec"]["components"]] == [
+        "Frontend",
+        worker_name,
+    ]
+
+
+@pytest.mark.parametrize("backend", ["vllm", "sglang", "trtllm"])
+@pytest.mark.parametrize(
+    ("target", "kept_role"),
+    [(EngineType.PREFILL, "prefill"), (EngineType.DECODE, "decode")],
+)
+def test_convert_disagg_template_selects_profiled_worker(
+    backend: str, target: EngineType, kept_role: str
+) -> None:
+    modifier = CONFIG_MODIFIERS[backend]
+    config = modifier.load_default_config("disagg")
+    config["spec"]["components"].insert(1, _make_component("Planner", "planner"))
+    for worker in _worker_components(config):
+        worker["replicas"] = 3
+        _main_container(worker)["image"] = f"example/{worker['type']}:test"
+    original_names = [component["name"] for component in config["spec"]["components"]]
+
+    converted = modifier.convert_config(config, target=target)
+    workers = _worker_components(converted)
+
+    assert len(workers) == 1
+    assert workers[0]["name"] == "decode"
+    assert workers[0]["type"] == "decode"
+    assert workers[0]["replicas"] == 1
+    assert _main_container(workers[0])["image"] == f"example/{kept_role}:test"
+    assert [component["name"] for component in converted["spec"]["components"]] == [
+        name for name in original_names if name not in {"Planner", "prefill"}
+    ]
+
+
+@pytest.mark.parametrize("backend", ["vllm", "sglang", "trtllm"])
+@pytest.mark.parametrize(
+    ("target", "missing_role"),
+    [(EngineType.PREFILL, "prefill"), (EngineType.DECODE, "decode")],
+)
+def test_convert_rejects_missing_worker(
+    backend: str, target: EngineType, missing_role: str
+) -> None:
+    from dynamo.planner.config.backend_components import WORKER_COMPONENT_NAMES
+
+    modifier = CONFIG_MODIFIERS[backend]
+    config = modifier.load_default_config("disagg")
+    config["spec"]["components"] = [
+        component
+        for component in config["spec"]["components"]
+        if component.get("type") != missing_role
+    ]
+    names = WORKER_COMPONENT_NAMES[backend]
+    expected_name = (
+        names.prefill_worker_k8s_name
+        if missing_role == "prefill"
+        else names.decode_worker_k8s_name
+    )
+
+    with pytest.raises(
+        ValueError, match=f"^Missing {missing_role} component '{expected_name}'$"
+    ):
+        modifier.convert_config(copy.deepcopy(config), target=target)
+
+    if backend == "trtllm":
+        with pytest.raises(NotImplementedError, match="MoE model support"):
+            modifier.convert_config(config, target=target, is_moe_model=True)
 
 
 def test_convert_vllm_disagg_decode_removes_disaggregation_role() -> None:
