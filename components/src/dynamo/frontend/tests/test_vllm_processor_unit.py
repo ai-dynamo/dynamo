@@ -2133,38 +2133,34 @@ async def test_include_reasoning_false_keeps_response_parser_active(
     }
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("generation_config", "requested", "expected_top_k", "expected_min_p"),
-    [
-        ({}, {}, None, None),
-        ({"top_k": 20}, {}, 20, None),
-        ({"top_k": 20}, {"temperature": 0.0, "min_p": 0.05}, None, None),
-        ({}, {"top_k": 5, "min_p": 0.1}, 5, 0.1),
-        ({"top_k": 20}, {"top_k": -1, "min_p": 0.0}, -1, 0.0),
-        ({"top_k": 20}, {"temperature": 0.0, "top_k": -1}, 0, None),
-        ({"seed": 41, "n": 2, "min_tokens": 1}, {}, None, None),
-    ],
-    ids=[
-        "no-defaults",
-        "config-top-k",
-        "greedy-reset",
-        "client-enabled",
-        "client-disabled",
-        "greedy-client-disabled",
-        "config-seed-n-min-tokens",
-    ],
-)
-async def test_generator_sends_the_sampling_values_vllm_resolved(
-    vllm_processor_module,
-    monkeypatch,
-    generation_config,
-    requested,
-    expected_top_k,
-    expected_min_p,
+_WORKER_DEFAULTS = {
+    "temperature": 0.6,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.05,
+    "presence_penalty": 0.1,
+    "frequency_penalty": 0.2,
+    "repetition_penalty": 1.05,
+}
+_NEUTRAL = {
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "top_k": -1,
+    "min_p": 0.0,
+    "presence_penalty": 0.0,
+    "frequency_penalty": 0.0,
+    "repetition_penalty": 1.0,
+}
+_GREEDY = {"temperature": 0.0, "top_p": 1.0, "top_k": 0, "min_p": 0.0}
+
+
+async def _routed_sampling_request(
+    vllm_processor_module, monkeypatch, generation_config, requested
 ):
+    """Return what the processor sends to the worker for one client request."""
+
     class RequestForSampling(SimpleNamespace):
-        model_fields = frozenset({"temperature", "top_k", "min_p", "watermarking"})
+        model_fields = frozenset({*_NEUTRAL, "watermarking"})
 
     request_for_sampling = RequestForSampling(
         watermarking=False,
@@ -2175,7 +2171,7 @@ async def test_generator_sends_the_sampling_values_vllm_resolved(
         cache_salt=None,
         mm_processor_kwargs=None,
         response_format=None,
-        **{"temperature": None, "top_k": None, "min_p": None, **requested},
+        **{**dict.fromkeys(_NEUTRAL), **requested},
     )
     monkeypatch.setattr(
         vllm_processor_module,
@@ -2225,8 +2221,7 @@ async def test_generator_sends_the_sampling_values_vllm_resolved(
     async def capture_generate_and_stream(
         request_id, request, dynamo_preproc, *args, **kwargs
     ):
-        captured["sampling_options"] = dynamo_preproc["sampling_options"]
-        captured["stop_conditions"] = dynamo_preproc["stop_conditions"]
+        captured.update(dynamo_preproc)
         yield {}
 
     monkeypatch.setattr(processor, "_generate_and_stream", capture_generate_and_stream)
@@ -2240,6 +2235,43 @@ async def test_generator_sends_the_sampling_values_vllm_resolved(
     ):
         pass
 
+    return captured
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("generation_config", "requested", "expected_top_k", "expected_min_p"),
+    [
+        ({}, {}, None, None),
+        ({"top_k": 20}, {}, None, None),
+        ({"top_k": 20}, {"temperature": 0.0, "min_p": 0.05}, None, None),
+        ({}, {"top_k": 5, "min_p": 0.1}, 5, 0.1),
+        ({"top_k": 20}, {"top_k": -1, "min_p": 0.0}, -1, 0.0),
+        ({"top_k": 20}, {"temperature": 0.0, "top_k": -1}, 0, None),
+        ({"seed": 41, "n": 2, "min_tokens": 1}, {}, None, None),
+    ],
+    ids=[
+        "no-defaults",
+        "config-top-k",
+        "greedy-reset",
+        "client-enabled",
+        "client-disabled",
+        "greedy-client-disabled",
+        "config-seed-n-min-tokens",
+    ],
+)
+async def test_generator_sends_the_sampling_values_vllm_resolved(
+    vllm_processor_module,
+    monkeypatch,
+    generation_config,
+    requested,
+    expected_top_k,
+    expected_min_p,
+):
+    captured = await _routed_sampling_request(
+        vllm_processor_module, monkeypatch, generation_config, requested
+    )
+
     assert captured["sampling_options"]["top_k"] == expected_top_k
     assert captured["sampling_options"]["min_p"] == expected_min_p
     assert captured["sampling_options"]["watermarking"] is False
@@ -2250,6 +2282,46 @@ async def test_generator_sends_the_sampling_values_vllm_resolved(
     assert captured["stop_conditions"]["min_tokens"] == generation_config.get(
         "min_tokens", 0
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("generation_config", "requested", "expected"),
+    [
+        (_NEUTRAL, {}, _WORKER_DEFAULTS),
+        ({**_NEUTRAL, "top_k": 40}, {}, _WORKER_DEFAULTS),
+        (_WORKER_DEFAULTS, {}, _WORKER_DEFAULTS),
+        ({}, _NEUTRAL, _NEUTRAL),
+        ({}, {"top_p": 0.5}, {**_WORKER_DEFAULTS, "top_p": 0.5}),
+        ({}, {"temperature": 0.0}, {**_WORKER_DEFAULTS, **_GREEDY}),
+        ({"temperature": 0.0}, {"top_p": 0.9}, {**_WORKER_DEFAULTS, "top_p": 0.9}),
+    ],
+    ids=[
+        "omitted",
+        "omitted-frontend-config-enables-top-k",
+        "omitted-same-config-on-both-sides",
+        "client-sends-neutral-values",
+        "client-sends-one-value",
+        "client-greedy",
+        "frontend-config-greedy",
+    ],
+)
+async def test_omitted_sampling_values_get_the_worker_defaults(
+    vllm_processor_module, monkeypatch, generation_config, requested, expected
+):
+    """The worker's defaults hold unless the client sent a value.
+
+    The worker applies --override-generation-config to its defaults. The frontend
+    reads only generation_config.json, so its values must not replace them.
+    """
+    from dynamo.vllm.handlers import build_sampling_params
+
+    routed = await _routed_sampling_request(
+        vllm_processor_module, monkeypatch, generation_config, requested
+    )
+    sampling_params = build_sampling_params(routed, dict(_WORKER_DEFAULTS))
+
+    assert {name: getattr(sampling_params, name) for name in expected} == expected
 
 
 @pytest.mark.core
