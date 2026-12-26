@@ -9,6 +9,7 @@
 //! The ext-proc port (9002) serves TLS (self-signed cert). The health port
 //! (9003) is plaintext (K8s probes don't need TLS).
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -36,6 +37,9 @@ const MAX_CONCURRENT_CONNECTIONS: usize = 1024;
 /// `DYN_EPP_GRACEFUL_SHUTDOWN_PROPAGATION_SECS`.
 const DEFAULT_GRACEFUL_SHUTDOWN_PROPAGATION_SECS: u64 = 5;
 const GRACEFUL_SHUTDOWN_PROPAGATION_ENV: &str = "DYN_EPP_GRACEFUL_SHUTDOWN_PROPAGATION_SECS";
+/// Explicit per-message gRPC decoding limit in bytes for incoming ext_proc
+/// `ProcessingRequest` frames. Overrides `DYN_MAX_REQUEST_SIZE_MB` when set.
+const MAX_GRPC_DECODING_BYTES_ENV: &str = "DYN_EPP_MAX_GRPC_DECODING_BYTES";
 /// Max time to wait for the TLS handshake to complete before dropping the
 /// connection. Without this, a client that finishes the TCP connect but
 /// stalls the TLS handshake holds a connection-limit permit indefinitely;
@@ -87,6 +91,51 @@ fn parse_env<T: std::str::FromStr>(key: &str, default: T) -> T {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
+}
+
+/// Resolve the maximum incoming ext_proc gRPC message size in bytes.
+///
+/// Precedence:
+/// 1. `DYN_EPP_MAX_GRPC_DECODING_BYTES` (explicit EPP override in bytes, even when smaller)
+/// 2. `DYN_MAX_REQUEST_SIZE_MB` (shared deployment-wide request size setting in MiB)
+/// 3. [`crate::server::DEFAULT_MAX_GRPC_DECODING_BYTES`] (64 MiB)
+fn resolve_max_grpc_decoding_bytes() -> NonZeroUsize {
+    let fallback = || {
+        dynamo_runtime::config::env_config::max_request_size().unwrap_or(
+            NonZeroUsize::new(crate::server::DEFAULT_MAX_GRPC_DECODING_BYTES)
+                .expect("DEFAULT_MAX_GRPC_DECODING_BYTES must be non-zero"),
+        )
+    };
+
+    match std::env::var(MAX_GRPC_DECODING_BYTES_ENV) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return fallback();
+            }
+            match trimmed.parse::<NonZeroUsize>() {
+                Ok(limit) => limit,
+                Err(error) => {
+                    tracing::warn!(
+                        env_var = MAX_GRPC_DECODING_BYTES_ENV,
+                        value = raw,
+                        %error,
+                        "invalid gRPC decoding message size, using fallback"
+                    );
+                    fallback()
+                }
+            }
+        }
+        Err(std::env::VarError::NotPresent) => fallback(),
+        Err(std::env::VarError::NotUnicode(value)) => {
+            tracing::warn!(
+                env_var = MAX_GRPC_DECODING_BYTES_ENV,
+                ?value,
+                "environment variable is not valid Unicode, using fallback"
+            );
+            fallback()
+        }
+    }
 }
 
 /// Generate a self-signed TLS acceptor for the ext-proc gRPC server.
@@ -416,7 +465,8 @@ async fn serve<P: crate::EndpointPicker>(
         })
     };
 
-    let server = ExtProcServer::new(picker);
+    let max_grpc_decoding_bytes = resolve_max_grpc_decoding_bytes();
+    let server = ExtProcServer::new(picker).with_max_decoding_message_size(max_grpc_decoding_bytes);
     // Default to TLS. Verified working with kGateway (`appProtocol: http2`
     // upstreams negotiate h2 over TLS via ALPN when the cert is presented).
     // Set DYN_SECURE_SERVING=false to fall back to plaintext h2c, e.g. for
@@ -432,6 +482,7 @@ async fn serve<P: crate::EndpointPicker>(
         tracing::info!(
             %addr,
             max_connections = MAX_CONCURRENT_CONNECTIONS,
+            max_grpc_decoding_bytes = max_grpc_decoding_bytes.get(),
             "Listening for ext_proc connections (TLS)"
         );
 
@@ -520,7 +571,11 @@ async fn serve<P: crate::EndpointPicker>(
         let _ = readiness_task.await;
         result
     } else {
-        tracing::info!(%addr, "Listening for ext_proc connections (plaintext h2)");
+        tracing::info!(
+            %addr,
+            max_grpc_decoding_bytes = max_grpc_decoding_bytes.get(),
+            "Listening for ext_proc connections (plaintext h2)"
+        );
         tonic::transport::Server::builder()
             .add_service(server.into_service())
             .serve_with_shutdown(addr, shutdown.cancelled_owned())
@@ -648,5 +703,38 @@ mod tests {
             result.unwrap_err().to_string(),
             "linked worker-selection policies require DYN_EPP_MODE=standalone"
         );
+    }
+
+    #[test]
+    fn max_grpc_decoding_bytes_precedence() {
+        let shared_key =
+            dynamo_runtime::config::environment_names::request_plane::DYN_MAX_REQUEST_SIZE_MB;
+        for (epp_override, shared_mb, expected) in [
+            (None, None, crate::server::DEFAULT_MAX_GRPC_DECODING_BYTES),
+            (None, Some("128"), 128 * 1024 * 1024),
+            (Some("4194304"), Some("128"), 4 * 1024 * 1024),
+            (Some("134217728"), Some("32"), 128 * 1024 * 1024),
+            (Some("0"), Some("96"), 96 * 1024 * 1024),
+            (Some("not-a-number"), Some("96"), 96 * 1024 * 1024),
+            (
+                Some("   "),
+                None,
+                crate::server::DEFAULT_MAX_GRPC_DECODING_BYTES,
+            ),
+        ] {
+            temp_env::with_vars(
+                [
+                    (MAX_GRPC_DECODING_BYTES_ENV, epp_override),
+                    (shared_key, shared_mb),
+                ],
+                || {
+                    assert_eq!(
+                        resolve_max_grpc_decoding_bytes().get(),
+                        expected,
+                        "epp={epp_override:?} shared={shared_mb:?}"
+                    );
+                },
+            );
+        }
     }
 }

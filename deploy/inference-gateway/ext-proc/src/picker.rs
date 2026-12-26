@@ -214,6 +214,11 @@ pub enum PickError {
     /// Malformed client input (unparseable body, or a 4xx from the renderer) → 400.
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+    /// The request payload (or its rendered tokenization output) exceeded the
+    /// configured size limit → 413, so callers do not retry an oversized
+    /// request as a 5xx.
+    #[error("request payload too large")]
+    PayloadTooLarge,
     /// Metadata headers exceeded the frontend's entry/size limits → 431, the
     /// same status the frontend returns.
     #[error("metadata headers too large: {0}")]

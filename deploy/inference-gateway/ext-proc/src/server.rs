@@ -10,6 +10,7 @@
 //! `RequestHeaders → RequestBody → RequestTrailers → ResponseHeaders → ResponseBody → ResponseTrailers`
 
 use std::collections::{BTreeMap, HashMap};
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -36,6 +37,7 @@ use crate::proto::envoy::r#type::v3::StatusCode;
 use crate::tokio_runtime::{self, TaskKind};
 use dynamo_frontend_protocols::nvext::HEADER_ELAPSED_SINCE_ARRIVAL_MS;
 use dynamo_kv_events::zmq_wire::DYNAMO_CACHE_SALT_PREFIX;
+use dynamo_runtime::config::env_config::DEFAULT_MAX_MESSAGE_SIZE;
 use serde_json::value::RawValue;
 
 /// State machine phases for the ext_proc stream.
@@ -248,6 +250,8 @@ enum Outcome {
     StreamError,
     /// The EPP evicted the request.
     Evicted,
+    /// An incoming request message exceeded the gRPC decoding limit.
+    PayloadTooLarge,
 }
 
 impl Outcome {
@@ -259,6 +263,7 @@ impl Outcome {
             Outcome::PickError => "pick_error",
             Outcome::StreamError => "stream_error",
             Outcome::Evicted => "evicted",
+            Outcome::PayloadTooLarge => "payload_too_large",
         }
     }
 }
@@ -497,18 +502,36 @@ fn log_stream_summary(ctx: &RequestContext) {
 ///
 /// Endpoints are resolved internally by the picker (the `Router` uses a K8s
 /// pod reflector), so pickers always receive an empty endpoint slice.
+/// Default maximum decoded size for a single incoming `ProcessingRequest` gRPC
+/// message. Matches Dynamo's shared default request receive limit (64 MiB),
+/// replacing tonic's 4 MiB default so multimodal payloads forwarded in one
+/// `HttpBody` frame are not rejected at the gRPC decode boundary.
+pub const DEFAULT_MAX_GRPC_DECODING_BYTES: usize = DEFAULT_MAX_MESSAGE_SIZE;
+
 pub struct ExtProcServer<P: EndpointPicker> {
     picker: Arc<P>,
+    max_decoding_message_size: usize,
 }
 
 impl<P: EndpointPicker> ExtProcServer<P> {
     pub fn new(picker: Arc<P>) -> Self {
-        Self { picker }
+        Self {
+            picker,
+            max_decoding_message_size: DEFAULT_MAX_GRPC_DECODING_BYTES,
+        }
+    }
+
+    /// Maximum size, in bytes, of a single incoming `ProcessingRequest` gRPC
+    /// message decoded by tonic.
+    pub fn with_max_decoding_message_size(mut self, max_bytes: NonZeroUsize) -> Self {
+        self.max_decoding_message_size = max_bytes.get();
+        self
     }
 
     /// Create a `tonic` service ready for registration on a gRPC server.
     pub fn into_service(self) -> ExternalProcessorServer<Self> {
-        ExternalProcessorServer::new(self)
+        let max_decoding_message_size = self.max_decoding_message_size;
+        ExternalProcessorServer::new(self).max_decoding_message_size(max_decoding_message_size)
     }
 
     /// Handle request headers phase.
@@ -892,6 +915,7 @@ impl<P: EndpointPicker> ExternalProcessor for ExtProcServer<P> {
         let connection = request.extensions().get::<Arc<Connection>>().cloned();
         let mut inbound = request.into_inner();
         let picker = self.picker.clone();
+        let max_decoding_message_size = self.max_decoding_message_size;
 
         let (tx, rx) = mpsc::channel::<Result<ProcessingResponse, Status>>(32);
         let output_stream = ReceiverStream::new(rx);
@@ -906,9 +930,44 @@ impl<P: EndpointPicker> ExternalProcessor for ExtProcServer<P> {
 
             let result: Result<(), Status> = async {
                 while let Some(req_result) = inbound.next().await {
-                    let mut req = req_result.map_err(|e| {
-                        Status::unknown(format!("Cannot receive stream request: {e}"))
-                    })?;
+                    let mut req = match req_result {
+                        Ok(req) => req,
+                        // Tonic rejects messages above `max_decoding_message_size` with
+                        // `Code::OutOfRange` ("decoded message length too large") before
+                        // allocating the full payload. When this happens during the
+                        // request phase (before any upstream pick), answer with HTTP 413
+                        // instead of failing the ext_proc stream (which FailClose
+                        // gateways translate into HTTP 500). Unrelated `OutOfRange`
+                        // errors (such as `io::ErrorKind::UnexpectedEof`) stay stream
+                        // errors.
+                        Err(e)
+                            if is_message_too_large_status(&e)
+                                && ctx.state == StreamState::RequestReceived
+                                && !ctx.body_routed
+                                && ctx.target_endpoint.is_empty() =>
+                        {
+                            ctx.request_size = body_buf.len();
+                            body_buf = Vec::new();
+                            tracing::warn!(
+                                request_id = %ctx.request_id,
+                                error = %e,
+                                max_decoding_message_size,
+                                "Incoming ext_proc request exceeded gRPC decoding limit; returning HTTP 413"
+                            );
+                            ctx.trace.outcome = Some(Outcome::PayloadTooLarge);
+                            let resp = envoy_helpers::build_error_response(
+                                StatusCode::PayloadTooLarge,
+                                Some("request payload too large"),
+                            );
+                            let _ = tx.send(Ok(resp)).await;
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            return Err(Status::unknown(format!(
+                                "Cannot receive stream request: {e}"
+                            )));
+                        }
+                    };
 
                     // Only the pick reads the routing metadata. The gateway can
                     // resend it with every message, so take it from the request
@@ -1370,6 +1429,16 @@ fn extract_candidate_subset(
 // Error types
 // ---------------------------------------------------------------------------
 
+/// Returns whether a tonic stream error is tonic's `max_decoding_message_size`
+/// rejection rather than an unrelated `Code::OutOfRange` (such as
+/// `io::ErrorKind::UnexpectedEof`).
+fn is_message_too_large_status(status: &Status) -> bool {
+    status.code() == tonic::Code::OutOfRange
+        && status
+            .message()
+            .contains("decoded message length too large")
+}
+
 struct ExtProcError {
     status_code: StatusCode,
     message: String,
@@ -1389,6 +1458,10 @@ impl ExtProcError {
             PickError::InvalidRequest(msg) => Self {
                 status_code: StatusCode::BadRequest,
                 message: msg,
+            },
+            PickError::PayloadTooLarge => Self {
+                status_code: StatusCode::PayloadTooLarge,
+                message: e.to_string(),
             },
             PickError::MetadataHeadersTooLarge(err) => Self {
                 status_code: StatusCode::RequestHeaderFieldsTooLarge,
@@ -1776,9 +1849,15 @@ mod tests {
 
     // Spin up a GRPC server and create a gRPC bi-directional stream
     async fn connect(t: Arc<Tracker>) -> ExternalProcessorClient<tonic::transport::Channel> {
+        connect_server(ExtProcServer::new(t)).await
+    }
+
+    async fn connect_server(
+        server: ExtProcServer<Tracker>,
+    ) -> ExternalProcessorClient<tonic::transport::Channel> {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
-        let svc = ExtProcServer::new(t).into_service();
+        let svc = server.into_service();
         tokio::spawn(
             tonic::transport::Server::builder()
                 .add_service(svc)
@@ -2134,11 +2213,177 @@ mod tests {
     }
 
     #[test]
+    fn payload_too_large_pick_error_maps_to_413() {
+        let err = ExtProcError::from_pick_error(PickError::PayloadTooLarge);
+        assert_eq!(err.status_code, StatusCode::PayloadTooLarge);
+    }
+
+    #[test]
+    fn message_too_large_status_excludes_unexpected_eof() {
+        let too_large = Status::out_of_range(
+            "Error, decoded message length too large: found 8388608 bytes, the limit is: 4194304 bytes",
+        );
+        assert!(is_message_too_large_status(&too_large));
+
+        let eof = Status::from(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+        assert_eq!(eof.code(), tonic::Code::OutOfRange);
+        assert!(!is_message_too_large_status(&eof));
+    }
+
+    #[test]
     fn metadata_headers_too_large_maps_to_431() {
         let err = ExtProcError::from_pick_error(PickError::MetadataHeadersTooLarge(
             dynamo_llm::http::service::metadata::MetadataHeaderError::TooManyEntries { limit: 64 },
         ));
         assert_eq!(err.status_code, StatusCode::RequestHeaderFieldsTooLarge);
+    }
+
+    /// A single `RequestBody` gRPC frame above tonic's 4 MiB default (e.g., a
+    /// multimodal payload buffered by an upstream filter) is decoded and routed
+    /// under the default 64 MiB limit instead of failing the stream.
+    #[tokio::test]
+    async fn test_single_request_body_over_tonic_4mib_default_is_routed() {
+        use crate::proto::envoy::service::ext_proc::v3::processing_response::Response;
+
+        let t = Arc::new(Tracker::agg());
+        let mut c = connect(t.clone()).await;
+
+        let mut payload = Vec::with_capacity(5 * 1024 * 1024 + 64);
+        payload.extend_from_slice(br#"{"model":"m","messages":[{"role":"user","content":""#);
+        payload.resize(payload.len() + 5 * 1024 * 1024, b'a');
+        payload.extend_from_slice(br#""}]}"#);
+
+        let mut requests = request_only_stream("r-large");
+        requests[1] = ProcessingRequest {
+            request: Some(ProcReq::RequestBody(HttpBody {
+                body: payload,
+                end_of_stream: true,
+            })),
+            ..Default::default()
+        };
+
+        let mut responses = c
+            .process(tokio_stream::iter(requests))
+            .await
+            .unwrap()
+            .into_inner();
+        let mut routed = false;
+        while let Some(resp) = responses.message().await.unwrap() {
+            if matches!(resp.response, Some(Response::RequestHeaders(_))) {
+                routed = true;
+            }
+        }
+
+        assert!(routed, "expected RequestHeaders routing response");
+        assert_eq!(t.add.load(Ordering::SeqCst), 1);
+    }
+
+    /// A single incoming request message exceeding `max_decoding_message_size`
+    /// returns an HTTP 413 `ImmediateResponse` and ends the gRPC stream cleanly
+    /// instead of returning a gRPC error (which FailClose gateways map to 500).
+    #[tokio::test]
+    async fn test_oversized_grpc_request_message_returns_413_without_pick() {
+        use crate::proto::envoy::service::ext_proc::v3::processing_response::Response;
+
+        let t = Arc::new(Tracker::agg());
+        let server = ExtProcServer::new(t.clone())
+            .with_max_decoding_message_size(NonZeroUsize::new(1024).unwrap());
+        let mut c = connect_server(server).await;
+
+        let (req_tx, req_rx) = mpsc::channel(4);
+        let mut requests = request_only_stream("r-oversized");
+        requests[1] = ProcessingRequest {
+            request: Some(ProcReq::RequestBody(HttpBody {
+                body: vec![b'x'; 4096],
+                end_of_stream: true,
+            })),
+            ..Default::default()
+        };
+        for req in requests {
+            req_tx.send(req).await.unwrap();
+        }
+
+        let mut responses = c
+            .process(ReceiverStream::new(req_rx))
+            .await
+            .unwrap()
+            .into_inner();
+        let first = tokio::time::timeout(Duration::from_secs(5), responses.message())
+            .await
+            .expect("oversized request must be answered promptly")
+            .expect("stream must not fail with a gRPC status")
+            .expect("expected an ImmediateResponse before stream end");
+        let Some(Response::ImmediateResponse(immediate)) = first.response else {
+            panic!("expected ImmediateResponse, got {first:?}");
+        };
+        assert_eq!(
+            immediate.status.map(|s| s.code),
+            Some(StatusCode::PayloadTooLarge as i32)
+        );
+        let next = tokio::time::timeout(Duration::from_secs(5), responses.message())
+            .await
+            .expect("stream must close after 413")
+            .expect("stream must close cleanly after 413");
+        assert!(next.is_none(), "no response after 413: {next:?}");
+
+        assert_eq!(t.add.load(Ordering::SeqCst), 0);
+        assert_eq!(t.free.load(Ordering::SeqCst), 0);
+        drop(req_tx);
+    }
+
+    /// An oversized gRPC message arriving in the response phase (after routing)
+    /// is an upstream error, not a client 413: the stream ends with a gRPC error
+    /// and the routed request's booking is still freed.
+    #[tokio::test]
+    async fn test_oversized_grpc_response_message_is_stream_error_and_frees_booking() {
+        use crate::proto::envoy::service::ext_proc::v3::processing_response::Response;
+
+        let t = Arc::new(Tracker::agg());
+        let server = ExtProcServer::new(t.clone())
+            .with_max_decoding_message_size(NonZeroUsize::new(1024).unwrap());
+        let mut c = connect_server(server).await;
+
+        let mut requests = stream();
+        requests[3] = ProcessingRequest {
+            request: Some(ProcReq::ResponseBody(HttpBody {
+                body: vec![b'y'; 4096],
+                end_of_stream: true,
+            })),
+            ..Default::default()
+        };
+        requests.truncate(4);
+
+        let mut responses = c
+            .process(tokio_stream::iter(requests))
+            .await
+            .unwrap()
+            .into_inner();
+        let mut saw_413 = false;
+        let err = loop {
+            match responses.message().await {
+                Ok(Some(resp)) => {
+                    if let Some(Response::ImmediateResponse(imm)) = resp.response
+                        && imm.status.map(|s| s.code) == Some(StatusCode::PayloadTooLarge as i32)
+                    {
+                        saw_413 = true;
+                    }
+                }
+                Ok(None) => panic!("response-phase decode overflow must fail the stream"),
+                Err(status) => break status,
+            }
+        };
+        assert!(!saw_413, "response-phase overflow must not return 413");
+        assert_ne!(err.code(), tonic::Code::Ok);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while t.free.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("booking must be freed after response-phase stream error");
+        assert_eq!(t.add.load(Ordering::SeqCst), 1);
+        assert_eq!(t.free.load(Ordering::SeqCst), 1);
     }
 
     /// Cache salt is injected as a top-level field and tagged with the Dynamo
