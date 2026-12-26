@@ -48,8 +48,8 @@ pub use filter::KvCacheSpecKind;
 pub use snapshot::ZmqNormalizerSnapshot;
 pub use trtllm::IMAGE_ROUTING_UUID_PREFIX;
 pub use types::{
-    BlockHashValue, ExtraKeyItem, KvEventBatch, KvEventOwnership, KvTokenIds, Locality, RawKvEvent,
-    WIDE_TOKEN_SENTINEL,
+    BlockExtraKeys, BlockHashValue, ExtraKeyItem, KvEventBatch, KvEventOwnership, KvTokenIds,
+    Locality, RawKvEvent, WIDE_TOKEN_SENTINEL,
 };
 
 use filter::KvCacheEventMetadata;
@@ -87,6 +87,9 @@ pub struct ZmqEventNormalizer {
     /// Lets `convert_event` normalize vLLM BlockStored events to the canonical
     /// pad_value scheme. `None` for text-only models / non-MM deployments.
     image_token_id: Option<u32>,
+    /// Set only on a source that reports caller-supplied image ranges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    universal_image_token_id: Option<u32>,
     /// Model's video placeholder token id. When an event contains this token,
     /// image and video objects are normalized with modality-aware mapping.
     video_token_id: Option<u32>,
@@ -220,6 +223,7 @@ impl ZmqEventNormalizer {
         Self {
             kv_block_size,
             image_token_id: None,
+            universal_image_token_id: None,
             video_token_id: None,
             warning_count: Arc::new(AtomicU32::new(0)),
             group_metadata: FxHashMap::default(),
@@ -239,6 +243,7 @@ impl ZmqEventNormalizer {
         Self {
             kv_block_size,
             image_token_id: None,
+            universal_image_token_id: None,
             video_token_id: None,
             warning_count,
             group_metadata: FxHashMap::default(),
@@ -337,6 +342,13 @@ impl ZmqEventNormalizer {
     /// models (leave unset).
     pub fn with_image_token_id(mut self, image_token_id: Option<u32>) -> Self {
         self.image_token_id = image_token_id;
+        self
+    }
+
+    /// Use universal hashes for vLLM sources whose image ranges consist
+    /// entirely of this placeholder. Leave unset for engine-expanded ranges.
+    pub fn with_universal_image_token_id(mut self, token_id: Option<u32>) -> Self {
+        self.universal_image_token_id = token_id;
         self
     }
 
@@ -600,14 +612,17 @@ impl ZmqEventNormalizer {
                 (self.image_token_id, self.video_token_id)
             };
         let convert = |raw| {
-            convert_event(
+            convert::convert_event_with_media(
                 raw,
                 event_id,
                 self.kv_block_size,
                 worker,
                 &self.warning_count,
-                image_token_id,
-                video_token_id,
+                convert::MediaTokenIds {
+                    image_token_id,
+                    video_token_id,
+                    universal_image_token_id: self.universal_image_token_id,
+                },
             )
         };
         match raw {

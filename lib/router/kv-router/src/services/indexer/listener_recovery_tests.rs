@@ -123,6 +123,129 @@ async fn recover(
     recipient
 }
 
+/// Exercise the HTTP endpoints with the registered listener's actual ingest
+/// state. Feed it a wire batch directly so the test needs no ZMQ join delay.
+#[rstest::rstest]
+#[case::universal_source(false, 8)]
+#[case::native_rows_restored_after_switch(true, 4)]
+#[tokio::test]
+async fn universal_image_query_by_hash(#[case] restore_native: bool, #[case] matched: u32) {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use dynamo_kv_hashing::RequestMmObjectInfo;
+    use tower::ServiceExt;
+
+    let (_publisher, endpoint, cancel) = setup();
+    let state = Arc::new(AppState::new_with_cancel_token(1, cancel.clone()).unwrap());
+    let post = |uri: &str, body: serde_json::Value| {
+        Request::post(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let registration = json!({
+        "instance_id": 7, "model_name": "model", "endpoint": endpoint,
+        "block_size": 4, "universal_image_token_id": 999,
+    });
+    let mut initial = registration.clone();
+    if restore_native {
+        initial
+            .as_object_mut()
+            .unwrap()
+            .remove("universal_image_token_id");
+    }
+    let response = create_router(state.clone())
+        .oneshot(post("/register", initial))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    let tokens = vec![1, 2, 3, 4, 5, 999, 999, 8];
+    let mut event = stored_on(&[100, 101], None, &tokens, None);
+    event["extra_keys"] = json!([null, [["a".repeat(64), 1]]]);
+    let mut live = registered_listener(&state.registry, &endpoint, 7, 0);
+    live.apply_live_batch(0, &wire(event)).await.unwrap();
+    live.indexer.flush_residency_events().await.unwrap();
+
+    let state = if restore_native {
+        // A native dump has no listener checkpoint. The text prefix survives
+        // the switch, but its placeholder-only image hash cannot match.
+        let restored = recover(state, 1, &cancel).await;
+        let response = create_router(restored.clone())
+            .oneshot(post("/register", registration))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let native = registered_listener(&restored.registry, &endpoint, 7, 0);
+        assert_eq!(score(&native.indexer, 7, 0, &tokens).await, Some(2));
+        restored
+    } else {
+        state
+    };
+    let hashes: Vec<_> = dynamo_kv_hashing::Request::builder()
+        .tokens(tokens)
+        .salt("tenant".to_string())
+        .mm_info(vec![RequestMmObjectInfo {
+            mm_hash: 0xaaaa_aaaa_aaaa_aaaa,
+            offset: 5,
+            length: 2,
+        }])
+        .build()
+        .unwrap()
+        .into_blocks(4)
+        .unwrap()
+        .into_iter()
+        .map(|b| b.block_hash.cast_signed())
+        .collect();
+    let response = create_router(state)
+        .oneshot(post(
+            "/query_by_hash",
+            json!({"model_name": "model", "block_hashes": hashes}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(result["scores"]["7"]["0"], matched);
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn translated_checkpoint_requires_the_same_image_placeholder() {
+    let (_publisher, endpoint, cancel) = setup();
+    let donor = Arc::new(AppState::new_with_cancel_token(1, cancel.clone()).unwrap());
+    // A source in a translated partition needs a listener checkpoint even
+    // when it publishes native IDs.
+    register(&donor.registry, &endpoint, TestSource::new(1, true)).await;
+    let source = TestSource {
+        universal_image_token_id: Some(999),
+        ..TestSource::new(7, false)
+    };
+    register(&donor.registry, &endpoint, source).await;
+    registered_listener(&donor.registry, &endpoint, 7, 0)
+        .apply_live_batch(0, &wire(stored(100)))
+        .await
+        .unwrap();
+    for id in [Some(999), Some(998), None] {
+        let recipient = recover(donor.clone(), 1, &cancel).await;
+        let updated = TestSource {
+            universal_image_token_id: id,
+            ..source
+        };
+        register(&recipient.registry, &endpoint, updated).await;
+        let live = registered_listener(&recipient.registry, &endpoint, 7, 0);
+        assert_eq!(
+            score(&live.indexer, 7, 0, &[1; 4]).await,
+            (id == Some(999)).then_some(1),
+            "registered with {id:?}"
+        );
+    }
+    cancel.cancel();
+}
+
 #[tokio::test]
 async fn snapshot_releases_each_partition_before_waiting_for_another() {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {

@@ -101,6 +101,8 @@ When a worker reuses a rank, registration waits for the previous listener to sto
 
 When scoped registration succeeds, the indexer retires recovered native ranks in that partition that have no local listener. Registered native listeners with indexed blocks, including blocks restored from a peer, still require draining. Independently owned cache entries also remain in the partition. Drain these entries or use a separate `routing_group` before enabling `mm_request_cache_scope`.
 
+Use the same `universal_image_token_id` on every replica of a partition because native rows restored from a peer with a different setting can miss image prefixes until the engine evicts those rows. To change the setting, use a new `routing_group` or restart the replicas without `--peers`.
+
 ### Peer Management
 
 Peers can be registered at startup via `--peers` or dynamically via the HTTP API. The peer list is used for recovery only — peers do not synchronize state in real time.
@@ -144,6 +146,7 @@ python -m dynamo.indexer --port 8090 [--threads 4] [--block-size 16 --model-name
 | `--threads` | `4` | Number of indexer threads (1 = single-threaded, >1 = thread pool) |
 | `--workers` | (none) | Initial workers as `instance_id[:dp_rank]=zmq_address,...` pairs (dp_rank defaults to 0) |
 | `--engine-owned-mm-identity` | `false` | Enable [wide-pad exclusion](#multimodal-event-sources) for every initial `--workers` entry. Later HTTP registrations use their own field. |
+| `--universal-image-token-id` | unset | Set the [image placeholder token ID](#multimodal-event-sources) for universal hashing on every initial `--workers` entry. Later HTTP registrations use their own field. |
 | `--mm-request-cache-scope` | `false` | Enable canonical routing IDs and span translation for initial `--workers` that meet the [routing-label prerequisites](../backends/multimodal.mdx#routing-labels). Later HTTP registrations use their own field. |
 | `--idempotent-stores` | `false` | Do not count [repeated block stores](#repeated-block-stores) for every initial `--workers` entry. Set it for SGLang sources. Later HTTP registrations use their own field. |
 | `--model-name` | `default` | Model name for initial `--workers` |
@@ -259,6 +262,7 @@ curl -X POST http://localhost:8090/register \
 | `dp_rank` | no | `0` | Data parallel rank |
 | `replay_endpoint` | no | — | ZMQ ROUTER address for gap replay (e.g. `tcp://host:5560`) |
 | `engine_owned_mm_identity` | no | `false` | Boolean: enable [wide-pad exclusion](#multimodal-event-sources) for this source. |
+| `universal_image_token_id` | no | unset | Unsigned 32-bit [image placeholder token ID](#multimodal-event-sources) for a source that uses universal image hashes. |
 | `mm_request_cache_scope` | no | `false` | Boolean: enable canonical IDs and routing-label translation for a source meeting the [routing-label prerequisites](../backends/multimodal.mdx#routing-labels). |
 | `idempotent_stores` | no | `false` | Boolean: do not count [repeated block stores](#repeated-block-stores) for this source. Set it to `true` for SGLang sources. |
 | `additional_salt` | no | — | Per-tenant salt (Mooncake RFC #1403 `additionalsalt`, alias accepted). Currently parsed for forward compatibility — engines apply their own salting today. |
@@ -287,6 +291,10 @@ curl -X POST http://localhost:8090/register \
 For initial `--workers`, the indexer's `--idempotent-stores` flag applies to every listed source. Changing an existing registration requires unregistering it first, as described in [Worker Restarts](#worker-restarts).
 
 #### Multimodal Event Sources
+
+Set `universal_image_token_id` only for a vLLM source that receives precomputed image ranges containing **only placeholder tokens**. Each event must pair the image's 64 lowercase hexadecimal digits with its start offset relative to the block. Use the same release for routers and workers. Leave this setting unset when vLLM expands the prompt itself. The indexer rejects it together with `engine_owned_mm_identity` or `mm_request_cache_scope`.
+
+For these sources, send the local block hashes from [`Request::into_blocks`](https://github.com/ai-dynamo/dynamo/blob/main/lib/router/kv-hashing/README.md) to `/query_by_hash` as signed 64-bit integers with the same bits. An image block with lookahead or a non-placeholder at the reported start cannot match. If the range began in an earlier block, the indexer cannot detect framing tokens there and can infer the wrong image row.
 
 For direct sources using [wide-token SGLang builds](../backends/multimodal.mdx#wide-token-sglang-builds), set `engine_owned_mm_identity` to `true` in each source's registration. The indexer excludes media blocks and their descendants from predicted cache hits. For sources meeting the complete [routing-label and request-namespace contract](../backends/multimodal.mdx#routing-labels), also set `mm_request_cache_scope: true` to enable span translation and canonical IDs. This independent boolean defaults to `false`; wide-pad exclusion alone preserves native text IDs. Leave it `false` for text-only models and for legacy sources whose media tokens already match Dynamo's routing tokens. Like other SGLang sources, these also set [`idempotent_stores`](#repeated-block-stores).
 

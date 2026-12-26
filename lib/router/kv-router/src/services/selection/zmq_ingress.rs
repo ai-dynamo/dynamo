@@ -156,6 +156,7 @@ impl KvEventIngress for ZmqDirectIngress {
                     record.replay_endpoint.clone(),
                     record.engine_owned_mm_identity.unwrap_or(false),
                     record.mm_request_cache_scope.unwrap_or(false),
+                    None,
                     record.idempotent_stores.unwrap_or(false),
                 )
                 .await

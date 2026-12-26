@@ -1954,7 +1954,7 @@ mod tests {
                     locality: None,
                     ownership: None,
                     session_id: None,
-                    extra_key_folds: None,
+                    vllm_extra_keys: None,
                 }
             };
             let mut raws = vec![stored(

@@ -26,6 +26,83 @@ fn req(
 
 const BS: u32 = 4;
 
+#[test]
+fn media_block_hash_vectors() {
+    use dynamo_kv_hashing::multimodal::{hash_mm_identifier, pad_value_for_mm_hash};
+    use dynamo_kv_hashing::routing::{
+        BlockHashOptions, compute_block_hash_for_seq, compute_seq_hash_for_block,
+    };
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    struct Image {
+        identity: String,
+        offset: usize,
+        length: usize,
+    }
+
+    #[derive(Deserialize)]
+    struct Vector {
+        name: String,
+        block_size: u32,
+        salt: Option<String>,
+        seed: SaltHash,
+        tokens: Vec<Token>,
+        media: Vec<Image>,
+        // One (block hash, sequence hash) pair per complete block.
+        universal: Vec<(u64, u64)>,
+        padded: Vec<(u64, u64)>,
+    }
+
+    let vectors: Vec<Vector> =
+        serde_json::from_str(include_str!("media_block_hashes.json")).unwrap();
+    assert!(!vectors.is_empty());
+    for v in vectors {
+        let name = v.name;
+        let runs = v
+            .media
+            .iter()
+            .map(|image| {
+                assert_eq!(image.identity.len(), 64, "{name}");
+                assert!(
+                    image.identity.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "{name}"
+                );
+                RequestMmObjectInfo {
+                    mm_hash: hash_mm_identifier(&image.identity).unwrap(),
+                    offset: image.offset,
+                    length: image.length,
+                }
+            })
+            .collect();
+        let request = req(v.tokens, None, v.salt.as_deref(), runs);
+        assert_eq!(request.salt_hash().unwrap(), v.seed, "{name} seed");
+        let blocks = request.into_blocks(v.block_size).unwrap();
+        let universal: Vec<_> = blocks
+            .iter()
+            .map(|b| (b.block_hash, b.sequence_hash()))
+            .collect();
+        assert_eq!(universal, v.universal, "{name} universal");
+
+        let mut tokens = request.tokens().to_vec();
+        for run in request.mm_info() {
+            tokens[run.offset..run.offset + run.length].fill(pad_value_for_mm_hash(run.mm_hash));
+        }
+        let hashes = compute_block_hash_for_seq(
+            &tokens,
+            v.block_size,
+            BlockHashOptions {
+                cache_namespace: request.salt(),
+                ..Default::default()
+            },
+        );
+        let chain = compute_seq_hash_for_block(&hashes);
+        assert_eq!(chain.len(), hashes.len(), "{name} padded chain length");
+        let padded: Vec<_> = hashes.iter().map(|h| h.0).zip(chain).collect();
+        assert_eq!(padded, v.padded, "{name} padded");
+    }
+}
+
 // -----------------------------------------------------------------------------
 // #1 determinism
 // -----------------------------------------------------------------------------

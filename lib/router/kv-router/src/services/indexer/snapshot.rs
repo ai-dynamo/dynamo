@@ -25,6 +25,8 @@ pub(super) struct ListenerSnapshot {
     engine_owned_mm_identity: bool,
     #[serde(default)]
     mm_request_cache_scope: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    universal_image_token_id: Option<u32>,
     idempotent_stores: bool,
     watermark: u64,
     normalizer: ZmqNormalizerSnapshot,
@@ -51,6 +53,7 @@ impl ListenerCheckpoint {
             block_size: self.record.block_size,
             engine_owned_mm_identity: self.record.engine_owned_mm_identity,
             mm_request_cache_scope: self.record.mm_request_cache_scope,
+            universal_image_token_id: self.record.universal_image_token_id,
             idempotent_stores: self.record.idempotent_stores,
             watermark: self.watermark,
             normalizer: self.state.normalizer.snapshot()?,
@@ -75,6 +78,7 @@ impl ListenerSnapshot {
                 self.block_size,
                 self.engine_owned_mm_identity,
                 self.mm_request_cache_scope,
+                self.universal_image_token_id,
             )
             .map_err(anyhow::Error::msg)?,
             dedup: rmp_serde::from_slice(&self.dedup)
@@ -87,6 +91,7 @@ impl ListenerSnapshot {
             && self.block_size == record.block_size
             && self.engine_owned_mm_identity == record.engine_owned_mm_identity
             && self.mm_request_cache_scope == record.mm_request_cache_scope
+            && self.universal_image_token_id == record.universal_image_token_id
             && self.idempotent_stores == record.idempotent_stores
     }
 }
