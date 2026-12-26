@@ -6,12 +6,13 @@ use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc};
 use axum::{
     Json,
     body::Bytes,
-    http::{Method, StatusCode},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use subtle::ConstantTimeEq;
 
 /// Legacy body-only callbacks preserve their JSON response and 200/500 status contract.
 pub type EngineRouteCallback =
@@ -42,7 +43,13 @@ pub type EngineHttpCallback = Arc<
 #[derive(Clone)]
 enum Handler {
     Legacy(EngineRouteCallback),
-    Http(EngineHttpCallback),
+    Http(HttpHandler),
+}
+
+#[derive(Clone)]
+struct HttpHandler {
+    callback: EngineHttpCallback,
+    bearer_token: Option<HeaderValue>,
 }
 
 /// Registry for both legacy callbacks and method-aware handlers on `/engine/*`.
@@ -57,14 +64,39 @@ impl EngineRouteRegistry {
     }
 
     pub fn register(&self, route: &str, callback: EngineRouteCallback) {
-        if self
-            .routes
-            .write()
+        if let Err(error) = self.try_register(route, callback) {
+            tracing::warn!(route, %error, "Engine route registration rejected");
+        }
+    }
+
+    /// Register a legacy callback, preserving reserved bearer-protected paths.
+    pub fn try_register(&self, route: &str, callback: EngineRouteCallback) -> anyhow::Result<()> {
+        let mut routes = self.routes.write();
+        Self::ensure_unprotected_route(&routes, route)?;
+        if routes
             .insert(route.to_owned(), Handler::Legacy(callback))
             .is_some()
         {
             tracing::warn!(route, "Overwriting already-registered engine route");
         }
+        Ok(())
+    }
+
+    fn ensure_unprotected_route(
+        routes: &HashMap<String, Handler>,
+        route: &str,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !routes.iter().any(|(name, handler)| {
+                matches!(handler, Handler::Http(handler) if handler.bearer_token.is_some())
+                    && (name == route
+                        || route
+                            .strip_prefix(name.as_str())
+                            .is_some_and(|suffix| suffix.starts_with('/')))
+            }),
+            "engine route overlaps a bearer-protected route; unregister the protected route first"
+        );
+        Ok(())
     }
 
     pub fn get(&self, route: &str) -> Option<EngineRouteCallback> {
@@ -80,6 +112,41 @@ impl EngineRouteRegistry {
 
     /// Register a handler for `/engine/{name}/...` without changing legacy callbacks.
     pub fn register_http(&self, name: String, callback: EngineHttpCallback) -> anyhow::Result<()> {
+        self.register_http_handler(
+            name,
+            HttpHandler {
+                callback,
+                bearer_token: None,
+            },
+        )
+    }
+
+    /// Register a route that requires the supplied operator bearer token.
+    pub fn register_http_with_bearer_token(
+        &self,
+        name: String,
+        token: &str,
+        callback: EngineHttpCallback,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !token.is_empty()
+                && token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._~+/=".contains(&b)),
+            "invalid engine route bearer token"
+        );
+        let mut token = HeaderValue::from_str(token)?;
+        token.set_sensitive(true);
+        self.register_http_handler(
+            name,
+            HttpHandler {
+                callback,
+                bearer_token: Some(token),
+            },
+        )
+    }
+
+    fn register_http_handler(&self, name: String, handler: HttpHandler) -> anyhow::Result<()> {
         anyhow::ensure!(
             name.split('/').all(|segment| {
                 !segment.is_empty()
@@ -92,6 +159,7 @@ impl EngineRouteRegistry {
             "handler name must contain nonempty URL segments"
         );
         let mut routes = self.routes.write();
+        Self::ensure_unprotected_route(&routes, &name)?;
         let prefix = format!("{name}/");
         anyhow::ensure!(
             !routes
@@ -99,7 +167,7 @@ impl EngineRouteRegistry {
                 .any(|key| key == &name || key.starts_with(&prefix)),
             "engine route namespace already registered"
         );
-        routes.insert(name, Handler::Http(callback));
+        routes.insert(name, Handler::Http(handler));
         Ok(())
     }
 
@@ -110,14 +178,14 @@ impl EngineRouteRegistry {
         }
     }
 
-    fn get_http(&self, path: &str) -> Option<(EngineHttpCallback, String)> {
+    fn get_http(&self, path: &str) -> Option<(HttpHandler, String)> {
         let (name, suffix) = path.split_once('/').unwrap_or((path, ""));
         let routes = self.routes.read();
-        if let Some(Handler::Http(callback)) = routes.get(path) {
-            return Some((Arc::clone(callback), String::new()));
+        if let Some(Handler::Http(handler)) = routes.get(path) {
+            return Some((handler.clone(), String::new()));
         }
         match routes.get(name) {
-            Some(Handler::Http(callback)) => Some((Arc::clone(callback), suffix.to_owned())),
+            Some(Handler::Http(handler)) => Some((handler.clone(), suffix.to_owned())),
             _ => None,
         }
     }
@@ -138,10 +206,23 @@ fn invalid_json(error: serde_json::Error) -> Response {
         .into_response()
 }
 
+fn has_bearer_token(headers: &HeaderMap, expected: &HeaderValue) -> bool {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let Some(value) = values.next().and_then(|value| value.to_str().ok()) else {
+        return false;
+    };
+    values.next().is_none()
+        && value.split_once(' ').is_some_and(|(scheme, token)| {
+            scheme.eq_ignore_ascii_case("Bearer")
+                && bool::from(token.as_bytes().ct_eq(expected.as_bytes()))
+        })
+}
+
 pub(crate) async fn dispatch(
     registry: &EngineRouteRegistry,
     path: String,
     method: Method,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     // Exact legacy routes keep their precedence and body-only callback contract.
@@ -162,7 +243,7 @@ pub(crate) async fn dispatch(
             }
         };
     }
-    let Some((callback, relative_path)) = registry.get_http(&path) else {
+    let Some((handler, relative_path)) = registry.get_http(&path) else {
         if let Err(error) = parse_json(&body, Value::Null) {
             return invalid_json(error);
         }
@@ -173,6 +254,15 @@ pub(crate) async fn dispatch(
         )
             .into_response();
     };
+    if let Some(token) = &handler.bearer_token
+        && !has_bearer_token(&headers, token)
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+        )
+            .into_response();
+    }
     if body.len() > 64 * 1024 {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
@@ -180,7 +270,7 @@ pub(crate) async fn dispatch(
         Ok(value) => value,
         Err(error) => return invalid_json(error),
     };
-    match callback(EngineHttpRequest {
+    match (handler.callback)(EngineHttpRequest {
         method: method.to_string(),
         path: relative_path,
         body: payload,
@@ -223,8 +313,9 @@ mod tests {
                     |State(registry): State<EngineRouteRegistry>,
                      Path(path): Path<String>,
                      method: Method,
+                     headers: HeaderMap,
                      body: Bytes| async move {
-                        dispatch(&registry, path, method, body).await
+                        dispatch(&registry, path, method, headers, body).await
                     },
                 ),
             )
@@ -398,10 +489,94 @@ mod tests {
             &registry,
             "control/pause".into(),
             Method::POST,
+            HeaderMap::new(),
             Bytes::new(),
         )
         .await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn protected_engine_route_reserves_http_child_paths() {
+        let registry = EngineRouteRegistry::new();
+        let handler: EngineHttpCallback = Arc::new(|_| {
+            Box::pin(async {
+                Ok(EngineHttpResponse {
+                    status: 200,
+                    body: Value::Null,
+                })
+            })
+        });
+        registry
+            .register_http_with_bearer_token("control".into(), "operator-token", handler.clone())
+            .unwrap();
+
+        assert!(
+            registry
+                .register_http("control/status".into(), handler.clone())
+                .is_err()
+        );
+        registry
+            .register_http("controller/status".into(), handler.clone())
+            .unwrap();
+
+        registry.unregister_http("control");
+        registry
+            .register_http("control/status".into(), handler)
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn protected_engine_route_requires_bearer_token() {
+        let registry = EngineRouteRegistry::new();
+        registry
+            .register_http_with_bearer_token(
+                "control/weights_checker".into(),
+                "operator-token",
+                Arc::new(|_| {
+                    Box::pin(async {
+                        Ok(EngineHttpResponse {
+                            status: 200,
+                            body: Value::Null,
+                        })
+                    })
+                }),
+            )
+            .unwrap();
+
+        let legacy: EngineRouteCallback = Arc::new(|body| Box::pin(async move { Ok(body) }));
+        for path in ["control/weights_checker", "control/weights_checker/child"] {
+            assert!(registry.try_register(path, legacy.clone()).is_err());
+        }
+
+        for (authorization, expected) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some("Bearer wrong"), StatusCode::UNAUTHORIZED),
+            (Some("Bearer operator-token"), StatusCode::OK),
+        ] {
+            let mut headers = HeaderMap::new();
+            if let Some(authorization) = authorization {
+                headers.insert(
+                    header::AUTHORIZATION,
+                    HeaderValue::from_static(authorization),
+                );
+            }
+            let response = dispatch(
+                &registry,
+                "control/weights_checker".into(),
+                Method::POST,
+                headers,
+                Bytes::new(),
+            )
+            .await;
+            assert_eq!(response.status(), expected);
+        }
+
+        registry.unregister_http("control/weights_checker");
+        registry
+            .try_register("control/weights_checker", legacy)
+            .unwrap();
+        assert!(registry.get("control/weights_checker").is_some());
     }
 
     #[tokio::test]

@@ -82,6 +82,11 @@ Every Dynamo process reads its own environment at startup, so set these on each 
   **Operator preset:** `9090` on worker, prefill, decode, and planner pods.
 </ParamField>
 
+<ParamField path="DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN" type="string" default="unset">
+  Operator bearer token for the built-in SGLang weight-check route on the worker system listener.
+  An unset, empty, or malformed value disables the route.
+</ParamField>
+
 <ParamField path="DYN_HTTP_PORT" type="integer" default="8000">
   Frontend HTTP port, where `dynamo_frontend_*` metrics are served at `/metrics`. Also configurable via the `--http-port` flag.
 

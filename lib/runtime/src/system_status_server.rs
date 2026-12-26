@@ -300,7 +300,9 @@ fn build_system_status_router(
             "/engine/{*path}",
             any({
                 let state = Arc::clone(&server_state);
-                move |path, method, body| engine_route_handler(state, path, method, body)
+                move |path, method, headers, body| {
+                    engine_route_handler(state, path, method, headers, body)
+                }
             }),
         );
 
@@ -906,9 +908,10 @@ async fn engine_route_handler(
     state: Arc<SystemStatusState>,
     Path(path): Path<String>,
     method: axum::http::Method,
+    headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> Response {
-    crate::engine_routes::dispatch(state.drt().engine_routes(), path, method, body).await
+    crate::engine_routes::dispatch(state.drt().engine_routes(), path, method, headers, body).await
 }
 
 // Regular tests: cargo test system_status_server --lib

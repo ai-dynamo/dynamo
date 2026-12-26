@@ -9,7 +9,7 @@ import dataclasses
 import json
 import threading
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import msgspec
 import pytest
@@ -18,7 +18,9 @@ from dynamo.sglang.engine_routes import (
     EngineRouteDescriptor,
     normalize_engine_route_result,
     parse_engine_route_descriptors,
+    register_weights_checker_route,
     resolve_configured_engine_routes,
+    weights_checker,
 )
 
 try:
@@ -32,6 +34,117 @@ pytestmark = [
     pytest.mark.gpu_0,
     pytest.mark.core,
 ]
+
+
+class CheckRequest(msgspec.Struct, kw_only=True):
+    action: str = "checksum"
+    selector: str = "all"
+    names: list[str] | None = None
+
+
+@pytest.mark.asyncio
+async def test_weights_checker_preserves_rank_reports(monkeypatch):
+    monkeypatch.setenv("DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN", "operator-token")
+    ranks = [
+        {
+            "parallelism_info": [{"tp_rank": i}],
+            "per_gpu_checksum": str(i),
+            "checksums": {"draft.proj.weight": str(i)},
+        }
+        for i in range(2)
+    ]
+    manager = AsyncMock()
+    manager.check_weights.return_value = (True, "OK", ranks, "engine")
+    runtime = Mock()
+    assert register_weights_checker_route(runtime, manager, CheckRequest)
+    call = runtime.register_engine_http_handler.call_args
+    path, handler = call.args
+    assert path == "control/weights_checker"
+    assert call.kwargs == {"bearer_token": "operator-token"}
+    response = await handler({"method": "POST", "path": "", "body": {}})
+    manager.check_weights.assert_awaited_once_with(CheckRequest(), None)
+    assert response == {
+        "status": 200,
+        "body": {
+            "success": True,
+            "message": "OK",
+            "ranks": ranks,
+            "per_engine_checksum": "engine",
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_weights_checker_forwards_raw_selection_and_reports_failure():
+    manager = SimpleNamespace(
+        server_args=SimpleNamespace(tp_size=1, pp_size=1),
+        check_weights=AsyncMock(return_value=(False, "allocation failed", None, None)),
+    )
+    body = {"action": "raw_checksum", "selector": "target", "names": ["proj.weight"]}
+    response = await weights_checker(
+        manager, CheckRequest, {"method": "POST", "path": "", "body": body}
+    )
+    manager.check_weights.assert_awaited_once_with(CheckRequest(**body), None)
+    assert response == {
+        "status": 500,
+        "body": {"success": False, "message": "allocation failed"},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ranks, checksum", [([], "digest"), ([{}], None)])
+async def test_weights_checker_rejects_incomplete_reports(ranks, checksum):
+    manager = AsyncMock()
+    manager.check_weights.return_value = (True, "OK", ranks, checksum)
+    response = await weights_checker(
+        manager, CheckRequest, {"method": "POST", "path": "", "body": {}}
+    )
+    assert response["status"] == 500
+    assert response["body"]["success"] is False
+
+
+@pytest.mark.parametrize(
+    "token, listener, manager",
+    [
+        (None, "system-listener", Mock()),
+        ("operator-token", None, Mock()),
+        ("operator-token", "system-listener", None),
+        ("operator-token", "system-listener", SimpleNamespace()),
+    ],
+)
+def test_weights_checker_skips_unavailable_workers(
+    monkeypatch, token, listener, manager
+):
+    monkeypatch.delenv("DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN", raising=False)
+    if token is not None:
+        monkeypatch.setenv("DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN", token)
+    runtime = Mock()
+    runtime.system_status_server_url.return_value = listener
+    assert not register_weights_checker_route(runtime, manager, CheckRequest)
+    runtime.register_engine_http_handler.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"action": "reset_tensors"},
+        {"action": "snapshot"},
+        {"selector": "unknown"},
+        {"rid": "internal"},
+        {"names": ["x"]},
+        {"action": "raw_checksum", "names": ["x"]},
+    ],
+)
+async def test_weights_checker_rejects_unsafe_requests(body):
+    manager = SimpleNamespace(
+        server_args=SimpleNamespace(tp_size=1, pp_size=2), check_weights=AsyncMock()
+    )
+    response = await weights_checker(
+        manager, CheckRequest, {"method": "POST", "path": "", "body": body}
+    )
+    assert response["status"] == 400
+    manager.check_weights.assert_not_awaited()
 
 
 class Request:
