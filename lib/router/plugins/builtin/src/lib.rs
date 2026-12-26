@@ -109,11 +109,15 @@ worker_selection:
             WorkerType::Prefill,
             WorkerType::Decode,
         ] {
-            factory(WorkerSelectionPolicyContext::new(
+            let policy = factory(WorkerSelectionPolicyContext::new(
                 &SelectionConfig::from(&config),
                 worker_type,
                 partition,
             ));
+            assert!(
+                policy.uses_exclusive_affinity_target(),
+                "{worker_type:?} must keep soft session affinity"
+            );
         }
     }
 
