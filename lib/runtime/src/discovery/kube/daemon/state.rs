@@ -3,7 +3,7 @@
 
 use crate::discovery::{
     DiscoveryEvent, DiscoveryInstance, DiscoveryInstanceId, DiscoveryMetadata,
-    classify_discovery_change, reconcile_discovery_snapshot,
+    classify_discovery_change, reconcile_discovery_snapshot, remove_replaced_model_cards,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -331,7 +331,7 @@ impl BatchChanges {
             .or_insert_with(|| known.get(&instance_id).cloned());
     }
 
-    pub(super) fn finish(self, join_table: &JoinTable) -> Publication {
+    pub(super) fn finish(self, join_table: &mut JoinTable) -> Publication {
         let mut events = Vec::new();
         let mut state_changes = Vec::with_capacity(self.before.len());
 
@@ -348,31 +348,44 @@ impl BatchChanges {
             // diffs, so using diff.is_empty() as the Upsert gate would leave list_state
             // stale when an EventChannel transport changes.
             let instances_changed = old_instances != new_instances;
+            let mut rejected_model_cards = HashMap::new();
             if join_table.is_starting(instance_id) {
                 // A container that restarts in place keeps its instance ID and may register
                 // a card with different content, such as a new KV block count. Cards are
                 // immutable, so replace it: removed, then added. Nothing routes to a starting
                 // worker, and watchers would otherwise keep the old card that list_state no
                 // longer holds.
-                let replaced: Vec<DiscoveryInstanceId> = new_instances
-                    .iter()
-                    .filter(|(id, new)| {
-                        matches!(id, DiscoveryInstanceId::Model(_))
-                            && old_instances.get(*id).is_some_and(|old| {
-                                classify_discovery_change(Some(old), new).is_err()
-                            })
-                    })
-                    .map(|(id, _)| id.clone())
-                    .collect();
-                for id in replaced {
-                    old_instances.remove(&id);
-                    events.push(DiscoveryEvent::Removed(id));
+                events.extend(remove_replaced_model_cards(
+                    &mut old_instances,
+                    &new_instances,
+                ));
+            } else {
+                for (id, new) in &new_instances {
+                    if matches!(id, DiscoveryInstanceId::Model(_))
+                        && let Some(old) = old_instances.get(id)
+                        && classify_discovery_change(Some(old), new).is_err()
+                    {
+                        rejected_model_cards.insert(id.clone(), old.clone());
+                    }
                 }
             }
             let (diff, _) = reconcile_discovery_snapshot(&old_instances, new_instances);
             events.extend(diff);
 
+            // Keep rejected ready-worker model-card mutations out of list_state and known so
+            // list() and lagged watches only ever observe daemon-accepted cards.
             match after {
+                Some(metadata) if !rejected_model_cards.is_empty() => {
+                    let reconciled_metadata =
+                        metadata.with_reconciled_model_cards(&rejected_model_cards);
+                    if old_instances != flatten_metadata(Some(&reconciled_metadata)) {
+                        let kept = Arc::new(reconciled_metadata);
+                        join_table.known.insert(instance_id, kept.clone());
+                        state_changes.push(StateChange::Upsert(instance_id, kept));
+                    } else if let Some(prev) = before {
+                        join_table.known.insert(instance_id, prev);
+                    }
+                }
                 Some(metadata) if instances_changed => {
                     state_changes.push(StateChange::Upsert(instance_id, metadata));
                 }
@@ -529,7 +542,7 @@ mod tests {
         );
         table.set_cr("worker".to_string(), None, &mut changes);
 
-        let publication = changes.finish(&table);
+        let publication = changes.finish(&mut table);
         assert!(publication.events.is_empty());
         assert!(publication.state_changes.is_empty());
     }
@@ -621,7 +634,7 @@ mod tests {
 
         let mut changes = BatchChanges::default();
         table.set_cr("worker-500".to_string(), Some(updated_cr), &mut changes);
-        let publication = changes.finish(&table);
+        let publication = changes.finish(&mut table);
 
         assert_eq!(publication.state_changes.len(), 1);
         assert!(matches!(
@@ -878,6 +891,157 @@ mod tests {
         apply_readiness(&mut table, readiness(ready(1, TEST_POD_UID)));
         let publication = apply_crs(&mut table, worker(98));
         assert!(publication.events.is_empty(), "{:?}", publication.events);
+        assert!(publication.state_changes.is_empty());
+        assert_eq!(table.known[&1].get_all_model_cards(), vec![added.clone()]);
+    }
+
+    #[test]
+    fn ready_pod_rejected_card_mutation_preserves_list_state_and_known() {
+        let mut table = JoinTable::new();
+        let readiness = HashMap::from([("worker".to_string(), ready(1, TEST_POD_UID))]);
+        let card_with = |blocks: u64, taint: &str| {
+            serde_json::json!({
+                "display_name": "model",
+                "runtime_config": {
+                    "total_kv_blocks": blocks,
+                    "taints": [taint]
+                }
+            })
+        };
+        let worker_cr = |blocks: u64, taint: &str, extra_endpoint: Option<&str>| {
+            let mut cr = cached_worker_with_card(TEST_POD_UID, card_with(blocks, taint));
+            if let Some(ep) = extra_endpoint {
+                let mut metadata = (*cr.metadata).clone();
+                metadata
+                    .register_endpoint(DiscoveryInstance::Endpoint(Instance {
+                        namespace: "ns".to_string(),
+                        component: "comp".to_string(),
+                        endpoint: ep.to_string(),
+                        instance_id: 1,
+                        transport: TransportType::Tcp("127.0.0.1:2345".to_string()),
+                        device_type: None,
+                        request_plane_codec: None,
+                    }))
+                    .unwrap();
+                cr.metadata = Arc::new(metadata);
+            }
+            HashMap::from([("worker".to_string(), cr)])
+        };
+
+        apply_readiness(&mut table, readiness);
+        let initial_pub = apply_crs(&mut table, worker_cr(100, "a", None));
+        let [StateChange::Upsert(1, initial_meta)] = initial_pub.state_changes.as_slice() else {
+            panic!("expected initial upsert");
+        };
+        let original_card = initial_meta.get_all_model_cards()[0].clone();
+
+        // Pure immutable mutation on a ready worker: rejected in events, list_state, and known.
+        let publication = apply_crs(&mut table, worker_cr(98, "a", None));
+        assert!(publication.events.is_empty(), "{:?}", publication.events);
+        assert!(publication.state_changes.is_empty());
+        assert_eq!(
+            table.known[&1].get_all_model_cards(),
+            vec![original_card.clone()]
+        );
+
+        // Relist / rebuild while the CR still holds the bad card: still rejected everywhere.
+        let publication = apply_crs(&mut table, worker_cr(98, "a", None));
+        assert!(publication.events.is_empty(), "{:?}", publication.events);
+        assert!(publication.state_changes.is_empty());
+        assert_eq!(
+            table.known[&1].get_all_model_cards(),
+            vec![original_card.clone()]
+        );
+
+        // Mixed CR update (adds an endpoint while still carrying the mutated card):
+        // the endpoint is published and upserted, while list_state and known keep the old card.
+        let publication = apply_crs(&mut table, worker_cr(98, "a", Some("ep-2")));
+        assert_eq!(record_changes(&publication), ["+endpoint"]);
+        let [StateChange::Upsert(1, upserted_meta)] = publication.state_changes.as_slice() else {
+            panic!("expected upsert for added endpoint");
+        };
+        assert_eq!(upserted_meta.get_all_endpoints().len(), 2);
+        assert_eq!(
+            upserted_meta.get_all_model_cards(),
+            vec![original_card.clone()]
+        );
+        assert_eq!(table.known[&1].get_all_model_cards(), vec![original_card]);
+
+        // Once the immutable fields match the accepted card again, a taint update succeeds.
+        let publication = apply_crs(&mut table, worker_cr(100, "b", Some("ep-2")));
+        assert!(matches!(
+            publication.events.as_slice(),
+            [DiscoveryEvent::ModelTaintsUpdated(update)] if update.taints == vec!["b".to_string()]
+        ));
+        let [StateChange::Upsert(1, taint_meta)] = publication.state_changes.as_slice() else {
+            panic!("expected upsert for valid taint update");
+        };
+        let DiscoveryInstance::Model { card_json, .. } = &taint_meta.get_all_model_cards()[0]
+        else {
+            unreachable!()
+        };
+        assert_eq!(card_json["runtime_config"]["total_kv_blocks"], 100);
+        assert_eq!(
+            card_json["runtime_config"]["taints"],
+            serde_json::json!(["b"])
+        );
+
+        // Equivalent representation changes (taints: [] -> omitted) are not rejected mutations:
+        // emit no incremental event, but still update list_state and known to the new JSON.
+        let cr_with_card_json = |card_json: serde_json::Value| {
+            let mut cr = cached_worker_with_card(TEST_POD_UID, card_json);
+            let mut metadata = (*cr.metadata).clone();
+            metadata
+                .register_endpoint(DiscoveryInstance::Endpoint(Instance {
+                    namespace: "ns".to_string(),
+                    component: "comp".to_string(),
+                    endpoint: "ep-2".to_string(),
+                    instance_id: 1,
+                    transport: TransportType::Tcp("127.0.0.1:2345".to_string()),
+                    device_type: None,
+                    request_plane_codec: None,
+                }))
+                .unwrap();
+            cr.metadata = Arc::new(metadata);
+            HashMap::from([("worker".to_string(), cr)])
+        };
+        let cleared = apply_crs(
+            &mut table,
+            cr_with_card_json(serde_json::json!({
+                "display_name": "model",
+                "runtime_config": {
+                    "total_kv_blocks": 100,
+                    "taints": []
+                }
+            })),
+        );
+        assert!(matches!(
+            cleared.events.as_slice(),
+            [DiscoveryEvent::ModelTaintsUpdated(update)] if update.taints.is_empty()
+        ));
+
+        let omitted = apply_crs(
+            &mut table,
+            cr_with_card_json(serde_json::json!({
+                "display_name": "model",
+                "runtime_config": {
+                    "total_kv_blocks": 100
+                }
+            })),
+        );
+        assert!(omitted.events.is_empty(), "{:?}", omitted.events);
+        let [StateChange::Upsert(1, omitted_meta)] = omitted.state_changes.as_slice() else {
+            panic!("expected list_state upsert for equivalent omitted-taints JSON");
+        };
+        let DiscoveryInstance::Model { card_json, .. } = &omitted_meta.get_all_model_cards()[0]
+        else {
+            unreachable!()
+        };
+        assert!(card_json["runtime_config"].get("taints").is_none());
+        assert_eq!(
+            table.known[&1].get_all_model_cards(),
+            omitted_meta.get_all_model_cards()
+        );
     }
 
     #[test]
