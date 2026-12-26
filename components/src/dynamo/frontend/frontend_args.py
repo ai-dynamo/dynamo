@@ -359,14 +359,19 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
                 # Direct mode's discovery is process-local: no other router can
                 # find a served index, and this one cannot find a remote one.
                 raise ValueError(f"--direct cannot be combined with {indexer_flag}")
-            if self.direct_backend == "policy-scheduler":
+            if self.direct_backend in ("policy-scheduler", "openai"):
                 if self.router_mode not in ("round-robin", "random", "least-loaded"):
                     raise ValueError(
-                        "policy-scheduler supports --router-mode round-robin, random, or least-loaded"
+                        f"{self.direct_backend} supports --router-mode round-robin, random, or least-loaded"
+                    )
+                if self.model_name is not None and self.direct_backend == "openai":
+                    raise ValueError(
+                        "openai uses the single model ID from /v1/models and cannot "
+                        "be combined with --model-name (or DYN_MODEL_NAME)"
                     )
                 if self.model_name is not None:
                     raise ValueError(
-                        "policy-scheduler serves each replica under the model name its "
+                        f"{self.direct_backend} serves each replica under the model name its "
                         "scheduler reports, so it cannot be combined with --model-name "
                         "(or DYN_MODEL_NAME)"
                     )
@@ -815,10 +820,10 @@ class FrontendArgGroup(ArgGroup):
             env_var="DYN_DIRECT",
             default=False,
             help=(
-                "Dial inference engines directly over their native gRPC API, with no "
+                "Dial inference engines directly over their native API, with no "
                 "Dynamo sidecar beside them, instead of discovering Dynamo workers. "
-                "Requires --engine-url. Routing, disaggregated prefill/decode serving "
-                "and request migration work as they do with sidecars. Uses in-process "
+                "Requires --engine-url. For SGLang, routing, disaggregated prefill/decode "
+                "serving and request migration work as they do with sidecars. Uses in-process "
                 "discovery, so --discovery-backend is ignored. The switch is explicit so that a "
                 "stray DYN_ENGINE_URLS fails startup instead of changing how the "
                 "frontend discovers workers."
@@ -831,12 +836,14 @@ class FrontendArgGroup(ArgGroup):
             env_var="DYN_DIRECT_BACKEND",
             default="sglang",
             help=(
-                "Engine type behind --engine-url in --direct mode: sglang or "
-                "policy-scheduler (experimental gRPC action policy), which Dynamo ships, "
+                "Engine type behind --engine-url in --direct mode: sglang, "
+                "openai (experimental WebSocket), or policy-scheduler "
+                "(experimental gRPC action policy), which Dynamo ships, "
                 "or an engine type that a custom image adds through the engine catalog. "
+                "openai requires exactly one model ID from /v1/models per server. "
                 "sglang is SGLang's Rust server (SGLANG_RUST_SERVER=1, v0.5.23 or later) "
                 "with --grpc-port and --incremental-streaming-output. Direct mode does not "
-                "accept the other engines that have a sidecar (LPX, Triton, TensorRT-LLM "
+                "accept other native gRPC engines (LPX, Triton, TensorRT-LLM "
                 "and vLLM). An unknown type fails startup with the list of accepted ones."
             ),
             env=self.env,
@@ -849,9 +856,9 @@ class FrontendArgGroup(ArgGroup):
             dest="engine_urls",
             action=_ReplaceEnvList,
             help=(
-                "Engine gRPC endpoint to route to in --direct mode, as host:port, "
+                "OpenAI HTTP(S) base URL or gRPC endpoint as host:port, "
                 "http://host:port or grpc://host:port. May be repeated; list one URL "
-                "per scheduler replica or SGLang node. SGLang reports its own role "
+                "per server, scheduler replica or SGLang node. SGLang reports its own role "
                 "(aggregated, prefill or decode). DYN_ENGINE_URLS accepts "
                 "whitespace-separated values, and is ignored when --engine-url is given."
             ),

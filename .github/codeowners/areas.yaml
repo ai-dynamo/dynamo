@@ -1330,6 +1330,10 @@ shared:
   owners:
   - backend-vllm
   - sidecar
+- glob: lib/backends/openai/
+  owners:
+  - frontend
+  - sidecar
 - glob: lib/backends/robot-policy/
   owners:
   - frontend

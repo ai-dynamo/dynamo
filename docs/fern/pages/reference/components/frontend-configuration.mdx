@@ -1165,7 +1165,7 @@ curl -s localhost:8000/metrics | grep dynamo_frontend_inter_token_latency_second
 
 ### Direct engine mode
 
-In direct mode the frontend dials inference engines over their native gRPC API. The engines run with
+In direct mode the frontend connects to inference engines over gRPC, HTTP, or WebSocket. The engines run with
 no Dynamo sidecar beside them, and the frontend needs no discovery service. For SGLang engines,
 routing, disaggregated prefill and decode serving, and request migration work as they do with
 sidecars. For the limits, see
@@ -1181,12 +1181,12 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
 </ParamField>
 
 <ParamField path="--direct-backend" type="string" default="sglang">
-  Engine type behind `--engine-url`: `sglang` or the experimental `policy-scheduler` described
+  Engine type behind `--engine-url`: `sglang`, `openai`, or the experimental `policy-scheduler` described
   below, which Dynamo ships, or an engine type that a custom image adds through the engine
   catalog. The default `sglang` connects to SGLang's Rust server (`SGLANG_RUST_SERVER=1`, v0.5.23
   or later) started with `--grpc-port` and `--incremental-streaming-output`. SGLang defaults to
   cumulative output, and the frontend does not serve an engine that reports it. Direct mode does
-  not accept the other engines that have a sidecar (LPX, Triton, TensorRT-LLM, and vLLM). An
+  not accept native gRPC for LPX, Triton, TensorRT-LLM, or vLLM. An
   unknown type fails startup with the list of accepted ones.
 
   ```bash
@@ -1194,6 +1194,31 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
     --grpc-port 30001 --incremental-streaming-output
   python -m dynamo.frontend --direct --engine-url grpc://127.0.0.1:30001
   ```
+
+  The experimental `openai` plugin connects to an OpenAI-compatible server such as
+  `vllm serve`. Each server must allow unauthenticated access from the frontend and
+  return exactly one model ID from `GET /v1/models`. Omit `--model-name`.
+
+  ```bash
+  python -m dynamo.frontend --direct --direct-backend openai \
+    --engine-url http://127.0.0.1:8001
+  ```
+
+  Use `/v1/realtime` for realtime transcription or duplex audio and
+  `/v1/audio/speech/stream` for streaming speech synthesis when the server
+  supports these WebSocket endpoints.
+  Specify `?model=<name>` if more than one model serves the route. Dynamo selects
+  one replica per session and opens the upstream socket before accepting the
+  client upgrade. An unavailable upstream route returns an HTTP error.
+
+  Use the server's event schema and audio format. Dynamo relays text, binary
+  messages, the query string, and the `OpenAI-Beta` header. Keep secrets out of
+  query strings. The relay does not negotiate subprotocols or migrate live sessions.
+
+  Use replicas that support the same endpoints for a given model. The server
+  reports unsupported endpoints at request time. Choose round-robin, random, or least-loaded
+  routing. This plugin supports aggregated serving without KV-aware routing or
+  request migration.
 
   The experimental `policy-scheduler` plugin serves OpenPI clients at
   `/v1/realtime/robot/openpi?model=<name>`. Each `--engine-url` is one replica implementing
@@ -1247,7 +1272,8 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
 </ParamField>
 
 <ParamField path="--engine-url" type="string" default="[]">
-  gRPC endpoint of one engine, as `host:port`, `http://host:port`, or `grpc://host:port`. Repeat the
+  For `openai`, use one HTTP or HTTPS server URL per replica, optionally ending in `/v1`.
+  For gRPC, specify the endpoint of one engine as `host:port`, `http://host:port`, or `grpc://host:port`. Repeat the
   option to list several engines. For `sglang`, list one URL per SGLang node: each of a data-parallel node's
   gRPC listeners reports the whole node, so listing two of them serves the node twice. Each SGLang engine reports its own role (aggregated, prefill, or decode), model, and
   parsers, so aggregated and disaggregated deployments are listed the same way. For

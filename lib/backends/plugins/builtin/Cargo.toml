@@ -13,5 +13,6 @@ description = "Engine plugins shipped with Dynamo"
 
 [dependencies]
 dynamo-backend-common = { workspace = true }
+dynamo-openai.workspace = true
 dynamo-robot-policy = { workspace = true }
 dynamo-sglang = { workspace = true }

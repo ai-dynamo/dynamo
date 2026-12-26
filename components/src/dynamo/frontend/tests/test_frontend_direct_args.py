@@ -172,7 +172,19 @@ def test_policy_scheduler_rejects_a_model_name(
     with pytest.raises(ValueError, match=rejected):
         parse_frontend_config(policy_scheduler)
     monkeypatch.delenv("DYN_MODEL_NAME")
-    # Other direct backends keep accepting it.
+    # SGLang still accepts it.
     parse_frontend_config(
         ["--direct", "--engine-url", "http://a:30001", "--model-name", "qwen"]
     )
+
+
+def test_openai_direct_uses_upstream_model_id() -> None:
+    args = ["--direct", "--direct-backend", "openai", "--engine-url", "https://a/v1"]
+    config = parse_frontend_config(args)
+    EntrypointArgs(
+        EngineType.Dynamic,
+        direct_backend=config.direct_backend,
+        engine_urls=config.engine_urls,
+    )
+    with pytest.raises(ValueError, match="--model-name"):
+        parse_frontend_config([*args, "--model-name", "override"])

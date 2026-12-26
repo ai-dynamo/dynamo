@@ -2653,6 +2653,7 @@ name = "dynamo-engine-plugins"
 version = "1.9.0"
 dependencies = [
  "dynamo-backend-common",
+ "dynamo-openai",
  "dynamo-robot-policy",
  "dynamo-sglang",
 ]
@@ -3222,6 +3223,7 @@ dependencies = [
  "dynamo-bench",
  "dynamo-decisions",
  "dynamo-discovery",
+ "dynamo-engine-plugins",
  "dynamo-error",
  "dynamo-frontend-protocols",
  "dynamo-generate-format",
@@ -3573,6 +3575,26 @@ dependencies = [
  "serde_json",
  "turbojpeg",
  "xxhash-rust",
+]
+
+[[package]]
+name = "dynamo-openai"
+version = "1.9.0"
+dependencies = [
+ "anyhow",
+ "async-stream",
+ "async-trait",
+ "dynamo-backend-common",
+ "dynamo-runtime",
+ "futures",
+ "reqwest 0.12.28",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
+ "webpki-roots 1.0.11",
 ]
 
 [[package]]
@@ -11180,8 +11202,12 @@ checksum = "7a9daff607c6d2bf6c16fd681ccb7eecc83e4e2cdc1ca067ffaadfca5de7f084"
 dependencies = [
  "futures-util",
  "log",
+ "rustls",
+ "rustls-pki-types",
  "tokio",
+ "tokio-rustls",
  "tungstenite",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -11697,6 +11723,8 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.9.4",
+ "rustls",
+ "rustls-pki-types",
  "sha1",
  "thiserror 2.0.18",
  "utf-8",
