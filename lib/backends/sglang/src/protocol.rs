@@ -768,6 +768,8 @@ pub(crate) struct ResponseConverter {
     prompt_tokens: u32,
     generated: u32,
     prompt_logprobs: PromptLogprobs,
+    /// The cached count last sent on a delta.
+    reported_cached_tokens: Option<u32>,
 }
 
 impl ResponseConverter {
@@ -784,6 +786,7 @@ impl ResponseConverter {
             prompt_tokens,
             generated: 0,
             prompt_logprobs: PromptLogprobs::default(),
+            reported_cached_tokens: None,
         }
     }
 
@@ -838,10 +841,27 @@ impl ResponseConverter {
         if token_ids.is_empty() {
             return Ok(FrameOutput::Skip);
         }
+        // Send the cached count when it first arrives and whenever SGLang
+        // revises it: the terminal never arrives once the client or a stop
+        // string ends the stream. Zero is proto3's unset value, so it waits for
+        // the terminal.
+        let completion_usage = (meta.cached_tokens > 0
+            && self.reported_cached_tokens != Some(meta.cached_tokens))
+        .then(|| {
+            self.reported_cached_tokens = Some(meta.cached_tokens);
+            let mut completion_usage = usage(self.prompt_tokens, self.generated);
+            completion_usage.prompt_tokens_details = Some(PromptTokensDetails {
+                audio_tokens: None,
+                cached_tokens: Some(meta.cached_tokens.min(self.prompt_tokens)),
+                ..Default::default()
+            });
+            completion_usage
+        });
         Ok(FrameOutput::Delta(LLMEngineOutput {
             token_ids,
             log_probs,
             top_logprobs,
+            completion_usage,
             ..Default::default()
         }))
     }

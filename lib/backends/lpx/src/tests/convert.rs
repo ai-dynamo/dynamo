@@ -610,6 +610,34 @@ fn a_decode_leg_reports_the_prefill_cache_hits() {
     );
 }
 
+/// The terminal never arrives once the client or a stop string ends the
+/// stream, so a decode leg sends the handoff's count with its first token.
+#[test]
+fn a_decode_leg_reports_the_prefill_cache_hits_on_its_first_token() {
+    for cached in [None, Some(0), Some(1)] {
+        let mut request = decode_request();
+        request.prefill_result = Some(prefill_result(wrapped(vllm_params()), cached));
+        let mut state = ResponseState::new(&request, &discovered(DECODE));
+        let first = state.convert(token(&[9], Some(0))).unwrap().unwrap();
+        let usage = first.completion_usage.as_ref();
+        assert_eq!(
+            usage
+                .and_then(|usage| usage.prompt_tokens_details.as_ref())
+                .and_then(|details| details.cached_tokens),
+            cached
+        );
+        assert_eq!(
+            usage.map(|usage| usage.completion_tokens),
+            cached.map(|_| 1)
+        );
+        let second = state.convert(token(&[10], Some(0))).unwrap().unwrap();
+        assert!(second.completion_usage.is_none());
+    }
+    let mut state = ResponseState::new(&request(), &discovered(AGG));
+    let first = state.convert(token(&[9], Some(0))).unwrap().unwrap();
+    assert!(first.completion_usage.is_none());
+}
+
 #[test]
 fn protocol_drift_is_an_error() {
     let drift = |response: pb::GenerateResponse, expect: &str| {

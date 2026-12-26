@@ -335,6 +335,8 @@ pub(crate) struct ResponseState {
     /// the only meaningful one there. The decode engine would count the
     /// transferred blocks, a different quantity reported under the same name.
     handoff_cached_tokens: Option<Option<u32>>,
+    /// Whether the first token chunk still owes the handoff's cached count.
+    early_usage_pending: bool,
     kept_stops: KeptStops,
 }
 
@@ -373,16 +375,18 @@ impl KeptStops {
 
 impl ResponseState {
     pub(crate) fn new(request: &PreprocessedRequest, engine: &DiscoveredEngine) -> Self {
+        let handoff_cached_tokens = request.prefill_result.as_ref().map(|prefill| {
+            prefill
+                .prompt_tokens_details
+                .as_ref()
+                .and_then(|details| details.cached_tokens)
+        });
         Self {
             engine_name: Arc::clone(&engine.engine_name),
             prompt_tokens: request.token_ids.len() as u32,
             completion_tokens: 0,
-            handoff_cached_tokens: request.prefill_result.as_ref().map(|prefill| {
-                prefill
-                    .prompt_tokens_details
-                    .as_ref()
-                    .and_then(|details| details.cached_tokens)
-            }),
+            handoff_cached_tokens,
+            early_usage_pending: handoff_cached_tokens.flatten().is_some(),
             kept_stops: KeptStops::new(request),
         }
     }
@@ -429,6 +433,15 @@ impl ResponseState {
         }
     }
 
+    /// A cached count can be measured against an expanded prompt, so it is
+    /// clamped to the prompt the client sent.
+    fn cached_prompt_details(&self, cached: Option<u32>) -> Option<PromptTokensDetails> {
+        cached.map(|cached| PromptTokensDetails {
+            cached_tokens: Some(cached.min(self.prompt_tokens)),
+            ..Default::default()
+        })
+    }
+
     fn convert_token(
         &mut self,
         token: pb::TokenOutput,
@@ -441,9 +454,19 @@ impl ResponseState {
         self.completion_tokens = self
             .completion_tokens
             .saturating_add(token_ids.len() as u32);
+        // A decode leg knows the cached count from the handoff before the
+        // terminal, which never arrives once the client or a stop string ends
+        // the stream.
+        let completion_usage =
+            std::mem::take(&mut self.early_usage_pending).then(|| CompletionUsage {
+                prompt_tokens_details: self
+                    .cached_prompt_details(self.handoff_cached_tokens.flatten()),
+                ..usage(self.prompt_tokens, self.completion_tokens)
+            });
         Ok(Some(LLMEngineOutput {
             token_ids,
             index: Some(0),
+            completion_usage,
             ..Default::default()
         }))
     }
@@ -515,10 +538,7 @@ impl ResponseState {
                 pb::stop_match::Match::StopText(text) => StopReason::String(text),
             }),
             completion_usage: Some(CompletionUsage {
-                prompt_tokens_details: cached_tokens.map(|cached| PromptTokensDetails {
-                    cached_tokens: Some(cached.min(self.prompt_tokens)),
-                    ..Default::default()
-                }),
+                prompt_tokens_details: self.cached_prompt_details(cached_tokens),
                 ..usage(self.prompt_tokens, self.completion_tokens)
             }),
             ..Default::default()

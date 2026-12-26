@@ -280,6 +280,29 @@ fn reported_prompt_tokens_replace_the_request_count() {
 }
 
 #[test]
+fn deltas_report_the_cached_count_when_it_first_arrives_or_changes() {
+    let mut converter = converter();
+    let cached = |converter: &mut ResponseConverter, cached_tokens| {
+        let meta = pb::GenerateMetaInfo {
+            cached_tokens,
+            ..Default::default()
+        };
+        let FrameOutput::Delta(delta) = converter.frame(frame(&[7], meta)).unwrap() else {
+            panic!("expected a delta");
+        };
+        delta
+            .completion_usage
+            .map(|usage| usage.prompt_tokens_details.unwrap().cached_tokens)
+    };
+    // Zero is proto3's unset value.
+    assert_eq!(cached(&mut converter, 0), None);
+    assert_eq!(cached(&mut converter, 3), Some(Some(3)));
+    assert_eq!(cached(&mut converter, 3), None);
+    // Clamped to the prompt, as on the terminal.
+    assert_eq!(cached(&mut converter, 9), Some(Some(4)));
+}
+
+#[test]
 fn terminal_usage_preserves_a_bounded_reasoning_token_count() {
     for (reported, expected) in [(2, Some(2)), (0, None), (u64::from(u32::MAX) + 1, Some(3))] {
         let mut converter = converter();

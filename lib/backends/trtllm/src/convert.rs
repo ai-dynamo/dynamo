@@ -909,6 +909,8 @@ pub(crate) struct ResponseState {
     hidden_stop_ids: BTreeSet<u32>,
     pending_stop: Option<pb::TokenInfo>,
     phase: Phase,
+    /// Whether the first token chunk still owes the context phase's cached count.
+    early_usage_pending: bool,
 }
 
 /// What this worker does with the tokens the engine streams back. Each arm owns
@@ -940,6 +942,11 @@ struct Handoff {
 
 impl ResponseState {
     pub(crate) fn new(request: &PreprocessedRequest, mode: DisaggregationMode) -> Self {
+        let handoff_cached_tokens = request
+            .prefill_result
+            .as_ref()
+            .and_then(|prefill| prefill.prompt_tokens_details.as_ref())
+            .and_then(|details| details.cached_tokens);
         Self {
             prompt_tokens: request.token_ids.len() as u32,
             completion_tokens: 0,
@@ -951,14 +958,12 @@ impl ResponseState {
                 Phase::Prefill { held: Vec::new() }
             } else {
                 Phase::Stream {
-                    handoff: request.prefill_result.as_ref().map(|prefill| Handoff {
-                        cached_tokens: prefill
-                            .prompt_tokens_details
-                            .as_ref()
-                            .and_then(|details| details.cached_tokens),
+                    handoff: request.prefill_result.as_ref().map(|_| Handoff {
+                        cached_tokens: handoff_cached_tokens,
                     }),
                 }
             },
+            early_usage_pending: !mode.is_prefill() && handoff_cached_tokens.is_some(),
         }
     }
 
@@ -1068,11 +1073,27 @@ impl ResponseState {
             // surface yet.
             return Ok(None);
         }
+        // A decode leg knows the cached count from the context phase before the
+        // terminal, which never arrives once the client or a stop string ends
+        // the stream.
+        let completion_usage = std::mem::take(&mut self.early_usage_pending).then(|| {
+            let cached_tokens = match &self.phase {
+                Phase::Stream {
+                    handoff: Some(handoff),
+                } => handoff.cached_tokens,
+                _ => None,
+            };
+            CompletionUsage {
+                prompt_tokens_details: cached_prompt_tokens(cached_tokens, self.prompt_tokens),
+                ..usage(self.prompt_tokens, self.completion_tokens)
+            }
+        });
         Ok(Some(LLMEngineOutput {
             token_ids,
             log_probs,
             top_logprobs,
             index: Some(0),
+            completion_usage,
             ..Default::default()
         }))
     }
