@@ -4339,22 +4339,25 @@ impl OpenAIPreprocessor {
             .render_prompt(request)
             .map_err(Self::map_prompt_render_error)?;
         if self.chat_pipeline && formatted_prompt.as_str().contains('\0') {
-            // Only tool output has a printable binary-text representation. Re-render
-            // from structured fields so a NUL can never join two control-token halves.
+            // Re-render structured fields before tokenization so NUL cleanup
+            // cannot join two control-token halves.
             drop(formatted_prompt);
             let reject_nul = || invalid_argument_error("Rendered chat prompt contains a NUL byte");
-            let mut messages = if let Some(messages) = request.template_messages_json_override() {
-                messages
-            } else if let Some(messages) = request.typed_messages() {
-                dynamo_protocols::types::chat_messages_for_function_template(messages)
-                    .map_err(|_| reject_nul())?
-            } else {
-                serde_json::to_value(request.messages()).map_err(|_| reject_nul())?
+            let tool_retry_messages = || -> Result<_> {
+                let mut messages = if let Some(messages) = request.template_messages_json_override()
+                {
+                    messages
+                } else if let Some(messages) = request.typed_messages() {
+                    dynamo_protocols::types::chat_messages_for_function_template(messages)
+                        .map_err(|_| reject_nul())?
+                } else {
+                    serde_json::to_value(request.messages()).map_err(|_| reject_nul())?
+                };
+                let projected = prompt::escape_message_text_nuls(&mut messages, &["tool"])?;
+                Ok((messages, projected))
             };
-            if !prompt::escape_tool_output_nuls(&mut messages)? {
-                return Err(reject_nul());
-            }
-            let view = NormalizedArgsRequest {
+            let (messages, tool_text_projected) = tool_retry_messages()?;
+            let mut view = NormalizedArgsRequest {
                 inner: request,
                 messages_override: Some(messages),
                 normalize_tool_call_args: false,
@@ -4362,6 +4365,67 @@ impl OpenAIPreprocessor {
                 named_tool: None,
                 rendering: None,
             };
+            if tool_text_projected {
+                formatted_prompt = self
+                    .formatter
+                    .render_prompt(&view)
+                    .map_err(Self::map_prompt_render_error)?;
+                if !formatted_prompt.as_str().contains('\0') {
+                    return Ok(Some(formatted_prompt));
+                }
+                drop(formatted_prompt);
+            }
+            // A template may already escape the other role. Try each separately
+            // before changing both; partial render errors can still need both.
+            let user_text_projected = prompt::escape_message_text_nuls(
+                view.messages_override.as_mut().ok_or_else(reject_nul)?,
+                &["user"],
+            )?;
+            let user_render_error = if user_text_projected {
+                match self.formatter.render_prompt(&view) {
+                    Ok(prompt) => {
+                        if !prompt.as_str().contains('\0') {
+                            return Ok(Some(prompt));
+                        }
+                        None
+                    }
+                    Err(error) => Some(error),
+                }
+            } else {
+                None
+            };
+            if user_text_projected {
+                // Drop the failed owned message view before rebuilding.
+                view.messages_override = None;
+                view.messages_override = Some(tool_retry_messages()?.0);
+            }
+            let system_text_projected = prompt::escape_message_text_nuls(
+                view.messages_override.as_mut().ok_or_else(reject_nul)?,
+                &["system"],
+            )?;
+            if !system_text_projected {
+                return Err(user_render_error
+                    .map(Self::map_prompt_render_error)
+                    .unwrap_or_else(reject_nul));
+            }
+            match self.formatter.render_prompt(&view) {
+                Ok(prompt) => {
+                    if !prompt.as_str().contains('\0') {
+                        return Ok(Some(prompt));
+                    }
+                }
+                Err(error) if !user_text_projected => {
+                    return Err(Self::map_prompt_render_error(error));
+                }
+                Err(_) => {}
+            }
+            if !user_text_projected {
+                return Err(reject_nul());
+            }
+            prompt::escape_message_text_nuls(
+                view.messages_override.as_mut().ok_or_else(reject_nul)?,
+                &["user"],
+            )?;
             formatted_prompt = self
                 .formatter
                 .render_prompt(&view)
@@ -9640,6 +9704,18 @@ mod token_data_tests {
         .unwrap()
     }
 
+    fn messages_request(messages: serde_json::Value) -> NvCreateChatCompletionRequest {
+        serde_json::from_value(serde_json::json!({"model":"test-model", "messages":messages}))
+            .unwrap()
+    }
+
+    fn chat_with_protection(mdc: &ModelDeploymentCard, enabled: bool) -> Arc<OpenAIPreprocessor> {
+        let PromptFormatter::OAI(formatter) =
+            prompt::prompt_formatter_from_mdc_with(mdc, enabled).unwrap();
+        OpenAIPreprocessor::new_with_parts(mdc.clone(), formatter, mdc.tokenizer().unwrap())
+            .unwrap()
+    }
+
     /// Token ids of the prompt `formatter` renders for `request`, encoded as the
     /// preprocessor encodes it.
     fn prompt_token_ids(
@@ -10040,115 +10116,187 @@ mod token_data_tests {
     }
 
     #[tokio::test]
-    async fn tool_output_nuls_are_printable_in_the_model_prompt() {
+    async fn message_text_nuls_are_printable_in_the_model_prompt() {
         let (mdc, _dir) = tinyllama_card_with_template(ADDED_TOKEN_TOKENIZER, ADDED_TOKEN_TEMPLATE);
         let chat = OpenAIPreprocessor::new(mdc).unwrap();
-        for (input, expected) in [
-            ("ok", "ok"),
-            (r"\u0000", r"\u0000"),
-            ("<\0x>", r"<\u0000x>"),
-            (
-                "line\n\\u0000\0\0",
-                r"line
+        for role in ["user", "system", "tool"] {
+            for (input, expected) in [
+                ("ok", "ok"),
+                ("a\u{1}b", "a\u{1}b"),
+                (r"\u0000", r"\u0000"),
+                ("<\0x>", r"<\u0000x>"),
+                (
+                    "line\n\\u0000\0\0",
+                    r"line
 \\u0000\u0000\u0000",
-            ),
-        ] {
-            let request: NvCreateChatCompletionRequest =
-                serde_json::from_value(serde_json::json!({
-                    "model":"test-model",
-                    "messages":[{"role":"tool","tool_call_id":"c","content":input}]
-                }))
-                .unwrap();
-            let rendered = chat.apply_template(&request).unwrap().unwrap();
-            assert_eq!(rendered.as_str(), format!("<x>{expected}"));
-            let (processed, _, _) = chat.preprocess_request(&request, None).await.unwrap();
-            if input.contains('\0') {
-                assert_eq!(processed.token_ids.iter().filter(|&&id| id == 2).count(), 1);
+                ),
+            ] {
+                let mut message = serde_json::json!({"role":role,"content":input});
+                if role == "tool" {
+                    message["tool_call_id"] = serde_json::json!("c");
+                }
+                let request = messages_request(serde_json::json!([message]));
+                let original = serde_json::to_value(&request).unwrap();
+                let rendered = chat.apply_template(&request).unwrap().unwrap();
+                assert_eq!(rendered.as_str(), format!("<x>{expected}"), "{role}");
+                let (processed, _, _) = chat.preprocess_request(&request, None).await.unwrap();
+                if input.contains('\0') {
+                    assert_eq!(processed.token_ids.iter().filter(|&&id| id == 2).count(), 1);
+                }
+                assert_eq!(serde_json::to_value(&request).unwrap(), original);
             }
-            assert_eq!(
-                serde_json::to_value(&request.inner.messages).unwrap()[0]["content"],
-                input
-            );
         }
 
-        let mixed: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
-            "model":"test-model",
-            "messages":[{"role":"user","content":"user\0text"},
-                        {"role":"tool","tool_call_id":"c","content":"tool\0text"}]
-        }))
-        .unwrap();
-        let error = chat.preprocess_request(&mixed, None).await.unwrap_err();
+        let mixed = messages_request(serde_json::json!([
+            {"role":"system","content":"system\0text"},
+            {"role":"user","content":"user\0text"},
+            {"role":"tool","tool_call_id":"c","content":"tool\0text"}
+        ]));
+        let original = serde_json::to_value(&mixed).unwrap();
+        let rendered = chat.apply_template(&mixed).unwrap().unwrap();
         assert_eq!(
-            error
-                .downcast_ref::<DynamoError>()
-                .map(DynamoError::error_type),
-            Some(ErrorType::InvalidArgument)
+            rendered.as_str(),
+            r"<x>system\u0000text<x>user\u0000text<x>tool\u0000text"
         );
-        assert!(format!("{error:#}").contains("NUL"));
+        let (processed, _, _) = chat.preprocess_request(&mixed, None).await.unwrap();
+        assert_eq!(processed.token_ids.iter().filter(|&&id| id == 2).count(), 3);
+        assert_eq!(serde_json::to_value(&mixed).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn message_text_nuls_in_content_parts_are_printable() {
+        let template = "{% for m in messages %}<x>{% for part in m.content %}{{ part.text }};{% endfor %}{% endfor %}";
+        let (mdc, _dir) = tinyllama_card_with_template(ADDED_TOKEN_TOKENIZER, template);
+        let chat = OpenAIPreprocessor::new(mdc).unwrap();
+        for role in ["user", "system", "tool"] {
+            let mut message = serde_json::json!({"role":role,"content":[
+                {"type":"text","text":"first\0"},
+                {"type":"text","text":r"C:\a\b"},
+                {"type":"text","text":"last\0"}
+            ]});
+            if role == "tool" {
+                message["tool_call_id"] = serde_json::json!("c");
+            }
+            let request = messages_request(serde_json::json!([message]));
+            let original = serde_json::to_value(&request).unwrap();
+            let rendered = chat.apply_template(&request).unwrap().unwrap();
+            assert_eq!(
+                rendered.as_str(),
+                r"<x>first\u0000;C:\a\b;last\u0000;",
+                "{role}"
+            );
+            let (processed, _, _) = chat.preprocess_request(&request, None).await.unwrap();
+            assert_eq!(processed.token_ids.iter().filter(|&&id| id == 2).count(), 1);
+            assert_eq!(serde_json::to_value(&request).unwrap(), original);
+        }
     }
 
     #[test]
-    fn tool_output_nul_retry_preserves_responses_history_phase() {
+    fn message_text_nul_retry_preserves_responses_history_phase() {
         use dynamo_frontend_protocols::openai::responses::NvCreateResponse;
-        let response: NvCreateResponse = serde_json::from_value(serde_json::json!({
-            "model":"test-model", "input":[
-                {"type":"message","id":"msg_1","role":"assistant","status":"completed",
-                 "phase":"commentary","content":[{"type":"output_text","text":"Earlier.","annotations":[]}]},
-                {"type":"function_call","call_id":"c","name":"lookup","arguments":"{}"},
-                {"type":"function_call_output","call_id":"c","output":"a\0b"}
-            ]
-        })).unwrap();
-        let mut chat: NvCreateChatCompletionRequest = response.try_into().unwrap();
-        chat.normalize_responses_history_phases(true);
         let template =
             "{% for m in messages %}{{ m.recipient|default('none') }}:{{ m.content }};{% endfor %}";
         let (mdc, _dir) = tinyllama_card_with_template(ADDED_TOKEN_TOKENIZER, template);
         let pre = OpenAIPreprocessor::new(mdc).unwrap();
-        let prompt = pre.apply_template(&chat).unwrap().unwrap();
-        assert!(prompt.as_str().contains("commentary:Earlier."));
-        assert!(prompt.as_str().contains(r"a\u0000b"));
+        for role in ["tool", "user", "system"] {
+            let text = |source| if source == role { "a\0b" } else { "ab" };
+            let response: NvCreateResponse = serde_json::from_value(serde_json::json!({
+                "model":"test-model", "instructions":text("system"), "input":[
+                    {"type":"message","id":"msg_1","role":"assistant","status":"completed",
+                     "phase":"commentary","content":[{"type":"output_text","text":"Earlier.","annotations":[]}]},
+                    {"type":"function_call","call_id":"c","name":"lookup","arguments":"{}"},
+                    {"type":"function_call_output","call_id":"c","output":text("tool")},
+                    {"role":"user","content":[{"type":"input_text","text":text("user")}]}
+                ]
+            })).unwrap();
+            let mut chat: NvCreateChatCompletionRequest = response.try_into().unwrap();
+            chat.normalize_responses_history_phases(true);
+            let original = serde_json::to_value(&chat).unwrap();
+            let prompt = pre.apply_template(&chat).unwrap().unwrap();
+            assert!(prompt.as_str().contains("commentary:Earlier."), "{role}");
+            assert_eq!(prompt.as_str().matches(r"a\u0000b").count(), 1, "{role}");
+            assert_eq!(serde_json::to_value(&chat).unwrap(), original);
+        }
     }
 
     #[test]
-    fn tool_output_nul_escaping_preserves_other_blocks_and_roles() {
-        let mut messages = serde_json::json!([
-            {"role":"assistant","content":"keep\0","reasoning_content":"keep\0"},
-            {"role":"tool","tool_call_id":"x","content":[
-                {"type":"text","text":"a\0b"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},
-                {"type":"text","text":r"C:\a\b"}]},
-            {"role":"tool","tool_call_id":"y","content":"second\0"}
-        ]);
-        let mut expected = messages.clone();
-        expected[1]["content"][0]["text"] = serde_json::json!(r"a\u0000b");
-        expected[2]["content"] = serde_json::json!(r"second\u0000");
-        assert!(prompt::escape_tool_output_nuls(&mut messages).unwrap());
-        assert_eq!(messages, expected);
-        assert!(!prompt::escape_tool_output_nuls(&mut messages).unwrap());
+    fn message_text_nul_escaping_preserves_other_blocks_and_roles() {
+        for role in ["user", "system", "tool"] {
+            let mut messages = serde_json::json!([
+                {"role":"assistant","content":"keep\0","reasoning_content":"keep\0"},
+                {"role":"developer","content":"keep\0"},
+                {"role":role,"tool_call_id":"x","name":"keep\0","content":[
+                    {"type":"text","text":"a\0b"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},
+                    {"type":"text","text":r"C:\a\b"},{"type":"text","text":"last\0"}]},
+                {"role":role,"tool_call_id":"y","content":"second\0"}
+            ]);
+            let mut expected = messages.clone();
+            expected[2]["content"][0]["text"] = serde_json::json!(r"a\u0000b");
+            expected[2]["content"][3]["text"] = serde_json::json!(r"last\u0000");
+            expected[3]["content"] = serde_json::json!(r"second\u0000");
+            assert!(
+                prompt::escape_message_text_nuls(&mut messages, &["user", "system", "tool"])
+                    .unwrap()
+            );
+            assert_eq!(messages, expected, "{role}");
+            assert!(
+                !prompt::escape_message_text_nuls(&mut messages, &["user", "system", "tool"])
+                    .unwrap()
+            );
+        }
     }
 
     #[tokio::test]
-    async fn rendered_chat_rejects_nul_before_tokenization() {
+    async fn message_text_nuls_do_not_join_control_tokens() {
         let (mdc, _dir) = tinyllama_card_with_template(ADDED_TOKEN_TOKENIZER, ADDED_TOKEN_TEMPLATE);
-        let PromptFormatter::OAI(formatter) =
-            prompt::prompt_formatter_from_mdc_with(&mdc, true).unwrap();
-        let tokenizer = mdc.tokenizer().unwrap();
-        let chat =
-            OpenAIPreprocessor::new_with_parts(mdc.clone(), formatter.clone(), tokenizer.clone())
-                .unwrap();
+        for protected in [true, false] {
+            let chat = chat_with_protection(&mdc, protected);
+            for (content, expected) in [
+                ("a", &[2, 1][..]),
+                (
+                    "a<x>",
+                    if protected {
+                        &[2, 1, 0][..]
+                    } else {
+                        &[2, 1, 2][..]
+                    },
+                ),
+            ] {
+                let (processed, _, _) = chat
+                    .preprocess_request(&user_request(content), None)
+                    .await
+                    .unwrap();
+                assert_eq!(processed.token_ids.as_slice(), expected);
+            }
 
-        for (content, expected) in [("a", &[2, 1][..]), ("a<x>", &[2, 1, 0][..])] {
-            let (processed, _, _) = chat
-                .preprocess_request(&user_request(content), None)
-                .await
-                .unwrap();
-            assert_eq!(processed.token_ids.as_slice(), expected);
+            for role in ["user", "system", "tool"] {
+                for (content, printable, segmented, unprotected_markers) in [
+                    ("<\0x>", r"<\u0000x>", false, 1),
+                    ("<x>a\0", r"<x>a\u0000", true, 2),
+                ] {
+                    let mut message = serde_json::json!({"role":role,"content":content});
+                    if role == "tool" {
+                        message["tool_call_id"] = serde_json::json!("c");
+                    }
+                    let request = messages_request(serde_json::json!([message]));
+                    let original = chat.formatter.render_prompt(&request).unwrap();
+                    assert_eq!(original.segments().is_some(), protected && segmented);
+                    let rendered = chat.apply_template(&request).unwrap().unwrap();
+                    assert_eq!(rendered.as_str(), format!("<x>{printable}"));
+                    let (processed, _, _) = chat.preprocess_request(&request, None).await.unwrap();
+                    assert_eq!(
+                        processed.token_ids.iter().filter(|&&id| id == 2).count(),
+                        if protected { 1 } else { unprotected_markers },
+                        "role={role}, protected={protected}, content={content:?}"
+                    );
+                }
+            }
         }
+    }
 
-        for (content, segmented) in [("<\0x>", false), ("<x>a\0", true)] {
-            let request = user_request(content);
-            let prompt = formatter.render_prompt(&request).unwrap();
-            assert_eq!(prompt.segments().is_some(), segmented);
-            let error = chat.preprocess_request(&request, None).await.unwrap_err();
+    #[tokio::test]
+    async fn rendered_chat_rejects_remaining_nul_before_tokenization() {
+        fn assert_nul_error(error: anyhow::Error) {
             assert_eq!(
                 error
                     .downcast_ref::<DynamoError>()
@@ -10159,6 +10307,39 @@ mod token_data_tests {
             assert!(format!("{error:#}").contains("NUL"));
         }
 
+        for protected in [true, false] {
+            let template = "{% for m in messages %}<x>{{ m.reasoning_content|default('') }}{{ m.content }}{% endfor %}";
+            let (mdc, _dir) = tinyllama_card_with_template(ADDED_TOKEN_TOKENIZER, template);
+            let chat = chat_with_protection(&mdc, protected);
+            for messages in [
+                serde_json::json!([{"role":"assistant","content":"<\0x>"}]),
+                serde_json::json!([{"role":"assistant","content":"<x>a\0"}]),
+                serde_json::json!([{"role":"assistant","content":"a","reasoning_content":"<\0x>"}]),
+                serde_json::json!([
+                    {"role":"user","content":"user\0text"},
+                    {"role":"assistant","content":"assistant\0text"}
+                ]),
+            ] {
+                let request = messages_request(messages);
+                assert_nul_error(chat.preprocess_request(&request, None).await.unwrap_err());
+            }
+
+            let (mdc, _dir) = tinyllama_card_with_template(
+                ADDED_TOKEN_TOKENIZER,
+                "{% for m in messages %}<x>{{ m.content }}{% endfor %}\0",
+            );
+            let chat = chat_with_protection(&mdc, protected);
+            for content in ["a", "<\0x>"] {
+                assert_nul_error(
+                    chat.preprocess_request(&user_request(content), None)
+                        .await
+                        .unwrap_err(),
+                );
+            }
+        }
+
+        let (mdc, _dir) = tinyllama_card_with_template(ADDED_TOKEN_TOKENIZER, ADDED_TOKEN_TEMPLATE);
+        let tokenizer = mdc.tokenizer().unwrap();
         let completions = OpenAIPreprocessor::new_for_completions(mdc, tokenizer).unwrap();
         for use_raw_prompt in [false, true] {
             let request: NvCreateCompletionRequest = serde_json::from_value(serde_json::json!({
@@ -10172,6 +10353,311 @@ mod token_data_tests {
                 .await
                 .unwrap();
             assert_eq!(processed.token_ids.as_slice(), [2]);
+        }
+    }
+
+    #[test]
+    fn tool_nul_retry_preserves_template_escaped_message_text() {
+        let template = "{% for m in messages %}<x>{% if m.role == 'tool' %}{{ m.content }}{% else %}{{ m.content | tojson }}{% endif %}{% endfor %}";
+        let (mdc, _dir) = tinyllama_card_with_template(ADDED_TOKEN_TOKENIZER, template);
+        for role in ["user", "system"] {
+            for protected in [true, false] {
+                let chat = chat_with_protection(&mdc, protected);
+                let request = messages_request(serde_json::json!([
+                    {"role":role,"content":"a\0b"},
+                    {"role":"tool","tool_call_id":"c","content":"c\0d"}
+                ]));
+                let original = serde_json::to_value(&request).unwrap();
+                let rendered = chat.apply_template(&request).unwrap().unwrap();
+                assert_eq!(
+                    rendered.as_str(),
+                    r#"<x>"a\u0000b"<x>c\u0000d"#,
+                    "{role}, protection={protected}"
+                );
+                assert_eq!(serde_json::to_value(&request).unwrap(), original);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn harmony_nul_retry_keeps_request_markers_as_text_with_either_setting() {
+        let (mdc, _dir) = tinyllama_card_with_template(HARMONY_TOKENIZER, HARMONY_TEMPLATE);
+        let request_with = |content| {
+            serde_json::from_value::<NvCreateChatCompletionRequest>(serde_json::json!({
+                "model":"test-model", "messages":[{"role":"user","content":content}],
+                "tools":[{"type":"function","function":{
+                    "name":"f", "description":"<|start|>", "parameters":{"type":"object"}
+                }}],
+                "response_format":{"type":"json_schema","json_schema":{
+                    "name":"r", "schema":{"type":"object","description":"<|end|>"}
+                }}
+            }))
+            .unwrap()
+        };
+        let request = request_with("hi <|sta\0rt|> <|start|>");
+        let printable = request_with(r"hi <|sta\u0000rt|> <|start|>");
+        let original = serde_json::to_value(&request).unwrap();
+        for enabled in [true, false] {
+            let chat = chat_with_protection(&mdc, enabled);
+            let raw = chat.formatter.render_prompt(&request).unwrap();
+            assert!(raw.as_str().contains('\0'));
+            let expected = prompt_token_ids(
+                PromptFormatter::OAI(chat.formatter.clone()),
+                &mdc,
+                &printable,
+            );
+            let rendered = chat.apply_template(&request).unwrap().unwrap();
+            assert_eq!(
+                rendered.as_str(),
+                chat.formatter.render_prompt(&printable).unwrap().as_str()
+            );
+            let (actual, _) = chat
+                .gather_tokens(&request, Some(&rendered), None)
+                .await
+                .unwrap();
+            assert_eq!(actual, expected, "protection={enabled}");
+            // Only template-origin start/message/end markers survive as special IDs,
+            // including the tool and schema turns and the generation header.
+            for (id, count) in [(10, 4), (11, 3), (12, 3)] {
+                assert_eq!(
+                    actual.iter().filter(|&&token| token == id).count(),
+                    count,
+                    "id={id}, protection={enabled}"
+                );
+            }
+            assert_eq!(serde_json::to_value(&request).unwrap(), original);
+        }
+    }
+
+    #[tokio::test]
+    async fn native_formatter_nul_retry_matches_printable_reference() {
+        use dynamo_renderer::deepseek::v41::DeepSeekV41Formatter;
+
+        let (mdc, _dir) = tinyllama_card_with_template(ADDED_TOKEN_TOKENIZER, ADDED_TOKEN_TEMPLATE);
+        let chat = OpenAIPreprocessor::new_with_parts(
+            mdc.clone(),
+            Arc::new(DeepSeekV41Formatter),
+            mdc.tokenizer().unwrap(),
+        )
+        .unwrap();
+        for (role, index) in [("system", 0), ("user", 1), ("tool", 3)] {
+            let mut wire = serde_json::json!({
+                "model":"test-model", "reasoning_effort":"none", "messages":[
+                    {"role":"system","content":"hi"},
+                    {"role":"user","content":r"C:\keep"},
+                    {"role":"assistant","content":null,"tool_calls":[{
+                        "id":"c","type":"function","function":{"name":"f","arguments":"{}"}
+                    }]},
+                    {"role":"tool","tool_call_id":"c","content":"hi"},
+                    {"role":"user","content":"hi"}
+                ]
+            });
+            wire["messages"][index]["content"] = serde_json::json!("native\0text");
+            let request: NvCreateChatCompletionRequest =
+                serde_json::from_value(wire.clone()).unwrap();
+            let original = serde_json::to_value(&request).unwrap();
+            let raw = chat.formatter.render_prompt(&request).unwrap();
+            assert!(raw.as_str().contains('\0'), "{role}");
+            wire["messages"][index]["content"] = serde_json::json!(r"native\u0000text");
+            let printable: NvCreateChatCompletionRequest = serde_json::from_value(wire).unwrap();
+            let rendered = chat.apply_template(&request).unwrap().unwrap();
+            let expected = chat.formatter.render_prompt(&printable).unwrap();
+            assert_eq!(rendered.as_str(), expected.as_str(), "{role}");
+            let (actual_ids, _) = chat
+                .gather_tokens(&request, Some(&rendered), None)
+                .await
+                .unwrap();
+            let expected_ids = prompt_token_ids(
+                PromptFormatter::OAI(chat.formatter.clone()),
+                &mdc,
+                &printable,
+            );
+            assert_eq!(actual_ids, expected_ids, "{role}");
+            assert_eq!(serde_json::to_value(&request).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn rendered_nul_in_unsupported_fields_still_rejects_after_message_projection() {
+        // Render strings directly: real templates may JSON-escape these fields, in
+        // which case there is no actual residual NUL and rejection is not required.
+        let template = concat!(
+            "{% for m in messages %}<x>{{ m.content }}{{ m.name|default('') }}",
+            "{% for call in m.tool_calls|default([]) %}{{ call.function.arguments }}{% endfor %}",
+            "{% endfor %}",
+            "{{ tools[0].function.description }}",
+            "{{ response_format.json_schema.schema.description }}",
+        );
+        for enabled in [true, false] {
+            let (mdc, _dir) = tinyllama_card_with_template(ADDED_TOKEN_TOKENIZER, template);
+            let chat = chat_with_protection(&mdc, enabled);
+            let wire = serde_json::json!({
+                "model":"test-model", "messages":[
+                    {"role":"user","name":"hi","content":"user\0text"},
+                    {"role":"assistant","content":"hi","tool_calls":[{
+                        "id":"c","type":"function","function":{"name":"f","arguments":"hi"}
+                    }]}
+                ],
+                "tools":[{"type":"function","function":{
+                    "name":"f","description":"hi","parameters":{"type":"object"}
+                }}],
+                "response_format":{"type":"json_schema","json_schema":{
+                    "name":"r","schema":{"type":"object","description":"hi"}
+                }}
+            });
+            let supported_only: NvCreateChatCompletionRequest =
+                serde_json::from_value(wire.clone()).unwrap();
+            let rendered = chat.apply_template(&supported_only).unwrap().unwrap();
+            assert!(!rendered.as_str().contains('\0'));
+            for path in [
+                "/messages/0/name",
+                "/messages/1/tool_calls/0/function/arguments",
+                "/tools/0/function/description",
+                "/response_format/json_schema/schema/description",
+            ] {
+                let mut residual = wire.clone();
+                *residual.pointer_mut(path).unwrap() = serde_json::json!("left\0right");
+                let request: NvCreateChatCompletionRequest =
+                    serde_json::from_value(residual).unwrap();
+                let original = serde_json::to_value(&request).unwrap();
+                let error = chat.apply_template(&request).unwrap_err();
+                assert_eq!(
+                    error
+                        .downcast_ref::<DynamoError>()
+                        .map(DynamoError::error_type),
+                    Some(ErrorType::InvalidArgument),
+                    "{path}: {error:#}"
+                );
+                assert!(format!("{error:#}").contains("NUL"), "{path}: {error:#}");
+                assert_eq!(serde_json::to_value(&request).unwrap(), original);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn nul_retry_preserves_template_escaped_user_or_system_text() {
+        let tokenizer = ModelDeploymentCard::load_from_disk(TINYLLAMA_DIR, None)
+            .unwrap()
+            .tokenizer;
+        for (json_role, raw_index, printable) in [
+            ("system", 1, r"user\u0000text"),
+            ("user", 0, r"system\u0000text"),
+        ] {
+            let template = "{% for m in messages %}<x>{% if m.role == 'ROLE' %}{{ m.content | tojson }}{% else %}{{ m.content }}{% endif %}{% endfor %}"
+                .replace("ROLE", json_role);
+            let (mut mdc, _dir) = tinyllama_card_with_template(ADDED_TOKEN_TOKENIZER, &template);
+            mdc.tokenizer = tokenizer.clone();
+            for protected in [true, false] {
+                let chat = chat_with_protection(&mdc, protected);
+                for with_tool in [false, true] {
+                    let mut messages = serde_json::json!([
+                        {"role":"system","content":"system\0text"},
+                        {"role":"user","content":"user\0text"}
+                    ]);
+                    if with_tool {
+                        messages.as_array_mut().unwrap().push(serde_json::json!({
+                            "role":"tool","tool_call_id":"c","content":"tool\0text"
+                        }));
+                    }
+                    let request = messages_request(messages.clone());
+                    let original = serde_json::to_value(&request).unwrap();
+                    messages[raw_index]["content"] = serde_json::json!(printable);
+                    if with_tool {
+                        messages[2]["content"] = serde_json::json!(r"tool\u0000text");
+                    }
+                    let reference = messages_request(messages);
+                    let raw = chat.formatter.render_prompt(&request).unwrap();
+                    let expected = chat.formatter.render_prompt(&reference).unwrap();
+                    assert!(raw.as_str().contains('\0'));
+                    assert!(!expected.as_str().contains('\0'));
+                    let rendered = chat.apply_template(&request).unwrap().unwrap();
+                    assert_eq!(
+                        rendered.as_str(),
+                        expected.as_str(),
+                        "json_role={json_role}, protected={protected}, tool={with_tool}"
+                    );
+                    let (processed, _, _) = chat.preprocess_request(&request, None).await.unwrap();
+                    let (expected_ids, _) = chat
+                        .gather_tokens(&reference, Some(&expected), None)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        processed.token_ids.as_slice(),
+                        expected_ids.as_slice(),
+                        "json_role={json_role}, protected={protected}, tool={with_tool}"
+                    );
+                    assert_eq!(serde_json::to_value(&request).unwrap(), original);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nul_retry_defers_partial_render_errors_and_preserves_final_errors() {
+        let template = concat!(
+            "{% if (messages[0].content|length > 2) != (messages[1].content|length > 2) %}",
+            "{{ raise_exception('partial projection is invalid') }}{% endif %}",
+            "{% for m in messages %}<x>{{ m.content }}{% endfor %}",
+        );
+        let (mdc, _dir) = tinyllama_card_with_template(ADDED_TOKEN_TOKENIZER, template);
+        let request_with = |system: &str, user: &str| {
+            messages_request(serde_json::json!([
+                {"role":"system","content":system}, {"role":"user","content":user}
+            ]))
+        };
+        for protected in [true, false] {
+            let chat = chat_with_protection(&mdc, protected);
+            for partial in [
+                request_with(r"s\u0000", "u\0"),
+                request_with("s\0", r"u\u0000"),
+            ] {
+                assert!(chat.formatter.render_prompt(&partial).is_err());
+            }
+            for (system, user, success) in [
+                ("s\0", "u\0", true),
+                ("s\0", "ok", false),
+                ("ok", "u\0", false),
+            ] {
+                let request = request_with(system, user);
+                let original = serde_json::to_value(&request).unwrap();
+                let raw = chat.formatter.render_prompt(&request).unwrap();
+                assert!(raw.as_str().contains('\0'));
+                let result = chat.apply_template(&request);
+                if success {
+                    assert_eq!(
+                        result.unwrap().unwrap().as_str(),
+                        r"<x>s\u0000<x>u\u0000",
+                        "protected={protected}"
+                    );
+                } else {
+                    let reference = request_with(
+                        if system.contains('\0') {
+                            r"s\u0000"
+                        } else {
+                            system
+                        },
+                        if user.contains('\0') {
+                            r"u\u0000"
+                        } else {
+                            user
+                        },
+                    );
+                    let expected = OpenAIPreprocessor::map_prompt_render_error(
+                        chat.formatter.render_prompt(&reference).unwrap_err(),
+                    );
+                    let actual = result.unwrap_err();
+                    let actual = actual.downcast_ref::<DynamoError>().unwrap();
+                    let expected = expected.downcast_ref::<DynamoError>().unwrap();
+                    assert_eq!(actual.error_type(), ErrorType::InvalidArgument);
+                    assert!(actual.message().contains("partial projection is invalid"));
+                    assert_eq!(
+                        actual.message(),
+                        expected.message(),
+                        "protected={protected}"
+                    );
+                }
+                assert_eq!(serde_json::to_value(&request).unwrap(), original);
+            }
         }
     }
 
