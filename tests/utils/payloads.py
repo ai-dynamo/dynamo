@@ -3644,28 +3644,65 @@ class VLLMMetricsPayload(MetricsPayload):
 
 
 @dataclass
-class LMCacheMetricsPayload(MetricsPayload):
-    """Metrics validation for lmcache"""
+class LMCacheMPServerMetricsPayload(MetricsPayload):
+    """Check that the out-of-process ``lmcache server`` stored KV chunks.
 
-    def _get_backend_specific_checks(self) -> list[MetricCheck]:
-        """lmcache-specific metric checks"""
-        return [
-            MetricCheck(
-                # Check: Minimum count of unique lmcache:* metrics
-                name="lmcache:*",
-                pattern=lambda name: r"^lmcache:\w+",
-                validator=lambda value: (
-                    len(set(value)) >= 26
-                ),  # 80% of typical ~33 lmcache metrics (excluding _bucket) as of 2026-02-05 (but will grow)
-                error_msg=lambda name, value: (
-                    f"Expected at least 26 unique lmcache:* metrics, but found only {len(set(value))}"
-                ),
-                success_msg=lambda name, value: (
-                    f"SUCCESS: Found {len(set(value))} lmcache:* metrics (minimum required: 26)"
-                ),
-                multiline=True,
-            )
+    Reads the server's own /metrics on LMCACHE_HTTP_PORT, not the worker's,
+    so the dynamo_component_* checks of MetricsPayload do not apply.
+    Counters with LMCache 0.5.8: OTel ``lmcache_mp.<name>`` + unit + ``_total``.
+    """
+
+    lmcache_http_port: int = 8080
+    # Chunks written to L1 and a finished GPU->CPU store prove KV data went
+    # through LMCacheMPConnector.
+    required_counters: list[str] = field(
+        default_factory=lambda: [
+            "lmcache_mp_l1_write_chunks_total",
+            "lmcache_mp_num_finished_stores_total",
         ]
+    )
+    # Logged only: a repeated prompt can be served by vLLM's own prefix cache,
+    # so LMCache may store without ever retrieving.
+    reported_counters: list[str] = field(
+        default_factory=lambda: [
+            "lmcache_mp_l1_read_chunks_total",
+            "lmcache_mp_lookup_requested_tokens_total",
+            "lmcache_mp_lookup_hit_tokens_total",
+            "lmcache_mp_num_chunks_loaded_total",
+            "lmcache_mp_num_finished_retrieves_total",
+        ]
+    )
+
+    def bind_environment(self, env: dict[str, str]) -> None:
+        self.lmcache_http_port = int(env.get("LMCACHE_HTTP_PORT", "8080"))
+
+    def before_request(self) -> None:
+        # run_serve_deployment maps every other /metrics port to the frontend
+        # port; set the lmcache server's port after that mapping.
+        self.port = self.lmcache_http_port
+
+    def validate(self, response: Any, content: str) -> None:
+        samples = [
+            line
+            for line in content.splitlines()
+            if line.startswith("lmcache_mp_") and "_bucket{" not in line
+        ]
+        logger.info(
+            "lmcache server /metrics, lmcache_mp_* samples:\n%s",
+            "\n".join(samples) or "(none)",
+        )
+        for name in self.reported_counters:
+            values = find_metric_samples(content, name)
+            shown = sum(values) if values else "absent"
+            logger.info("lmcache counter %s = %s", name, shown)
+        for name in self.required_counters:
+            value = sum_metric_samples(content, name)
+            if value <= 0:
+                raise AssertionError(
+                    f"{name} = {value}: the lmcache server stored no KV data. "
+                    f"lmcache_mp_* samples: {samples}"
+                )
+            logger.info("SUCCESS: %s = %s", name, value)
 
 
 @dataclass

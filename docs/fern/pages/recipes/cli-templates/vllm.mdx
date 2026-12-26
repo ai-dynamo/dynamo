@@ -1111,34 +1111,10 @@ The default model is `Qwen/Qwen3-0.6B`.
 
 [View the launch script.](https://github.com/ai-dynamo/dynamo/blob/main/examples/backends/vllm/launch/lora/xpu/agg_lora_xpu.sh)
 </Accordion>
-<Accordion title="LMCache with Multiprocess Metrics">
+<Accordion title="Out-of-Process LMCache Server">
 
-Runs LMCache on Intel XPU while configuring the Prometheus multiprocess directory used by
-multi-process deployments.
-
-The default model is `Qwen/Qwen3-0.6B`.
-
-**Configuration**
-
-| Variable | Default | Description |
-| --- | --- | --- |
-| `PROMETHEUS_MULTIPROC_DIR` | `/tmp/prometheus_multiproc_$$_$RANDOM` | Directory used by Prometheus multiprocess metrics. |
-| `ZE_AFFINITY_MASK` | `0` | Intel XPU devices visible to the launched worker process. |
-| `MAX_MODEL_LEN` | `4096` | Maximum model context length. |
-| `MAX_CONCURRENT_SEQS` | `2` | Maximum number of sequences scheduled concurrently. |
-| `DYN_HTTP_PORT` | `8000` | HTTP port exposed by the Dynamo frontend. |
-| `DYN_SYSTEM_PORT` | `8081` | System and metrics port for the worker. |
-| `BLOCK_SIZE` | `64` | KV-cache block size; it must match the backend block size for KV routing. |
-
-```bash
-./launch/xpu/agg_lmcache_multiproc_xpu.sh
-```
-
-[View the launch script.](https://github.com/ai-dynamo/dynamo/blob/main/examples/backends/vllm/launch/xpu/agg_lmcache_multiproc_xpu.sh)
-</Accordion>
-<Accordion title="LMCache Offloading">
-
-Connects a vLLM worker on Intel XPU to LMCache for KV-cache offloading.
+Starts an LMCache server as a separate process and connects the vLLM worker on Intel XPU through the
+multiprocess connector. Use it to isolate cache management from the inference worker.
 
 The default model is `Qwen/Qwen3-0.6B`.
 
@@ -1149,15 +1125,18 @@ The default model is `Qwen/Qwen3-0.6B`.
 | `ZE_AFFINITY_MASK` | `0` | Intel XPU devices visible to the launched worker process. |
 | `MAX_MODEL_LEN` | `4096` | Maximum model context length. |
 | `MAX_CONCURRENT_SEQS` | `2` | Maximum number of sequences scheduled concurrently. |
+| `GPU_MEMORY_UTILIZATION` | `0.2` | Fraction of device memory the worker may use. |
 | `DYN_HTTP_PORT` | `8000` | HTTP port exposed by the Dynamo frontend. |
+| `LMCACHE_PORT` | `5555` | LMCache data-plane port. |
+| `LMCACHE_HTTP_PORT` | `8080` | LMCache HTTP administration port. |
+| `LMCACHE_L1_SIZE_GB` | `16` | LMCache L1 cache capacity, in GiB. |
 | `DYN_SYSTEM_PORT` | `8081` | System and metrics port for the worker. |
-| `BLOCK_SIZE` | `64` | KV-cache block size; it must match the backend block size for KV routing. |
 
 ```bash
-./launch/xpu/agg_lmcache_xpu.sh
+./launch/xpu/agg_lmcache_mp_xpu.sh
 ```
 
-[View the launch script.](https://github.com/ai-dynamo/dynamo/blob/main/examples/backends/vllm/launch/xpu/agg_lmcache_xpu.sh)
+[View the launch script.](https://github.com/ai-dynamo/dynamo/blob/main/examples/backends/vllm/launch/xpu/agg_lmcache_mp_xpu.sh)
 </Accordion>
 <Accordion title="Multimodal Routing with vLLM Preprocessing">
 

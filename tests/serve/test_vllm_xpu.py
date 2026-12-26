@@ -5,7 +5,6 @@ import base64
 import dataclasses
 import logging
 import os
-import random
 from dataclasses import dataclass, field
 
 import pytest
@@ -39,6 +38,8 @@ from tests.utils.payload_builder import (
     completion_payload_default,
     completion_payload_with_logprobs,
     kv_events_metrics_payload,
+    lmcache_mp_chunks_chat_payload,
+    lmcache_mp_server_metrics_payload,
     lora_chat_payload,
     metric_payload_default,
     router_cached_tokens_chat_payload,
@@ -144,53 +145,29 @@ vllm_configs = {
             ),
         ],
     ),
-    "aggregated_lmcache": VLLMConfig(
-        name="aggregated_lmcache_xpu",
+    # XPU version of test_vllm.py's aggregated_lmcache_mp.
+    "aggregated_lmcache_mp": VLLMConfig(
+        name="aggregated_lmcache_mp_xpu",
         directory=vllm_dir,
-        script_name="xpu/agg_lmcache_xpu.sh",
+        script_name="xpu/agg_lmcache_mp_xpu.sh",
         marks=[
             pytest.mark.core,
             pytest.mark.lmcache,
             pytest.mark.xpu_1,
-            pytest.mark.profiled_vram_gib(3.8),  # actual profiled peak with kv-bytes
-            pytest.mark.requested_vllm_kv_cache_bytes(
-                1_119_388_000
-            ),  # KV cache cap (2x safety over min=559_693_824)
-            pytest.mark.timeout(360),  # ~7x observed 49.0s; old value before profiling
+            # No profiled_vram_gib: LMCacheMPConnector rejects --kv-cache-memory-bytes.
+            pytest.mark.timeout(640),  # same as CUDA
             pytest.mark.pre_merge,
         ],
         model="Qwen/Qwen3-0.6B",
+        env={"LMCACHE_L1_SIZE_GB": "8"},
         request_payloads=[
             chat_payload_default(),
             completion_payload_default(),
             metric_payload_default(min_num_requests=6, backend="vllm"),
-            metric_payload_default(min_num_requests=6, backend="lmcache"),
-        ],
-    ),
-    "aggregated_lmcache_multiproc": VLLMConfig(
-        name="aggregated_lmcache_multiproc_xpu",
-        directory=vllm_dir,
-        script_name="xpu/agg_lmcache_multiproc_xpu.sh",
-        marks=[
-            pytest.mark.core,
-            pytest.mark.lmcache,
-            pytest.mark.xpu_1,
-            pytest.mark.profiled_vram_gib(3.8),  # actual profiled peak with kv-bytes
-            pytest.mark.requested_vllm_kv_cache_bytes(
-                1_119_388_000
-            ),  # KV cache cap (2x safety over min=559_693_824)
-            pytest.mark.timeout(360),  # ~7x observed 49.3s; old value before profiling
-            pytest.mark.pre_merge,
-        ],
-        model="Qwen/Qwen3-0.6B",
-        env={
-            "PROMETHEUS_MULTIPROC_DIR": f"/tmp/prometheus_multiproc_test_{os.getpid()}_{random.randint(0, 10000)}",
-        },
-        request_payloads=[
-            chat_payload_default(),
-            completion_payload_default(),
-            metric_payload_default(min_num_requests=6, backend="vllm"),
-            metric_payload_default(min_num_requests=6, backend="lmcache"),
+            # A prompt of whole LMCache chunks, then the lmcache server's own
+            # counters: proves KV data went through LMCacheMPConnector.
+            lmcache_mp_chunks_chat_payload(),
+            lmcache_mp_server_metrics_payload(),
         ],
     ),
     "agg-request-plane-tcp": VLLMConfig(
