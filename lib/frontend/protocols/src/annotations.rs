@@ -31,6 +31,10 @@ pub struct LLMMetricAnnotation {
     #[serde(skip)]
     pub text_after_think_opener: Option<Box<str>>,
     pub cached_tokens: Option<usize>,
+    /// Index of this chunk's independently dispatched sample. Its worker
+    /// attribution uses the existing prefill/decode fields below.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice_index: Option<u32>,
     /// Number of `image_url` content parts in the request (0 for text-only).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub image_count: usize,

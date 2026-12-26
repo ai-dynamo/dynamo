@@ -1952,32 +1952,13 @@ fn merge_completion_usage(
     usage: dynamo_protocols::types::CompletionUsage,
 ) {
     total.prompt_tokens = total.prompt_tokens.saturating_add(usage.prompt_tokens);
-    total.completion_tokens = total
-        .completion_tokens
-        .saturating_add(usage.completion_tokens);
+    dynamo_frontend_protocols::openai::delta_common::accumulate_completion_usage(total, &usage);
     total.total_tokens = total.total_tokens.saturating_add(usage.total_tokens);
 
     if let Some(details) = usage.prompt_tokens_details {
         let total_details = total.prompt_tokens_details.get_or_insert_default();
         add_optional_token_count(&mut total_details.audio_tokens, details.audio_tokens);
         add_optional_token_count(&mut total_details.cached_tokens, details.cached_tokens);
-    }
-
-    if let Some(details) = usage.completion_tokens_details {
-        let total_details = total.completion_tokens_details.get_or_insert_default();
-        add_optional_token_count(
-            &mut total_details.accepted_prediction_tokens,
-            details.accepted_prediction_tokens,
-        );
-        add_optional_token_count(&mut total_details.audio_tokens, details.audio_tokens);
-        add_optional_token_count(
-            &mut total_details.reasoning_tokens,
-            details.reasoning_tokens,
-        );
-        add_optional_token_count(
-            &mut total_details.rejected_prediction_tokens,
-            details.rejected_prediction_tokens,
-        );
     }
 }
 
@@ -2017,6 +1998,25 @@ fn aggregate_batch_completion_usage(
                 data.inner.usage = Some(aggregate_usage);
             }
             yield response;
+        }
+    }
+}
+
+/// Give visible response choices the same batch-wide index as their metrics.
+fn remap_batch_completion_choices(
+    response: &mut Annotated<NvCreateCompletionResponse>,
+    choice_offset: u32,
+) {
+    if choice_offset == 0 {
+        return;
+    }
+
+    if let Some(data) = response.data.as_mut() {
+        for choice in &mut data.inner.choices {
+            choice.index += choice_offset;
+        }
+        if let Some(echo) = data.echo.as_mut() {
+            echo.choice_index += choice_offset;
         }
     }
 }
@@ -2148,6 +2148,13 @@ async fn completions_batch(
             &mut single_request_context,
         );
 
+        // Metrics are offset in the preprocessor before their sole serialization.
+        let choice_offset = prompt_idx as u32 * n as u32;
+        dynamo_preprocessor::request_metrics::attach_choice_offset(
+            choice_offset,
+            &mut single_request_context,
+        );
+
         // Generate stream for this prompt. One range per prompt: each covers that
         // prompt's preprocessing, routing and wire handoff.
         let nvtx_generate =
@@ -2167,19 +2174,9 @@ async fn completions_batch(
 
         parent_ctx.link_child(stream.context());
 
-        // Remap choice indices: choice.index += prompt_idx * n
-        let prompt_idx_u32 = prompt_idx as u32;
-        let n_u32 = n as u32;
+        // Use one choice namespace across prompts for responses and metrics.
         let remapped_stream = stream.map(move |mut response| {
-            if let Some(ref mut data) = response.data {
-                for choice in &mut data.inner.choices {
-                    choice.index += prompt_idx_u32 * n_u32;
-                }
-                // The echo names its choice by index too; keep them together.
-                if let Some(echo) = data.echo.as_mut() {
-                    echo.choice_index += prompt_idx_u32 * n_u32;
-                }
-            }
+            remap_batch_completion_choices(&mut response, choice_offset);
             response
         });
 
@@ -15058,6 +15055,72 @@ mod tests {
         }
     }
 
+    #[test]
+    fn batch_completion_remaps_choices_without_reparsing_metrics() {
+        use dynamo_frontend_protocols::annotations::{
+            ANNOTATION_LLM_METRICS, ANNOTATION_PAYLOAD_USAGE, LLMMetricAnnotation,
+        };
+        use dynamo_frontend_protocols::openai::completions::CompletionEcho;
+
+        // Two prompts each generate two choices. Their local indices overlap,
+        // including on metrics-only frames emitted while text is buffered.
+        for (prompt_index, local_index, event, with_data) in [
+            (0, 0, ANNOTATION_LLM_METRICS, true),
+            (1, 0, ANNOTATION_LLM_METRICS, true),
+            (1, 1, ANNOTATION_LLM_METRICS, false),
+            (1, 1, ANNOTATION_PAYLOAD_USAGE, false),
+        ] {
+            let global_index = prompt_index * 2 + local_index;
+            let expected_metrics = LLMMetricAnnotation {
+                input_tokens: 7,
+                output_tokens: 2,
+                chunk_tokens: 1,
+                choice_index: Some(global_index),
+                prefill_worker_id: Some(100 + u64::from(global_index)),
+                prefill_dp_rank: Some(0),
+                decode_worker_id: Some(200 + u64::from(global_index)),
+                decode_dp_rank: Some(1),
+                prefill_worker_type: Some("prefill".to_string()),
+                decode_worker_type: Some("decode".to_string()),
+                ..Default::default()
+            };
+            let mut response = expected_metrics
+                .to_annotation::<NvCreateCompletionResponse>()
+                .unwrap();
+            response.event = Some(event.to_string());
+            if with_data {
+                let mut data = make_completion_chunk("token", None, None);
+                data.inner.choices[0].index = local_index;
+                data.echo = Some(CompletionEcho {
+                    choice_index: local_index,
+                    text: "prompt".to_string(),
+                    logprobs: None,
+                });
+                response.data = Some(data);
+            }
+            let original_comment = response.comment.clone();
+
+            remap_batch_completion_choices(&mut response, prompt_index * 2);
+
+            assert_eq!(response.event.as_deref(), Some(event));
+            assert_eq!(response.data.is_some(), with_data);
+            if let Some(data) = response.data.as_ref() {
+                assert_eq!(data.inner.choices[0].index, global_index);
+                assert_eq!(data.inner.choices[0].text, "token");
+                let echo = data.echo.as_ref().unwrap();
+                assert_eq!(echo.choice_index, global_index);
+                assert_eq!(echo.text, "prompt");
+            }
+            assert_eq!(
+                LLMMetricAnnotation::from_annotation(&response)
+                    .unwrap()
+                    .unwrap(),
+                expected_metrics,
+            );
+            assert_eq!(response.comment, original_comment);
+        }
+    }
+
     #[tokio::test]
     async fn batch_completion_usage_is_aggregated_once() {
         use dynamo_protocols::types::{
@@ -15085,7 +15148,7 @@ mod tests {
                 audio_tokens: None,
                 reasoning_tokens: Some(2),
                 rejected_prediction_tokens: Some(0),
-                ..Default::default()
+                text_tokens: Some(2),
             }),
         };
         let second_usage = CompletionUsage {
@@ -15102,7 +15165,7 @@ mod tests {
                 audio_tokens: Some(1),
                 reasoning_tokens: None,
                 rejected_prediction_tokens: Some(1),
-                ..Default::default()
+                text_tokens: Some(1),
             }),
         };
 
@@ -15157,6 +15220,7 @@ mod tests {
         assert_eq!(completion_details.audio_tokens, Some(1));
         assert_eq!(completion_details.reasoning_tokens, Some(2));
         assert_eq!(completion_details.rejected_prediction_tokens, Some(1));
+        assert_eq!(completion_details.text_tokens, Some(3));
     }
 
     #[tokio::test]

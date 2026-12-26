@@ -114,6 +114,13 @@ output, allowing either bare JSON or reasoning followed by guided JSON. When a
 reasoning parser is configured, `chat_template_args` are forwarded as
 request-local reasoning metadata.
 
+For structured JSON responses, the native-grammar bypass is selected separately
+for each parallel choice using its routed decode worker. Unknown workers retain
+reasoning parsing, even if choice zero's worker advertises an immediate grammar.
+The legacy tool-call jail can combine choices under one response envelope, so
+`n > 1` with `nvext.extra_fields: ["worker_id"]` is rejected alongside its other
+unsupported choice-specific fields. Internal per-choice metrics remain supported.
+
 **Wrong value silently produces:** bare JSON consumed as reasoning, or valid
 reasoning omitted from `reasoning_content`.
 

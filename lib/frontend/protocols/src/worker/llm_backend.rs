@@ -38,6 +38,18 @@ impl DecoderCheckpoint {
         }
     }
 
+    /// Owned buffers copied when a retry request clones this checkpoint.
+    pub fn cloned_heap_bytes(&self) -> usize {
+        self.jailed_text
+            .len()
+            .saturating_add(
+                self.pending_token_ids
+                    .len()
+                    .saturating_mul(std::mem::size_of::<TokenIdType>()),
+            )
+            .saturating_add(64)
+    }
+
     /// Splits the checkpoint into its stop-filter text and incremental-decoder state.
     pub fn into_parts(self) -> (String, Vec<TokenIdType>) {
         (self.jailed_text, self.pending_token_ids)
@@ -526,7 +538,7 @@ mod tests {
         "extra_args": {"custom": true},
         "completion_usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
         "engine_data": {"raw": [1, 2, 3]},
-        "routing_data": {"token_ids": [7, 8]}
+        "routing_data": {"token_ids": [7, 8], "choice": {"index": 1, "worker_id": {"prefill_worker_id": 10, "decode_worker_id": 20}, "prefill_worker_type": "prefill", "decode_worker_type": "decode"}}
     }"#;
 
     /// Every field of the engine's and the backend's output keeps its JSON shape, whatever

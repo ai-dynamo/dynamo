@@ -167,8 +167,10 @@ pub trait AsyncEngineContext: Send + Sync + Debug {
 
     /// Links child AsyncEngineContext to this AsyncEngineContext. If the `stop_generating`, `stop`,
     /// `kill` or `mark_client_disconnected` on this AsyncEngineContext is called, the same method
-    /// is called on all linked child AsyncEngineContext, in the order they are linked, and then
-    /// the method on this AsyncEngineContext continues.
+    /// is called on all linked child AsyncEngineContext, in the order they are linked. The
+    /// controller publishes its own state before propagating to children. Linking does not
+    /// replay earlier signals: callers registering children dynamically must replay the
+    /// parent's stopped, killed and client-disconnected flags after registration.
     fn link_child(&self, child: Arc<dyn AsyncEngineContext>);
 
     /// Retain request-scoped state until the engine context is dropped.

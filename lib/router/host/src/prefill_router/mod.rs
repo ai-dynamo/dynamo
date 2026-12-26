@@ -15,8 +15,8 @@ use dynamo_runtime::{
     engine::AsyncEngineContext,
     error::{DynamoError, ErrorClass, ErrorType, match_error_chain},
     pipeline::{
-        AsyncEngineContextProvider, Context, ManyOut, Operator, ResponseStream, RouterMode,
-        ServerStreamingEngine, SingleIn, async_trait, propagate_first_response_guard,
+        AsyncEngineContextProvider, Context, ManyOut, Operator, PipelineOperator, ResponseStream,
+        RouterMode, ServerStreamingEngine, SingleIn, async_trait, propagate_first_response_guard,
     },
     protocols::{EndpointId, annotated::Annotated},
 };
@@ -54,12 +54,22 @@ mod admission;
 mod cancellation;
 mod conditional_bypass;
 mod handoff;
+mod parallel_sampling;
 mod provider;
 mod query;
 use activation::ActivationSnapshot;
 use handoff::PrefillTask;
+#[cfg(test)]
+pub(crate) use provider::TestEndpointProvider;
 pub use provider::{PrefillEndpointProvider, PrefillKvRouterArgs, PrefillWorkerInfo};
 pub use query::PrefillReservation;
+
+type PrefillOperator = dyn Operator<
+        SingleIn<PreprocessedRequest>,
+        ManyOut<Annotated<LLMEngineOutput>>,
+        SingleIn<PreprocessedRequest>,
+        ManyOut<Annotated<LLMEngineOutput>>,
+    >;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -290,8 +300,9 @@ pub struct PrefillRouter {
     handoff_needs_prefill: AtomicBool,
     target: Mutex<Option<WorkerSetTargetId>>,
     target_tx: Option<watch::Sender<Option<WorkerSetTarget>>>,
-    /// Decode routing owns conditional-disagg planning and dispatch. This is
-    /// installed after the frontend constructs its one decode `RoutingHost`.
+    /// The frontend installs its existing decode host for parallel-sampling
+    /// capability checks in every mode. Conditional-disagg planning also uses
+    /// this host when its policy and KV-mode gates allow bypass.
     decode_routing_host: OnceLock<Arc<RoutingHost>>,
     selection_policy: Option<SelectionPolicySource>,
     plugins: Option<crate::plugins::RouterPluginBuilder>,
@@ -647,6 +658,48 @@ impl PrefillRouter {
                 .into());
         }
         Ok(())
+    }
+
+    /// Reject unavailable prefill before starting independent choice dispatches.
+    fn should_route_through_prefill(
+        &self,
+        request: &SingleIn<PreprocessedRequest>,
+    ) -> Result<bool> {
+        EncoderHandoff::for_request(request).check_cancellation(request.context().as_ref())?;
+        Ok(self.lifecycle_state() == PrefillLifecycleState::Active
+            || self.binding_for_request(request)?.is_some())
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn into_operator_for(
+        self: &Arc<Self>,
+        card: &dynamo_model_card::model_card::ModelDeploymentCard,
+    ) -> Arc<
+        PipelineOperator<
+            SingleIn<PreprocessedRequest>,
+            ManyOut<Annotated<LLMEngineOutput>>,
+            SingleIn<PreprocessedRequest>,
+            ManyOut<Annotated<LLMEngineOutput>>,
+        >,
+    > {
+        PipelineOperator::new(self.operator_for(card))
+    }
+
+    fn operator_for(
+        self: &Arc<Self>,
+        card: &dynamo_model_card::model_card::ModelDeploymentCard,
+    ) -> Arc<PrefillOperator> {
+        use dynamo_model_card::local_model::runtime_config::VLLM_INFERENCE_V1_GENERATE_CAPABILITY;
+        use dynamo_router_protocol::worker_type::WorkerType;
+        if card.worker_type == Some(WorkerType::Decode)
+            && card
+                .runtime_config
+                .supports_runtime_capability(VLLM_INFERENCE_V1_GENERATE_CAPABILITY)
+        {
+            Arc::new(parallel_sampling::ParallelSampling(self.clone()))
+        } else {
+            self.clone()
+        }
     }
 
     pub fn conditional_disagg_enabled(&self) -> bool {
@@ -1459,6 +1512,7 @@ mod tests {
     #[derive(Default)]
     struct CountingDecodeHost {
         requests: AtomicUsize,
+        expected_request: Option<(String, u8, i64)>,
     }
 
     #[async_trait]
@@ -1469,6 +1523,17 @@ mod tests {
             &self,
             request: SingleIn<PreprocessedRequest>,
         ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+            if let Some((id, n, seed)) = &self.expected_request {
+                assert_eq!(request.id(), id.as_str());
+                assert_eq!(request.sampling_options.n, Some(*n));
+                assert_eq!(request.sampling_options.seed, Some(*seed));
+                assert!(
+                    !request
+                        .annotations
+                        .iter()
+                        .any(|annotation| annotation == BYPASS_REMOTE_PREFILL_ANNOTATION)
+                );
+            }
             self.requests.fetch_add(1, Ordering::Relaxed);
             Ok(ResponseStream::new(
                 Box::pin(stream::empty()),
@@ -1557,6 +1622,61 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::pending(false, false)]
+    #[case::retired_encoder_consumer(true, false)]
+    #[case::cancelled_encoder_export(true, true)]
+    #[tokio::test]
+    async fn unavailable_prefill_rejects_parallel_sampling_before_returning_a_stream(
+        #[case] retired: bool,
+        #[case] cancelled: bool,
+    ) {
+        let router = fresh_decode_router();
+        if retired {
+            router.handoff_needs_prefill.store(true, Ordering::Release);
+        } else {
+            mark_target_pending(&router);
+        }
+        let mut card = dynamo_model_card::model_card::ModelDeploymentCard::with_name_only("test");
+        card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Decode);
+        card.runtime_config.runtime_data.insert(
+            dynamo_model_card::local_model::runtime_config::VLLM_INFERENCE_V1_GENERATE_CAPABILITY
+                .into(),
+            serde_json::json!(true),
+        );
+        let operator = router.operator_for(&card);
+        let host = Arc::new(CountingDecodeHost::default());
+        let mut request = inference_request();
+        request.sampling_options.n = Some(4);
+        if retired {
+            request.encoder_result = Some(serde_json::json!({"export": "image"}));
+        }
+        let mut request = SingleIn::new(request);
+        if cancelled {
+            request.insert(
+                ENCODER_RESULT_RELEASE_SUPPORTED,
+                EncoderResultReleaseSupported(true),
+            );
+            request.context().stop_generating();
+        }
+
+        let error = operator
+            .generate(request, host.clone())
+            .await
+            .expect_err("unavailable prefill must fail before an HTTP stream can start");
+
+        assert!(match_error_chain(
+            error.as_ref(),
+            &[if cancelled {
+                ErrorType::Cancelled
+            } else {
+                ErrorType::WorkerUnavailable
+            }],
+            &[],
+        ));
+        assert_eq!(host.requests.load(Ordering::Relaxed), 0);
+    }
+
     #[tokio::test]
     async fn untargeted_router_still_passes_through() {
         let router = fresh_decode_router();
@@ -1570,6 +1690,39 @@ mod tests {
             .generate(SingleIn::new(inference_request()), host.clone())
             .await
             .expect("no target means plain passthrough");
+        assert_eq!(host.requests.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn untargeted_parallel_sampling_preserves_the_original_request() {
+        let router = fresh_decode_router();
+        let mut card = dynamo_model_card::model_card::ModelDeploymentCard::with_name_only("test");
+        card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Decode);
+        card.runtime_config.runtime_data.insert(
+            dynamo_model_card::local_model::runtime_config::VLLM_INFERENCE_V1_GENERATE_CAPABILITY
+                .into(),
+            serde_json::json!(true),
+        );
+        let host = Arc::new(CountingDecodeHost {
+            expected_request: Some(("untargeted-n4".to_string(), 4, 42)),
+            ..Default::default()
+        });
+        let mut request = inference_request();
+        request.sampling_options.n = Some(4);
+        request.sampling_options.seed = Some(42);
+        request
+            .annotations
+            .push(BYPASS_REMOTE_PREFILL_ANNOTATION.to_string());
+        let request =
+            Context::with_id_and_metadata(request, "untargeted-n4".to_string(), Default::default());
+
+        router
+            .operator_for(&card)
+            .generate(request, host.clone())
+            .await
+            .expect("untargeted parallel sampling must pass through unchanged")
+            .collect::<Vec<_>>()
+            .await;
         assert_eq!(host.requests.load(Ordering::Relaxed), 1);
     }
 

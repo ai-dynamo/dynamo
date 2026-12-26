@@ -839,18 +839,7 @@ where
                 self.abort_request_lifecycle(&error);
                 return Err(error.into());
             }
-            let source_guards = self
-                .request
-                .multi_modal_data
-                .as_ref()
-                .into_iter()
-                .flat_map(|media| media.values())
-                .flatten()
-                .filter_map(|item| match item {
-                    MultimodalData::Decoded(descriptor) => descriptor.source_storage.clone(),
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
+            let source_guards = self.request.decoded_media_source_guards();
             if !source_guards.is_empty() {
                 attach_first_response_guard(&mut request, Arc::new(source_guards));
             }

@@ -107,6 +107,14 @@ from dynamo.llm.exceptions import (
 )
 from dynamo.runtime import Client
 from dynamo.runtime.logging import configure_dynamo_logging
+from dynamo.vllm.engine_generate import (
+    adapt_engine_generate_request,
+    explicit_generation_max_tokens,
+    publish_engine_generate_capability,
+    publish_json_multimodal_capability,
+    publish_parallel_sampling_capability,
+    response_mm_placeholders,
+)
 from dynamo.vllm.kv_connector_protocols import (
     KvConnectorProtocol,
     make_kv_connector_protocol,
@@ -119,13 +127,6 @@ from .cache_info import get_configured_kv_event_block_size
 from .capacity import publish_vllm_token_budget
 from .constants import MX_LOAD_FORMATS, DisaggregationMode, EmbeddingTransferMode
 from .dp_topology import get_dp_range_for_worker
-from .engine_generate import (
-    adapt_engine_generate_request,
-    explicit_generation_max_tokens,
-    publish_engine_generate_capability,
-    publish_json_multimodal_capability,
-    response_mm_placeholders,
-)
 from .engine_monitor import VllmEngineMonitor
 from .lora_state import LoRAState
 from .multimodal_utils.custom_encoder import (
@@ -849,7 +850,16 @@ def build_sampling_params(
 
     # setattr skips __post_init__ (temperature clamp, _verify_args, greedy reset),
     # and vLLM validates before the process_inputs clone reruns it.
-    sampling_params.__post_init__()
+    # Fanout children must still validate the parent's n against worker limits
+    # and the effective temperature, including generation-config defaults.
+    parent_n = request.get("parallel_sampling_n")
+    if parent_n is None:
+        sampling_params.__post_init__()
+    else:
+        child_n = sampling_params.n
+        sampling_params.n = parent_n
+        sampling_params.__post_init__()
+        sampling_params.n = child_n
     return sampling_params
 
 
@@ -2592,6 +2602,9 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             lora_worker_type,
             self.config.enable_multimodal,
         )
+        publish_parallel_sampling_capability(
+            runtime_config, ModelInput.Tokens, lora_worker_type
+        )
         apply_data_parallel_runtime_config(runtime_config, self.dp_range)
         publish_kv_hint_capabilities(
             runtime_config,
@@ -4268,7 +4281,11 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                         session_id=session_id,
                         # Transferred prefill KV counts as cached in vLLM, so a
                         # decode attempt's count would not be local reuse.
-                        report_kv_cache_hit=kv_params is None,
+                        # Sibling choices may have populated these blocks too.
+                        report_kv_cache_hit=(
+                            kv_params is None
+                            and request.get("parallel_sampling_n") is None
+                        ),
                         want_engine_data=want_engine_data or return_token_ids,
                         kv_hints=kv_hints,
                         artifact_session=artifact_session,
@@ -4650,6 +4667,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
                     kv_cache_hit = (
                         BaseWorkerHandler._kv_cache_hit_engine_data(res)
                         if sampling_params.n == 1
+                        and request.get("parallel_sampling_n") is None
                         else {}
                     )
                     if kv_cache_hit:

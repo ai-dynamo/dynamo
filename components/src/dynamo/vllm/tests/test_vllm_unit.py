@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 import torch
 from vllm.config import KVTransferConfig
+from vllm.exceptions import VLLMValidationError
 from vllm.v1.engine.exceptions import EngineGenerateError
 
 import dynamo.llm as dynamo_llm
@@ -2230,6 +2231,43 @@ def test_build_sampling_params_applies_vllm_post_init_after_overlays(
             _token_request(temperature=temperature), default_sampling_params=defaults
         )
     assert (sp.temperature, sp.top_p, sp.top_k, sp.min_p) == expected
+
+
+@pytest.mark.parametrize(
+    ("parent_n", "default_sampling_params", "sampling_options", "error"),
+    [
+        pytest.param(5, {}, {}, "n", id="worker-max-n"),
+        pytest.param(2, {"temperature": 0.0}, {}, "n", id="greedy-worker-default"),
+        pytest.param(
+            2,
+            {"temperature": 0.0},
+            {"temperature": 0.7},
+            None,
+            id="request-overrides-greedy",
+        ),
+        pytest.param(4, {}, {}, None, id="valid-parent-keeps-single-child"),
+    ],
+)
+def test_build_sampling_params_validates_parallel_parent(
+    monkeypatch: pytest.MonkeyPatch,
+    parent_n: int,
+    default_sampling_params: dict[str, float],
+    sampling_options: dict[str, float],
+    error: str | None,
+) -> None:
+    monkeypatch.setenv("VLLM_MAX_N_SEQUENCES", "4")
+    request = {
+        **_token_request(n=1, **sampling_options),
+        "parallel_sampling_n": parent_n,
+    }
+    if error is not None:
+        with pytest.raises(VLLMValidationError, match=error):
+            vllm_handlers.build_sampling_params(request, default_sampling_params)
+    else:
+        sampling_params = vllm_handlers.build_sampling_params(
+            request, default_sampling_params
+        )
+        assert sampling_params.n == 1
 
 
 def test_build_sampling_params_rejects_out_of_range_greedy_values():
