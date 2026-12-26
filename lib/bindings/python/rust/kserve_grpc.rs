@@ -1,16 +1,17 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use dynamo_model_card::model_card::ModelDeploymentCard as RsModelDeploymentCard;
 use dynamo_model_card::model_type::{ModelInput, ModelType};
 use pyo3::prelude::*;
 
 use crate::{
-    CancellationToken, DistributedRuntime,
+    DistributedRuntime,
     engine::*,
     llm::local_model::{ModelRuntimeConfig, parse_tensor_model_config},
+    service_lifecycle::ServiceLifecycle,
     to_pyerr,
 };
 use pyo3::types::PyDict;
@@ -20,8 +21,7 @@ pub use dynamo_llm::grpc::service::kserve;
 #[pyclass]
 pub struct KserveGrpcService {
     inner: kserve::KserveService,
-    // CancellationToken is already Send + Sync + Clone, no Mutex needed
-    cancel_token: Arc<OnceLock<CancellationToken>>,
+    lifecycle: ServiceLifecycle,
 }
 
 #[pymethods]
@@ -39,7 +39,7 @@ impl KserveGrpcService {
         let inner = builder.build().map_err(to_pyerr)?;
         Ok(Self {
             inner,
-            cancel_token: Arc::new(OnceLock::new()),
+            lifecycle: ServiceLifecycle::new("KserveGrpcService"),
         })
     }
 
@@ -143,38 +143,14 @@ impl KserveGrpcService {
     }
 
     fn run<'p>(&self, py: Python<'p>, runtime: &DistributedRuntime) -> PyResult<Bound<'p, PyAny>> {
-        // Check if run() was already called to avoid creating unnecessary token
-        if self.cancel_token.get().is_some() {
-            return Err(PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(
-                "KserveGrpcService.run() has already been called on this instance",
-            ));
-        }
-
         let service = self.inner.clone();
-        // Only create token if we passed the check above
-        let token = runtime.inner().child_token();
-
-        // Store the token for shutdown - should always succeed after the check above
-        self.cancel_token
-            .set(CancellationToken {
-                inner: token.clone(),
+        self.lifecycle
+            .run(py, runtime.inner(), move |token| async move {
+                service.run(token).await
             })
-            .map_err(|_| {
-                PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(
-                    "Race condition detected in KserveGrpcService.run()",
-                )
-            })?;
-
-        crate::future_into_py(py, async move {
-            service.run(token).await.map_err(to_pyerr)?;
-            Ok(())
-        })
     }
 
     fn shutdown(&self) {
-        // CancellationToken.cancel() is thread-safe, no lock needed
-        if let Some(token) = self.cancel_token.get() {
-            token.inner.cancel();
-        }
+        self.lifecycle.shutdown();
     }
 }
