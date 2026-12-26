@@ -37,6 +37,7 @@ from dynamo.llm.exceptions import (
     WorkerUnavailable,
 )
 
+from .gc_policy import note_chat_request
 from .perf_instrumentation import enter_generator, exit_generator
 from .responses_history import responses_tools_request
 from .sglang_deepseek import create_recipe_output_parser
@@ -715,6 +716,7 @@ class SglangProcessor:
         self, request: dict[str, Any], context: Any | None = None
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Main entry point: preprocess, route, post-process a chat request."""
+        note_chat_request()
         request = _normalize_inline_audio(request)
         if request.get("responses_native_tools") and not (
             self.exclude_tools_when_tool_choice_none

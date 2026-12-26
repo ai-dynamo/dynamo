@@ -45,6 +45,7 @@ from dynamo.runtime.logging import configure_dynamo_logging
 
 from .cpu_affinity import warn_if_frontend_cpu_affinity_spans_numa_nodes
 from .frontend_args import BUILTIN_CHAT_PROCESSORS, FrontendArgGroup, FrontendConfig
+from .gc_policy import install_frontend_gc_policy, warn_if_chat_requests_uncounted
 
 if TYPE_CHECKING:
     from .vllm_processor import EngineFactory
@@ -258,6 +259,7 @@ def setup_custom_chat_engine_factory(
             f"Chat processor '{config.chat_processor}' must return a callable "
             "chat engine factory"
         )
+    warn_if_chat_requests_uncounted(config.chat_processor, native=False)
     return factory
 
 
@@ -468,6 +470,7 @@ async def async_main():
     inherited_system_port = os.environ.pop("DYN_SYSTEM_PORT", None)
     config, vllm_flags, processor_flags, chat_processor_provider = parse_args()
     dump_config(config.dump_config_to, config)
+    install_frontend_gc_policy()
     max_seq_info = (
         f", max_seq_len: {config.migration_max_seq_len}"
         if config.migration_max_seq_len is not None
@@ -576,6 +579,7 @@ async def async_main():
             raise RuntimeError("Dynamo chat processor flags were not parsed")
         kwargs["native_tool_call_parser"] = config.tool_call_parser
         kwargs["native_reasoning_parser"] = config.reasoning_parser
+        warn_if_chat_requests_uncounted(config.chat_processor, native=True)
     elif chat_processor_provider is not None:
         kwargs["chat_engine_factory"] = setup_custom_chat_engine_factory(
             config, chat_processor_provider
