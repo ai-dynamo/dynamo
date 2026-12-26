@@ -125,47 +125,6 @@ impl ComputeConfig {
     }
 }
 
-/// Helper trait for scope-based operations
-pub trait ScopeExecutor {
-    /// Execute a function within a Rayon scope
-    fn execute_in_scope<F, R>(&self, f: F) -> R
-    where
-        F: FnOnce(&rayon::Scope) -> R + Send,
-        R: Send;
-}
-
-/// Helper functions for common parallel patterns
-pub mod patterns {
-    use super::*;
-
-    /// Execute two functions in parallel and return both results
-    pub async fn parallel_join<F1, F2, R1, R2>(
-        pool: &ComputePool,
-        f1: F1,
-        f2: F2,
-    ) -> Result<(R1, R2)>
-    where
-        F1: FnOnce() -> R1 + Send + 'static,
-        F2: FnOnce() -> R2 + Send + 'static,
-        R1: Send + 'static,
-        R2: Send + 'static,
-    {
-        pool.execute(move || rayon::join(f1, f2)).await
-    }
-
-    /// Execute multiple functions in parallel using scope
-    pub async fn parallel_map<F, T, R>(pool: &ComputePool, items: Vec<T>, f: F) -> Result<Vec<R>>
-    where
-        F: Fn(T) -> R + Sync + Send + 'static,
-        T: Send + 'static,
-        R: Send + 'static,
-    {
-        use rayon::prelude::*;
-        pool.execute(move || items.into_par_iter().map(f).collect())
-            .await
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
