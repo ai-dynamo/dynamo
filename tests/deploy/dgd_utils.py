@@ -68,6 +68,12 @@ PORT_FORWARD_REQUEST_RETRY_LIMIT = 1
 DISCOVERY_SNAPSHOT_TIMEOUT = 15
 DISCOVERY_RESOURCE_TIMEOUT = 3
 _KR8S_VCLUSTER_CONNECTION_ERRORS = (httpx.TransportError, kr8s.APITimeoutError)
+# A tunnel drop mid-response raises ClientPayloadError, which is not a
+# ClientConnectionError.
+_AIOHTTP_VCLUSTER_CONNECTION_ERRORS = (
+    aiohttp.ClientConnectionError,
+    aiohttp.ClientPayloadError,
+)
 
 
 def validate_chat_response(
@@ -1717,7 +1723,7 @@ class ManagedDeployment:
                     name=self._deployment_name,
                     body=client.V1DeleteOptions(propagation_policy="Foreground"),
                 ),
-                (aiohttp.ClientConnectionError,),
+                _AIOHTTP_VCLUSTER_CONNECTION_ERRORS,
                 self._logger,
             )
         except exceptions.ApiException as error:
@@ -1743,7 +1749,7 @@ class ManagedDeployment:
                         plural="dynamographdeployments",
                         name=self._deployment_name,
                     ),
-                    (aiohttp.ClientConnectionError,),
+                    _AIOHTTP_VCLUSTER_CONNECTION_ERRORS,
                     self._logger,
                 )
             except exceptions.ApiException as error:
@@ -1761,7 +1767,7 @@ class ManagedDeployment:
                         f"{self._deployment_name}"
                     ),
                 ),
-                (aiohttp.ClientConnectionError,),
+                _AIOHTTP_VCLUSTER_CONNECTION_ERRORS,
                 self._logger,
             )
             if not exists and not pods.items:
