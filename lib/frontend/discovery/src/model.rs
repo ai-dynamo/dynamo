@@ -701,9 +701,10 @@ impl Model {
     ///
     /// Delegates to `Self::select_worker_set_with` so readiness reports
     /// exactly what request routing would accept — including the namespace
-    /// completeness gate. Without that, a live decode-only WorkerSet with a
-    /// chat engine but no prefill peer would report ready while every request
-    /// was rejected.
+    /// completeness gate and activation of any required prefill binding.
+    /// Without that, a live decode-only WorkerSet with a chat engine but no
+    /// prefill peer, or with a prefill binding still warming, would report
+    /// ready while requests were rejected.
     pub fn is_ready_to_serve(&self) -> bool {
         self.select_worker_set_with(|ws| ws.has_any_serving_engine().then_some(()))
             .is_some()
@@ -907,6 +908,7 @@ impl Model {
             },
             WorkerSet::decision_worker_count,
             |(), ws| self.systemone_execution_inputs(ws),
+            false,
         )
         .flatten()
         .ok_or(SystemOneSelectionError::Unavailable)
@@ -965,16 +967,25 @@ impl Model {
     }
 
     /// Keep omission aligned with the selected deployment, including its media-processing peers.
+    #[cfg(test)]
     pub(crate) fn get_chat_engine_with_image_policy(
         &self,
     ) -> Result<ChatEngineSelection, ModelManagerError> {
-        self.get_chat_engine_with_image_policy_for_capability(None)?
+        self.get_chat_engine_with_image_policy_for_request(None, false)?
             .ok_or_else(|| self.engine_error(self.has_chat_engine()))
     }
 
     pub(crate) fn get_chat_engine_with_image_policy_for_capability(
         &self,
         capability: Option<&str>,
+    ) -> Result<Option<ChatEngineSelection>, ModelManagerError> {
+        self.get_chat_engine_with_image_policy_for_request(capability, false)
+    }
+
+    pub(crate) fn get_chat_engine_with_image_policy_for_request(
+        &self,
+        capability: Option<&str>,
+        query_only: bool,
     ) -> Result<Option<ChatEngineSelection>, ModelManagerError> {
         if let Some(capability) = capability
             && !self.has_chat_engine_for_capability(capability)
@@ -985,7 +996,9 @@ impl Model {
                 Err(self.engine_error(false))
             };
         }
-        self.select_worker_set_with_projection(
+        let worker_sets = self.worker_sets.load();
+        self.select_worker_set_from_snapshot(
+            &worker_sets,
             |ws| {
                 if capability.is_some_and(|capability| !ws.supports_runtime_capability(capability))
                 {
@@ -1002,6 +1015,7 @@ impl Model {
                 input_policy: selected.input_policy(),
                 omit_images: selected.allows_image_omission(),
             },
+            query_only,
         )
         .map(Some)
         // A capable WorkerSet existed when the filter passed.
@@ -1023,11 +1037,25 @@ impl Model {
     pub fn get_completions_engine_with_parsing(
         &self,
     ) -> Result<(OpenAICompletionsStreamingEngine, ParsingOptions), ModelManagerError> {
-        self.select_worker_set_with(|ws| {
-            ws.completions_engine
-                .clone()
-                .map(|e| (e, ws.parsing_options()))
-        })
+        self.get_completions_engine_with_parsing_for_request(false)
+    }
+
+    pub fn get_completions_engine_with_parsing_for_request(
+        &self,
+        query_only: bool,
+    ) -> Result<(OpenAICompletionsStreamingEngine, ParsingOptions), ModelManagerError> {
+        let worker_sets = self.worker_sets.load();
+        self.select_worker_set_from_snapshot(
+            &worker_sets,
+            |ws| {
+                ws.completions_engine
+                    .clone()
+                    .map(|e| (e, ws.parsing_options()))
+            },
+            WorkerSet::worker_count,
+            |value, _| value,
+            query_only,
+        )
         .ok_or_else(|| self.engine_error(self.has_completions_engine()))
     }
 
@@ -1143,7 +1171,7 @@ impl Model {
         // candidate eligibility, so a concurrent add/remove can't make us treat a
         // namespace as complete while routing to a set that lost a peer.
         let worker_sets = self.worker_sets.load();
-        self.select_worker_set_from_snapshot(&worker_sets, extract, count_workers, project)
+        self.select_worker_set_from_snapshot(&worker_sets, extract, count_workers, project, false)
     }
 
     fn select_worker_set_from_snapshot<T, U, F, C, M>(
@@ -1152,15 +1180,26 @@ impl Model {
         extract: F,
         count_workers: C,
         project: M,
+        allow_pending_prefill_for_query_only: bool,
     ) -> Option<U>
     where
         F: Fn(&WorkerSet) -> Option<T>,
         C: Fn(&WorkerSet) -> usize,
         M: Fn(T, &WorkerSet) -> U,
     {
+        let prefill_eligible = |ws: &WorkerSet| {
+            if allow_pending_prefill_for_query_only {
+                ws.is_prefill_binding_ready_for_query_only()
+            } else {
+                ws.is_prefill_binding_ready()
+            }
+        };
         if worker_sets.len() == 1 {
             let ws = worker_sets.values().next()?.as_ref();
-            if !self.evaluate_namespace(&[ws]).ready || count_workers(ws) == 0 {
+            if !self.evaluate_namespace(&[ws]).ready
+                || count_workers(ws) == 0
+                || !prefill_eligible(ws)
+            {
                 return None;
             }
             return extract(ws).map(|value| project(value, ws));
@@ -1191,7 +1230,8 @@ impl Model {
             .iter()
             .filter_map(|&ws| {
                 let count = count_workers(ws);
-                if count == 0 || !ready_namespaces.contains(ws.namespace()) {
+                if count == 0 || !ready_namespaces.contains(ws.namespace()) || !prefill_eligible(ws)
+                {
                     return None;
                 }
                 extract(ws).map(|val| (val, count, ws))
@@ -2875,6 +2915,264 @@ mod tests {
             !model.is_ready_to_serve(),
             "only an incomplete namespace remains: not ready to serve"
         );
+    }
+
+    #[test]
+    fn test_is_ready_to_serve_waits_for_pending_prefill_binding() {
+        use dynamo_router_host::prefill_router::PrefillRouterLifecycle;
+        use dynamo_router_host::worker_set_target::{RouterTargetState, WorkerSetTarget};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FakePrefillRouter {
+            active: AtomicBool,
+        }
+
+        impl PrefillRouterLifecycle for FakePrefillRouter {
+            fn set_target(&self, _: Option<WorkerSetTarget>) {}
+
+            fn inspect_target(&self, inspect: &dyn Fn(RouterTargetState<'_>) -> bool) -> bool {
+                if self.active.load(Ordering::Acquire) {
+                    inspect(RouterTargetState::Active(None))
+                } else {
+                    inspect(RouterTargetState::Pending)
+                }
+            }
+
+            fn available_worker_ids_for(
+                &self,
+                _: &str,
+                _: &dynamo_runtime::protocols::EndpointId,
+            ) -> Option<std::collections::HashSet<u64>> {
+                None
+            }
+        }
+
+        let model = Model::new("llama".to_string());
+        let (prefill, _tx_p) = ws_with_type(
+            "disagg",
+            "mdc-p",
+            WorkerType::Prefill,
+            vec![vec![WorkerType::Decode]],
+            vec![1],
+        );
+        let prefill_router = Arc::new(FakePrefillRouter {
+            active: AtomicBool::new(false),
+        });
+        let mut decode_card = ModelDeploymentCard::default();
+        decode_card.worker_type = Some(WorkerType::Decode);
+        decode_card.needs = vec![vec![WorkerType::Prefill]];
+        let (_tx_d, rx_d) = watch::channel(vec![2_u64]);
+        let mut decode = WorkerSet::new("disagg".to_string(), "mdc-d".to_string(), decode_card);
+        decode.chat_engine = Some(make_test_chat_engine());
+        decode.set_instance_watcher(rx_d);
+        decode.prefill_router = Some(prefill_router.clone());
+
+        model.add_worker_set("disagg:prefill".to_string(), prefill);
+        model.add_worker_set("disagg".to_string(), Arc::new(decode));
+
+        assert!(model.is_workers_ready("disagg"));
+        assert!(
+            !model.is_ready_to_serve(),
+            "model must remain unready while its required prefill binding is pending"
+        );
+
+        prefill_router.active.store(true, Ordering::Release);
+        assert!(
+            model.is_ready_to_serve(),
+            "model must report ready once its prefill binding activates"
+        );
+    }
+
+    #[test]
+    fn test_pipeline_selection_skips_deployment_with_pending_prefill_binding() {
+        use dynamo_router_host::prefill_router::PrefillRouterLifecycle;
+        use dynamo_router_host::worker_set_target::{RouterTargetState, WorkerSetTarget};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FakePrefillRouter {
+            active: AtomicBool,
+        }
+
+        impl PrefillRouterLifecycle for FakePrefillRouter {
+            fn set_target(&self, _: Option<WorkerSetTarget>) {}
+
+            fn inspect_target(&self, inspect: &dyn Fn(RouterTargetState<'_>) -> bool) -> bool {
+                if self.active.load(Ordering::Acquire) {
+                    inspect(RouterTargetState::Active(None))
+                } else {
+                    inspect(RouterTargetState::Pending)
+                }
+            }
+
+            fn available_worker_ids_for(
+                &self,
+                _: &str,
+                _: &dynamo_runtime::protocols::EndpointId,
+            ) -> Option<std::collections::HashSet<u64>> {
+                None
+            }
+        }
+
+        let model = Model::new("llama".to_string());
+
+        let make_completions_engine = || {
+            Arc::new(crate::engines::StreamingEngineAdapter::new(
+                crate::engines::make_echo_engine(),
+            ))
+        };
+
+        // Ready deployment (weight 1) with an identifiable parsing option.
+        let mut ready_card = ModelDeploymentCard::default();
+        ready_card.worker_type = Some(WorkerType::Aggregated);
+        ready_card.runtime_config.tool_call_parser = Some("ready-parser".to_string());
+        let (_tx_r, rx_r) = watch::channel(vec![1_u64]);
+        let mut ready_ws = WorkerSet::new("ready".to_string(), "mdc-r".to_string(), ready_card);
+        ready_ws.chat_engine = Some(make_test_chat_engine());
+        ready_ws.completions_engine = Some(make_completions_engine());
+        ready_ws.set_instance_watcher(rx_r);
+        model.add_worker_set("ready".to_string(), Arc::new(ready_ws));
+
+        // Warming disaggregated deployment (weight 10) whose prefill binding is still pending.
+        let (warming_prefill, _tx_p) = ws_with_type(
+            "warming",
+            "mdc-wp",
+            WorkerType::Prefill,
+            vec![vec![WorkerType::Decode]],
+            vec![10],
+        );
+        let prefill_router = Arc::new(FakePrefillRouter {
+            active: AtomicBool::new(false),
+        });
+        let mut warming_decode_card = ModelDeploymentCard::default();
+        warming_decode_card.worker_type = Some(WorkerType::Decode);
+        warming_decode_card.needs = vec![vec![WorkerType::Prefill]];
+        warming_decode_card.runtime_config.tool_call_parser = Some("warming-parser".to_string());
+        let (_tx_wd, rx_wd) = watch::channel((100..110).collect());
+        let mut warming_decode = WorkerSet::new(
+            "warming".to_string(),
+            "mdc-wd".to_string(),
+            warming_decode_card,
+        );
+        warming_decode.chat_engine = Some(make_test_chat_engine());
+        warming_decode.completions_engine = Some(make_completions_engine());
+        warming_decode.set_instance_watcher(rx_wd);
+        warming_decode.prefill_router = Some(prefill_router.clone());
+        model.add_worker_set("warming:prefill".to_string(), warming_prefill);
+        model.add_worker_set("warming".to_string(), Arc::new(warming_decode));
+
+        assert!(model.is_ready_to_serve());
+        for _ in 0..50 {
+            let (_, completions_parsing) = model.get_completions_engine_with_parsing().unwrap();
+            assert_eq!(
+                completions_parsing.tool_call_parser.as_deref(),
+                Some("ready-parser")
+            );
+            let (_, chat_parsing) = model.get_chat_engine_with_parsing().unwrap();
+            assert_eq!(
+                chat_parsing.tool_call_parser.as_deref(),
+                Some("ready-parser")
+            );
+        }
+
+        // Once the warming deployment activates, it joins weighted selection.
+        prefill_router.active.store(true, Ordering::Release);
+        model.remove_worker_set("ready");
+        let (_, completions_parsing) = model.get_completions_engine_with_parsing().unwrap();
+        assert_eq!(
+            completions_parsing.tool_call_parser.as_deref(),
+            Some("warming-parser")
+        );
+    }
+
+    #[test]
+    fn test_query_only_lookup_preserves_decode_selection_while_prefill_is_pending() {
+        use dynamo_router_host::prefill_router::PrefillRouterLifecycle;
+        use dynamo_router_host::worker_set_target::{RouterTargetState, WorkerSetTarget};
+
+        struct PendingPrefillRouter {
+            kv_routed: bool,
+        }
+
+        impl PrefillRouterLifecycle for PendingPrefillRouter {
+            fn set_target(&self, _: Option<WorkerSetTarget>) {}
+
+            fn inspect_target(&self, inspect: &dyn Fn(RouterTargetState<'_>) -> bool) -> bool {
+                inspect(RouterTargetState::Pending)
+            }
+
+            fn allows_query_only_while_pending(&self) -> bool {
+                self.kv_routed
+            }
+
+            fn available_worker_ids_for(
+                &self,
+                _: &str,
+                _: &dynamo_runtime::protocols::EndpointId,
+            ) -> Option<std::collections::HashSet<u64>> {
+                None
+            }
+        }
+
+        let make_disagg_model = |kv_routed: bool| {
+            let model = Model::new("llama".to_string());
+            let (prefill, tx_p) = ws_with_type(
+                "disagg",
+                "mdc-p",
+                WorkerType::Prefill,
+                vec![vec![WorkerType::Decode]],
+                vec![1],
+            );
+            let mut decode_card = ModelDeploymentCard::default();
+            decode_card.worker_type = Some(WorkerType::Decode);
+            decode_card.needs = vec![vec![WorkerType::Prefill]];
+            let (tx_d, rx_d) = watch::channel(vec![2_u64]);
+            let mut decode = WorkerSet::new("disagg".to_string(), "mdc-d".to_string(), decode_card);
+            decode.chat_engine = Some(make_test_chat_engine());
+            decode.completions_engine = Some(Arc::new(
+                crate::engines::StreamingEngineAdapter::new(crate::engines::make_echo_engine()),
+            ));
+            decode.set_instance_watcher(rx_d);
+            decode.prefill_router = Some(Arc::new(PendingPrefillRouter { kv_routed }));
+            model.add_worker_set("disagg:prefill".to_string(), prefill);
+            model.add_worker_set("disagg".to_string(), Arc::new(decode));
+            (model, tx_p, tx_d)
+        };
+
+        // KV-routed disaggregated deployment: normal traffic waits for prefill,
+        // while `query_instance_id` lookups can still reach decode.
+        let (kv_model, _tx_p, _tx_d) = make_disagg_model(true);
+        assert!(!kv_model.is_ready_to_serve());
+        assert!(matches!(
+            kv_model.get_completions_engine_with_parsing_for_request(false),
+            Err(ModelManagerError::ModelUnavailable(_))
+        ));
+        assert!(matches!(
+            kv_model.get_chat_engine_with_image_policy_for_request(None, false),
+            Err(ModelManagerError::ModelUnavailable(_))
+        ));
+        assert!(
+            kv_model
+                .get_completions_engine_with_parsing_for_request(true)
+                .is_ok()
+        );
+        assert!(
+            kv_model
+                .get_chat_engine_with_image_policy_for_request(None, true)
+                .unwrap()
+                .is_some()
+        );
+
+        // Non-KV-routed disaggregated deployment: `PrefillRouter::is_query_only` is
+        // false, so pending prefill still gates both regular and query-only selection.
+        let (non_kv_model, _tx_p2, _tx_d2) = make_disagg_model(false);
+        assert!(matches!(
+            non_kv_model.get_completions_engine_with_parsing_for_request(false),
+            Err(ModelManagerError::ModelUnavailable(_))
+        ));
+        assert!(matches!(
+            non_kv_model.get_completions_engine_with_parsing_for_request(true),
+            Err(ModelManagerError::ModelUnavailable(_))
+        ));
     }
 
     #[tokio::test]

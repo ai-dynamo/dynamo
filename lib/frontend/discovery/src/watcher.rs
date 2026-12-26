@@ -71,6 +71,7 @@ use dynamo_state_sync::{
 
 use super::pipeline::{
     ChatEngineFactoryCallback, build_preprocessed_routing_with_session_affinity_mode,
+    wait_for_initial_workers_for_routing,
 };
 use super::{
     ModelManager,
@@ -787,7 +788,7 @@ impl ModelWatcher {
                      decode load"
                 );
             }
-            let kv_chooser =
+            let (kv_chooser, min_initial_workers_satisfied) =
                 if router_config.router_mode == RouterMode::KV && needs_preprocessed_routing {
                     let mut chooser_config = router_config.kv_router_config.clone();
                     let chooser_plugins = if is_decode_set {
@@ -798,9 +799,24 @@ impl ModelWatcher {
                     let load_ctx = load_context
                         .as_ref()
                         .expect("routing load context must exist");
+                    // Satisfy the admitted-worker minimum before recovery so a worker leaving
+                    // during the recovery wait does not make pipeline construction re-wait
+                    // and discard the warmed router.
+                    let min_initial_workers_satisfied = if chooser_config.wait_for_recovery {
+                        wait_for_initial_workers_for_routing(
+                            load_ctx.client(),
+                            &self.manager,
+                            router_config.router_mode,
+                            router_config.session_affinity_ttl_secs,
+                        )
+                        .await?;
+                        true
+                    } else {
+                        false
+                    };
                     let mut chooser = self
                         .manager
-                        .kv_chooser_for_with_plugins_and_client(
+                        .kv_chooser_for_with_plugins_and_client_with_initial_workers_satisfied(
                             load_ctx.client().clone(),
                             card.kv_cache_block_size,
                             &chooser_plugins,
@@ -812,14 +828,15 @@ impl ModelWatcher {
                             card.runtime_config.hash_lookahead_tokens(),
                             load_ctx.scheduler_load_sender(),
                             load_ctx.cancellation_token(),
+                            min_initial_workers_satisfied,
                         )
                         .await?;
                     Arc::get_mut(&mut chooser)
                         .expect("new KV chooser must have one owner")
                         .set_teardown_task_guard(allocator_trim.clone());
-                    Some(chooser)
+                    (Some(chooser), min_initial_workers_satisfied)
                 } else {
-                    None
+                    (None, false)
                 };
 
             // Only a typed Decode endpoint participates in the namespace-level
@@ -930,6 +947,7 @@ impl ModelWatcher {
                         uses_multimodal_cache_routing(card),
                         router_config.session_affinity_ttl_secs,
                         router_config.session_affinity_mode,
+                        min_initial_workers_satisfied,
                     )
                     .await
                     .context("build_preprocessed_routing")?,

@@ -456,6 +456,34 @@ impl Indexer {
         }
     }
 
+    /// Make previously admitted recovery events visible before router startup completes.
+    pub async fn flush_recovery_events(&self) -> Result<(), KvRouterError> {
+        let lower_tier = match self {
+            Self::Single {
+                primary,
+                lower_tier,
+                ..
+            } => {
+                primary.flush_and_wait().await?;
+                lower_tier
+            }
+            Self::Concurrent {
+                primary,
+                lower_tier,
+                ..
+            } => {
+                primary.flush_and_wait().await?;
+                lower_tier
+            }
+            Self::Remote { .. } | Self::None => return Ok(()),
+        };
+        lower_tier.checkpoint_lanes().flush().await?;
+        for indexer in lower_tier.all() {
+            indexer.flush_and_wait().await?;
+        }
+        Ok(())
+    }
+
     fn approx(&self) -> Option<&SideIndexer> {
         match self {
             Self::Single { approx, .. }

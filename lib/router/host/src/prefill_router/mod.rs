@@ -379,6 +379,12 @@ pub trait PrefillRouterLifecycle: Send + Sync {
         inspect(RouterTargetState::Pending)
     }
 
+    /// Whether a `query_instance_id` lookup can bypass a pending prefill target
+    /// and route directly to the decode router (KV-routed decode sets).
+    fn allows_query_only_while_pending(&self) -> bool {
+        false
+    }
+
     /// Returns `None` when this router does not target the group, and an empty
     /// set when it targets the endpoint but its binding is not yet available.
     fn available_worker_ids_for(
@@ -391,6 +397,10 @@ pub trait PrefillRouterLifecycle: Send + Sync {
 impl PrefillRouterLifecycle for PrefillRouter {
     fn set_target(&self, target: Option<WorkerSetTarget>) {
         self.set_target(target);
+    }
+
+    fn allows_query_only_while_pending(&self) -> bool {
+        self.decode_router_mode.is_kv_routing()
     }
 
     fn inspect_target(&self, inspect: &dyn Fn(RouterTargetState<'_>) -> bool) -> bool {
