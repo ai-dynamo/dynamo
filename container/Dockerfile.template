@@ -4,6 +4,8 @@
 
 {% include "templates/args.Dockerfile" %}
 
+{% set sidecar = "dynamo-" ~ framework ~ "-sidecar" if target == "runtime" and framework in ("vllm", "sglang", "trtllm", "triton") else none %}
+
 # --- Base Image Stages
 {% if framework != "dynamo" %}
     {% include "templates/dynamo_base.Dockerfile" %}
@@ -59,6 +61,12 @@
     {% include "templates/triton_runtime.Dockerfile" %}
 {% else %}
 # --- No Triton stages included
+{% endif %}
+
+{% if sidecar %}
+# Run the same bare command as the deployment manifests, as the runtime user.
+COPY --from=sidecar_builder /out/{{ sidecar }} /usr/local/bin/
+RUN ["{{ sidecar }}", "--help"]
 {% endif %}
 
 {% if make_efa == true and target == "runtime" %}

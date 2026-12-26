@@ -94,6 +94,10 @@ COPY --from=epp /sbom-rust-epp.cdx.json /tmp/sbom-rust-epp.cdx.json
 # Merges into the wheel_builder harvest above; same "<name>-<version>" keying,
 # so it only adds the crate versions unique to /epp.
 COPY --from=epp /rust-licenses /tmp/rust-licenses
+{% elif sidecar %}
+# The standalone binary resolves dependencies independently of the Python wheel.
+COPY --from=sidecar_builder /out/sidecar.cdx.json /tmp/sidecar.cdx.json
+COPY --from=sidecar_builder /opt/dynamo/rust-licenses /tmp/rust-licenses
 {% endif %}
 
 # BASELINE_SBOM_FILE: the per-arch baseline SBOM *stem* (e.g.
@@ -121,6 +125,7 @@ RUN {% if framework == "sglang" and device != "xpu" %}PKG_ARG="--site-packages $
     --ecosystem {{ compliance_ecosystems }} \
     ${PKG_ARG} \
 {% if target == "frontend" %}    --rust-sbom /tmp/sbom-rust-epp.cdx.json \
+{% elif sidecar %}    --rust-sbom /tmp/sidecar.cdx.json \
 {% endif %}    --rust-licenses-dir /tmp/rust-licenses \
     --output-dir /legal \
     --policy /opt/compliance/policy/licenses.toml \
@@ -197,6 +202,8 @@ COPY --from=wheel_builder /tmp/dynamo-vendor-full/ /opt/dynamo-vendor-full/
 # over the whole root workspace, of which ext-proc is a member -- so without
 # this the sources are present but never picked.
 COPY --from=epp /sbom-rust-epp.cdx.json /tmp/sbom-rust-epp.cdx.json
+{% elif sidecar %}
+COPY --from=sidecar_builder /out/sidecar.cdx.json /tmp/sidecar.cdx.json
 {% endif %}
 
 ARG ENABLE_SOURCE_ARCHIVAL=false
@@ -212,6 +219,7 @@ RUN if [ "$ENABLE_SOURCE_ARCHIVAL" = "true" ]; then \
             --native-source-dir /opt/native-sources \
             ${RUST_PKG_ARG} \
 {% if target == "frontend" %}            --rust-sbom /tmp/sbom-rust-epp.cdx.json \
+{% elif sidecar %}            --rust-sbom /tmp/sidecar.cdx.json \
 {% endif %}            --rust-vendor-full /opt/dynamo-vendor-full \
             ${BASELINE_SBOM_FILE:+--baseline-sbom /opt/compliance/base_sboms/${BASELINE_SBOM_FILE}-${TARGETARCH}.cdx.json} \
             -v ; \

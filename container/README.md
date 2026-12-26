@@ -35,6 +35,8 @@ Below is a summary of the general file structure for the framework Dockerfile st
 |  /usr/local/cuda/ | Inherited from BASE_IMAGE (→ wheel_builder, runtime) |
 | **STAGE: wheel_builder** | **FROM quay.io/pypa/manylinux_2_28_${ARCH_ALT}** |
 |  /opt/dynamo/dist/*.whl | Built wheels (→ runtime)
+| **STAGE: sidecar_builder** (runtime only) | **FROM wheel_builder_base** |
+|  `/out/dynamo-<framework>-sidecar` | Native executable for vLLM, SGLang, TensorRT-LLM or Triton (→ runtime) |
 | **STAGE: nixl_builder** (XPU and CPU only) | **FROM wheel_builder_base** |
 |  /usr/local/ucx/ | Built from source (→ runtime)
 |  /opt/intel/intel_nixl/ (XPU), /opt/nvidia/nvda_nixl/ (CPU) | Built from source (→ runtime)

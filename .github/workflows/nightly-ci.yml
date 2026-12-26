@@ -1191,7 +1191,6 @@ jobs:
       enable_coverage: true
       run_cpu_only_tests: true
       cpu_only_test_markers: vllm and gpu_0
-      # Plain runtime images do not include sidecar binaries.
       # TODO: this ad-hoc exclusion is duplicated across pr.yaml, post-merge-ci.yml,
       # and nightly-ci.yml's gpu_test_markers; consolidate into shared-test.yml
       # once there's a second marker that needs the same treatment.
