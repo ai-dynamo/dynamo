@@ -5091,8 +5091,8 @@ These are injected into all components when the corresponding infrastructure ser
 
 | Variable | Purpose | Default | Type |
 | --- | --- | --- | --- |
-| `DYNAMO_PORT` | HTTP port the frontend listens on | `8000` | `int` |
-| `DYN_HTTP_PORT` | HTTP port for the frontend service (alias) | `8000` | `int` |
+| `DYN_HTTP_PORT` | HTTP port the frontend listens on; `python -m dynamo.frontend` reads it as the default for `--http-port`. Operator-managed frontends need `8000`, because the container port, probes, and Service use `8000` | `8000` | `int` |
+| `DYNAMO_PORT` | Set by the operator to `8000`, the frontend container port. `python -m dynamo.frontend` does not read it; it listens on `DYN_HTTP_PORT` or `--http-port` | `8000` | `int` |
 | `DYN_NAMESPACE_PREFIX` | Namespace prefix used for frontend request routing | Same as `DYN_NAMESPACE` | `string` |
 | `DYN_NAMESPACE_PREFIX_STRICT` | Limits prefix discovery to the base namespace, eight-character lowercase hexadecimal worker generations, and the `legacy` migration generation | `true` for supported runtimes; otherwise unset | `string` (boolean) |
 
