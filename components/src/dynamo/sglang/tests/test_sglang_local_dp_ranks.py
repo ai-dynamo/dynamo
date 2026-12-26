@@ -9,6 +9,7 @@ import pytest
 
 from dynamo.sglang.capacity import (
     local_dp_rank_bounds,
+    local_fpm_rank_groups,
     model_card_dp_rank_bounds,
     per_rank_max_running_requests,
     publishes_kv_events,
@@ -181,3 +182,38 @@ def test_attn_dp_size_splits_global_max_running_requests():
     server_args = _attn_dp_args(2, max_running_requests=320)
 
     assert per_rank_max_running_requests(server_args) == 160
+
+
+def test_multinode_dp_rank_spanning_nodes_preserves_leaders_and_skips_followers():
+    """When 1 < attn_dp_size < nnodes (each DP rank spans multiple nodes),
+    only nodes hosting a DP rank's attention-TP leader own a rank and publish KV events."""
+    nodes = [_attn_dp_args(2, tp_size=32, nnodes=4, node_rank=r) for r in range(4)]
+
+    assert [list(range(*local_dp_rank_bounds(n))) for n in nodes] == [
+        [0],
+        [],
+        [1],
+        [],
+    ]
+    assert [publishes_kv_events(n) for n in nodes] == [True, False, True, False]
+    assert [list(local_fpm_rank_groups(n)) for n in nodes] == [
+        [range(0, 1)],
+        [],
+        [range(1, 2)],
+        [],
+    ]
+
+
+def test_non_divisible_multinode_dp_attention_covers_all_ranks():
+    nodes = [_attn_dp_args(3, tp_size=12, nnodes=2, node_rank=r) for r in range(2)]
+
+    assert [list(range(*local_dp_rank_bounds(n))) for n in nodes] == [[0, 1], [2]]
+    assert all(publishes_kv_events(n) is True for n in nodes)
+
+
+@pytest.mark.parametrize("tp_size", [2, 4, 8])
+def test_hybrid_dp_and_attn_dp_fpm_rank_groups_cover_all_replicas(tp_size):
+    """Independent dp_size replicas each emit their own synchronized attn_dp_size group."""
+    server_args = _attn_dp_args(2, dp_size=2, tp_size=tp_size)
+
+    assert list(local_fpm_rank_groups(server_args)) == [range(0, 2), range(2, 4)]
