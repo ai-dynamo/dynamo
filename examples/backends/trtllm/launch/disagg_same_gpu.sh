@@ -29,7 +29,7 @@ MAX_TOTAL_TOKENS="${MAX_TOTAL_TOKENS:-25000}"
 export DYNAMO_HOME=${DYNAMO_HOME:-"/workspace"}
 export PREFILL_ENGINE_ARGS=${PREFILL_ENGINE_ARGS:-"$DYNAMO_HOME/examples/backends/trtllm/engine_configs/qwen3/prefill.yaml"}
 export DECODE_ENGINE_ARGS=${DECODE_ENGINE_ARGS:-"$DYNAMO_HOME/examples/backends/trtllm/engine_configs/qwen3/decode.yaml"}
-export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-"0"}
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-0}"
 export MODALITY=${MODALITY:-"text"}
 
 source "$SCRIPT_DIR/../../../common/launch_utils.sh"
@@ -58,6 +58,8 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+assigned_gpu_id 0 >/dev/null
 
 # Build --override-engine-args JSON.
 #

@@ -45,7 +45,7 @@ ENCODER_CLASS="${DYN_ENCODER_CLASS:-examples.custom_encoder.hitchhikers_vision_e
 # Precedence: explicit DYN_WORKER_GPU/--gpu > harness-set CUDA_VISIBLE_DEVICES
 # (e.g. the pytest profile runner) > device 0 (portable default; on a generic
 # host or single-GPU container, GPU 0 is the natural choice).
-WORKER_GPU="${DYN_WORKER_GPU:-${CUDA_VISIBLE_DEVICES:-0}}"
+WORKER_GPU="${DYN_WORKER_GPU:-${CUDA_VISIBLE_DEVICES-0}}"
 HTTP_PORT="${DYN_HTTP_PORT:-8000}"
 MAX_MODEL_LEN="${DYN_MAX_MODEL_LEN:-16384}"
 # A text-only LM's own chat template can't render image content parts, so default
@@ -87,6 +87,8 @@ EOF
             EXTRA_ARGS+=("$1"); shift ;;
     esac
 done
+
+CUDA_VISIBLE_DEVICES="$WORKER_GPU" assigned_gpu_id 0 >/dev/null
 
 # VRAM sizing: honors the profiler/test-harness override
 # (_PROFILE_OVERRIDE_VLLM_KV_CACHE_BYTES) when set, else falls back to a sane

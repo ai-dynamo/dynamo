@@ -31,7 +31,11 @@ TTS_MODEL_NAME="${TTS_MODEL_NAME:-nvidia/magpie-tts-multilingual}"
 LLM_MODEL_PATH="${LLM_MODEL_PATH:-nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-FP8}"
 LLM_MODEL_NAME="${LLM_MODEL_NAME:-nvidia/nemotron-3-nano}"
 LLM_TP_SIZE="${LLM_TP_SIZE:-2}"
-LLM_GPU_DEVICES="${LLM_GPU_DEVICES:-2,3}"
+if [[ -z "${LLM_GPU_DEVICES:-}" ]]; then
+    LLM_GPU_FIRST=$(assigned_gpu_id 2)
+    LLM_GPU_SECOND=$(assigned_gpu_id 3)
+    LLM_GPU_DEVICES="$LLM_GPU_FIRST,$LLM_GPU_SECOND"
+fi
 HTTP_PORT="${DYN_HTTP_PORT:-8000}"
 VLLM_EXTRA_ARGS="${VLLM_EXTRA_ARGS:-}"
 FRONTEND_EXTRA_ARGS="${FRONTEND_EXTRA_ARGS:-}"

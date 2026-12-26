@@ -20,6 +20,11 @@ if [ -z "$MODEL_URL" ]; then
     exit 1
 fi
 
+SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+source "$SCRIPT_DIR/../../examples/common/gpu_utils.sh"
+GPU_0=$(assigned_gpu_id 0)
+GPU_1=$(assigned_gpu_id 1)
+
 echo "🚀 Starting dynamo disaggregated serving setup with LMCache:"
 echo "   Model: $MODEL_URL"
 echo "   Port: 8000"
@@ -29,7 +34,7 @@ echo "🔧 Starting dynamo disaggregated serving with LMCache enabled..."
 
 python -m dynamo.frontend &
 
-CUDA_VISIBLE_DEVICES=0 python3 -m dynamo.vllm --model $MODEL_URL --disaggregation-mode decode &
+CUDA_VISIBLE_DEVICES="$GPU_0" python3 -m dynamo.vllm --model $MODEL_URL --disaggregation-mode decode &
 
 sleep 20
 
@@ -37,7 +42,7 @@ sleep 20
 LMCACHE_CHUNK_SIZE=256 \
 LMCACHE_LOCAL_CPU=True \
 LMCACHE_MAX_LOCAL_CPU_SIZE=20 \
-CUDA_VISIBLE_DEVICES=1 \
+CUDA_VISIBLE_DEVICES="$GPU_1" \
   python3 -m dynamo.vllm \
     --model $MODEL_URL \
     --disaggregation-mode prefill

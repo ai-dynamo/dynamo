@@ -7,6 +7,8 @@ EPD_SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 DYNAMO_HOME=$(cd -- "$EPD_SCRIPT_DIR/../../../../../.." && pwd)
 # shellcheck source=/dev/null
 source "$DYNAMO_HOME/examples/common/launch_utils.sh"
+# shellcheck source=/dev/null
+source "$DYNAMO_HOME/examples/common/gpu_utils.sh"
 
 BACKEND=
 TOPOLOGY=
@@ -304,8 +306,9 @@ setup_launcher() {
     esac
 
     HTTP_PORT=${DYN_HTTP_PORT:-8000}
-    GPU=${DYN_GPU:-${CUDA_VISIBLE_DEVICES:-0}}
+    GPU=${DYN_GPU:-${CUDA_VISIBLE_DEVICES-0}}
     [[ $GPU != *,* ]] || die "one launch must select exactly one GPU"
+    CUDA_VISIBLE_DEVICES="$GPU" assigned_gpu_id 0 >/dev/null || die "one launch must select a visible GPU"
     LOG_DIR=${DYN_LOG_DIR:-"$PWD/results/${BACKEND}-${TOPOLOGY}"}
     mkdir -p "$LOG_DIR"
 

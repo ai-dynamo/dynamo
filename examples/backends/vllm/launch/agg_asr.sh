@@ -56,6 +56,8 @@ done
 trap dynamo_exit_trap EXIT
 
 HTTP_PORT="${DYN_HTTP_PORT:-8000}"
+CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-0}"
+assigned_gpu_id 0 >/dev/null
 GPU_MEM_ARGS=$(build_vllm_gpu_mem_args)
 
 print_launch_banner --no-curl "Launching Aggregated ASR Serving" "$MODEL_NAME" "$HTTP_PORT" \
@@ -79,7 +81,7 @@ CURL
 python -m dynamo.frontend --dyn-chat-processor "$CHAT_PROCESSOR" &
 
 # Extra args from command line come last to allow overrides
-CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0} \
+CUDA_VISIBLE_DEVICES="$CUDA_VISIBLE_DEVICES" \
 DYN_SYSTEM_PORT=${DYN_SYSTEM_PORT:-8081} \
     python -m dynamo.vllm --enable-multimodal --model "$MODEL_NAME" \
     $GPU_MEM_ARGS \

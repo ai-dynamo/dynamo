@@ -9,6 +9,7 @@ set -e
 trap 'echo Cleaning up...; kill 0' EXIT
 
 SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+source "$SCRIPT_DIR/../../../common/gpu_utils.sh"
 source "$SCRIPT_DIR/../../../common/launch_utils.sh"
 
 # Parse command line arguments
@@ -47,6 +48,10 @@ if [ "$ENABLE_OTEL" = true ]; then
 fi
 
 MODEL="Qwen/Qwen3-0.6B"
+GPU_0=$(assigned_gpu_id 0)
+GPU_1=$(assigned_gpu_id 1)
+GPU_2=$(assigned_gpu_id 2)
+GPU_3=$(assigned_gpu_id 3)
 HTTP_PORT="${DYN_HTTP_PORT:-8000}"
 print_launch_banner "Launching Disaggregated + KV Routing (4 GPUs)" "$MODEL" "$HTTP_PORT"
 
@@ -64,7 +69,7 @@ python3 -m dynamo.frontend \
 
 # run prefill worker
 OTEL_SERVICE_NAME=dynamo-worker-prefill-1 DYN_SYSTEM_PORT=${DYN_SYSTEM_PORT1:-8081} \
-python3 -m dynamo.sglang \
+CUDA_VISIBLE_DEVICES="${GPU_0}" python3 -m dynamo.sglang \
   --model-path Qwen/Qwen3-0.6B \
   --served-model-name Qwen/Qwen3-0.6B \
   --page-size 64 \
@@ -80,7 +85,7 @@ python3 -m dynamo.sglang \
 
 # run prefill worker
 OTEL_SERVICE_NAME=dynamo-worker-prefill-2 DYN_SYSTEM_PORT=${DYN_SYSTEM_PORT2:-8082} \
-CUDA_VISIBLE_DEVICES=1 python3 -m dynamo.sglang \
+CUDA_VISIBLE_DEVICES="${GPU_1}" python3 -m dynamo.sglang \
   --model-path Qwen/Qwen3-0.6B \
   --served-model-name Qwen/Qwen3-0.6B \
   --page-size 64 \
@@ -96,7 +101,7 @@ CUDA_VISIBLE_DEVICES=1 python3 -m dynamo.sglang \
 
 # run decode worker
 OTEL_SERVICE_NAME=dynamo-worker-decode-1 DYN_SYSTEM_PORT=${DYN_SYSTEM_PORT3:-8083} \
-CUDA_VISIBLE_DEVICES=3 python3 -m dynamo.sglang \
+CUDA_VISIBLE_DEVICES="${GPU_3}" python3 -m dynamo.sglang \
   --model-path Qwen/Qwen3-0.6B \
   --served-model-name Qwen/Qwen3-0.6B \
   --page-size 64 \
@@ -112,7 +117,7 @@ CUDA_VISIBLE_DEVICES=3 python3 -m dynamo.sglang \
 
 # run decode worker
 OTEL_SERVICE_NAME=dynamo-worker-decode-2 DYN_SYSTEM_PORT=${DYN_SYSTEM_PORT4:-8084} \
-CUDA_VISIBLE_DEVICES=2 python3 -m dynamo.sglang \
+CUDA_VISIBLE_DEVICES="${GPU_2}" python3 -m dynamo.sglang \
   --model-path Qwen/Qwen3-0.6B \
   --served-model-name Qwen/Qwen3-0.6B \
   --page-size 64 \

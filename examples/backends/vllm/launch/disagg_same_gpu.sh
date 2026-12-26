@@ -26,7 +26,8 @@ MAX_MODEL_LEN="${MAX_MODEL_LEN:-4096}"
 MAX_CONCURRENT_SEQS="${MAX_CONCURRENT_SEQS:-2}"
 # Inherit GPU from parent (profiler/test harness sets CUDA_VISIBLE_DEVICES);
 # default to GPU 0 for standalone use.
-CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
+CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-0}"
+assigned_gpu_id 0 >/dev/null
 # Per-worker KV cache byte cap (deterministic, GPU-size independent).
 # Profiled safe value: 1_023_525_000 bytes (~976 MiB, 2x over min 512 MiB).
 # --gpu-memory-utilization 0.01 prevents vLLM's startup free-memory check from

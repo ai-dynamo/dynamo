@@ -15,8 +15,14 @@ export MODEL_PATH=${MODEL_PATH:-"Qwen/Qwen3-VL-2B-Instruct"}
 export SERVED_MODEL_NAME=${SERVED_MODEL_NAME:-"Qwen3-VL-2B-Instruct"}
 export PREFILL_ENGINE_ARGS=${PREFILL_ENGINE_ARGS:-"$DYNAMO_HOME/examples/backends/trtllm/engine_configs/qwen3-vl-2b-instruct/prefill.yaml"}
 export DECODE_ENGINE_ARGS=${DECODE_ENGINE_ARGS:-"$DYNAMO_HOME/examples/backends/trtllm/engine_configs/qwen3-vl-2b-instruct/decode.yaml"}
-export PREFILL_CUDA_VISIBLE_DEVICES=${PREFILL_CUDA_VISIBLE_DEVICES:-"0"}
-export DECODE_CUDA_VISIBLE_DEVICES=${DECODE_CUDA_VISIBLE_DEVICES:-"1"}
+if [[ -z "${PREFILL_CUDA_VISIBLE_DEVICES:-}" ]]; then
+    PREFILL_CUDA_VISIBLE_DEVICES=$(assigned_gpu_id 0)
+fi
+export PREFILL_CUDA_VISIBLE_DEVICES
+if [[ -z "${DECODE_CUDA_VISIBLE_DEVICES:-}" ]]; then
+    DECODE_CUDA_VISIBLE_DEVICES=$(assigned_gpu_id 1)
+fi
+export DECODE_CUDA_VISIBLE_DEVICES
 
 # Profiler/test-harness override applied to KV-cache-bearing workers (prefill, decode).
 TRTLLM_OVERRIDE_ARGS=()

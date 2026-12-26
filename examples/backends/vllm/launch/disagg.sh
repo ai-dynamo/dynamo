@@ -7,6 +7,7 @@ set -e
 MODEL="Qwen/Qwen3-0.6B"
 
 SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+source "$SCRIPT_DIR/../../../common/gpu_utils.sh"
 source "$SCRIPT_DIR/../../../common/launch_utils.sh"
 
 # Handle --help BEFORE installing the kill-process-group EXIT trap; an early
@@ -20,6 +21,9 @@ if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
 fi
 EXTRA_ARGS=("$@")
 
+GPU_ID_0=$(assigned_gpu_id 0)
+GPU_ID_1=$(assigned_gpu_id 1)
+
 trap 'echo Cleaning up...; kill 0' EXIT
 
 HTTP_PORT="${DYN_HTTP_PORT:-8000}"
@@ -32,7 +36,7 @@ python -m dynamo.frontend &
 # --enforce-eager is added for quick deployment. for production use, need to remove this flag
 # TODO: use build_vllm_gpu_mem_args to measure VRAM instead of relying on vLLM defaults
 DYN_SYSTEM_PORT=${DYN_SYSTEM_PORT1:-8081} \
-CUDA_VISIBLE_DEVICES=0 python3 -m "$WORKER_MODULE" \
+CUDA_VISIBLE_DEVICES="$GPU_ID_0" python3 -m "$WORKER_MODULE" \
     --model "$MODEL" \
     --enforce-eager \
     --disaggregation-mode decode \
@@ -42,7 +46,7 @@ CUDA_VISIBLE_DEVICES=0 python3 -m "$WORKER_MODULE" \
 DYN_SYSTEM_PORT=${DYN_SYSTEM_PORT2:-8082} \
 VLLM_NIXL_SIDE_CHANNEL_PORT=20097 \
 DYN_WORKER_GRACEFUL_SHUTDOWN_TIMEOUT=${DYN_WORKER_GRACEFUL_SHUTDOWN_TIMEOUT:-60} \
-CUDA_VISIBLE_DEVICES=1 python3 -m "$WORKER_MODULE" \
+CUDA_VISIBLE_DEVICES="$GPU_ID_1" python3 -m "$WORKER_MODULE" \
     --model "$MODEL" \
     --enforce-eager \
     --disaggregation-mode prefill \

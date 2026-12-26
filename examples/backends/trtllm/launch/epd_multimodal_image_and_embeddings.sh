@@ -16,9 +16,18 @@ export SERVED_MODEL_NAME=${SERVED_MODEL_NAME:-"Qwen/Qwen3-VL-2B-Instruct"}
 export PREFILL_ENGINE_ARGS=${PREFILL_ENGINE_ARGS:-"$DYNAMO_HOME/examples/backends/trtllm/engine_configs/qwen3-vl-2b-instruct/prefill.yaml"}
 export DECODE_ENGINE_ARGS=${DECODE_ENGINE_ARGS:-"$DYNAMO_HOME/examples/backends/trtllm/engine_configs/qwen3-vl-2b-instruct/decode.yaml"}
 export ENCODE_ENGINE_ARGS=${ENCODE_ENGINE_ARGS:-"$DYNAMO_HOME/examples/backends/trtllm/engine_configs/qwen3-vl-2b-instruct/encode.yaml"}
-export PREFILL_CUDA_VISIBLE_DEVICES=${PREFILL_CUDA_VISIBLE_DEVICES:-"0"}
-export DECODE_CUDA_VISIBLE_DEVICES=${DECODE_CUDA_VISIBLE_DEVICES:-"0"}
-export ENCODE_CUDA_VISIBLE_DEVICES=${ENCODE_CUDA_VISIBLE_DEVICES:-"0"}
+if [[ -z "${PREFILL_CUDA_VISIBLE_DEVICES:-}" ]]; then
+    PREFILL_CUDA_VISIBLE_DEVICES=$(assigned_gpu_id 0)
+fi
+export PREFILL_CUDA_VISIBLE_DEVICES
+if [[ -z "${DECODE_CUDA_VISIBLE_DEVICES:-}" ]]; then
+    DECODE_CUDA_VISIBLE_DEVICES=$(assigned_gpu_id 0)
+fi
+export DECODE_CUDA_VISIBLE_DEVICES
+if [[ -z "${ENCODE_CUDA_VISIBLE_DEVICES:-}" ]]; then
+    ENCODE_CUDA_VISIBLE_DEVICES=$(assigned_gpu_id 0)
+fi
+export ENCODE_CUDA_VISIBLE_DEVICES
 export ENCODE_ENDPOINT=${ENCODE_ENDPOINT:-"dyn://dynamo.encode.generate"}
 export ALLOWED_LOCAL_MEDIA_PATH=${ALLOWED_LOCAL_MEDIA_PATH:-"/tmp"}
 export MAX_FILE_SIZE_MB=${MAX_FILE_SIZE_MB:-50}
