@@ -82,8 +82,8 @@ For endpoints that canonicalize aliases, the `model` label holds the primary ser
 | `dynamo_frontend_inter_token_latency_seconds` | histogram | `model` | Inter-token latency in seconds. | |
 | `dynamo_frontend_request_duration_seconds` | histogram | `model` | End-to-end LLM request duration in seconds. | |
 | `dynamo_frontend_embedding_latency_seconds` | histogram | `model` | Latency of successful `/v1/embeddings` requests. | |
-| `dynamo_frontend_input_sequence_tokens` | histogram | `model` | Prompt length in tokens per request, recorded at the first output token. | |
-| `dynamo_frontend_output_sequence_tokens` | histogram | `model` | Output sequence length in tokens. | |
+| `dynamo_frontend_input_sequence_tokens` | histogram | `model` | Prompt length in tokens per request, recorded at the first output token. A multi-prompt completion request records the total over its prompts. | |
+| `dynamo_frontend_output_sequence_tokens` | histogram | `model` | Output sequence length in tokens per request, totaled over all prompts and choices. | |
 | `dynamo_frontend_output_tokens_total` | counter | `model` | Total output tokens generated. | |
 | `dynamo_frontend_cached_tokens` | histogram | `model` | Prefix-cache hit tokens per request, as reported by the worker. | |
 | `dynamo_frontend_stage_duration_seconds` | histogram | `stage` | Time spent in each pipeline stage: `preprocess`, `route`, or `transport_roundtrip`. The `preprocess` stage is not recorded for `/v1/completions` or embeddings requests. | |
