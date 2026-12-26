@@ -105,6 +105,27 @@ def test_missing_beta_shared_env_schema_reports_input_error(
     assert "Traceback" not in error
 
 
+def test_check_flags_a_crlf_schema_and_write_restores_lf(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+):
+    generator = load_generator_module()
+    output = tmp_path / "schemas/openapi.json"
+    monkeypatch.setattr(generator, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(generator, "OUTPUT_PATHS", (output,))
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT_PATH)])
+    assert generator.main() == 0
+    lf = output.read_bytes()
+    output.write_bytes(lf.replace(b"\n", b"\r\n"))
+
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT_PATH), "--check"])
+    assert generator.main() == 1
+    assert "schemas/openapi.json" in capsys.readouterr().err
+
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT_PATH)])
+    assert generator.main() == 0
+    assert output.read_bytes() == lf
+
+
 @pytest.mark.timeout(30)
 @pytest.mark.parametrize(
     "base_env,patch_env,expected_env",

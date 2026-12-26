@@ -20,6 +20,12 @@ import sys
 import tomllib
 from pathlib import Path
 
+REPO_ROOT = Path(__file__).resolve().parents[3]
+
+if str(REPO_ROOT / "scripts") not in sys.path:
+    sys.path.append(str(REPO_ROOT / "scripts"))
+import generated_output  # noqa: E402
+
 
 def generated_files(root: Path) -> dict[Path, str]:
     """Return deterministic exports for the installed, repository-pinned version."""
@@ -103,10 +109,11 @@ def generate(root: Path, *, check: bool) -> bool:
     matches = True
     for path, expected in generated_files(root).items():
         if check:
-            actual = path.read_text() if path.exists() else ""
-            if actual != expected:
+            if not (path.exists() and generated_output.is_current(path, expected)):
                 matches = False
                 relative = path.relative_to(root)
+                # Decode without newline translation so CRLF shows in the diff.
+                actual = path.read_bytes().decode("utf-8") if path.exists() else ""
                 print(
                     f"AISimulate schema export is missing or stale: {relative}",
                     file=sys.stderr,
@@ -120,8 +127,7 @@ def generate(root: Path, *, check: bool) -> bool:
                     )
                 )
         else:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(expected)
+            generated_output.write(path, expected, parents=True)
             print(f"Generated {path.relative_to(root)}")
     if not matches:
         print(
