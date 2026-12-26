@@ -92,6 +92,39 @@ async def configure_kv_event_block_size(
     return kv_event_block_size
 
 
+def kv_cache_group_kinds(vllm_config: VllmConfig) -> dict[int, str] | None:
+    """Return the kind of each engine cache group by group index.
+
+    A removal names only its group. The KV event publisher classifies it by
+    these kinds until it sees a store of that group, in every mode, so a
+    removal of a recurrent group 0 is not taken for main attention. Returns
+    None when the engine reported no usable group metadata: the publisher then
+    takes group 0 for main attention, as on a model with one group.
+    """
+    metadata = (vllm_config.additional_config or {}).get(DYNAMO_KV_CACHE_GROUPS_KEY)
+    if not isinstance(metadata, list) or not metadata:
+        return None
+    kinds: dict[int, str] = {}
+    for group in metadata:
+        group_idx = group.get("group_idx") if isinstance(group, dict) else None
+        kind = group.get("kind") if isinstance(group, dict) else None
+        if (
+            type(group_idx) is not int
+            or not 0 <= group_idx <= 0xFFFFFFFF
+            or group_idx in kinds
+            or not isinstance(kind, str)
+        ):
+            # A partial list would misclassify the groups it leaves out.
+            logger.warning(
+                "Ignoring malformed KV cache group metadata; a removal of "
+                "cache group 0 is taken for main attention: %r",
+                group,
+            )
+            return None
+        kinds[group_idx] = kind
+    return kinds
+
+
 def recurrent_kv_layout(
     vllm_config: VllmConfig, *, enabled: bool = False
 ) -> RecurrentKvLayout | None:

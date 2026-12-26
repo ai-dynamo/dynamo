@@ -1559,8 +1559,15 @@ impl KvEventPublisher {
     ///         registered block hashes cover. KV events whose lookahead differs
     ///         are dropped with a warning, because the router cannot match them.
     ///         When None, nothing is checked.
+    ///     group_kinds: The kind of each KV cache group of the engine, by group
+    ///         index, under the names of an event's ``kv_cache_spec_kind``
+    ///         (``full_attention``, ``mamba``, ...). An event that names only
+    ///         its group is classified by these until a store of that group
+    ///         arrives, so a removal of a recurrent group 0 is filtered. They
+    ///         publish nothing. When None, such a removal of group 0 is taken
+    ///         for main attention, as on a model with one group.
     #[new]
-    #[pyo3(signature = (endpoint, worker_id=None, kv_block_size=0, dp_rank=0, enable_local_indexer=false, zmq_endpoint=None, zmq_topic=None, batching_timeout_ms=dynamo_backend_common::kv_publisher::DEFAULT_BATCHING_TIMEOUT_MS, image_token_id=None, kv_state_endpoint=None, video_token_id=None, engine_owned_mm_identity=false, idempotent_stores=false, recurrent_groups=None, mm_request_cache_scope=false, hash_lookahead_tokens=None))]
+    #[pyo3(signature = (endpoint, worker_id=None, kv_block_size=0, dp_rank=0, enable_local_indexer=false, zmq_endpoint=None, zmq_topic=None, batching_timeout_ms=dynamo_backend_common::kv_publisher::DEFAULT_BATCHING_TIMEOUT_MS, image_token_id=None, kv_state_endpoint=None, video_token_id=None, engine_owned_mm_identity=false, idempotent_stores=false, recurrent_groups=None, mm_request_cache_scope=false, hash_lookahead_tokens=None, group_kinds=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         endpoint: Endpoint,
@@ -1579,6 +1586,7 @@ impl KvEventPublisher {
         recurrent_groups: Option<Vec<u32>>,
         mm_request_cache_scope: bool,
         hash_lookahead_tokens: Option<u32>,
+        group_kinds: Option<HashMap<u32, String>>,
     ) -> PyResult<Self> {
         let source_config = zmq_endpoint.map(|ep| KvEventSourceConfig::Zmq {
             liveness: None,
@@ -1590,6 +1598,7 @@ impl KvEventPublisher {
             engine_owned_mm_identity,
             idempotent_stores,
             recurrent_groups,
+            group_kinds: group_kinds.map(|kinds| kinds.into_iter().collect()),
             mm_request_cache_scope,
             hash_lookahead_tokens,
             recovery: None,

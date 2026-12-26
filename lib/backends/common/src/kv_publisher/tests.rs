@@ -1032,6 +1032,7 @@ mod tests_startup_helpers {
                 mm_request_cache_scope,
                 idempotent_stores: false,
                 recurrent_groups,
+                group_kinds: None,
                 hash_lookahead_tokens: None,
                 recovery: None,
             };
@@ -1554,6 +1555,7 @@ mod tests_startup_helpers {
                 None,
                 None,
                 None,
+                None,
             )
         });
 
@@ -1760,6 +1762,7 @@ mod tests_startup_helpers {
             Some(vec![0, 1, 2]),
             None,
             None,
+            None,
         ));
 
         // The engine reports each of the three recurrent groups on its own,
@@ -1823,6 +1826,91 @@ mod tests_startup_helpers {
         let _ = listener_handle.await;
     }
 
+    /// A source that declares its group kinds and no recurrent groups: a
+    /// removal of a recurrent group ahead of any store of it is filtered and
+    /// takes no event id, and the attention group's removal is published.
+    #[tokio::test]
+    async fn test_start_zmq_listener_classifies_removals_by_group_kinds() {
+        #[derive(serde::Serialize)]
+        struct MapBlockRemoved {
+            #[serde(rename = "type")]
+            event_type: &'static str,
+            block_hashes: Vec<u64>,
+            group_idx: u32,
+        }
+        let removal = |hash, group_idx| MapBlockRemoved {
+            event_type: "BlockRemoved",
+            block_hashes: vec![hash],
+            group_idx,
+        };
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<PublisherInput>();
+        let (_ipc_dir, endpoint) = unique_ipc_endpoint();
+        let pub_socket = bind_pub_socket(&endpoint).await.unwrap();
+        let token = dynamo_runtime::CancellationToken::new();
+        let listener_handle = tokio::spawn(start_zmq_listener(
+            endpoint.to_string(),
+            String::new(),
+            1,
+            tx,
+            token.clone(),
+            4,
+            Arc::new(AtomicU64::new(0)),
+            None,
+            None,
+            Some(0),
+            None,
+            false,
+            false,
+            false,
+            None,
+            Some(vec![
+                (0, "mamba".to_string()),
+                (1, "full_attention".to_string()),
+            ]),
+            None,
+            None,
+        ));
+
+        // The engine evicts a block of each group, and this listener has
+        // seen a store of neither.
+        let events = vec![removal(41, 0), removal(42, 1)];
+        let frames = vec![
+            Vec::new(),
+            77_u64.to_be_bytes().to_vec(),
+            rmps::to_vec_named(&(0.0, events, Some(0_i32))).unwrap(),
+        ];
+        // Republish until the subscription is established, as the test above does.
+        let event_batch = tokio::time::timeout(tokio::time::Duration::from_secs(5), async {
+            let mut publish_interval =
+                tokio::time::interval(tokio::time::Duration::from_millis(50));
+            loop {
+                tokio::select! {
+                    event_batch = rx.recv() => {
+                        return event_batch.expect("listener channel closed").into_events();
+                    }
+                    _ = publish_interval.tick() => {
+                        send_multipart(&pub_socket, frames.clone())
+                            .await
+                            .expect("failed to send ZMQ test event");
+                    }
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for listener event");
+
+        assert_eq!(event_batch.len(), 1);
+        assert_eq!(event_batch[0].event.event_id, 0);
+        let KvCacheEventData::Removed(removed) = &event_batch[0].event.data else {
+            panic!("expected KvCacheRemoveData");
+        };
+        assert_eq!(removed.block_hashes[0].0, 42);
+
+        token.cancel();
+        let _ = listener_handle.await;
+    }
+
     /// Unknown media (e.g. vLLM 0.26.0 `FS`) must be filtered in `preprocess`, not
     /// dropped later in conversion. A conversion-time drop would still burn a
     /// next_event_id (the listener increments it before `normalize_preprocessed`),
@@ -1866,6 +1954,7 @@ mod tests_startup_helpers {
                 false,
                 false,
                 false,
+                None,
                 None,
                 None,
                 None,
@@ -1976,6 +2065,7 @@ mod tests_startup_helpers {
                 None,
                 None,
                 None,
+                None,
             )
         });
 
@@ -2073,6 +2163,7 @@ mod tests_startup_helpers {
                 false,
                 false,
                 false,
+                None,
                 None,
                 None,
                 None,

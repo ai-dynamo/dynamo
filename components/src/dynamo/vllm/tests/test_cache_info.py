@@ -11,6 +11,7 @@ from dynamo.vllm.cache_info import (
     DYNAMO_KV_CACHE_GROUPS_KEY,
     DYNAMO_KV_EVENT_BLOCK_SIZE_KEY,
     configure_kv_event_block_size,
+    kv_cache_group_kinds,
     recurrent_kv_layout,
 )
 
@@ -251,3 +252,60 @@ def test_dense_worker_does_not_need_a_recurrent_capability_contract(other_kind):
         groups.append({"group_idx": 1, "kind": other_kind, "block_size": 16})
     config = SimpleNamespace(additional_config={DYNAMO_KV_CACHE_GROUPS_KEY: groups})
     assert recurrent_kv_layout(config, enabled=True) is None
+
+
+def test_group_kinds_do_not_depend_on_the_recurrent_option(monkeypatch):
+    """The publisher classifies a removal ahead of its group's first store by
+    these kinds, with recurrent KV events on or off."""
+    config = _config()
+    monkeypatch.delenv("DYN_VLLM_RECURRENT_KV_EVENTS", raising=False)
+    assert recurrent_kv_layout(config) is None
+    assert kv_cache_group_kinds(config) == {
+        0: "mamba",
+        1: "mamba",
+        2: "full_attention",
+    }
+
+
+def test_group_kinds_keep_the_names_the_engine_reports():
+    # The publisher decides what a kind it does not know means.
+    groups = [
+        {"group_idx": 3, "kind": "full_attention", "block_size": 16},
+        {"group_idx": 0, "kind": "future_kind"},
+    ]
+    config = SimpleNamespace(additional_config={DYNAMO_KV_CACHE_GROUPS_KEY: groups})
+    assert kv_cache_group_kinds(config) == {3: "full_attention", 0: "future_kind"}
+
+
+@pytest.mark.parametrize(
+    "groups",
+    [
+        # The engine utility call failed, or reported nothing.
+        None,
+        [],
+        "mamba",
+        [{"group_idx": 0, "kind": "mamba"}, "full_attention"],
+        [{"group_idx": 0}],
+        [{"kind": "mamba"}],
+        [{"group_idx": 0, "kind": None}],
+        [{"group_idx": "0", "kind": "mamba"}],
+        [{"group_idx": True, "kind": "mamba"}],
+        [{"group_idx": -1, "kind": "mamba"}],
+        [{"group_idx": 1 << 32, "kind": "mamba"}],
+        [
+            {"group_idx": 0, "kind": "mamba"},
+            {"group_idx": 0, "kind": "full_attention"},
+        ],
+    ],
+)
+def test_unusable_group_metadata_declares_no_kinds(groups):
+    """A partial list would misclassify the groups it leaves out, so the
+    worker declares none and still starts."""
+    config = SimpleNamespace(additional_config={DYNAMO_KV_CACHE_GROUPS_KEY: groups})
+    assert kv_cache_group_kinds(config) is None
+
+
+@pytest.mark.parametrize("additional_config", [None, {}])
+def test_group_kinds_without_group_metadata(additional_config):
+    config = SimpleNamespace(additional_config=additional_config)
+    assert kv_cache_group_kinds(config) is None

@@ -79,6 +79,7 @@ from .backend_args import _configured_artifact_router_profile
 from .cache_info import (
     DYNAMO_RECURRENT_KV_LAYOUT_KEY,
     get_configured_kv_event_block_size,
+    kv_cache_group_kinds,
     recurrent_kv_layout,
 )
 from .capacity import (
@@ -721,6 +722,10 @@ def setup_kv_event_publisher(
     # Missing ids leave their modality unchanged.
     image_token_id = _resolve_image_token_id(config, vllm_config)
     video_token_id = _resolve_video_token_id(vllm_config)
+    # A removal names only its group. With the kinds, the publisher filters a
+    # removal of a recurrent group before it has seen a store of that group,
+    # whether or not recurrent KV events are on.
+    group_kinds = kv_cache_group_kinds(vllm_config)
 
     for dp_rank in range(dp_start, dp_start + dp_size):
         # Each dp_rank publishes to a different port
@@ -750,6 +755,7 @@ def setup_kv_event_publisher(
             # Events whose lookahead differs from the registered one are
             # dropped, because the router cannot match them.
             hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
+            group_kinds=group_kinds,
         )
         kv_publishers.append(kv_publisher)
 

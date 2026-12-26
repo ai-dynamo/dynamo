@@ -114,6 +114,13 @@ pub struct ZmqEventNormalizer {
     lookahead_mismatch_workers: FxHashSet<WorkerWithDpRank>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     recurrent_groups: Option<Vec<u32>>,
+    /// The kind of each cache group of the engine, sorted by group index,
+    /// when the worker read them from the engine. They classify an event of
+    /// a group this normalizer saw no store of. Unlike `recurrent_groups`
+    /// they opt in to nothing: a recurrent group listed only here is still
+    /// filtered. See [`Self::with_group_kinds`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group_kinds: Option<Vec<(u32, KvCacheSpecKind)>>,
     /// Which recurrent groups hold their state at a checkpoint hash: one bit
     /// per group of `recurrent_groups`, per storage tier. The engine reports
     /// each group on its own; a checkpoint is published only while every
@@ -229,6 +236,7 @@ impl ZmqEventNormalizer {
             hash_lookahead_tokens: None,
             lookahead_mismatch_workers: FxHashSet::default(),
             recurrent_groups: None,
+            group_kinds: None,
             recurrent_presence: FxHashMap::default(),
             recurrent_copies: FxHashMap::default(),
             idempotent_stores: false,
@@ -248,10 +256,31 @@ impl ZmqEventNormalizer {
             hash_lookahead_tokens: None,
             lookahead_mismatch_workers: FxHashSet::default(),
             recurrent_groups: None,
+            group_kinds: None,
             recurrent_presence: FxHashMap::default(),
             recurrent_copies: FxHashMap::default(),
             idempotent_stores: false,
         }
+    }
+
+    /// Declare the kind of each cache group of the engine by group index,
+    /// under the names an event's `kv_cache_spec_kind` uses. An event that
+    /// names only its group then resolves through this list until a store
+    /// teaches the group, so a removal of a recurrent group 0 is filtered
+    /// instead of taken for main attention. `None`, or an empty list, is an
+    /// engine that reports no group metadata: an unlearned group 0 is then
+    /// admitted as main attention, as on a model with one group.
+    pub fn with_group_kinds(mut self, kinds: Option<Vec<(u32, String)>>) -> Self {
+        self.group_kinds = kinds.filter(|kinds| !kinds.is_empty()).map(|kinds| {
+            let mut kinds: Vec<(u32, KvCacheSpecKind)> = kinds
+                .into_iter()
+                .map(|(group_idx, kind)| (group_idx, KvCacheSpecKind::from_wire(&kind)))
+                .collect();
+            kinds.sort_by_key(|(group_idx, _)| *group_idx);
+            kinds.dedup_by_key(|(group_idx, _)| *group_idx);
+            kinds
+        });
+        self
     }
 
     /// Opt in only when every downstream consumer supports recurrent checkpoints.
@@ -844,8 +873,9 @@ impl ZmqEventNormalizer {
         Ok(())
     }
 
-    /// Resolve the event's KV cache group kind from the explicit field or the
-    /// per-(dp_rank, group_idx) metadata learned from earlier stores.
+    /// Resolve the event's KV cache group kind from the explicit field, the
+    /// per-(dp_rank, group_idx) metadata learned from earlier stores, or the
+    /// kinds the worker declared.
     fn resolved_kind(
         &self,
         metadata: KvCacheEventMetadata,
@@ -860,6 +890,13 @@ impl ZmqEventNormalizer {
             .map(|learned| {
                 let _sliding_window = learned.sliding_window;
                 (Some(group_idx), learned.kind)
+            })
+            .or_else(|| {
+                self.group_kinds
+                    .as_ref()?
+                    .iter()
+                    .find(|(declared, _)| *declared == group_idx)
+                    .map(|(_, kind)| (Some(group_idx), *kind))
             })
             .or_else(|| {
                 self.recurrent_groups
@@ -1024,7 +1061,10 @@ impl ZmqEventNormalizer {
             Some(_) => Some(ZmqEventFilterReason::NonMainAttentionGroup),
             None => {
                 let group_idx = metadata.group_idx?;
-                if group_idx == 0 && self.recurrent_groups.is_none() {
+                // Group 0 is main attention on a model with one group, which
+                // is all that can be assumed when the worker declared neither
+                // its recurrent groups nor its group kinds.
+                if group_idx == 0 && self.recurrent_groups.is_none() && self.group_kinds.is_none() {
                     None
                 } else {
                     Some(ZmqEventFilterReason::UnlearnedGroupIdx)

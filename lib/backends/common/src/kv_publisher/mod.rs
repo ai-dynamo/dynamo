@@ -99,6 +99,12 @@ pub enum KvEventSourceConfig {
         /// emits a remove per store.
         idempotent_stores: bool,
         recurrent_groups: Option<Vec<u32>>,
+        /// The kind of each cache group of the engine by group index, under
+        /// the names of an event's `kv_cache_spec_kind`. They classify an
+        /// event that names only its group before any store of that group,
+        /// and publish nothing. `None` for an engine that reports no group
+        /// metadata.
+        group_kinds: Option<Vec<(u32, String)>>,
         /// Tokens after each block that the worker's registered block hashes
         /// cover. Stores whose lookahead differs are dropped with a warning,
         /// because the router cannot match them. `None` checks nothing.
@@ -170,6 +176,7 @@ impl KvEventSource {
                 mm_request_cache_scope,
                 idempotent_stores,
                 recurrent_groups,
+                group_kinds,
                 hash_lookahead_tokens,
                 recovery,
             } => {
@@ -198,6 +205,7 @@ impl KvEventSource {
                             mm_request_cache_scope,
                             idempotent_stores,
                             recurrent_groups,
+                            group_kinds,
                             hash_lookahead_tokens,
                             recovery,
                         ));

@@ -913,56 +913,14 @@ def test_resolve_video_token_id(hf_config, expected):
     assert _load_vllm_main()._resolve_video_token_id(vllm_config) == expected
 
 
-def test_kv_event_publisher_receives_video_token_id(monkeypatch):
+@pytest.fixture
+def kv_publisher_setup(monkeypatch):
+    """What ``setup_kv_event_publisher`` needs to run without an engine: one
+    rank, KV events on, and a mock in place of ``KvEventPublisher``."""
     vllm_main = _load_vllm_main()
     publisher = Mock()
     monkeypatch.setattr(vllm_main, "KvEventPublisher", publisher)
     monkeypatch.setattr(vllm_main, "get_dp_range_for_worker", lambda _: (0, 1))
-    monkeypatch.setattr(vllm_main, "get_configured_kv_event_block_size", lambda _: 16)
-    monkeypatch.setattr(vllm_main, "_resolve_image_token_id", lambda *_: 100)
-    monkeypatch.setattr(vllm_main, "_resolve_video_token_id", lambda _: 200)
-    monkeypatch.setattr(
-        vllm_main.ZmqEventPublisher,
-        "offset_endpoint_port",
-        lambda endpoint, data_parallel_rank: endpoint,
-    )
-    config = SimpleNamespace(
-        engine_args=SimpleNamespace(
-            enable_prefix_caching=True,
-            kv_events_config=SimpleNamespace(
-                enable_kv_cache_events=True,
-                endpoint="tcp://*:5557",
-            ),
-        ),
-        enable_local_indexer=True,
-        kv_state_endpoint=None,
-    )
-
-    publishers = vllm_main.setup_kv_event_publisher(
-        config, SimpleNamespace(), SimpleNamespace(num_hash_lookahead_tokens=0)
-    )
-
-    assert publishers is not None and len(publishers) == 1
-    assert publisher.call_args.kwargs["image_token_id"] == 100
-    assert publisher.call_args.kwargs["video_token_id"] == 200
-
-
-@pytest.mark.parametrize(
-    ("vllm_config", "expected"),
-    [
-        # vLLM 0.35 under MTP with three speculative tokens.
-        (SimpleNamespace(num_hash_lookahead_tokens=3), 3),
-        (SimpleNamespace(num_hash_lookahead_tokens=0), 0),
-    ],
-)
-def test_kv_event_publisher_receives_hash_lookahead(monkeypatch, vllm_config, expected):
-    """The publisher drops stores whose lookahead differs from this value, so
-    it must be the lookahead vLLM hashes with."""
-    vllm_main = _load_vllm_main()
-    publisher = Mock()
-    monkeypatch.setattr(vllm_main, "KvEventPublisher", publisher)
-    monkeypatch.setattr(vllm_main, "get_dp_range_for_worker", lambda _: (0, 1))
-    monkeypatch.setattr(vllm_main, "get_configured_kv_event_block_size", lambda _: 16)
     monkeypatch.setattr(vllm_main, "_resolve_image_token_id", lambda *_: None)
     monkeypatch.setattr(vllm_main, "_resolve_video_token_id", lambda _: None)
     monkeypatch.setattr(
@@ -981,13 +939,46 @@ def test_kv_event_publisher_receives_hash_lookahead(monkeypatch, vllm_config, ex
         enable_local_indexer=True,
         kv_state_endpoint=None,
     )
+    return SimpleNamespace(main=vllm_main, publisher=publisher, config=config)
+
+
+def _dense_vllm_config(num_hash_lookahead_tokens: int = 0) -> SimpleNamespace:
+    """A model with one cache group whose engine reported no group metadata."""
+    return SimpleNamespace(
+        cache_config=SimpleNamespace(block_size=16),
+        num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+        additional_config=None,
+    )
+
+
+def test_kv_event_publisher_receives_video_token_id(monkeypatch, kv_publisher_setup):
+    vllm_main, publisher = kv_publisher_setup.main, kv_publisher_setup.publisher
+    monkeypatch.setattr(vllm_main, "_resolve_image_token_id", lambda *_: 100)
+    monkeypatch.setattr(vllm_main, "_resolve_video_token_id", lambda _: 200)
 
     publishers = vllm_main.setup_kv_event_publisher(
-        config, SimpleNamespace(), vllm_config
+        kv_publisher_setup.config, SimpleNamespace(), _dense_vllm_config()
     )
 
     assert publishers is not None and len(publishers) == 1
-    assert publisher.call_args.kwargs["hash_lookahead_tokens"] == expected
+    assert publisher.call_args.kwargs["image_token_id"] == 100
+    assert publisher.call_args.kwargs["video_token_id"] == 200
+
+
+# 3: vLLM 0.35 under MTP with three speculative tokens.
+@pytest.mark.parametrize("hash_lookahead", [3, 0])
+def test_kv_event_publisher_receives_hash_lookahead(kv_publisher_setup, hash_lookahead):
+    """The publisher drops stores whose lookahead differs from this value, so
+    it must be the lookahead vLLM hashes with."""
+    publishers = kv_publisher_setup.main.setup_kv_event_publisher(
+        kv_publisher_setup.config,
+        SimpleNamespace(),
+        _dense_vllm_config(hash_lookahead),
+    )
+
+    assert publishers is not None and len(publishers) == 1
+    kwargs = kv_publisher_setup.publisher.call_args.kwargs
+    assert kwargs["hash_lookahead_tokens"] == hash_lookahead
 
 
 _SELF_DESCRIBING = {"cpu_bytes_to_use": 1, "self_describing_kv_events": True}
@@ -1094,6 +1085,37 @@ def _hybrid_vllm_config() -> SimpleNamespace:
     )
 
 
+_HYBRID_GROUP_KINDS = {0: "mamba", 1: "mamba", 2: "full_attention"}
+
+
+@pytest.mark.parametrize(
+    ("additional_config", "expected"),
+    [
+        (_hybrid_vllm_config().additional_config, _HYBRID_GROUP_KINDS),
+        # The engine reported no group metadata.
+        ({"dynamo_kv_event_block_size": 576, "dynamo_kv_cache_groups": None}, None),
+        (None, None),
+    ],
+)
+def test_kv_event_publisher_receives_group_kinds_without_recurrent_events(
+    monkeypatch, kv_publisher_setup, additional_config, expected
+):
+    """A removal names only its group, so the publisher needs the kinds to
+    filter a recurrent group's removal with recurrent KV events off too."""
+    monkeypatch.delenv("DYN_VLLM_RECURRENT_KV_EVENTS", raising=False)
+    vllm_config = _hybrid_vllm_config()
+    vllm_config.additional_config = additional_config
+
+    publishers = kv_publisher_setup.main.setup_kv_event_publisher(
+        kv_publisher_setup.config, SimpleNamespace(), vllm_config
+    )
+
+    assert publishers is not None and len(publishers) == 1
+    kwargs = kv_publisher_setup.publisher.call_args.kwargs
+    assert kwargs["recurrent_groups"] is None
+    assert kwargs["group_kinds"] == expected
+
+
 @pytest.mark.parametrize(
     "kv_events_config", [None, SimpleNamespace(enable_kv_cache_events=False)]
 )
@@ -1125,30 +1147,12 @@ def test_recurrent_kv_events_without_kv_events_fail_startup(
     )
 
 
-def test_recurrent_layout_is_advertised_only_after_publisher_setup(monkeypatch):
-    vllm_main = _load_vllm_main()
-    publisher = Mock()
-    monkeypatch.setattr(vllm_main, "KvEventPublisher", publisher)
-    monkeypatch.setattr(vllm_main, "get_dp_range_for_worker", lambda _: (0, 1))
-    monkeypatch.setattr(vllm_main, "_resolve_image_token_id", lambda *_: None)
-    monkeypatch.setattr(vllm_main, "_resolve_video_token_id", lambda _: None)
-    monkeypatch.setattr(
-        vllm_main.ZmqEventPublisher,
-        "offset_endpoint_port",
-        lambda endpoint, data_parallel_rank: endpoint,
-    )
+def test_recurrent_layout_is_advertised_only_after_publisher_setup(
+    monkeypatch, kv_publisher_setup
+):
+    vllm_main, publisher = kv_publisher_setup.main, kv_publisher_setup.publisher
+    config = kv_publisher_setup.config
     monkeypatch.setenv("DYN_VLLM_RECURRENT_KV_EVENTS", "1")
-    config = SimpleNamespace(
-        engine_args=SimpleNamespace(
-            enable_prefix_caching=True,
-            kv_events_config=SimpleNamespace(
-                enable_kv_cache_events=True,
-                endpoint="tcp://*:5557",
-            ),
-        ),
-        enable_local_indexer=True,
-        kv_state_endpoint=None,
-    )
     vllm_config = _hybrid_vllm_config()
     runtime_config = SimpleNamespace(set_engine_specific=Mock())
 
@@ -1170,6 +1174,7 @@ def test_recurrent_layout_is_advertised_only_after_publisher_setup(monkeypatch):
     )
     assert publishers is not None and len(publishers) == 1
     assert publisher.call_args.kwargs["recurrent_groups"] == [0, 1]
+    assert publisher.call_args.kwargs["group_kinds"] == _HYBRID_GROUP_KINDS
 
     vllm_main.publish_recurrent_kv_layout(runtime_config, vllm_config)
     runtime_config.set_engine_specific.assert_called_once_with(
