@@ -36,6 +36,10 @@ spec:
           args:
           - --grpc-endpoint
           - 127.0.0.1:30001
+          - --dyn-reasoning-parser
+          - qwen3
+          - --dyn-tool-call-parser
+          - hermes
           restartPolicy: Always
         containers:
         - name: main
@@ -86,5 +90,5 @@ spec:
           - --grpc-port
           - '30001'
           - --reasoning-parser
-          - none
+          - qwen3
   backendFramework: vllm

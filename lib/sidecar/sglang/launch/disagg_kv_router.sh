@@ -24,6 +24,11 @@ MODEL="${MODEL:-Qwen/Qwen3-0.6B}"
 EXTRA_ARGS=()
 while [[ $# -gt 0 ]]; do
     case $1 in
+        --model=*|--model-path=*)
+            MODEL="${1#*=}"
+            : "${MODEL:?Missing model name}"
+            shift
+            ;;
         --model|--model-path)
             if [[ $# -lt 2 || "$2" == -* ]]; then
                 echo "Missing value for $1"
@@ -77,6 +82,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 resolve_sidecar sglang SIDECAR_CMD
+sidecar_qwen3_parsers "$MODEL" sglang PARSER_ARGS "${EXTRA_ARGS[@]}"
 
 trap dynamo_exit_trap EXIT
 
@@ -125,6 +131,7 @@ CUDA_VISIBLE_DEVICES="$SGLANG_PREFILL1_GPU" \
     --host "$SGLANG_HOST" \
     --port "$SGLANG_PREFILL1_HTTP_PORT" \
     --grpc-port "$SGLANG_PREFILL1_GRPC_PORT" \
+    "${PARSER_ARGS[@]}" \
     --incremental-streaming-output \
     --disaggregation-mode prefill \
     --disaggregation-transfer-backend nixl \
@@ -142,6 +149,7 @@ CUDA_VISIBLE_DEVICES="$SGLANG_PREFILL2_GPU" \
     --host "$SGLANG_HOST" \
     --port "$SGLANG_PREFILL2_HTTP_PORT" \
     --grpc-port "$SGLANG_PREFILL2_GRPC_PORT" \
+    "${PARSER_ARGS[@]}" \
     --incremental-streaming-output \
     --disaggregation-mode prefill \
     --disaggregation-transfer-backend nixl \
@@ -159,6 +167,7 @@ CUDA_VISIBLE_DEVICES="$SGLANG_DECODE1_GPU" \
     --host "$SGLANG_HOST" \
     --port "$SGLANG_DECODE1_HTTP_PORT" \
     --grpc-port "$SGLANG_DECODE1_GRPC_PORT" \
+    "${PARSER_ARGS[@]}" \
     --incremental-streaming-output \
     --disaggregation-mode decode \
     --disaggregation-transfer-backend nixl \
@@ -176,6 +185,7 @@ CUDA_VISIBLE_DEVICES="$SGLANG_DECODE2_GPU" \
     --host "$SGLANG_HOST" \
     --port "$SGLANG_DECODE2_HTTP_PORT" \
     --grpc-port "$SGLANG_DECODE2_GRPC_PORT" \
+    "${PARSER_ARGS[@]}" \
     --incremental-streaming-output \
     --disaggregation-mode decode \
     --disaggregation-transfer-backend nixl \

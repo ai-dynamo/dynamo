@@ -63,6 +63,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 resolve_sidecar vllm SIDECAR_CMD
+sidecar_qwen3_parsers "$MODEL" vllm PARSER_ARGS
 
 trap dynamo_exit_trap EXIT
 
@@ -112,7 +113,7 @@ vllm-rs serve "$MODEL" \
     --port "$VLLM_WORKER1_HTTP_PORT" \
     --grpc-port "$VLLM_WORKER1_GRPC_PORT" \
     --max-model-len "$MAX_MODEL_LEN" \
-    --reasoning-parser none \
+    "${PARSER_ARGS[@]}" \
     -- \
     --enforce-eager \
     --max-num-seqs "$MAX_CONCURRENT_SEQS" \
@@ -128,7 +129,7 @@ vllm-rs serve "$MODEL" \
     --port "$VLLM_WORKER2_HTTP_PORT" \
     --grpc-port "$VLLM_WORKER2_GRPC_PORT" \
     --max-model-len "$MAX_MODEL_LEN" \
-    --reasoning-parser none \
+    "${PARSER_ARGS[@]}" \
     -- \
     --enforce-eager \
     --max-num-seqs "$MAX_CONCURRENT_SEQS" \
