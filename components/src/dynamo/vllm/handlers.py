@@ -1126,9 +1126,8 @@ def _reconcile_dp_rank_sources(handler, dp_range: tuple[int, int]) -> list[str]:
 
     publishers = handler.kv_publishers
     if publishers is not None and handler.start_kv_publishers is not None:
-        # A removed rank's engine core has exited. Shut its publisher down so a
-        # later scale that adds the rank back does not leave two subscribers on
-        # its port.
+        # Shut down removed ranks' publishers so a later scale that re-adds a
+        # rank does not leave two subscribers on its port.
         for rank in [rank for rank in publishers if rank not in ranks]:
             publishers.pop(rank).shutdown()
         added = [rank for rank in ranks if rank not in publishers]
