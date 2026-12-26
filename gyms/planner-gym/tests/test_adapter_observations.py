@@ -332,3 +332,78 @@ def test_builtin_planner_gets_the_kv_capacity_of_one_rank(
     assert planner_caps.decode.max_kv_tokens == 1600
     if mode == "disagg":
         assert planner_caps.prefill.max_kv_tokens == 1600
+
+
+def test_native_replay_feeds_completion_latency_to_burst_scaling(monkeypatch, tmp_path):
+    pytest.importorskip(
+        "dynamo._core", reason="requires the optional native replay runtime"
+    )
+    sims = pytest.importorskip("autoscaling_arena.runners.sims")
+    feeders = []
+
+    class RecordingAdapter(sims.ReplayPlannerAdapter):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            feeders.append(self._signal_feeder)
+
+    monkeypatch.setattr(sims, "ReplayPlannerAdapter", RecordingAdapter)
+    # Steady decode plus bursts that drain between ticks keep the engine's TTFT
+    # estimates under target, so only frontend-observed latency shows the misses.
+    requests = [
+        {"timestamp": second * 1000, "input_length": 16, "output_length": 200}
+        for second in range(60)
+    ] + [
+        {"timestamp": tick * 5000 + 2500, "input_length": 16, "output_length": 2}
+        for tick in range(12)
+        for _ in range(40)
+    ]
+    trace = tmp_path / "trace.jsonl"
+    trace.write_text(
+        "".join(
+            json.dumps({**request, "hash_ids": [index]}) + "\n"
+            for index, request in enumerate(
+                sorted(requests, key=lambda request: request["timestamp"])
+            )
+        )
+    )
+    engine_args = json.loads(_engine_args(1))
+    engine_args["engine"]["max_num_batched_tokens"] = 16
+    engine_args["engine"]["num_gpu_blocks"] = 1000
+    # Default timing model: a fixed pass time leaves the Planner's perf model
+    # nothing to fit, so its load loop would hold before reading any latency.
+    del engine_args["engine"]["timing_model"]
+    factory, _ = _sim_factory("planner")
+    result = sims.run_arena_replay(
+        trace_file=str(trace),
+        autoscaler=factory,
+        substrate_config={
+            "mode": "agg",
+            "optimization_target": "sla",
+            "ttft_ms": 150.0,
+            "itl_ms": 1000.0,
+            "enable_load_scaling": True,
+            "enable_throughput_scaling": False,
+            "pre_deployment_sweeping_mode": "none",
+            "load_adjustment_interval_seconds": 5,
+            "min_endpoint": 1,
+            "burst_scaling": {
+                "load": {
+                    "observed_latency": True,
+                    "observed_latency_feasibility": False,
+                    "learned_capacity": False,
+                    "effect_check": False,
+                    "observed_latency_min_utilization": None,
+                }
+            },
+        },
+        extra_engine_args=json.dumps(engine_args),
+        trace_block_size=16,
+        telemetry_sample_interval_s=5.0,
+        ais_bootstrap=False,
+    )
+
+    (feeder,) = feeders
+    assert feeder.telemetry_samples > 0
+    # Only the observed TTFT misses can scale the pool past one worker.
+    targets = [event.to_count for event in result.replay_report.planner.scaling_events]
+    assert targets and max(targets) > 1

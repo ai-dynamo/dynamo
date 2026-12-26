@@ -1662,13 +1662,35 @@ def run_arena_replay(
                     }
                 )
 
+            # Telemetry-driven policies see each sample before the scaling callback at
+            # the same simulated instant; the JSONL artifact is still written.
+            telemetry_callback = telemetry_consumer
+            telemetry_interval_ms = (
+                telemetry_sample_interval_s * 1000.0
+                if telemetry_sample_interval_s is not None
+                else 5_000.0
+            )
+            # burst_scaling reads latency from the samples' completion feedback. The
+            # Planner's callback runs after the engine's; the caller's cadence wins.
+            planner_telemetry = adapter.telemetry_request()
+            if planner_telemetry is not None:
+                planner_callback, planner_interval_ms = planner_telemetry
+                if telemetry_sample_interval_s is None:
+                    telemetry_interval_ms = planner_interval_ms
+                    telemetry_callback = planner_callback
+                elif telemetry_consumer is None:
+                    telemetry_callback = planner_callback
+                else:
+                    engine_callback = telemetry_consumer
+
+                    def chained(sample: dict[str, Any]) -> None:
+                        engine_callback(sample)
+                        planner_callback(sample)
+
+                    telemetry_callback = chained
             telemetry_kwargs: dict[str, Any] = {}
-            if telemetry_consumer is not None:
-                # Telemetry-driven policies observe every sample
-                # through the native callback, before the scaling callback at
-                # the same simulated instant; the JSONL artifact is still
-                # written. Other engines keep the native call unchanged.
-                telemetry_kwargs["telemetry_callback"] = telemetry_consumer
+            if telemetry_callback is not None:
+                telemetry_kwargs["telemetry_callback"] = telemetry_callback
             native = _run_mocker_trace_replay(
                 replay_trace_files,
                 **(
@@ -1695,11 +1717,7 @@ def run_arena_replay(
                 sla_e2e_ms=sla_e2e_ms,
                 capture_per_request=capture_per_request,
                 capture_telemetry=False,
-                telemetry_sample_interval_ms=(
-                    telemetry_sample_interval_s * 1000.0
-                    if telemetry_sample_interval_s is not None
-                    else 5_000.0
-                ),
+                telemetry_sample_interval_ms=telemetry_interval_ms,
                 telemetry_jsonl_path=(
                     str(telemetry_path) if telemetry_path is not None else None
                 ),

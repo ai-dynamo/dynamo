@@ -677,8 +677,21 @@ def test_explicit_engine_role_must_match_slot(
 
 
 @pytest.mark.parametrize(
-    ("telemetry_interval", "expected_telemetry", "consumes_telemetry"),
-    [(5.0, True, False), (None, False, False), (5.0, True, True)],
+    (
+        "telemetry_interval",
+        "expected_telemetry",
+        "consumes_telemetry",
+        "planner_requests_telemetry",
+    ),
+    [
+        (5.0, True, False, False),
+        (None, False, False, False),
+        (5.0, True, True, False),
+        # The Planner's burst_scaling options ask for telemetry too.
+        (5.0, True, True, True),
+        (5.0, True, False, True),
+        (None, False, False, True),
+    ],
 )
 def test_run_arena_replay_ingests_only_the_persisted_telemetry_stream(
     sims_module: types.ModuleType,
@@ -687,6 +700,7 @@ def test_run_arena_replay_ingests_only_the_persisted_telemetry_stream(
     telemetry_interval: float | None,
     expected_telemetry: bool,
     consumes_telemetry: bool,
+    planner_requests_telemetry: bool,
 ) -> None:
     # An advisory rival config: the arena must still apply its decisions.
     config = types.SimpleNamespace(mode="agg", advisory=True)
@@ -694,12 +708,13 @@ def test_run_arena_replay_ingests_only_the_persisted_telemetry_stream(
         {"backend": "vllm", "backend_version": "current"}
     )
     capabilities = types.SimpleNamespace(decode="decode-caps")
+    received: list[tuple[str, dict[str, Any]]] = []
     # An engine that opts in receives every sample through the native callback.
     engine: Any = (
         types.SimpleNamespace(
             consumes_replay_telemetry=True,
             telemetry_interval_s=5.0,
-            on_telemetry=lambda sample: None,
+            on_telemetry=lambda sample: received.append(("engine", sample)),
         )
         if consumes_telemetry
         else object()
@@ -723,10 +738,18 @@ def test_run_arena_replay_ingests_only_the_persisted_telemetry_stream(
         def __exit__(self, *exc_info: Any) -> None:
             lifecycle.append("exit")
 
+        def telemetry_request(self) -> Any:
+            if not planner_requests_telemetry:
+                return None
+            return planner_callback, 100.0
+
         def finalize(self, operations: list[dict[str, Any]]) -> Any:
             lifecycle.append("finalize")
             assert operations == [{"operation": "scale_up"}]
             return sims_module.PlannerReplayDetails(ticks=[_planner_tick()])
+
+    def planner_callback(sample: dict[str, Any]) -> None:
+        received.append(("planner", sample))
 
     def fake_runtime(trace_files: list[str], **kwargs: Any) -> Any:
         runtime_kwargs.update(kwargs)
@@ -806,11 +829,25 @@ def test_run_arena_replay_ingests_only_the_persisted_telemetry_stream(
         }
     }
     assert runtime_kwargs["capture_telemetry"] is False
-    assert runtime_kwargs["telemetry_sample_interval_ms"] == 5_000.0
-    if consumes_telemetry:
+    # The caller's cadence wins; a run without telemetry samples at the
+    # Planner's interval only for the Planner.
+    assert runtime_kwargs["telemetry_sample_interval_ms"] == (
+        100.0 if planner_requests_telemetry and telemetry_interval is None else 5_000.0
+    )
+    if consumes_telemetry and not planner_requests_telemetry:
         assert runtime_kwargs["telemetry_callback"] is engine.on_telemetry
-    else:
+    elif planner_requests_telemetry and not consumes_telemetry:
+        assert runtime_kwargs["telemetry_callback"] is planner_callback
+    elif not consumes_telemetry:
         assert "telemetry_callback" not in runtime_kwargs
+    if consumes_telemetry or planner_requests_telemetry:
+        sample = _baseline_sample()
+        runtime_kwargs["telemetry_callback"](sample)
+        # The engine sees a sample before the Planner, as in dynamo.replay.
+        assert received == [
+            *([("engine", sample)] if consumes_telemetry else []),
+            *([("planner", sample)] if planner_requests_telemetry else []),
+        ]
     assert (runtime_kwargs["telemetry_jsonl_path"] is not None) is expected_telemetry
     assert result.replay_report.telemetry is None
     assert bool(result.timeline) is expected_telemetry
