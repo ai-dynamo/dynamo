@@ -16,8 +16,7 @@
 set -Eeuo pipefail
 
 # ===== Namespace ensure =====
-# The documented GAIE flow sets NAMESPACE explicitly; the fallback matches the installer.
-: "${NAMESPACE:=default}"
+: "${GATEWAY_NAMESPACE:=${AGW_NAMESPACE:-agentgateway-system}}"
 : "${GATEWAY_CONTROLLER_NAMESPACE:=${AGW_NAMESPACE:-agentgateway-system}}"
 
 ok()  { printf "✅ %s\n" "$*"; }
@@ -77,6 +76,6 @@ for p in $PODS; do
 done
 ok "agentgateway controller pods Ready"
 
-kubectl get gateway.gateway.networking.k8s.io inference-gateway -n "$NAMESPACE" >/dev/null 2>&1 || fail "Gateway 'inference-gateway' not found in $NAMESPACE (apply step d manifest)"
+kubectl get gateway.gateway.networking.k8s.io inference-gateway -n "$GATEWAY_NAMESPACE" >/dev/null 2>&1 || fail "Gateway 'inference-gateway' not found in $GATEWAY_NAMESPACE (apply step d manifest)"
 
-ok "GAIE is installed and the gateway is up in namespace '$NAMESPACE'."
+ok "GAIE is installed and the gateway is up in namespace '$GATEWAY_NAMESPACE'."
