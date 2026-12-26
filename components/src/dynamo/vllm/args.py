@@ -7,7 +7,7 @@ import json
 import logging
 import os
 import socket
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
 from vllm.distributed.kv_events import KVEventsConfig
 from vllm.engine.arg_utils import AsyncEngineArgs
@@ -37,6 +37,9 @@ from dynamo.vllm.constants import DisaggregationMode
 from dynamo.vllm.kv_connector_protocols import MULTI_CONNECTOR_WRAPPERS
 
 from . import envs
+
+if TYPE_CHECKING:
+    from .runtime_lora_protocol import RuntimeLoRASettings
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +79,7 @@ class Config(DynamoRuntimeConfig, DynamoVllmConfig):
 
     # rest vLLM args
     engine_args: AsyncEngineArgs
+    runtime_lora_settings: "RuntimeLoRASettings | None" = None
 
     @property
     def model_source_path(self) -> str:
