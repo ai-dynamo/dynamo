@@ -162,7 +162,7 @@ The Dynamo operator automatically creates PodMonitors for metrics-enabled deploy
 
 To opt-out a deployment:
 ```yaml
-apiVersion: nvidia.com/v1
+apiVersion: nvidia.com/v1beta1
 kind: DynamoGraphDeployment
 metadata:
   annotations:
