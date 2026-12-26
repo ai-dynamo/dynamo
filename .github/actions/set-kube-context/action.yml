@@ -3,11 +3,11 @@
 
 name: 'Select a Teleport kube context'
 description: >
-  Copy the runner's Teleport kubeconfig to a job-local path and select $KUBE_CONTEXT
-  in it, then export KUBECONFIG for the rest of the job.
+  Copy the runner's kubeconfig ($KUBECONFIG) to a job-local path and select
+  $KUBE_CONTEXT in it, then export KUBECONFIG for the rest of the job.
 
 # Copied rather than used in place because selecting a context mutates the file:
-# /teleport/kubeconfig.yaml is shared by every job on the runner, so setting
+# the runner's kubeconfig is shared by every job on the runner, so setting
 # current-context there would race concurrent jobs onto the wrong cluster.
 #
 # KUBE_CONTEXT is read from the job environment rather than taken as an input, so
@@ -26,8 +26,12 @@ runs:
           echo "KUBE_CONTEXT is not set; declare it in the job's env: block" >&2
           exit 1
         fi
+        if [ -z "${KUBECONFIG:-}" ] || [ ! -f "${KUBECONFIG}" ]; then
+          echo "KUBECONFIG is not set to a file; this runner does not provide a kubeconfig" >&2
+          exit 1
+        fi
         KUBECONFIG_PATH="${RUNNER_TEMP}/kubeconfig-${KUBE_CONTEXT##*-dynamo-}.yaml"
-        cp /teleport/kubeconfig.yaml "${KUBECONFIG_PATH}"
+        cp "${KUBECONFIG}" "${KUBECONFIG_PATH}"
         chmod 600 "${KUBECONFIG_PATH}"
         kubectl --kubeconfig="${KUBECONFIG_PATH}" config use-context "${KUBE_CONTEXT}"
         echo "KUBECONFIG=${KUBECONFIG_PATH}" >> "$GITHUB_ENV"
