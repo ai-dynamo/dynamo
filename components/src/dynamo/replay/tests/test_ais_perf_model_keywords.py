@@ -59,9 +59,6 @@ _OLD_PLANNER_CONFIG_WARNING = (
     "ais_perf_model with one perf model config or a list of configs (one per "
     "worker_type)."
 )
-_AIS_LOAD_MODEL_ERROR = (
-    "router_prefill_load_model='ais' requires router_ais_perf_model="
-)
 
 
 def _trace_replay(**kwargs):
@@ -354,20 +351,18 @@ def test_router_keyword_requires_kv_router_and_router_config(replay, native_call
 
 @pytest.mark.unit
 @pytest.mark.parametrize("load_model", ["ais", "aic"])
-def test_ais_load_model_requires_router_keyword(replay, load_model, native_calls):
+def test_ais_load_model_without_router_keyword_is_left_to_native_replay(
+    replay, load_model
+):
     router = {
         "router_mode": "kv_router",
         "router_config": KvRouterConfig(router_prefill_load_model=load_model),
     }
 
-    # The engine keyword does not configure the router.
+    # The native replay prices prefill as the engines do, so the router gets
+    # no perf model of its own, with or without the engine keyword.
     for keywords in ({}, {"ais_perf_model": IDENTITY}):
-        with pytest.raises(ValueError) as raised:
-            replay(**keywords, **router)
-        assert type(raised.value) is ValueError
-        assert str(raised.value) == _AIS_LOAD_MODEL_ERROR
-
-    assert native_calls == []
+        assert replay(**keywords, **router)["ais_perf_config"] is None
 
 
 @pytest.mark.unit
@@ -516,6 +511,18 @@ def test_engine_keyword_runs_native_replay_like_engine_args():
         from_keyword.summary["mean_ttft_ms"]
         != without_perf_model.summary["mean_ttft_ms"]
     )
+
+
+@pytest.mark.integration
+@pytest.mark.timeout(15)  # ~4 s; the first load of the perf model's data dominates
+def test_ais_load_model_runs_native_replay_without_router_keyword():
+    without_perf_model = _native_synthetic_replay(num_workers=2, **_kv_router())
+    with_engine_model = _native_synthetic_replay(
+        num_workers=2, ais_perf_model=_KNOWN_MODEL_CONFIG, **_kv_router()
+    )
+
+    assert without_perf_model.summary["completed_requests"] == 4
+    assert with_engine_model.summary["completed_requests"] == 4
 
 
 @pytest.mark.integration
