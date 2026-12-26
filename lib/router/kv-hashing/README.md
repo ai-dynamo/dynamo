@@ -32,7 +32,7 @@ If any slot belongs to an image, [`Request::into_blocks`](src/compute.rs) uses a
 | Text | `00` | Token ID | Zero |
 | Image | `01` | Row within this image | Media hash |
 
-The row is the slot's prompt position minus the image's offset. It continues across blocks and restarts at zero for each occurrence, even for adjacent copies of one image. The placeholder ID contributes no bytes. The router does not currently use these frames for images.
+The row is the slot's prompt position minus the image's offset. It continues across blocks and restarts at zero for each occurrence, even for adjacent copies of one image. The placeholder ID contributes no bytes. The standalone indexer uses these frames for [opted-in sources](../kv-events/src/zmq_wire/README.md#universal-image-hashes).
 
 ### Padded tokens
 
@@ -61,7 +61,7 @@ The table assumes the reader knows the request seed and how the sender maps iden
 
 The offset is relative to the block start and can be negative. For a placeholder-only range, start at slot `max(0, offset)`. Each slot `i` in the run holds row `i - offset`. The pair gives no length. Stop at the first non-placeholder, the next image's start or the end of the block, whichever comes first. In `three-blocks`, the offset in the middle image block is −9, so its first slot holds row 9.
 
-Today the [marker parser](src/multimodal/extra_key.rs) accepts 16 hex digits followed by 48 zeros, optionally prefixed with `uuid:`. The [event decoder](../kv-events/src/zmq_wire/extra_keys.rs) discards offsets. It ignores an unmarked image ID paired with an offset, so equal-size images can hash alike through their placeholders. An unrecognized bare ID prevents a match at that block and beyond.
+The [marker parser](src/multimodal/extra_key.rs) accepts 16 hex digits followed by 48 zeros, optionally prefixed with `uuid:`. By default, the [event decoder](../kv-events/src/zmq_wire/extra_keys.rs) ignores an unmarked image ID paired with an offset, so equal-size images can hash alike through their placeholders. With `universal_image_token_id`, it uses the offsets of bare lowercase 64-digit hex IDs for placeholder-only ranges. Markers keep their existing meaning. An unrecognized bare ID prevents a match at that block and beyond.
 
 ### TensorRT-LLM v2 streams
 
@@ -78,7 +78,7 @@ The [adapter](../../backends/trtllm/src/convert.rs) writes a UUID label of `dyna
 
 An image block matches only if the decoded tokens equal the request's routing tokens. They differ, for example, when the engine replaces a framing token that the request keeps. The router then finds no overlap from that block onward. Check this for each model before relying on it.
 
-## Proposed rule
+## Choosing a form
 
 Use the universal form for an engine's own KV blocks. Use it on both sides of routing only when the deployment explicitly identifies a source whose events preserve the image identity and row for every slot. An ID with 64 hex digits alone cannot establish that contract. Keep the existing forms for other sources.
 

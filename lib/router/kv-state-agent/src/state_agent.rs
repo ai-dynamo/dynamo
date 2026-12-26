@@ -2103,7 +2103,7 @@ mod tests {
             locality: None,
             ownership: ownership.map(str::to_owned),
             session_id: None,
-            extra_key_folds: None,
+            vllm_extra_keys: None,
         }
     }
 

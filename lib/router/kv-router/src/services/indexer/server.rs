@@ -103,6 +103,9 @@ struct RegisterRequest {
     engine_owned_mm_identity: bool,
     #[serde(default)]
     mm_request_cache_scope: bool,
+    /// The caller gives vLLM one dense range of placeholders per image.
+    #[serde(default)]
+    universal_image_token_id: Option<u32>,
     /// The source sends one remove per block however many times it stored the block
     /// (SGLang), so repeated stores are not counted. Otherwise each store needs its own
     /// remove before the block leaves the index (vLLM).
@@ -166,14 +169,35 @@ struct ScoreResponse {
     instances: HashMap<String, MooncakeOverlapSummary>,
 }
 
+pub(super) fn validate_image_source(
+    universal_image_token_id: Option<u32>,
+    engine_owned_mm_identity: bool,
+    mm_request_cache_scope: bool,
+) -> anyhow::Result<()> {
+    if universal_image_token_id.is_some() && (engine_owned_mm_identity || mm_request_cache_scope) {
+        anyhow::bail!(
+            "universal_image_token_id conflicts with engine_owned_mm_identity and mm_request_cache_scope"
+        );
+    }
+    Ok(())
+}
+
 async fn register(
     State(state): State<Arc<AppState>>,
     Json(req): Json<RegisterRequest>,
 ) -> Response {
     let model = req.model_name.clone();
-    if let Err(error) =
-        super::validate_listener_endpoints(&req.endpoint, req.replay_endpoint.as_deref())
-    {
+    let validation =
+        super::validate_listener_endpoints(&req.endpoint, req.replay_endpoint.as_deref()).and_then(
+            |()| {
+                validate_image_source(
+                    req.universal_image_token_id,
+                    req.engine_owned_mm_identity,
+                    req.mm_request_cache_scope,
+                )
+            },
+        );
+    if let Err(error) = validation {
         let mut resp = (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error": error.to_string()})),
@@ -195,6 +219,7 @@ async fn register(
             req.replay_endpoint,
             req.engine_owned_mm_identity,
             req.mm_request_cache_scope,
+            req.universal_image_token_id,
             req.idempotent_stores,
         )
         .await
@@ -782,6 +807,7 @@ mod tests {
                 None,
                 false,
                 false,
+                None,
                 false,
             )
             .await
@@ -799,6 +825,7 @@ mod tests {
                 None,
                 false,
                 false,
+                None,
                 false,
             )
             .await
@@ -923,6 +950,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn register_rejects_conflicting_image_contracts() {
+        let app = empty_indexer_router(false);
+        for flag in ["engine_owned_mm_identity", "mm_request_cache_scope"] {
+            let body = serde_json::json!({
+                "instance_id": 7,
+                "endpoint": "inproc://image-worker",
+                "model_name": "model",
+                "block_size": 4,
+                "universal_image_token_id": 999,
+                (flag): true,
+            });
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post("/register")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{flag}");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let message = body["error"].as_str().unwrap();
+            assert!(message.contains("universal_image_token_id"));
+            assert!(message.contains(flag), "{message}");
+        }
+    }
+
+    #[tokio::test]
     async fn register_passes_idempotent_stores_to_the_listener() {
         let registry = Arc::new(WorkerRegistry::new(1));
         registry.signal_ready();
@@ -1021,6 +1081,7 @@ mod tests {
                 None,
                 false,
                 false,
+                None,
                 false,
             )
             .await

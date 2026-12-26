@@ -643,7 +643,7 @@ fn raw_block_stored(
         kv_cache_spec_sliding_window: None,
         locality: None,
         session_id: None,
-        extra_key_folds: None,
+        vllm_extra_keys: None,
     }
 }
 
