@@ -584,8 +584,14 @@ async fn hint_fixture_on(
         .apply_event_routed(store_event(1, 0, 1, &[], &hashes, StorageTier::Device))
         .await
         .unwrap();
-    if let Indexer::Single { primary, .. } = &entry.indexer {
-        let _ = primary.flush().await;
+    match &entry.indexer {
+        Indexer::Single { primary, .. } => {
+            let _ = primary.flush().await;
+        }
+        Indexer::Rattle { primary, .. } => {
+            let _ = primary.flush().await;
+        }
+        _ => {}
     }
     (core, entry, tokens)
 }
@@ -950,8 +956,14 @@ async fn hint_capability_tracks_catalog_membership() {
             .apply_event_routed(store_event(1, 0, 1, &[], &hashes, StorageTier::Device))
             .await
             .unwrap();
-        if let Indexer::Single { primary, .. } = &entry.indexer {
-            let _ = primary.flush().await;
+        match &entry.indexer {
+            Indexer::Single { primary, .. } => {
+                let _ = primary.flush().await;
+            }
+            Indexer::Rattle { primary, .. } => {
+                let _ = primary.flush().await;
+            }
+            _ => {}
         }
     };
     let capable = |worker_id: WorkerId| {
@@ -4127,7 +4139,7 @@ async fn loads_and_inspect_loads_filter_and_order_partitions() {
     assert!(partitions(Some("model-b"), Some("group-a")).is_empty());
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn inspect_loads_reports_oldest_request_age_and_expired_requests() {
     let core = core_with_host(SelectionHost::default());
     core.upsert_worker(worker(1)).await.unwrap();
@@ -4144,6 +4156,9 @@ async fn inspect_loads_reports_oldest_request_age_and_expired_requests() {
     core.select_and_reserve(reserve_request("never-freed"))
         .await
         .unwrap();
+    // Pause only now: a paused clock jumps ahead while the runtime waits on an
+    // indexer's event threads, as the Rattle primary's selection does.
+    tokio::time::pause();
     tokio::time::advance(Duration::from_secs(40)).await;
     assert_eq!(inspect(), (1, Some(40), 0));
 
