@@ -173,7 +173,7 @@ Common cache mount targets:
 - `--mount=type=cache,target=/root/.cache/uv`: `uv` download cache (wheels/sdists, git checkouts used by `uv`, etc.)
 - `--mount=type=cache,target=/var/cache/apt,sharing=locked`: apt download cache (`sharing=locked` avoids apt/dpkg races with concurrent builds)
 - `--mount=type=cache,target=/var/cache/{yum,dnf},sharing=locked`: yum/dnf metadata cache (`sharing=locked` avoids corruption with concurrent builds)
-- `--mount=type=cache,target=/root/.cargo/{registry,git}`: Cargo crate/git download caches (Cargo has its own locking; no `sharing=locked` needed)
+- `--mount=type=cache,target=/usr/local/cargo/{registry,git},sharing=private`: wheel builder's per-architecture Cargo download caches; builds reuse idle caches, and concurrent writers get separate mounts instead of waiting
 
 To inspect cache usage:
 ```bash
