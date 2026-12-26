@@ -2180,6 +2180,36 @@ async fn chat_completions_reject_empty_tools() {
 
 #[tokio::test]
 #[serial]
+async fn anthropic_stop_sequence_limit_message_omits_error_class() {
+    temp_env::async_with_vars(BASE_ENV, async {
+        let svc = HarnessService::start(Vec::new()).await;
+
+        let response = post_json(
+            &svc,
+            "/v1/messages",
+            json!({
+                "model": MODEL,
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "ping"}],
+                "stop_sequences": (0..33).map(|i| i.to_string()).collect::<Vec<_>>()
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(
+            body["error"]["message"],
+            "Maximum of 32 stop sequences allowed, got 33"
+        );
+
+        assert!(svc.engine.take_requests().await.is_empty());
+        svc.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
 async fn anthropic_content_validation_applies_to_messages_and_count_tokens() {
     temp_env::async_with_vars(BASE_ENV, async {
         let svc = HarnessService::start(Vec::new()).await;
