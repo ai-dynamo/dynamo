@@ -636,7 +636,7 @@ async def test_audio_registration_preserves_builder_metadata_and_checksum(
         assert audio["model_info"] is not None
         assert audio["architectural_max_context_length"] == 2048
         assert "context_length" not in audio
-        assert audio["kv_cache_block_size"] == 16
+        assert audio["kv_cache_block_size"] == 64
         assert audio["aliases"] == ["tts-alias"]
 
         # Chat still uses the original builder path. Normalize only the surface;
