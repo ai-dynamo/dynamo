@@ -20,9 +20,9 @@ import asyncio
 import json
 import logging
 import random
-from collections.abc import Sequence
+from collections.abc import Coroutine, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Optional, TypeVar
 
 from dynamo.squeeze_evolve.operators import (
     assign_routes,
@@ -36,8 +36,10 @@ from dynamo.squeeze_evolve.operators import (
 
 try:  # Rust bindings: absent in binding-free unit-test envs (tests inject fakes).
     from dynamo.llm import KvRouter
+    from dynamo.runtime import Context
 except ImportError:  # pragma: no cover
     KvRouter = None  # type: ignore[assignment,misc]
+    Context = None  # type: ignore[assignment,misc]
 
 try:  # core dependency, but fail gracefully if the wheel is missing.
     from transformers import AutoTokenizer
@@ -45,6 +47,8 @@ except ImportError:  # pragma: no cover
     AutoTokenizer = None  # type: ignore[assignment,misc]
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 # Recombination answer format requested of the models (math/boxed).
 _ANSWER_FORMAT = "\\boxed{}"
@@ -219,24 +223,48 @@ class TierTransport:
         router = self._get_router()
         out_tokens: list[int] = []
         async with self._semaphore:
-            async for chunk in await router.generate_from_request(request):
-                if not isinstance(chunk, dict):
-                    continue
-                finish = chunk.get("finish_reason")
-                if chunk.get("status") == "error" or (
-                    isinstance(finish, str) and finish.startswith("error")
+            # A context of its own: the KvRouter rejects concurrent requests that
+            # share an ID, so the parallel generations cannot share the caller's.
+            context = Context()
+            try:
+                async for chunk in await router.generate_from_request(
+                    request, context=context
                 ):
-                    raise RuntimeError(
-                        f"tier {self._tier.endpoint} generation failed: "
-                        f"{chunk.get('err_msg') or finish or 'unknown error'}"
-                    )
-                out_tokens.extend(chunk.get("token_ids") or [])
+                    if not isinstance(chunk, dict):
+                        continue
+                    finish = chunk.get("finish_reason")
+                    if isinstance(finish, dict) and "error" in finish:
+                        # The KvRouter passes on a worker's error in this form.
+                        finish = f"error: {finish['error']}"
+                    if chunk.get("status") == "error" or (
+                        isinstance(finish, str) and finish.startswith("error")
+                    ):
+                        raise RuntimeError(
+                            f"tier {self._tier.endpoint} generation failed: "
+                            f"{chunk.get('err_msg') or finish or 'unknown error'}"
+                        )
+                    out_tokens.extend(chunk.get("token_ids") or [])
+            except asyncio.CancelledError:
+                # Dropping the stream reaches the worker only at its next chunk.
+                context.stop_generating()
+                raise
         return tokenizer.decode(out_tokens, skip_special_tokens=True)
 
 
 # ---------------------------------------------------------------------------
 # Orchestrator
 # ---------------------------------------------------------------------------
+
+
+async def _gather_or_cancel(*coros: Coroutine[Any, Any, _T]) -> list[_T]:
+    """``asyncio.gather``, but the first failure cancels the others and waits for them."""
+    tasks = [asyncio.create_task(coro) for coro in coros]
+    try:
+        return await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 class SqueezeEvolveOrchestrator:
@@ -299,7 +327,7 @@ class SqueezeEvolveOrchestrator:
 
         # -- Loop 0: most expensive tier generates the initial population --------
         candidates = list(
-            await asyncio.gather(
+            await _gather_or_cancel(
                 *(
                     self._transports[-1].generate(messages)
                     for _ in range(cfg.population)
@@ -341,7 +369,7 @@ class SqueezeEvolveOrchestrator:
                 if not prompts:
                     return []
                 return list(
-                    await asyncio.gather(
+                    await _gather_or_cancel(
                         *(
                             self._transports[i].generate(
                                 [{"role": "user", "content": p}]
@@ -351,7 +379,7 @@ class SqueezeEvolveOrchestrator:
                     )
                 )
 
-            tier_resps = await asyncio.gather(
+            tier_resps = await _gather_or_cancel(
                 *(_agg(i, tier_prompts[i]) for i in range(n_tiers))
             )
 

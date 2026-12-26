@@ -18,6 +18,7 @@ evolved candidate is streamed back as the assistant message.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 import uuid
@@ -33,7 +34,7 @@ from dynamo.llm import (
     WorkerType,
     register_model,
 )
-from dynamo.runtime import DistributedRuntime, dynamo_worker
+from dynamo.runtime import Context, DistributedRuntime, dynamo_worker
 from dynamo.runtime.logging import configure_dynamo_logging
 from dynamo.squeeze_evolve.args import parse_args
 from dynamo.squeeze_evolve.orchestrator import SqueezeEvolveOrchestrator
@@ -111,7 +112,27 @@ class SqueezeEvolveHandler:
         self._model_name = model_name
         self._orchestrator = orchestrator
 
-    async def generate(self, request: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
+    async def _run_until_stopped(
+        self, messages: list[dict[str, str]], context: Context | None
+    ) -> str:
+        """Run the evolutionary loop, cancelling it if the request stops first."""
+        if context is None:
+            return await self._orchestrator.run(messages)
+        stopped = asyncio.ensure_future(context.async_killed_or_stopped())
+        run = asyncio.create_task(self._orchestrator.run(messages))
+        try:
+            await asyncio.wait((run, stopped), return_when=asyncio.FIRST_COMPLETED)
+            if not run.done():
+                raise asyncio.CancelledError
+            return await run
+        finally:
+            run.cancel()
+            stopped.cancel()
+            await asyncio.gather(run, stopped, return_exceptions=True)
+
+    async def generate(
+        self, request: dict[str, Any], context: Context | None = None
+    ) -> AsyncIterator[dict[str, Any]]:
         model = self._model_name
         req_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         messages = extract_messages(request)
@@ -120,7 +141,7 @@ class SqueezeEvolveHandler:
             yield chat_chunk(model, req_id, finish="stop")
             return
 
-        answer = await self._orchestrator.run(messages)
+        answer = await self._run_until_stopped(messages, context)
         yield chat_chunk(model, req_id, content=answer)
         yield chat_chunk(model, req_id, finish="stop")
 
