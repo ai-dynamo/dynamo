@@ -42,6 +42,9 @@ use std::{
 use tokio::time::timeout;
 use tokio_util::codec::FramedRead;
 
+#[path = "common/unary_metrics.rs"]
+mod unary_metrics;
+
 #[path = "common/ports.rs"]
 mod ports;
 use ports::bind_random_port;
@@ -134,6 +137,7 @@ impl
 
 #[derive(Default)]
 struct CompleteAudioEngine {
+    stop: bool,
     waiting: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
 }
@@ -156,6 +160,7 @@ impl
         let request_id = ctx.id().to_string();
         let output_format = request.response_format.unwrap_or_else(|| "wav".to_string());
         let model = request.model.unwrap_or_default();
+        let stop = self.stop;
         let waiting = self.waiting.clone();
         let release = self.release.clone();
         let stream = stream! {
@@ -169,6 +174,9 @@ impl
                 b"complete-audio",
                 "completed",
             );
+            if stop {
+                ctx.stop();
+            }
         };
 
         Ok(ResponseStream::new(Box::pin(stream), response_ctx))
@@ -176,7 +184,8 @@ impl
 }
 
 #[derive(Default)]
-struct FirstAudioGateEngine {
+struct GatedAudioEngine {
+    first: Option<Annotated<NvAudioSpeechResponse>>,
     started: Arc<tokio::sync::Notify>,
     cancelled: Arc<tokio::sync::Notify>,
 }
@@ -187,7 +196,7 @@ impl
         SingleIn<NvCreateAudioSpeechRequest>,
         ManyOut<Annotated<NvAudioSpeechResponse>>,
         Error,
-    > for FirstAudioGateEngine
+    > for GatedAudioEngine
 {
     async fn generate(
         &self,
@@ -198,11 +207,14 @@ impl
         let response_ctx = ctx.clone();
         let started = self.started.clone();
         let cancelled = self.cancelled.clone();
+        let first = self.first.clone();
         let stream = stream! {
+            if let Some(first) = first {
+                yield first;
+            }
             started.notify_one();
             ctx.stopped().await;
             cancelled.notify_one();
-            yield Annotated::from_data(NvAudioSpeechResponse::empty());
         };
 
         Ok(ResponseStream::new(Box::pin(stream), response_ctx))
@@ -213,6 +225,7 @@ async fn start_audio_service(
     engine: OpenAIAudiosStreamingEngine,
 ) -> (
     u16,
+    Arc<Metrics>,
     CancellationToken,
     tokio::task::JoinHandle<anyhow::Result<()>>,
 ) {
@@ -222,8 +235,8 @@ async fn start_audio_service(
         .enable_model_endpoint(EndpointType::Audios, true)
         .unwrap();
     let card = ModelDeploymentCard::with_name_only("audio-model");
-    service
-        .state_clone()
+    let state = service.state_clone();
+    state
         .manager()
         .add_audios_model("audio-model", card.mdcsum(), engine)
         .unwrap();
@@ -231,7 +244,19 @@ async fn start_audio_service(
     let token = CancellationToken::new();
     let task = service.spawn_with_listener(token.clone(), listener).await;
     wait_for_service_ready(port).await;
-    (port, token, task)
+    (port, state.metrics_clone(), token, task)
+}
+
+async fn stop_audio_service(
+    token: CancellationToken,
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+    token.cancel();
+    timeout(std::time::Duration::from_secs(2), task)
+        .await
+        .expect("audio service did not stop")
+        .unwrap()
+        .unwrap();
 }
 
 // Add a new long-running test engine
@@ -2907,7 +2932,7 @@ async fn test_batch_preflight_error_kills_sibling_prompts() {
 #[tokio::test]
 async fn test_audio_speech_streams_worker_chunks() {
     let engine = Arc::new(ChunkedAudioEngine::default());
-    let (port, cancel_token, task) = start_audio_service(engine.clone()).await;
+    let (port, _, cancel_token, task) = start_audio_service(engine.clone()).await;
 
     let response = timeout(
         std::time::Duration::from_secs(1),
@@ -2944,8 +2969,7 @@ async fn test_audio_speech_streams_worker_chunks() {
     assert_eq!(second, "second");
     assert!(chunks.next().await.is_none());
 
-    cancel_token.cancel();
-    task.await.unwrap().unwrap();
+    stop_audio_service(cancel_token, task).await;
 }
 
 #[tokio::test]
@@ -2954,7 +2978,7 @@ async fn test_audio_speech_buffers_complete_response_with_content_length() {
         [("mp3", None, "audio/mpeg"), ("wav", Some(2.0), "audio/wav")]
     {
         let engine = Arc::new(CompleteAudioEngine::default());
-        let (port, cancel_token, task) = start_audio_service(engine.clone()).await;
+        let (port, _, cancel_token, task) = start_audio_service(engine.clone()).await;
 
         let mut body = serde_json::json!({
             "model": "audio-model",
@@ -2998,17 +3022,22 @@ async fn test_audio_speech_buffers_complete_response_with_content_length() {
         );
         assert_eq!(response.bytes().await.unwrap(), "complete-audio");
 
-        cancel_token.cancel();
-        task.await.unwrap().unwrap();
+        stop_audio_service(cancel_token, task).await;
     }
 }
 
+#[rstest::rstest]
+#[case::live(false)]
+#[case::graceful_stop(true)]
 #[tokio::test]
-async fn test_audio_speech_alias_meters_under_primary_model() {
+async fn test_audio_speech_alias_meters_under_primary_model(#[case] stop: bool) {
     const PRIMARY: &str = "audio-model";
     const ALIAS: &str = "audio-model-alias";
 
-    let engine = Arc::new(CompleteAudioEngine::default());
+    let engine = Arc::new(CompleteAudioEngine {
+        stop,
+        ..Default::default()
+    });
     // `Notify` keeps one permit from a `notify_one` that arrives before the
     // wait, so arming it here lets the engine run straight through without a
     // second task to release it.
@@ -3062,14 +3091,19 @@ async fn test_audio_speech_alias_meters_under_primary_model() {
     assert_eq!(counter(PRIMARY), 1);
     assert_eq!(counter(ALIAS), 0);
 
-    token.cancel();
-    task.await.unwrap().unwrap();
+    stop_audio_service(token, task).await;
 }
 
-#[tokio::test]
-async fn test_audio_speech_disconnect_before_first_chunk_cancels_engine() {
-    let engine = Arc::new(FirstAudioGateEngine::default());
-    let (port, cancel_token, task) = start_audio_service(engine.clone()).await;
+async fn disconnect_audio_speech(
+    format: &str,
+    data_source: &str,
+    first: Option<Annotated<NvAudioSpeechResponse>>,
+) -> Arc<Metrics> {
+    let engine = Arc::new(GatedAudioEngine {
+        first,
+        ..Default::default()
+    });
+    let (port, metrics, cancel_token, task) = start_audio_service(engine.clone()).await;
 
     let client = reqwest::Client::new();
     let mut request = Box::pin(
@@ -3078,7 +3112,8 @@ async fn test_audio_speech_disconnect_before_first_chunk_cancels_engine() {
             .json(&serde_json::json!({
                 "model": "audio-model",
                 "input": "hello",
-                "response_format": "pcm"
+                "response_format": format,
+                "data_source": data_source
             }))
             .send(),
     );
@@ -3086,7 +3121,7 @@ async fn test_audio_speech_disconnect_before_first_chunk_cancels_engine() {
     timeout(std::time::Duration::from_secs(5), async {
         tokio::select! {
             result = &mut request => {
-                panic!("request completed before first audio: {result:?}");
+                panic!("request completed before disconnect: {result:?}");
             }
             _ = engine.started.notified() => {}
         }
@@ -3100,10 +3135,30 @@ async fn test_audio_speech_disconnect_before_first_chunk_cancels_engine() {
         engine.cancelled.notified(),
     )
     .await
-    .expect("disconnect before first audio must cancel the engine context");
+    .expect("disconnect must cancel the engine context");
 
-    cancel_token.cancel();
-    task.await.unwrap().unwrap();
+    stop_audio_service(cancel_token, task).await;
+    metrics
+}
+
+#[tokio::test]
+async fn test_audio_speech_disconnect_before_first_chunk_cancels_engine() {
+    disconnect_audio_speech("pcm", "b64_json", None).await;
+}
+
+#[rstest::rstest]
+#[case::url("url", None)]
+#[case::empty("b64_json", None)]
+#[case::bytes("b64_json", Some("completed"))]
+#[case::failed("b64_json", Some("failed"))]
+#[tokio::test]
+async fn test_audio_speech_unary_disconnect_is_metered_as_cancelled(
+    #[case] data_source: &str,
+    #[case] status: Option<&str>,
+) {
+    let first = status.map(|s| audio_response("id", "audio-model", "mp3", b"audio", s));
+    let metrics = disconnect_audio_speech("mp3", data_source, first).await;
+    unary_metrics::assert_cancelled(&metrics, "audio-model", Endpoint::Audios).await;
 }
 
 /// Audio engine that must not receive a request. The frontend rejects the
@@ -3307,7 +3362,9 @@ async fn test_audio_speech_backend_invalid_argument_returns_4xx() {
 
 /// Audio engine that completes normally but reports `status: "failed"`, the
 /// shape a worker uses to signal it could not produce audio.
-struct FailedStatusAudiosEngine {}
+struct FailedStatusAudiosEngine {
+    stop: bool,
+}
 
 #[async_trait]
 impl
@@ -3327,6 +3384,9 @@ impl
         use dynamo_frontend_protocols::openai::audios::NvAudioSpeechResponse;
         let (_request, context) = request.transfer(());
         let ctx = context.context();
+        if self.stop {
+            ctx.stop();
+        }
         let stream = stream! {
             yield Annotated::from_data(NvAudioSpeechResponse {
                 status: "failed".to_string(),
@@ -3338,42 +3398,29 @@ impl
     }
 }
 
-/// A worker-reported `status: "failed"` returns 400, so it must meter as a
-/// client error too. The inflight guard defaults to `internal` when unmarked,
-/// which would book this 400 as a server fault.
+/// The HTTP 400 stays the same when a stopped worker reports failure.
+#[rstest::rstest]
+#[case::stream("wav", RequestType::Stream, false, ErrorType::Validation)]
+#[case::unary("mp3", RequestType::Unary, false, ErrorType::Validation)]
+#[case::stopped("mp3", RequestType::Unary, true, ErrorType::Cancelled)]
 #[tokio::test]
-async fn test_audio_speech_failed_status_meters_as_client_error() {
-    let (listener, port) = bind_random_port().await;
-    let service = HttpService::builder().port(port).build().unwrap();
-    service
-        .enable_model_endpoint(dynamo_model_card::endpoint_type::EndpointType::Audios, true)
-        .unwrap();
-
-    let state = service.state_clone();
-    let manager = state.manager();
-
-    let token = CancellationToken::new();
-    let cancel_token = token.clone();
-    let task =
-        tokio::spawn(async move { service.run_with_listener(token.clone(), listener).await });
-    wait_for_service_ready(port).await;
-
-    let registry = Registry::new();
-    let card = ModelDeploymentCard::with_name_only("tts-model");
-    manager
-        .add_audios_model(
-            "tts-model",
-            card.mdcsum(),
-            Arc::new(FailedStatusAudiosEngine {}),
-        )
-        .unwrap();
-
-    let metrics = state.metrics_clone();
-    metrics.register(&registry).unwrap();
+async fn test_audio_speech_failed_status_metrics(
+    #[case] format: &str,
+    #[case] request_type: RequestType,
+    #[case] stop: bool,
+    #[case] expected: ErrorType,
+) {
+    let (port, metrics, cancel_token, task) =
+        start_audio_service(Arc::new(FailedStatusAudiosEngine { stop })).await;
 
     let response = reqwest::Client::new()
         .post(format!("http://localhost:{port}/v1/audio/speech"))
-        .json(&serde_json::json!({"model": "tts-model", "input": "hello"}))
+        .timeout(std::time::Duration::from_secs(5))
+        .json(&serde_json::json!({
+            "model": "audio-model",
+            "input": "hello",
+            "response_format": format,
+        }))
         .send()
         .await
         .expect("POST /v1/audio/speech");
@@ -3389,16 +3436,15 @@ async fn test_audio_speech_failed_status_meters_as_client_error() {
 
     compare_counter(
         &metrics,
-        "tts-model",
+        "audio-model",
         &Endpoint::Audios,
-        &RequestType::Stream,
+        &request_type,
         &Status::Error,
-        &ErrorType::Validation,
+        &expected,
         1,
     );
 
-    cancel_token.cancel();
-    task.await.unwrap().unwrap();
+    stop_audio_service(cancel_token, task).await;
 }
 
 /// Engine registered only so the classify/pooling routes resolve a model; the
