@@ -9,6 +9,7 @@ import torch
 from PIL import Image
 from transformers import AutoConfig, AutoImageProcessor
 from transformers.models.qwen2_vl.image_processing_qwen2_vl import smart_resize
+from vllm.config import MultiModalConfig
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +25,10 @@ class QwenGridParams:
     max_pixels: int
     vision_hidden_dim: int
     decode_embedding_dim: int
+    do_resize: bool = True
+    # In vLLM a request's ``size`` overrides the engine's min_pixels/max_pixels
+    # for Qwen3-VL and later, but not for Qwen2-VL and Qwen2.5-VL.
+    request_size_overrides_engine_pixels: bool = False
 
 
 def load_qwen_grid_params(
@@ -40,9 +45,10 @@ def load_qwen_grid_params(
         processor = AutoImageProcessor.from_pretrained(
             model_name, trust_remote_code=trust_remote_code
         )
-        vision_config = AutoConfig.from_pretrained(
+        config = AutoConfig.from_pretrained(
             model_name, trust_remote_code=trust_remote_code
-        ).vision_config
+        )
+        vision_config = config.vision_config
 
         patch_size: int = processor.patch_size
         merge_size: int = processor.merge_size
@@ -79,6 +85,8 @@ def load_qwen_grid_params(
             max_pixels=max_pixels,
             vision_hidden_dim=vision_hidden_dim,
             decode_embedding_dim=decode_embedding_dim,
+            request_size_overrides_engine_pixels=config.model_type
+            not in ("qwen2_vl", "qwen2_5_vl"),
         )
     except (OSError, ValueError) as exc:
         logger.warning(
@@ -90,6 +98,51 @@ def load_qwen_grid_params(
             exc_info=True,
         )
         return None
+
+
+def _with_resize_kwargs(
+    grid_params: QwenGridParams,
+    request_kwargs: Dict[str, Any],
+    mm_config: Optional[MultiModalConfig],
+) -> QwenGridParams:
+    """Return grid_params with the resize settings vLLM applies to the request.
+
+    vLLM resizes images with the engine's ``--mm-processor-kwargs`` and the
+    request's kwargs, so decode must use the same values to reconstruct the
+    prefill grid.
+    """
+
+    def merge_engine_kwargs(kwargs: Dict[str, Any]) -> Dict[str, Any]:
+        if mm_config is not None:
+            kwargs = mm_config.merge_mm_processor_kwargs(kwargs)
+        return {**kwargs, **(kwargs.get("images_kwargs") or {})}
+
+    # Later levels take precedence. Within a level, min_pixels/max_pixels win
+    # over the equivalent size edges, as in the image processor.
+    if grid_params.request_size_overrides_engine_pixels:
+        levels = [
+            merge_engine_kwargs({}),
+            request_kwargs,
+            request_kwargs.get("images_kwargs") or {},
+        ]
+    else:
+        levels = [merge_engine_kwargs(request_kwargs)]
+
+    overrides: Dict[str, Any] = {}
+    for kwargs in levels:
+        size = kwargs.get("size") or {}
+        for name, edge in (
+            ("min_pixels", "shortest_edge"),
+            ("max_pixels", "longest_edge"),
+        ):
+            value = kwargs.get(name)
+            if value is None:
+                value = size.get(edge)
+            if value is not None:
+                overrides[name] = int(value)
+        if kwargs.get("do_resize") is not None:
+            overrides["do_resize"] = kwargs["do_resize"]
+    return replace(grid_params, **overrides)
 
 
 def _compute_qwen_grid_thw(
@@ -127,16 +180,17 @@ def _compute_qwen_grid_thw(
 
     for img in images:
         w, h = img.size  # PIL is (width, height)
-        rh, rw = smart_resize(
-            h,
-            w,
-            factor=params.factor,
-            min_pixels=params.min_pixels,
-            max_pixels=params.max_pixels,
-        )
+        if params.do_resize:
+            h, w = smart_resize(
+                h,
+                w,
+                factor=params.factor,
+                min_pixels=params.min_pixels,
+                max_pixels=params.max_pixels,
+            )
         grid_t = 1  # single image, temporal dim always 1
-        grid_h = rh // params.patch_size
-        grid_w = rw // params.patch_size
+        grid_h = h // params.patch_size
+        grid_w = w // params.patch_size
         grid_thw.append([grid_t, grid_h, grid_w])
         total_tokens += (grid_t * grid_h * grid_w) // merge_sq
 
@@ -147,6 +201,7 @@ def build_qwen_embedding_params(
     multi_modal_data: Dict[str, Any],
     grid_params: QwenGridParams | None,
     mm_processor_kwargs: Optional[Dict[str, Any]] = None,
+    mm_config: Optional[MultiModalConfig] = None,
 ) -> Dict[str, Any] | None:
     """Build embedding parameters for Qwen VL decode.
 
@@ -171,8 +226,10 @@ def build_qwen_embedding_params(
         grid_params: Cached Qwen VL processor parameters, or None if
             loading failed at init time.
         mm_processor_kwargs: Per-request image processor overrides. The
-            ``min_pixels`` and ``max_pixels`` values must match the prefill
-            processor so decode reconstructs the same grid.
+            resize settings must match the prefill processor so decode
+            reconstructs the same grid.
+        mm_config: The engine's multimodal config, which holds its
+            ``--mm-processor-kwargs``.
 
     Returns:
         Dict with ``image_grid_thw`` and ``embeddings_shape``, or None if
@@ -194,20 +251,9 @@ def build_qwen_embedding_params(
             embedding_params["embeddings_shape"] = list(image_embeds.shape)
     elif image_data is not None and grid_params is not None:
         # Path 2: PIL images — compute grid_thw from image dimensions
-        overrides = mm_processor_kwargs or {}
-        min_pixels = overrides.get("min_pixels")
-        max_pixels = overrides.get("max_pixels")
-        effective_grid_params = replace(
-            grid_params,
-            min_pixels=(
-                grid_params.min_pixels if min_pixels is None else int(min_pixels)
-            ),
-            max_pixels=(
-                grid_params.max_pixels if max_pixels is None else int(max_pixels)
-            ),
-        )
         grid_thw, embeddings_shape = _compute_qwen_grid_thw(
-            image_data, effective_grid_params
+            image_data,
+            _with_resize_kwargs(grid_params, mm_processor_kwargs or {}, mm_config),
         )
         if grid_thw is not None:
             embedding_params["image_grid_thw"] = grid_thw
