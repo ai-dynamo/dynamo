@@ -233,8 +233,9 @@ impl Controller {
     }
 
     /// Runs until `shutdown` completes (returns [`Outcome::Stopped`]) or the
-    /// controller escalates. Errors are failures of the controller itself,
-    /// such as an unreadable state directory, or a [`ConfigError`].
+    /// controller escalates. Shutdown can interrupt a status poll and waits
+    /// for recovery orders already being sent. Errors are failures of the
+    /// controller itself, such as an unreadable state directory, or a [`ConfigError`].
     pub async fn run(self, shutdown: impl Future<Output = ()>) -> Result<Outcome> {
         let span = info_span!("ft_controller", world = %self.settings.world);
         self.run_in_span(shutdown).instrument(span).await
@@ -308,9 +309,14 @@ impl Controller {
                     info!("stopping on request");
                     return Ok(Outcome::Stopped);
                 }
-                _ = ticker.tick() => {}
+                result = async {
+                    ticker.tick().await;
+                    runner.reap_wakes();
+                    runner.poll().await
+                } => result?,
             }
-            if let ControlFlow::Break(outcome) = runner.step().await? {
+            // Let any recovery orders sent by this step finish before stopping.
+            if let ControlFlow::Break(outcome) = runner.step().await {
                 return Ok(outcome);
             }
         }
@@ -540,9 +546,7 @@ struct Runner {
 }
 
 impl Runner {
-    async fn step(&mut self) -> Result<ControlFlow<Outcome>, ConfigError> {
-        self.reap_wakes();
-        self.poll().await?;
+    async fn step(&mut self) -> ControlFlow<Outcome> {
         let now = Instant::now();
         let phase = std::mem::replace(&mut self.phase, Phase::Forming);
         let next = match phase {
@@ -557,13 +561,13 @@ impl Runner {
             Phase::InRound(episode, round) => self.in_round(episode, *round, now).await,
             Phase::Parked => ControlFlow::Continue(self.parked()),
         };
-        Ok(match next {
+        match next {
             ControlFlow::Continue(phase) => {
                 self.phase = phase;
                 ControlFlow::Continue(())
             }
             ControlFlow::Break(outcome) => ControlFlow::Break(outcome),
-        })
+        }
     }
 
     /// Polls every member, or only the survivors while a round is in flight.
@@ -1168,6 +1172,11 @@ pub fn would_escalate_line(world: &str, reason: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::escalate::CommandEscalator;
+    use crate::protocol::{EngineReport, EngineStatus};
+    use crate::round::MemoryRoundStore;
+    use tokio::sync::Notify;
+    use tokio::time::timeout;
 
     const S: Duration = Duration::from_secs(1);
 
@@ -1188,6 +1197,98 @@ mod tests {
             dry_run: false,
             remind_every: 30 * S,
         }
+    }
+
+    #[derive(Default)]
+    struct BlockingEngine {
+        block_status: bool,
+        started: Notify,
+        finish_order: Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl EngineFt for BlockingEngine {
+        async fn status(&self) -> Result<EngineReport> {
+            if self.block_status {
+                self.started.notify_one();
+                std::future::pending().await
+            } else {
+                Ok(EngineReport::with_status(EngineStatus::Unhealthy))
+            }
+        }
+
+        async fn apply(&self, _: &ApplyRequest) -> Result<(), ApplyError> {
+            self.started.notify_one();
+            self.finish_order.notified().await;
+            Ok(())
+        }
+
+        async fn wake(&self) -> Result<()> {
+            unreachable!("the engine never reports healthy")
+        }
+    }
+
+    fn controller_with_engine(engine: Arc<dyn EngineFt>) -> Controller {
+        let ranks = BTreeMap::from([(
+            0,
+            Rank {
+                engine,
+                store_host: "127.0.0.1".into(),
+            },
+        )]);
+        Controller::new(
+            settings(),
+            ranks,
+            Arc::new(MemoryRoundStore::default()),
+            Arc::new(CommandEscalator::new(None, S)),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_a_pending_status_poll() {
+        let engine = Arc::new(BlockingEngine {
+            block_status: true,
+            ..BlockingEngine::default()
+        });
+        let shutdown = Notify::new();
+        let run = controller_with_engine(engine.clone()).run(shutdown.notified());
+        tokio::pin!(run);
+
+        tokio::select! {
+            started = timeout(5 * S, engine.started.notified()) => started.expect("status poll did not start"),
+            outcome = &mut run => panic!("controller exited before shutdown: {outcome:?}"),
+        }
+        shutdown.notify_one();
+        assert_eq!(
+            timeout(S, run)
+                .await
+                .expect("shutdown hung in status poll")
+                .unwrap(),
+            Outcome::Stopped
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_a_pending_recovery_order() {
+        let engine = Arc::new(BlockingEngine::default());
+        let shutdown = Notify::new();
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let run = controller_with_engine(engine.clone())
+            .with_events(events)
+            .run(shutdown.notified());
+        tokio::pin!(run);
+
+        tokio::select! {
+            started = timeout(5 * S, engine.started.notified()) => started.expect("recovery order did not start"),
+            outcome = &mut run => panic!("controller exited before shutdown: {outcome:?}"),
+        }
+        shutdown.notify_one();
+        assert!(futures::poll!(&mut run).is_pending());
+        engine.finish_order.notify_one();
+        assert_eq!(timeout(S, run).await.unwrap().unwrap(), Outcome::Stopped);
+        assert!(matches!(received.try_recv().unwrap(), Event::Formed));
+        assert!(matches!(received.try_recv().unwrap(), Event::RoundSent(_)));
     }
 
     #[test]
