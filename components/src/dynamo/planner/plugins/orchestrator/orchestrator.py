@@ -95,10 +95,6 @@ class LocalPlannerOrchestrator:
         # max_kv_tokens / etc. ``None`` is allowed for early pipelines
         # that don't run those builtins.
         self._capabilities = capabilities
-        # Cross-plugin shared state: throughput-propose writes these
-        # lower bounds and load-propose reads them. A later refactor can
-        # swap this for AT_LEAST-merge semantics.
-        self._throughput_lower_bound: dict[str, int] = {"prefill": 1, "decode": 1}
 
     # ------------------------------------------------------------------
     # Regression model accessors
@@ -137,13 +133,6 @@ class LocalPlannerOrchestrator:
     def update_capabilities(self, capabilities: WorkerCapabilities) -> None:
         """Replace static per-engine capabilities after late MDC discovery."""
         self._capabilities = capabilities
-
-    # Cross-plugin throughput lower bound shared by builtin propose plugins.
-    def set_throughput_lower_bound(self, component: str, value: int) -> None:
-        self._throughput_lower_bound[component] = value
-
-    def get_throughput_lower_bound(self, component: str) -> int:
-        return self._throughput_lower_bound.get(component, 1)
 
     def invalidate_runtime_configuration(self) -> None:
         self._scheduler.invalidate_cache(reason="config_reload")

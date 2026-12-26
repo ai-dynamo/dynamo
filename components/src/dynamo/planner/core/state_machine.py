@@ -948,18 +948,6 @@ class PlannerScalingState(BurstScalingMixin, LoadScalingMixin, ThroughputScaling
     # ------------------------------------------------------------------
 
     @property
-    def prefill_regression(self) -> PlannerEnginePerfModel:
-        if not self._has_prefill:
-            raise AttributeError(f"No prefill regression in mode={self._config.mode}")
-        return self._prefill_regression
-
-    @property
-    def decode_regression(self) -> PlannerEnginePerfModel:
-        if not self._has_decode or self._is_agg:
-            raise AttributeError(f"No decode regression in mode={self._config.mode}")
-        return self._decode_regression
-
-    @property
     def agg_regression(self) -> PlannerEnginePerfModel:
         if not self._is_agg:
             raise AttributeError(f"No agg regression in mode={self._config.mode}")
