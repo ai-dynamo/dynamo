@@ -198,8 +198,10 @@ class DynamoVllmArgGroup(ArgGroup):
             default=False,
             help=(
                 "Enable RL training support. Mirrors --enable-rl on the SGLang "
-                "backend and selects RL-friendly vLLM defaults for TITO and "
-                "per-token logprob parity."
+                "backend, selects RL-friendly vLLM defaults for TITO and "
+                "per-token logprob parity, and registers the RL administration "
+                "routes (pause/resume, cache, weight update, weight-update "
+                "group, weight version) on the worker system server."
             ),
         )
         add_argument(

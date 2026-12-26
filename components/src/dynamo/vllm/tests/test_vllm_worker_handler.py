@@ -3826,6 +3826,63 @@ class TestRLAdminRouteHardening:
         assert await handler.get_weight_version({}) == previous
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("route", "engine_rpc"),
+        [
+            ("update_weights_from_disk", "not_a_weight_update_method"),
+            ("update_weights_from_distributed", "not_a_weight_update_method"),
+            ("init_weights_update_group", "not_a_weight_update_method"),
+            ("destroy_weights_update_group", "not_a_weight_update_method"),
+            ("update_weights_from_disk", "init_broadcaster"),
+            ("update_weights_from_distributed", "reload_weights"),
+            ("init_weights_update_group", "destroy_broadcaster"),
+            ("destroy_weights_update_group", "init_weight_transfer_engine"),
+        ],
+    )
+    async def test_weight_update_handlers_reject_engine_rpc_outside_their_set(
+        self, route, engine_rpc
+    ):
+        handler = self._make_rl_handler()
+        handler._paused = True
+
+        response = await getattr(handler, route)(
+            {
+                "model_path": "/models/checkpoint-44",
+                "engine_rpc": engine_rpc,
+            }
+        )
+
+        assert response["status"] == "error"
+        assert "'engine_rpc' must be one of" in response["message"]
+        handler.engine_client.collective_rpc.assert_not_awaited()
+        handler.engine_client.reset_prefix_cache.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("body", "rpc"),
+        [
+            ({}, "destroy_broadcaster"),
+            (
+                {"engine_rpc": "shutdown_weight_transfer_engine"},
+                "shutdown_weight_transfer_engine",
+            ),
+        ],
+        ids=["default-destroy-broadcaster", "native-shutdown"],
+    )
+    async def test_destroy_weights_update_group_accepts_teardown_methods(
+        self, body, rpc
+    ):
+        handler = self._make_rl_handler()
+
+        response = await handler.destroy_weights_update_group(body)
+
+        assert response == {
+            "status": "ok",
+            "message": "Weight update group destroyed",
+        }
+        handler.engine_client.collective_rpc.assert_awaited_once_with(rpc, kwargs={})
+
+    @pytest.mark.asyncio
     async def test_init_weights_update_group_succeeds_within_timeout(self):
         handler = _make_handler()
         handler._pause_lock = asyncio.Lock()

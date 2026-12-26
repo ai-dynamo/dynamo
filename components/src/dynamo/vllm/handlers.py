@@ -209,6 +209,36 @@ _DISTRIBUTED_WEIGHT_UPDATE_RESERVED_KEYS: Final = frozenset(
         "weight_version",
     }
 )
+# Engine methods each weight-update route may pass to collective_rpc: the
+# vLLM worker's own weight-transfer methods and the RL worker-extension names.
+_DISK_WEIGHT_UPDATE_RPCS: Final = frozenset(
+    {"reload_weights", "update_weights_from_path"}
+)
+_DISTRIBUTED_WEIGHT_UPDATE_RPCS: Final = frozenset(
+    {
+        "update_weights_from_path",
+        "start_weight_update",
+        "update_weights",
+        "finish_weight_update",
+    }
+)
+_INIT_WEIGHT_UPDATE_GROUP_RPCS: Final = frozenset(
+    {"init_broadcaster", "init_weight_transfer_engine"}
+)
+_DESTROY_WEIGHT_UPDATE_GROUP_RPCS: Final = frozenset(
+    {"destroy_broadcaster", "shutdown_weight_transfer_engine"}
+)
+
+
+def _engine_rpc_error(rpc: Any, allowed: frozenset[str]) -> dict | None:
+    if isinstance(rpc, str) and rpc in allowed:
+        return None
+    return {
+        "status": "error",
+        "message": f"'engine_rpc' must be one of: {', '.join(sorted(allowed))}",
+    }
+
+
 # An object sentinel cannot collide with a caller-supplied version.
 _WEIGHT_VERSION_UNDECLARED: Final = object()
 
@@ -2051,6 +2081,9 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                 "status": "error",
                 "message": "request body must be a JSON object",
             }
+        rpc = body.get("engine_rpc", "reload_weights")
+        if error := _engine_rpc_error(rpc, _DISK_WEIGHT_UPDATE_RPCS):
+            return error
         # Hold _pause_lock across the paused-state check and the weight RPC so a
         # concurrent resume cannot re-enable generation mid-update (dynamo-ops).
         async with self._pause_lock:
@@ -2067,7 +2100,6 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             if not path:
                 return {"status": "error", "message": "Missing 'model_path' in body"}
             version = body.get("weight_version", "unknown")
-            rpc = body.get("engine_rpc", "reload_weights")
             kwargs = (
                 {"weights_path": path}
                 if rpc == "reload_weights"
@@ -2124,6 +2156,9 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                     "Set 'reset_prefix_cache' to false or pause generation first."
                 ),
             }
+        rpc = body.get("engine_rpc", "update_weights_from_path")
+        if error := _engine_rpc_error(rpc, _DISTRIBUTED_WEIGHT_UPDATE_RPCS):
+            return error
         async with self._pause_lock:
             if not self._paused and not allow_unpaused:
                 return {
@@ -2135,7 +2170,6 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                     ),
                 }
             version = body.get("weight_version", "unknown")
-            rpc = body.get("engine_rpc", "update_weights_from_path")
             rpc_kwargs = {
                 k: v
                 for k, v in body.items()
@@ -2188,6 +2222,8 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                 "message": "request body must be a JSON object",
             }
         rpc = body.get("engine_rpc", "init_broadcaster")
+        if error := _engine_rpc_error(rpc, _INIT_WEIGHT_UPDATE_GROUP_RPCS):
+            return error
         kwargs = {k: v for k, v in body.items() if k != "engine_rpc"}
         async with self._pause_lock:
             try:
@@ -2230,6 +2266,8 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                 "message": "request body must be a JSON object",
             }
         rpc = body.get("engine_rpc", "destroy_broadcaster")
+        if error := _engine_rpc_error(rpc, _DESTROY_WEIGHT_UPDATE_GROUP_RPCS):
+            return error
         kwargs = {k: v for k, v in body.items() if k != "engine_rpc"}
         async with self._pause_lock:
             try:

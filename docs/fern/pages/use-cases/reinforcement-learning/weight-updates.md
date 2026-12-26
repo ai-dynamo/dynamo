@@ -92,11 +92,12 @@ For distributed vLLM updates, use the advertised group lifecycle and distributed
 
 **Experimental.** SGLang workers do not currently register with `GET /v1/rl/workers`. Set `DYN_SYSTEM_PORT` on each worker and obtain its trusted system-server URL from the framework or deployment. Do not derive that URL from the shared frontend address.
 
-SGLang exposes fixed weight-update routes under `/engine/control/*`. It also exposes `/engine/pause_generation` and `/engine/continue_generation` by default, so the integration can use them as a framework-owned update barrier without an allowlist:
+SGLang registers fixed weight-update routes under `/engine/control/*` when the worker starts with `--enable-rl`. It also exposes `/engine/pause_generation` and `/engine/continue_generation` by default, with or without `--enable-rl`, so the integration can use them as a framework-owned update barrier without an allowlist:
 
 ```bash
 DYN_SYSTEM_PORT=8081 python -m dynamo.sglang \
-  --model-path Qwen/Qwen3-0.6B
+  --model-path Qwen/Qwen3-0.6B \
+  --enable-rl
 ```
 
 After the framework gates new rollout work, update one worker with the request schema supported by the installed SGLang version:
