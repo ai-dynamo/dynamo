@@ -20,6 +20,10 @@ Two rules apply, and a type can be under both.
 | `annotations` | `LLMMetricAnnotation`, exchanged between the frontend's own stages on the response stream | None |
 | `agents`, `types`, `unified`, `systemone`, `response_merge` | Agent header capture and input-trigger classification, each API's request and response types (their engine aliases are in `dynamo_discovery::types`), the unified request view, SystemOne messages | As the messages they describe |
 
+## Parser Fallback Telemetry
+
+- When unified stream or batch response parsing fails and falls back to passing unparsed output through, log the full error chain (`format!("{error:#}")`) and increment `dynamo_frontend_parser_failures_total{family}` via `dynamo_metrics::request::record_parser_failure` with a canonical `dynamo-parsers-v2` family name (or `"unknown"`).
+
 ## Changing a type a worker reads or writes
 
 A frontend and its workers run at different versions during a rolling upgrade, there is no public spec, and the Python workers read these messages as dicts (`request["token_ids"]`). A break shows up as failed or degraded requests mid-rollout, not as a compile error.
