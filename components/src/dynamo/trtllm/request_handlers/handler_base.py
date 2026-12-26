@@ -377,17 +377,6 @@ class HandlerBase(BaseGenerativeHandler):
         self._reject_new_requests = False
         self._engine_death_shutdown: Optional[asyncio.Task] = None
 
-    def check_error(self, result: dict) -> bool:
-        """
-        Check if there is an error in the result.
-        """
-        if self.disaggregation_mode == DisaggregationMode.PREFILL:
-            return result["finish_reason"] == "error"
-        else:
-            return (
-                result["finish_reason"] == "stop" or result["finish_reason"] == "error"
-            )
-
     # ------------------------------------------------------------------
     # In-flight request tracking (used by sleep/wake)
     # ------------------------------------------------------------------
