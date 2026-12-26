@@ -250,6 +250,7 @@ def test_registration_requires_a_hint_forwarding_hicache_worker(
         use_sglang_tokenizer=False,
         model_source_uri=None,
         custom_jinja_template=None,
+        systemone_serial=False,
         use_kv_events=True,
     )
     kwargs = {"forwards_kv_hints": True} if forwards_kv_hints else {}
