@@ -5,6 +5,33 @@
 
 See [docs/backends/sglang/](../../../../docs/fern/pages/developer-guide/knowledge-base/modular-components/backends/sglang/overview.md) for documentation.
 
+## Recurrent checkpoint events
+
+For hybrid models (attention plus Mamba, Gated DeltaNet, KDA or short-conv layers),
+`DYN_SGLANG_RECURRENT_KV_EVENTS=1` makes the worker ask SGLang to publish one
+tagged `BlockStored` per cached recurrent state and a tagged `BlockRemoved` when
+the state is evicted, in each storage tier that holds it
+(`KVEventsConfig.publish_recurrent_checkpoints`, sgl-project/sglang#51647).
+SGLang has one recurrent cache group. The worker declares it to the KV event
+publisher, which publishes each state event as one `recurrent_checkpoint` event,
+as it does for vLLM's groups. The router then credits the worker only up to its
+deepest checkpoint in each tier instead of every cached attention page. The
+default remains attention-only publication; enable the option only after all
+routers, indexers, and event consumers have been upgraded to support
+`kv_cache_group` events.
+
+The option needs `--kv-events-config` with a ZMQ publisher, the radix cache, the
+local indexer (`enable_local_indexer=True`, the default), and an SGLang with
+`publish_recurrent_checkpoints`. A hybrid model that lacks any of them fails at
+startup, as does the state-agent event source: a router would wait for
+checkpoints that never arrive. A model without recurrent layers ignores the
+option. SGLang keeps states on `lcm(Mamba chunk, page_size)` token boundaries,
+and the router credits the checkpoint hashes the worker publishes, so no page
+size is required. The runtime metadata is `{"recurrent_groups": [1]}`, the shape
+vLLM publishes, and is advertised only by a worker whose KV event publisher was
+set up. Dynamo's pinned SGLang does not publish checkpoints until
+sgl-project/sglang#51647 is in it.
+
 ## KVCR-owned inventory
 
 > [!IMPORTANT]

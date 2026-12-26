@@ -718,6 +718,55 @@ def kv_events_config_with_dynamo_format(kv_events_config: str | None) -> str | N
     return json.dumps(config)
 
 
+@lru_cache(maxsize=1)
+def sglang_supports_recurrent_checkpoint_events() -> bool:
+    """Whether the installed SGLang knows ``publish_recurrent_checkpoints``.
+
+    sgl-project/sglang#51647 adds the field. Remove the probe when the minimum
+    supported SGLang carries it.
+    """
+    try:
+        from sglang.srt.disaggregation.kv_events import KVEventsConfig
+    except ImportError:
+        return False
+    return "publish_recurrent_checkpoints" in KVEventsConfig.model_fields
+
+
+def sglang_mamba_radix_cache_archs() -> frozenset[str]:
+    """SGLang's own list of architectures served with the MAMBA radix cache."""
+    try:
+        from sglang.srt.arg_groups.overrides import _MAMBA_RADIX_CACHE_ARCHS
+    except ImportError:
+        return frozenset()
+    return frozenset(_MAMBA_RADIX_CACHE_ARCHS)
+
+
+def kv_events_config_with_recurrent_checkpoints(
+    kv_events_config: str | None, *, enabled: bool
+) -> str | None:
+    """Ask SGLang to publish recurrent-state checkpoint events when opted in.
+
+    An SGLang without ``KVEventsConfig.publish_recurrent_checkpoints`` rejects
+    the unknown field, so the config is left as it is there. The publisher
+    fails for a hybrid model with a message that names the missing support; a
+    model without recurrent layers ignores the option, as on vLLM.
+    """
+    if not enabled or not kv_events_config:
+        return kv_events_config
+    try:
+        config = json.loads(kv_events_config)
+    except json.JSONDecodeError:
+        return kv_events_config
+    if (
+        not isinstance(config, dict)
+        or config.get("publisher", "null") == "null"
+        or not sglang_supports_recurrent_checkpoint_events()
+    ):
+        return kv_events_config
+    config["publish_recurrent_checkpoints"] = True
+    return json.dumps(config)
+
+
 @lru_cache(maxsize=32)
 def _dp_rank_keyword(async_generate: Any) -> str:
     try:

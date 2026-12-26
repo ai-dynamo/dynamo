@@ -4034,6 +4034,182 @@ mod tests {
         );
     }
 
+    /// What a worker's normalizer reads from an SGLang scheduler that runs with
+    /// `publish_recurrent_checkpoints` (sgl-project/sglang#51647) and
+    /// `format=dynamo`: attention pages carry token ids and no group; a cached
+    /// recurrent state is one `kind=mamba` `group_idx=1` store at the last page
+    /// hash of its node, without token ids, and its eviction is a removal of
+    /// that hash. SGLang reports both for each tier that holds the page or state.
+    fn sglang_event(event: serde_json::Value) -> dynamo_kv_events::zmq_wire::RawKvEvent {
+        use dynamo_kv_events::zmq_wire::decode_event_batch;
+
+        let wire = rmp_serde::to_vec_named(&serde_json::json!([0.0, [event], 0])).unwrap();
+        decode_event_batch(&wire).unwrap().events.remove(0)
+    }
+
+    fn sglang_attention_store(medium: &str) -> dynamo_kv_events::zmq_wire::RawKvEvent {
+        sglang_event(serde_json::json!({
+            "type": "BlockStored", "block_hashes": [11, 12, 13, 14],
+            "parent_block_hash": null, "token_ids": (0..64).collect::<Vec<u32>>(),
+            "block_size": 16, "lora_id": null, "medium": medium,
+            "cache_salt": null, "session_id": null, "lora_name": null
+        }))
+    }
+
+    fn sglang_state_store(medium: &str, block_size: u32) -> dynamo_kv_events::zmq_wire::RawKvEvent {
+        sglang_event(serde_json::json!({
+            "type": "BlockStored", "block_hashes": [14], "parent_block_hash": 13,
+            "token_ids": [], "block_size": block_size, "lora_id": null,
+            "medium": medium, "group_idx": 1, "kv_cache_spec_kind": "mamba"
+        }))
+    }
+
+    fn sglang_state_removal(medium: &str) -> dynamo_kv_events::zmq_wire::RawKvEvent {
+        sglang_event(serde_json::json!({
+            "type": "BlockRemoved", "block_hashes": [14], "medium": medium,
+            "group_idx": 1, "kv_cache_spec_kind": "mamba"
+        }))
+    }
+
+    #[test]
+    fn sglang_state_events_reach_presence_as_one_checkpoint_at_the_last_page() {
+        use dynamo_kv_events::zmq_wire::ZmqEventNormalizer;
+
+        let worker = WorkerWithDpRank::new(9, 0);
+        let owner = ResidencyOwner::worker(worker);
+
+        // Without the declared group the tagged events are dropped, and the
+        // attention pages are all the router sees, as before.
+        let mut dense = ZmqEventNormalizer::new(16);
+        assert!(
+            dense
+                .normalize(sglang_attention_store("GPU"), 1, worker)
+                .is_some()
+        );
+        assert!(
+            dense
+                .preprocess(sglang_state_store("GPU", 16), worker)
+                .is_none()
+        );
+
+        let mut normalizer = ZmqEventNormalizer::new(16).with_recurrent_groups(Some(vec![1]));
+        let presence = KvCacheGroupResidency::new();
+        presence.declare_layout(owner);
+        let attention = normalizer
+            .normalize(sglang_attention_store("GPU"), 1, worker)
+            .unwrap()
+            .into_router_event()
+            .unwrap();
+        assert!(attention.targets_primary().unwrap());
+        assert!(attention.kv_cache_group.is_none());
+        assert!(!presence.apply(&attention), "attention is not presence");
+
+        // One group, so the one state event is already the checkpoint.
+        let store = normalizer
+            .normalize(sglang_state_store("GPU", 16), 2, worker)
+            .unwrap()
+            .into_router_event()
+            .unwrap();
+        assert!(!store.targets_primary().unwrap());
+        assert_eq!(store.residency_owner().unwrap(), owner);
+        assert_eq!(
+            store.kv_cache_group.unwrap().kind,
+            KvCacheGroupKind::RecurrentCheckpoint
+        );
+        let KvCacheEventData::Stored(data) = &store.event.data else {
+            panic!("checkpoint store");
+        };
+        assert_eq!(data.blocks.len(), 1);
+        assert_eq!(data.blocks[0].block_hash, ExternalSequenceBlockHash(14));
+        assert!(presence.apply(&store));
+        let checkpoint_at = |hash: u64, tier: StorageTier| {
+            let mut view = presence.read_view();
+            view.track_owner(owner);
+            owners_at(&view, ExternalSequenceBlockHash(hash), tier).any(|known| known == owner)
+        };
+        assert!(presence.is_hybrid(worker));
+        assert!(checkpoint_at(14, StorageTier::Device), "at the last page");
+        assert!(!checkpoint_at(13, StorageTier::Device), "no state earlier");
+
+        // A tombstone withdraws it; the engine's repeat names nothing more.
+        let removal = normalizer
+            .normalize(sglang_state_removal("GPU"), 3, worker)
+            .unwrap()
+            .into_router_event()
+            .unwrap();
+        presence.apply(&removal);
+        assert!(presence.is_hybrid(worker));
+        assert!(!checkpoint_at(14, StorageTier::Device));
+        assert!(
+            normalizer
+                .normalize(sglang_state_removal("GPU"), 4, worker)
+                .is_none(),
+            "the checkpoint was already gone"
+        );
+
+        // The router block is the engine's page: a state stored at another
+        // size is not a checkpoint of this worker's blocks.
+        assert!(
+            normalizer
+                .normalize(sglang_state_store("GPU", 8), 5, worker)
+                .is_none()
+        );
+    }
+
+    /// SGLang reports a state for each tier that holds it, and its attention
+    /// pages for the same tiers. The table keeps one set of tiers per hash, so
+    /// the GPU and host checkpoints come and go independently, with no
+    /// router change for the host tier.
+    #[test]
+    fn sglang_checkpoints_are_kept_per_storage_tier() {
+        use dynamo_kv_events::zmq_wire::ZmqEventNormalizer;
+
+        let worker = WorkerWithDpRank::new(9, 0);
+        let owner = ResidencyOwner::worker(worker);
+        let mut normalizer = ZmqEventNormalizer::new(16).with_recurrent_groups(Some(vec![1]));
+        let presence = KvCacheGroupResidency::new();
+        presence.declare_layout(owner);
+        let mut next_id = 0;
+        let mut apply = |raw| {
+            next_id += 1;
+            normalizer
+                .normalize(raw, next_id, worker)
+                .map(|event| event.into_router_event().unwrap())
+                .map(|event| presence.apply(&event))
+        };
+        let held = |tier: StorageTier| {
+            let mut view = presence.read_view();
+            view.track_owner(owner);
+            owners_at(&view, ExternalSequenceBlockHash(14), tier).any(|known| known == owner)
+        };
+
+        // Host-tier attention pages are attention events: no presence.
+        assert_eq!(apply(sglang_attention_store("CPU_PINNED")), Some(false));
+        assert!(!held(StorageTier::HostPinned));
+
+        // A host copy of the state is a host-tier checkpoint, not a GPU one.
+        assert_eq!(apply(sglang_state_store("CPU_PINNED", 16)), Some(true));
+        assert!(held(StorageTier::HostPinned));
+        assert!(!held(StorageTier::Device));
+
+        // Then the GPU copy as well.
+        assert_eq!(apply(sglang_state_store("GPU", 16)), Some(true));
+        assert!(held(StorageTier::HostPinned) && held(StorageTier::Device));
+
+        // A GPU tombstone leaves the host checkpoint, and the reverse.
+        assert_eq!(apply(sglang_state_removal("GPU")), Some(true));
+        assert!(held(StorageTier::HostPinned));
+        assert!(!held(StorageTier::Device));
+        assert_eq!(apply(sglang_state_store("GPU", 16)), Some(true));
+        assert_eq!(apply(sglang_state_removal("CPU_PINNED")), Some(true));
+        assert!(held(StorageTier::Device));
+        assert!(!held(StorageTier::HostPinned));
+
+        // A removal for a tier that never held the state names nothing.
+        assert_eq!(apply(sglang_state_removal("CPU_PINNED")), None);
+        assert!(presence.is_hybrid(worker));
+    }
+
     /// Routers used to keep one residency per recurrent group and call a
     /// checkpoint complete where every group was resident in one tier. Now the
     /// worker joins the groups and this table only records its events. Drive
