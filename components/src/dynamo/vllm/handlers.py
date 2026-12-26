@@ -43,6 +43,7 @@ from vllm.inputs import EmbedsPrompt, TextPrompt, TokensPrompt
 from vllm.lora.request import LoRARequest
 from vllm.outputs import RequestOutput
 from vllm.renderers.embed_utils import safe_load_prompt_embeds
+from vllm.renderers.inputs.preprocess import extract_prompt_len
 from vllm.sampling_params import (
     RequestOutputKind,
     SamplingParams,
@@ -121,6 +122,7 @@ from .constants import MX_LOAD_FORMATS, DisaggregationMode, EmbeddingTransferMod
 from .dp_topology import get_dp_range_for_worker
 from .engine_generate import (
     adapt_engine_generate_request,
+    default_max_tokens,
     explicit_generation_max_tokens,
     publish_engine_generate_capability,
     publish_json_multimodal_capability,
@@ -4225,10 +4227,46 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         return_token_ids = (
             engine_generate_input is not None and engine_generate_input.return_token_ids
         )
-        if return_token_ids and prompt.get("multi_modal_data"):
-            # Expand the images to return their token positions in the prompt.
-            # This caches the images, so only do it once all checks passed.
-            (prompt,) = await self.engine_client.renderer.render_cmpl_async([prompt])
+        resolve_max_tokens = (
+            engine_generate_input is not None
+            and engine_generate_input.max_tokens_after_render
+        )
+        newly_sent_mm_hashes = _newly_sent_mm_hashes(prompt)
+        mm_data = prompt.get("multi_modal_data")
+        if (return_token_ids or resolve_max_tokens) and mm_data:
+            mm_items = {
+                modality: items if isinstance(items, list) else [items]
+                for modality, items in mm_data.items()
+            }
+            uses_sender_cache = any(
+                item is None for items in mm_items.values() for item in items
+            ) or any(
+                uuid is not None
+                for uuids in (request.get("multi_modal_uuids") or {}).values()
+                for uuid in uuids
+            )
+            # Client UUIDs must seed the same cache that UUID-only requests read.
+            render = self.engine_client.renderer.render_cmpl_async(
+                [prompt], skip_mm_cache=not uses_sender_cache
+            )
+            if uses_sender_cache:
+                render_task = asyncio.create_task(render)
+                try:
+                    (prompt,) = await asyncio.shield(render_task)
+                except asyncio.CancelledError as cancellation:
+                    # Executor writes must finish before rejection cleanup.
+                    try:
+                        (rendered,) = await asyncio.shield(render_task)
+                    except Exception:
+                        raise cancellation
+                    self.engine_client.renderer.queue_mm_cache_invalidations(
+                        _newly_sent_mm_hashes(rendered)
+                    )
+                    raise
+                newly_sent_mm_hashes = _newly_sent_mm_hashes(prompt)
+            else:
+                (prompt,) = await render
+        engine_output_seen = False
 
         with (
             closing(artifact_session) if artifact_session is not None else nullcontext()
@@ -4255,6 +4293,19 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 accumulated_token_ids: dict[int, list[int]] = {}
                 accumulated_log_probs: dict[int, list[float]] = {}
                 try:
+                    if resolve_max_tokens:
+                        vllm_config = self.engine_client.vllm_config
+                        sampling_params.max_tokens = default_max_tokens(
+                            vllm_config,
+                            self.default_sampling_params,
+                            extract_prompt_len(vllm_config.model_config, prompt),
+                            self.max_output_tokens,
+                        )
+                        sampling_params.max_tokens = cap_output_tokens(
+                            sampling_params.max_tokens,
+                            self.max_output_tokens,
+                            sampling_params.min_tokens,
+                        )
                     async for tok in self.generate_tokens(
                         prompt,
                         sampling_params,
@@ -4279,6 +4330,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                             or _nvext_extra_field_requested(request, "routed_experts")
                         ),
                     ):
+                        engine_output_seen = True
                         if artifact_forced_logprobs:
                             if client_logprob_width is None:
                                 tok = {
@@ -4312,6 +4364,11 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 except EngineDeadError as e:
                     self._shutdown_on_engine_dead(e, request_id)
                 finally:
+                    if newly_sent_mm_hashes and not engine_output_seen:
+                        # The engine may lack these images; resend them next time.
+                        self.engine_client.renderer.queue_mm_cache_invalidations(
+                            newly_sent_mm_hashes
+                        )
                     if artifact_session is not None:
                         artifact_session.close()
 
@@ -4686,6 +4743,34 @@ class PrefillWorkerHandler(BaseWorkerHandler):
         return disaggregated_params if disaggregated_params else None
 
 
+def _newly_sent_mm_hashes(prompt: Any) -> list[str]:
+    if not isinstance(prompt, dict):
+        return []
+    return [
+        mm_hash
+        for modality, hashes in prompt.get("mm_hashes", {}).items()
+        for mm_hash, kwargs in zip(
+            hashes, prompt.get("mm_kwargs", {}).get(modality, [])
+        )
+        if kwargs is not None and mm_hash is not None
+    ]
+
+
+def _chat_embedding_uses_sender_cache(request: dict) -> bool:
+    messages = request["messages"]
+    conversations = (
+        messages if messages and isinstance(messages[0], list) else [messages]
+    )
+    return any(
+        part.get("uuid") is not None
+        for conversation in conversations
+        for message in conversation
+        if isinstance(message, dict) and isinstance(message.get("content"), list)
+        for part in message["content"]
+        if isinstance(part, dict)
+    )
+
+
 class EmbeddingWorkerHandler:
     """Standalone handler for OpenAI /v1/embeddings requests on vLLM.
 
@@ -4872,11 +4957,31 @@ class EmbeddingWorkerHandler:
                 )
             else:
                 tok_params = chat_request.build_tok_params(model_config)
-            _, engine_prompts = await renderer.render_chat_async(
+            use_sender_cache = _chat_embedding_uses_sender_cache(request)
+            render = renderer.render_chat_async(
                 conversations,
                 chat_params,
                 tok_params,
+                skip_mm_cache=not use_sender_cache,
             )
+            if use_sender_cache:
+                # Retain executor work until its cache writes finish, so a
+                # stopped render cannot add entries after cleanup.
+                render_task = asyncio.create_task(render)
+                try:
+                    _, engine_prompts = await asyncio.shield(render_task)
+                except asyncio.CancelledError:
+                    _, discarded_prompts = await render_task
+                    hashes = [
+                        mm_hash
+                        for prompt in discarded_prompts
+                        for mm_hash in _newly_sent_mm_hashes(prompt)
+                    ]
+                    if hashes:
+                        renderer.queue_mm_cache_invalidations(hashes)
+                    raise
+            else:
+                _, engine_prompts = await render
         except VLLMClientError as e:
             raise vllm_client_error_to_http_error(e) from e
         # The other errors vLLM's server answers with 400 (pydantic's
@@ -4895,7 +5000,9 @@ class EmbeddingWorkerHandler:
         raced against the request stopping and the worker shutting down; when
         either wins, the render is canceled and nothing is encoded. Media
         already handed to vLLM's decode thread pool finishes decoding in the
-        background. Raises Cancelled if the request stopped (an empty stream
+        background. A render using client UUIDs is drained before its new
+        sender-cache entries are invalidated. Raises Cancelled if the request
+        stopped (an empty stream
         would aggregate to a successful response with no embeddings), and
         EngineShutdown on shutdown.
         """
@@ -4918,6 +5025,18 @@ class EmbeddingWorkerHandler:
             # doesn't log it as never retrieved.
             await asyncio.gather(*waiters, return_exceptions=True)
 
+        stopping = (
+            shutdown_task is not None and shutdown_task in done
+        ) or stopped in done
+        if stopping and not render_task.cancelled() and render_task.exception() is None:
+            if _chat_embedding_uses_sender_cache(request):
+                hashes = [
+                    mm_hash
+                    for prompt in render_task.result()
+                    for mm_hash in _newly_sent_mm_hashes(prompt)
+                ]
+                if hashes:
+                    self.engine_client.renderer.queue_mm_cache_invalidations(hashes)
         if shutdown_task is not None and shutdown_task in done:
             raise EngineShutdown("Engine was shut down during embedding.")
         if stopped in done:
@@ -5080,10 +5199,22 @@ class EmbeddingWorkerHandler:
 
                 # Input vLLM rejects here (e.g. a conversation that renders
                 # to an empty prompt) is a client error, as with ``vllm serve``.
-                async for out in _translate_vllm_client_errors(
-                    self.engine_client.encode(**encode_kwargs), request, request_id
-                ):
-                    final_output = out
+                try:
+                    async for out in _translate_vllm_client_errors(
+                        self.engine_client.encode(**encode_kwargs), request, request_id
+                    ):
+                        final_output = out
+                finally:
+                    if (
+                        final_output is None
+                        and messages is not None
+                        and _chat_embedding_uses_sender_cache(request)
+                    ):
+                        hashes = _newly_sent_mm_hashes(encode_arg)
+                        if hashes:
+                            self.engine_client.renderer.queue_mm_cache_invalidations(
+                                hashes
+                            )
             if final_output is None:
                 raise RuntimeError(
                     f"vLLM engine.encode produced no output for input index {idx}"

@@ -119,7 +119,12 @@ impl GenerateContentPart {
             (None, Some(_)) if kind != "image_url" => Err(format!(
                 "UUID-only cache reuse is not supported for {kind}; provide a media url."
             )),
-            (Some(url), _) if url.starts_with("data:") && url.len() > max_data_url_bytes() => {
+            (Some(url), _)
+                if url
+                    .get(..5)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+                    && url.len() > max_data_url_bytes() =>
+            {
                 Err(format!(
                     "{kind} data: URL is {} bytes, exceeds the {}-byte limit. To raise the limit, \
                      set DYN_MM_MAX_DATA_URL_MB (in megabytes) on both the frontend and the workers.",

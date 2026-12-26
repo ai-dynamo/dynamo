@@ -2140,7 +2140,8 @@ def _lru_engine_client(input_processor) -> SimpleNamespace:
     return SimpleNamespace(
         input_processor=input_processor,
         renderer=SimpleNamespace(
-            mm_processor_cache=MagicMock(spec=LruKeyReplicatedSenderCache)
+            mm_processor_cache=MagicMock(spec=LruKeyReplicatedSenderCache),
+            _drain_mm_cache_invalidations=MagicMock(),
         ),
     )
 
@@ -2350,7 +2351,8 @@ class _SenderCacheRenderer(SimpleNamespace):
     """
 
     queue_mm_cache_invalidations = BaseRenderer.queue_mm_cache_invalidations
-    drain_mm_cache_invalidations = BaseRenderer._drain_mm_cache_invalidations
+    _drain_mm_cache_invalidations = BaseRenderer._drain_mm_cache_invalidations
+    drain_mm_cache_invalidations = _drain_mm_cache_invalidations
 
     def update_mm_cache_stats(self) -> None:
         pass
