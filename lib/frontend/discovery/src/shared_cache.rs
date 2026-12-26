@@ -11,6 +11,7 @@
 //!    SGLang uses for the configured TP/PP/MLA layout.
 //! 4. Tracks those object keys from the Mooncake master's KV event stream.
 
+use std::collections::HashSet;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -174,20 +175,55 @@ struct MooncakePage<'a> {
     block_hash: ExternalSequenceBlockHash,
 }
 
-fn mooncake_page(object_key: &str) -> Option<MooncakePage<'_>> {
-    let mut offset = 0;
-    for part in object_key.split('_') {
-        offset += part.len();
-        if part.len() == 64 && part.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            let block_hash = u64::from_str_radix(&part[..16], 16).ok()?;
-            return Some(MooncakePage {
-                logical_key: &object_key[..offset],
-                block_hash: ExternalSequenceBlockHash(block_hash),
-            });
+/// Built once per runtime layout. One tenant may share the stream across models.
+struct MooncakeEventScope {
+    tenant: Arc<str>,
+    layout: MooncakeKeyLayout,
+    prefix: String,
+    suffixes: HashSet<String>,
+}
+
+impl MooncakeEventScope {
+    fn new(config: &SglangHicacheMooncakeConfig) -> Self {
+        let layout = config.key_layout();
+        let suffixes = match layout {
+            MooncakeKeyLayout::Hicache => expand_physical_keys("", config).into_iter().collect(),
+            MooncakeKeyLayout::Linker => HashSet::new(),
+        };
+        Self {
+            tenant: config.tenant_id().into(),
+            layout,
+            prefix: maybe_prefix_key("", config.effective_key_prefix()),
+            suffixes,
         }
-        offset += 1;
     }
-    None
+
+    fn page<'a>(&self, key: &'a str) -> Option<MooncakePage<'a>> {
+        // Match the complete prefix, including its separator. The hash must
+        // follow immediately, even when a prefix itself contains underscores.
+        let (hash, suffix) = key.strip_prefix(&self.prefix)?.split_at_checked(64)?;
+        let valid_suffix = match self.layout {
+            MooncakeKeyLayout::Hicache => self.suffixes.contains(suffix),
+            MooncakeKeyLayout::Linker => {
+                // A longer prefix can itself contain a page-sized hex field.
+                // Reject ambiguous keys instead of crediting the wrong page.
+                (suffix.is_empty() || suffix.starts_with('_'))
+                    && !suffix
+                        .split('_')
+                        .any(|part| part.len() == 64 && part.bytes().all(|b| b.is_ascii_hexdigit()))
+            }
+        };
+        if !valid_suffix {
+            return None;
+        }
+        if !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return None;
+        }
+        Some(MooncakePage {
+            logical_key: &key[..key.len() - suffix.len()],
+            block_hash: ExternalSequenceBlockHash(u64::from_str_radix(&hash[..16], 16).ok()?),
+        })
+    }
 }
 
 /// Which presence set a Mooncake config's object keys feed.
@@ -436,13 +472,13 @@ impl HicacheSharedKvCache {
 
     fn apply_batch(
         &self,
-        tenant: &Arc<str>,
-        layout: MooncakeKeyLayout,
+        scope: &MooncakeEventScope,
         sequence: u64,
         events: Vec<MooncakeObjectEvent>,
     ) {
-        // SGLang's ZmqEventPublisher increments this sequence once per published batch, so a
-        // non-consecutive value means one or more whole batches were missed.
+        // The sequence covers all models. Even a fully filtered batch must
+        // advance it, and a gap can hide a local removal.
+        let tenant = &scope.tenant;
         let has_previous = self.has_sequence.swap(true, Ordering::AcqRel);
         let previous = self.last_sequence.swap(sequence, Ordering::AcqRel);
         if has_previous && sequence == previous {
@@ -459,6 +495,7 @@ impl HicacheSharedKvCache {
 
         let session_index = self.session_index.load_full();
         let mut session_updates = MooncakeSessionUpdates::default();
+        let mut saw_store = false;
         for event in events {
             // Legacy publishers omit the tenant for default-tenant objects.
             if tenant_or_default(&event.tenant_id) != tenant.as_ref() {
@@ -473,8 +510,25 @@ impl HicacheSharedKvCache {
             let Some(object_key) = event.object_key else {
                 continue;
             };
-            let page = mooncake_page(&object_key);
-            if let (Some(index), Some(page)) = (&session_index, page) {
+            let Some(page) = scope.page(&object_key) else {
+                continue;
+            };
+            let group_id = event.group_id.filter(|id| !id.is_empty());
+            let group_matches = group_id
+                .as_deref()
+                .is_some_and(|id| id.strip_prefix("sglang-hicache:") == Some(page.logical_key));
+            if event.event_type == "stored" && group_id.is_some() && !group_matches {
+                continue;
+            }
+            saw_store |= event.event_type == "stored";
+            // On removal the physical key is authoritative, including for
+            // publishers that omit or mislabel the group.
+            let group_id = if event.event_type == "removed" && !group_matches {
+                Some(format!("sglang-hicache:{}", page.logical_key))
+            } else {
+                group_id
+            };
+            if let Some(index) = &session_index {
                 let tier = mooncake_session_tier(event.medium.as_deref());
                 match (event.event_type.as_str(), event.session_id.as_deref()) {
                     ("stored", Some(session_id)) if !session_id.is_empty() => {
@@ -486,24 +540,22 @@ impl HicacheSharedKvCache {
             }
             // Only the set the active layout's lookup reads is filled, so unused entries
             // never count toward the size limit.
-            match layout {
+            match scope.layout {
                 MooncakeKeyLayout::Linker => {
                     // A page counts as present once its first component is stored, while
                     // SGLang's `batch_exists_v2` needs every component to restore it, so a
                     // page is over-credited for the rest of its write. A routing hint can
                     // tolerate that window.
-                    if let Some(page) = page {
-                        let page_key = (Arc::clone(tenant), page.logical_key.to_string());
-                        match event.event_type.as_str() {
-                            "stored" => {
-                                self.present_pages.insert(page_key);
-                            }
-                            "removed" => {
-                                // Any missing component makes the page unrestorable.
-                                self.present_pages.remove(&page_key);
-                            }
-                            _ => {}
+                    let page_key = (Arc::clone(tenant), page.logical_key.to_string());
+                    match event.event_type.as_str() {
+                        "stored" => {
+                            self.present_pages.insert(page_key);
                         }
+                        "removed" => {
+                            // Any missing component makes the page unrestorable.
+                            self.present_pages.remove(&page_key);
+                        }
+                        _ => {}
                     }
                 }
                 MooncakeKeyLayout::Hicache => {
@@ -521,28 +573,17 @@ impl HicacheSharedKvCache {
                     }
                 }
             }
-            // Group verification is a fast path for both layouts.
-            let group_id = event
-                .group_id
-                .filter(|id| !id.is_empty())
-                .map(|id| (Arc::clone(tenant), id));
-            match event.event_type.as_str() {
-                "stored" => {
-                    if let Some(group_id) = group_id {
-                        self.group_states.insert(group_id, (sequence, false));
+            if let Some(group_id) = group_id {
+                let group = (Arc::clone(tenant), group_id);
+                match event.event_type.as_str() {
+                    "stored" => {
+                        self.group_states.insert(group, (sequence, false));
                     }
-                }
-                "removed" => {
-                    if let Some(group_id) = group_id {
-                        self.group_states.remove(&group_id);
-                    } else {
-                        // An older Mooncake publisher may omit `group_id` on removal. Clearing
-                        // all verified groups is conservative and prevents a stale group
-                        // fast-path hit.
-                        self.group_states.clear();
+                    "removed" => {
+                        self.group_states.remove(&group);
                     }
+                    _ => {}
                 }
-                _ => {}
             }
         }
         session_updates.flush(session_index.as_deref());
@@ -557,7 +598,10 @@ impl HicacheSharedKvCache {
             );
         }
 
-        self.clear_if_index_too_large(MAX_MOONCAKE_INDEX_ENTRIES);
+        // Counting entries locks every shard. Only accepted stores can grow the index.
+        if saw_store {
+            self.clear_if_index_too_large(MAX_MOONCAKE_INDEX_ENTRIES);
+        }
     }
 
     /// Drops every object the cache knows about, including the session frontiers it
@@ -602,7 +646,7 @@ impl HicacheSharedKvCache {
 
     async fn run_subscriber(mut self, cancellation_token: CancellationToken) {
         loop {
-            let (config, endpoint) = loop {
+            let (mut config, endpoint) = loop {
                 if let Some(resolved) = self.resolve_mooncake_config_and_endpoint() {
                     break resolved;
                 }
@@ -618,8 +662,7 @@ impl HicacheSharedKvCache {
                 }
             };
 
-            let mut tenant: Arc<str> = config.tenant_id().into();
-            let mut layout = config.key_layout();
+            let mut scope = MooncakeEventScope::new(&config);
             self.clear();
             let mut socket = match connect_sub_socket(&endpoint, None).await {
                 Ok(socket) => socket,
@@ -636,22 +679,28 @@ impl HicacheSharedKvCache {
 
             loop {
                 tokio::select! {
+                    biased;
                     _ = cancellation_token.cancelled() => return,
                     result = self.runtime_configs.changed() => {
                         if result.is_err() {
                             self.clear();
                             return;
                         }
-                        let Some((config, next_endpoint)) = self.resolve_mooncake_config_and_endpoint() else {
+                        let Some((next_config, next_endpoint)) = self.resolve_mooncake_config_and_endpoint() else {
                             self.clear();
                             break;
                         };
-                        tenant = config.tenant_id().into();
-                        layout = config.key_layout();
                         if next_endpoint != endpoint {
                             self.clear();
                             tracing::info!(%endpoint, %next_endpoint, "Mooncake KV event endpoint changed; reconnecting");
                             break;
+                        }
+                        // A lookup may already have observed the change and cleared
+                        // the index while the old subscription was still active.
+                        if !config.has_same_layout(&next_config) {
+                            self.clear();
+                            config = next_config;
+                            scope = MooncakeEventScope::new(&config);
                         }
                     }
                     message = socket.next() => {
@@ -670,7 +719,7 @@ impl HicacheSharedKvCache {
                         };
                         match parse_mooncake_event_frames(&frames) {
                             Ok((sequence, events)) => {
-                                self.apply_batch(&tenant, layout, sequence, events)
+                                self.apply_batch(&scope, sequence, events)
                             }
                             Err(error) => {
                                 self.record_subscriber_error();
@@ -895,6 +944,10 @@ fn expand_actual_query_keys(
     config: &SglangHicacheMooncakeConfig,
 ) -> Vec<String> {
     let logical_key = maybe_prefix_key(logical_page_hash, config.effective_key_prefix());
+    expand_physical_keys(&logical_key, config)
+}
+
+fn expand_physical_keys(logical_key: &str, config: &SglangHicacheMooncakeConfig) -> Vec<String> {
     let pp_size = config.pp_size.max(1);
 
     if config.is_mla_model {
@@ -991,6 +1044,21 @@ mod tests {
         runtime_watch_with_config_and_sender(config).0
     }
 
+    impl HicacheSharedKvCache {
+        fn apply_events(&self, sequence: u64, events: Vec<MooncakeObjectEvent>) {
+            let (config, _) = self.resolve_mooncake_config_and_endpoint().unwrap();
+            self.apply_batch(&MooncakeEventScope::new(&config), sequence, events);
+        }
+    }
+
+    fn linker_config(prefix: &str) -> SglangHicacheMooncakeConfig {
+        SglangHicacheMooncakeConfig {
+            key_layout: Some("linker".into()),
+            key_prefix: Some(prefix.into()),
+            ..mooncake_config()
+        }
+    }
+
     async fn hits(cache: &HicacheSharedKvCache) -> u32 {
         cache
             .check_blocks(&[1, 2, 3, 4], 4, None)
@@ -1063,9 +1131,7 @@ mod tests {
             tenant_id: "default".to_string(),
             ..Default::default()
         };
-        cache.apply_batch(
-            &"default".into(),
-            MooncakeKeyLayout::Linker,
+        cache.apply_events(
             1,
             vec![event("stored", "deepseek_v4_c4"), event("stored", "swa")],
         );
@@ -1076,12 +1142,7 @@ mod tests {
         assert_eq!(hits.ranges(), vec![Range { start: 0, end: 1 }]);
 
         // Losing any component makes the page unrestorable.
-        cache.apply_batch(
-            &"default".into(),
-            MooncakeKeyLayout::Linker,
-            2,
-            vec![event("removed", "swa")],
-        );
+        cache.apply_events(2, vec![event("removed", "swa")]);
         let hits = cache
             .check_blocks(&[1, 2, 3, 4, 5, 6, 7, 8], 4, None)
             .await
@@ -1091,16 +1152,17 @@ mod tests {
 
     #[test]
     fn test_mooncake_page_drops_rank_and_component_suffix() {
+        let scope = MooncakeEventScope::new(&linker_config("Org-Model"));
         let hash = "ab".repeat(32);
-        let key = format!("deepseek-ai-DeepSeek-V4-Flash_{hash}_cp0_pp0_deepseek_v4_c4_indexer");
+        let key = format!("Org-Model_{hash}_cp0_pp0_deepseek_v4_c4_indexer");
         assert_eq!(
-            mooncake_page(&key),
+            scope.page(&key),
             Some(MooncakePage {
-                logical_key: format!("deepseek-ai-DeepSeek-V4-Flash_{hash}").as_str(),
+                logical_key: format!("Org-Model_{hash}").as_str(),
                 block_hash: ExternalSequenceBlockHash(0xabab_abab_abab_abab),
             })
         );
-        assert_eq!(mooncake_page("sglang_mooncake_store_warmup_key0"), None);
+        assert_eq!(scope.page("sglang_mooncake_store_warmup_key0"), None);
     }
 
     #[test]
@@ -1119,7 +1181,7 @@ mod tests {
             )
             .unwrap();
 
-        let key = |hash: u64| format!("M_{hash:016x}{}_cp0_pp0_deepseek_v4_c4", "0".repeat(48));
+        let key = |hash: u64| format!("{hash:016x}{}_0_k", "0".repeat(48));
         let stored = |hash: u64| MooncakeObjectEvent {
             event_type: "stored".to_string(),
             object_key: Some(key(hash)),
@@ -1128,12 +1190,11 @@ mod tests {
             medium: Some("cpu".to_string()),
             session_id: Some("sess-b".to_string()),
         };
-        cache.apply_batch(
-            &"default".into(),
-            MooncakeKeyLayout::Hicache,
-            1,
-            vec![stored(0x1111), stored(0x3333)],
-        );
+        let foreign = MooncakeObjectEvent {
+            object_key: Some(format!("other_{}", key(0x2222))),
+            ..stored(0x2222)
+        };
+        cache.apply_events(1, vec![stored(0x1111), stored(0x3333), foreign]);
 
         let shared: Vec<_> = index
             .get_session_residency("sess-b")
@@ -1147,7 +1208,8 @@ mod tests {
 
     #[test]
     fn test_clear_and_cleared_event_drop_mooncake_session_frontiers_and_pages() {
-        let cache = HicacheSharedKvCache::new(runtime_watch_with_config(mooncake_config()));
+        let cache =
+            HicacheSharedKvCache::new(runtime_watch_with_config(linker_config("Org-Model")));
         let index = Arc::new(SessionPrefixIndexer::new());
         cache.attach_session_prefix_index(Arc::clone(&index));
         let device = WorkerWithDpRank::new(3, 0);
@@ -1168,7 +1230,6 @@ mod tests {
             session_id: Some("sess-c".to_string()),
             ..Default::default()
         };
-        let tenant: Arc<str> = "default".into();
         let mooncake_residency = |index: &SessionPrefixIndexer| {
             index
                 .get_session_residency("sess-c")
@@ -1178,7 +1239,7 @@ mod tests {
         };
 
         // Linker events fill only the page set the linker lookup reads.
-        cache.apply_batch(&tenant, MooncakeKeyLayout::Linker, 1, vec![stored()]);
+        cache.apply_events(1, vec![stored()]);
         assert_eq!(mooncake_residency(&index), 1);
         assert_eq!(cache.present_pages.len(), 1);
         assert!(cache.present_keys.is_empty());
@@ -1191,11 +1252,9 @@ mod tests {
         assert_eq!(index.get_session_frontiers("sess-c").len(), 1);
 
         // A store-wide `cleared` event resets both views too.
-        cache.apply_batch(&tenant, MooncakeKeyLayout::Linker, 1, vec![stored()]);
+        cache.apply_events(1, vec![stored()]);
         assert_eq!(mooncake_residency(&index), 1);
-        cache.apply_batch(
-            &tenant,
-            MooncakeKeyLayout::Linker,
+        cache.apply_events(
             2,
             vec![MooncakeObjectEvent {
                 event_type: "cleared".to_string(),
@@ -1210,7 +1269,8 @@ mod tests {
 
     #[test]
     fn test_mooncake_session_events_update_session_prefix_index() {
-        let cache = HicacheSharedKvCache::new(runtime_watch_with_config(mooncake_config()));
+        let cache =
+            HicacheSharedKvCache::new(runtime_watch_with_config(linker_config("Org-Model")));
         let index = Arc::new(SessionPrefixIndexer::new());
         cache.attach_session_prefix_index(Arc::clone(&index));
 
@@ -1218,7 +1278,9 @@ mod tests {
         let key = format!("Org-Model_{page_hash}_tp0_cp0_pp0_k");
         let block_hash = ExternalSequenceBlockHash(0xfeed_beef);
         assert_eq!(
-            mooncake_page(&key).map(|page| page.block_hash),
+            MooncakeEventScope::new(&linker_config("Org-Model"))
+                .page(&key)
+                .map(|page| page.block_hash),
             Some(block_hash)
         );
 
@@ -1231,12 +1293,7 @@ mod tests {
             session_id: session_id.map(str::to_string),
         };
 
-        cache.apply_batch(
-            &"default".into(),
-            MooncakeKeyLayout::Hicache,
-            1,
-            vec![event("stored", Some("sess-a"))],
-        );
+        cache.apply_events(1, vec![event("stored", Some("sess-a"))]);
         let residency = index.get_session_residency("sess-a");
         assert_eq!(residency.len(), 1);
         let (owner, tier, node) = residency[0];
@@ -1261,12 +1318,7 @@ mod tests {
             medium: Some("disk".to_string()),
             ..event(event_type, session_id)
         };
-        cache.apply_batch(
-            &"default".into(),
-            MooncakeKeyLayout::Hicache,
-            2,
-            vec![on_disk("stored", Some("sess-a"))],
-        );
+        cache.apply_events(2, vec![on_disk("stored", Some("sess-a"))]);
         assert_eq!(
             tiers(&index),
             vec![
@@ -1275,23 +1327,13 @@ mod tests {
             ]
         );
 
-        cache.apply_batch(
-            &"default".into(),
-            MooncakeKeyLayout::Hicache,
-            3,
-            vec![event("removed", None)],
-        );
+        cache.apply_events(3, vec![event("removed", None)]);
         assert_eq!(
             tiers(&index),
             vec![(MOONCAKE_SESSION_OWNER, StorageTier::Disk)]
         );
 
-        cache.apply_batch(
-            &"default".into(),
-            MooncakeKeyLayout::Hicache,
-            4,
-            vec![on_disk("removed", None)],
-        );
+        cache.apply_events(4, vec![on_disk("removed", None)]);
         assert!(index.get_session_residency("sess-a").is_empty());
     }
 
@@ -1461,9 +1503,7 @@ mod tests {
             .pop()
             .unwrap();
         let group_id = sglang_group_id(&hash, &config);
-        cache.apply_batch(
-            &"default".into(),
-            MooncakeKeyLayout::Hicache,
+        cache.apply_events(
             1,
             expand_actual_query_keys(&hash, &config)
                 .into_iter()
@@ -1510,9 +1550,7 @@ mod tests {
         let hash0 = "cf97adeedb59e05bfd73a2b4c2a8885708c4f4f70c84c64b27120e72ab733b72".to_string();
         let hash1 = "4ebfa8a1f3c341517621838c6e1b9aa350307e3f00b3cbd1a07ef740f54396d6".to_string();
         let cache = HicacheSharedKvCache::new(runtime_watch_with_config(mooncake_config()));
-        cache.apply_batch(
-            &"default".into(),
-            MooncakeKeyLayout::Hicache,
+        cache.apply_events(
             1,
             vec![
                 MooncakeObjectEvent {
@@ -1546,9 +1584,7 @@ mod tests {
         assert_eq!(hits.ranges(), vec![Range { start: 0, end: 1 }]);
         assert_eq!(hits.total_hits(), 1);
 
-        cache.apply_batch(
-            &"default".into(),
-            MooncakeKeyLayout::Hicache,
+        cache.apply_events(
             2,
             vec![MooncakeObjectEvent {
                 event_type: "removed".to_string(),
@@ -1605,9 +1641,7 @@ mod tests {
         let tokens = [1, 2, 3, 4, 5, 6, 7, 8];
         let hashes = logical_page_hashes(&tokens, config.page_size, false);
         for (sequence, hash) in (1..).zip(&hashes) {
-            cache.apply_batch(
-                &"default".into(),
-                MooncakeKeyLayout::Hicache,
+            cache.apply_events(
                 sequence,
                 stored_events(
                     &expand_actual_query_keys(hash, &config),
@@ -1643,6 +1677,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn foreign_objects_do_not_evict_a_local_page() {
+        let config = SglangHicacheMooncakeConfig {
+            key_prefix: Some("alpha".into()),
+            ..mooncake_config()
+        };
+        let cache = HicacheSharedKvCache::new(runtime_watch_with_config(config.clone()));
+        let hash = logical_page_hashes(&[1, 2, 3, 4], 4, false).pop().unwrap();
+        let local = stored_events(
+            &expand_actual_query_keys(&hash, &config),
+            &sglang_group_id(&hash, &config),
+        );
+        let foreign = || {
+            stored_events(
+                &[format!("alpha_other_{hash}_0_k")],
+                &format!("sglang-hicache:alpha_other_{hash}"),
+            )
+        };
+        cache.apply_events(1, local);
+        assert_eq!(hits(&cache).await, 1);
+        cache.apply_events(2, foreign());
+        // Two local objects and one group fit exactly.
+        cache.clear_if_index_too_large(3);
+        assert_eq!(hits(&cache).await, 1);
+        cache.apply_events(3, vec![]);
+        assert_eq!(hits(&cache).await, 1);
+        cache.apply_events(5, foreign());
+        assert_eq!(hits(&cache).await, 0);
+    }
+
+    #[test]
+    fn event_keys_must_match_the_complete_runtime_layout() {
+        let hash = "ab".repeat(32);
+        let config = SglangHicacheMooncakeConfig {
+            extra_backend_tag: Some("a_b".into()),
+            tp_size: 2,
+            pp_size: 2,
+            should_split_heads: true,
+            tp_lcm_size: Some(4),
+            ..mooncake_config()
+        };
+        let scope = MooncakeEventScope::new(&config);
+        for key in expand_actual_query_keys(&hash, &config) {
+            assert!(scope.page(&key).is_some());
+        }
+        for suffix in ["_4_0_k", "_0_2_v", "_0_k", "__k", "_0_0_k_extra"] {
+            assert!(scope.page(&format!("a_b_{hash}{suffix}")).is_none());
+        }
+        let mla = MooncakeEventScope::new(&SglangHicacheMooncakeConfig {
+            is_mla_model: true,
+            key_prefix: Some(String::new()),
+            ..config
+        });
+        assert!(mla.page(&format!("_{hash}_1_k")).is_some());
+        assert!(mla.page(&format!("_{hash}_1_v")).is_none());
+        let linker = MooncakeEventScope::new(&linker_config("a"));
+        assert!(linker.page(&format!("a_{hash}_{hash}_cp0_pp0_k")).is_none());
+    }
+
+    #[tokio::test]
+    async fn removals_follow_the_physical_key_even_with_a_wrong_group() {
+        let config = mooncake_config();
+        let cache = HicacheSharedKvCache::new(runtime_watch_with_config(config.clone()));
+        let hash = logical_page_hashes(&[1, 2, 3, 4], 4, false).pop().unwrap();
+        let group = sglang_group_id(&hash, &config);
+        cache.apply_events(
+            1,
+            stored_events(&expand_actual_query_keys(&hash, &config), &group),
+        );
+        assert_eq!(hits(&cache).await, 1);
+        let remove = |key, group_id| MooncakeObjectEvent {
+            event_type: "removed".into(),
+            object_key: Some(key),
+            group_id,
+            ..Default::default()
+        };
+        cache.apply_events(2, vec![remove(format!("other_{hash}_0_k"), None)]);
+        assert!(
+            cache
+                .group_states
+                .get(&("default".into(), group))
+                .is_some_and(|state| state.1)
+        );
+        cache.apply_events(
+            3,
+            vec![remove(
+                format!("{hash}_0_k"),
+                Some(format!("sglang-hicache:other_{hash}")),
+            )],
+        );
+        assert_eq!(hits(&cache).await, 0);
+    }
+
+    #[tokio::test]
     async fn test_mooncake_hits_and_removals_are_tenant_scoped() {
         let config = SglangHicacheMooncakeConfig {
             tenant_id: "tenant-a".into(),
@@ -1653,19 +1780,14 @@ mod tests {
         let keys = expand_actual_query_keys(&hash, &config);
         let group = sglang_group_id(&hash, &config);
 
-        cache.apply_batch(
-            &"tenant-a".into(),
-            MooncakeKeyLayout::Hicache,
-            1,
-            stored_events(&keys, &group),
-        );
+        cache.apply_events(1, stored_events(&keys, &group));
         assert_eq!(hits(&cache).await, 0);
 
         let mut events = stored_events(&keys, &group);
         for event in &mut events {
             event.tenant_id = "tenant-a".into();
         }
-        cache.apply_batch(&"tenant-a".into(), MooncakeKeyLayout::Hicache, 2, events);
+        cache.apply_events(2, events);
         assert_eq!(hits(&cache).await, 1);
 
         let removal = MooncakeObjectEvent {
@@ -1675,16 +1797,9 @@ mod tests {
             group_id: Some(group),
             ..Default::default()
         };
-        cache.apply_batch(
-            &"tenant-a".into(),
-            MooncakeKeyLayout::Hicache,
-            3,
-            vec![removal],
-        );
+        cache.apply_events(3, vec![removal]);
         assert_eq!(hits(&cache).await, 1);
-        cache.apply_batch(
-            &"tenant-a".into(),
-            MooncakeKeyLayout::Hicache,
+        cache.apply_events(
             4,
             vec![MooncakeObjectEvent {
                 event_type: "removed".into(),
@@ -1703,9 +1818,7 @@ mod tests {
         let (runtime_configs, tx) = runtime_watch_with_config_and_sender(config.clone());
         let cache = HicacheSharedKvCache::new(runtime_configs);
         let hash = logical_page_hashes(&[1, 2, 3, 4], 4, false).pop().unwrap();
-        cache.apply_batch(
-            &"default".into(),
-            MooncakeKeyLayout::Hicache,
+        cache.apply_events(
             1,
             stored_events(
                 &expand_actual_query_keys(&hash, &config),
@@ -1765,9 +1878,7 @@ mod tests {
             ..mooncake_config()
         };
         let cache = HicacheSharedKvCache::new(runtime_watch_with_config(config));
-        cache.apply_batch(
-            &"default".into(),
-            MooncakeKeyLayout::Hicache,
+        cache.apply_events(
             1,
             stored_events(
                 &[
@@ -1796,9 +1907,7 @@ mod tests {
         let hash = "cf97adeedb59e05bfd73a2b4c2a8885708c4f4f70c84c64b27120e72ab733b72";
         let group_id = format!("sglang-hicache:{hash}");
         let cache = HicacheSharedKvCache::new(runtime_watch_with_config(mooncake_config()));
-        cache.apply_batch(
-            &"default".into(),
-            MooncakeKeyLayout::Hicache,
+        cache.apply_events(
             1,
             vec![
                 MooncakeObjectEvent {
@@ -1827,9 +1936,7 @@ mod tests {
                 .is_some_and(|v| v.1)
         );
 
-        cache.apply_batch(
-            &"default".into(),
-            MooncakeKeyLayout::Hicache,
+        cache.apply_events(
             2,
             vec![MooncakeObjectEvent {
                 event_type: "removed".to_string(),
@@ -1851,9 +1958,7 @@ mod tests {
         let group0 = format!("sglang-hicache:{hash0}");
         let group1 = format!("sglang-hicache:{hash1}");
         let cache = HicacheSharedKvCache::new(runtime_watch_with_config(mooncake_config()));
-        cache.apply_batch(
-            &"default".into(),
-            MooncakeKeyLayout::Hicache,
+        cache.apply_events(
             1,
             [(&hash0, &group0), (&hash1, &group1)]
                 .into_iter()
@@ -1877,9 +1982,7 @@ mod tests {
             2
         );
 
-        cache.apply_batch(
-            &"default".into(),
-            MooncakeKeyLayout::Hicache,
+        cache.apply_events(
             2,
             vec![MooncakeObjectEvent {
                 event_type: "removed".to_string(),
@@ -1906,25 +2009,21 @@ mod tests {
     #[test]
     fn test_duplicate_sequence_preserves_shared_cache_state() {
         let cache = HicacheSharedKvCache::new(runtime_watch_with_config(mooncake_config()));
-        cache.apply_batch(
-            &"default".into(),
-            MooncakeKeyLayout::Hicache,
+        cache.apply_events(
             0,
             vec![MooncakeObjectEvent {
                 event_type: "stored".to_string(),
-                object_key: Some("key-0".to_string()),
+                object_key: Some(format!("{:064x}_0_k", 1)),
                 tenant_id: "default".to_string(),
                 group_id: None,
                 ..Default::default()
             }],
         );
-        cache.apply_batch(
-            &"default".into(),
-            MooncakeKeyLayout::Hicache,
+        cache.apply_events(
             0,
             vec![MooncakeObjectEvent {
                 event_type: "removed".to_string(),
-                object_key: Some("key-0".to_string()),
+                object_key: Some(format!("{:064x}_0_k", 1)),
                 tenant_id: "default".to_string(),
                 group_id: None,
                 ..Default::default()
@@ -1934,22 +2033,20 @@ mod tests {
         assert!(
             cache
                 .present_keys
-                .contains(&("default".into(), "key-0".to_string()))
+                .contains(&("default".into(), format!("{:064x}_0_k", 1)))
         );
     }
 
     #[test]
     fn test_index_size_limit_clears_shared_cache_state() {
         let cache = HicacheSharedKvCache::new(runtime_watch_with_config(mooncake_config()));
-        cache.apply_batch(
-            &"default".into(),
-            MooncakeKeyLayout::Hicache,
+        cache.apply_events(
             1,
             vec![MooncakeObjectEvent {
                 event_type: "stored".to_string(),
-                object_key: Some("key-0".to_string()),
+                object_key: Some(format!("{:064x}_0_k", 1)),
                 tenant_id: "default".to_string(),
-                group_id: Some("group-0".to_string()),
+                group_id: Some(format!("sglang-hicache:{:064x}", 1)),
                 ..Default::default()
             }],
         );
@@ -1982,24 +2079,26 @@ mod tests {
         let cancellation = CancellationToken::new();
         let task = tokio::spawn(cache.clone().run_subscriber(cancellation.clone()));
         let hash = logical_page_hashes(&[1, 2, 3, 4], 4, false).pop().unwrap();
-        let keys = expand_actual_query_keys(&hash, &config);
-        let group = sglang_group_id(&hash, &config);
         let mut sequence = 0_u64;
 
         tokio::time::timeout(Duration::from_secs(5), async {
-            for (step, tenant) in ["default", "tenant-a", "tenant-a"].into_iter().enumerate() {
+            for (step, tenant) in ["default", "tenant-a", "tenant-a", "tenant-a"]
+                .into_iter()
+                .enumerate()
+            {
+                let layout = SglangHicacheMooncakeConfig {
+                    tenant_id: tenant.into(),
+                    key_prefix: (step == 3).then(|| "new_prefix".into()),
+                    ..config.clone()
+                };
+                let keys = expand_actual_query_keys(&hash, &layout);
+                let group = sglang_group_id(&hash, &layout);
                 let mut runtime = ModelRuntimeConfig::new();
                 runtime
-                    .set_engine_specific(
-                        SGLANG_HICACHE_MOONCAKE_RUNTIME_KEY,
-                        SglangHicacheMooncakeConfig {
-                            tenant_id: tenant.into(),
-                            ..config.clone()
-                        },
-                    )
+                    .set_engine_specific(SGLANG_HICACHE_MOONCAKE_RUNTIME_KEY, layout)
                     .unwrap();
                 tx.send(HashMap::from([(1, runtime)])).unwrap();
-                // A tenant change must take effect even when the endpoint is unchanged.
+                // Tenant and prefix changes must take effect on the same socket.
                 assert_eq!(hits(&cache).await, 0);
                 loop {
                     sequence += 1;
@@ -2059,13 +2158,11 @@ mod tests {
     async fn test_subscriber_clears_state_when_runtime_config_watch_closes() {
         let (runtime_configs, tx) = runtime_watch_with_config_and_sender(mooncake_config());
         let cache = HicacheSharedKvCache::new(runtime_configs);
-        cache.apply_batch(
-            &"default".into(),
-            MooncakeKeyLayout::Hicache,
+        cache.apply_events(
             1,
             vec![MooncakeObjectEvent {
                 event_type: "stored".to_string(),
-                object_key: Some("key-0".to_string()),
+                object_key: Some(format!("{:064x}_0_k", 1)),
                 tenant_id: "default".to_string(),
                 group_id: None,
                 ..Default::default()
@@ -2087,30 +2184,26 @@ mod tests {
     #[test]
     fn test_sequence_gap_clears_stale_keys() {
         let cache = HicacheSharedKvCache::new(runtime_watch_with_config(mooncake_config()));
-        cache.apply_batch(
-            &"default".into(),
-            MooncakeKeyLayout::Hicache,
+        cache.apply_events(
             1,
             vec![MooncakeObjectEvent {
                 event_type: "stored".to_string(),
-                object_key: Some("old_0_k".to_string()),
+                object_key: Some(format!("{:064x}_0_k", 1)),
                 tenant_id: "default".to_string(),
-                group_id: Some("old-group".to_string()),
+                group_id: Some(format!("sglang-hicache:{:064x}", 1)),
                 ..Default::default()
             }],
         );
         assert!(
             cache
                 .group_states
-                .contains_key(&("default".into(), "old-group".to_string()))
+                .contains_key(&("default".into(), format!("sglang-hicache:{:064x}", 1)))
         );
-        cache.apply_batch(
-            &"default".into(),
-            MooncakeKeyLayout::Hicache,
+        cache.apply_events(
             3,
             vec![MooncakeObjectEvent {
                 event_type: "stored".to_string(),
-                object_key: Some("new_0_k".to_string()),
+                object_key: Some(format!("{:064x}_0_k", 2)),
                 tenant_id: "default".to_string(),
                 group_id: None,
                 ..Default::default()
@@ -2120,13 +2213,13 @@ mod tests {
         assert!(
             !cache
                 .present_keys
-                .contains(&("default".into(), "old_0_k".to_string()))
+                .contains(&("default".into(), format!("{:064x}_0_k", 1)))
         );
         assert!(cache.group_states.is_empty());
         assert!(
             cache
                 .present_keys
-                .contains(&("default".into(), "new_0_k".to_string()))
+                .contains(&("default".into(), format!("{:064x}_0_k", 2)))
         );
     }
 
