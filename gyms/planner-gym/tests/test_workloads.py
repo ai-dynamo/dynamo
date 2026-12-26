@@ -18,6 +18,7 @@ import pytest
 from autoscaling_arena.workloads import (
     WORKLOADS,
     Workload,
+    axes,
     get_workload,
     list_workloads,
     registry,
@@ -76,6 +77,23 @@ def test_determinism(name):
 
 
 # --- arrival axis ---------------------------------------------------------
+
+
+@pytest.mark.pre_merge
+@pytest.mark.gpu_0
+@pytest.mark.unit
+def test_poisson_arrivals_clips_partial_final_bin():
+    class ConstantRng:
+        @staticmethod
+        def random():
+            return 0.9
+
+    arrivals = axes.poisson_arrivals(
+        axes.flat(2.0), duration_s=0.5, rng=ConstantRng(), bin_s=1.0
+    )
+
+    # 0.5 s exposure gives 9 draws; each lands at 0.9 of the clipped window.
+    assert arrivals == pytest.approx([450.0] * 9)
 
 
 def test_staircase_rate_increases():
