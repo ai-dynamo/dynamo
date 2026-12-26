@@ -154,7 +154,7 @@ class Config(DynamoRuntimeConfig, DynamoVllmConfig):
             DisaggregationMode.DECODE,
         ):
             return
-        types = [t.strip().lower() for t in self.endpoint_types.split(",")]
+        types = [t.strip().lower() for t in self.endpoint_types.split(",") if t.strip()]
         if "completions" not in types:
             return
         logger.warning(
