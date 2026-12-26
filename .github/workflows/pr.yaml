@@ -1090,8 +1090,8 @@ jobs:
     needs: [changed-files, frontend-build]
     if: needs.changed-files.outputs.frontend == 'true'
     # The frontend process hosts the KV router. Validate the experimental
-    # --router-prefill-load-model=aic dependency and native prefill predictor in
-    # the shipped frontend image on both architectures.
+    # --router-prefill-load-model=ais dependency (AISim) and native prefill
+    # predictor in the shipped frontend image on both architectures.
     #
     # This job runs as a GitHub Actions job `container:`, which overrides the
     # image's own ENTRYPOINT (/epp) to keep the container alive and execs each
@@ -1140,7 +1140,7 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: python -c "from aisim_core.data.default_systems import default_systems_path; default_systems_path()"
-      - name: Validate router-side AIC in the frontend image
+      - name: Validate router-side AISim in the frontend image
         working-directory: /workspace
         run: python tests/frontend/router_ais_image_smoke.py
 
