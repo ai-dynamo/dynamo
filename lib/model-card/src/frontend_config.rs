@@ -221,6 +221,7 @@ pub struct FrontendApiConfig {
     systemone_enabled: bool,
     streaming_dispatch: StreamingDispatchConfig,
     reasoning_field: ReasoningField,
+    native_websockets: bool,
     media_rejection: MediaRejectionConfig,
     chat_template_defaults: ChatTemplateDefaults,
 }
@@ -237,6 +238,7 @@ impl FrontendApiConfig {
             systemone_enabled,
             streaming_dispatch,
             reasoning_field,
+            native_websockets: false,
             media_rejection: MediaRejectionConfig::default(),
             chat_template_defaults: ChatTemplateDefaults::default(),
         }
@@ -257,6 +259,7 @@ impl FrontendApiConfig {
                 enable_streaming_reasoning_dispatch,
             ),
             reasoning_field,
+            native_websockets: false,
             media_rejection: MediaRejectionConfig::default(),
             chat_template_defaults: ChatTemplateDefaults::default(),
         }
@@ -322,6 +325,15 @@ impl FrontendApiConfig {
         self.reasoning_field = reasoning_field;
     }
 
+    /// Select the experimental native realtime and streaming speech routes at startup.
+    pub fn enable_native_websockets(&mut self) {
+        self.native_websockets = true;
+    }
+
+    pub fn native_websockets(&self) -> bool {
+        self.native_websockets
+    }
+
     pub fn media_rejection(&self) -> MediaRejectionConfig {
         self.media_rejection
     }
@@ -346,6 +358,7 @@ impl Default for FrontendApiConfig {
             systemone_enabled: env_is_truthy(env_llm::DYN_ENABLE_SYSTEMONE_API),
             streaming_dispatch: Default::default(),
             reasoning_field: default_reasoning_field(),
+            native_websockets: false,
             media_rejection: Default::default(),
             chat_template_defaults: ChatTemplateDefaults::default(),
         }

@@ -393,6 +393,8 @@ impl ModelWatcher {
     }
 
     /// Only admit frame workers whose advertised types all have frontend routes.
+    /// Enabling realtime frames selects the native protocol for that route,
+    /// so typed realtime workers cannot share it.
     pub fn set_supported_frame_types(&mut self, types: ModelType) {
         self.supported_frame_types = types;
     }
@@ -1415,6 +1417,14 @@ impl ControllerHost for ModelWatcher {
             "model '{}': frontend has no frame route for {}",
             card.name(),
             card.model_type.difference(self.supported_frame_types)
+        );
+        // The frontend selects the realtime protocol before the first client message.
+        anyhow::ensure!(
+            uses_frame_input
+                || !card.model_type.supports_realtime()
+                || !self.supported_frame_types.supports_realtime(),
+            "model '{}': this frontend expects native realtime frames",
+            card.name()
         );
         // Actions can also travel over the request plane. HTTP setup
         // requires the direct host's in-process request context.
@@ -4571,6 +4581,51 @@ request_classifier:
         card.model_input = ModelInput::Text;
         card.worker_type = Some(WorkerType::Decode);
         assert!(validate_card_shape(&card).is_err());
+    }
+
+    #[tokio::test]
+    async fn realtime_worker_must_match_the_frontend_protocol() {
+        let runtime = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let mut watcher = ModelWatcher::new(
+            drt,
+            Arc::new(ModelManager::new()),
+            RouterConfig::default(),
+            0,
+            None,
+            None,
+            None,
+            Arc::new(Metrics::new()),
+        );
+        let mut card = ModelDeploymentCard::with_name_only("asr");
+        card.model_input = ModelInput::Text;
+        card.model_type = ModelType::Realtime;
+        card.worker_type = Some(WorkerType::Aggregated);
+        let check = |watcher: &ModelWatcher, card: &ModelDeploymentCard| {
+            let DiscoveryEvent::Added(instance) = discovered_card("speech", 1, card) else {
+                unreachable!()
+            };
+            watcher.normalize(instance, &NamespaceFilter::Global)
+        };
+        assert!(check(&watcher, &card).unwrap().is_some());
+        let mut native = card.clone();
+        native.enable_frame_input();
+        assert!(
+            check(&watcher, &native)
+                .unwrap_err()
+                .to_string()
+                .contains("no frame route")
+        );
+        watcher.set_supported_frame_types(ModelType::Realtime);
+        assert!(
+            check(&watcher, &card)
+                .unwrap_err()
+                .to_string()
+                .contains("expects native realtime frames")
+        );
+        runtime.shutdown();
     }
 
     #[tokio::test]
