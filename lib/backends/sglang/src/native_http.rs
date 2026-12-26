@@ -287,9 +287,17 @@ impl NativeHttp {
         &self,
         deadline: Instant,
         retry_interval: Duration,
+        controller_managed: bool,
     ) -> Result<(), DynamoError> {
         let endpoint = self.endpoint.with_path("/health");
-        Self::await_health(&self.client, endpoint, deadline, retry_interval).await
+        Self::await_health(
+            &self.client,
+            endpoint,
+            deadline,
+            retry_interval,
+            controller_managed,
+        )
+        .await
     }
 
     /// Poll `endpoint`, the `/health` of an SGLang HTTP server, until it
@@ -299,10 +307,15 @@ impl NativeHttp {
         endpoint: url::Url,
         deadline: Instant,
         retry_interval: Duration,
+        controller_managed: bool,
     ) -> Result<(), DynamoError> {
         loop {
-            let response =
-                tokio::time::timeout_at(deadline, client.get(endpoint.clone()).send()).await;
+            let mut probe = client.get(endpoint.clone());
+            if controller_managed {
+                // SGLang's default /health runs a generation, which can block while paused.
+                probe = probe.header("x-sglang-bootstrap-heartbeat", "1");
+            }
+            let response = tokio::time::timeout_at(deadline, probe.send()).await;
             let failure = match response {
                 Ok(Ok(response)) if response.status().is_success() => return Ok(()),
                 Ok(Ok(response)) => {
@@ -760,19 +773,20 @@ mod tests {
         }
     }
 
-    async fn serve_once(body: String, status: &str) -> (u16, tokio::task::JoinHandle<()>) {
+    async fn serve_once(body: String, status: &str) -> (u16, tokio::task::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let status = status.to_string();
         let task = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut request = [0_u8; 4096];
-            let _ = socket.read(&mut request).await.unwrap();
+            let n = socket.read(&mut request).await.unwrap();
             let response = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             socket.write_all(response.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&request[..n]).into_owned()
         });
         (port, task)
     }
@@ -1067,16 +1081,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn readiness_probe_accepts_healthy_http_endpoint() {
-        let (port, server) = serve_once(String::new(), "200 OK").await;
-        native_http(port)
-            .await_ready(
-                tokio::time::Instant::now() + Duration::from_secs(1),
-                Duration::from_millis(10),
-            )
-            .await
-            .unwrap();
-        server.await.unwrap();
+    async fn only_managed_readiness_skips_generation() {
+        for managed in [false, true] {
+            let (port, server) = serve_once(String::new(), "200 OK").await;
+            native_http(port)
+                .await_ready(
+                    tokio::time::Instant::now() + Duration::from_secs(1),
+                    Duration::from_millis(10),
+                    managed,
+                )
+                .await
+                .unwrap();
+            let headers = server.await.unwrap().to_ascii_lowercase();
+            assert_eq!(headers.contains("x-sglang-bootstrap-heartbeat: 1"), managed);
+        }
     }
 
     #[tokio::test]
@@ -1088,6 +1106,7 @@ mod tests {
             .await_ready(
                 tokio::time::Instant::now() + Duration::from_millis(200),
                 Duration::MAX,
+                false,
             )
             .await
             .unwrap_err();
@@ -1569,6 +1588,15 @@ mod tests {
 
     dynamo_sglang_mocker::impl_sglang_service! {
         impl AbortRecorder {
+            type WatchEngineStateStream = futures::stream::BoxStream<'static, Result<pb::EngineStateSnapshot, tonic::Status>>;
+
+            async fn watch_engine_state(
+                &self,
+                _: tonic::Request<pb::WatchEngineStateRequest>,
+            ) -> Result<tonic::Response<Self::WatchEngineStateStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("WatchEngineState"))
+            }
+
             type GenerateStream =
                 futures::stream::BoxStream<'static, Result<pb::GenerateStreamItem, tonic::Status>>;
 

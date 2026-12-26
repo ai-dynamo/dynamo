@@ -357,6 +357,15 @@ impl SglangMockerService {
 
 crate::impl_sglang_service! {
     impl SglangMockerService {
+        type WatchEngineStateStream = BoxStream<pb::EngineStateSnapshot>;
+
+        async fn watch_engine_state(
+            &self,
+            _: Request<pb::WatchEngineStateRequest>,
+        ) -> Result<Response<Self::WatchEngineStateStream>, Status> {
+            Err(Status::unimplemented("WatchEngineState"))
+        }
+
         type GenerateStream = BoxStream<pb::GenerateStreamItem>;
 
         async fn generate(
