@@ -3208,6 +3208,12 @@ class TestEmbeddingWorkerFlag:
             parse_args()
 
 
+def test_vllm_tokenizer_registers_chat_only(mock_vllm_cli):
+    mock_vllm_cli("--model", "Qwen/Qwen3-0.6B", "--use-vllm-tokenizer")
+
+    assert parse_args().endpoint_types == "chat"
+
+
 class TestRealtimeWorkerFlag:
     """Parsing for the generic realtime worker mode."""
 
