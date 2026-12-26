@@ -8,6 +8,11 @@ as one packed little-endian int32 buffer. Python handlers that need a
 ``list[int]`` call :func:`token_ids_to_list` at their entry point; handlers that
 only need the prompt length call :func:`token_ids_len`; handlers that can consume
 a buffer directly leave the value alone.
+
+The packed buffer is read as signed int32 (``array('i')``), matching the
+writer's ``i32::MAX`` guard and TRT-LLM's ``np.frombuffer(..., dtype="<i4")``
+(``lib/frontend/protocols/src/worker/preprocessor.rs``). Ids above ``i32::MAX``
+keep the sequence form, so the signed read never sees one.
 """
 
 import array
