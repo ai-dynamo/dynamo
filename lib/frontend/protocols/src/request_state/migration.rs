@@ -6,7 +6,7 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use dynamo_admission::host::AbortCause;
-use dynamo_error::{DynamoError, ErrorType, match_error_chain};
+use dynamo_error::{DynamoError, ErrorType};
 use dynamo_router_protocol::worker::WorkerId;
 use dynamo_scheduler::host::RequestLifecycle;
 
@@ -84,11 +84,7 @@ impl MigrationState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .last_error
             .clone()?;
-        let (error_type, message) = if match_error_chain(
-            &last_error,
-            &[ErrorType::WorkerOverloaded],
-            &[ErrorType::ResourceExhausted],
-        ) {
+        let (error_type, message) = if is_worker_overloaded(&last_error) {
             (
                 ErrorType::ResourceExhausted,
                 "all eligible workers rejected the request as overloaded",
@@ -198,4 +194,110 @@ pub fn owned_abort_error(error: &AbortCause) -> Arc<AbortCause> {
     Arc::new(DynamoError::from(
         error as &(dyn std::error::Error + 'static),
     ))
+}
+
+const WORKER_OVERLOADED_REASON: &str = "capacity.worker_overloaded";
+
+fn is_worker_overloaded(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(err);
+    let mut found = false;
+    while let Some(error) = current {
+        if let Some(error) = error.downcast_ref::<DynamoError>() {
+            if error.error_type() == ErrorType::ResourceExhausted
+                && error.reason().as_str() != WORKER_OVERLOADED_REASON
+            {
+                return false;
+            }
+            if error.class() == ErrorType::CapacityExhausted
+                && error.reason().as_str() == WORKER_OVERLOADED_REASON
+            {
+                found = true;
+            }
+        }
+        current = error.source();
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn roundtrip_pre_stream_overload(error_type: ErrorType) -> DynamoError {
+        let worker_err = DynamoError::builder()
+            .error_type(error_type)
+            .message("Server overloaded: worker at capacity")
+            .build();
+        let wire = serde_json::to_vec(&worker_err).expect("serialize worker overload");
+        let decoded: DynamoError =
+            serde_json::from_slice(&wire).expect("deserialize worker overload");
+        DynamoError::builder()
+            .error_type(ErrorType::CannotConnect)
+            .message("Worker generate() failed before response stream")
+            .cause(decoded)
+            .build()
+    }
+
+    #[test]
+    fn exhausted_error_preserves_wire_decoded_whole_worker_overload() {
+        let state = MigrationState::default();
+        state.record_failure(
+            1,
+            Some(roundtrip_pre_stream_overload(ErrorType::WorkerOverloaded)),
+        );
+        let err = state.exhausted_error().expect("exhausted error");
+        assert_eq!(err.error_type(), ErrorType::ResourceExhausted);
+    }
+
+    #[test]
+    fn exhausted_error_preserves_wire_decoded_rank_overload() {
+        let state = MigrationState::default();
+        state.record_failure(
+            1,
+            Some(roundtrip_pre_stream_overload(
+                ErrorType::WorkerRankOverloaded(4),
+            )),
+        );
+        let err = state.exhausted_error().expect("exhausted error");
+        assert_eq!(err.error_type(), ErrorType::ResourceExhausted);
+    }
+
+    #[test]
+    fn exhausted_error_keeps_pool_exhaustion_and_transport_errors_unavailable() {
+        let pool_state = MigrationState::default();
+        pool_state.record_failure(
+            1,
+            Some(
+                DynamoError::builder()
+                    .error_type(ErrorType::ResourceExhausted)
+                    .message("pool exhausted")
+                    .build(),
+            ),
+        );
+        assert_eq!(
+            pool_state
+                .exhausted_error()
+                .expect("pool error")
+                .error_type(),
+            ErrorType::Unavailable
+        );
+
+        let conn_state = MigrationState::default();
+        conn_state.record_failure(
+            1,
+            Some(
+                DynamoError::builder()
+                    .error_type(ErrorType::CannotConnect)
+                    .message("connection refused")
+                    .build(),
+            ),
+        );
+        assert_eq!(
+            conn_state
+                .exhausted_error()
+                .expect("conn error")
+                .error_type(),
+            ErrorType::Unavailable
+        );
+    }
 }
