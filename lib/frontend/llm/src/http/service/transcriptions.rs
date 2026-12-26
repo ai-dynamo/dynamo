@@ -278,9 +278,8 @@ async fn dispatch_audio_transcription(
         false,
         &request_id,
     );
-    // Treat an unexpectedly dropped unary request as cancelled unless a
-    // concrete backend or protocol error below gives us a more specific
-    // classification. This mirrors the streaming and audio-speech paths.
+    // The detached task can finish after a disconnect, even with a buffered result.
+    // Keep the cancellation unless this request can still deliver its outcome.
     inflight.mark_error(ErrorType::Cancelled);
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
     let request_context = request.context();
@@ -289,7 +288,9 @@ async fn dispatch_audio_transcription(
         .get_transcriptions_engine(&model)
         .map_err(|error| {
             let response = ErrorMessage::from_model_error(&error);
-            inflight.mark_error(extract_error_type_from_response(&response));
+            if !request_context.is_stopped() {
+                inflight.mark_error(extract_error_type_from_response(&response));
+            }
             response
         })?;
     let mut response_collector = inflight.response_collector();
@@ -338,8 +339,11 @@ async fn dispatch_audio_transcription(
             response
         })?;
 
-    inflight.mark_ok();
-    Ok((StatusCode::OK, Json(response)).into_response())
+    let response = (StatusCode::OK, Json(response)).into_response();
+    if !request_context.is_killed() {
+        inflight.mark_ok();
+    }
+    Ok(response)
 }
 
 pub fn transcriptions_router(

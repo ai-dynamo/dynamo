@@ -7355,6 +7355,12 @@ async fn audio_speech(
 
     let ctx = request.context();
     inflight.mark_error(ErrorType::Cancelled);
+    // A unary worker can still report an error while unwinding after a disconnect.
+    let mut mark_error = |error_type| {
+        if streams_audio_chunks || !ctx.is_stopped() {
+            inflight.mark_error(error_type);
+        }
+    };
     let stream = engine.generate(request).await.map_err(|e| {
         if dynamo_error::request_was_rejected(e.as_ref()) {
             state
@@ -7362,14 +7368,14 @@ async fn audio_speech(
                 .inc_rejection(&metric_model, dynamo_metrics::request::Endpoint::Audios);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to generate audio");
-        inflight.mark_error(extract_error_type_from_response(&err_response));
+        mark_error(extract_error_type_from_response(&err_response));
         err_response
     })?;
 
     let stream = check_for_backend_error(stream, BackendErrorCheck::UntilFirstEvent)
         .await
         .inspect_err(|error_response| {
-            inflight.mark_error(extract_error_type_from_response(error_response));
+            mark_error(extract_error_type_from_response(error_response));
         })?;
 
     let mut http_queue_guard = Some(http_queue_guard);
@@ -7508,19 +7514,17 @@ async fn audio_speech(
         .map_err(|e| {
             let err_response =
                 ErrorMessage::from_anyhow(anyhow::Error::new(e), "Failed to fold audio stream");
-            inflight.mark_error(extract_error_type_from_response(&err_response));
+            mark_error(extract_error_type_from_response(&err_response));
             err_response
         })?;
 
-    // Check for failure before marking success
     if response.status == "failed" {
-        // Without this the guard drops on its default and books this 400 as an
-        // internal error.
-        inflight.mark_error(ErrorType::Validation);
-        return Ok((axum::http::StatusCode::BAD_REQUEST, Json(response)).into_response());
+        let response = (StatusCode::BAD_REQUEST, Json(response)).into_response();
+        mark_error(ErrorType::Validation);
+        return Ok(response);
     }
 
-    if returns_audio_bytes {
+    let response = if returns_audio_bytes {
         let content_type = response
             .data
             .first()
@@ -7531,13 +7535,13 @@ async fn audio_speech(
                 "Failed to decode audio response",
                 e,
             );
-            inflight.mark_error(extract_error_type_from_response(&err_response));
+            mark_error(extract_error_type_from_response(&err_response));
             err_response
         })?;
         if chunks.is_empty() {
             let err_response =
                 ErrorMessage::internal_server_error("Audio response did not contain data");
-            inflight.mark_error(extract_error_type_from_response(&err_response));
+            mark_error(extract_error_type_from_response(&err_response));
             return Err(err_response);
         }
 
@@ -7546,7 +7550,7 @@ async fn audio_speech(
         for chunk in chunks {
             audio_bytes.extend_from_slice(&chunk);
         }
-        let response = Response::builder()
+        Response::builder()
             .header("content-type", content_type)
             .header("content-length", content_length.to_string())
             .body(Body::from(audio_bytes))
@@ -7555,15 +7559,18 @@ async fn audio_speech(
                     "Failed to build audio response",
                     e.to_string(),
                 );
-                inflight.mark_error(extract_error_type_from_response(&err_response));
+                mark_error(extract_error_type_from_response(&err_response));
                 err_response
-            })?;
-        inflight.mark_ok();
-        return Ok(response);
-    }
+            })?
+    } else {
+        Json(response).into_response()
+    };
 
-    inflight.mark_ok();
-    Ok(Json(response).into_response())
+    // A graceful stop can still deliver a complete response. A kill cannot.
+    if !ctx.is_killed() {
+        inflight.mark_ok();
+    }
+    Ok(response)
 }
 
 /// Create an Axum [`Router`] for the Audio Speech endpoint

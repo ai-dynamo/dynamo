@@ -1,10 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Error;
@@ -25,27 +22,23 @@ use dynamo_runtime::pipeline::{
 };
 use reqwest::StatusCode;
 
+#[path = "common/unary_metrics.rs"]
+mod unary_metrics;
+
 const MODEL: &str = "test-whisper";
 const ALIAS: &str = "test-whisper-alias";
 
+#[derive(Default)]
 struct TestTranscriptionEngine {
     fail: bool,
+    stop: bool,
 }
 
+#[derive(Default)]
 struct LongRunningTranscriptionEngine {
-    cancelled: Arc<AtomicBool>,
-}
-
-impl LongRunningTranscriptionEngine {
-    fn new() -> Self {
-        Self {
-            cancelled: Arc::new(AtomicBool::new(false)),
-        }
-    }
-
-    fn was_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
-    }
+    send_item: bool,
+    waiting: Arc<tokio::sync::Notify>,
+    cancelled: Arc<tokio::sync::Notify>,
 }
 
 #[async_trait]
@@ -61,6 +54,9 @@ impl
         request: SingleIn<NvCreateAudioTranscriptionRequest>,
     ) -> Result<ManyOut<Annotated<NvAudioTranscriptionResponse>>, Error> {
         let (request, context) = request.transfer(());
+        if self.stop {
+            context.context().stop();
+        }
         let response = if self.fail {
             let error = DynamoError::builder()
                 .error_type(ErrorType::Backend(BackendError::InvalidArgument))
@@ -106,25 +102,20 @@ impl
     ) -> Result<ManyOut<Annotated<NvAudioTranscriptionResponse>>, Error> {
         let (_request, context) = request.transfer(());
         let context = context.context();
+        let send_item = self.send_item;
+        let waiting = self.waiting.clone();
         let cancelled = self.cancelled.clone();
         let stream_context = context.clone();
-
         let stream = async_stream::stream! {
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(10)) => {
-                    yield Annotated::from_data(NvAudioTranscriptionResponse {
-                        text: "completed".to_string(),
-                        usage: None,
-                        language: None,
-                        duration: None,
-                        segments: None,
-                        words: None,
-                    });
-                }
-                _ = stream_context.stopped() => {
-                    cancelled.store(true, Ordering::Release);
-                }
+            if send_item {
+                yield Annotated::from_data(NvAudioTranscriptionResponse {
+                    text: "completed".to_string(),
+                    ..NvAudioTranscriptionResponse::empty()
+                });
             }
+            waiting.notify_one();
+            stream_context.stopped().await;
+            cancelled.notify_one();
         };
 
         Ok(ResponseStream::new(Box::pin(stream), context))
@@ -140,8 +131,8 @@ struct TestService {
 }
 
 impl TestService {
-    async fn start(fail: bool) -> Self {
-        Self::start_with_engine(Arc::new(TestTranscriptionEngine { fail })).await
+    async fn start() -> Self {
+        Self::start_with_engine(Arc::new(TestTranscriptionEngine::default())).await
     }
 
     async fn start_with_engine<E>(engine: Arc<E>) -> Self
@@ -181,6 +172,7 @@ impl TestService {
         let join = service.spawn_with_listener(cancel.clone(), listener).await;
         let client = reqwest::Client::builder()
             .no_proxy()
+            .timeout(Duration::from_secs(10))
             .build()
             .expect("failed to build HTTP client");
         let base_url = format!("http://127.0.0.1:{port}");
@@ -247,7 +239,7 @@ impl TestService {
 
 #[tokio::test]
 async fn multipart_request_uses_default_model_and_returns_json() {
-    let service = TestService::start(false).await;
+    let service = TestService::start().await;
 
     let response = service.transcribe().await;
 
@@ -258,9 +250,14 @@ async fn multipart_request_uses_default_model_and_returns_json() {
     service.shutdown().await;
 }
 
+#[rstest::rstest]
+#[case::live(false)]
+#[case::graceful_stop(true)]
 #[tokio::test]
-async fn alias_request_routes_and_meters_under_primary_model() {
-    let service = TestService::start(false).await;
+async fn alias_request_routes_and_meters_under_primary_model(#[case] stop: bool) {
+    let service =
+        TestService::start_with_engine(Arc::new(TestTranscriptionEngine { fail: false, stop }))
+            .await;
 
     let response = service
         .transcribe_with_form(reqwest::multipart::Form::new().text("model", ALIAS))
@@ -283,19 +280,37 @@ async fn alias_request_routes_and_meters_under_primary_model() {
     service.shutdown().await;
 }
 
+#[rstest::rstest]
+#[case::live(false, MetricErrorType::Validation)]
+#[case::stopped(true, MetricErrorType::Cancelled)]
 #[tokio::test]
-async fn annotated_invalid_argument_returns_bad_request() {
-    let service = TestService::start(true).await;
+async fn annotated_invalid_argument_returns_bad_request(
+    #[case] stop: bool,
+    #[case] expected: MetricErrorType,
+) {
+    let service =
+        TestService::start_with_engine(Arc::new(TestTranscriptionEngine { fail: true, stop }))
+            .await;
 
     let response = service.transcribe().await;
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        service.metrics.get_request_counter(
+            MODEL,
+            &Endpoint::Transcriptions,
+            &RequestType::Unary,
+            &Status::Error,
+            &expected,
+        ),
+        1,
+    );
     service.shutdown().await;
 }
 
 #[tokio::test]
 async fn stream_field_is_parsed_strictly() {
-    let service = TestService::start(false).await;
+    let service = TestService::start().await;
 
     for value in ["true", "invalid"] {
         let response = service
@@ -314,7 +329,7 @@ async fn stream_field_is_parsed_strictly() {
 
 #[tokio::test]
 async fn upload_too_large_for_the_request_plane_returns_payload_too_large() {
-    let service = TestService::start(false).await;
+    let service = TestService::start().await;
 
     // Exceed the transcription cap by only 4 KiB so the upload finishes before
     // the server's early 413 closes the connection and resets the response body.
@@ -351,46 +366,28 @@ async fn upload_too_large_for_the_request_plane_returns_payload_too_large() {
     service.shutdown().await;
 }
 
+#[rstest::rstest]
+#[case::empty(false)]
+#[case::after_item(true)]
 #[tokio::test]
-async fn client_disconnect_cancels_transcription() {
-    let engine = Arc::new(LongRunningTranscriptionEngine::new());
+async fn client_disconnect_cancels_transcription(#[case] send_item: bool) {
+    let engine = Arc::new(LongRunningTranscriptionEngine {
+        send_item,
+        ..Default::default()
+    });
     let service = TestService::start_with_engine(engine.clone()).await;
 
-    let result = tokio::time::timeout(Duration::from_secs(1), service.transcribe()).await;
-    assert!(result.is_err(), "long-running request should time out");
-
+    // Dropping the request here closes the connection while the worker is still streaming.
     tokio::time::timeout(Duration::from_secs(2), async {
-        while !engine.was_cancelled() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::select! {
+            response = service.transcribe() => panic!("request finished before disconnect: {response:?}"),
+            _ = engine.waiting.notified() => {}
         }
+        engine.cancelled.notified().await;
     })
     .await
     .expect("client disconnect did not cancel transcription inference");
 
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while service.metrics.get_request_counter(
-            MODEL,
-            &Endpoint::Transcriptions,
-            &RequestType::Unary,
-            &Status::Error,
-            &MetricErrorType::Cancelled,
-        ) != 1
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("client disconnect was not recorded as a cancelled request");
-    assert_eq!(
-        service.metrics.get_request_counter(
-            MODEL,
-            &Endpoint::Transcriptions,
-            &RequestType::Unary,
-            &Status::Error,
-            &MetricErrorType::Internal,
-        ),
-        0,
-    );
-
+    unary_metrics::assert_cancelled(&service.metrics, MODEL, Endpoint::Transcriptions).await;
     service.shutdown().await;
 }
