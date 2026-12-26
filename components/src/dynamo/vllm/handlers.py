@@ -38,6 +38,7 @@ import numpy as np
 import torch
 from vllm import PoolingParams
 from vllm.config import ModelConfig
+from vllm.entrypoints.serve.profile.api_router import StartProfileRequest
 from vllm.entrypoints.serve.utils.api_utils import get_max_tokens
 from vllm.inputs import EmbedsPrompt, TextPrompt, TokensPrompt
 from vllm.lora.request import LoRARequest
@@ -1820,12 +1821,16 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         """Start profiling on the engine.
 
         Args:
-            body: Dict with profiling parameters. Supported keys:
-                - profile_prefix (str|None): Optional prefix for profile output files.
+            body: The same fields as ``vllm serve``'s ``/start_profile``, all
+                optional: ``profile_prefix``, ``delay_iterations``,
+                ``max_iterations`` and ``profiler_kwargs``.
         """
-        profile_prefix = body.get("profile_prefix")
         try:
-            await self.engine_client.start_profile(profile_prefix=profile_prefix)
+            request = StartProfileRequest.model_validate(body)
+            # Pass only supplied overrides, as vllm serve does.
+            await self.engine_client.start_profile(
+                **request.model_dump(exclude_none=True)
+            )
             return {"status": "ok", "message": "Profiling started"}
         except Exception as e:
             logger.error(f"Failed to start profiling: {e}")
