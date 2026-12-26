@@ -8,8 +8,8 @@ use super::*;
 
 #[derive(Debug)]
 pub(super) enum AdmissionLifecycleState {
-    Unarmed { request_id: String },
-    Pending { request_id: String },
+    Unarmed,
+    Pending,
     Booking(SchedulerBookingDescriptor),
     Disarmed,
 }
@@ -20,27 +20,24 @@ pub(super) struct AdmissionLifecycleTransfer {
 }
 
 impl AdmissionLifecycleTransfer {
-    pub(super) fn new(request_id: String) -> Self {
+    pub(super) fn new() -> Self {
         Self {
-            state: Mutex::new(AdmissionLifecycleState::Unarmed { request_id }),
+            state: Mutex::new(AdmissionLifecycleState::Unarmed),
         }
     }
 
     pub(super) fn arm_pending(&self) {
         let mut state = self.state.lock();
-        let AdmissionLifecycleState::Unarmed { request_id } = &*state else {
-            return;
-        };
-        *state = AdmissionLifecycleState::Pending {
-            request_id: request_id.clone(),
-        };
+        if matches!(*state, AdmissionLifecycleState::Unarmed) {
+            *state = AdmissionLifecycleState::Pending;
+        }
     }
 
     pub(super) fn arm_booking(&self, booking: SchedulerBookingDescriptor) {
         let mut state = self.state.lock();
         if matches!(
             *state,
-            AdmissionLifecycleState::Unarmed { .. } | AdmissionLifecycleState::Pending { .. }
+            AdmissionLifecycleState::Unarmed | AdmissionLifecycleState::Pending
         ) {
             *state = AdmissionLifecycleState::Booking(booking);
         }
@@ -58,7 +55,7 @@ impl AdmissionLifecycleTransfer {
     pub(super) fn is_armed(&self) -> bool {
         matches!(
             *self.state.lock(),
-            AdmissionLifecycleState::Pending { .. } | AdmissionLifecycleState::Booking(_)
+            AdmissionLifecycleState::Pending | AdmissionLifecycleState::Booking(_)
         )
     }
 }
@@ -300,13 +297,11 @@ impl<
         &self,
         request_id: Option<&str>,
     ) -> Option<Box<RequestLifecycleLease>> {
-        let request_id = request_id?;
+        request_id?;
         Some(Box::new(RequestLifecycleLease {
             cleanup: Arc::clone(&self.cleanup),
             actor_tx: self.admission_tx.clone(),
-            transfer: Some(Arc::new(AdmissionLifecycleTransfer::new(
-                request_id.to_string(),
-            ))),
+            transfer: Some(Arc::new(AdmissionLifecycleTransfer::new())),
         }))
     }
 
@@ -340,17 +335,18 @@ impl<
 
         let mut made_ready = false;
         let mut removed_ready_head = false;
-        let mut unmanaged_request_ids = HashSet::new();
+        // Keep each Arc alive through the sweep so its address cannot be reused.
+        let mut pending_lifecycles = FxHashMap::default();
         for transfer in dirty {
             // A lease dropped while its request waits names the queued entry to remove; one
             // dropped after the actor booked the request names the booking to release.
             let booking = match transfer.take_state() {
-                AdmissionLifecycleState::Pending { request_id } => {
-                    unmanaged_request_ids.insert(request_id);
+                AdmissionLifecycleState::Pending => {
+                    pending_lifecycles.insert(Arc::as_ptr(&transfer), transfer);
                     continue;
                 }
                 AdmissionLifecycleState::Booking(booking) => booking,
-                AdmissionLifecycleState::Unarmed { .. } | AdmissionLifecycleState::Disarmed => {
+                AdmissionLifecycleState::Unarmed | AdmissionLifecycleState::Disarmed => {
                     continue;
                 }
             };
@@ -373,15 +369,13 @@ impl<
                 ),
             }
         }
-        if !unmanaged_request_ids.is_empty() {
+        if !pending_lifecycles.is_empty() {
             for class_index in 0..self.profile.classes().len() {
                 let (_, class_head_removed) =
                     self.pending.take_if_in_class(class_index, |queued| {
-                        queued
-                            .request
-                            .mode
-                            .tracked_request_id()
-                            .is_some_and(|request_id| unmanaged_request_ids.contains(request_id))
+                        queued.lifecycle_transfer.as_ref().is_some_and(|transfer| {
+                            pending_lifecycles.contains_key(&Arc::as_ptr(transfer))
+                        })
                     });
                 removed_ready_head |= class_head_removed;
             }
