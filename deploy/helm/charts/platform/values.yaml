@@ -171,6 +171,9 @@ dynamo-operator:
 
   # Controller manager configuration
   controllerManager:
+    # -- Node selector for controller manager pods
+    nodeSelector: {}
+
     # -- Node tolerations for controller manager pods
     tolerations: []
 
