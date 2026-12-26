@@ -997,6 +997,32 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         }
         let native_timing = self.native_metrics.request_timing(dp_rank, request_start);
 
+        let handoff_id = request
+            .bootstrap_info
+            .as_ref()
+            .and_then(|info| info.handoff_id);
+        let has_handoff_session = handoff_id.is_some();
+        // A decode leg admits the prompt KV transferred from prefill (by handoff session, or
+        // sequentially with a prefill result) as cached, which is not local reuse, so it does
+        // not report a cache hit. A decode worker with neither prefilled locally and reports.
+        let is_local_prefill = !(self.engine_args.is_decode()
+            && (has_handoff_session || request.prefill_result.is_some()));
+        let max_num_tokens = self.engine_args.max_num_batched_tokens;
+        if self.engine_args.backend == EngineType::Trtllm
+            && !self.engine_args.enable_chunked_prefill
+            && is_local_prefill
+            && request.token_ids.len() > max_num_tokens
+        {
+            let message = format!(
+                "The prompt length ({:?}) should not exceed max_num_tokens ({max_num_tokens})",
+                request.token_ids.len() as f64
+            );
+            return Ok(error_stream(
+                &ctx,
+                invalid_argument(message.clone(), message),
+            ));
+        }
+
         let prompt_tokens_count = request.token_ids.len();
         // Convert PreprocessedRequest to DirectRequest for scheduler
         let direct_request = DirectRequest {
@@ -1023,16 +1049,6 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
 
         let (stream_tx, stream_rx) = mpsc::unbounded_channel::<LLMEngineOutput>();
 
-        let handoff_id = request
-            .bootstrap_info
-            .as_ref()
-            .and_then(|info| info.handoff_id);
-        let has_handoff_session = handoff_id.is_some();
-        // A decode leg admits the prompt KV transferred from prefill (by handoff session, or
-        // sequentially with a prefill result) as cached, which is not local reuse, so it does
-        // not report a cache hit. A decode worker with neither prefilled locally and reports.
-        let is_local_prefill = !(self.engine_args.is_decode()
-            && (has_handoff_session || request.prefill_result.is_some()));
         if request.bootstrap_info.is_some()
             && (self.engine_args.is_prefill() || self.engine_args.is_decode())
             && handoff_id.is_none()
@@ -1691,6 +1707,71 @@ mod tests {
         assert!(stream.next().await.is_none());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn trtllm_prompt_limit_checks_only_unchunked_local_prefill() {
+        use dynamo_runtime::error::ErrorClass;
+
+        for worker_type in [
+            WorkerType::Aggregated,
+            WorkerType::Prefill,
+            WorkerType::Decode,
+        ] {
+            for enable_chunked_prefill in [false, true] {
+                let args = MockerConfig::from_value(serde_json::json!({
+                    "engine": {
+                        "backend": EngineType::Trtllm,
+                        "worker_type": worker_type,
+                        "block_size": 4,
+                        "num_gpu_blocks": 256,
+                        "max_num_batched_tokens": 64,
+                        "enable_chunked_prefill": enable_chunked_prefill,
+                        "speedup_ratio": 1000.0
+                    }
+                }))
+                .unwrap();
+                let live = LiveEngine::start(args.clone(), 0).unwrap();
+                let engine = MockerExecutionContext::new(args);
+                assert!(engine.engines.set(vec![live]).is_ok());
+
+                for prompt_tokens in [64, 65] {
+                    let stream = engine
+                        .generate(SingleIn::new(decode_request(prompt_tokens, 1)))
+                        .await
+                        .unwrap();
+                    let items: Vec<_> =
+                        tokio::time::timeout(Duration::from_secs(5), stream.collect::<Vec<_>>())
+                            .await
+                            .expect(
+                                "accepted prompts finish and rejected prompts close the stream",
+                            );
+                    if prompt_tokens == 65 && !enable_chunked_prefill {
+                        assert_eq!(items.len(), 1);
+                        assert!(items[0].data.is_none());
+                        let error = items[0].err().unwrap();
+                        assert_eq!(error.class(), ErrorClass::InvalidRequest);
+                        assert_eq!(
+                            error.public_message().unwrap(),
+                            "The prompt length (65.0) should not exceed max_num_tokens (64)"
+                        );
+                        assert!(!dynamo_router_host::migration::is_migratable(&error));
+                    } else {
+                        assert!(items.iter().all(|item| item.err().is_none()));
+                        assert!(
+                            items
+                                .last()
+                                .unwrap()
+                                .data
+                                .as_ref()
+                                .unwrap()
+                                .finish_reason
+                                .is_some()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn sequential_decode_starts_from_transferred_prompt_kv() {
         use dynamo_frontend_protocols::worker::preprocessor::PrefillResult;
@@ -1706,49 +1787,53 @@ mod tests {
             }
         }
 
-        let args = MockerConfig::from_value(serde_json::json!({
-            "engine": {
-                "worker_type": WorkerType::Decode,
-                "block_size": 4,
-                "num_gpu_blocks": 256,
-                "max_num_batched_tokens": 64,
-                "speedup_ratio": 1000.0
-            }
-        }))
-        .unwrap();
-        let passes = Arc::new(Passes::default());
-        let live = LiveEngine::start_with_config(
-            args.clone(),
-            0,
-            LiveEngineConfig {
-                fpm_publisher: FpmPublisher::new(Some(passes.clone())),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let engine = MockerExecutionContext::new(args);
-        assert!(engine.engines.set(vec![live]).is_ok());
-        let mut request = decode_request(640, 1);
-        request.prefill_result = Some(PrefillResult {
-            disaggregated_params: serde_json::json!({}),
-            prompt_tokens_details: None,
-        });
+        for backend in [MockerConfig::default().backend, EngineType::Trtllm] {
+            let args = MockerConfig::from_value(serde_json::json!({
+                "engine": {
+                    "backend": backend,
+                    "enable_chunked_prefill": backend != EngineType::Trtllm,
+                    "worker_type": WorkerType::Decode,
+                    "block_size": 4,
+                    "num_gpu_blocks": 256,
+                    "max_num_batched_tokens": 64,
+                    "speedup_ratio": 1000.0
+                }
+            }))
+            .unwrap();
+            let passes = Arc::new(Passes::default());
+            let live = LiveEngine::start_with_config(
+                args.clone(),
+                0,
+                LiveEngineConfig {
+                    fpm_publisher: FpmPublisher::new(Some(passes.clone())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let engine = MockerExecutionContext::new(args);
+            assert!(engine.engines.set(vec![live]).is_ok());
+            let mut request = decode_request(640, 1);
+            request.prefill_result = Some(PrefillResult {
+                disaggregated_params: serde_json::json!({}),
+                prompt_tokens_details: None,
+            });
 
-        let mut stream = engine.generate(SingleIn::new(request)).await.unwrap();
-        let mut last = None;
-        while let Some(item) = stream.next().await {
-            last = item.data;
+            let stream = engine.generate(SingleIn::new(request)).await.unwrap();
+            let items = tokio::time::timeout(Duration::from_secs(5), stream.collect::<Vec<_>>())
+                .await
+                .expect("transferred prompt KV does not need local prefill");
+            assert!(items.iter().all(|item| item.err().is_none()));
+            // Recomputing the prompt would take 640 / 64 = 10 passes before the token.
+            assert_eq!(*passes.0.lock().unwrap(), 1);
+            let last = items.last().unwrap().data.as_ref().unwrap();
+            assert!(last.finish_reason.is_some());
+            assert!(
+                last.engine_data
+                    .as_ref()
+                    .and_then(|data| data.get("kv_cache_hit"))
+                    .is_none()
+            );
         }
-        // Recomputing the prompt would take 640 / 64 = 10 passes before the token.
-        assert_eq!(*passes.0.lock().unwrap(), 1);
-        let last = last.unwrap();
-        assert!(last.finish_reason.is_some());
-        assert!(
-            last.engine_data
-                .as_ref()
-                .and_then(|data| data.get("kv_cache_hit"))
-                .is_none()
-        );
     }
 
     #[tokio::test]

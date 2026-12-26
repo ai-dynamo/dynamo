@@ -491,10 +491,19 @@ async fn parity_with_live_engine() {
     let live = parity::LiveEngine::from_env();
     let engine = sidecar(&live.endpoint, DisaggregationMode::Aggregated).await;
     let config = engine.start(0).await.unwrap();
-    let args = MockerConfig::from_value(parity::mocker_engine_args("trtllm", &config)).unwrap();
+    // run.py leaves the engine's chunked prefill at its default, off, which
+    // the Control API does not report.
+    let mut engine_args = parity::mocker_engine_args("trtllm", &config);
+    engine_args["engine"]["enable_chunked_prefill"] = false.into();
+    let args = MockerConfig::from_value(engine_args).unwrap();
     let llm = config.llm.as_ref().unwrap();
     let context_length = llm.context_length.unwrap();
     let block_size = llm.kv_cache_block_size.unwrap();
+    let max_num_tokens = u32::try_from(llm.max_num_batched_tokens.unwrap()).unwrap();
+    assert!(
+        max_num_tokens < context_length,
+        "run.py must set max_num_tokens below the context length to exercise its prompt limit"
+    );
     let mocker_server = |mode| {
         RunningServer::start_with(
             MockerServerConfig {
@@ -522,6 +531,18 @@ async fn parity_with_live_engine() {
         &parity::aggregated(MODEL, &engine, context_length, block_size).await,
         &parity::aggregated(MODEL, &mocker, context_length, block_size).await,
     );
+    let engine_over = parity::over_max_num_tokens(MODEL, &engine, max_num_tokens).await;
+    assert!(
+        engine_over.is_err(),
+        "the engine must reject a prompt over max_num_tokens: {engine_over:?}"
+    );
+    parity::assert_same(
+        &[("over_max_num_tokens", engine_over)],
+        &[(
+            "over_max_num_tokens",
+            parity::over_max_num_tokens(MODEL, &mocker, max_num_tokens).await,
+        )],
+    );
 
     // The engine runs a cache transceiver, so the same process serves a context leg.
     let prefill_server = mocker_server(ServerMode::Prefill).await;
@@ -532,6 +553,17 @@ async fn parity_with_live_engine() {
     assert_eq!(
         parity::prefill(MODEL, &mocker_prefill).await,
         parity::prefill(MODEL, &engine_prefill).await,
+    );
+    // A context-only request is not exempt from the limit.
+    parity::assert_same(
+        &[(
+            "prefill_over_max_num_tokens",
+            parity::over_max_num_tokens(MODEL, &engine_prefill, max_num_tokens).await,
+        )],
+        &[(
+            "prefill_over_max_num_tokens",
+            parity::over_max_num_tokens(MODEL, &mocker_prefill, max_num_tokens).await,
+        )],
     );
     for backend in [&engine, &mocker, &engine_prefill, &mocker_prefill] {
         backend.cleanup().await.unwrap();

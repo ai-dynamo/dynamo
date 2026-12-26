@@ -65,6 +65,10 @@ pub struct MockerServerConfig {
     /// refuses to start without a positive value, and derives a default
     /// `max_tokens` from it when a request omits one.
     pub context_length: u32,
+    /// TensorRT-LLM's `context_parallel_size`. Surfaced as
+    /// `ParallelismInfo.decode_context_parallel_size`, and divides the prompt
+    /// length before it is checked against `max_num_tokens`.
+    pub context_parallel_size: u32,
     pub max_concurrent_requests: usize,
     pub kv_host: String,
     pub kv_port: u16,
@@ -78,6 +82,7 @@ impl Default for MockerServerConfig {
             mode: ServerMode::Aggregated,
             seed: 42,
             context_length: 32_768,
+            context_parallel_size: 1,
             max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
             kv_host: "127.0.0.1".to_string(),
             kv_port: 5600,
@@ -119,6 +124,9 @@ pub struct TrtllmMockerService {
     model_info: Arc<pb::ModelInfo>,
     server_info: Arc<pb::ServerInfo>,
     engine: LiveEngine,
+    /// The engine's `max_num_tokens` when it limits a prompt at admission,
+    /// which TensorRT-LLM does only with chunked prefill disabled.
+    max_num_tokens: Option<usize>,
     request_permits: Arc<Semaphore>,
     inflight: Arc<DashMap<String, InFlight>>,
     received: Option<Arc<Mutex<VecDeque<pb::GenerateRequest>>>>,
@@ -148,6 +156,10 @@ impl TrtllmMockerService {
         anyhow::ensure!(
             config.context_length > 0,
             "context_length must be greater than 0"
+        );
+        anyhow::ensure!(
+            config.context_parallel_size > 0,
+            "context_parallel_size must be greater than 0"
         );
         anyhow::ensure!(
             config.max_concurrent_requests > 0,
@@ -210,7 +222,7 @@ impl TrtllmMockerService {
                 data_parallel_size: Some(engine_args.dp_size),
                 data_parallel_rank: Some(DP_RANK),
                 data_parallel_start_rank: Some(DP_RANK),
-                decode_context_parallel_size: Some(1),
+                decode_context_parallel_size: Some(config.context_parallel_size),
             }),
             kv_connector: Some(pb::KvConnectorInfo {
                 enabled: Some(config.mode != ServerMode::Aggregated),
@@ -254,6 +266,15 @@ impl TrtllmMockerService {
             extra: None,
         };
 
+        let max_num_tokens = (!engine_args.enable_chunked_prefill
+            && engine_args.max_num_batched_tokens != usize::MAX)
+            .then_some(engine_args.max_num_batched_tokens);
+        // `max_num_tokens` is a per-rank budget, and each context-parallel rank
+        // takes its share of a prompt, so one step can schedule `cp` times it.
+        let mut engine_args = engine_args;
+        engine_args.max_num_batched_tokens = engine_args
+            .max_num_batched_tokens
+            .saturating_mul(config.context_parallel_size as usize);
         let received = config
             .is_request_recording_enabled
             .then(|| Arc::new(Mutex::new(VecDeque::new())));
@@ -273,6 +294,7 @@ impl TrtllmMockerService {
                 LiveEngineConfig::default(),
                 RequestOutputBuffering::FullResponse,
             )?,
+            max_num_tokens,
             request_permits: Arc::new(Semaphore::new(max_concurrent_requests)),
             inflight: Arc::new(DashMap::new()),
             received,
@@ -350,7 +372,8 @@ impl TrtllmMockerService {
             .map_err(|_| Status::resource_exhausted("Mocker concurrent request limit reached"))?;
         let request = request.into_inner();
         let recorded = self.received.as_ref().map(|_| request.clone());
-        let mut prepared = PreparedRequest::new(request, &self.config).map_err(|status| *status)?;
+        let mut prepared = PreparedRequest::new(request, &self.config, self.max_num_tokens)
+            .map_err(|status| *status)?;
         // Claim the id before submitting: LiveEngine would otherwise reject the
         // duplicate with an anyhow that surfaces as an opaque INTERNAL.
         let claimed = Arc::new(AtomicBool::new(false));
