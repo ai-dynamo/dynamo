@@ -1262,6 +1262,10 @@ shared:
   owners:
   - backend-sglang
   - sidecar
+- glob: components/src/dynamo/triton/**
+  owners:
+  - backend-triton
+  - sidecar
 - glob: components/src/dynamo/trtllm/sidecar.py
   owners:
   - backend-trtllm
