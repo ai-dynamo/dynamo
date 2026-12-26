@@ -321,7 +321,9 @@ newer booking that reused the same request id and worker.
 
 `PrefillRouter` resolves its state from one snapshot:
 
-- **Active**: run the prefill hop.
+- **Active**: run the prefill hop. A replacement that changes only the same cohort's
+  KV hash lookahead keeps this binding and follows the new admission channel until
+  the replacement binding is ready. Other target changes clear the binding immediately.
 - **Pending**: a target is set but its binding is still being built. Fail closed with a
   retryable error; a decode-only worker cannot run the request without the hop.
 - **Untargeted**: no prefill target. Pass through unless an encoder handoff still

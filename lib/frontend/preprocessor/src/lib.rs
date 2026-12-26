@@ -9164,12 +9164,14 @@ impl
         )?;
 
         tracing::trace!(model = %common_request.model, token_count = common_request.token_ids.len(), ?prompt_injected_reasoning, "Pre-processed request");
-        let trace_state = dynamo_telemetry::request_trace::build_request_end_trace_state(
-            &common_request,
-            &tracker,
-            &context,
-            self.kv_cache_block_size,
-        );
+        let trace_state =
+            dynamo_telemetry::request_trace::build_request_end_trace_state_with_lookahead(
+                &common_request,
+                &tracker,
+                &context,
+                self.kv_cache_block_size,
+                self.runtime_config.hash_lookahead_tokens(),
+            );
         let trace_tokens_enabled = trace_state.is_some();
         let trace_finish_reason_metadata =
             dynamo_telemetry::request_trace::finish_reason_metadata_handle(&trace_state);
@@ -9398,12 +9400,14 @@ impl
         }
         scope.complete_request(&mut common_request);
 
-        let trace_state = dynamo_telemetry::request_trace::build_request_end_trace_state(
-            &common_request,
-            &tracker,
-            &context,
-            self.kv_cache_block_size,
-        );
+        let trace_state =
+            dynamo_telemetry::request_trace::build_request_end_trace_state_with_lookahead(
+                &common_request,
+                &tracker,
+                &context,
+                self.kv_cache_block_size,
+                self.runtime_config.hash_lookahead_tokens(),
+            );
         let trace_tokens_enabled = trace_state.is_some();
         let trace_finish_reason_metadata =
             dynamo_telemetry::request_trace::finish_reason_metadata_handle(&trace_state);

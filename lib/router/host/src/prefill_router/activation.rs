@@ -24,7 +24,7 @@ use crate::{
     RoutingHost, SelectionPolicySource,
     role_routing::{self, DecodeRouting},
     session_affinity::{SessionAffinityMode, create_affinity_coordinator},
-    worker_set_target::WorkerSetTarget,
+    worker_set_target::{CommittedWorkerSetTarget, WorkerSetTarget},
 };
 use dynamo_frontend_protocols::{
     request_state::tracker::WORKER_TYPE_PREFILL,
@@ -54,6 +54,68 @@ struct PrefillAdvertisement {
     /// keyed on. The decode set's value would index this pool at the wrong
     /// granularity if the two ever differ.
     kv_cache_block_size: u32,
+}
+
+fn same_lookahead_cohort(
+    previous: &CommittedWorkerSetTarget,
+    next: &CommittedWorkerSetTarget,
+) -> bool {
+    if previous.group != next.group
+        || previous.endpoint.id() != next.endpoint.id()
+        || previous.excludes_images != next.excludes_images
+    {
+        return false;
+    }
+    let mut card = next.card.as_ref().clone();
+    card.runtime_config
+        .set_hash_lookahead_tokens(previous.card.runtime_config.hash_lookahead_tokens());
+    match (
+        serde_json::to_value(previous.card.as_ref()),
+        serde_json::to_value(&card),
+    ) {
+        (Ok(previous), Ok(next)) => previous == next,
+        _ => false,
+    }
+}
+
+fn binding_admission(
+    target: CommittedWorkerSetTarget,
+    cancellation: tokio_util::sync::CancellationToken,
+) -> (
+    watch::Sender<CommittedWorkerSetTarget>,
+    watch::Receiver<Vec<u64>>,
+) {
+    let (source_tx, mut source_rx) = watch::channel(target);
+    let (admission_tx, admission_rx) =
+        watch::channel(source_rx.borrow().admitted_ids.borrow().clone());
+    tokio::spawn(async move {
+        let mut admitted = source_rx.borrow_and_update().admitted_ids.clone();
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => break,
+                _ = admission_tx.closed() => break,
+                changed = source_rx.changed() => {
+                    if changed.is_err() { break; }
+                    admitted = source_rx.borrow_and_update().admitted_ids.clone();
+                }
+                changed = admitted.changed() => {
+                    if changed.is_err() {
+                        admission_tx.send_replace(Vec::new());
+                        tokio::select! {
+                            _ = cancellation.cancelled() => break,
+                            changed = source_rx.changed() => {
+                                if changed.is_err() { break; }
+                                admitted = source_rx.borrow_and_update().admitted_ids.clone();
+                            }
+                        }
+                    }
+                }
+            }
+            admission_tx.send_replace(admitted.borrow_and_update().clone());
+        }
+    });
+    (source_tx, admission_rx)
 }
 
 fn requires_encoder_result(card: &ModelDeploymentCard) -> bool {
@@ -412,7 +474,17 @@ impl PrefillRouter {
         let target_id = target.id();
         let endpoint = target.endpoint();
         let endpoint_id = endpoint.id();
-        let client = target.client(context.parent_token.clone()).await?;
+        let (client_target, admission_source) = match &target {
+            WorkerSetTarget::Committed(committed) => {
+                let (source, admitted_ids) =
+                    binding_admission(committed.clone(), context.parent_token.clone());
+                let mut committed = committed.clone();
+                committed.admitted_ids = admitted_ids;
+                (WorkerSetTarget::Committed(committed), Some(source))
+            }
+            WorkerSetTarget::Legacy(_) => (target.clone(), None),
+        };
+        let client = client_target.client(context.parent_token.clone()).await?;
 
         // Start runtime config watcher for this endpoint (needed for prefill_worker_info)
         // This must be done before creating the router so bootstrap info is available
@@ -624,6 +696,7 @@ impl PrefillRouter {
             let _ = context.classifier_runtime.set((block_size_cell, runtime));
         }
         Ok(PrefillBinding {
+            admission_source,
             target_id,
             endpoint_id,
             router,
@@ -835,7 +908,8 @@ impl PrefillRouter {
 
     /// Update the desired Prefill endpoint. Clearing is synchronous so requests
     /// holding an older catalog snapshot cannot use a removed endpoint after the
-    /// replacement catalog is published.
+    /// replacement catalog is published. A same-cohort lookahead replacement keeps
+    /// the active binding until its successor is built.
     pub fn set_target(&self, target: Option<WorkerSetTarget>) {
         let target_id = target.as_ref().map(WorkerSetTarget::id);
         let mut current = self.target.lock();
@@ -861,9 +935,23 @@ impl PrefillRouter {
                 .binding
                 .load_full()
                 .is_some_and(|binding| Some(&binding.target_id) == target_id.as_ref());
+        let stages_lookahead = match (&target, self.binding.load_full()) {
+            (Some(WorkerSetTarget::Committed(next)), Some(binding))
+                if self.lifecycle_state() == PrefillLifecycleState::Active =>
+            {
+                binding.admission_source.as_ref().is_some_and(|source| {
+                    let compatible = same_lookahead_cohort(&source.borrow(), next);
+                    if compatible {
+                        source.send_replace(next.clone());
+                    }
+                    compatible
+                })
+            }
+            _ => false,
+        };
         let lifecycle = if target.is_none() {
             PrefillLifecycleState::Unavailable
-        } else if reuses_binding {
+        } else if reuses_binding || stages_lookahead {
             PrefillLifecycleState::Active
         } else {
             self.binding.store(None);
@@ -1518,8 +1606,37 @@ mod tests {
         );
         while retained_response.next().await.is_some() {}
 
+        let (rollout_admissions, rollout_ids) = watch::channel(vec![ids[1]]);
+        let WorkerSetTarget::Committed(mut replacement) = target(10, 64, rollout_ids) else {
+            unreachable!();
+        };
+        Arc::make_mut(&mut replacement.card)
+            .runtime_config
+            .set_hash_lookahead_tokens(1);
+        let previous_binding = router.binding().unwrap();
+        router.set_target(Some(WorkerSetTarget::Committed(replacement)));
+        assert_eq!(router.lifecycle_state(), PrefillLifecycleState::Active);
+        assert!(Arc::ptr_eq(&router.binding().unwrap(), &previous_binding));
         admissions.send_replace(Vec::new());
         drop(admissions);
+        assert_eq!(prefilled_worker(&router).await, 1);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while router.binding().unwrap().target_id
+                != (crate::worker_set_target::WorkerSetTargetId::Committed {
+                    group: group_id.clone(),
+                    generation: 10,
+                })
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("lookahead binding must activate without a pending gap");
+        assert!(!Arc::ptr_eq(&router.binding().unwrap(), &previous_binding));
+        assert_eq!(prefilled_worker(&router).await, 1);
+
+        rollout_admissions.send_replace(Vec::new());
+        drop(rollout_admissions);
         router.set_target(None);
         assert!(
             router

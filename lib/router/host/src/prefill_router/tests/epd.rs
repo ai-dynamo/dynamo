@@ -133,6 +133,7 @@ pub(super) async fn local_prefill_binding(namespace: &str) -> Arc<PrefillBinding
         .await
         .unwrap();
     Arc::new(PrefillBinding {
+        admission_source: None,
         target_id: WorkerSetTargetId::Legacy(endpoint.id()),
         endpoint_id: endpoint.id(),
         router: Arc::new(host),
@@ -341,6 +342,7 @@ impl ConditionalFixture {
 
     fn binding(&self, requires_prefill: bool) -> Arc<PrefillBinding> {
         Arc::new(PrefillBinding {
+            admission_source: None,
             target_id: WorkerSetTargetId::Legacy(self.endpoint.id()),
             endpoint_id: self.endpoint.id(),
             router: self.host.clone(),
@@ -439,6 +441,7 @@ async fn retired_prefill_enforces_handoff_consumption_policy() {
             RouterMode::RoundRobin
         });
         let binding = Arc::new(PrefillBinding {
+            admission_source: None,
             target_id: WorkerSetTargetId::Legacy(endpoint.id()),
             endpoint_id: endpoint.id(),
             router: prefill_host.clone(),
