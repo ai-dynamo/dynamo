@@ -58,6 +58,9 @@ mod provider;
 mod query;
 use activation::ActivationSnapshot;
 use handoff::PrefillTask;
+pub(crate) use handoff::{
+    HandoffBlameOutcome, HandoffBlameTracker, PREFILL_HANDOFF_CONTEXT_KEY, PrefillHandoffContext,
+};
 pub use provider::{PrefillEndpointProvider, PrefillKvRouterArgs, PrefillWorkerInfo};
 pub use query::PrefillReservation;
 
@@ -328,6 +331,7 @@ pub struct PrefillRouter {
     namespace: String,
     task_guard: Option<dynamo_runtime::engine::EngineContextGuard>,
     lifecycle: AtomicU8,
+    handoff_blame: Arc<HandoffBlameTracker>,
     #[cfg(test)]
     activation_task_state: Arc<()>,
 }
@@ -1203,7 +1207,23 @@ impl PrefillRouter {
             (true, true) => PrefillNeed::BeforeFirst,
         };
         let migration_state = decode_req.migration_state.clone();
-        let decode = next.generate(context.map(|_| decode_req));
+        let mut decode_context = context.map(|_| decode_req);
+        if decode_context
+            .content()
+            .routing
+            .as_ref()
+            .and_then(|routing| routing.prefill_worker_id)
+            .is_some()
+        {
+            decode_context.insert_arc(
+                PREFILL_HANDOFF_CONTEXT_KEY,
+                Arc::new(PrefillHandoffContext {
+                    prefill_client: binding.router.client().clone(),
+                    blame_tracker: Arc::clone(&self.handoff_blame),
+                }),
+            );
+        }
+        let decode = next.generate(decode_context);
         let decode_result = match completion {
             Some(completion) => {
                 completion
