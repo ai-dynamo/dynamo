@@ -132,7 +132,13 @@ class KubernetesConnector(PlannerConnector):
         return
 
     def get_worker_runtime_namespace(self, base_dynamo_namespace: str) -> str:
-        """Return the Dynamo namespace used by the current worker generation.
+        namespace, _ = self.get_worker_runtime_identity(base_dynamo_namespace)
+        return namespace
+
+    def get_worker_runtime_identity(
+        self, base_dynamo_namespace: str
+    ) -> tuple[str, Optional[str]]:
+        """Read the serving namespace and active worker hash from the same DGD snapshot.
 
         Newer operators publish the effective runtime namespace on the worker
         component status. Older operators expose only the active worker hash, so
@@ -140,17 +146,17 @@ class KubernetesConnector(PlannerConnector):
         and LeaderWorkerSet-backed workers.
         """
         deployment = self.kube_api.get_graph_deployment(self.graph_deployment_name)
+        worker_hash = self._get_current_worker_hash(deployment)
         worker_status = self._get_first_worker_component_status(deployment)
         if worker_status:
             runtime_namespace = worker_status.get("runtimeNamespace")
             if runtime_namespace:
                 # Newer operators report the effective namespace directly.
-                return runtime_namespace
+                return runtime_namespace, worker_hash
 
-        worker_hash = self._get_current_worker_hash(deployment)
         if not worker_hash:
             # No active managed worker hash means workers use the base namespace.
-            return base_dynamo_namespace
+            return base_dynamo_namespace, worker_hash
         if worker_status is None and self._has_worker_component(deployment):
             # A hash with no worker status leaves the backing kind unknown.
             raise PlannerError(
@@ -158,8 +164,8 @@ class KubernetesConnector(PlannerConnector):
             )
         if not self._worker_status_uses_namespace_suffix(worker_status):
             # Only old Deployment/LWS-backed workers used the hash as a namespace suffix.
-            return base_dynamo_namespace
-        return f"{base_dynamo_namespace}-{worker_hash}"
+            return base_dynamo_namespace, worker_hash
+        return f"{base_dynamo_namespace}-{worker_hash}", worker_hash
 
     def _get_current_worker_hash(self, deployment: dict) -> Optional[str]:
         annotations = deployment.get("metadata", {}).get("annotations", {}) or {}

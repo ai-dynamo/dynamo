@@ -409,6 +409,15 @@ class GlobalPlannerConnector(PlannerConnector):
             return base_dynamo_namespace
         return local.get_worker_runtime_namespace(base_dynamo_namespace)
 
+    def get_worker_runtime_identity(
+        self, base_dynamo_namespace: str
+    ) -> tuple[str, Optional[str]]:
+        """Use the same pool-local generation that supplies worker capacities."""
+        local = self._get_local_k8s_connector()
+        if local is None:
+            return base_dynamo_namespace, None
+        return local.get_worker_runtime_identity(base_dynamo_namespace)
+
     def get_gpu_counts(
         self,
         require_prefill: bool = True,
