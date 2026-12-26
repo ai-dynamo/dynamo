@@ -13,13 +13,18 @@ set, and resolved paths must stay inside it.
 from __future__ import annotations
 
 import base64
+import os
 import random
 import threading
 from unittest.mock import MagicMock
 
 import pytest
 
-from dynamo.common.http.url_validator import UrlValidationError, UrlValidationPolicy
+from dynamo.common.http.url_validator import (
+    MediaSizeError,
+    UrlValidationError,
+    UrlValidationPolicy,
+)
 from dynamo.common.multimodal import media_source as media_source_module
 from dynamo.common.multimodal.media_source import (
     decode_data_uri,
@@ -262,3 +267,45 @@ async def test_off_loop_if_large_leaves_the_loop_only_for_a_long_url() -> None:
     assert await off_loop_if_large(thread_name, "x" * limit, suffix="!") == caller + "!"
     on_thread = await off_loop_if_large(thread_name, "x" * (limit + 1), suffix="!")
     assert on_thread.startswith("mm-data-url") and on_thread.endswith("!")
+
+
+async def test_file_url_max_bytes_boundary(tmp_path):
+    """file:// payloads obey max_bytes like fetch_bytes bounds a download."""
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(PAYLOAD)
+    policy = UrlValidationPolicy(allowed_local_path=str(tmp_path))
+
+    assert (
+        await read_local_media_bytes(clip.as_uri(), policy, max_bytes=len(PAYLOAD))
+        == PAYLOAD
+    )
+    with pytest.raises(MediaSizeError):
+        await read_local_media_bytes(clip.as_uri(), policy, max_bytes=len(PAYLOAD) - 1)
+
+
+async def test_data_uri_max_bytes():
+    url = "data:video/mp4;base64," + base64.b64encode(PAYLOAD).decode()
+
+    assert (
+        await read_local_media_bytes(url, UrlValidationPolicy(), max_bytes=len(PAYLOAD))
+        == PAYLOAD
+    )
+    with pytest.raises(MediaSizeError):
+        await read_local_media_bytes(
+            url, UrlValidationPolicy(), max_bytes=len(PAYLOAD) - 1
+        )
+
+
+async def test_non_regular_files_rejected_without_blocking(tmp_path):
+    """FIFOs and directories fail fast; neither may stall the read."""
+    policy = UrlValidationPolicy(allowed_local_path=str(tmp_path))
+
+    with pytest.raises(UrlValidationError, match="not a regular file"):
+        await read_local_media_bytes(tmp_path.as_uri(), policy)
+
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("platform has no os.mkfifo")
+    fifo = tmp_path / "clip.fifo"
+    os.mkfifo(fifo)
+    with pytest.raises(UrlValidationError, match="not a regular file"):
+        await read_local_media_bytes(fifo.as_uri(), policy)

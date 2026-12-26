@@ -10,6 +10,7 @@ import sglang as sgl
 
 from dynamo._core import Context
 from dynamo.common.backend import logprobs as _shared_logprobs
+from dynamo.common.http.url_validator import UrlValidationPolicy
 from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.health_check import HEALTH_CHECK_KEY
 from dynamo.sglang._compat import (
@@ -45,6 +46,11 @@ from dynamo.sglang.request_handlers.llm.mm_disagg_utils import (
     raise_if_unextracted_multimodal,
     reject_unconsumed_media,
 )
+from dynamo.sglang.request_handlers.multimodal.nvdec_video_decoder import (
+    install_load_video_passthrough,
+    resolve_sglang_video_inputs,
+    with_sglang_media_policy,
+)
 from dynamo.sglang.request_utils import request_cache_salt
 from dynamo.sglang.thinking_budget import (
     apply_thinking_budget,
@@ -59,6 +65,11 @@ _DP_RANK_UNSET = 2**32 - 1
 
 class PrefillWorkerHandler(BaseWorkerHandler):
     """Handler for prefill workers in disaggregated serving mode."""
+
+    # Class-level default: __init__ replaces it with UrlValidationPolicy.from_env(),
+    # but handlers built via __new__ in unit tests keep None, which skips the
+    # video-URL fetch path entirely.
+    _url_policy: UrlValidationPolicy | None = None
 
     def __init__(
         self,
@@ -84,6 +95,15 @@ class PrefillWorkerHandler(BaseWorkerHandler):
         # Prefill samples the first output token, so it needs the same defaults
         # as decode.
         self._default_sampling_params = _model_default_sampling_params(self.engine)
+        # NVDEC hardware decode for H.264/H.265 video input on the engine path:
+        # resolve fetched video bytes into an NvdecVideoDecoder so SGLang keeps
+        # its own frame-selection policy (see nvdec_video_decoder).
+        self._url_policy = with_sglang_media_policy(
+            UrlValidationPolicy.from_env(),
+            engine=self.engine,
+            server_args=config.server_args,
+        )
+        install_load_video_passthrough()
         logging.info(
             f"Prefill worker handler initialized - bootstrap host: {self.bootstrap_host}, bootstrap port: {self.bootstrap_port}"
         )
@@ -211,6 +231,14 @@ class PrefillWorkerHandler(BaseWorkerHandler):
             mm_kwargs = build_disagg_mm_kwargs(
                 inner_request, routing_labels=self._mm_routing_labels_supported
             )
+            if mm_kwargs.get("video_data") and self._url_policy is not None:
+                mm_kwargs["video_data"] = await resolve_sglang_video_inputs(
+                    mm_kwargs["video_data"],
+                    url_policy=self._url_policy,
+                    engine=self.engine,
+                    server_args=self.config.server_args,
+                    request_id=context.id(),
+                )
 
             routing = inner_request.get("routing") or {}
             priority = routing.get("priority")

@@ -21,10 +21,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import errno
 import logging
+import os
+import stat
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
+from pathlib import Path
 from typing import Any, Final, TypeVar
 from urllib.parse import unquote, urlparse
 from urllib.request import url2pathname
@@ -157,16 +161,69 @@ def decode_data_uri_head(url: str, num_bytes: int) -> bytes:
     return base64.b64decode(url[start : start + num_chars])
 
 
-async def read_local_media_bytes(url: str, policy: UrlValidationPolicy) -> bytes:
+_LOCAL_FILE_READ_CHUNK_BYTES: Final = 64 * 1024
+
+
+def _read_regular_file_bytes(path: Path, max_bytes: int | None) -> bytes:
+    """Read a regular file, refusing non-regular paths and oversized reads.
+
+    ``O_NONBLOCK`` plus the ``fstat`` check keeps FIFOs, sockets, and devices
+    from blocking the event loop or the worker thread: the open fails or the
+    mode check rejects before a byte is read. ``st_size`` bounds the read up
+    front and the chunked loop caps it again so a file that grows mid-read
+    still cannot exceed ``max_bytes``.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except OSError as exc:
+        if exc.errno in (errno.ENXIO, errno.EISDIR):
+            raise UrlValidationError(
+                f"Local media path '{describe_media_source(str(path))}' "
+                "is not a regular file"
+            ) from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise UrlValidationError(
+                f"Local media path '{describe_media_source(str(path))}' "
+                "is not a regular file"
+            )
+        if max_bytes is not None and st.st_size > max_bytes:
+            raise MediaSizeError(
+                f"Local media file '{describe_media_source(str(path))}' "
+                f"exceeds the maximum allowed size ({max_bytes} bytes)"
+            )
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "rb") as handle:
+        if max_bytes is None:
+            return handle.read()
+        buf = bytearray()
+        while chunk := handle.read(_LOCAL_FILE_READ_CHUNK_BYTES):
+            if len(buf) + len(chunk) > max_bytes:
+                raise MediaSizeError(
+                    f"Local media file '{describe_media_source(str(path))}' "
+                    f"exceeds the maximum allowed size ({max_bytes} bytes)"
+                )
+            buf += chunk
+        return bytes(buf)
+
+
+async def read_local_media_bytes(
+    url: str, policy: UrlValidationPolicy, *, max_bytes: int | None = None
+) -> bytes:
     """Return the bytes behind a ``file://`` or ``data:`` media URL.
 
     Raises ``UrlValidationError`` when the scheme is unsupported, when local
     access is disabled or the path escapes ``allowed_local_path``, or when a
-    data URI is malformed.
+    data URI is malformed. ``MediaSizeError`` bounds ``file://`` and ``data:``
+    payloads to ``max_bytes`` like ``fetch_bytes`` bounds a download.
     """
     scheme = urlparse(url).scheme
     if scheme == "data":
-        return decode_data_uri(url)
+        return decode_data_uri(url, max_bytes=max_bytes)
     if scheme != "file":
         raise UrlValidationError(f"Unsupported local media scheme: {scheme!r}")
 
@@ -174,4 +231,4 @@ async def read_local_media_bytes(url: str, policy: UrlValidationPolicy) -> bytes
     # check below is what actually authorizes the read.
     parsed = urlparse(url)
     path = validate_local_path(url2pathname(parsed.path), policy)
-    return await asyncio.to_thread(path.read_bytes)
+    return await asyncio.to_thread(_read_regular_file_bytes, path, max_bytes)
