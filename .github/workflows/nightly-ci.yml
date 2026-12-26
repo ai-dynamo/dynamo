@@ -589,16 +589,20 @@ jobs:
 
   # ============================================================================
   # ADVISORY FRONTEND REPLAY
-  # Replays the public DeepSeek V4.1 traces through this run's frontend image,
+  # Replays the public DeepSeek V4.1 and GPT-OSS traces through this run's frontend image,
   # with a CPU token worker in place of an engine (no GPU, no weights). It is
   # advisory: a failed replay never fails the nightly. See
   # tests/frontend/trace_replay/README.md.
   # ============================================================================
   frontend-replay:
-    name: frontend-replay (advisory)
+    name: frontend-replay (${{ matrix.corpus }}, advisory)
     needs: [compute-release-mode, resolve-source-sha, frontend-build]
     if: ${{ needs.compute-release-mode.outputs.run_tests == 'true' }}
     continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        corpus: [deepseek_v41, deepseek_v41_authored, gpt_oss]
     runs-on: prod-tester-amd-v2
     timeout-minutes: 20
     container:
@@ -609,7 +613,7 @@ jobs:
         HOME: /__w/dynamo/dynamo
         USER: dynamo
     env:
-      REPLAY_CORPUS: tests/frontend/trace_replay/fixtures/deepseek_v41/manifest.json
+      REPLAY_CORPUS: tests/frontend/trace_replay/fixtures/${{ matrix.corpus }}/manifest.json
       REPLAY_ASSETS: frontend-replay-assets
       REPLAY_OUTPUT: frontend-replay-output
       DYN_REPLAY_HARNESS_REVISION: ${{ needs.resolve-source-sha.outputs.source_sha }}
@@ -646,6 +650,7 @@ jobs:
             --model-dir "${GITHUB_WORKSPACE}/${REPLAY_ASSETS}" \
             --output-dir "${GITHUB_WORKSPACE}/${REPLAY_OUTPUT}" \
             --modes unary,sse \
+            --schedules whole,one_token,interval4 \
             --concurrency 1
 
       - name: Record an infrastructure result if the replay left none
@@ -661,7 +666,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
-          name: frontend-replay-${{ github.run_attempt }}
+          name: frontend-replay-${{ matrix.corpus }}-${{ github.run_attempt }}
           path: ${{ env.REPLAY_OUTPUT }}
           if-no-files-found: warn
           retention-days: 30
