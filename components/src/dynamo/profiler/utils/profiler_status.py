@@ -68,6 +68,8 @@ def write_profiler_status(
 
     try:
         with open(status_file, "w") as f:
-            yaml.safe_dump(status_data, f, sort_keys=False)
+            # The output-copier sidecar reads each key with a line-oriented `grep`,
+            # so a value PyYAML folds past 80 columns loses its continuation lines.
+            yaml.safe_dump(status_data, f, sort_keys=False, width=float("inf"))
     except Exception as e:
         logger.warning("Failed to write profiler status file: %s", e)
