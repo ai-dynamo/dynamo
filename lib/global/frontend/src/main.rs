@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use axum::http::HeaderName;
 use clap::{Parser, ValueEnum};
 use dynamo_global_common::{PoolIdDeriver, PoolKey, RouterRegistration, V1PoolIdDeriver};
 use dynamo_global_frontend::{
@@ -108,6 +109,11 @@ struct Args {
     /// `affinity`: how long a session keeps its pool without a request.
     #[arg(long, default_value_t = 1800, value_parser = clap::value_parser!(u64).range(1..))]
     session_idle_secs: u64,
+    /// Take each request's tenant from this header, not from `authorization`.
+    /// Only for a proxy in front that sets it and removes any copy a client
+    /// sent. The pool gets the header too, unless `connection` names it.
+    #[arg(long, env = "DYN_GLOBAL_TENANT_HEADER")]
+    tenant_header: Option<HeaderName>,
     #[command(flatten)]
     affinity: affinity::AffinityArgs,
 }
@@ -315,7 +321,15 @@ async fn run() -> Result<()> {
             .changed()
             .await
             .context("the router core stopped before applying the first pool snapshot")?;
-        app_with_selection_core(applied, selection_core, in_flight, http, metrics, failover)
+        app_with_selection_core(
+            applied,
+            selection_core,
+            in_flight,
+            http,
+            metrics,
+            failover,
+            args.tenant_header,
+        )
     } else {
         // Only `affinity` has affinity metrics to export.
         let mut affinity_metrics = None;
@@ -361,7 +375,15 @@ async fn run() -> Result<()> {
         if let Some((counters, store_ms)) = affinity_metrics {
             metrics = metrics.with_affinity(counters.affinity, counters.cache, store_ms);
         }
-        app(pools, selector, in_flight, http, metrics, failover)
+        app(
+            pools,
+            selector,
+            in_flight,
+            http,
+            metrics,
+            failover,
+            args.tenant_header,
+        )
     };
     let address = format!("{}:{}", args.host, args.port);
     let listener = tokio::net::TcpListener::bind(&address)
@@ -465,6 +487,10 @@ mod tests {
         assert_eq!(args.router_policy, RouterPolicy::Affinity);
         let args = Args::try_parse_from(["global-frontend", pool]).unwrap();
         assert_eq!(args.router_policy, RouterPolicy::RoundRobin);
+        let header = ["global-frontend", pool, "--tenant-header"];
+        let args = Args::try_parse_from([&header[..], &["X-Gateway-Tenant"]].concat()).unwrap();
+        assert_eq!(args.tenant_header.unwrap(), "x-gateway-tenant");
+        assert!(Args::try_parse_from([&header[..], &["a name"]].concat()).is_err());
     }
 
     #[test]
