@@ -34,10 +34,7 @@ import (
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
-	"k8s.io/client-go/informers"
-	"k8s.io/client-go/kubernetes"
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
-	k8sCache "k8s.io/client-go/tools/cache"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -407,75 +404,15 @@ func main() {
 	}
 	runtimeConfig.Gate = gates
 
-	dockerSecretRetriever := secrets.NewDockerSecretIndexer(mgr.GetAPIReader(), restrictedNamespace)
-	// refresh whenever a secret is created/deleted/updated
-	// Set up informer
-	var factory informers.SharedInformerFactory
-	if restrictedNamespace == "" {
-		factory = informers.NewSharedInformerFactory(kubernetes.NewForConfigOrDie(mgr.GetConfig()), time.Hour*24)
-	} else {
-		factory = informers.NewSharedInformerFactoryWithOptions(
-			kubernetes.NewForConfigOrDie(mgr.GetConfig()),
-			time.Hour*24,
-			informers.WithNamespace(restrictedNamespace),
-		)
-	}
-	secretInformer := factory.Core().V1().Secrets().Informer()
-	// Start the informer factory
-	go factory.Start(mainCtx.Done())
-	// Wait for the initial sync
-	if !k8sCache.WaitForCacheSync(mainCtx.Done(), secretInformer.HasSynced) {
-		setupLog.Error(nil, "Failed to sync informer cache")
-		os.Exit(1)
-	}
-	setupLog.Info("Secret informer cache synced and ready")
-	_, err = secretInformer.AddEventHandler(k8sCache.ResourceEventHandlerFuncs{
-		AddFunc: func(obj any) {
-			secret := obj.(*corev1.Secret)
-			if secret.Type == corev1.SecretTypeDockerConfigJson {
-				setupLog.Info("refreshing docker secrets index after secret creation...")
-				err := dockerSecretRetriever.RefreshIndex(context.Background())
-				if err != nil {
-					setupLog.Error(err, "unable to refresh docker secrets index after secret creation")
-				} else {
-					setupLog.Info("docker secrets index refreshed after secret creation")
-				}
-			}
-		},
-		UpdateFunc: func(old, new any) {
-			newSecret := new.(*corev1.Secret)
-			if newSecret.Type == corev1.SecretTypeDockerConfigJson {
-				setupLog.Info("refreshing docker secrets index after secret update...")
-				err := dockerSecretRetriever.RefreshIndex(context.Background())
-				if err != nil {
-					setupLog.Error(err, "unable to refresh docker secrets index after secret update")
-				} else {
-					setupLog.Info("docker secrets index refreshed after secret update")
-				}
-			}
-		},
-		DeleteFunc: func(obj any) {
-			secret := obj.(*corev1.Secret)
-			if secret.Type == corev1.SecretTypeDockerConfigJson {
-				setupLog.Info("refreshing docker secrets index after secret deletion...")
-				err := dockerSecretRetriever.RefreshIndex(context.Background())
-				if err != nil {
-					setupLog.Error(err, "unable to refresh docker secrets index after secret deletion")
-				} else {
-					setupLog.Info("docker secrets index refreshed after secret deletion")
-				}
-			}
-		},
-	})
+	// Index registry credentials from a cache that holds docker config Secrets only.
+	dockerSecretRetriever, err := secrets.StartDockerSecretIndex(
+		mainCtx, mgr.GetConfig(), mgr.GetScheme(), restrictedNamespace, setupLog,
+	)
 	if err != nil {
-		setupLog.Error(err, "unable to add event handler to secret informer")
+		setupLog.Error(err, "unable to start docker secrets index")
 		os.Exit(1)
 	}
-	if err := dockerSecretRetriever.RefreshIndex(mainCtx); err != nil {
-		setupLog.Error(err, "initial docker secrets index refresh completed with errors; continuing startup")
-	} else {
-		setupLog.Info("initial docker secrets index refreshed")
-	}
+
 	// launch a goroutine to refresh the docker secret indexer in any case every minute
 	go func() {
 		ticker := time.NewTicker(60 * time.Second)
