@@ -400,7 +400,7 @@ The operator maintains observed state under `status`.
 </ParamField>
 
 <ParamField path="status.observedGeneration" type="integer">
-  Most recent `metadata.generation` observed by the controller.
+  Most recent `metadata.generation` for which the controller finished a reconcile pass. It also advances when the workloads come back `failed` or `pending`, so `status.state: failed` does not by itself mean it is stale. It keeps its previous value only when reconciling a newer generation errors out: then `status.state` is `failed` and the `Ready` condition's `observedGeneration` records that generation. To tell whether the controller has processed the current spec, compare `metadata.generation` with the `Ready` condition's `observedGeneration`.
 </ParamField>
 
 <ParamField path="status.restart" type="RestartStatus">

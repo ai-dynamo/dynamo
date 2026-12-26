@@ -21207,7 +21207,12 @@ spec:
                     type: object
                   type: array
                 observedGeneration:
-                  description: ObservedGeneration is the most recent generation observed by the controller.
+                  description: |-
+                    ObservedGeneration is the most recent generation for which the controller
+                    finished a reconcile pass, even if the workloads came back failed or
+                    pending. It keeps its previous value only when reconciling a newer
+                    generation errors out: then State is failed and the Ready condition's
+                    observedGeneration records that generation.
                   format: int64
                   type: integer
                 placement:
@@ -40003,7 +40008,12 @@ spec:
                     - type
                   x-kubernetes-list-type: map
                 observedGeneration:
-                  description: observedGeneration is the most recent generation observed by the controller.
+                  description: |-
+                    observedGeneration is the most recent generation for which the controller
+                    finished a reconcile pass, even if the workloads came back failed or
+                    pending. It keeps its previous value only when reconciling a newer
+                    generation errors out: then state is failed and the Ready condition's
+                    observedGeneration records that generation.
                   format: int64
                   type: integer
                 placement:

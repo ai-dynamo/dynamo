@@ -1239,7 +1239,7 @@ DynamoGraphDeploymentStatus defines the observed state of DynamoGraphDeployment.
 **Appears in:** [DynamoGraphDeployment](#dynamographdeployment)
 
 <ParamField path="observedGeneration" type="integer">
-ObservedGeneration is the most recent generation observed by the controller.
+ObservedGeneration is the most recent generation for which the controller finished a reconcile pass, even if the workloads came back failed or pending. It keeps its previous value only when reconciling a newer generation errors out: then State is failed and the Ready condition's observedGeneration records that generation.
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
 
@@ -3798,7 +3798,7 @@ Unchanged between v1alpha1 and v1beta1.
 **Appears in:** [DynamoGraphDeployment](#v1beta1-dynamographdeployment)
 
 <ParamField path="observedGeneration" type="integer">
-observedGeneration is the most recent generation observed by the controller.
+observedGeneration is the most recent generation for which the controller finished a reconcile pass, even if the workloads came back failed or pending. It keeps its previous value only when reconciling a newer generation errors out: then state is failed and the Ready condition's observedGeneration records that generation.
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
 
