@@ -33,6 +33,7 @@ use super::{
     },
     service_v2,
 };
+use dynamo_discovery::WorkerSet;
 use dynamo_error::request_was_rejected;
 use dynamo_frontend_protocols::openai::transcriptions::{
     NvAudioTranscriptionResponse, NvCreateAudioTranscriptionRequest,
@@ -221,9 +222,10 @@ async fn audio_transcription(
         Some(model) => model,
         None => state
             .manager()
-            .list_transcriptions_models()
-            .into_iter()
-            .find(|model| state.manager().is_model_ready_to_serve(model))
+            .catalog_snapshot()
+            .request_models()
+            .find(|(_, model)| model.has_ready_worker_set(WorkerSet::has_transcriptions_engine))
+            .map(|(name, _)| name.to_owned())
             .unwrap_or_default(),
     };
     // Gate readiness on the requested name so a 503 quotes back what the caller

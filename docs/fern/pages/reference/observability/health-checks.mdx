@@ -14,7 +14,7 @@ optional active checks for idle worker endpoints. For a local procedure, see
 | Process | Default port | Path | Behavior |
 | --- | --- | --- | --- |
 | Frontend | `DYN_HTTP_PORT`, default `8000` | `/live` | Reports whether the HTTP service is running or shutting down |
-| Frontend | `DYN_HTTP_PORT`, default `8000` | `/health` | Reports frontend readiness; `?instances=true` adds discovered endpoints and instances |
+| Frontend | `DYN_HTTP_PORT`, default `8000` | `/health` | Reports frontend readiness. `?instances=true` adds discovered endpoints and instances. `?require_model=true` requires at least one ready model |
 | Frontend | `DYN_HTTP_PORT`, default `8000` | `/v1/models/<model>/ready` | Reports whether the selected model has ready topology, a usable serving engine, and enabled HTTP routes |
 | Worker or standalone router | `DYN_SYSTEM_PORT`, disabled by default | `/live` | Reports system status |
 | Worker or standalone router | `DYN_SYSTEM_PORT`, disabled by default | `/health` | Reports system status |
@@ -74,12 +74,33 @@ returns `503 Service Unavailable` with status `not_ready` and a `stage` value th
 current lifecycle stage. This removes the Frontend from readiness routing before admitted responses
 finish.
 
+## Readiness for a Changing Model Pool
+
+The default DynamoGraphDeployment frontend readiness probe uses `/health`.
+For a frontend that should receive traffic once any model can serve, set the
+readiness probe's `httpGet.path` to `/health?require_model=true`. If you set
+`DYN_HTTP_SVC_HEALTH_PATH`, append `?require_model=true` to the configured path.
+
+For HTTP, this probe applies the [model-specific readiness check](#model-specific-serving-readiness)
+to the models in the catalog. The KServe companion listener checks for a routable
+tensor or completions model using KServe dispatch rules. The check uses the catalog
+without sending an inference request.
+
+An empty or unready model pool returns `503 Service Unavailable` even when the
+frontend lifecycle is ready. Keep `/health` for deployments that should remain
+Ready while scaled to zero models. In a multi-model deployment, the probe can
+return `200 OK` as soon as one model can serve while others are still loading.
+Use a model-specific probe if the deployment requires a particular model.
+
 ## Model-Specific Serving Readiness
 
-`GET /v1/models/<model>/ready` checks the selected model's declared worker topology,
-usable serving engine, and enabled HTTP inference routes. It does not send a canary inference
-request or wait for every worker replica or KV-cache event to arrive. For disaggregated deployments,
-the required worker roles must be available before the topology is ready.
+For `GET /v1/models/<model>/ready`, Dynamo checks that the model's declared worker
+roles are present across worker sets in the same namespace. In a disaggregated
+deployment, separate sets in that namespace can supply the required prefill and
+decode roles. Dynamo then checks that at least one routable worker set in a
+qualifying namespace has a usable HTTP serving engine and all applicable HTTP
+inference routes enabled. The check uses the model catalog without sending an
+inference request or waiting for every worker replica or KV-cache event.
 
 | HTTP status | Meaning |
 | --- | --- |

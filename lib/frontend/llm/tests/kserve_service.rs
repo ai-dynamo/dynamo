@@ -18,7 +18,6 @@ pub mod kserve_test {
         TensorModel = 8995,
         TensorModelTypes = 8996,
         TritonModelConfig = 8997,
-        LiveReady = 8998,
     }
 
     // For using gRPC client for test
@@ -28,7 +27,9 @@ pub mod kserve_test {
     use dynamo_frontend_protocols::tensor;
     use dynamo_model_card::model_card::ModelDeploymentCard;
     use dynamo_model_card::model_type::{ModelInput, ModelType};
+    use dynamo_model_card::request_template::RequestTemplate;
     use dynamo_model_card::tensor_model;
+    use dynamo_router_protocol::worker_type::WorkerType;
     use inference::grpc_inference_service_client::GrpcInferenceServiceClient;
     use inference::{
         DataType, ModelConfigRequest, ModelInferRequest, ModelInferResponse, ModelMetadataRequest,
@@ -37,6 +38,8 @@ pub mod kserve_test {
 
     use anyhow::Error;
     use async_stream::stream;
+    use dynamo_discovery::WorkerSet;
+    use dynamo_discovery::engines::{StreamingEngineAdapter, make_echo_engine};
     use dynamo_frontend_protocols::{
         Annotated,
         openai::{
@@ -49,6 +52,7 @@ pub mod kserve_test {
     };
     use dynamo_llm::grpc::service::kserve::KserveService;
     use dynamo_llm::grpc::service::kserve::inference as kserve_inference;
+    use dynamo_llm::http::service::health::configured_health_path;
     use dynamo_runtime::{
         CancellationToken,
         pipeline::{
@@ -58,8 +62,12 @@ pub mod kserve_test {
     use rstest::*;
     use std::sync::Arc;
     use std::time::Duration;
-    use tokio::time::timeout;
-    use tonic::{Request, Response, transport::Channel};
+    use tokio::{net::TcpListener, time::timeout};
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::{
+        Request, Response,
+        transport::{Channel, Server},
+    };
 
     use crate::ports::{bind_random_port, get_random_port};
     use dynamo_protocols::types::Prompt;
@@ -365,6 +373,21 @@ pub mod kserve_test {
                 let t = token.clone();
                 async move { service.run(t).await }
             });
+            Self { token }
+        }
+
+        fn spawn_with_listener(service: KserveService, listener: TcpListener) -> Self {
+            let token = CancellationToken::new();
+            tokio::spawn(
+                Server::builder()
+                    .add_service(
+                        kserve_inference::grpc_inference_service_server::GrpcInferenceServiceServer::new(service),
+                    )
+                    .serve_with_incoming_shutdown(
+                        TcpListenerStream::new(listener),
+                        token.clone().cancelled_owned(),
+                    ),
+            );
             Self { token }
         }
     }
@@ -2032,6 +2055,14 @@ pub mod kserve_test {
             .save_model_card("test_tensor_model", tensor_card)
             .unwrap();
 
+        manager
+            .add_chat_completions_model(
+                "chat-only",
+                "chat-card",
+                Arc::new(StreamingEngineAdapter::new(make_echo_engine())),
+            )
+            .unwrap();
+
         // Start services
         let cancel_token = CancellationToken::new();
         let grpc_task = service.spawn(cancel_token.clone()).await;
@@ -2043,6 +2074,47 @@ pub mod kserve_test {
         // Wait for services to be ready
         let mut grpc_client = get_ready_client(grpc_port, 10).await;
         wait_for_http_ready(http_metrics_port, 10).await;
+
+        let base = format!("http://127.0.0.1:{http_metrics_port}/v1/models");
+        let client = reqwest::Client::new();
+        let listing: serde_json::Value = client
+            .get(&base)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ids = listing["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|model| model["id"].as_str().unwrap())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            ids,
+            ["test_model", "test_tensor_model"].into_iter().collect()
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/chat-only"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/test_tensor_model/ready"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
 
         // Test completion model
         grpc_client
@@ -2108,16 +2180,117 @@ pub mod kserve_test {
         let _ = tokio::join!(grpc_task, http_task);
     }
 
-    #[rstest]
     #[tokio::test]
-    async fn test_live_ready() {
-        let grpc_port = TestPort::LiveReady as u16;
-        let service = KserveService::builder().port(grpc_port).build().unwrap();
+    async fn companion_http_empty_name_readiness_follows_kserve_dispatch() {
+        let (listener, port) = bind_random_port().await;
+        let service = KserveService::builder()
+            .http_metrics_port(port)
+            .with_request_template(Some(RequestTemplate {
+                model: "template-model".into(),
+                temperature: 0.0,
+                max_completion_tokens: 32,
+            }))
+            .build()
+            .unwrap();
+        let manager = service.model_manager();
+        manager
+            .add_completions_model("", "empty-card", Arc::new(SplitEngine {}))
+            .unwrap();
 
-        // start server
-        let _running = RunningService::spawn(service.clone());
+        let cancel = CancellationToken::new();
+        let _shutdown = cancel.clone().drop_guard();
+        let http = service
+            .http_service()
+            .spawn_with_listener(cancel.clone(), listener)
+            .await;
+        wait_for_http_ready(port, 10).await;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .no_proxy()
+            .build()
+            .unwrap();
+        // The wildcard handler strips one leading slash before splitting the readiness suffix.
+        let url = format!("http://127.0.0.1:{port}/v1/models///ready");
+        let probe = || async {
+            let response = client.get(&url).send().await.unwrap();
+            let status = response.status();
+            let body = response.json::<serde_json::Value>().await.unwrap();
+            assert_eq!(body["model"], "");
+            (status, body["ready"].as_bool().unwrap())
+        };
 
-        let mut client = get_ready_client(grpc_port, 5).await;
+        assert_eq!(
+            probe().await,
+            (reqwest::StatusCode::SERVICE_UNAVAILABLE, false)
+        );
+        manager
+            .add_completions_model("template-model", "template-card", Arc::new(SplitEngine {}))
+            .unwrap();
+        assert_eq!(probe().await, (reqwest::StatusCode::OK, true));
+
+        let (available, watcher) = tokio::sync::watch::channel(Vec::new());
+        let mut card = ModelDeploymentCard::with_name_only("");
+        card.worker_type = Some(WorkerType::Aggregated);
+        let mut tensor_workers =
+            WorkerSet::new("tensor-workers".into(), "tensor-card".into(), card);
+        tensor_workers.set_tensor_engine(Arc::new(TensorEngine {}));
+        tensor_workers.set_instance_watcher(watcher);
+        assert!(manager.add_worker_set("", "tensor-workers", tensor_workers));
+        assert_eq!(
+            probe().await,
+            (reqwest::StatusCode::SERVICE_UNAVAILABLE, false)
+        );
+        available.send(vec![1]).unwrap();
+        assert_eq!(probe().await, (reqwest::StatusCode::OK, true));
+
+        cancel.cancel();
+        timeout(Duration::from_secs(5), http)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[rstest]
+    #[case::without_template(false)]
+    #[case::with_template(true)]
+    #[tokio::test]
+    async fn test_live_ready(
+        #[case] with_template: bool,
+        text_input: inference::model_infer_request::InferInputTensor,
+    ) {
+        let (grpc_listener, grpc_port) = bind_random_port().await;
+        let (http_listener, http_port) = bind_random_port().await;
+        let template = with_template.then(|| RequestTemplate {
+            model: "mixed".into(),
+            temperature: 0.0,
+            max_completion_tokens: 32,
+        });
+        let service = KserveService::builder()
+            .with_request_template(template)
+            .build()
+            .unwrap();
+
+        let running = RunningService::spawn_with_listener(service.clone(), grpc_listener);
+        service
+            .http_service()
+            .spawn_with_listener(running.token.clone(), http_listener)
+            .await;
+
+        let mut client =
+            GrpcInferenceServiceClient::connect(format!("http://127.0.0.1:{grpc_port}"))
+                .await
+                .unwrap();
+        let http_client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let health_url = format!(
+            "http://127.0.0.1:{http_port}{}?require_model=true",
+            configured_health_path()
+        );
+        let probe = || async { http_client.get(&health_url).send().await.unwrap().status() };
 
         // Check server liveness
         let server_live_request = tonic::Request::new(ServerLiveRequest {});
@@ -2133,6 +2306,7 @@ pub mod kserve_test {
             !server_ready,
             "Server should not be ready without model registered"
         );
+        assert_eq!(probe().await, reqwest::StatusCode::SERVICE_UNAVAILABLE);
 
         // Check model readiness for unregistered model
         let model_ready_request = tonic::Request::new(ModelReadyRequest {
@@ -2176,6 +2350,7 @@ pub mod kserve_test {
         let server_ready_response = client.server_ready(server_ready_request).await.unwrap();
         let server_ready = server_ready_response.get_ref().ready;
         assert!(server_ready, "Server should be ready with model registered");
+        assert_eq!(probe().await, reqwest::StatusCode::OK);
 
         // Check model readiness for unregistered model
         let model_ready_request = tonic::Request::new(ModelReadyRequest {
@@ -2185,5 +2360,129 @@ pub mod kserve_test {
         let model_ready_response = client.model_ready(model_ready_request).await.unwrap();
         let model_ready = model_ready_response.get_ref().ready;
         assert!(model_ready, "Registered model should be ready");
+
+        let manager = service.model_manager();
+        manager
+            .add_chat_completions_model(
+                "chat-only",
+                "chat-card",
+                Arc::new(StreamingEngineAdapter::new(make_echo_engine())),
+            )
+            .unwrap();
+        manager.remove_tensor_model("tensor").unwrap();
+        if with_template {
+            // The configured template redirects empty-name requests away from this engine.
+            // Its target is not registered yet, so this model cannot make the server ready.
+            manager
+                .add_completions_model("", "empty-card", Arc::new(SplitEngine {}))
+                .unwrap();
+        }
+        let chat_ready = client
+            .model_ready(Request::new(ModelReadyRequest {
+                name: "chat-only".into(),
+                version: String::new(),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .ready;
+        assert!(
+            !client
+                .server_ready(Request::new(ServerReadyRequest {}))
+                .await
+                .unwrap()
+                .into_inner()
+                .ready
+        );
+        assert_eq!(probe().await, reqwest::StatusCode::SERVICE_UNAVAILABLE);
+
+        // Named requests select tensor, while empty-name requests can use the template.
+        manager
+            .add_completions_model("mixed", "completions-card", Arc::new(SplitEngine {}))
+            .unwrap();
+        let (worker_ids, watcher) = tokio::sync::watch::channel(Vec::new());
+        let mut card = ModelDeploymentCard::with_name_only("mixed");
+        card.worker_type = Some(WorkerType::Aggregated);
+        let mut tensor_workers =
+            WorkerSet::new("tensor-workers".into(), "tensor-card".into(), card);
+        tensor_workers.set_tensor_engine(tensor);
+        tensor_workers.set_instance_watcher(watcher);
+        manager.add_worker_set("mixed", "tensor-workers", tensor_workers);
+        let mixed_model_ready = || {
+            Request::new(ModelReadyRequest {
+                name: "mixed".into(),
+                version: String::new(),
+            })
+        };
+        let mixed_ready = client
+            .model_ready(mixed_model_ready())
+            .await
+            .unwrap()
+            .into_inner()
+            .ready;
+        assert_eq!(
+            (chat_ready, mixed_ready),
+            (false, false),
+            "KServe ModelReady must reject chat-only models and mixed models with no live tensor worker"
+        );
+        assert_eq!(
+            client
+                .server_ready(Request::new(ServerReadyRequest {}))
+                .await
+                .unwrap()
+                .into_inner()
+                .ready,
+            with_template,
+        );
+        assert_eq!(
+            probe().await,
+            if with_template {
+                reqwest::StatusCode::OK
+            } else {
+                reqwest::StatusCode::SERVICE_UNAVAILABLE
+            },
+        );
+
+        assert_eq!(
+            client
+                .model_ready(ModelReadyRequest::default())
+                .await
+                .unwrap()
+                .into_inner()
+                .ready,
+            with_template,
+        );
+        if with_template {
+            let response = timeout(
+                Duration::from_secs(5),
+                client.model_infer(ModelInferRequest {
+                    inputs: vec![text_input],
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            validate_infer_response(response, "mixed");
+        }
+
+        worker_ids.send(vec![1]).unwrap();
+        assert!(
+            client
+                .model_ready(mixed_model_ready())
+                .await
+                .unwrap()
+                .into_inner()
+                .ready
+        );
+        assert!(
+            client
+                .server_ready(Request::new(ServerReadyRequest {}))
+                .await
+                .unwrap()
+                .into_inner()
+                .ready
+        );
+        assert_eq!(probe().await, reqwest::StatusCode::OK);
     }
 }

@@ -323,9 +323,13 @@ mod tests {
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let base = format!("http://127.0.0.1:{port}");
+        let health_url = format!(
+            "{base}{}?require_model=true",
+            crate::http::service::health::configured_health_path()
+        );
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                match client.get(format!("{base}/health")).send().await {
+                match client.get(&health_url).send().await {
                     Ok(response) if response.status().is_success() => break,
                     _ => tokio::time::sleep(Duration::from_millis(50)).await,
                 }

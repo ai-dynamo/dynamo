@@ -80,7 +80,11 @@ pub(crate) enum SystemRoutesMode {
     None,
     /// The host binds and serves the system HTTP server on this address, in
     /// plaintext: the TLS flags cover only a listener an input serves itself.
-    HostServed { host: String, port: u16 },
+    HostServed {
+        host: String,
+        port: u16,
+        model_ready: Arc<dyn Fn(&ModelManager) -> bool + Send + Sync>,
+    },
     /// The input serves the system routes on its own HTTP listener via
     /// [`InputHost::take_system_routes`].
     Embedded,
@@ -161,10 +165,16 @@ impl InputSetup {
         self
     }
 
-    pub(crate) fn host_system_routes(&mut self, host: impl Into<String>, port: u16) -> &mut Self {
+    pub(crate) fn host_system_routes(
+        &mut self,
+        host: impl Into<String>,
+        port: u16,
+        model_ready: impl Fn(&ModelManager) -> bool + Send + Sync + 'static,
+    ) -> &mut Self {
         self.system_routes = SystemRoutesMode::HostServed {
             host: host.into(),
             port,
+            model_ready: Arc::new(model_ready),
         };
         self
     }
@@ -504,11 +514,21 @@ async fn host_and_run(
         SystemRoutesMode::Embedded => {
             (None, Some(frontend.build_system_routes(&route_extensions)?))
         }
-        SystemRoutesMode::HostServed { host, port } => {
+        SystemRoutesMode::HostServed {
+            host,
+            port,
+            model_ready,
+        } => {
+            let model_ready = model_ready.clone();
             let system = frontend.build_system_routes(&route_extensions)?;
             // Echo x-request-id, as an input does on the listener it embeds these on.
-            let router = system_trace_layer(system.router)
-                .layer(axum::middleware::from_fn(echo_request_id_header));
+            let catalog = core.catalog().clone();
+            let router = system_trace_layer(
+                system
+                    .router
+                    .with_state(Arc::new(move || model_ready(&catalog))),
+            )
+            .layer(axum::middleware::from_fn(echo_request_id_header));
             // The TLS flags cover an input's own listener. A system listener the
             // host serves beside an input stays plaintext, as the KServe gRPC
             // frontend's metrics port always has: probes and scrapes use plain HTTP.
@@ -747,6 +767,7 @@ mod tests {
     /// routes beside it. It runs until the host stops it or `exit` fires.
     struct HostServedInput {
         port: mpsc::UnboundedSender<u16>,
+        catalog: tokio::sync::oneshot::Sender<Arc<ModelManager>>,
         exit: tokio::sync::oneshot::Receiver<()>,
     }
 
@@ -763,13 +784,19 @@ mod tests {
                 .port();
             let _ = self.port.send(port);
             setup
-                .host_system_routes("127.0.0.1", port)
+                .host_system_routes("127.0.0.1", port, |manager| {
+                    crate::grpc::service::kserve::has_kserve_ready_model(
+                        &manager.catalog_snapshot(),
+                        None,
+                    )
+                })
                 .disable_frontend_load_publishing()
                 .disable_rl_worker_discovery();
             Ok(())
         }
 
         async fn run(self: Box<Self>, host: InputHost) -> anyhow::Result<()> {
+            let _ = self.catalog.send(host.frontend().catalog().clone());
             let stop = host.lifecycle().shutdown_token();
             tokio::select! {
                 _ = stop.cancelled() => {}
@@ -781,7 +808,7 @@ mod tests {
 
     /// Start a [`HostServedInput`] with one route extension and wait until the
     /// host's system listener answers. Returns the host task, the runtime, the
-    /// listener's base URL, and the sender that makes the input exit.
+    /// listener's base URL, the sender that makes the input exit, and the catalog.
     ///
     /// With `discovered_models`, the engine is discovery-backed and the runtime's
     /// discovery holds one endpoint instance.
@@ -792,6 +819,7 @@ mod tests {
         DistributedRuntime,
         String,
         tokio::sync::oneshot::Sender<()>,
+        Arc<ModelManager>,
     ) {
         let model = Box::new(
             LocalModelBuilder::default()
@@ -833,13 +861,18 @@ mod tests {
         };
         let (port, mut ports) = mpsc::unbounded_channel();
         let (stop_input, exit) = tokio::sync::oneshot::channel();
+        let (catalog, input_catalog) = tokio::sync::oneshot::channel();
         let hello: FrontendRouteExtension = Arc::new(|_| {
             Ok(extension::FrontendRouteSet::builder()
                 .get("/hello", || async { "hello" })?
                 .build())
         });
         let frontend = tokio::spawn(run_frontend_input(
-            HostServedInput { port, exit },
+            HostServedInput {
+                port,
+                catalog,
+                exit,
+            },
             drt.clone(),
             engine_config,
             RouterPlugins::default(),
@@ -849,23 +882,28 @@ mod tests {
         let port = ports.recv().await.expect("the input reports its port");
         let base = format!("http://127.0.0.1:{port}");
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let health_url = format!("{base}{}", health::configured_health_path());
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                match client.get(format!("{base}/health")).send().await {
+                match client.get(&health_url).send().await {
                     Ok(response) if response.status().is_success() => break,
                     _ => tokio::time::sleep(Duration::from_millis(50)).await,
                 }
             }
         })
         .await
-        .expect("the host-served system listener must answer /health");
-        (frontend, drt, base, stop_input)
+        .unwrap_or_else(|_| panic!("the host-served system listener must answer {health_url}"));
+        let catalog = tokio::time::timeout(Duration::from_secs(10), input_catalog)
+            .await
+            .expect("the hosted input must start")
+            .expect("the hosted input reports its catalog");
+        (frontend, drt, base, stop_input, catalog)
     }
 
     #[tokio::test]
     #[serial_test::serial(request_trace_lifecycle)]
     async fn the_host_serves_the_system_routes_beside_an_input_until_shutdown() {
-        let (frontend, drt, base, _stop_input) = start_host_served_input(false).await;
+        let (frontend, drt, base, _stop_input, catalog) = start_host_served_input(false).await;
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
         let live = client
@@ -905,6 +943,16 @@ mod tests {
             "route extensions are on the system listener"
         );
 
+        let health_url = format!(
+            "{base}{}?require_model=true",
+            health::configured_health_path()
+        );
+        let probe = || async { client.get(&health_url).send().await.unwrap().status() };
+        assert_eq!(probe().await, reqwest::StatusCode::OK);
+        catalog.remove_completions_model("host-served").unwrap();
+        // The in-process fixture still has a chat engine after completions disappears.
+        assert_eq!(probe().await, reqwest::StatusCode::SERVICE_UNAVAILABLE);
+
         drt.shutdown();
         tokio::time::timeout(Duration::from_secs(10), frontend)
             .await
@@ -916,7 +964,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(request_trace_lifecycle)]
     async fn the_host_served_listener_lists_no_discovery_instances() {
-        let (frontend, drt, base, _stop_input) = start_host_served_input(true).await;
+        let (frontend, drt, base, _stop_input, _) = start_host_served_input(true).await;
         assert_eq!(
             dynamo_runtime::instances::list_all_instances(drt.discovery())
                 .await
@@ -952,7 +1000,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(request_trace_lifecycle)]
     async fn an_input_exit_stops_the_host_served_system_listener() {
-        let (frontend, drt, _base, stop_input) = start_host_served_input(false).await;
+        let (frontend, drt, _base, stop_input, _) = start_host_served_input(false).await;
 
         stop_input.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(10), frontend)

@@ -12,7 +12,7 @@ use crate::{
         FrontendInput, FrontendRouteExtension, InProcessModelName, InputHost, InputSetup,
         run_frontend_input,
     },
-    grpc::service::kserve::{GrpcTuningConfig, KserveTransport},
+    grpc::service::kserve::{GrpcTuningConfig, KserveTransport, has_kserve_ready_model},
 };
 
 /// The port the system routes are served on when `--grpc-metrics-port` is unset.
@@ -62,12 +62,16 @@ impl FrontendInput for GrpcInput {
             !dynamo_runtime::config::env_is_truthy("DYN_ENABLE_RL"),
             "RL worker discovery is not supported by the KServe gRPC frontend"
         );
+        let template = config.request_template();
         setup
             .host_system_routes(
                 "0.0.0.0",
                 config
                     .http_metrics_port()
                     .unwrap_or(DEFAULT_HTTP_METRICS_PORT),
+                move |manager| {
+                    has_kserve_ready_model(&manager.catalog_snapshot(), template.as_ref())
+                },
             )
             .in_process_model_name(InProcessModelName::Service)
             .disable_rl_worker_discovery();
