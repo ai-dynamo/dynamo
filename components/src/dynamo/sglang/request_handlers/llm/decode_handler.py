@@ -24,6 +24,7 @@ from dynamo.common.multimodal.video_loader import VideoLoader
 from dynamo.common.output_token_limit import cap_sglang_output_tokens
 from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.common.utils.engine_response import normalize_finish_reason
+from dynamo.common.utils.nvext import nvext_extra_field_requested
 from dynamo.common.utils.structured_output_errors import (
     INVALID_STRUCTURED_OUTPUT_MESSAGE,
     has_xgrammar_compiler_location,
@@ -206,20 +207,6 @@ class FrontendDecodedVideo(np.ndarray, VideoDecoderWrapper):
 def _as_sglang_video(frames: Any, metadata: Dict[str, Any]) -> FrontendDecodedVideo:
     """Expose transferred frames through SGLang's predecoded video contract."""
     return FrontendDecodedVideo(frames, metadata)
-
-
-def _nvext_extra_field_requested(request: Dict[str, Any], field: str) -> bool:
-    nvext = request.get("nvext")
-    extra_args = request.get("extra_args") or {}
-    extra_nvext = extra_args.get("nvext") if isinstance(extra_args, dict) else None
-
-    for source in (nvext, extra_nvext):
-        if not isinstance(source, dict):
-            continue
-        extra_fields = source.get("extra_fields")
-        if isinstance(extra_fields, list) and field in extra_fields:
-            return True
-    return False
 
 
 def _is_token_in_request(request: Dict[str, Any]) -> bool:
@@ -1523,8 +1510,8 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     "object": "chat.completion.chunk",
                 }
                 response_nvext: dict[str, Any] = {}
-                if stop_reason is not None and _nvext_extra_field_requested(
-                    request, "stop_reason"
+                if stop_reason is not None and nvext_extra_field_requested(
+                    request, "stop_reason", include_preprocessed=True
                 ):
                     response_nvext["stop_reason"] = stop_reason
                 routed_experts = meta_info.get("routed_experts")

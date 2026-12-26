@@ -22,6 +22,7 @@ from typing import Any, Optional
 
 import uvloop
 
+from dynamo.common.utils.nvext import nvext_extra_field_requested
 from dynamo.common.utils.token_ids import token_ids_len
 from dynamo.llm import (
     KvRouter,
@@ -70,22 +71,6 @@ def _is_session_final(request: dict[str, Any]) -> bool:
     """``x-dynamo-session-final`` marks a session's last turn internally."""
     ctx = request.get("agent_context")
     return isinstance(ctx, dict) and bool(ctx.get("session_final"))
-
-
-def _nvext_extra_field_requested(request: dict[str, Any], field: str) -> bool:
-    """Return whether the raw or preprocessed request opted into an nvext field."""
-    sources: list[Any] = [request.get("nvext")]
-    extra_args = request.get("extra_args")
-    if isinstance(extra_args, dict):
-        sources.append(extra_args.get("nvext"))
-
-    for source in sources:
-        if not isinstance(source, dict):
-            continue
-        extra_fields = source.get("extra_fields")
-        if isinstance(extra_fields, list) and field in extra_fields:
-            return True
-    return False
 
 
 def _wrap_preprocessed_request(request: dict[str, Any]) -> dict[str, Any]:
@@ -193,7 +178,9 @@ class ThunderAgentRouterHandler:
                 "ThunderAgentRouterHandler used before initialize() was called"
             )
         program_id = _extract_program_id(request)
-        want_route_proof = _nvext_extra_field_requested(request, "engine_data")
+        want_route_proof = nvext_extra_field_requested(
+            request, "engine_data", include_preprocessed=True
+        )
         self._stat_requests_total += 1
 
         # A request marked session_final just releases the program from the

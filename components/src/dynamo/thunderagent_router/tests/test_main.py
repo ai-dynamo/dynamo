@@ -220,6 +220,29 @@ async def test_the_upstream_arrival_stamp_reaches_the_kv_router(agent_context):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("opt_in", "expect_proof"),
+    [
+        ({"nvext": {"extra_fields": ["engine_data"]}}, True),
+        ({"extra_args": {"nvext": {"extra_fields": ["engine_data"]}}}, True),
+        ({}, False),
+    ],
+    ids=["raw", "preprocessed", "no-opt-in"],
+)
+async def test_route_proof_is_injected_only_when_engine_data_is_requested(
+    opt_in, expect_proof
+):
+    handler = make_handler()
+    handler._scheduler = FakeScheduler(replica_hint=(7, 3))  # type: ignore[assignment]
+    handler._kv_router = FakeKvRouter([{"token_ids": [101]}])  # type: ignore[assignment]
+
+    request = {"token_ids": [1, 2, 3], "agent_context": {"session_id": "p1"}}
+    chunks = [chunk async for chunk in handler.generate({**request, **opt_in})]
+
+    assert ("thunderagent" in chunks[0].get("engine_data", {})) is expect_proof
+
+
+@pytest.mark.asyncio
 async def test_an_unplaced_program_back_fills_the_replica_from_the_first_chunk():
     handler = make_handler()
     scheduler = FakeScheduler(replica_hint=None, admission_epoch=4)

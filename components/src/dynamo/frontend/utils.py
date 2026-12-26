@@ -9,6 +9,9 @@ import os
 import uuid
 from typing import Any, Literal
 
+from dynamo.common.utils.nvext import (
+    nvext_extra_field_requested as _nvext_extra_field_requested,
+)
 from dynamo.llm.exceptions import HttpError, InvalidArgument
 
 _MASK_64_BITS = (1 << 64) - 1
@@ -120,12 +123,11 @@ def random_call_id() -> str:
 
 
 def nvext_extra_field_requested(request: dict[str, Any], field: str) -> bool:
-    """Return whether a request opted into a response nvext field."""
-    nvext = request.get("nvext")
-    if not isinstance(nvext, dict):
-        return False
-    extra_fields = nvext.get("extra_fields")
-    return isinstance(extra_fields, list) and field in extra_fields
+    """Return whether a request opted into a response nvext field.
+
+    The frontend reads only the raw ``nvext``, never ``extra_args.nvext``.
+    """
+    return _nvext_extra_field_requested(request, field, include_preprocessed=False)
 
 
 class PromptLogprobsAccumulator:
