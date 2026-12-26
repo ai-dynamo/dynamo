@@ -8073,6 +8073,79 @@ async def test_backend_checks_surviving_caller_and_parser_tags(
         assert result.guided_decoding == known.guided_decoding
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kwargs", [None, {"min_pixels": 16}])
+async def test_mm_routing_reads_each_mask_once_in_feature_order(
+    vllm_processor_module, kwargs
+):
+    class Mask:
+        def __init__(self, values):
+            self.values = values
+            self.reads = 0
+
+        def detach(self):
+            return self
+
+        def cpu(self):
+            self.reads += 1
+            return self
+
+        def tolist(self):
+            return list(self.values)
+
+    def feature(modality, key, offset, mask):
+        return SimpleNamespace(
+            modality=modality,
+            mm_hash=key,
+            data=None,
+            mm_position=SimpleNamespace(offset=offset, length=2, is_embed=mask),
+        )
+
+    processor = vllm_processor_module.VllmProcessor.__new__(
+        vllm_processor_module.VllmProcessor
+    )
+    processor.block_size = 16
+    processor.nixl_mm_enabled = False
+    masks = [Mask([False, True]), Mask([1, 0]), Mask([True, False])]
+    features = [
+        feature("image", "content:0000000000000001", 1, masks[0]),
+        feature("audio", None, 3, None),
+        feature("image", "", 3, masks[0]),
+        feature("video", "0000000000000002", 5, masks[1]),
+        feature("image", "0000000000000003", 7, masks[2]),
+    ]
+    tokens = list(range(10))
+    request = SimpleNamespace(mm_features=features, prompt_token_ids=tokens)
+    out = {}
+    routing, cleanup, transferred = await processor._prepare_mm_routing(
+        request, out, kwargs
+    )
+    assert not cleanup and not transferred
+    assert [mask.reads for mask in masks] == [1, 1, 1]
+    extra = out["extra_args"]
+    assert extra["expanded_token_ids"] == tokens == list(range(10))
+    assert extra["expanded_token_ids"] is not tokens
+    assert extra["mm_placeholders"] == []
+    assert extra["mm_placeholders_by_modality"] == {
+        "image": [
+            {"offset": 1, "length": 2, "is_embed": [False, True]},
+            {"offset": 7, "length": 2, "is_embed": [True, False]},
+        ],
+        "video": [{"offset": 5, "length": 2, "is_embed": [True, False]}],
+    }
+    if kwargs:
+        assert routing is None
+        assert "mm_hashes_by_modality" not in extra
+    else:
+        expected = tokens.copy()
+        expected[2], expected[5], expected[7] = 1000001, 1000002, 1000003
+        assert routing["routing_token_ids"] == expected
+        assert extra["mm_hashes_by_modality"] == {
+            "image": ["0000000000000001", "0000000000000003"],
+            "video": ["0000000000000002"],
+        }
+
+
 @pytest.mark.timeout(180)
 @pytest.mark.parametrize("truncation_side", ["left", "right"])
 @pytest.mark.asyncio

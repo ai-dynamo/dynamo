@@ -38,6 +38,7 @@ from dynamo.common.multimodal.mm_kwargs_transfer import (
 from dynamo.common.multimodal.routing_utils import (
     build_mm_routing_info_from_features,
     mm_content_hash_hex,
+    mm_embed_mask,
 )
 from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.frontend.frontend_args import FrontendConfig
@@ -469,24 +470,22 @@ def _mm_feature_modality(feature: Any) -> str:
     return getattr(feature, "modality", None) or "image"
 
 
-def _serialize_mm_placeholder(mm_position: Any) -> tuple[int, int] | dict[str, Any]:
-    placeholder = (mm_position.offset, mm_position.length)
-    is_embed = getattr(mm_position, "is_embed", None)
+def _serialize_mm_placeholder(
+    mm_position: Any, is_embed: list[bool] | None
+) -> tuple[int, int] | dict[str, Any]:
     if is_embed is None:
-        return placeholder
-
-    if hasattr(is_embed, "detach"):
-        is_embed = is_embed.detach().cpu().tolist()
+        return mm_position.offset, mm_position.length
 
     return {
         "offset": mm_position.offset,
         "length": mm_position.length,
-        "is_embed": [bool(value) for value in is_embed],
+        "is_embed": is_embed,
     }
 
 
 def _group_mm_feature_metadata(
     mm_features: list[Any],
+    embed_masks: list[list[bool] | None] | None = None,
 ) -> tuple[
     list[str],
     list[tuple[int, int] | dict[str, Any]],
@@ -498,12 +497,17 @@ def _group_mm_feature_metadata(
     hashes_by_modality: dict[str, list[str]] = {}
     placeholders_by_modality: dict[str, list[tuple[int, int] | dict[str, Any]]] = {}
 
-    for feature in mm_features:
+    for index, feature in enumerate(mm_features):
         mm_hash = getattr(feature, "mm_hash", None)
         if not mm_hash:
             continue
         modality = _mm_feature_modality(feature)
-        placeholder = _serialize_mm_placeholder(feature.mm_position)
+        mask = (
+            embed_masks[index]
+            if embed_masks is not None
+            else mm_embed_mask(feature.mm_position)
+        )
+        placeholder = _serialize_mm_placeholder(feature.mm_position, mask)
         forwarded_hash = mm_content_hash_hex(mm_hash)
         hashes_by_modality.setdefault(modality, []).append(forwarded_hash)
         placeholders_by_modality.setdefault(modality, []).append(placeholder)
@@ -852,6 +856,13 @@ class VllmProcessor:
             return None, cleanup_items, nixl_transferred
 
         if vllm_preproc.mm_features:
+            # Preserve the original order until both consumers have read the
+            # masks. Grouping by modality drops hashless entries and can reorder
+            # interleaved image, video and audio features.
+            embed_masks = [
+                mm_embed_mask(f.mm_position) if f.mm_hash else None
+                for f in vllm_preproc.mm_features
+            ]
             if mm_processor_kwargs:
                 # vLLM rehashes supplied UUIDs when processor kwargs are
                 # present. Fall back to text-prefix routing so the router and
@@ -863,14 +874,15 @@ class VllmProcessor:
             else:
                 mm_routing_info = build_mm_routing_info_from_features(
                     vllm_preproc.mm_features,
-                    prompt_token_ids=list(vllm_preproc.prompt_token_ids),
+                    prompt_token_ids=vllm_preproc.prompt_token_ids,
+                    embed_masks=embed_masks,
                 )
             (
                 mm_hashes_list,
                 mm_placeholders_list,
                 mm_hashes_by_modality,
                 mm_placeholders_by_modality,
-            ) = _group_mm_feature_metadata(vllm_preproc.mm_features)
+            ) = _group_mm_feature_metadata(vllm_preproc.mm_features, embed_masks)
             if "extra_args" not in dynamo_preproc:
                 dynamo_preproc["extra_args"] = {}
             # Forward hashes only when this frontend built the matching exact
