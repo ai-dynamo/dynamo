@@ -274,6 +274,7 @@ impl DispatchGate for SessionGate {
 }
 ```
 
+- `DispatchHead` shows the head's `info()`, its `policy_class()`, its `class_rank()`, and its `queued_at()`. `class_rank()` is the class's position in the policy file's `policy_classes` list, `0` for the first. The queue itself prefers no class by it; a gate that ranks classes treats a smaller rank as more important, as ThunderAgent's `class_aware` mode does. A test head from `DispatchHead::new` or `SelectionCase::dispatch_head` has rank `0`; chain `with_class_rank` to set another.
 - If the gate ranks requests across lanes, implement the optional `prepare` method. Call `can_dispatch(lane_key, request_id, target)` in preference order, using a `LaneKey` derived from the same value passed to `set_lane_key`. The callback returns true when the request heads that lane and passes the router's capacity check for the proposed target. Stop at the first match. The router can call `prepare` to check readiness and wakes the selected lane only when draining the queue. Record reservations in `dispatched`.
 - The router orders each lane, so only its head can dispatch, even when a later request in the lane would fit. Call `is_lane_head(lane_key, request_id)` before a queued request affects a decision, such as holding room for it. Ask again on each call to `prepare`, because a new arrival can take the head.
 - Keep `check` a read with no waiting; Dynamo may ask it more than once about one head.

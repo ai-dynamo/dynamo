@@ -9,6 +9,8 @@
 //!
 //! - `check_held`: one gate check of a held head while no retention deadline has passed.
 //! - `recheck_1000_held`: what one gate wake costs the actor: a check per held lane.
+//! - `recheck_1000_held_class_aware`: the same wake with `class_aware: true`, all one class.
+//! - `recheck_1000_held_mixed_class_aware`: the same, held heads mixing new and paused programs.
 //! - `check_held_retention_passed`: the same check once every program's retention deadline has
 //!   passed. Built on a paused clock so every program expires at once: the first check settles
 //!   them all, the rest size room from the settled charges.
@@ -55,7 +57,12 @@ enum Fill {
     OverThreshold,
 }
 
-fn classifier(programs: usize, workers: u64, fill: Fill) -> Box<dyn RequestClassifier> {
+fn classifier(
+    programs: usize,
+    workers: u64,
+    fill: Fill,
+    class_aware: bool,
+) -> Box<dyn RequestClassifier> {
     let policy = tempfile::NamedTempFile::new().unwrap();
     let thresholds = match fill {
         Fill::Exact => {
@@ -77,6 +84,7 @@ request_classifier:
     resume_timeout_seconds: 600
     session_retention_seconds: {}
     max_tracked_requests: 1000000
+    class_aware: {}
 {}worker_selection:
   aggregated: thunderagent
   instances:
@@ -84,6 +92,7 @@ request_classifier:
       type: thunderagent
 "#,
             RETENTION.as_secs(),
+            class_aware,
             thresholds
         ),
     )
@@ -198,8 +207,8 @@ struct Ledger {
 }
 
 impl Ledger {
-    fn new(programs: usize, workers: u64, fill: Fill) -> Self {
-        let classifier = classifier(programs, workers, fill);
+    fn new(programs: usize, workers: u64, fill: Fill, class_aware: bool) -> Self {
+        let classifier = classifier(programs, workers, fill, class_aware);
         let gate = classifier
             .dispatch_gate()
             .expect("ThunderAgent returns a gate");
@@ -232,6 +241,22 @@ impl Ledger {
             );
         }
         ledger
+    }
+
+    /// Queues a next turn for each of `sessions` and returns those whose turn is held: the
+    /// paused programs, which no rank has room to resume.
+    fn hold_paused_turns(&mut self, sessions: impl Iterator<Item = usize>) -> Vec<usize> {
+        sessions
+            .filter(|&index| {
+                let id = format!("resume-{index}");
+                let session = session(index);
+                classify(self.classifier.as_mut(), &id, &session);
+                matches!(
+                    self.gate.check(&head(&id, &session)),
+                    DispatchDecision::Hold { .. }
+                )
+            })
+            .collect()
     }
 
     /// One continuing turn of `session_index`: dispatched, then completed.
@@ -271,7 +296,7 @@ impl ExpiredLedger {
             .build()
             .unwrap();
         let (classifier, gate) = runtime.block_on(async {
-            let mut classifier = classifier(programs, workers, Fill::Exact);
+            let mut classifier = classifier(programs, workers, Fill::Exact, false);
             let gate = classifier
                 .dispatch_gate()
                 .expect("ThunderAgent returns a gate");
@@ -308,7 +333,7 @@ fn bench(c: &mut Criterion) {
             .measurement_time(Duration::from_secs(2))
             .sample_size(20);
 
-        let ledger = Ledger::new(programs, workers, Fill::Exact);
+        let ledger = Ledger::new(programs, workers, Fill::Exact, false);
         group.bench_function("check_held", |b| {
             b.iter(|| check_held(ledger.gate.as_ref(), programs, 0))
         });
@@ -320,6 +345,43 @@ fn bench(c: &mut Criterion) {
                 }
             })
         });
+
+        let class_aware = Ledger::new(programs, workers, Fill::Exact, true);
+        group.bench_function("recheck_1000_held_class_aware", |b| {
+            b.iter(|| {
+                for index in 0..HELD {
+                    check_held(class_aware.gate.as_ref(), programs, index);
+                }
+            })
+        });
+
+        // Each extra turn of a new session overfills its rank, which pauses one program.
+        let mut mixed = Ledger::new(programs, workers, Fill::Exact, true);
+        let displaced = programs + HELD..programs + HELD + HELD / 2;
+        for index in displaced.clone() {
+            mixed.turn(index);
+        }
+        let paused_turns = mixed.hold_paused_turns((0..programs).chain(displaced));
+        assert!(!paused_turns.is_empty(), "extra turns must pause programs");
+        let session_0 = session(programs);
+        assert!(
+            matches!(
+                mixed.gate.check(&head("held-0", &session_0)),
+                DispatchDecision::Hold { .. }
+            ),
+            "the ranks stay full, so a new session is still held"
+        );
+        group.bench_function("recheck_1000_held_mixed_class_aware", |b| {
+            b.iter(|| {
+                for index in 0..HELD / 2 {
+                    check_held(mixed.gate.as_ref(), programs, index);
+                    let session_index = paused_turns[index % paused_turns.len()];
+                    let id = format!("resume-{session_index}");
+                    let session = session(session_index);
+                    criterion::black_box(mixed.gate.check(&head(&id, &session)));
+                }
+            })
+        });
         group.throughput(Throughput::Elements(1));
 
         let expired = ExpiredLedger::new(programs, workers);
@@ -327,7 +389,7 @@ fn bench(c: &mut Criterion) {
             b.iter(|| expired.check_held(programs, 0))
         });
 
-        let mut live = Ledger::new(programs, workers, Fill::Exact);
+        let mut live = Ledger::new(programs, workers, Fill::Exact, false);
         let mut cursor = 0usize;
         group.bench_function("turn", |b| {
             b.iter_batched(
@@ -340,7 +402,7 @@ fn bench(c: &mut Criterion) {
             )
         });
 
-        let mut paused = Ledger::new(programs, workers, Fill::OverThreshold);
+        let mut paused = Ledger::new(programs, workers, Fill::OverThreshold, false);
         let mut cursor = 0usize;
         group.bench_function("turn_with_paused", |b| {
             b.iter_batched(
