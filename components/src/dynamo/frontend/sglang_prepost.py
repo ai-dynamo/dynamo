@@ -289,7 +289,9 @@ def convert_tools(
     return sglang_tools
 
 
-def _materialize_messages(messages: list[Any]) -> list[dict[str, Any]]:
+def _materialize_messages(
+    messages: list[Any], *, normalize_tool_arguments: bool = True
+) -> list[dict[str, Any]]:
     """Convert message objects to plain dicts for apply_chat_template.
 
     Returns deep-copied dicts so subsequent in-place normalization (e.g.
@@ -305,7 +307,8 @@ def _materialize_messages(messages: list[Any]) -> list[dict[str, Any]]:
             normalized.append(copy.deepcopy(msg))
         else:
             normalized.append(copy.deepcopy(dict(msg)))
-    _normalize_assistant_tool_call_arguments(normalized)
+    if normalize_tool_arguments:
+        _normalize_assistant_tool_call_arguments(normalized)
     return normalized
 
 
@@ -319,7 +322,9 @@ def _normalize_assistant_tool_call_arguments(messages: list[dict[str, Any]]) -> 
     calls render correctly.
 
     Malformed JSON is left untouched so the chat-template error remains
-    visible to the caller instead of being silently corrupted.
+    visible to the caller instead of being silently corrupted.  A nesting
+    depth beyond the decoder's limit is a client error: convert it to
+    PreprocessError so both preprocessing paths answer 400.
     """
     for msg in messages:
         if not isinstance(msg, dict) or msg.get("role") != "assistant":
@@ -338,6 +343,10 @@ def _normalize_assistant_tool_call_arguments(messages: list[dict[str, Any]]) -> 
                 continue
             try:
                 fn["arguments"] = json.loads(args)
+            except RecursionError as exc:
+                raise PreprocessError(
+                    "tool_call arguments exceed the JSON nesting limit"
+                ) from exc
             except (json.JSONDecodeError, ValueError, TypeError):
                 continue
 
@@ -916,7 +925,9 @@ def preprocess_chat_request(
         if positional_tool_history is not None
         else request.get("messages", [])
     )
-    messages = _materialize_messages(history)
+    messages = _materialize_messages(
+        history, normalize_tool_arguments=not kimi_k3_bridge
+    )
     # Phases use assistant ordinals because materialization may split media.
     recipients = responses_history_recipients(request.get("responses_history_phases"))
     for index, message in enumerate(

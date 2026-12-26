@@ -175,6 +175,18 @@ pub(crate) fn invalid_argument_error(message: impl Into<String>) -> anyhow::Erro
         .into()
 }
 
+/// Build a client-facing validation error. Only use when the message carries
+/// no request content beyond a field path and an expected shape.
+pub(crate) fn invalid_argument_error_public(message: impl Into<String>) -> anyhow::Error {
+    let message = message.into();
+    DynamoError::builder()
+        .error_type(ErrorType::InvalidArgument)
+        .message(message.clone())
+        .public_message(message)
+        .build()
+        .into()
+}
+
 /// fancy-regex's backtracking limits, as its `Display` text (a returned error)
 /// and its `Debug` text (tiktoken-rs unwraps the error, so it reaches us in a
 /// panic message). Inputs such as a very long run of one character hit them.
@@ -4280,6 +4292,27 @@ impl OpenAIPreprocessor {
                 })
                 .flatten()
         };
+        // Strict-mode admission already parses and object-checks historical
+        // arguments; only compatibility-mode requests bypass that check and
+        // need the object-only preflight here.
+        if self.normalize_tool_call_args
+            && *dynamo_frontend_protocols::openai::validate::DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION
+        {
+            match request.typed_messages() {
+                Some(messages) => {
+                    crate::prompt::validate_object_only_tool_call_arguments_typed(messages)
+                        .map_err(|error| invalid_argument_error_public(format!("{error:#}")))?
+                }
+                None => {
+                    let messages_json =
+                        serde_json::to_value(request.messages()).map_err(|error| {
+                            invalid_argument_error(format!("Failed to serialize messages: {error}"))
+                        })?;
+                    crate::prompt::validate_object_only_tool_call_arguments(&messages_json)
+                        .map_err(|error| invalid_argument_error_public(format!("{error:#}")))?;
+                }
+            }
+        }
         let formatted_prompt = if self.normalize_tool_call_args
             || emulate_continuation
             || rendering.is_some()
@@ -18562,6 +18595,201 @@ mod tests {
             "continue_final_message must not close the last assistant and start a new turn, got {:?}",
             continue_prompt.as_str()
         );
+    }
+
+    #[test]
+    fn apply_template_rejects_non_object_arguments_only_when_normalizing() {
+        const CHILD: &str = "DYNAMO_OBJECT_ONLY_VALIDATE_CHILD";
+        const TEST_PATH: &str =
+            "tests::apply_template_rejects_non_object_arguments_only_when_normalizing";
+
+        if std::env::var_os(CHILD).is_some() {
+            object_only_reject_cases();
+            return;
+        }
+        object_only_accept_cases();
+
+        // Rejection requires the compatibility switch: strict-mode admission
+        // already object-checked these arguments, so the preflight is skipped.
+        let mut command = crate::test_utils::isolated_command(TEST_PATH);
+        command
+            .env(CHILD, "1")
+            .env("DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION", "1");
+        let output = command.output().unwrap();
+        crate::test_utils::assert_isolated_success(&output);
+    }
+
+    fn object_only_accept_cases() {
+        use crate::extra_args_media_copy_tests::test_preprocessor;
+
+        const OBJECT_TEMPLATE: &str = "{% for m in messages %}{% for call in m.tool_calls %}{% for k, v in call.function.arguments.items() %}{{ k }}={{ v }};{% endfor %}{% endfor %}{{ m.content }}{% endfor %}";
+        const RAW_TEMPLATE: &str = "{% for m in messages %}{% for call in m.tool_calls %}{{ call.function.arguments }}{% endfor %}{{ m.content }}{% endfor %}";
+
+        for (arguments, expected) in [
+            (r#"{"query":"hello"}"#, "weather?query=hello;checking"),
+            ("", "weather?checking"),
+        ] {
+            let request: NvCreateChatCompletionRequest =
+                serde_json::from_value(serde_json::json!({
+                    "model": "test-model",
+                    "messages": [
+                        {"role": "user", "content": "weather?"},
+                        {"role": "assistant", "content": "checking", "tool_calls": [{
+                            "id": "call_1", "type": "function",
+                            "function": {"name": "lookup", "arguments": arguments}
+                        }]}
+                    ]
+                }))
+                .unwrap();
+
+            let mut preprocessor = test_preprocessor();
+            preprocessor.formatter = test_prompt_formatter(OBJECT_TEMPLATE);
+            preprocessor.normalize_tool_call_args = true;
+            let rendered = preprocessor
+                .apply_template(&request)
+                .unwrap_or_else(|error| {
+                    panic!("object renderer must accept {arguments:?}: {error:#}")
+                })
+                .unwrap();
+            assert_eq!(rendered.as_str(), expected, "arguments {arguments:?}");
+
+            // The renderer re-formats valid object strings itself, so only
+            // non-object inputs round-trip verbatim through a raw template.
+            if !arguments.starts_with('{') {
+                preprocessor.normalize_tool_call_args = false;
+                preprocessor.formatter = test_prompt_formatter(RAW_TEMPLATE);
+                let rendered = preprocessor
+                    .apply_template(&request)
+                    .unwrap_or_else(|error| {
+                        panic!("raw renderer must accept {arguments:?}: {error:#}")
+                    })
+                    .unwrap()
+                    .as_str()
+                    .to_string();
+                assert!(
+                    rendered.contains(arguments),
+                    "arguments {arguments:?}: {rendered}"
+                );
+            }
+        }
+
+        // Non-object and malformed strings pass through verbatim when the
+        // renderer does not normalize arguments.
+        for arguments in ["[1, 2, 3]", "42", "not-valid-json{"] {
+            let request: NvCreateChatCompletionRequest =
+                serde_json::from_value(serde_json::json!({
+                    "model": "test-model",
+                    "messages": [
+                        {"role": "user", "content": "weather?"},
+                        {"role": "assistant", "content": "checking", "tool_calls": [{
+                            "id": "call_1", "type": "function",
+                            "function": {"name": "lookup", "arguments": arguments}
+                        }]}
+                    ]
+                }))
+                .unwrap();
+
+            let mut preprocessor = test_preprocessor();
+            preprocessor.formatter = test_prompt_formatter(RAW_TEMPLATE);
+            preprocessor.normalize_tool_call_args = false;
+            let rendered = preprocessor
+                .apply_template(&request)
+                .unwrap_or_else(|error| panic!("raw renderer must accept {arguments:?}: {error:#}"))
+                .unwrap()
+                .as_str()
+                .to_string();
+            assert!(
+                rendered.contains(arguments),
+                "arguments {arguments:?}: {rendered}"
+            );
+        }
+
+        let whitespace_request: NvCreateChatCompletionRequest =
+            serde_json::from_value(serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "assistant", "tool_calls": [{
+                    "id": "call_1", "type": "function",
+                    "function": {"name": "lookup", "arguments": "   "}
+                }]}]
+            }))
+            .unwrap();
+        let mut preprocessor = test_preprocessor();
+        preprocessor.formatter = test_prompt_formatter(RAW_TEMPLATE);
+        preprocessor.normalize_tool_call_args = false;
+        let rendered = preprocessor
+            .apply_template(&whitespace_request)
+            .unwrap()
+            .unwrap();
+        assert!(rendered.as_str().contains("   "));
+
+        let mut preprocessor = test_preprocessor();
+        preprocessor.formatter = test_prompt_formatter(OBJECT_TEMPLATE);
+        preprocessor.normalize_tool_call_args = true;
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test-model",
+            "messages": [{"role": "assistant", "content": "prefix", "tool_calls": [{
+                "id": "call_1", "type": "function",
+                "function": {"name": "lookup", "arguments": "{\"query\":\"hello\"}"}
+            }]}],
+            "add_generation_prompt": false,
+            "continue_final_message": true
+        }))
+        .unwrap();
+        let rendered = preprocessor
+            .apply_template(&request)
+            .unwrap()
+            .unwrap()
+            .as_str()
+            .to_string();
+        assert_eq!(rendered, "query=hello;prefix");
+    }
+
+    fn object_only_reject_cases() {
+        use crate::extra_args_media_copy_tests::test_preprocessor;
+        use dynamo_error::http::{
+            ClientErrorAction, find_canonical_error_in_chain, http_action_for_error,
+        };
+
+        const OBJECT_TEMPLATE: &str = "{% for m in messages %}{% for call in m.tool_calls %}{% for k, v in call.function.arguments.items() %}{{ k }}={{ v }};{% endfor %}{% endfor %}{{ m.content }}{% endfor %}";
+
+        for arguments in ["[1, 2, 3]", "42", "not-valid-json{"] {
+            let request: NvCreateChatCompletionRequest =
+                serde_json::from_value(serde_json::json!({
+                    "model": "test-model",
+                    "messages": [
+                        {"role": "user", "content": "weather?"},
+                        {"role": "assistant", "content": "checking", "tool_calls": [{
+                            "id": "call_1", "type": "function",
+                            "function": {"name": "lookup", "arguments": arguments}
+                        }]}
+                    ]
+                }))
+                .unwrap();
+
+            let mut preprocessor = test_preprocessor();
+            preprocessor.formatter = test_prompt_formatter(OBJECT_TEMPLATE);
+            preprocessor.normalize_tool_call_args = true;
+            let error = preprocessor
+                .apply_template(&request)
+                .expect_err("non-object arguments must be rejected");
+            let canonical = find_canonical_error_in_chain(error.as_ref()).unwrap();
+            assert!(
+                matches!(
+                    http_action_for_error(canonical),
+                    ClientErrorAction::Respond { status, .. } if status.as_u16() == 400
+                ),
+                "arguments {arguments:?}: {error:#}"
+            );
+            let public = dynamo_error::http::public_message_for(
+                canonical,
+                dynamo_error::http::Protocol::OpenAi,
+            )
+            .expect("client-facing message");
+            assert!(
+                public.contains("messages[1].tool_calls[0].function.arguments"),
+                "arguments {arguments:?}: {public}"
+            );
+        }
     }
 
     #[test]

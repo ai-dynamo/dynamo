@@ -117,6 +117,70 @@ pub(super) fn escape_tool_output_nuls(messages: &mut serde_json::Value) -> Resul
     Ok(changed)
 }
 
+/// Object-only renderers (`glm47` or `tool_call_arguments_format: json_object`)
+/// cannot render non-object arguments. Reject them before the renderer's
+/// normalization substitutes `{}` for arrays or scalars. Errors name the
+/// offending field path so clients can locate a bad call in long histories.
+///
+/// The borrowed variant walks typed messages and parses only the argument
+/// strings, so request hot paths don't materialize the full chat history.
+pub(crate) fn validate_object_only_tool_call_arguments_typed(
+    messages: &[dynamo_protocols::types::ChatCompletionRequestMessage],
+) -> Result<()> {
+    use dynamo_protocols::types::ChatCompletionRequestMessage;
+    for (message_index, message) in messages.iter().enumerate() {
+        let ChatCompletionRequestMessage::Assistant(assistant) = message else {
+            continue;
+        };
+        let Some(tool_calls) = &assistant.tool_calls else {
+            continue;
+        };
+        for (tool_call_index, tool_call) in tool_calls.iter().enumerate() {
+            let field = format!(
+                "`messages[{message_index}].tool_calls[{tool_call_index}].function.arguments`"
+            );
+            validate_object_only_tool_call_argument_str(&field, &tool_call.function.arguments)?;
+        }
+    }
+    Ok(())
+}
+
+/// Fallback for request types without typed messages.
+pub(crate) fn validate_object_only_tool_call_arguments(
+    messages_json: &serde_json::Value,
+) -> Result<()> {
+    let Some(messages) = messages_json.as_array() else {
+        return Ok(());
+    };
+    for (message_index, message) in messages.iter().enumerate() {
+        let Some(tool_calls) = message.get("tool_calls").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for (tool_call_index, tc) in tool_calls.iter().enumerate() {
+            let Some(args_str) = tc.pointer("/function/arguments").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let field = format!(
+                "`messages[{message_index}].tool_calls[{tool_call_index}].function.arguments`"
+            );
+            validate_object_only_tool_call_argument_str(&field, args_str)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_object_only_tool_call_argument_str(field: &str, args_str: &str) -> Result<()> {
+    if args_str.trim().is_empty() {
+        return Ok(());
+    }
+    let parsed: serde_json::Value = serde_json::from_str(args_str)
+        .map_err(|error| anyhow::anyhow!("{field} must be a valid JSON object string: {error}"))?;
+    if !parsed.is_object() {
+        anyhow::bail!("{field} must be a valid JSON object string");
+    }
+    Ok(())
+}
+
 impl MediaRequestExt for NvCreateChatCompletionRequest {
     fn media_io_kwargs(&self) -> Option<&serde_json::Value> {
         self.media_io_kwargs.as_ref()
@@ -402,6 +466,80 @@ mod tests {
                 assert!(!rendered.contains("deferred_query"), "{rendered}");
                 let wire = serde_json::to_value(request).unwrap();
                 assert_eq!(wire["tools"][0]["function"]["defer_loading"], json!(true));
+            }
+        }
+    }
+
+    #[test]
+    fn object_only_tool_call_arguments_reject_non_objects() {
+        let messages = |args: &str| {
+            serde_json::json!([{
+                "role": "assistant",
+                "tool_calls": [{"function": {"name": "f", "arguments": args}}]
+            }])
+        };
+
+        for args in [r#"{"a": 1}"#, "", "   \n"] {
+            super::validate_object_only_tool_call_arguments(&messages(args)).unwrap();
+        }
+        for args in [
+            "[1, 2, 3]",
+            "42",
+            r#""raw""#,
+            "true",
+            "null",
+            "not-valid-json{",
+        ] {
+            let error = super::validate_object_only_tool_call_arguments(&messages(args))
+                .expect_err("expected rejection");
+            assert!(
+                error
+                    .to_string()
+                    .contains("messages[0].tool_calls[0].function.arguments"),
+                "expected field path for {args:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn object_only_tool_call_arguments_typed_matches_tree_validation() {
+        use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest;
+        use dynamo_renderer::OAIChatLikeRequest;
+
+        for (args, expect_ok) in [
+            (r#"{"a": 1}"#, true),
+            ("", true),
+            ("   \n", true),
+            ("[1, 2, 3]", false),
+            ("42", false),
+            (r#""raw""#, false),
+            ("true", false),
+            ("null", false),
+            ("not-valid-json{", false),
+        ] {
+            let request: NvCreateChatCompletionRequest =
+                serde_json::from_value(serde_json::json!({
+                    "model": "test-model",
+                    "messages": [
+                        {"role": "user", "content": "hi"},
+                        {"role": "assistant", "tool_calls": [{
+                            "id": "c1", "type": "function",
+                            "function": {"name": "f", "arguments": args}
+                        }]}
+                    ]
+                }))
+                .unwrap();
+            let typed = request.typed_messages().unwrap();
+            let result = super::validate_object_only_tool_call_arguments_typed(typed);
+            assert_eq!(result.is_ok(), expect_ok, "args {args:?}: {result:?}");
+            if !expect_ok {
+                let error = result.unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("messages[1].tool_calls[0].function.arguments"),
+                    "expected field path for {args:?}: {error}"
+                );
             }
         }
     }

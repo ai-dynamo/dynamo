@@ -4868,6 +4868,36 @@ async fn chat_completions(
         inflight_guard.mark_error(extract_error_type_from_response(&err_response));
         return Err(err_response);
     }
+    // Compatibility-mode streaming requests on routes that lazily JSON-parse
+    // historical arguments surface parse failures after the HTTP 200 commit
+    // Re-admit those inputs here, before the response is committed:
+    // object-only renderers keep the object check; other parsers only the
+    // nesting depth that decoder recursion budgets fail on.
+    // Kimi K3 parses nothing and stays exempt.
+    if streaming
+        && *dynamo_frontend_protocols::openai::validate::DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION
+        && !matches!(
+            parsing_options.tool_call_parser.as_deref(),
+            Some("kimi_k3" | "kimi-k3")
+        )
+    {
+        let validation = match parsing_options.tool_call_parser.as_deref() {
+            Some("glm45" | "glm47") => {
+                dynamo_frontend_protocols::openai::validate::validate_tool_call_arguments_object_only(
+                    &request.inner.messages,
+                )
+            }
+            _ => dynamo_frontend_protocols::openai::validate::validate_tool_call_arguments_nesting(
+                &request.inner.messages,
+                dynamo_frontend_protocols::openai::validate::JSON_NESTING_ADMISSION_LIMIT,
+            ),
+        };
+        if let Err(error) = validation {
+            let err_response = validation_error_response(error, "chat completion");
+            inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+            return Err(err_response);
+        }
+    }
     drop(nvtx_validate);
 
     // Create HTTP queue guard after template resolution so labels are correct

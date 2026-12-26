@@ -4192,6 +4192,61 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
         # Already-dict values pass through untouched.
         assert tcs[2]["function"]["arguments"] == {"already": "dict"}
 
+    def test_normalize_assistant_tool_call_arguments_rejects_overdeep_json(self):
+        """Nesting beyond the JSON decoder's limit is a client error (400), not a crash.
+
+        RecursionError is not a ValueError/TypeError, so without the conversion
+        it escapes both preprocessing paths as Unknown and surfaces as HTTP 500.
+        The depth far exceeds the C decoder's recursion budget on every supported
+        Python (~1k on 3.10/3.11, ~8k on 3.12).
+        """
+        arguments = "[" * 20_000 + "1" + "]" * 20_000
+        messages = [
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "function": {
+                            "name": "f",
+                            "arguments": arguments,
+                        }
+                    }
+                ],
+            }
+        ]
+        with pytest.raises(PreprocessError, match="nesting limit"):
+            _normalize_assistant_tool_call_arguments(messages)
+
+    def test_deepseek_v4_encoding_rejects_overdeep_decoded_history(self, monkeypatch):
+        monkeypatch.setattr(sglang_prompt_renderer_module, "recipe_renderer", None)
+        fake_encoder = types.ModuleType("sglang.srt.entrypoints.openai.encoding_dsv4")
+        fake_encoder.encode_messages = lambda *args, **kwargs: ([1], {})
+        monkeypatch.setitem(
+            sys.modules, "sglang.srt.entrypoints.openai.encoding_dsv4", fake_encoder
+        )
+
+        messages = [
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "function": {
+                            "name": "f",
+                            "arguments": "[" * 700 + "1" + "]" * 700,
+                        }
+                    }
+                ],
+            }
+        ]
+        _normalize_assistant_tool_call_arguments(messages)
+        with pytest.raises(PreprocessError, match="nesting limit"):
+            sglang_prompt_renderer_module._render_deepseek_prompt(
+                {"model": "test-model"},
+                messages=messages,
+                tokenizer=None,
+                template_tools=None,
+            )
+
     def test_tool_choice_none_strips_tools_from_template(self, tokenizer):
         """When exclude flag is on and tool_choice=none, tools are excluded from template."""
         tool_request = {
@@ -5472,6 +5527,50 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
 
         assert captured["messages"][0]["role"] == "system"
         assert request["messages"] == original_messages
+
+    @pytest.mark.parametrize(
+        "arguments",
+        [
+            '{"query":  "hello"}',
+            '"hello"',
+            "hello",
+            "[1, 2, 3]",
+            "42",
+            "   ",
+        ],
+    )
+    def test_kimi_k3_preserves_raw_tool_call_arguments(self, monkeypatch, arguments):
+        request = {
+            "model": "moonshotai/Kimi-K3",
+            "messages": [
+                {"role": "user", "content": "weather?"},
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "get_weather", "arguments": arguments},
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "sunny"},
+            ],
+        }
+
+        _, captured = self._preprocess_with_kimi_k3_template_capture(
+            monkeypatch, request
+        )
+
+        rendered_args = captured["messages"][1]["tool_calls"][0]["function"][
+            "arguments"
+        ]
+        assert rendered_args == arguments
+        assert isinstance(rendered_args, str)
+        assert (
+            request["messages"][1]["tool_calls"][0]["function"]["arguments"]
+            == arguments
+        )
 
     def test_kimi_k3_does_not_forward_none_without_tools(self, monkeypatch):
         request = {

@@ -391,26 +391,37 @@ fn validate_anthropic_messages(
             )));
         }
         for (block_index, block) in content.iter().enumerate() {
-            if let AnthropicContentBlock::Other(value) = block {
-                if !value.is_object() {
+            match block {
+                AnthropicContentBlock::ToolUse { input, .. }
+                | AnthropicContentBlock::ServerToolUse { input, .. }
+                    if !input.is_object() =>
+                {
                     return Err(AnthropicRequestValidationError::InvalidArgument(format!(
-                        "messages[{message_index}].content[{block_index}]: content blocks must be objects"
+                        "messages[{message_index}].content[{block_index}].input: must be a JSON object"
                     )));
                 }
-                let Some(block_type) = value
-                    .get("type")
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|block_type| !block_type.is_empty())
-                else {
-                    return Err(AnthropicRequestValidationError::InvalidArgument(format!(
-                        "messages[{message_index}].content[{block_index}].type: must be a non-empty string"
-                    )));
-                };
-                return Err(AnthropicRequestValidationError::UnsupportedContent(
-                    format!(
-                        "messages[{message_index}].content[{block_index}]: content block type \"{block_type}\" is not supported"
-                    ),
-                ));
+                AnthropicContentBlock::Other(value) => {
+                    if !value.is_object() {
+                        return Err(AnthropicRequestValidationError::InvalidArgument(format!(
+                            "messages[{message_index}].content[{block_index}]: content blocks must be objects"
+                        )));
+                    }
+                    let Some(block_type) = value
+                        .get("type")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|block_type| !block_type.is_empty())
+                    else {
+                        return Err(AnthropicRequestValidationError::InvalidArgument(format!(
+                            "messages[{message_index}].content[{block_index}].type: must be a non-empty string"
+                        )));
+                    };
+                    return Err(AnthropicRequestValidationError::UnsupportedContent(
+                        format!(
+                            "messages[{message_index}].content[{block_index}]: content block type \"{block_type}\" is not supported"
+                        ),
+                    ));
+                }
+                _ => {}
             }
         }
     }
@@ -1823,6 +1834,85 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             );
         }
+    }
+
+    #[test]
+    fn anthropic_tool_use_input_must_be_object() {
+        for block_type in ["tool_use", "server_tool_use"] {
+            for input in [serde_json::json!([1]), serde_json::json!("bad")] {
+                let messages: Vec<AnthropicMessage> = serde_json::from_value(serde_json::json!([
+                    {"role": "assistant", "content": [
+                        {"type": block_type, "id": "t1", "name": "lookup", "input": input}
+                    ]}
+                ]))
+                .unwrap();
+                let error = validate_anthropic_messages(&messages).unwrap_err();
+                assert!(
+                    error.message().contains(".input: must be a JSON object"),
+                    "unexpected error: {error:?}"
+                );
+            }
+        }
+
+        let valid: Vec<AnthropicMessage> = serde_json::from_value(serde_json::json!([
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "lookup", "input": {}}
+            ]}
+        ]))
+        .unwrap();
+        validate_anthropic_messages(&valid).unwrap();
+    }
+
+    #[test]
+    fn anthropic_non_strict_mode_rejects_non_object_tool_use_input() {
+        const CHILD: &str = "DYNAMO_ANTHROPIC_TOOL_INPUT_CHILD";
+        const TEST_PATH: &str = "http::service::anthropic::tests::anthropic_non_strict_mode_rejects_non_object_tool_use_input";
+
+        if std::env::var_os(CHILD).is_some() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async {
+                let service = service_v2::HttpService::builder().build().unwrap();
+                let body = serde_json::json!({
+                    "model": "test-model",
+                    "max_tokens": 16,
+                    "messages": [
+                        {"role": "user", "content": "weather?"},
+                        {"role": "assistant", "content": [
+                            {"type": "tool_use", "id": "t1", "name": "lookup", "input": [1]}
+                        ]}
+                    ]
+                })
+                .to_string();
+                let response = handler_anthropic_messages(
+                    State((service.state_clone(), None)),
+                    Extension(AnthropicRequestId("req-tool-input".to_string())),
+                    HeaderMap::new(),
+                    ValidatedRequest::from_bytes(axum::body::Bytes::from(body)),
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                let body = axum::body::to_bytes(response.into_body(), get_body_limit())
+                    .await
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["error"]["type"], "invalid_request_error");
+                assert!(
+                    body["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains(".input: must be a JSON object")
+                );
+            });
+            return;
+        }
+
+        let mut command = crate::test_utils::isolated_command(TEST_PATH);
+        command
+            .env(CHILD, "1")
+            .env("DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION", "1");
+        let output = command.output().unwrap();
+        crate::test_utils::assert_isolated_success(&output);
     }
 
     #[tokio::test]
