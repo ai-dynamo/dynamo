@@ -11,7 +11,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use common::shell_quote::shell_quote;
-use common::{FakeWorld, Timing, ms, wait_until};
+use common::{FakeWorld, Timing, ms, recovery_timing, wait_until};
 use dynamo_ft_controller::round::{FileRoundStore, RoundStore};
 use tokio::io::{AsyncBufReadExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdout, Command};
@@ -95,7 +95,7 @@ async fn exit_code(child: &mut Child) -> Option<i32> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovers_then_escalates_with_exit_code_3() {
-    let fake = FakeWorld::start(3, Timing::default()).await;
+    let fake = FakeWorld::start(3, recovery_timing()).await;
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
     let log = dir.path().join("controller.log");

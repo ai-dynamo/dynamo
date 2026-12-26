@@ -289,6 +289,8 @@ impl Controller {
             seq: 0,
             store,
             unconfirmed,
+            confirmation_to_save: None,
+            confirmation_reminder: Reminder::immediate(remind_every),
             observations: BTreeMap::new(),
             answered: BTreeSet::new(),
             phase: Phase::Forming,
@@ -527,6 +529,9 @@ struct Runner {
     /// Set until every member is healthy: the engines may still count the
     /// ranks that round removed as members, so no round can safely follow.
     unconfirmed: Option<Unconfirmed>,
+    /// Request ID of a recovered round whose confirmation still needs saving.
+    confirmation_to_save: Option<String>,
+    confirmation_reminder: Reminder,
     /// Latest observation of every member polled so far.
     observations: BTreeMap<u32, Observation>,
     /// Members that answered at least one status poll.
@@ -865,6 +870,8 @@ impl Runner {
             let reason = format!("cannot record round {request_id}, so it was not sent: {error:#}");
             return self.escalate(reason).await;
         }
+        // The new record supersedes any pending confirmation.
+        self.confirmation_to_save = None;
         // The round is timed from here, once it is recorded, and no order
         // goes out after its end.
         let dispatched = Instant::now();
@@ -977,11 +984,14 @@ impl Runner {
             ..record.clone()
         };
         if let Err(error) = self.rounds.save(&confirmed) {
+            self.confirmation_to_save = Some(confirmed.request_id);
+            self.confirmation_reminder =
+                Reminder::after(Instant::now(), self.settings.remind_every);
             error!(
                 phase = "recovered",
                 request_id = %record.request_id,
                 error = %format!("{error:#}"),
-                "cannot mark the round record as recovered; if the round removed ranks, a restarted controller escalates instead of sending a round until it sees every rank healthy"
+                "cannot mark the round record as recovered; will retry after a healthy poll"
             );
         }
         for rank in &record.removed {
@@ -1066,38 +1076,43 @@ impl Runner {
     /// took effect (or the world was restarted): rounds may follow again.
     /// The round record says so too, as after a recovery this controller saw,
     /// so a controller restarted during a later fault sends rounds instead of
-    /// escalating. A dry run writes nothing.
+    /// escalating. Also retry failed confirmation saves from this controller.
+    /// A dry run writes nothing.
     fn confirm_last_round(&mut self) {
-        let Some(last) = self.unconfirmed.take() else {
+        if let Some(last) = self.unconfirmed.take() {
+            info!(
+                phase = "watch",
+                request_id = %last.request_id,
+                removed = ?last.removed,
+                "every rank is healthy, so the last round took effect"
+            );
+            if !self.settings.dry_run {
+                self.confirmation_to_save = Some(last.request_id);
+            }
+        }
+        let Some(request_id) = self.confirmation_to_save.as_deref() else {
             return;
         };
-        info!(
-            phase = "watch",
-            request_id = %last.request_id,
-            removed = ?last.removed,
-            "every rank is healthy, so the last round took effect"
-        );
-        if self.settings.dry_run {
-            return;
-        }
+        // A failed directory sync can leave the updated record visible.
         let marked = match self.rounds.last() {
-            Ok(Some(record)) if record.request_id == last.request_id && !record.recovered => {
+            Ok(Some(record)) if record.request_id == request_id && !record.escalated => {
                 self.rounds.save(&RoundRecord {
                     recovered: true,
                     ..record
                 })
             }
-            // Already marked, or another round's record: leave it alone.
             Ok(_) => Ok(()),
             Err(error) => Err(error),
         };
-        if let Err(error) = marked {
-            error!(
+        match marked {
+            Ok(()) => self.confirmation_to_save = None,
+            Err(error) if self.confirmation_reminder.due(Instant::now()) => error!(
                 phase = "watch",
-                request_id = %last.request_id,
+                request_id = %request_id,
                 error = %format!("{error:#}"),
-                "cannot mark the round record as recovered; a restarted controller escalates instead of sending a round until it sees every rank healthy"
-            );
+                "cannot mark the round record as recovered; will retry after a healthy poll"
+            ),
+            Err(_) => {}
         }
     }
 
