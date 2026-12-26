@@ -237,7 +237,7 @@ errors, which return to the client.
 | Pins, DP ranks, priority, LoRA, cache namespace, constraints, allowed workers | `PreprocessedRequest::routing` (`RoutingHints`), from `nvext` and `x-dynamo-*` headers |
 | Scoring and accounting overrides | `PreprocessedRequest::router_config_override` |
 | Aggregated prompt-logprob cache credit | `output_options.prompt_logprobs`: when present, including zero, selection conservatively counts the full prompt without cache credit |
-| Excluded workers, parked classifier lifecycle, a decode stop marked for retry | `PreprocessedRequest::migration_state` |
+| Excluded workers, parked classifier lifecycle, a decode stop marked for retry | `PreprocessedRequest::migration_state`; KV and builtin selection exclude failed workers unless a request explicitly targets a worker |
 | Staged KV that only this decode can release | `PreprocessedRequest::staged_kv_cleanup` |
 | Encoder handoff / mandatory prefill | `PreprocessedRequest::encoder_result` and `requires_encoder_result` from the admitted prefill card |
 | Query-only selection (KV plane) | annotation `query_instance_id` in `PreprocessedRequest::annotations` |

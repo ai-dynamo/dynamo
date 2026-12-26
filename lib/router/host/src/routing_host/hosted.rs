@@ -14,17 +14,33 @@ pub(crate) fn hosted_request(request: &PreprocessedRequest) -> HostedSelectionRe
 use super::*;
 
 impl RoutingHost {
+    fn prefill_retry_candidates(&self, excluded: &[u64]) -> Option<HashSet<u64>> {
+        if excluded.is_empty() {
+            return None;
+        }
+        Some(
+            self.inner
+                .client
+                .instance_ids_avail()
+                .into_iter()
+                .filter(|id| !excluded.contains(id))
+                .collect(),
+        )
+    }
+
     pub(super) fn select_hosted_worker(
         &self,
         request: &SingleIn<PreprocessedRequest>,
         target_constraint: Option<AffinityTarget>,
         affinity_target: Option<AffinityTarget>,
+        allowed: Option<&HashSet<u64>>,
     ) -> Result<HostedSelection, Error> {
+        let allowed = allowed.filter(|_| target_constraint.is_none());
         let preferred_worker = || match affinity_target {
             Some(target) => self.inner.with_selectable_worker_ids(|ids| {
-                ids.binary_search(&target.worker_id)
-                    .is_ok()
-                    .then_some(target.worker_id)
+                (ids.binary_search(&target.worker_id).is_ok()
+                    && allowed.is_none_or(|ids| ids.contains(&target.worker_id)))
+                .then_some(target.worker_id)
             }),
             None => Ok(None),
         };
@@ -53,6 +69,7 @@ impl RoutingHost {
                         &self.inner,
                         picker,
                         request.content(),
+                        allowed,
                         target_constraint
                             .map(|target| target.worker_id)
                             .or(preferred_worker),
@@ -74,6 +91,17 @@ impl RoutingHost {
                             if let Some(worker_id) = preferred_worker {
                                 Ok(worker_id)
                             } else {
+                                let filtered;
+                                let ids = if let Some(allowed) = allowed {
+                                    filtered = ids
+                                        .iter()
+                                        .copied()
+                                        .filter(|id| allowed.contains(id))
+                                        .collect::<Vec<_>>();
+                                    filtered.as_slice()
+                                } else {
+                                    ids
+                                };
                                 let device_type = self.inner.device_type_lookup();
                                 let devices = |worker_id| device_type(worker_id).map(worker_device);
                                 picker
@@ -124,6 +152,21 @@ impl RoutingHost {
         let budget = CleanupBudget::default();
         let staged_kv = StagedKv::for_request(request.content());
         check_candidate_policy(request.content(), self.lora.is_some())?;
+        let excluded = if phase == RequestPhase::Prefill && explicit.is_none() {
+            request
+                .migration_state
+                .as_ref()
+                .map(|state| state.prefill_transfer_excluded_worker_ids())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let eligible = |mut ids: Vec<u64>| {
+            if !excluded.is_empty() {
+                ids.retain(|id| !excluded.contains(id));
+            }
+            ids
+        };
         let candidate = self
             .lora
             .as_ref()
@@ -131,8 +174,8 @@ impl RoutingHost {
                 policy.select(
                     request.content(),
                     explicit.map(|pin| pin.worker_id),
-                    &|| self.inner.client.instance_ids_avail(),
-                    &|| self.inner.client.instance_ids_free(),
+                    &|| eligible(self.inner.client.instance_ids_avail()),
+                    &|| eligible(self.inner.client.instance_ids_free()),
                 )
             })
             .transpose()?
@@ -150,7 +193,7 @@ impl RoutingHost {
                 request.content(),
                 target,
                 explicit.map(|pin| pin.worker_id),
-                &|| self.inner.client.instance_ids_avail(),
+                &|| eligible(self.inner.client.instance_ids_avail()),
             )?;
         }
         let (selection, mut operation) = if let Some(target) = candidate_target {
@@ -176,9 +219,27 @@ impl RoutingHost {
                     (None, SessionAffinityMode::Soft) => target,
                     _ => None,
                 };
-                ready(self.select_hosted_worker(&request, pinned_target, affinity_target))
+                let allowed = self.prefill_retry_candidates(&excluded);
+                ready(self.select_hosted_worker(
+                    &request,
+                    pinned_target,
+                    affinity_target,
+                    allowed.as_ref(),
+                ))
             })
             .await?
+        };
+        let candidate_fallback = match candidate_fallback {
+            Some(mut candidates) => {
+                if !excluded.is_empty() {
+                    candidates.retain(|id| !excluded.contains(id));
+                }
+                Some(candidates)
+            }
+            None if selection.target_constraint.is_none() => {
+                self.prefill_retry_candidates(&excluded)
+            }
+            None => None,
         };
         let HostedSelection {
             initial_worker,
@@ -274,9 +335,10 @@ impl RoutingHost {
                 staged_kv,
                 "builtin.dispatch_occupancy",
                 &budget,
-                self.inner.dispatch_preselected_prepared(
+                self.inner.dispatch_preselected_within_prepared(
                     request,
                     initial_worker,
+                    candidate_fallback.as_ref(),
                     |request, worker_id| {
                         let occupancy = guard.retarget_worker(worker_id);
                         let target = target_for_worker(worker_id);

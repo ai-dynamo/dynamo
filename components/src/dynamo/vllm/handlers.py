@@ -103,6 +103,7 @@ from dynamo.llm.exceptions import (
     Cancelled,
     EngineShutdown,
     InvalidArgument,
+    UnclassifiedDecodeFailure,
     WorkerOverloaded,
 )
 from dynamo.runtime import Client
@@ -3965,6 +3966,11 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 "running request as AGG (prefill+decode on this worker)."
             )
             mode = DisaggregationMode.AGGREGATED
+        remote_prefill_pending = (
+            mode == DisaggregationMode.DECODE
+            and isinstance(kv_params, Mapping)
+            and kv_params.get("do_remote_prefill") is True
+        )
         has_external_encoder_result = request.get("encoder_result") is not None
         if has_external_encoder_result and mode != DisaggregationMode.AGGREGATED:
             yield {
@@ -4279,6 +4285,15 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                             or _nvext_extra_field_requested(request, "routed_experts")
                         ),
                     ):
+                        if remote_prefill_pending:
+                            if tok.get("token_ids"):
+                                remote_prefill_pending = False
+                            elif tok.get("finish_reason") == "error":
+                                # vLLM reports KV-load and other internal errors
+                                # with the same finish reason.
+                                raise UnclassifiedDecodeFailure(
+                                    f"vLLM decode request {request_id} failed before emitting tokens"
+                                )
                         if artifact_forced_logprobs:
                             if client_logprob_width is None:
                                 tok = {
