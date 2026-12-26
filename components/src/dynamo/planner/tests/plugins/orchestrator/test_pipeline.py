@@ -24,8 +24,17 @@ import pathlib
 import pytest
 
 from dynamo.planner.plugins.merge.types import ComponentKey
+from dynamo.planner.plugins.orchestrator.pipeline import is_circuit_breaker_fault
+from dynamo.planner.plugins.transport.errors import (
+    PluginCallError,
+    PluginClientError,
+    PluginConnectionError,
+    PluginSerializationError,
+    PluginTimeoutError,
+)
 from dynamo.planner.plugins.types import (
     AcceptResult,
+    CircuitState,
     ComponentTarget,
     ConstrainStageResponse,
     HoldPolicy,
@@ -795,3 +804,101 @@ async def test_predict_plugin_throttled_by_execution_interval(ctx_factory):
     ctx["clock"].advance(60.0)
     await ctx["orchestrator"].tick(PipelineContext(), {PREFILL: 3})
     assert stub.call_counts["Predict"] == 2
+
+
+def test_is_circuit_breaker_fault_classification():
+    assert is_circuit_breaker_fault(PluginClientError("bad request")) is False
+    assert is_circuit_breaker_fault(PluginTimeoutError("timed out")) is True
+    assert is_circuit_breaker_fault(PluginConnectionError("unavailable")) is True
+    assert is_circuit_breaker_fault(PluginSerializationError("internal")) is True
+    assert is_circuit_breaker_fault(PluginCallError("5xx")) is True
+    assert is_circuit_breaker_fault(RuntimeError("unexpected")) is True
+
+
+@pytest.mark.asyncio
+async def test_client_errors_do_not_trip_circuit_breaker_or_evict_hold_last(
+    ctx_factory,
+):
+    """Repeated PluginClientError in PROPOSE and PREDICT must not open the
+    circuit breaker or invalidate a cached HOLD_LAST result, whereas backend
+    faults still open the circuit and evict the cache.
+    """
+    ctx = ctx_factory(failure_threshold=2)
+    orchestrator = ctx["orchestrator"]
+    cb = ctx["circuit_breaker"]
+    scheduler = ctx["scheduler"]
+    clock = ctx["clock"]
+
+    propose_mode = {"mode": "ok"}
+
+    def propose_handler(_req):
+        if propose_mode["mode"] == "ok":
+            return ProposeStageResponse(
+                result_kind="override",
+                override=OverrideResult(
+                    targets=[
+                        ComponentTarget(
+                            sub_component_type="prefill",
+                            replicas=9,
+                            type=OverrideType.SET,
+                        )
+                    ]
+                ),
+            )
+        if propose_mode["mode"] == "client_error":
+            raise PluginClientError(
+                "invalid argument", plugin_id="propose_p", method="Propose"
+            )
+        raise PluginConnectionError(
+            "endpoint unavailable", plugin_id="propose_p", method="Propose"
+        )
+
+    def predict_client_error(_req):
+        raise PluginClientError(
+            "failed precondition", plugin_id="predict_p", method="Predict"
+        )
+
+    orchestrator.register_internal(
+        plugin_id="predict_p",
+        plugin_type="predict",
+        priority=1,
+        instance=StubPlugin(predict=predict_client_error),
+    )
+    orchestrator.register_internal(
+        plugin_id="propose_p",
+        plugin_type="propose",
+        priority=10,
+        instance=StubPlugin(propose=propose_handler),
+        execution_interval_seconds=10.0,
+        hold_policy=HoldPolicy.HOLD_LAST,
+    )
+
+    # First due tick seeds the HOLD_LAST cache for propose_p.
+    clock.advance(10.0)
+    outcome = await orchestrator.tick(PipelineContext(), {PREFILL: 3})
+    assert outcome.final_proposal.targets[0].replicas == 9
+    assert scheduler.cache_entries_count() == 1
+    assert cb.state("predict_p") == CircuitState.CLOSED
+    assert cb.state("propose_p") == CircuitState.CLOSED
+
+    # Trigger client errors across more ticks than failure_threshold=2.
+    propose_mode["mode"] = "client_error"
+    for _ in range(4):
+        clock.advance(10.0)
+        await orchestrator.tick(PipelineContext(), {PREFILL: 3})
+
+    assert cb.state("predict_p") == CircuitState.CLOSED
+    assert cb.state("propose_p") == CircuitState.CLOSED
+    assert cb.can_call("predict_p") is True
+    assert cb.can_call("propose_p") is True
+    assert scheduler.cache_entries_count() == 1
+
+    # Genuine transport faults still trip the circuit and evict HOLD_LAST cache.
+    propose_mode["mode"] = "unavailable"
+    for _ in range(2):
+        clock.advance(10.0)
+        await orchestrator.tick(PipelineContext(), {PREFILL: 3})
+
+    assert cb.state("propose_p") == CircuitState.OPEN
+    assert cb.can_call("propose_p") is False
+    assert scheduler.cache_entries_count() == 0
