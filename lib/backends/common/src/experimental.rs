@@ -8,9 +8,11 @@
 //! that a backend's dependence on it is visible where it is used:
 //!
 //! ```
+//! use dynamo_backend_common::experimental::connection::EnginePlugin;
 //! use dynamo_backend_common::experimental::frames::FrameEngine;
 //! ```
 //!
 //! An experimental engine kind joins [`crate::engine`] when it is ready.
 
+pub mod connection;
 pub mod frames;
