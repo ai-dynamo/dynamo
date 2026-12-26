@@ -1178,6 +1178,15 @@ async fn list_models(
     if !headers.contains_key("anthropic-version") {
         return super::openai::list_models_openai(State(state)).await;
     }
+    Ok(anthropic_models_response(
+        &headers,
+        list_models_anthropic(state),
+    ))
+}
+
+fn list_models_anthropic(
+    state: Arc<service_v2::State>,
+) -> Result<Response, super::openai::ErrorResponse> {
     super::openai::check_ready(&state)?;
 
     let created = SystemTime::now()
@@ -1239,6 +1248,16 @@ async fn get_model(
     if !headers.contains_key("anthropic-version") {
         return super::openai::get_model_openai(State(state), axum::extract::Path(model_id)).await;
     }
+    Ok(anthropic_models_response(
+        &headers,
+        get_model_anthropic(state, model_id),
+    ))
+}
+
+fn get_model_anthropic(
+    state: Arc<service_v2::State>,
+    model_id: String,
+) -> Result<Response, super::openai::ErrorResponse> {
     // Strip leading slash from wildcard capture (axum `/{*key}` includes it).
     let model_id = model_id.strip_prefix('/').unwrap_or(&model_id);
 
@@ -1285,6 +1304,15 @@ async fn get_model(
         obj["max_tokens"] = serde_json::json!(mot);
     }
     Ok(Json(obj).into_response())
+}
+
+fn anthropic_models_response(
+    headers: &HeaderMap,
+    result: Result<Response, super::openai::ErrorResponse>,
+) -> Response {
+    result.unwrap_or_else(|(status, Json(error))| {
+        pre_route_rejection_response(headers, status, error.message())
+    })
 }
 
 // ---------------------------------------------------------------------------

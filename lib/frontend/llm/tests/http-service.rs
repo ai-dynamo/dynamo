@@ -4638,6 +4638,23 @@ async fn test_reject_media_disabled_preserves_anthropic_model_lookup_precedence(
 }
 
 #[tokio::test]
+async fn test_anthropic_model_retrieve_unknown_model_returns_anthropic_error() {
+    let svc = http_harness::HarnessService::start([]).await;
+    let response = svc
+        .client
+        .get(format!("{}/v1/models/unregistered", svc.base_url))
+        .header("anthropic-version", "2023-06-01")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["type"], "error");
+    assert_eq!(body["error"]["type"], "not_found_error");
+    svc.shutdown().await;
+}
+
+#[tokio::test]
 async fn test_reject_media_disabled_preserves_backend_422_through_http_middleware() {
     let engine = Arc::new(scripted_chat_engine::ScriptedChatEngine::new([Err(
         HttpError {
