@@ -66,6 +66,16 @@ Before creating the Job, set its `CONCURRENCY` environment variable in
 The default `64` does not match those rows. Change `INFERENCE_URL` and the
 frontend pod-affinity selector as described above for the selected target.
 
+The GB200 Certified target does not use the synthetic deployment procedure. To
+reproduce its published result, uncomment the `SGLANG_SIMULATE_ACC_*` block on
+the decode worker in
+[the certified manifest](../../certified/glm-5.3-flash/sglang/disagg-gb200-agentic/deploy.yaml)
+before you deploy it, and set `CONCURRENCY` to `128`. Set `INFERENCE_URL` to
+`http://glm53-flash-sglang-disagg-gb200-certified-frontend:8000/v1/chat/completions`
+and the frontend pod-affinity value to
+`glm53-flash-sglang-disagg-gb200-certified`. Keep the block commented for
+accuracy evaluation and production.
+
 ## Trace and load settings
 
 The [trace symlink](traces/64k_400_90kv_agent_new_noschedule_short_15perc.jsonl)
