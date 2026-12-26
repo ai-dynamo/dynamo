@@ -26,6 +26,11 @@
 ^https://etcd\.io/docs/v3\.5/install/?$
 ^https://book\.kubebuilder\.io/cronjob-tutorial/webhook-implementation\.html$
 
+# YouTube answers GitHub runners with HTTP/2 protocol errors. The pages load
+# from a normal browser.
+^https://www\.youtube\.com/@ai-dynamo-community$
+^https://www\.youtube\.com/playlist\?list=PL5B692fm6--tgryKu94h2Zb7jTFM3Go4X$
+
 # NGC intermittently returns 503 for this version-filtered page from GitHub runners.
 ^https://catalog\.ngc\.nvidia\.com/orgs/nvidia/teams/ai-dynamo/containers/dynamo-frontend\?version=1\.2\.1$
 
