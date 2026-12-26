@@ -34,6 +34,7 @@ lru = { version = "0.16" }
 once_cell = { version = "1" }
 parking_lot = { workspace = true }
 prometheus = { workspace = true }
+ring = { version = "0.17" }
 rmp-serde = { workspace = true }
 rustls = { workspace = true }
 serde = { workspace = true }

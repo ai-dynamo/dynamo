@@ -273,6 +273,7 @@ impl DistributedRuntime {
     ) -> Result<Self> {
         let (discovery_backend, nats_config, request_plane, response_plane, event_transport_kind) =
             config.dissolve();
+        crate::transports::event_plane::init_event_plane_key(event_transport_kind)?;
         let response_plane = match response_plane {
             // An explicit Velo falls back to tcp under TLS, as the configured one does.
             Some(mode) => mode.tcp_under_tls(),

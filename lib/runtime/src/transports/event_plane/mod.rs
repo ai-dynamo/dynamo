@@ -994,6 +994,44 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn runtime_refuses_a_bad_event_plane_key_file() {
+        use crate::config::environment_names::event_plane::DYN_EVENT_PLANE_KEY_PATH;
+        use crate::{Runtime, distributed::DistributedConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("event-plane.key");
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::runtime_refuses_a_bad_event_plane_key_file"
+            ),
+            &[(DYN_EVENT_PLANE_KEY_PATH, path.to_str().unwrap())],
+        ) {
+            return;
+        }
+        let path = std::env::var_os(DYN_EVENT_PLANE_KEY_PATH).unwrap();
+        let new_runtime = || {
+            DistributedRuntime::new(
+                Runtime::from_current().unwrap(),
+                DistributedConfig::process_local(),
+            )
+        };
+
+        // The key is read when the runtime is built, before any event transport exists.
+        for contents in [None, Some(&[3_u8; 31][..])] {
+            if let Some(contents) = contents {
+                std::fs::write(&path, contents).unwrap();
+            }
+            let error = new_runtime()
+                .await
+                .expect_err("a bad key file was accepted");
+            assert!(format!("{error:#}").contains(DYN_EVENT_PLANE_KEY_PATH));
+        }
+        std::fs::write(&path, [3_u8; 32]).unwrap();
+        new_runtime().await.unwrap();
+    }
+
     #[test]
     fn direct_zmq_advertise_host_from_env_resolves_ips_and_interfaces() {
         let mut resolver = StubResolver::not_found();
