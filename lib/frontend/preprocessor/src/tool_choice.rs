@@ -989,7 +989,7 @@ fn effective_tools_constraint(
 /// the generic JSON-schema fallback. Kimi and Beam are matched on either parser
 /// slot. The v1 Mistral parsers share the `mistral` name, so Mistral is matched on
 /// the model's Unified family.
-fn forced_choice_keeps_native_format(
+pub(super) fn forced_choice_keeps_native_format(
     tool_call_parser: Option<&str>,
     reasoning_parser: Option<&str>,
     unified_family: Option<&str>,
@@ -2976,6 +2976,241 @@ mod tests {
 
         assert_eq!(applied, GuidedToolConstraint::None);
         assert!(common_request.sampling_options.guided_decoding.is_none());
+    }
+
+    #[test]
+    fn kimi_k3_one_refused_tool_leaves_other_tools_constrained() {
+        let tool = |name: &str, strict: bool, properties: Value| {
+            let required: Vec<&String> = properties.as_object().unwrap().keys().collect();
+            json!({"type": "function", "function": {"name": name, "strict": strict, "parameters": {
+                "type": "object", "properties": properties, "required": required,
+                "additionalProperties": false}}})
+        };
+        let search = |strict| tool("search", strict, json!({"query": {"type": "string"}}));
+        // The Kimi K3 builder cannot render this schema (ai-dynamo/frontend-crates#772).
+        let set_flag = |strict| {
+            tool(
+                "set_flag",
+                strict,
+                json!({"value": {"anyOf": [{"type": ["null"], "enum": [false]}]}}),
+            )
+        };
+        let preprocessor = preprocessor("kimi_k3", StructuralTagMode::On);
+        let tag = |tools: Value, tool_choice: Value| {
+            let request = request(json!({"tools": tools, "tool_choice": tool_choice}));
+            let mut common = preprocessed_request();
+            let applied = preprocessor
+                .apply_tool_choice_guided_decoding(&request, &mut common, false)
+                .expect("a refused tool schema must not fail the request");
+            let tag = common
+                .sampling_options
+                .guided_decoding
+                .and_then(|guided| guided.structural_tag);
+            assert_eq!(
+                applied == GuidedToolConstraint::StructuralTag,
+                tag.is_some()
+            );
+            tag
+        };
+
+        for tool_choice in [json!("auto"), json!("required")] {
+            // The tag the request gets when the client itself opts set_flag out.
+            let expected = tag(json!([search(true), set_flag(false)]), tool_choice.clone())
+                .expect("search keeps its tag");
+            assert!(
+                expected.to_string().contains("query"),
+                "search's arguments stay constrained: {expected}"
+            );
+
+            assert_eq!(
+                tag(json!([search(true), set_flag(true)]), tool_choice.clone()),
+                Some(expected),
+                "only set_flag loses enforcement for tool_choice={tool_choice}"
+            );
+            // Nothing left to constrain: keep the no-tag fallback.
+            assert_eq!(tag(json!([set_flag(true)]), tool_choice), None);
+        }
+
+        // A named choice of the refused tool cannot be narrowed.
+        let named = json!({"type": "function", "function": {"name": "set_flag"}});
+        assert_eq!(tag(json!([search(true), set_flag(true)]), named), None);
+
+        // A rebuilt tag that would send a regex keeps the no-tag fallback the
+        // request had before; the frontend cannot check that the backend
+        // compiles it.
+        for pattern in ["^(?=abc)abc$", "^[a-\\d]$"] {
+            let patterned = tool(
+                "search",
+                true,
+                json!({"value": {"type": "string", "pattern": pattern}}),
+            );
+            assert_eq!(tag(json!([set_flag(true), patterned]), json!("auto")), None);
+        }
+        // Recovery is limited to schemas the backend is known to compile, so
+        // definitions keep the no-tag fallback even when nothing uses them.
+        let mut with_unused_def = search(true);
+        with_unused_def["function"]["parameters"]["$defs"] =
+            json!({"unused": {"type": "string", "pattern": "^(?=abc)abc$"}});
+        assert_eq!(
+            tag(json!([with_unused_def, set_flag(true)]), json!("auto")),
+            None
+        );
+
+        // XGrammar refuses a fractional bound on an integer; whole bounds compile.
+        let bounded = |minimum: Value, maximum: Value| {
+            tool(
+                "search",
+                true,
+                json!({"value": {"type": "integer", "minimum": minimum, "maximum": maximum}}),
+            )
+        };
+        assert_eq!(
+            tag(
+                json!([set_flag(true), bounded(json!(1.5), json!(4.5))]),
+                json!("auto")
+            ),
+            None
+        );
+        assert!(
+            tag(
+                json!([set_flag(true), bounded(json!(2), json!(4))]),
+                json!("auto")
+            )
+            .is_some()
+        );
+        for (minimum, maximum) in [(json!(1e20), json!(1e21)), (json!(4), json!(2))] {
+            assert_eq!(
+                tag(
+                    json!([set_flag(true), bounded(minimum, maximum)]),
+                    json!("auto")
+                ),
+                None,
+                "an out-of-range or empty bound keeps the fallback"
+            );
+        }
+        // XGrammar refuses a `false` schema except as the whole of `items` or
+        // `additionalProperties`.
+        let list = |items: Value| {
+            tool(
+                "search",
+                true,
+                json!({"values": {"type": "array", "items": items}}),
+            )
+        };
+        assert_eq!(
+            tag(
+                json!([
+                    set_flag(true),
+                    list(json!({"anyOf": [false, {"type": "string"}]}))
+                ]),
+                json!("auto")
+            ),
+            None
+        );
+        assert!(tag(json!([set_flag(true), list(json!(false))]), json!("auto")).is_some());
+        // Nor does it compile an empty `enum`, or `items: false` with a positive
+        // `minItems`, even in an alternative that no value takes.
+        for impossible in [
+            json!({"type": "string", "enum": []}),
+            json!({"type": "array", "items": false, "minItems": 1}),
+        ] {
+            assert_eq!(
+                tag(
+                    json!([
+                        set_flag(true),
+                        list(json!({"anyOf": [impossible, {"type": "string"}]}))
+                    ]),
+                    json!("auto")
+                ),
+                None
+            );
+        }
+        let empty_list = tool(
+            "search",
+            true,
+            json!({"values": {"type": "array", "items": false, "minItems": 0}}),
+        );
+        assert!(tag(json!([set_flag(true), empty_list]), json!("auto")).is_some());
+        assert!(
+            tag(
+                json!([
+                    set_flag(true),
+                    list(json!({"type": "string", "enum": ["a"]}))
+                ]),
+                json!("auto")
+            )
+            .is_some()
+        );
+        // A tool the client opted out of is not enforced, so its schema does
+        // not stop the other tools from keeping theirs.
+        let opted_out = tool(
+            "notes",
+            false,
+            json!({"value": {"type": "string", "pattern": "^(?=abc)abc$"}}),
+        );
+        assert!(
+            tag(
+                json!([set_flag(true), search(true), opted_out]),
+                json!("auto")
+            )
+            .is_some()
+        );
+
+        // An argument named like a keyword is a property name, not a regex.
+        let named_arg = tool(
+            "search",
+            true,
+            json!({"patternProperties": {"type": "string"}}),
+        );
+        let expected = tag(json!([set_flag(false), named_arg.clone()]), json!("auto"))
+            .expect("search keeps its tag");
+        assert_eq!(
+            tag(json!([set_flag(true), named_arg]), json!("auto")),
+            Some(expected)
+        );
+    }
+
+    /// A required choice whose parser falls back to guided JSON keeps every
+    /// tool's schema enforced there, so a refused tool does not narrow the tag.
+    #[test]
+    fn required_choice_with_guided_json_fallback_does_not_narrow_the_tag() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::required_choice_with_guided_json_fallback_does_not_narrow_the_tag"
+            ),
+            &[(env_llm::DYN_PARSER_VERSION, "1")],
+        ) {
+            return;
+        }
+        // GLM v1 declines a `$ref` with a sibling keyword.
+        let tools = json!([
+            {"type": "function", "function": {"name": "pick", "strict": true, "parameters": {
+                "type": "object", "required": ["value"], "additionalProperties": false,
+                "properties": {"value": {"$ref": "#/$defs/Value", "maxLength": 5}},
+                "$defs": {"Value": {"type": "string", "enum": ["foo", "bar"]}}}}},
+            {"type": "function", "function": {"name": "search", "strict": true, "parameters": {
+                "type": "object", "required": ["query"], "additionalProperties": false,
+                "properties": {"query": {"type": "string"}}}}}
+        ]);
+        let preprocessor = preprocessor("glm47", StructuralTagMode::On);
+        let apply = |tool_choice: Value| {
+            let request = request(json!({"tools": tools, "tool_choice": tool_choice}));
+            let mut common = preprocessed_request();
+            let applied = preprocessor
+                .apply_tool_choice_guided_decoding(&request, &mut common, false)
+                .expect("a refused tool schema must not fail the request");
+            (applied, common.sampling_options.guided_decoding)
+        };
+
+        let (applied, guided) = apply(json!("required"));
+        assert_eq!(applied, GuidedToolConstraint::GuidedJsonRequired);
+        let guided = guided.expect("guided JSON enforces every tool");
+        assert!(guided.structural_tag.is_none() && guided.json.is_some());
+
+        // Under `auto` there is no such fallback, so the other tool keeps its tag.
+        let (applied, _) = apply(json!("auto"));
+        assert_eq!(applied, GuidedToolConstraint::StructuralTag);
     }
 
     #[test]
