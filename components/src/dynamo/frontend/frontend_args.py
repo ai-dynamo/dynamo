@@ -26,7 +26,6 @@ from dynamo.common.configuration.groups.router_args import (
 )
 from dynamo.common.configuration.utils import (
     ArgEnv,
-    Deprecated,
     add_argument,
     add_negatable_bool_argument,
     env_or_default,
@@ -905,18 +904,6 @@ class FrontendArgGroup(ArgGroup):
             "defaults to 'zmq' for all discovery backends. Set to 'nats' to use a "
             "NATS-based event plane.",
             choices=["nats", "zmq"],
-            env=self.env,
-        )
-        # TODO(release 1.9): Remove this Anthropic no-op flag (Messages is on by default since 1.8).
-        add_negatable_bool_argument(
-            g,
-            flag_name="--enable-anthropic-api",
-            env_var="DYN_ENABLE_ANTHROPIC_API",
-            default=None,
-            help=argparse.SUPPRESS,
-            deprecated=Deprecated(
-                "nothing: /v1/messages is on by default", remove_in="v1.9"
-            ),
             env=self.env,
         )
         add_negatable_bool_argument(
