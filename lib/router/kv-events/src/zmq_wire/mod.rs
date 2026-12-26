@@ -20,6 +20,7 @@ use crate::placement::{Placement, PlacementEvent};
 use crate::residency::{KvCacheGroupKind, KvCacheGroupTag, StorageTier};
 use dynamo_router_protocol::worker::{DpRank, WorkerWithDpRank};
 
+pub mod compact_bytes;
 mod convert;
 mod dedup;
 #[cfg(test)]
@@ -36,6 +37,7 @@ mod tests;
 mod trtllm;
 mod types;
 
+pub use compact_bytes::SnapshotByteEncoding;
 pub use convert::{
     StoredBlockOptions, convert_event, create_stored_block_from_parts, create_stored_blocks,
     normalize_mm_placeholder_runs, normalize_mm_token_runs,
@@ -45,7 +47,7 @@ pub use extra_keys::{
     DYNAMO_CACHE_SALT_PREFIX, extra_keys_to_block_mm_infos, extra_keys_to_cache_namespace,
 };
 pub use filter::KvCacheSpecKind;
-pub use snapshot::ZmqNormalizerSnapshot;
+pub use snapshot::{EncodedZmqNormalizerSnapshot, ZmqNormalizerSnapshot};
 pub use trtllm::IMAGE_ROUTING_UUID_PREFIX;
 pub use types::{
     BlockHashValue, ExtraKeyItem, KvEventBatch, KvEventOwnership, KvTokenIds, Locality, RawKvEvent,

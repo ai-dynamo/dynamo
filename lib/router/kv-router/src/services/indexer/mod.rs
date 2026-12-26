@@ -42,7 +42,7 @@ pub mod registry;
 mod run;
 #[cfg(feature = "http")]
 pub mod server;
-mod snapshot;
+pub(crate) mod snapshot;
 #[cfg(all(feature = "http", feature = "peer-recovery"))]
 pub use run::{IndexerConfig, parse_workers, run_server};
 

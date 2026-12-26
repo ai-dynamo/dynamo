@@ -8,10 +8,11 @@ use serde::Deserialize;
 
 use dynamo_kv_events::event::RouterEvent;
 use dynamo_kv_events::residency::ResidencyOwner;
+use dynamo_kv_events::zmq_wire::SnapshotByteEncoding;
 use dynamo_router_protocol::identity::RoutingPartitionId;
 
 use super::registry::{IndexRegistry, WorkerRegistry};
-use super::snapshot::ListenerSnapshot;
+use super::snapshot::{ListenerSnapshot, SNAPSHOT_ENCODING_QUERY_PARAM};
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 
 #[derive(Deserialize)]
@@ -60,17 +61,78 @@ async fn recover_with_listeners(
     Ok(false)
 }
 
+fn is_snapshot_encoding_segment(segment: &str) -> bool {
+    let raw_key = segment.split_once('=').map_or(segment, |(key, _)| key);
+    if raw_key == SNAPSHOT_ENCODING_QUERY_PARAM {
+        return true;
+    }
+    if !raw_key.contains('%') && !raw_key.contains('+') {
+        return false;
+    }
+    let bytes = raw_key.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                decoded.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let Ok(byte) = u8::from_str_radix(&raw_key[i + 1..i + 3], 16) {
+                    decoded.push(byte);
+                    i += 3;
+                    continue;
+                }
+                decoded.push(b'%');
+                i += 1;
+            }
+            byte => {
+                decoded.push(byte);
+                i += 1;
+            }
+        }
+    }
+    decoded == SNAPSHOT_ENCODING_QUERY_PARAM.as_bytes()
+}
+
+fn peer_dump_url(peer_url: &str) -> Result<reqwest::Url> {
+    let mut url =
+        reqwest::Url::parse(peer_url).with_context(|| format!("invalid peer URL `{peer_url}`"))?;
+    anyhow::ensure!(
+        matches!(url.scheme(), "http" | "https") && !url.cannot_be_a_base(),
+        "peer URL `{peer_url}` must use http or https"
+    );
+    let base_path = url.path().trim_end_matches('/');
+    url.set_path(&format!("{base_path}/dump"));
+    let opt_in = format!(
+        "{SNAPSHOT_ENCODING_QUERY_PARAM}={}",
+        SnapshotByteEncoding::Base64.as_str()
+    );
+    let query = url
+        .query()
+        .filter(|query| !query.is_empty())
+        .into_iter()
+        .flat_map(|query| query.split('&'))
+        .filter(|segment| !is_snapshot_encoding_segment(segment))
+        .chain(std::iter::once(opt_in.as_str()))
+        .collect::<Vec<_>>()
+        .join("&");
+    url.set_query(Some(&query));
+    Ok(url)
+}
+
 pub(super) async fn try_recover_from_peer(
     client: &reqwest::Client,
     peer_url: &str,
     registry: &IndexRegistry,
     listeners: Option<&WorkerRegistry>,
 ) -> Result<()> {
-    let dump_url = format!("{peer_url}/dump");
+    let dump_url = peer_dump_url(peer_url)?;
     tracing::info!(url = %dump_url, "fetching dump from peer");
 
     let resp = client
-        .get(&dump_url)
+        .get(dump_url)
         .send()
         .await
         .context("HTTP request failed")?;
@@ -115,8 +177,13 @@ async fn apply_dump_inner(
     listeners: Option<&WorkerRegistry>,
     #[cfg(test)] before_claim: impl FnOnce(),
 ) -> Result<()> {
-    if listeners.is_some() {
-        for entry in dump.values() {
+    // Parse every partition key and validate raw-listener snapshots before acquiring the lock.
+    let mut parsed = Vec::with_capacity(dump.len());
+    for (map_key, entry) in dump {
+        let (model_name, routing_group) = map_key
+            .split_once(':')
+            .ok_or_else(|| anyhow::anyhow!("invalid dump key format: {map_key}"))?;
+        if listeners.is_some() {
             let mut seen = std::collections::HashSet::new();
             for snapshot in &entry.normalization_state {
                 snapshot.validate(entry.block_size)?;
@@ -125,19 +192,11 @@ async fn apply_dump_inner(
                 }
             }
         }
+        let key = RoutingPartitionId::new(model_name, routing_group);
+        parsed.push((key, entry));
     }
+    let dump = parsed;
     let registration = registry.lock_lifecycle().await;
-    // Parse every partition before creating indexers or importing any peer state.
-    let dump = dump
-        .into_iter()
-        .map(|(map_key, entry)| {
-            let (model_name, routing_group) = map_key
-                .split_once(':')
-                .ok_or_else(|| anyhow::anyhow!("invalid dump key format: {map_key}"))?;
-            let key = RoutingPartitionId::new(model_name, routing_group);
-            Ok((key, entry))
-        })
-        .collect::<Result<Vec<_>>>()?;
     if let Some(listeners) = listeners {
         let translated: HashSet<_> = dump
             .iter()
@@ -237,6 +296,45 @@ mod tests {
     use dynamo_kv_events::residency::{KvCacheGroupKind, KvCacheGroupTag, StorageTier};
     use dynamo_kv_indexer::KvIndexerMetrics;
     use dynamo_kv_indexer::testing::store_event;
+
+    #[test]
+    fn peer_dump_url_appends_dump_and_base64_query_cleanly() {
+        assert_eq!(
+            peer_dump_url("http://127.0.0.1:8090").unwrap().as_str(),
+            "http://127.0.0.1:8090/dump?snapshot_encoding=base64"
+        );
+        assert_eq!(
+            peer_dump_url("https://127.0.0.1:8090/").unwrap().as_str(),
+            "https://127.0.0.1:8090/dump?snapshot_encoding=base64"
+        );
+        assert_eq!(
+            peer_dump_url("http://127.0.0.1:8090/prefix/")
+                .unwrap()
+                .as_str(),
+            "http://127.0.0.1:8090/prefix/dump?snapshot_encoding=base64"
+        );
+        // Preserves unrelated raw query segments verbatim (including non-UTF-8 percent escapes,
+        // empty segments, and bare flags) while replacing repeated or percent-encoded keys.
+        assert_eq!(
+            peer_dump_url(
+                "http://127.0.0.1:8090/?route=%FF&&flag&snapshot_encoding=bytes&snapshot%5Fencoding=old"
+            )
+            .unwrap()
+            .as_str(),
+            "http://127.0.0.1:8090/dump?route=%FF&&flag&snapshot_encoding=base64"
+        );
+        assert_eq!(
+            peer_dump_url("http://127.0.0.1:8090/?").unwrap().as_str(),
+            "http://127.0.0.1:8090/dump?snapshot_encoding=base64"
+        );
+        // Rejects invalid URLs, schemeless host:port, and non-HTTP schemes.
+        for bad in ["not-a-valid-url", "localhost:8090", "ftp://127.0.0.1:8090"] {
+            assert!(
+                peer_dump_url(bad).is_err(),
+                "expected peer_dump_url to reject `{bad}`"
+            );
+        }
+    }
 
     /// A dump of `names` partitions, each holding `events` at `block_size`.
     fn dump_of(
