@@ -42,13 +42,15 @@ impl<
             .fetch_add(1, AtomicOrdering::Relaxed);
         let decay_now = Instant::now();
         let due_at = self.pending.enforced_due_at(&queue_metadata);
+        let class_budget = queue_metadata.due_at.is_none() && due_at.is_some();
         if due_at.is_some_and(|due_at| due_at <= decay_now) {
-            self.reject_due_time_passed(class_index, &mut request);
+            self.reject_due_time_passed(class_index, class_budget, &mut request);
             return false;
         }
         let context = AdmissionContext {
             class_index,
             due_at,
+            class_budget,
             attempt_tx,
             lifecycle_transfer,
             eligibility_refresh,
@@ -102,7 +104,7 @@ impl<
             // due time, and the queued entries' below, at a fresh instant before the limits.
             limits_now = Instant::now();
             if due_at.is_some_and(|due_at| due_at <= limits_now) {
-                self.reject_due_time_passed(class_index, &mut request);
+                self.reject_due_time_passed(class_index, class_budget, &mut request);
                 return false;
             }
         }
@@ -125,6 +127,7 @@ impl<
             lifecycle_transfer: lifecycle_transfer.clone(),
             enqueue_at: decay_now,
             due_at,
+            class_budget,
             refresh: RefCell::new(HeadRefresh::new(block_hashes)),
             enqueue_turn: self.turn_prepared.turn(),
             gate_target: Cell::new(None),
@@ -162,6 +165,7 @@ impl<
     ) -> Insertion {
         let class_index = queue_metadata.class_index;
         let due_at = queued.due_at;
+        let class_budget = queued.class_budget;
         // A head that expiry exposes may be able to run, so every refusal below still reports it.
         let mut exposed = self.expire_due_classes(now);
         let priority_jump = queued.request.caller_hints.priority_jump;
@@ -169,7 +173,7 @@ impl<
         let worker_count = self.workers_with_configs.borrow().len();
         loop {
             if due_at.is_some_and(|due_at| due_at <= Instant::now()) {
-                self.reject_due_time_passed(class_index, &mut queued.request);
+                self.reject_due_time_passed(class_index, class_budget, &mut queued.request);
                 return Insertion::Refused { exposed };
             }
             let (rejection, rejected) = match self.pending.enqueue_with_due_at(
@@ -186,7 +190,7 @@ impl<
             let mut request = rejected.request;
             let now = Instant::now();
             if due_at.is_some_and(|due_at| due_at <= now) {
-                self.reject_due_time_passed(class_index, &mut request);
+                self.reject_due_time_passed(class_index, class_budget, &mut request);
                 return Insertion::Refused { exposed };
             }
             // As with a due time, a receiver already closed at this check is not counted.
@@ -219,6 +223,7 @@ impl<
     pub(super) fn reject_due_time_passed(
         &self,
         class_index: usize,
+        class_budget: bool,
         request: &mut SchedulingRequest,
     ) {
         if request.response_is_closed() {
@@ -227,7 +232,11 @@ impl<
         self.class_counters[class_index]
             .rejected_due_time_passed_total
             .fetch_add(1, AtomicOrdering::Relaxed);
-        request.respond(Err(KvSchedulerError::DeadlineExceeded));
+        request.respond(Err(if class_budget {
+            KvSchedulerError::QueueBudgetExpired
+        } else {
+            KvSchedulerError::DeadlineExceeded
+        }));
     }
 
     /// Rejects the queued requests of every class with an entry due at `now`, in one pass over
@@ -254,8 +263,10 @@ impl<
         let expired = self.pending.take_expired(class_index, now);
         let removed = !expired.is_empty();
         for entry in expired {
-            let mut request = entry.into_payload().request;
-            self.reject_due_time_passed(class_index, &mut request);
+            let queued = entry.into_payload();
+            let class_budget = queued.class_budget;
+            let mut request = queued.request;
+            self.reject_due_time_passed(class_index, class_budget, &mut request);
         }
         removed && self.pending.has_backlog(class_index)
     }

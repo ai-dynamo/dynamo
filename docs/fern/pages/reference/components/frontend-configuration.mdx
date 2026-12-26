@@ -742,7 +742,8 @@ The `router` section's values override the matching flags and environment variab
 - A class queues only when it has a busy threshold and every eligible worker is busy, or when a dispatch gate holds the request. Absolute and fractional thresholds combine with OR.
 - The queue key is `(strict_priority, due_at, policy_key)`, where `due_at` is only a classifier's explicit deadline, so a higher strict tier always wins. For `fcfs` and `wspt`, `nvext.agent_hints.strict_priority` selects the tier and `nvext.agent_hints.priority` adjusts order within the policy. `edf` ignores both. The soft `priority` can still affect a backend engine with priority scheduling on.
 - The TTFT budget counts from router ingress and bounds only the wait for admission. It does not limit an admitted request or predict its TTFT.
-- Expired requests count in `dynamo_frontend_router_admission_rejected_total` with `reason="due_time_passed"`. In every class, a classifier's explicit deadline expires a waiting request.
+- Expired requests count in `dynamo_frontend_router_admission_rejected_total` with `reason="due_time_passed"`. In every class, a classifier's explicit deadline expires a waiting request with the router's queue-deadline error.
+- When an `edf` class with `controlled_delay: true` exhausts its queue budget, OpenAI and Anthropic HTTP endpoints return the overload status set by `DYN_HTTP_OVERLOAD_STATUS_CODE` (default 529) without a `Retry-After` header. At dispatch, native `/generate` and `/inference/v1/generate` return HTTP 429, System One returns HTTP 504, and KServe gRPC completions and tensor inference return `RESOURCE_EXHAUSTED`.
 - `default_policy_family`, `uncached_isl_buckets`, `policy_family` and `cache_bucket` are removed. A profile that sets any of them, even to `null` or an empty value, fails to load and names the field.
 
 ## AIS prefill load model

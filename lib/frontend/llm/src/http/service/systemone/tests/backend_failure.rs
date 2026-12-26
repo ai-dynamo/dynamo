@@ -69,6 +69,37 @@ async fn backend_overload_preserves_retry_status_and_releases_admission() {
 }
 
 #[tokio::test]
+async fn queue_budget_expiry_keeps_the_systemone_deadline_response() {
+    use dynamo_runtime::error::ErrorClass;
+
+    for in_stream in [false, true] {
+        let (response, parent, admission) = dispatch_request(
+            TestEngine::new(EngineBehavior::RejectRequest {
+                class: ErrorClass::ResourceExhausted,
+                reason: Some("router.queue_budget_expired"),
+                branch: 0,
+                in_stream,
+            }),
+            1,
+            "queue-budget",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert!(!response.headers().contains_key("retry-after"));
+        assert!(
+            response
+                .extensions()
+                .get::<super::super::DecisionCapacityRejection>()
+                .is_none()
+        );
+        let body = response_body(response).await;
+        assert!(body.to_string().contains("Request deadline exceeded"));
+        assert!(parent.is_killed());
+        assert_eq!(admission.available_permits(), 1);
+    }
+}
+
+#[tokio::test]
 async fn deterministic_worker_rejections_match_for_first_and_pinned_branches() {
     use dynamo_runtime::error::ErrorClass;
     for (class, status) in [
@@ -80,6 +111,7 @@ async fn deterministic_worker_rejections_match_for_first_and_pinned_branches() {
                 let (response, parent, admission) = dispatch_request(
                     TestEngine::new(EngineBehavior::RejectRequest {
                         class,
+                        reason: None,
                         branch,
                         in_stream,
                     }),

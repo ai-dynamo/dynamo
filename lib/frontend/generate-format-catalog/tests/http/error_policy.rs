@@ -13,8 +13,13 @@ impl ErrorEngine {
             let mut error = DynamoError::builder()
                 .error_type(*kind)
                 .message("invalid params");
-            if *kind == Backend::DeadlineExceeded {
-                error = error.reason(ErrorReason::new("router.queue_deadline_exceeded").unwrap());
+            let reason = match *kind {
+                Backend::DeadlineExceeded => Some("router.queue_deadline_exceeded"),
+                Backend::ResourceExhausted => Some("router.queue_budget_expired"),
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                error = error.reason(ErrorReason::new(reason).unwrap());
             }
             if let Some(cause) = cause {
                 error = error.cause(cause);
@@ -47,6 +52,14 @@ async fn native_error_phase_and_nested_chain_compatibility() {
     for (kinds, expected) in [
         (
             vec![Backend::DeadlineExceeded],
+            [
+                (429, Cancelled, "request deadline exceeded"),
+                (499, Cancelled, "request deadline exceeded"),
+                (500, Internal, "internal server error"),
+            ],
+        ),
+        (
+            vec![Backend::ResourceExhausted],
             [
                 (429, Cancelled, "request deadline exceeded"),
                 (499, Cancelled, "request deadline exceeded"),
@@ -149,6 +162,7 @@ async fn native_error_phase_and_nested_chain_compatibility() {
                         },
                         "{kinds:?}"
                     );
+                    assert!(!response.headers().contains_key("retry-after"), "{kinds:?}");
                     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
                         .await
                         .unwrap();
