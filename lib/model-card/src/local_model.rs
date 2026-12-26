@@ -17,7 +17,7 @@ use modelexpress_common::providers::{HuggingFaceProvider, ModelProviderTrait as 
 use crate::checked_file::CheckedFile;
 use crate::frontend_config::{ChatTemplateDefaults, FrontendApiConfig, MetricsConfig};
 use crate::media_config::{MediaDecoder, MediaFetcher};
-use crate::model_card::{ModelDeploymentCard, is_weight_file};
+use crate::model_card::{ModelDeploymentCard, is_partial_download, is_weight_file};
 use crate::model_type::{ModelInput, ModelType};
 use crate::reasoning_field::ReasoningField;
 use crate::request_template::RequestTemplate;
@@ -989,7 +989,7 @@ fn system_status_base_url(info: &dynamo_runtime::SystemStatusServerInfo) -> Stri
 }
 
 /// Scan `model_dir` for files to advertise alongside the typed MDC slots.
-/// Skips weights, dotfiles / README (`is_ignored`), already-typed
+/// Skips weights, partial downloads, dotfiles / README (`is_ignored`), already-typed
 /// filenames, and anything that isn't a regular file. Non-recursive.
 /// Returns an empty vec when `model_dir` doesn't exist (e.g. name-only
 /// `LocalModel` placeholders).
@@ -1017,6 +1017,7 @@ fn harvest_extra_files(
         };
         if typed_filenames.contains(name)
             || is_weight_file(&path)
+            || is_partial_download(&path)
             || HuggingFaceProvider::is_ignored(name)
         {
             continue;
@@ -1189,6 +1190,34 @@ mod self_host_metadata_default_tests {
 #[cfg(test)]
 mod harvest_extra_files_tests {
     use super::*;
+
+    /// Partial downloads (e.g. `*.safetensors.incomplete` left by a retried
+    /// HF download) are not metadata and can exceed the frontend's fetch cap.
+    #[test]
+    fn skips_partial_downloads() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "model-00004-of-00048.safetensors.incomplete",
+            "tokenizer.json.incomplete",
+            "generation_config.json",
+        ] {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        let names: Vec<String> = harvest_extra_files(dir.path(), &HashSet::new())
+            .unwrap()
+            .iter()
+            .map(|cf| {
+                cf.path()
+                    .unwrap()
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(names, vec!["generation_config.json"]);
+    }
 
     #[test]
     fn filters_weights_typed_and_ignored() {
