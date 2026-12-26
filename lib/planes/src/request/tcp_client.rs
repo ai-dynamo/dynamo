@@ -1975,6 +1975,39 @@ mod tests {
         assert_eq!(typed.message(), MAX_MESSAGE_SIZE_USER_MESSAGE);
         assert_eq!(typed.public_message(), Some(MAX_MESSAGE_SIZE_USER_MESSAGE));
         assert!(err.chain().any(|cause| cause.to_string().contains("1025")));
+
+        let request = serde_json::json!({
+            "token_ids": [1],
+            "multi_modal_data": {
+                "image_url": [{"Url": format!("data:image/png;base64,{}", "AAAA".repeat(256))}]
+            }
+        });
+        let payload = Bytes::from(
+            crate::RequestPlanePayloadCodec::Msgpack
+                .encode(&request)
+                .unwrap(),
+        );
+        let headers = Headers::from([("x-endpoint-path".to_string(), "generate".to_string())]);
+        let frame_len = TcpRequestMessage::with_headers(
+            "generate".to_string(),
+            headers.clone(),
+            payload.clone(),
+        )
+        .encode()
+        .unwrap()
+        .len();
+
+        assert!(prepare_request(payload.clone(), headers.clone(), frame_len).is_ok());
+        let err = prepare_request(payload, headers, frame_len - 1).unwrap_err();
+        assert!(match_error_chain(
+            err.as_ref(),
+            &[ErrorType::PayloadTooLarge],
+            &[]
+        ));
+        assert_eq!(
+            err.downcast_ref::<DynamoError>().unwrap().public_message(),
+            Some(MAX_MESSAGE_SIZE_USER_MESSAGE)
+        );
     }
 
     #[tokio::test]

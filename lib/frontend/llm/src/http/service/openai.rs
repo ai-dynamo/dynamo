@@ -10310,11 +10310,13 @@ mod tests {
 
     #[test]
     fn tcp_message_size_error_returns_413_with_public_message() {
-        use dynamo_runtime::pipeline::network::egress::tcp_client::{
-            MAX_MESSAGE_SIZE_USER_MESSAGE, max_message_size_error,
+        use dynamo_runtime::pipeline::network::{
+            codec::check_tcp_request_max_message_size,
+            egress::tcp_client::{MAX_MESSAGE_SIZE_USER_MESSAGE, max_message_size_error},
         };
 
-        let err = max_message_size_error(std::io::Error::other("7315 bytes (max: 4096 bytes)"));
+        let cause = check_tcp_request_max_message_size(7315, 4096).unwrap_err();
+        let err = max_message_size_error(cause);
         let response = ErrorMessage::from_anyhow(err.into(), BACKUP_ERROR_MESSAGE);
 
         assert_eq!(response.0, StatusCode::PAYLOAD_TOO_LARGE);

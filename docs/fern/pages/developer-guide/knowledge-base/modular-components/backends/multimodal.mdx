@@ -71,7 +71,7 @@ require `DYN_MM_LOCAL_PATH`.
 Inline `data:` media is forwarded once on the request plane in `multi_modal_data`.
 The frontend strips the inline payload from `extra_args.messages` so the worker
 frame is not doubled. A serialized frame that still exceeds
-`DYN_TCP_MAX_MESSAGE_SIZE` (32 MiB by default) returns HTTP 400. See
+`DYN_TCP_MAX_MESSAGE_SIZE` (32 MiB by default) returns HTTP 413. See
 [Frontend Configuration](../../../../reference/components/frontend-configuration.mdx).
 </Note>
 
