@@ -18,7 +18,7 @@ use crate::CancellationToken;
 use crate::discovery::{
     Discovery, DiscoveryEvent, DiscoveryInstance, DiscoveryInstanceId, DiscoveryMetadata,
     DiscoveryQuery, DiscoverySpec, DiscoveryStream, MAX_JSON_SAFE_PUBLISHER_ID,
-    ModelCardInstanceId, resync_discovery_events,
+    ModelCardInstanceId, ModelCardUpdate, resync_discovery_events,
 };
 use anyhow::Result;
 use async_trait::async_trait;
@@ -26,7 +26,7 @@ use kube::{
     Api, Client as KubeClient,
     api::{DeleteParams, ListParams},
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use tokio::sync::{RwLock, broadcast, watch};
@@ -378,19 +378,19 @@ impl Discovery for KubeDiscoveryClient {
         Ok(registered_instance)
     }
 
-    async fn update_model_taints_internal(
+    async fn update_model_card_internal(
         &self,
         id: ModelCardInstanceId,
-        taints: HashSet<String>,
+        update: ModelCardUpdate,
     ) -> Result<()> {
         let changed = self
-            .update_metadata(move |candidate| candidate.update_model_taints(&id, taints))
+            .update_metadata(move |candidate| candidate.update_model_card(&id, &update))
             .await?;
         if !changed {
             return Ok(());
         }
 
-        tracing::debug!("Persisted model taint update to DynamoWorkerMetadata CR");
+        tracing::debug!("Persisted model card update to DynamoWorkerMetadata CR");
         Ok(())
     }
 
@@ -654,6 +654,7 @@ mod tests {
     use crate::discovery::{
         EventScope, EventTransport, ModelTaintsUpdate, reconcile_discovery_snapshot,
     };
+    use std::collections::HashSet;
 
     // Regression: suppressing NotFound reports healthy for a missing discovery
     // API, even though discovery cannot list or watch any workers.
@@ -1111,6 +1112,8 @@ mod tests {
             vec![DiscoveryEvent::ModelTaintsUpdated(ModelTaintsUpdate {
                 id,
                 taints: vec!["updated".to_string()],
+                data_parallel_start_rank: 0,
+                data_parallel_size: 1,
             })]
         );
         assert_eq!(reconciled.get(&updated.id()), Some(&updated));
@@ -1136,7 +1139,10 @@ mod tests {
                 &task_metadata,
                 &PendingUpdates::default(),
                 move |candidate| {
-                    candidate.update_model_taints(&id, HashSet::from(["new".to_string()]))
+                    candidate.update_model_card(
+                        &id,
+                        &ModelCardUpdate::Taints(HashSet::from(["new".to_string()])),
+                    )
                 },
                 move |candidate| async move {
                     *task_remote.write().await = candidate.clone();
@@ -1199,7 +1205,12 @@ mod tests {
         let changed = update_metadata_and_persist(
             &metadata,
             &PendingUpdates::default(),
-            move |candidate| candidate.update_model_taints(&id, HashSet::from(["old".to_string()])),
+            move |candidate| {
+                candidate.update_model_card(
+                    &id,
+                    &ModelCardUpdate::Taints(HashSet::from(["old".to_string()])),
+                )
+            },
             move |candidate| async move {
                 *task_persisted.write().await = Some(candidate.clone());
                 Ok(candidate)

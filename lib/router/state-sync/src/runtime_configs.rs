@@ -80,15 +80,28 @@ fn base_runtime_config_watch(
                     let Some(config) = configs.get_mut(&update.id.instance_id) else {
                         tracing::warn!(
                             instance_id = update.id.instance_id,
-                            "Ignoring taint update for an unknown base model card"
+                            "Ignoring runtime update for an unknown base model card"
                         );
                         continue;
                     };
                     let taints = update.taints.into_iter().collect();
-                    if config.taints == taints {
+                    if config.taints == taints
+                        && config.data_parallel_start_rank == update.data_parallel_start_rank
+                        && config.data_parallel_size == update.data_parallel_size
+                    {
                         continue;
                     }
                     config.taints = taints;
+                    config.data_parallel_start_rank = update.data_parallel_start_rank;
+                    config.data_parallel_size = update.data_parallel_size;
+                    if let Err(error) = config.data_parallel_rank_range() {
+                        tracing::warn!(
+                            instance_id = update.id.instance_id,
+                            %error,
+                            "Removing base model runtime config updated to an invalid data-parallel rank range"
+                        );
+                        configs.remove(&update.id.instance_id);
+                    }
                 }
                 Ok(DiscoveryEvent::Removed(DiscoveryInstanceId::Model(id))) => {
                     if id.model_suffix.is_none() {
@@ -341,6 +354,8 @@ mod tests {
         tx.send(Ok(DiscoveryEvent::ModelTaintsUpdated(ModelTaintsUpdate {
             id: id.clone(),
             taints: updated_taints.clone(),
+            data_parallel_start_rank: 0,
+            data_parallel_size: 1,
         })))
         .unwrap();
         configs.changed().await.unwrap();
@@ -352,6 +367,8 @@ mod tests {
         tx.send(Ok(DiscoveryEvent::ModelTaintsUpdated(ModelTaintsUpdate {
             id: id.clone(),
             taints: updated_taints,
+            data_parallel_start_rank: 0,
+            data_parallel_size: 1,
         })))
         .unwrap();
         assert!(
@@ -363,9 +380,11 @@ mod tests {
         tx.send(Ok(DiscoveryEvent::ModelTaintsUpdated(ModelTaintsUpdate {
             id: ModelCardInstanceId {
                 instance_id: 99,
-                ..id
+                ..id.clone()
             },
             taints: vec!["unknown".to_string()],
+            data_parallel_start_rank: 0,
+            data_parallel_size: 1,
         })))
         .unwrap();
         assert!(
@@ -374,5 +393,36 @@ mod tests {
                 .is_err()
         );
         assert_eq!(configs.borrow().len(), 1);
+
+        tx.send(Ok(DiscoveryEvent::ModelTaintsUpdated(ModelTaintsUpdate {
+            id: ModelCardInstanceId {
+                model_suffix: Some("adapter".to_string()),
+                ..id.clone()
+            },
+            taints: vec!["blue".to_string(), "gpu".to_string()],
+            data_parallel_start_rank: 0,
+            data_parallel_size: 4,
+        })))
+        .unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), configs.changed())
+                .await
+                .is_err()
+        );
+
+        tx.send(Ok(DiscoveryEvent::ModelTaintsUpdated(ModelTaintsUpdate {
+            id,
+            taints: vec!["blue".to_string(), "gpu".to_string()],
+            data_parallel_start_rank: 0,
+            data_parallel_size: 2,
+        })))
+        .unwrap();
+        configs.changed().await.unwrap();
+        let config = configs.borrow_and_update().get(&7).unwrap().clone();
+        assert_eq!(config.data_parallel_rank_range(), Ok(0..2));
+        assert_eq!(
+            config.taints,
+            HashSet::from(["blue".to_string(), "gpu".to_string()])
+        );
     }
 }

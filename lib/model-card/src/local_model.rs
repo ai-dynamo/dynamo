@@ -588,25 +588,39 @@ fn model_card_spec(
     )
 }
 
+fn base_model_card_id(endpoint: &Endpoint) -> ModelCardInstanceId {
+    let endpoint_id = endpoint.id();
+    ModelCardInstanceId {
+        namespace: endpoint_id.namespace,
+        component: endpoint_id.component,
+        endpoint: endpoint_id.name,
+        instance_id: endpoint.drt().connection_id(),
+        model_suffix: None,
+    }
+}
+
 /// Replace the caller-managed taints on this worker's existing model card.
 pub async fn update_model_taints(
     endpoint: &Endpoint,
     taints: HashSet<String>,
 ) -> anyhow::Result<()> {
-    let endpoint_id = endpoint.id();
-    let instance_id = endpoint.drt().connection_id();
-    let discovery = endpoint.drt().discovery();
-    discovery
-        .update_model_taints(
-            ModelCardInstanceId {
-                namespace: endpoint_id.namespace,
-                component: endpoint_id.component,
-                endpoint: endpoint_id.name,
-                instance_id,
-                model_suffix: None,
-            },
-            taints,
-        )
+    endpoint
+        .drt()
+        .discovery()
+        .update_model_taints(base_model_card_id(endpoint), taints)
+        .await
+}
+
+/// Replace the data-parallel rank range advertised by this worker's existing model card.
+pub async fn update_model_data_parallel_range(
+    endpoint: &Endpoint,
+    start_rank: u32,
+    size: u32,
+) -> anyhow::Result<()> {
+    endpoint
+        .drt()
+        .discovery()
+        .update_model_data_parallel_range(base_model_card_id(endpoint), start_rank, size)
         .await
 }
 

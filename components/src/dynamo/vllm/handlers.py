@@ -98,6 +98,7 @@ from dynamo.llm import (
     lora_name_to_id,
     register_model,
     unregister_model,
+    update_model_data_parallel_range,
 )
 from dynamo.llm.exceptions import (
     Cancelled,
@@ -1603,11 +1604,35 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                 self._shutdown_worker()  # NoReturn: runtime.shutdown() + os._exit(1)
 
             logger.info(f"[ElasticEP] Scaling to dp={new_dp_size} complete")
-            return {
+            response = {
                 "status": "ok",
                 "message": f"Scaled to data_parallel_size={new_dp_size}",
                 "new_data_parallel_size": new_dp_size,
             }
+            # Refresh before publishing so the worker-side rank check matches the
+            # engine even when discovery cannot be updated.
+            old_dp_range = self.dp_range
+            self.dp_range = get_dp_range_for_worker(self.engine_client.vllm_config)
+            if self.dp_range != old_dp_range and self.generate_endpoint is not None:
+                try:
+                    await update_model_data_parallel_range(
+                        self.generate_endpoint, *self.dp_range
+                    )
+                except Exception as publish_err:
+                    # The engine has already scaled, so this is still a success;
+                    # routers keep the old range until the worker re-registers.
+                    logger.error(
+                        "[ElasticEP] Scaled to dp=%s but failed to publish the "
+                        "data-parallel range %s: %s",
+                        new_dp_size,
+                        self.dp_range,
+                        publish_err,
+                    )
+                    response["warning"] = (
+                        f"failed to publish data-parallel range {self.dp_range}: "
+                        f"{publish_err}"
+                    )
+            return response
         except Exception as e:
             logger.error(f"[ElasticEP] Scaling failed: {e}")
             return {"status": "error", "message": str(e)}

@@ -2476,6 +2476,18 @@ async def update_model_taints(
     """
     ...
 
+async def update_model_data_parallel_range(
+    endpoint: Endpoint,
+    start_rank: int,
+    size: int,
+) -> None:
+    """Replace the data-parallel rank range advertised by this worker's registered
+    base model, after the engine has changed the ranks it serves.
+
+    Routers drop removed ranks and add new ones without unregistering the worker.
+    """
+    ...
+
 def _is_kimi_k3_prompt_hint(hint: str) -> bool: ...
 
 def lora_name_to_id(lora_name: str) -> int:

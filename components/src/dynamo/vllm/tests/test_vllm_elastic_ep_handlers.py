@@ -3,8 +3,9 @@
 
 """Unit tests for BaseWorkerHandler.scale_elastic_ep.
 
-Two concerns: input validation (the TP-derived EP-size floor) and fail-fast
-handling of a failed grow. vLLM does no rollback on a failed scale, so the
+Three concerns: input validation (the TP-derived EP-size floor), refreshing
+and publishing the worker's data-parallel range after a successful scale, and
+fail-fast handling of a failed grow. vLLM does no rollback on a failed scale, so the
 handler restarts the worker instead of recovering in process; the fail-fast
 tests assert the restart is actually triggered (via ``_WorkerShutdown``), not
 just that a value was returned.
@@ -12,7 +13,7 @@ just that a value was returned.
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -48,6 +49,9 @@ def _make_handler(
                 tensor_parallel_size=tensor_parallel_size,
                 prefill_context_parallel_size=prefill_context_parallel_size,
                 data_parallel_size=data_parallel_size,
+                data_parallel_rank=0,
+                data_parallel_external_lb=False,
+                data_parallel_hybrid_lb=False,
                 # Elastic EP enabled + Ray backend so the capability gate passes.
                 enable_elastic_ep=True,
                 data_parallel_backend="ray",
@@ -57,6 +61,8 @@ def _make_handler(
     )
     handler._scale_ep_lock = asyncio.Lock()
     handler._scale_ep_in_progress = False
+    handler.dp_range = (0, data_parallel_size)
+    handler.generate_endpoint = None
     return handler
 
 
@@ -197,6 +203,9 @@ class _FakeVllmEngine:
         self.vllm_config = SimpleNamespace(
             parallel_config=SimpleNamespace(
                 data_parallel_size=prev_dp,
+                data_parallel_rank=0,
+                data_parallel_external_lb=False,
+                data_parallel_hybrid_lb=False,
                 tensor_parallel_size=tensor_parallel_size,
                 enable_elastic_ep=enable_elastic_ep,
                 data_parallel_backend=data_parallel_backend,
@@ -230,34 +239,78 @@ def _make_self(engine: _FakeVllmEngine, shutdown_log: list) -> SimpleNamespace:
         engine_client=engine,
         _shutdown_worker=_shutdown_worker,
         _shutdown_on_engine_dead=_shutdown_on_engine_dead,
+        dp_range=(0, engine.vllm_config.parallel_config.data_parallel_size),
+        generate_endpoint=_GENERATE_ENDPOINT,
     )
 
 
-def _run(engine: _FakeVllmEngine, body: dict):
+_GENERATE_ENDPOINT = object()
+
+
+def _run(engine: _FakeVllmEngine, body: dict, fake_self=None, publish=None):
     """Drive scale_elastic_ep. Returns ``(result, shutdown_log)``; ``result`` is
-    ``_RESTARTED`` when the handler restarted the worker instead of returning."""
+    ``_RESTARTED`` when the handler restarted the worker instead of returning.
+    ``publish`` stands in for update_model_data_parallel_range."""
     shutdown_log: list[str] = []
+    if fake_self is None:
+        fake_self = _make_self(engine, shutdown_log)
 
     async def _coro():
-        fake_self = _make_self(engine, shutdown_log)
         return await BaseWorkerHandler.scale_elastic_ep(fake_self, body)
 
-    try:
-        result = asyncio.run(_coro())
-    except _WorkerShutdown:
-        result = _RESTARTED
+    with patch(
+        "dynamo.vllm.handlers.update_model_data_parallel_range",
+        publish or AsyncMock(),
+    ):
+        try:
+            result = asyncio.run(_coro())
+        except _WorkerShutdown:
+            result = _RESTARTED
     return result, shutdown_log
 
 
-def test_scale_success():
-    engine = _FakeVllmEngine(prev_dp=2)
+@pytest.mark.parametrize("prev_dp,new_dp", [(2, 3), (3, 2)])
+def test_scale_success(prev_dp, new_dp):
+    engine = _FakeVllmEngine(prev_dp=prev_dp)
+    shutdown: list[str] = []
+    handler = _make_self(engine, shutdown)
+    publish = AsyncMock()
 
-    result, shutdown = _run(engine, {"new_data_parallel_size": 3})
+    result, _ = _run(
+        engine, {"new_data_parallel_size": new_dp}, fake_self=handler, publish=publish
+    )
 
     assert shutdown == []  # no restart on success
     assert result["status"] == "ok"
-    assert result["new_data_parallel_size"] == 3
-    assert engine.calls == [3]
+    assert result["new_data_parallel_size"] == new_dp
+    assert "warning" not in result
+    assert engine.calls == [new_dp]
+    # The worker checks and advertises the live range, so routers drop removed
+    # ranks and pick up added ones.
+    assert handler.dp_range == (0, new_dp)
+    publish.assert_awaited_once_with(_GENERATE_ENDPOINT, 0, new_dp)
+    for rank in range(max(prev_dp, new_dp)):
+        local = BaseWorkerHandler._to_local_dp_rank(handler, rank)
+        assert local == (rank if rank < new_dp else None)
+
+
+def test_scale_success_survives_a_failed_dp_range_publish():
+    # The engine has already scaled, so a discovery failure must not turn the
+    # scale into an error or a restart.
+    engine = _FakeVllmEngine(prev_dp=2)
+    shutdown: list[str] = []
+    handler = _make_self(engine, shutdown)
+    publish = AsyncMock(side_effect=RuntimeError("discovery unavailable"))
+
+    result, _ = _run(
+        engine, {"new_data_parallel_size": 3}, fake_self=handler, publish=publish
+    )
+
+    assert shutdown == []
+    assert result["status"] == "ok"
+    assert "discovery unavailable" in result["warning"]
+    assert handler.dp_range == (0, 3)
+    publish.assert_awaited_once_with(_GENERATE_ENDPOINT, 0, 3)
 
 
 def test_validation_error_does_not_restart_the_worker():
@@ -294,21 +347,25 @@ def test_failed_grow_restarts_the_worker():
     # vLLM does not roll back a failed scale, so a failed grow must fail fast:
     # restart the worker rather than report a recovery that no caller acts on.
     engine = _FakeVllmEngine(prev_dp=2, fail_sizes=[3])
+    publish = AsyncMock()
 
-    result, shutdown = _run(engine, {"new_data_parallel_size": 3})
+    result, shutdown = _run(engine, {"new_data_parallel_size": 3}, publish=publish)
 
     assert result is _RESTARTED  # never returned a success/recovery dict
     assert shutdown == ["worker"]  # worker restart was triggered
     assert engine.calls == [3]  # grow attempted once; no rollback call
+    publish.assert_not_awaited()
 
 
 def test_engine_dead_restarts_the_worker():
     # A dead engine routes through the same _shutdown_on_engine_dead path the rest
     # of the handler uses for engine death.
     engine = _FakeVllmEngine(prev_dp=2, dead_sizes=[3])
+    publish = AsyncMock()
 
-    result, shutdown = _run(engine, {"new_data_parallel_size": 3})
+    result, shutdown = _run(engine, {"new_data_parallel_size": 3}, publish=publish)
 
     assert result is _RESTARTED
     assert shutdown == ["engine_dead"]
     assert engine.calls == [3]  # no rollback call
+    publish.assert_not_awaited()
