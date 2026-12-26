@@ -83,6 +83,7 @@ def test_multimodal_handler_loads_model_source_and_preserves_identity(
     model_config = SimpleNamespace(
         dtype=torch.bfloat16,
         get_hidden_size=lambda: 4,
+        get_vocab_size=lambda: 32,
         is_multimodal_model=False,
     )
     engine = SimpleNamespace(

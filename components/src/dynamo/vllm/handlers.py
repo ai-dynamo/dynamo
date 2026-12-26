@@ -639,12 +639,42 @@ def _serialize_routed_experts(
     }
 
 
+# vLLM stores bad-word token IDs in an int32 tensor.
+_MAX_INT32 = 2**31 - 1
+
+
+def _validate_bad_words_token_ids(value: Any, vocab_size: int | None) -> None:
+    """Reject bad_words_token_ids that are not lists of in-vocabulary token IDs.
+
+    vLLM's SamplingParams.verify() range-checks the other token-ID lists but not
+    this private field, so check it here before the request reaches the engine.
+    """
+    if not isinstance(value, list) or not all(isinstance(ids, list) for ids in value):
+        raise InvalidArgument("bad_words_token_ids must be a list of token ID lists")
+    upper = _MAX_INT32 if vocab_size is None else min(vocab_size - 1, _MAX_INT32)
+    invalid = [
+        token_id
+        for ids in value
+        for token_id in ids
+        if isinstance(token_id, bool)
+        or not isinstance(token_id, int)
+        or not 0 <= token_id <= upper
+    ]
+    if invalid:
+        raise InvalidArgument(
+            f"bad_words_token_ids contains invalid token IDs {invalid[:5]!r}; "
+            f"each must be an integer in [0, {upper}]"
+        )
+
+
 def build_sampling_params(
     request: Dict[str, Any],
     default_sampling_params: Dict[str, Any],
     model_max_len: int | None = None,
     enable_rl: bool = False,
     max_output_tokens: int | None = None,
+    *,
+    vocab_size: int | None = None,
 ) -> SamplingParams:
     """
     Build SamplingParams from a PreprocessedRequest (internal protocol format).
@@ -656,6 +686,8 @@ def build_sampling_params(
             ``generation_config.json`` (vLLM ``ModelConfig.get_diff_sampling_param``).
             Used for non-RL/chat clients that want the model's recommended
             sampling defaults applied transparently.
+        vocab_size: The model's vocabulary size (``ModelConfig.get_vocab_size()``).
+            When set, ``bad_words_token_ids`` must fall in ``[0, vocab_size)``.
 
     Returns:
         SamplingParams configured from the request
@@ -717,6 +749,7 @@ def build_sampling_params(
             }
             continue
         if key == "bad_words_token_ids" and value is not None:
+            _validate_bad_words_token_ids(value, vocab_size)
             # vLLM has no public setter for token-id bad words; we write the
             # private field directly. Guard so a vLLM upgrade that renames it
             # fails loudly here instead of silently dropping the constraint.
@@ -1126,6 +1159,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
 
     _benchmark_results: Optional[dict] = None
     max_output_tokens: int | None = None
+    vocab_size: int | None = None
     _scale_ep_in_progress: bool = False
     # get_ep_capacity single-flight state; see the comment at its call site.
     # run_in_executor hands back an asyncio Future, not a concurrent.futures one.
@@ -1180,6 +1214,9 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         self.temp_dirs: list[tempfile.TemporaryDirectory] = []
         self.model_max_len = model_max_len
         self.model_config = model_config
+        self.vocab_size = (
+            model_config.get_vocab_size() if model_config is not None else None
+        )
         self.max_output_tokens = config.max_output_tokens
         if model_config is not None:
             generation_limit = explicit_generation_max_tokens(
@@ -4085,6 +4122,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 self.model_max_len,
                 enable_rl=self.config.enable_rl,
                 max_output_tokens=self.max_output_tokens,
+                vocab_size=self.vocab_size,
             )
         )
         self._validate_structural_tag_backend(sampling_params)
@@ -4573,6 +4611,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
             self.model_max_len,
             enable_rl=self.config.enable_rl,
             max_output_tokens=self.max_output_tokens,
+            vocab_size=self.vocab_size,
         )
         self._validate_structural_tag_backend(sampling_params)
 
