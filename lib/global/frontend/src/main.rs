@@ -6,6 +6,7 @@
 mod affinity;
 
 use std::collections::HashSet;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,9 +14,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
 use dynamo_global_common::{PoolIdDeriver, PoolKey, RouterRegistration, V1PoolIdDeriver};
 use dynamo_global_frontend::{
-    Failover, Metrics, PoolSnapshot, RelayGatedPoolCatalog, affinity_store_ms, app,
-    app_with_selection_core, discover_pools, follow_relays, measure_round_trips, serve,
-    serve_relay_views,
+    Failover, Metrics, PoolSnapshot, RelayGatedPoolCatalog, UpstreamConfig, affinity_store_ms,
+    discover_pools, follow_relays, measure_round_trips, serve, serve_relay_views,
 };
 use dynamo_global_router::{
     AffinitySelector, InFlightTracker, LeastInFlightSelector, Pool, PoolSelector, PoolSignals,
@@ -76,6 +76,10 @@ struct Args {
     /// How long to wait for a pool frontend to accept a connection.
     #[arg(long, default_value_t = 5)]
     connect_timeout_secs: u64,
+    /// Maximum seconds to wait for a pool response's headers per attempt.
+    /// Disabled by default. Expires with 504 and ends the request.
+    #[arg(long)]
+    upstream_response_header_timeout_secs: Option<NonZeroU64>,
     /// How many other pools a request may be sent to when its pool refuses
     /// the connection, fails before answering, or answers 503 or
     /// `--overload-status-code`. 0 turns failover off.
@@ -288,10 +292,15 @@ async fn run() -> Result<()> {
         .build()
         .context("build the pool HTTP client")?;
     let mut metrics = Metrics::new(args.region.clone(), in_flight.clone());
-    let failover = Failover {
-        max: args.max_failovers,
-        overload: reqwest::StatusCode::from_u16(args.overload_status_code)
-            .context("--overload-status-code")?,
+    let upstream = UpstreamConfig {
+        failover: Failover {
+            max: args.max_failovers,
+            overload: reqwest::StatusCode::from_u16(args.overload_status_code)
+                .context("--overload-status-code")?,
+        },
+        response_header_timeout: args
+            .upstream_response_header_timeout_secs
+            .map(|seconds| Duration::from_secs(seconds.get())),
     };
     let app = if let Some(policy) = selection_core_policy {
         let selection_core = Arc::new(SelectionCoreSelector::new(policy, in_flight.clone()).await?);
@@ -315,7 +324,7 @@ async fn run() -> Result<()> {
             .changed()
             .await
             .context("the router core stopped before applying the first pool snapshot")?;
-        app_with_selection_core(applied, selection_core, in_flight, http, metrics, failover)
+        upstream.app_with_selection_core(applied, selection_core, in_flight, http, metrics)
     } else {
         // Only `affinity` has affinity metrics to export.
         let mut affinity_metrics = None;
@@ -361,7 +370,7 @@ async fn run() -> Result<()> {
         if let Some((counters, store_ms)) = affinity_metrics {
             metrics = metrics.with_affinity(counters.affinity, counters.cache, store_ms);
         }
-        app(pools, selector, in_flight, http, metrics, failover)
+        upstream.app(pools, selector, in_flight, http, metrics)
     };
     let address = format!("{}:{}", args.host, args.port);
     let listener = tokio::net::TcpListener::bind(&address)
