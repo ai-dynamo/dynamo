@@ -633,8 +633,8 @@ impl RattleTree {
         self.apply_op(&Op::of(&event))
     }
 
-    /// Applies `op`, and returns whether it was a store that changed nothing.
-    /// Applies `event` and logs its outcome for a mirror of this tree.
+    /// Applies `event` and logs it for this tree's mirror; returns whether it was
+    /// a store that changed nothing.
     fn apply_logged(
         &mut self,
         event: &RouterEvent,

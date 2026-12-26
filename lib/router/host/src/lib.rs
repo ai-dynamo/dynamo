@@ -3353,7 +3353,10 @@ mod tests {
         .unwrap();
         assert!(router.ingress.is_none());
         if dynamo_kv_indexer::host::rattle_primary_selected() {
-            assert!(matches!(router.indexer, Indexer::Rattle { .. }));
+            let Indexer::Rattle { primary, .. } = &router.indexer else {
+                panic!("a Rattle build should select the Rattle primary");
+            };
+            assert_eq!(primary.num_workers(), threads as usize);
             return;
         }
         // One thread is the single-threaded index, which the selection

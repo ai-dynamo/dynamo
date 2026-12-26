@@ -211,6 +211,10 @@ pub struct ThreadPoolSealedObservation<'a, T: SyncIndexer> {
 }
 
 impl<T: SyncIndexer> ThreadPoolIndexer<T> {
+    pub fn num_workers(&self) -> usize {
+        self.num_workers
+    }
+
     pub fn approximate_lru_enabled(&self) -> bool {
         self.approximate_lru_enabled
     }

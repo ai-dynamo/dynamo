@@ -7,7 +7,6 @@ fn rank(worker_id: u64) -> Rank {
     Rank { worker_id, dp_rank: 0 }
 }
 
-/// Blocks whose sequence hash is 100 more than their local hash.
 fn blocks(locals: &[u64]) -> Vec<Block> {
     locals.iter().map(|local| Block { external: local + 100, local: *local }).collect()
 }

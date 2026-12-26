@@ -356,8 +356,14 @@ async fn seed_prefix(core: &SelectionCore, worker_id: u64, blocks: usize) {
         ))
         .await
         .expect("seed index");
-    if let Indexer::Single { primary, .. } = &indexer {
-        primary.flush().await;
+    match &indexer {
+        Indexer::Single { primary, .. } => {
+            primary.flush().await;
+        }
+        Indexer::Rattle { primary, .. } => {
+            primary.flush().await;
+        }
+        _ => {}
     }
 }
 
