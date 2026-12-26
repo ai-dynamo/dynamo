@@ -2,17 +2,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Round trips from this process to each region, measured as the time to
-//! open a TCP connection to a pool's first frontend: one round trip.
+//! open a TCP connection to a pool's first frontend, trying its resolved
+//! addresses with staggered TCP connections.
 
 use std::collections::HashMap;
+use std::io;
+use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use dynamo_global_common::PoolId;
 use dynamo_global_router::{Pool, PoolSignals};
-use tokio::net::{TcpStream, lookup_host};
+use futures::stream::{FuturesUnordered, StreamExt};
+use tokio::net::{TcpStream, ToSocketAddrs, lookup_host};
 use tokio::sync::watch;
-use tokio::time::MissedTickBehavior;
+use tokio::time::{Instant, MissedTickBehavior, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 use crate::PoolSnapshot;
@@ -51,6 +55,8 @@ pub async fn measure_round_trips(
         for (pool, round_trip) in futures::future::join_all(measurements).await {
             if let Some(round_trip) = round_trip {
                 last.insert(pool, round_trip);
+            } else {
+                tracing::debug!(%pool, "Pool RTT probe produced no sample");
             }
         }
         last.retain(|pool, _| snapshot.pools().iter().any(|known| known.id == *pool));
@@ -79,30 +85,172 @@ fn region_medians(
         .collect()
 }
 
-/// The median time to connect, over the connects that succeed. The name is
-/// resolved first, so the lookup is not timed.
-async fn connect_time(address: &str) -> Option<Duration> {
-    let address = tokio::time::timeout(CONNECT_TIMEOUT, lookup_host(address))
+/// Resolve once per measurement round. Samples prefer the last address that
+/// connected in this round. The median excludes DNS and failed attempts.
+async fn connect_time(address: impl ToSocketAddrs) -> Option<Duration> {
+    let mut addresses: Vec<_> = timeout(CONNECT_TIMEOUT, lookup_host(address))
         .await
         .ok()?
         .ok()?
-        .next()?;
+        .collect();
     let mut samples = Vec::with_capacity(SAMPLES);
     for _ in 0..SAMPLES {
-        let start = Instant::now();
-        let connected = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(address)).await;
-        if matches!(connected, Ok(Ok(_))) {
-            samples.push(start.elapsed());
+        if let Some(elapsed) = connect_sample(&mut addresses, TcpStream::connect).await {
+            samples.push(elapsed);
         }
     }
     samples.sort();
     samples.get(samples.len() / 2).copied()
 }
 
+/// Stagger connections within one sample deadline. Starting the next address
+/// leaves earlier handshakes in flight so any of them can still win.
+async fn connect_sample<T>(
+    addresses: &mut [SocketAddr],
+    connect: impl AsyncFn(SocketAddr) -> io::Result<T>,
+) -> Option<Duration> {
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    let mut pending = FuturesUnordered::new();
+    let attempt = async |index: usize, address| {
+        let start = Instant::now();
+        connect(address)
+            .await
+            .ok()
+            .map(|_| (index, start.elapsed()))
+    };
+    for (index, &address) in addresses.iter().enumerate() {
+        let now = Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            break;
+        }
+        pending.push(attempt(index, address));
+        let candidates = u32::try_from(addresses.len() - index).unwrap_or(u32::MAX);
+        let next_start = now + remaining / candidates;
+        while let Ok(Some(result)) = timeout_at(next_start, pending.next()).await {
+            if let Some((winner, elapsed)) = result {
+                if winner > 0 {
+                    tracing::debug!(address = %addresses[winner], "Pool RTT probe used a fallback address");
+                    addresses[..=winner].rotate_right(1);
+                }
+                return Some(elapsed);
+            }
+            // A refusal starts the next address immediately. After the last
+            // launch, wait for the other pending handshakes until the deadline.
+            if candidates > 1 {
+                break;
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::catalog::tests::pool;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn probes_the_next_address_when_the_first_refuses_connections() {
+        // Port zero cannot name a listening TCP service.
+        let unavailable = "127.0.0.1:0".parse().unwrap();
+        let live = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addresses = [unavailable, live.local_addr().unwrap()];
+        assert!(connect_time(&addresses[..]).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn probes_a_single_address_and_returns_none_without_a_connection() {
+        let live = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        assert!(connect_time(live.local_addr().unwrap()).await.is_some());
+
+        assert_eq!(connect_time("127.0.0.1:0").await, None);
+        assert_eq!(connect_time(&[] as &[SocketAddr]).await, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fallback_times_only_the_successful_handshake_and_reuses_its_address() {
+        let slow = SocketAddr::from(([127, 0, 0, 1], 1));
+        let live = SocketAddr::from(([127, 0, 0, 1], 2));
+        let mut addresses = [slow, live];
+        let handshake = Duration::from_millis(20);
+        let connect = async |address| {
+            if address == slow {
+                std::future::pending::<()>().await;
+            }
+            tokio::time::sleep(handshake).await;
+            Ok(())
+        };
+
+        let start = Instant::now();
+        let rtt = connect_sample(&mut addresses, connect).await.unwrap();
+        assert!(start.elapsed() >= CONNECT_TIMEOUT / 2 + handshake);
+        assert_eq!(rtt, handshake);
+        assert_eq!(addresses, [live, slow]);
+
+        let start = Instant::now();
+        assert_eq!(
+            connect_sample(&mut addresses, connect).await,
+            Some(handshake)
+        );
+        assert_eq!(start.elapsed(), handshake);
+
+        // A formerly preferred address can fail between samples.
+        let recovered = connect_sample(&mut addresses, async |address| {
+            if address == live {
+                return Err(io::ErrorKind::ConnectionRefused.into());
+            }
+            Ok(())
+        })
+        .await;
+        assert!(recovered.is_some());
+        assert_eq!(addresses, [slow, live]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_first_address_can_finish_after_the_fallback_refuses() {
+        let first = SocketAddr::from(([127, 0, 0, 1], 1));
+        let second = SocketAddr::from(([127, 0, 0, 1], 2));
+        let mut addresses = [first, second];
+        let handshake = Duration::from_secs(2);
+        let start = Instant::now();
+        let fallback_started = std::cell::Cell::new(None);
+        let rtt = connect_sample(&mut addresses, async |address| {
+            if address == first {
+                tokio::time::sleep(handshake).await;
+                Ok(())
+            } else {
+                fallback_started.set(Some(start.elapsed()));
+                Err(io::ErrorKind::ConnectionRefused.into())
+            }
+        })
+        .await;
+
+        assert!(fallback_started.get().is_some_and(|t| t < handshake));
+        assert_eq!(rtt, Some(handshake));
+        assert_eq!(start.elapsed(), handshake);
+        assert_eq!(addresses, [first, second]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_addresses_share_a_single_sample_deadline() {
+        let mut addresses = [1, 2, 3].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+        let attempted = std::cell::RefCell::new(Vec::new());
+        let expected = addresses;
+        let sockets = tokio::sync::Semaphore::new(addresses.len());
+        let start = Instant::now();
+        let result = connect_sample(&mut addresses, async |address| {
+            let _socket = sockets.try_acquire().unwrap();
+            attempted.borrow_mut().push(address);
+            std::future::pending::<io::Result<()>>().await
+        })
+        .await;
+        assert_eq!(result, None);
+        assert_eq!(attempted.into_inner(), expected);
+        assert_eq!(start.elapsed(), CONNECT_TIMEOUT);
+        assert_eq!(sockets.available_permits(), expected.len());
+    }
 
     #[test]
     fn each_region_takes_the_median_of_its_measured_pools() {
@@ -127,5 +275,59 @@ mod tests {
         // Tokyo-b is not measured yet; Tokyo-a alone gives the region's.
         assert_eq!(medians["ap-northeast-1"], Duration::from_millis(140));
         assert_eq!(medians.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn failed_probes_keep_old_measurements_only_while_the_pool_is_listed() {
+        use dynamo_global_router::InFlightTracker;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let blue = pool("blue", "m", &[&url]);
+        let unavailable = pool("blue", "m", &["http://127.0.0.1:0"]);
+        let mut marker = pool("green", "m", &[&url]);
+        marker.location.region = "second".into();
+        let (catalog, pools) = watch::channel(Arc::new(PoolSnapshot::new(vec![blue.clone()])));
+        let signals = Arc::new(PoolSignals::new(Arc::new(InFlightTracker::new())));
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(measure_round_trips(
+            pools,
+            signals.clone(),
+            Duration::from_millis(25),
+            stop.clone(),
+        ));
+        let wait_for = async |expected: &[&str]| {
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let regions = signals.region_round_trips();
+                    if regions.len() == expected.len()
+                        && expected.iter().all(|r| regions.contains_key(*r))
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("region measurements did not follow the catalog");
+        };
+        let publish = |pools| catalog.send_replace(Arc::new(PoolSnapshot::new(pools)));
+        wait_for(&["us-east-2"]).await;
+
+        // The marker confirms that a round with the unavailable frontend finished.
+        publish(vec![unavailable.clone(), marker.clone()]);
+        wait_for(&["us-east-2", "second"]).await;
+        publish(vec![]);
+        wait_for(&[]).await;
+        publish(vec![unavailable, marker.clone()]);
+        wait_for(&["second"]).await;
+        publish(vec![blue, marker]);
+        wait_for(&["us-east-2", "second"]).await;
+
+        stop.cancel();
+        timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }
