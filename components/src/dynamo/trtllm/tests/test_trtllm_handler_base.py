@@ -33,6 +33,7 @@ from tensorrt_llm.llmapi.llm_args import WaitingQueuePolicy
 from dynamo.common.backend.logprobs import extract_from_completion_output
 from dynamo.llm.exceptions import EngineShutdown
 from dynamo.trtllm.constants import DisaggregationMode
+from dynamo.trtllm.errors import guided_decoding_error_to_invalid_argument
 from dynamo.trtllm.health_check import HEALTH_CHECK_CACHE_SALT, TrtllmHealthCheckPayload
 from dynamo.trtllm.multimodal_processor import MultimodalRequestProcessor
 from dynamo.trtllm.request_handlers.handler_base import (
@@ -1976,22 +1977,12 @@ class TestGenerateLocally:
             RequestError(
                 "Guided decoding error: Request 7 failed to accept last new token: 42."
             ),
-            RequestError(
-                "Guided decoding error: [12:00:00] json_schema_converter.cc:1: "
-                "Internal compiler failure"
-            ),
-            RequestError(
-                "Guided decoding error: [12:00:00] regex_converter.cc:1: "
-                "Internal matcher failure"
-            ),
         ],
         ids=[
             "fatal-error",
             "request-error",
             "guided-internal-error",
             "guided-token-error",
-            "schema-internal-error",
-            "regex-internal-error",
         ],
     )
     async def test_error_during_iteration_keeps_existing_handling(self, error):
@@ -2120,18 +2111,66 @@ class TestGenerateLocally:
     @pytest.mark.asyncio
     @pytest.mark.core
     @pytest.mark.parametrize(
-        "error_msg",
+        "error_msg,guided_decoding",
         [
-            'Guided decoding error: [12:00:00] json_schema_converter.cc:1: Unsupported type "invalid_type"',
-            "Guided decoding error: [12:00:00] regex_converter.cc:100: Regex parsing error at position 11: Unclosed '['",
-            'Guided decoding error: [12:00:00] /project/xgrammar/cpp/json_schema_converter.cc:902: Unsupported type "invalid_type"\nStack trace:\n...',
-            "Guided decoding error: [12:00:00] /project/xgrammar/cpp/regex_converter.cc:100: Regex parsing error at position 11: Unclosed '['\nStack trace:\n...",
+            (
+                'Guided decoding error: [12:00:00] json_schema_converter.cc:1: Unsupported type "invalid_type"',
+                {"json": {"type": "invalid_type"}},
+            ),
+            (
+                "Guided decoding error: [12:00:00] regex_converter.cc:100: Regex parsing error at position 11: Unclosed '['",
+                {"regex": "[abc"},
+            ),
+            (
+                "Guided decoding error: [04:03:41] /project/cpp/json_schema_converter.cc:4950: Cannot find field $defs in #/$defs/missing\nStack trace:\n...",
+                {"json": {"$ref": "#/$defs/missing"}},
+            ),
+            (
+                "Guided decoding error: [04:03:41] /project/cpp/json_schema_converter.cc:4950: Cannot find field missing\nfield in #/missing\nfield\nStack trace:\n...",
+                {"json": {"$ref": "#/missing\nfield"}},
+            ),
+            (
+                "Guided decoding error: [04:03:41] /project/cpp/regex_converter.cc:83: Regex parsing error at position 5: The parenthesis is not closed.",
+                {"regex": "(abc"},
+            ),
+            (
+                'Guided decoding error: [04:03:41] /project/cpp/grammar_parser.cc:820: EBNF parser error at line 1, column 10: Rule "foo" is not defined',
+                {"grammar": "root ::= foo"},
+            ),
+            (
+                'Guided decoding error: [04:39:57] /project/cpp/grammar_parser.cc:106: EBNF lexer error at line 1, column 14: Expect " in string literal',
+                {"grammar": 'root ::= "abc'},
+            ),
+            (
+                "Guided decoding error: [12:00:00] /work/My Checkout/cpp/regex_converter.cc:100: Regex parsing error at position 11: Unclosed '['",
+                {"regex": "[abc"},
+            ),
+            (
+                "Guided decoding error: [12:00:00] C:\\xgrammar src\\cpp\\json_schema_converter.cc:902: $ref must be a string",
+                {"json": {"$ref": 1}},
+            ),
+            (
+                "Guided decoding error: [04:03:41] /project/cpp/json_schema_converter.cc:4944: minLength 0 is greater than maxLength -2",
+                {"json": {"type": "string", "maxLength": -2}},
+            ),
         ],
-        ids=["invalid-schema", "malformed-regex", "schema-path", "regex-path"],
+        ids=[
+            "invalid-schema",
+            "malformed-regex",
+            "missing-ref",
+            "missing-ref-with-newline",
+            "unclosed-group",
+            "ebnf-undefined-rule",
+            "ebnf-lexer-error",
+            "path-with-spaces",
+            "windows-path-with-spaces",
+            "negative-max-length",
+        ],
     )
     async def test_guided_decoding_error_during_iteration_raises_invalid_argument(
         self,
         error_msg,
+        guided_decoding,
     ):
         """A grammar rejection from the engine is a client error, not a shutdown."""
         handler = self._make_handler()
@@ -2150,7 +2189,7 @@ class TestGenerateLocally:
         request = {
             "token_ids": [1, 2, 3],
             "stop_conditions": {"max_tokens": 10},
-            "sampling_options": {},
+            "sampling_options": {"guided_decoding": guided_decoding},
         }
         with pytest.raises(InvalidArgument) as exc_info:
             async for _ in handler.generate_locally(request, self._make_context()):
@@ -3084,3 +3123,816 @@ def test_trtllm_handler_matches_shared():
     )
     assert wrapper_lp == direct_lp
     assert wrapper_top == direct_top
+
+
+_BRANCHES = {"anyOf": [{"type": "integer"}, {"type": "string"}]}
+
+
+def _xgrammar_error(source: str, diagnostic: str) -> str:
+    return f"Guided decoding error: [04:03:41] /project/cpp/{source}: {diagnostic}"
+
+
+@pytest.mark.core
+@pytest.mark.parametrize(
+    "error_msg,guided_decoding,client_error",
+    [
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:4950", "Cannot find field 0 in #/anyOf/0"
+            ),
+            {"json": {**_BRANCHES, "$ref": "#/anyOf/0"}},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:4950",
+                "Cannot find field a~1b\nc in #/$defs/a~1b\nc\nStack trace:\n...",
+            ),
+            {"json": {"$defs": {"a/b\nc": {}}, "$ref": "#/$defs/a~1b\nc"}},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:4950",
+                "Cannot find field missing\nfield in #/missing\nfield",
+            ),
+            {"json": {"$ref": "#/missing\nfield"}},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:4950",
+                "Cannot find field missing in #/missing\nStack trace:\nfield",
+            ),
+            {
+                "json": {
+                    "missing\nStack trace:\nfield": {},
+                    "$defs": {"unused": {"$ref": "#/missing"}},
+                    "$ref": "#/missing\nStack trace:\nfield",
+                }
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:4950", "Cannot find field 2 in #/anyOf/2"
+            ),
+            {"json": {**_BRANCHES, "$ref": "#/anyOf/2"}},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:4950", "Cannot find field 01 in #/anyOf/01"
+            ),
+            {
+                "json": {
+                    "anyOf": [{"type": "integer"}, {"type": "string"}]
+                    + [{} for _ in range(8)],
+                    "$ref": "#/anyOf/01",
+                }
+            },
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:4950",
+                "Cannot find field " + "9" * 5000 + " in #/anyOf/" + "9" * 5000,
+            ),
+            {"json": {**_BRANCHES, "$ref": "#/anyOf/" + "9" * 5000}},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:4950",
+                "Cannot find field a~1b in #/$defs/a~1b",
+            ),
+            {"json": {"$defs": {"a/b": {}}, "$ref": "#/$defs/a~1b"}},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:4950",
+                "Cannot find field a~1c in #/$defs/a~1c",
+            ),
+            {"json": '{"$defs": {"a/b": {}}, "$ref": "#/$defs/a~1c"}'},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:4950", "Cannot find field str in #/$defs/str"
+            ),
+            {
+                "json": {
+                    "$defs": {
+                        "s": {
+                            "$id": "https://example.com/s",
+                            "$defs": {"str": {"type": "string"}},
+                            "$ref": "#/$defs/str",
+                        }
+                    },
+                    "$ref": "#/$defs/s",
+                }
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:4950",
+                "Cannot find field $defs in #/$defs/missing",
+            ),
+            {"regex": "a"},
+            False,
+        ),
+        (
+            "Guided decoding error: Request 7 failed to accept last new token: "
+            + _xgrammar_error(
+                "json_schema_converter.cc:4950",
+                "Cannot find field $defs in #/$defs/missing",
+            )[len("Guided decoding error: ") :],
+            {"json": {"$ref": "#/$defs/missing"}},
+            False,
+        ),
+        (
+            _xgrammar_error("json_schema_converter.cc:1", "Internal compiler failure"),
+            {"json": {"type": "object"}},
+            False,
+        ),
+        (
+            _xgrammar_error("json_schema_converter.cc:1462", "enum must be an array"),
+            {"json": {"enum": "abc"}},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1466", "enum array must not be empty"
+            ),
+            {"json": {"enum": []}},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1184", "prefixItems must be an array"
+            ),
+            {"json": {"type": "array", "prefixItems": {}}},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1421",
+                "maxProperties must be a non-negative integer",
+            ),
+            {"json": {"type": "object", "maxProperties": -1}},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1421",
+                "maxProperties must be a non-negative integer",
+            ),
+            {"json": {"type": "object", "maxProperties": 2147483648}},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1411",
+                "minProperties must be a non-negative integer",
+            ),
+            {"json": {"type": "object", "minProperties": 2147483648}},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1147",
+                "minLength 5 is greater than maxLength 1",
+            ),
+            {
+                "json": {
+                    "anyOf": [
+                        {"type": "string", "minLength": 5, "maxLength": 1},
+                        {"type": "integer"},
+                    ]
+                }
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1147",
+                "minLength 5 is greater than maxLength 1",
+            ),
+            {
+                "json": {
+                    "type": "object",
+                    "properties": {
+                        "optional": {"type": "string", "minLength": 5, "maxLength": 1}
+                    },
+                }
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1147",
+                "minLength 5 is greater than maxLength 1",
+            ),
+            {"json": {"type": ["string", "integer"], "minLength": 5, "maxLength": 1}},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1466", "enum array must not be empty"
+            ),
+            {"json": {"anyOf": [{"enum": []}, {"type": "integer"}]}},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1147",
+                "minLength 5 is greater than maxLength 1",
+            ),
+            {"json": {"type": "string", "minLength": 5, "maxLength": 1}},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1",
+                "minProperties is greater than the number of properties,"
+                " but additional properties aren't allowed: 1 > 0",
+            ),
+            {"json": {"type": "object", "minProperties": 1}},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1",
+                "minProperties is greater than the number of properties,"
+                " but additional properties aren't allowed: 1 > 0",
+            ),
+            {
+                "json": {
+                    "type": "object",
+                    "minProperties": 1,
+                    "additionalProperties": False,
+                }
+            },
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1",
+                "minItems is greater than the number of prefixItems,"
+                " but additional items are not allowed: 1 > 0",
+            ),
+            {"json": {"type": "array", "minItems": 1}},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1",
+                "minItems is greater than the number of prefixItems,"
+                " but additional items are not allowed: 1 > 0",
+            ),
+            {"json": {"type": "array", "minItems": 1, "items": False}},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1277",
+                "minItems is greater than maxItems: 2 > 1",
+            ),
+            {"json": {"type": "array", "minContains": 2, "maxItems": 1}},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1277",
+                "minItems is greater than maxItems: 2 > 1",
+            ),
+            {"json": {"type": "array", "minItems": 2, "maxItems": 1}},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1092", "Invalid range: empty range"
+            ),
+            {
+                "json": {
+                    "type": "number",
+                    "minimum": 9007199254740992,
+                    "exclusiveMaximum": 9007199254740993,
+                }
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1092", "Invalid range: empty range"
+            ),
+            {
+                "json": {
+                    "type": "number",
+                    "minimum": 9007199254740992,
+                    "exclusiveMaximum": 9007199254740992,
+                }
+            },
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1092", "Invalid range: empty range"
+            ),
+            {"json": {"type": "number", "minimum": 2, "maximum": 1}},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1092", "Invalid range: empty range"
+            ),
+            {
+                "json": '{"type":"number","minimum":9007199254740992.0,'
+                '"exclusiveMaximum":9007199254740993.0}'
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1092", "Invalid range: empty range"
+            ),
+            {"json": '{"type":"number","minimum":2.5,"maximum":1.5}'},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1092", "Invalid range: empty range"
+            ),
+            {
+                "json": {
+                    "type": "number",
+                    "minimum": 9007199254740992.0,
+                    "exclusiveMaximum": 9007199254740992.0,
+                }
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1092", "Invalid range: empty range"
+            ),
+            {
+                "json": '{"type":"number","minimum":1e999999999999999999999,'
+                '"exclusiveMaximum":2e999999999999999999999}'
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1", "multipleOf must be greater than 0"
+            ),
+            {"json": '{"type":"number","multipleOf":1e-400}'},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1", "multipleOf must be greater than 0"
+            ),
+            {"json": {"type": "integer", "multipleOf": 0}},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1", "multipleOf must be greater than 0"
+            ),
+            {"json": {"type": "number", "multipleOf": -1}},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1", "multipleOf must be greater than 0"
+            ),
+            {"json": '{"type":"number","multipleOf":0.0}'},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1", "multipleOf must be greater than 0"
+            ),
+            {"json": '{"type":"number","multipleOf":-1e-400}'},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1", "multipleOf must be greater than 0"
+            ),
+            {"json": {"type": "number", "multipleOf": 0.0}},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1",
+                "Invalid range: minimum greater than maximum",
+            ),
+            {
+                "json": '{"type":"integer","minimum":9007199254740992,"exclusiveMaximum":9007199254740993.0}'
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1",
+                "Invalid range: minimum greater than maximum",
+            ),
+            {"json": {"type": "integer", "exclusiveMinimum": 1, "exclusiveMaximum": 2}},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1", "range contains no multipleOf value"
+            ),
+            {
+                "json": '{"type":"integer","minimum":9007199254740991,"maximum":9007199254740993.0,"multipleOf":3}'
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1", "range contains no multipleOf value"
+            ),
+            {"json": {"type": "integer", "minimum": 4, "maximum": 5, "multipleOf": 3}},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1", "range contains no multipleOf value"
+            ),
+            {
+                "json": {
+                    "type": "integer",
+                    "minimum": 9007199254740993,
+                    "maximum": 9007199254740993,
+                    "multipleOf": 3,
+                }
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1", "range contains no multipleOf value"
+            ),
+            {
+                "json": {
+                    "type": "integer",
+                    "minimum": 9007199254740994,
+                    "maximum": 9007199254740995,
+                    "multipleOf": 3,
+                }
+            },
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1", "range contains no multipleOf value"
+            ),
+            {
+                "json": {
+                    "type": "integer",
+                    "exclusiveMinimum": -7,
+                    "exclusiveMaximum": -5,
+                    "multipleOf": 3,
+                }
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1", "range contains no multipleOf value"
+            ),
+            {"json": {"type": "integer", "minimum": 4, "multipleOf": 3}},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1",
+                "Invalid range: minimum greater than maximum",
+            ),
+            {
+                "json": '{"type":"integer","exclusiveMinimum":9007199254740992,"maximum":9007199254740993.0}'
+            },
+            False,
+        ),
+        (
+            _xgrammar_error("json_schema_converter.cc:1", "Type should be a string"),
+            {
+                "json": {
+                    "$defs": {"": {"type": "integer"}, "type": {"type": "string"}},
+                    "$ref": "#/$defs/",
+                }
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1",
+                "Schema should be an object or bool, but got 1",
+            ),
+            {
+                "json": {
+                    "node": 1,
+                    "$defs": {
+                        "s": {
+                            "$id": "https://example.com/s",
+                            "node": {"type": "integer"},
+                            "$ref": "#/node",
+                        }
+                    },
+                    "$ref": "#/$defs/s",
+                }
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1", "items must be a boolean or an object"
+            ),
+            {
+                "json": {
+                    "$schema": "http://json-schema.org/draft-07/schema#",
+                    "type": "array",
+                    "items": [{"type": "integer"}],
+                }
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1", "items must be a boolean or an object"
+            ),
+            {"json": {"type": "array", "items": 123}},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "regex_converter.cc:1",
+                "Regex parsing error at position 1: Escape sequence is not finished.",
+            ),
+            {"json": {"type": "string", "pattern": "é\\x"}},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "grammar_parser.cc:1",
+                "EBNF parser error at line 1, column 1: Nest layer exceeded the maximum limit",
+            ),
+            {"grammar": "root ::= " + "(" * 1001 + '"a"' + ")" * 1001},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "regex_converter.cc:1",
+                "Regex parsing error at position 1: Unclosed '['",
+            )
+            + "\n",
+            {"regex": "["},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1", "Cannot find field missing in #/missing"
+            )
+            + "\n",
+            {"json": {"$ref": "#/missing"}},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1",
+                "Cannot find field missing\n in #/missing\n",
+            )
+            + "\n",
+            {"json": {"$ref": "#/missing\n"}},
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1", "prefixItems must be an array"
+            ),
+            {
+                "json": {
+                    "$schema": "http://json-schema.org/draft-07/schema#",
+                    "type": "array",
+                    "prefixItems": 123,
+                }
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1",
+                "unevaluatedItems must be a boolean or an object",
+            ),
+            {
+                "json": {
+                    "$schema": "http://json-schema.org/draft-07/schema#",
+                    "type": "array",
+                    "unevaluatedItems": 123,
+                }
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1", "minContains must be an integer"
+            ),
+            {
+                "json": {
+                    "$schema": "http://json-schema.org/draft-04/schema#",
+                    "type": "array",
+                    "minContains": "ignored",
+                }
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1", "prefixItems must be an array"
+            ),
+            {
+                "json": {
+                    "$schema": "https://example.com/custom-dialect",
+                    "type": "array",
+                    "prefixItems": 123,
+                }
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1", "prefixItems must be an array"
+            ),
+            {"json": {"$schema": [], "type": "array", "prefixItems": 123}},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1", "prefixItems must be an array"
+            ),
+            {
+                "json": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "array",
+                    "prefixItems": 123,
+                }
+            },
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1136", "maxLength must be an integer"
+            ),
+            {"json": {"type": "string", "maxLength": 2.0}},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1353", "propertyNames must be an object"
+            ),
+            {"json": {"type": "object", "propertyNames": True}},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1190", "prefixItems contains false"
+            ),
+            {"json": {"type": "array", "prefixItems": [False]}},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:918",
+                "Integer constraint must be a whole number",
+            ),
+            {"json": {"type": "integer", "minimum": 1.5}},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "regex_converter.cc:279",
+                "Regex parsing error at position 3: Lookahead is not supported yet.",
+            ),
+            {"json": {"type": "string", "pattern": "(?=é)é"}},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "regex_converter.cc:335",
+                "Regex parsing error at position 4: Unmatched ')'",
+            ),
+            {"regex": "abc)"},
+            True,
+        ),
+        (
+            _xgrammar_error("regex_converter.cc:1", "Internal matcher failure"),
+            {"regex": "a"},
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "grammar_parser.cc:106",
+                "EBNF lexer error at line 1, column 11: "
+                "Character class should not contain newline",
+            ),
+            {"json": {"type": "string", "pattern": "[\n]"}},
+            False,
+        ),
+        (
+            _xgrammar_error("grammar_parser.cc:1", "Internal parser failure"),
+            {"grammar": 'root ::= "a"'},
+            False,
+        ),
+    ],
+    ids=[
+        "valid-array-ref",
+        "valid-escaped-ref-with-newline",
+        "missing-ref-with-newline-without-stack",
+        "ref-with-stack-marker",
+        "missing-array-ref",
+        "leading-zero-index",
+        "oversized-index",
+        "valid-escaped-ref",
+        "missing-escaped-ref-in-json-text",
+        "ref-in-nested-resource",
+        "missing-ref-without-schema",
+        "wrapped-schema-rejection",
+        "schema-internal-error",
+        "non-array-enum",
+        "empty-enum",
+        "non-array-prefix-items",
+        "negative-max-properties",
+        "overflowing-max-properties",
+        "overflowing-min-properties",
+        "contradictory-any-of-branch",
+        "contradictory-optional-property",
+        "contradictory-one-type-of-many",
+        "empty-enum-in-any-of",
+        "contradictory-root-string",
+        "open-object-strict-mode",
+        "closed-object-contradiction",
+        "open-array-strict-mode",
+        "closed-array-contradiction",
+        "min-contains-without-contains",
+        "contradictory-root-array",
+        "numeric-bound-precision-loss",
+        "exclusive-root-numeric-contradiction",
+        "inclusive-root-numeric-contradiction",
+        "decimal-bound-precision-loss-in-json-text",
+        "contradictory-decimal-bounds-in-json-text",
+        "parsed-float-bounds-with-unknown-precision",
+        "decimal-exponent-out-of-range",
+        "positive-multiple-underflow",
+        "zero-integer-multiple",
+        "negative-integer-multiple",
+        "zero-decimal-multiple",
+        "negative-decimal-underflow",
+        "parsed-float-multiple-unknown-precision",
+        "integer-exclusive-upper-precision-loss",
+        "contradictory-integer-gap",
+        "decimal-multiple-range-precision-loss",
+        "integer-range-without-multiple",
+        "large-integer-range-with-multiple",
+        "large-integer-range-without-multiple",
+        "negative-exclusive-range-with-multiple",
+        "unbounded-integer-range-with-multiple",
+        "integer-exclusive-lower-precision-loss",
+        "shape-error-from-wrong-reference-target",
+        "shape-error-in-nested-resource",
+        "draft7-tuple-items",
+        "invalid-items-type",
+        "ecmascript-identity-escape",
+        "ebnf-nesting-limit",
+        "regex-terminal-newline",
+        "missing-ref-terminal-newline",
+        "missing-ref-ending-in-newline",
+        "draft7-unknown-prefix-items",
+        "draft7-unknown-unevaluated-items",
+        "draft4-unknown-min-contains",
+        "unknown-schema-dialect",
+        "non-string-schema-dialect",
+        "known-schema-dialect",
+        "whole-number-float-bound",
+        "boolean-property-names",
+        "false-prefix-item",
+        "fractional-integer-minimum",
+        "unsupported-regex-feature",
+        "unmatched-paren",
+        "regex-internal-error",
+        "generated-ebnf-error",
+        "grammar-internal-error",
+    ],
+)
+def test_guided_decoding_error_classification(error_msg, guided_decoding, client_error):
+    """Only a confirmed problem in the client's constraint becomes a 400."""
+    result = guided_decoding_error_to_invalid_argument(error_msg, guided_decoding)
+
+    if client_error:
+        assert str(result) == "Invalid structured-output constraint"
+    else:
+        assert result is None

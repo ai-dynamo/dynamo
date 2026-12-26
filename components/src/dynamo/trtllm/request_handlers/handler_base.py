@@ -1795,7 +1795,10 @@ class HandlerBase(BaseGenerativeHandler):
             error_msg = str(e)
             logging.warning("Request %s error: %s", request_id, error_msg)
             if not output_tokens_per_choice:
-                client_error = guided_decoding_error_to_invalid_argument(error_msg)
+                client_error = guided_decoding_error_to_invalid_argument(
+                    error_msg,
+                    request.get("sampling_options", {}).get("guided_decoding"),
+                )
                 if client_error is not None:
                     raise client_error from e
             yield {
