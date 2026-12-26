@@ -34,7 +34,7 @@ ARG RUNTIME_IMAGE_TAG={{ context[framework][device_key].runtime_image_tag }}
 {%- endif %}
 
 # wheel builder image selection
-{% if device == "xpu" or device == "cpu" %}
+{% if device in ("xpu", "cpu", "rocm") %}
 ARG WHEEL_BUILDER_IMAGE=${BASE_IMAGE}:${BASE_IMAGE_TAG}
 {% elif platform == "multi" %}
 {# Multi-arch: manylinux selection is handled via --platform-pinned stage aliases   #}
@@ -65,7 +65,7 @@ ARG SCCACHE_BUCKET=""
 ARG SCCACHE_REGION=""
 
 # NIXL configuration
-{% if device in ("xpu", "cpu") -%}
+{% if device in ("xpu", "cpu", "rocm") -%}
 {% if "nixl_ucx_ref" in context[framework].get(device_key, {}) -%}
 ARG NIXL_UCX_REF={{ context[framework][device_key].nixl_ucx_ref }}
 {% else -%}
