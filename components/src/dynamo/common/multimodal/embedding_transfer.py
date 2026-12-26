@@ -10,6 +10,7 @@ import tempfile
 import time
 import uuid
 from abc import ABC, abstractmethod
+from pathlib import Path
 from queue import Queue
 from typing import Any, Awaitable, List, Optional
 
@@ -203,12 +204,20 @@ class LocalEmbeddingSender(AbstractEmbeddingSender):
 class LocalEmbeddingReceiver(AbstractEmbeddingReceiver):
     """
     Receiver that reads embeddings from a local file path provided in the serialized request.
+
+    Each file has one reader. It is removed as soon as it is loaded.
     """
 
     def __init__(self):
         super().__init__()
-        self.received_tensors = {}
         self.tensor_id_counter = 0
+
+    @staticmethod
+    def _load_and_remove(tensor_path: str) -> torch.Tensor:
+        tensor = safetensors_torch.load_file(tensor_path)["ec_cache"]
+        # The tensor keeps the data mapped after the file is unlinked.
+        Path(tensor_path).unlink(missing_ok=True)
+        return tensor
 
     @_nvtx.annotate("mm:local:receive_embeddings", color="magenta")
     async def receive_embeddings(
@@ -222,27 +231,21 @@ class LocalEmbeddingReceiver(AbstractEmbeddingReceiver):
 
         Returns:
             A tuple containing the tensor ID and the received embeddings as a torch.Tensor.
-            Caller should invoke release_tensor(tensor_id) when the tensor is no longer needed to free up resources.
         """
-        tensor_path = request.serialized_request
-        tensors = await asyncio.to_thread(safetensors_torch.load_file, tensor_path)
-        embedding_tensor = tensors["ec_cache"]
+        embedding_tensor = await asyncio.to_thread(
+            self._load_and_remove, request.serialized_request
+        )
         tensor_id = self.tensor_id_counter
         self.tensor_id_counter += 1
-        self.received_tensors[tensor_id] = tensor_path
         return tensor_id, embedding_tensor
 
     def release_tensor(self, tensor_id: int) -> None:
         """
-        Indicate that the tensor associated with the ID is no longer in use.
+        Do nothing. The file is already removed, and the tensor owns its memory.
 
         Args:
             tensor_id: The ID of the tensor to release.
         """
-        if tensor_id in self.received_tensors:
-            file_path = self.received_tensors[tensor_id]
-            os.remove(file_path)  # Clean up the local file
-            del self.received_tensors[tensor_id]
 
 
 class MonolithicCounter:
