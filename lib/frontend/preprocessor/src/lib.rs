@@ -1507,6 +1507,11 @@ fn apply_tracked_mm_replacements(
                     normalized == routing_block,
                     "frontend MM replacement differs from KV-event normalization"
                 );
+                if kv_event_mm_identity == mm_routing::KvEventMmIdentity::MmMetadata
+                    && image_token_id.is_some_and(|id| worker_block.contains(&id))
+                {
+                    block_mm_infos[block_index] = BlockExtraInfo::for_padded_images(mm_hashes);
+                }
             }
             None if kv_event_mm_identity == mm_routing::KvEventMmIdentity::PadValueTokens => {
                 // SGLang has already replaced every placeholder with the
@@ -1539,6 +1544,7 @@ fn expand_mm_routing_tokens(
     mm_image_entries: &[MmImageEntry],
     image_parts: &[Vec<ImagePart>],
     token_ids: &[TokenIdType],
+    mut record_span: impl FnMut(usize, usize, u64),
 ) -> Vec<TokenIdType> {
     debug_assert_eq!(mm_image_entries.len(), image_parts.len());
     let image_tokens: usize = image_parts
@@ -1559,7 +1565,9 @@ fn expand_mm_routing_tokens(
     {
         expanded.extend_from_slice(&token_ids[text_start..placeholder]);
         let fill = dynamo_kv_hashing::multimodal::pad_value_for_mm_hash(image.mm_hash);
+        let start = expanded.len();
         append_image_parts(&mut expanded, parts, fill);
+        record_span(start, expanded.len(), image.mm_hash);
         text_start = placeholder + 1;
     }
     expanded.extend_from_slice(&token_ids[text_start..]);
@@ -1610,6 +1618,8 @@ struct ImageRoutingInputs<'a> {
     context_length: usize,
     block_size: usize,
     dimension_policy: RoutingImageDimensionPolicy,
+    /// vLLM publishes full image labels. Pad-only engines cannot supply these.
+    retain_image_hashes: bool,
     /// Give blocks that hold only an image's fixed tokens the image's MM metadata.
     track_fixed_tokens: bool,
 }
@@ -1662,7 +1672,13 @@ impl ImageRoutingInputs<'_> {
         {
             return None;
         }
-        if self.track_fixed_tokens
+        // Plain feature runs already give us the exact worker span. Only
+        // structural tokens can require boundary reconstruction.
+        let structural = self.retain_image_hashes
+            && image_parts
+                .iter()
+                .any(|parts| !matches!(parts.as_slice(), [ImagePart::Features(1..)]));
+        if (structural || self.track_fixed_tokens)
             && !fixed_tokens_share_feature_blocks(
                 self.prepend_bos.is_some(),
                 &placeholders,
@@ -1696,15 +1712,40 @@ impl ImageRoutingInputs<'_> {
             })
             .ok();
         }
+        let mut spans = Vec::new();
         let expanded = expand_mm_routing_tokens(
             self.prepend_bos,
             &placeholders,
             images,
             &image_parts,
             token_ids,
+            |start, end, hash| {
+                if self.retain_image_hashes {
+                    spans.push((start / self.block_size, end.div_ceil(self.block_size), hash));
+                }
+            },
         );
         let expanded_prompt_len = expanded.len();
-        Some((expanded, expanded_prompt_len, Vec::new()))
+        let mut block_mm_infos = Vec::new();
+        if !spans.is_empty() {
+            // The cursor advances once per image, even for a long text prefix.
+            let mut remaining = spans.as_slice();
+            block_mm_infos.resize(expanded_prompt_len.div_ceil(self.block_size), None);
+            for (block, info) in block_mm_infos.iter_mut().enumerate() {
+                while remaining.first().is_some_and(|span| span.1 <= block) {
+                    remaining = &remaining[1..];
+                }
+                if remaining.first().is_some_and(|span| span.0 <= block) {
+                    *info = dynamo_kv_hashing::multimodal::BlockExtraInfo::for_padded_images(
+                        remaining
+                            .iter()
+                            .take_while(|span| span.0 <= block)
+                            .map(|span| span.2),
+                    );
+                }
+            }
+        }
+        Some((expanded, expanded_prompt_len, block_mm_infos))
     }
 
     fn data_url_image_routing(
@@ -1745,14 +1786,15 @@ impl ImageRoutingInputs<'_> {
                 })
             })
             .collect::<Option<_>>()?;
-        let (mut expanded, expanded_prompt_len, _) = self.expand(&images, token_ids)?;
+        let (mut expanded, expanded_prompt_len, block_mm_infos) =
+            self.expand(&images, token_ids)?;
         let total_tokens = expanded.len().div_ceil(self.block_size) * self.block_size;
         expanded.resize(total_tokens, 0);
         let mm_hashes = images.iter().map(|image| image.mm_hash).collect();
         Some((
             dynamo_frontend_protocols::worker::preprocessor::MmRoutingInfo {
                 routing_token_ids: expanded,
-                block_mm_infos: Vec::new(),
+                block_mm_infos,
                 expanded_prompt_len,
             },
             mm_hashes,
@@ -1848,7 +1890,7 @@ impl GenerateImageRouting {
                 context_length: self.context_length,
                 block_size: self.block_size,
                 dimension_policy: self.dimension_policy,
-                // Generate sends no block MM metadata.
+                retain_image_hashes: true,
                 track_fixed_tokens: false,
             }
             .data_url_image_routing(token_ids, data_urls)
@@ -5122,6 +5164,7 @@ impl OpenAIPreprocessor {
                 context_length: self.context_length as usize,
                 block_size,
                 dimension_policy: self.routing_image_dimension_policy,
+                retain_image_hashes: runtime_has_vllm_generate_capability(&self.runtime_config),
                 // A worker that hashes lookahead tokens also reads the next block's first
                 // token, which the per-block tagging does not see.
                 track_fixed_tokens: counter.tags_fixed_token_blocks()
@@ -5252,8 +5295,8 @@ impl OpenAIPreprocessor {
             expanded.resize(total_tokens, 0);
         }
 
-        // Exact blocks carry MM identity in pad-value tokens. Ambiguous
-        // feature-span boundaries carry the same block metadata vLLM hashes.
+        // A normalized vLLM image block also carries the identity missing
+        // from its pads. Ambiguous boundaries keep native MM metadata.
         tracing::debug!(
             target: "mm_routing",
             n_media = entries.len(),
@@ -14933,6 +14976,7 @@ mod tests {
             &images,
             &[vec![ImagePart::Features(2)], vec![ImagePart::Features(3)]],
             &[7, 10, 8, 10, 9],
+            |_, _, _| {},
         );
 
         assert_eq!(
@@ -15080,6 +15124,25 @@ mod tests {
             "separated chat image pads remain supported"
         );
 
+        let high = [MmRoutingEntry::Image {
+            mm_hash: (1 << 40) | 0x1234,
+            width: 320,
+            height: 240,
+        }];
+        let prompt = [7, 151655, 8];
+        let pads = preprocessor
+            .build_mm_exact_routing_info(&high, &prompt)
+            .unwrap();
+        assert!(pads.block_mm_infos.is_empty());
+        preprocessor.runtime_config.set_engine_specific(
+            dynamo_model_card::local_model::runtime_config::VLLM_INFERENCE_V1_GENERATE_CAPABILITY, true,
+        ).unwrap();
+        let wide = preprocessor
+            .build_mm_exact_routing_info(&high, &prompt)
+            .unwrap();
+        assert_eq!(pads.routing_token_ids, wide.routing_token_ids);
+        assert!(wide.block_mm_infos[0].is_some());
+
         let routing = GenerateImageRouting {
             tokenizer: preprocessor.tokenizer.clone(),
             counter: preprocessor.image_token_counter.take().unwrap(),
@@ -15104,6 +15167,10 @@ mod tests {
         assert_eq!(info.expanded_prompt_len, expected.len());
         expected.resize(expected.len().div_ceil(16) * 16, 0);
         assert_eq!(info.routing_token_ids, expected);
+        assert_eq!(
+            info.block_mm_infos[0],
+            dynamo_kv_hashing::multimodal::BlockExtraInfo::for_padded_images([mm_hash])
+        );
 
         // A valid header must not hide a malformed base64 tail.
         let mut bytes = base64::engine::general_purpose::STANDARD
@@ -15244,6 +15311,7 @@ mod tests {
             context_length: 4096,
             block_size: 16,
             dimension_policy: RoutingImageDimensionPolicy::Encoded,
+            retain_image_hashes: true,
             track_fixed_tokens: true,
         };
         let image = |mm_hash| MmImageEntry {
@@ -15310,6 +15378,7 @@ mod tests {
                             0,
                             tokens,
                             StoredBlockOptions {
+                                retain_image_hashes: true,
                                 mm_extra_info: (!mm_objects.is_empty())
                                     .then_some(BlockExtraInfo { mm_objects }),
                                 image_token_id: Some(18),
@@ -15328,8 +15397,9 @@ mod tests {
 
                 // A request that changes only the second image misses every block it touches.
                 if let [_, (start, end, _)] = spans[..] {
-                    let (changed, _, changed_infos) =
-                        inputs.expand(&[image(1), image(3)], &token_ids).unwrap();
+                    let (changed, _, changed_infos) = inputs
+                        .expand(&[image(1), image(2 | (1 << 40))], &token_ids)
+                        .unwrap();
                     let changed_hashes = router_hashes(&changed, &changed_infos);
                     for block in start / 16..end.div_ceil(16).min(worker_hashes.len()) {
                         assert_ne!(changed_hashes[block], worker_hashes[block], "{label}");
@@ -15400,8 +15470,14 @@ mod tests {
                         mm_routing::KvEventMmIdentity::MmMetadata,
                     )
                     .unwrap();
-                    let plain =
-                        expand_mm_routing_tokens(bos, &placeholders, images, &parts, &token_ids);
+                    let plain = expand_mm_routing_tokens(
+                        bos,
+                        &placeholders,
+                        images,
+                        &parts,
+                        &token_ids,
+                        |_, _, _| {},
+                    );
                     let label = format!(
                         "{count} image(s), block {block_size}, text {text_len}, gap {gap}, bos {bos:?}"
                     );
@@ -22005,6 +22081,71 @@ mod tests {
             s3a, s3b,
             "s3:// query params identify objects and must not collide"
         );
+    }
+
+    #[cfg(feature = "mm-routing")]
+    #[test]
+    fn matching_image_pads_stop_sharing_at_the_first_image_block() {
+        use dynamo_kv_events::event::KvCacheEventData;
+        use dynamo_kv_events::zmq_wire::ZmqEventNormalizer;
+        use dynamo_kv_hashing::multimodal::mark_mm_hash_for_extra_key;
+        use dynamo_kv_hashing::routing::{BlockHashOptions, compute_block_hash_for_seq};
+
+        let project = |hash| {
+            let image = tracked_image_replacement(99, hash, &[ImagePart::Features(6)]);
+            let (tokens, _, infos) = apply_tracked_mm_replacements(
+                None,
+                &[image],
+                &[1, 2, 3, 4, 10, 99, 20],
+                4,
+                Some(99),
+                None,
+                mm_routing::KvEventMmIdentity::MmMetadata,
+            )
+            .unwrap();
+            let query = compute_block_hash_for_seq(
+                &tokens,
+                4,
+                BlockHashOptions {
+                    block_mm_infos: Some(&infos),
+                    ..Default::default()
+                },
+            );
+
+            let key = mark_mm_hash_for_extra_key(hash);
+            let raw = serde_json::from_value(serde_json::json!({
+                "type": "BlockStored", "block_hashes": [1, 2, 3], "block_size": 4,
+                "token_ids": [1, 2, 3, 4, 10, 99, 99, 99, 99, 99, 99, 20],
+                "extra_keys": [null, [key], [key]],
+            }))
+            .unwrap();
+            let event = ZmqEventNormalizer::new(4)
+                .with_image_token_id(Some(99))
+                .with_video_token_id(Some(100))
+                .normalize(
+                    raw,
+                    1,
+                    dynamo_router_protocol::worker::WorkerWithDpRank::new(1, 0),
+                )
+                .unwrap();
+            let KvCacheEventData::Stored(stored) = event.event.data else {
+                panic!("expected store")
+            };
+            assert_eq!(
+                query,
+                stored
+                    .blocks
+                    .iter()
+                    .map(|block| block.tokens_hash)
+                    .collect::<Vec<_>>()
+            );
+            query
+        };
+        let a = project(7);
+        let b = project(7 | (1 << 40));
+        assert_eq!(a[0], b[0]);
+        assert_ne!(a[1], b[1]);
+        assert_ne!(a[2], b[2]);
     }
 
     #[cfg(feature = "mm-routing")]

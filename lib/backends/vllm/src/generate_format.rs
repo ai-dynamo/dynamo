@@ -280,6 +280,7 @@ fn generate_mm_routing_info(
     let block_size = kv_cache_block_size as usize;
     let mut first_intersecting = 0;
     let mut worker_objects = Vec::new();
+    let mut block_mm_infos = vec![None; request.token_ids.len().div_ceil(block_size)];
     let mut routing_token_ids = Vec::with_capacity(request.token_ids.len());
     for block_start in (0..request.token_ids.len()).step_by(block_size) {
         let block_end = (block_start + block_size).min(request.token_ids.len());
@@ -318,6 +319,12 @@ fn generate_mm_routing_info(
         if normalized_tokens != expected_tokens {
             return Err("sparse multimodal layout cannot be normalized exactly by worker events");
         }
+        if block_tokens.contains(&image_token_id) {
+            block_mm_infos[block_start / block_size] =
+                dynamo_kv_hashing::multimodal::BlockExtraInfo::for_padded_images(
+                    worker_objects.iter().copied(),
+                );
+        }
         routing_token_ids.extend(normalized_tokens);
     }
 
@@ -331,9 +338,7 @@ fn generate_mm_routing_info(
     Ok(Some(GenerateMmRoutingProjection {
         info: MmRoutingInfo {
             routing_token_ids,
-            // vLLM events are normalized to the same pad-value token scheme, so
-            // MM identity is already present in the alternate routing tokens.
-            block_mm_infos: Vec::new(),
+            block_mm_infos,
             expanded_prompt_len: request.token_ids.len(),
         },
         marked_image_hashes: ranges

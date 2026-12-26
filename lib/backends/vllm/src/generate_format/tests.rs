@@ -156,6 +156,8 @@ fn engine_fields_reach_envelope_with_resolved_id_and_cache_namespace() {
 
 #[test]
 fn multimodal_routing_matches_worker_events_and_preserves_execution_payload() {
+    use dynamo_kv_hashing::multimodal::BlockExtraInfo;
+
     let hash_a = "a".repeat(64);
     let hash_b = "b".repeat(64);
     let raw = serde_json::json!({
@@ -192,7 +194,14 @@ fn multimodal_routing_matches_worker_events_and_preserves_execution_payload() {
         mm.routing_token_ids,
         vec![10, 11, pad_a, pad_a, pad_a, 15, 16, pad_b, pad_b, 19, 0, 0]
     );
-    assert!(mm.block_mm_infos.is_empty());
+    assert_eq!(
+        mm.block_mm_infos,
+        [
+            BlockExtraInfo::for_padded_images([hash_a]),
+            BlockExtraInfo::for_padded_images([hash_a, hash_b]),
+            BlockExtraInfo::for_padded_images([hash_b]),
+        ]
+    );
     assert_eq!(mm.expanded_prompt_len, 10);
 
     assert_eq!(
@@ -246,7 +255,10 @@ fn multimodal_routing_matches_worker_events_and_preserves_execution_payload() {
     let request_hashes = dynamo_kv_hashing::routing::compute_block_hash_for_seq(
         &routing.routing_token_ids,
         4,
-        dynamo_kv_hashing::routing::BlockHashOptions::default(),
+        dynamo_kv_hashing::routing::BlockHashOptions {
+            block_mm_infos: Some(&routing.block_mm_infos),
+            ..Default::default()
+        },
     );
     let marked_identifier = preprocessed
         .extra_args
@@ -275,6 +287,7 @@ fn multimodal_routing_matches_worker_events_and_preserves_execution_payload() {
         7,
         &[10, 99, 99, 20],
         dynamo_kv_events::zmq_wire::StoredBlockOptions {
+            retain_image_hashes: true,
             mm_extra_info: Some(event_mm_info),
             image_token_id: Some(99),
             ..Default::default()
@@ -731,11 +744,18 @@ impl dynamo_generate_format::ImageRouting for ThreeTokensPerImage {
             .map(|url| xxhash_rust::xxh3::xxh3_64(url.as_bytes()))
             .collect();
         let mut images = mm_hashes.iter();
+        let mut block_images: Vec<Vec<u64>> = Vec::new();
         let mut routing_token_ids = Vec::new();
         for &token_id in token_ids {
             if token_id == 99 {
-                let pad = dynamo_kv_hashing::multimodal::pad_value_for_mm_hash(*images.next()?);
+                let hash = *images.next()?;
+                let pad = dynamo_kv_hashing::multimodal::pad_value_for_mm_hash(hash);
+                let start = routing_token_ids.len() / 4;
                 routing_token_ids.extend([pad; 3]);
+                block_images.resize_with(routing_token_ids.len().div_ceil(4), Vec::new);
+                for block in &mut block_images[start..] {
+                    block.push(hash);
+                }
             } else {
                 routing_token_ids.push(token_id);
             }
@@ -748,7 +768,10 @@ impl dynamo_generate_format::ImageRouting for ThreeTokensPerImage {
         Some(ImageRoutingProjection {
             info: MmRoutingInfo {
                 routing_token_ids,
-                block_mm_infos: Vec::new(),
+                block_mm_infos: block_images
+                    .into_iter()
+                    .map(dynamo_kv_hashing::multimodal::BlockExtraInfo::for_padded_images)
+                    .collect(),
                 expanded_prompt_len,
             },
             mm_hashes,
@@ -809,7 +832,10 @@ fn content_parts_routing_matches_worker_events_and_preserves_execution_payload()
     let request_hashes = dynamo_kv_hashing::routing::compute_block_hash_for_seq(
         &mm.routing_token_ids,
         4,
-        dynamo_kv_hashing::routing::BlockHashOptions::default(),
+        dynamo_kv_hashing::routing::BlockHashOptions {
+            block_mm_infos: Some(&mm.block_mm_infos),
+            ..Default::default()
+        },
     );
     assert_eq!(request_hashes.len(), block_images.len());
     for (index, (tokens, images)) in worker_prompt.chunks(4).zip(&block_images).enumerate() {
@@ -830,6 +856,7 @@ fn content_parts_routing_matches_worker_events_and_preserves_execution_payload()
             index as u64,
             tokens,
             dynamo_kv_events::zmq_wire::StoredBlockOptions {
+                retain_image_hashes: true,
                 mm_extra_info,
                 image_token_id: Some(99),
                 ..Default::default()
@@ -967,6 +994,7 @@ fn content_parts_routing_matches_worker_events_and_preserves_execution_payload()
             0,
             &worker_tokens,
             dynamo_kv_events::zmq_wire::StoredBlockOptions {
+                retain_image_hashes: true,
                 mm_extra_info,
                 image_token_id: Some(99),
                 ..Default::default()

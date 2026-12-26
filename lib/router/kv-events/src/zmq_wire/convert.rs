@@ -139,6 +139,18 @@ pub fn convert_event(
                 ));
             }
 
+            // TRT-LLM can supply the same full-width labels as vLLM, but its
+            // request side hashes the normalized pads alone.
+            let (retain_image_hashes, block_mm_infos) = match block_mm_infos {
+                Some(super::BlockMmInfos::VllmExtraKeys(infos)) => (true, Some(infos)),
+                Some(super::BlockMmInfos::Explicit(infos)) => (false, Some(infos)),
+                None => (false, None),
+            };
+            let create_stored_blocks = if retain_image_hashes {
+                create_stored_blocks_for_source::<true>
+            } else {
+                create_stored_blocks_for_source::<false>
+            };
             let num_block_tokens = vec![block_size as u64; block_hashes.len()];
             let block_hashes_u64: Vec<u64> = block_hashes
                 .into_iter()
@@ -422,6 +434,8 @@ pub struct StoredBlockOptions<'a> {
     pub lookahead_tokens: Option<u32>,
     pub image_token_id: Option<u32>,
     pub video_token_id: Option<u32>,
+    /// Only vLLM requests retain image identity beyond the normalized pads.
+    pub retain_image_hashes: bool,
 }
 
 pub fn create_stored_block_from_parts(
@@ -430,23 +444,6 @@ pub fn create_stored_block_from_parts(
     token_ids: &[u32],
     options: StoredBlockOptions<'_>,
 ) -> KvCacheStoredBlockData {
-    let requires_exact_mm_mapping = options.video_token_id.is_some();
-    create_stored_block_from_parts_with_video_context(
-        kv_block_size,
-        block_hash,
-        token_ids,
-        options,
-        requires_exact_mm_mapping,
-    )
-}
-
-fn create_stored_block_from_parts_with_video_context(
-    kv_block_size: u32,
-    block_hash: u64,
-    token_ids: &[u32],
-    options: StoredBlockOptions<'_>,
-    requires_exact_mm_mapping: bool,
-) -> KvCacheStoredBlockData {
     let StoredBlockOptions {
         lora_name,
         cache_namespace,
@@ -454,25 +451,22 @@ fn create_stored_block_from_parts_with_video_context(
         lookahead_tokens,
         image_token_id,
         video_token_id,
+        retain_image_hashes,
     } = options;
 
     // Preserve the existing image-only run-order contract for models without
     // video support. Video-capable models always use exact modality-aware
     // mapping: an incremental vLLM batch can omit a later video placeholder
-    // even when a boundary block already carries its MM identity. Both
-    // canonical paths hash without block_mm_infos; ambiguous blocks preserve
-    // vLLM's native MM hash instead. SGLang events carry neither placeholder
-    // ids nor mm_extra_info and are unchanged.
+    // even when a boundary block already carries its MM identity.
+    let has_image =
+        mm_extra_info.is_some() && image_token_id.is_some_and(|id| token_ids.contains(&id));
     let normalized_tokens = match mm_extra_info.as_ref() {
-        Some(info) if requires_exact_mm_mapping && !info.mm_objects.is_empty() => {
+        Some(info) if video_token_id.is_some() && !info.mm_objects.is_empty() => {
             let mm_hashes: Vec<u64> = info.mm_objects.iter().map(|o| o.mm_hash).collect();
             normalize_mm_placeholder_runs(token_ids, image_token_id, video_token_id, &mm_hashes)
                 .map(|(tokens, _)| tokens)
         }
-        Some(info)
-            if image_token_id.is_some_and(|image_token_id| token_ids.contains(&image_token_id))
-                && !info.mm_objects.is_empty() =>
-        {
+        Some(info) if has_image && !info.mm_objects.is_empty() => {
             let mm_hashes: Vec<u64> = info.mm_objects.iter().map(|o| o.mm_hash).collect();
             normalize_mm_token_runs(
                 token_ids,
@@ -492,16 +486,24 @@ fn create_stored_block_from_parts_with_video_context(
         }
         _ => None,
     };
-    let fallback_mm_infos = if normalized_tokens.is_none() {
-        mm_extra_info.as_ref().map(|info| vec![Some(info.clone())])
+    // Ambiguous blocks keep native metadata. A normalized image block needs
+    // only the identity missing from the pads when the request also carries it.
+    let padded_info = mm_extra_info
+        .as_ref()
+        .filter(|_| retain_image_hashes && has_image && normalized_tokens.is_some())
+        .and_then(|info| {
+            BlockExtraInfo::for_padded_images(info.mm_objects.iter().map(|obj| obj.mm_hash))
+        });
+    let hash_info = if normalized_tokens.is_some() {
+        &padded_info
     } else {
-        None
+        &mm_extra_info
     };
     let tokens_hash = compute_block_hash_for_seq(
         normalized_tokens.as_deref().unwrap_or(token_ids),
         kv_block_size,
         BlockHashOptions {
-            block_mm_infos: fallback_mm_infos.as_deref(),
+            block_mm_infos: hash_info.is_some().then(|| std::slice::from_ref(hash_info)),
             lora_name,
             cache_namespace,
             lookahead_tokens,
@@ -537,11 +539,39 @@ pub fn create_stored_blocks(
     image_token_id: Option<u32>,
     video_token_id: Option<u32>,
 ) -> Vec<KvCacheStoredBlockData> {
+    create_stored_blocks_for_source::<false>(
+        kv_block_size,
+        token_ids,
+        num_block_tokens,
+        block_hashes,
+        lora_name,
+        cache_namespace,
+        warning_count,
+        block_mm_infos,
+        lookahead_tokens,
+        image_token_id,
+        video_token_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_stored_blocks_for_source<const RETAIN_IMAGE_HASHES: bool>(
+    kv_block_size: u32,
+    token_ids: &[u32],
+    num_block_tokens: &[u64],
+    block_hashes: &[u64],
+    lora_name: Option<&str>,
+    cache_namespace: Option<&str>,
+    warning_count: &Arc<AtomicU32>,
+    block_mm_infos: Option<&[Option<BlockExtraInfo>]>,
+    lookahead_tokens: Option<u32>,
+    image_token_id: Option<u32>,
+    video_token_id: Option<u32>,
+) -> Vec<KvCacheStoredBlockData> {
     let mut blocks: Vec<KvCacheStoredBlockData> = Vec::new();
 
     let mut token_offset: usize = 0;
     let append = lookahead_tokens.unwrap_or(0) as usize;
-    let requires_exact_mm_mapping = video_token_id.is_some();
 
     for (block_idx, (num_tokens_it, block_hash_it)) in
         num_block_tokens.iter().zip(block_hashes.iter()).enumerate()
@@ -574,7 +604,7 @@ pub fn create_stored_blocks(
             .and_then(|infos| infos.get(block_idx))
             .and_then(|opt| opt.clone());
 
-        blocks.push(create_stored_block_from_parts_with_video_context(
+        blocks.push(create_stored_block_from_parts(
             kv_block_size,
             *block_hash_it,
             tokens,
@@ -585,8 +615,8 @@ pub fn create_stored_blocks(
                 lookahead_tokens,
                 image_token_id,
                 video_token_id,
+                retain_image_hashes: RETAIN_IMAGE_HASHES,
             },
-            requires_exact_mm_mapping,
         ));
         token_offset += *num_tokens_it as usize;
     }
@@ -661,9 +691,51 @@ mod normalize_tests {
         assert!(normalize_mm_token_runs(&[99], image_token_id, &[]).is_none());
     }
 
-    /// A normalized vLLM block (image_token_id run + mm_hash) must hash
-    /// identically to the frontend's pad_value scheme. The parity the
-    /// consolidation rests on.
+    #[test]
+    fn vllm_marked_images_with_equal_pads_have_distinct_block_hashes() {
+        use crate::zmq_wire::{ExtraKeyItem, extra_keys_to_block_mm_infos};
+        use dynamo_kv_hashing::multimodal::mark_mm_hash_for_extra_key;
+
+        let a = 7_u64;
+        let b = a | (1 << 40);
+        assert_eq!(pad_value_for_mm_hash(a), pad_value_for_mm_hash(b));
+        let event = |id, hashes: &[u64]| {
+            let keys = hashes
+                .iter()
+                .map(|&hash| {
+                    ExtraKeyItem::Hash(format!("uuid:{}", mark_mm_hash_for_extra_key(hash)))
+                })
+                .collect();
+            let info = extra_keys_to_block_mm_infos(Some(vec![Some(keys)]))
+                .unwrap()
+                .remove(0);
+            let tokens = if hashes.len() == 1 {
+                [10, 99, 99, 20]
+            } else {
+                [99, 10, 99, 20]
+            };
+            let block = create_stored_block_from_parts(
+                4,
+                id,
+                &tokens,
+                StoredBlockOptions {
+                    retain_image_hashes: true,
+                    mm_extra_info: info,
+                    image_token_id: Some(99),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                block.mm_extra_info.unwrap().mm_objects[0].mm_hash,
+                hashes[0]
+            );
+            block.tokens_hash
+        };
+        assert_eq!(event(1, &[a]), event(2, &[a]));
+        assert_ne!(event(1, &[a]), event(3, &[b]));
+        assert_ne!(event(4, &[a, b]), event(5, &[b, a]));
+    }
+
     #[test]
     fn vllm_event_normalizes_to_frontend_pad_value_hash() {
         let block_size = 4u32;
@@ -683,19 +755,24 @@ mod normalize_tests {
             0xabcd,
             &vllm_tokens,
             StoredBlockOptions {
+                retain_image_hashes: true,
                 mm_extra_info: Some(mm_info),
                 image_token_id: Some(image_token_id),
                 ..Default::default()
             },
         );
 
-        // Frontend side: same tokens but image positions already pad_value,
-        // hashed WITHOUT block_mm_infos.
+        // The frontend carries the high bits alongside the unchanged pad tokens.
         let pad = pad_value_for_mm_hash(mm_hash);
         let frontend_tokens = vec![10u32, 20, pad, pad];
-        let expected =
-            compute_block_hash_for_seq(&frontend_tokens, block_size, BlockHashOptions::default())
-                [0];
+        let expected = compute_block_hash_for_seq(
+            &frontend_tokens,
+            block_size,
+            BlockHashOptions {
+                block_mm_infos: Some(&[BlockExtraInfo::for_padded_images([mm_hash])]),
+                ..Default::default()
+            },
+        )[0];
 
         assert_eq!(
             stored.tokens_hash, expected,

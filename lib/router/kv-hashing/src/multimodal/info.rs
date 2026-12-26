@@ -23,6 +23,27 @@ pub struct BlockExtraInfo {
     pub mm_objects: Vec<BlockMmObjectInfo>,
 }
 
+impl BlockExtraInfo {
+    /// Extra routing input for a normalized vLLM image block, in placeholder order.
+    ///
+    /// The pad tokens already encode the low 30 bits. Pair the remaining bits
+    /// with each object's block-local ordinal in those vacant bits, since the
+    /// block hasher sorts its extra inputs. Swapping two equal pads must still
+    /// change the hash. Never replace the original labels in the stored event.
+    pub fn for_padded_images(hashes: impl IntoIterator<Item = u64>) -> Option<Self> {
+        let mm_objects: Vec<_> = hashes
+            .into_iter()
+            .enumerate()
+            .filter(|&(_, hash)| hash > super::MM_PAD_HASH_MASK)
+            .map(|(index, hash)| BlockMmObjectInfo {
+                mm_hash: (hash & !super::MM_PAD_HASH_MASK) | index as u64,
+                offsets: Vec::new(),
+            })
+            .collect();
+        (!mm_objects.is_empty()).then_some(Self { mm_objects })
+    }
+}
+
 /// Request-level multimodal object information.
 /// Offsets are relative to the entire request token sequence.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

@@ -42,11 +42,98 @@ fn sglang_map_with_wide_tokens_and_spans_decodes() {
             .all(|&token| token == WIDE_TOKEN_SENTINEL)
     );
     let infos = block_mm_infos.expect("spans become per-block multimodal info");
+    let infos = infos.as_slice();
     assert!(infos[0].is_none() && infos[2].is_none());
     let image = infos[1].as_ref().expect("image block info");
     assert_eq!(image.mm_objects.len(), 1);
     assert_eq!(image.mm_objects[0].mm_hash, 0x0123456789abcdef);
     assert_eq!(image.mm_objects[0].offsets, vec![(0, 4)]);
+}
+
+#[test]
+fn trtllm_polling_keeps_pad_only_hash_with_full_image_keys() {
+    use dynamo_kv_hashing::multimodal::pad_value_for_mm_hash;
+
+    let hash = (1_u64 << 40) | 7;
+    let info = BlockExtraInfo {
+        mm_objects: vec![BlockMmObjectInfo {
+            mm_hash: hash,
+            offsets: vec![],
+        }],
+    };
+    let blocks = create_stored_blocks(
+        4,
+        &[10, 99, 99, 20],
+        &[4],
+        &[1],
+        None,
+        None,
+        &Default::default(),
+        Some(&[Some(info.clone())]),
+        None,
+        Some(99),
+        None,
+    );
+    let pad = pad_value_for_mm_hash(hash);
+    let expected = compute_block_hash_for_seq(&[10, pad, pad, 20], 4, Default::default());
+    assert_eq!(blocks[0].tokens_hash, expected[0]);
+    assert_eq!(blocks[0].mm_extra_info.as_ref(), Some(&info));
+}
+
+#[test]
+fn only_vllm_extra_keys_enable_image_hash_retention() {
+    use dynamo_kv_hashing::multimodal::{mark_mm_hash_for_extra_key, pad_value_for_mm_hash};
+    use serde_json::json;
+
+    let hash = (1_u64 << 40) | 7;
+    let pad = pad_value_for_mm_hash(hash);
+    let padded = [10, pad, pad, 20];
+    let expected = compute_block_hash_for_seq(&padded, 4, Default::default())[0];
+    let wide = compute_block_hash_for_seq(
+        &padded,
+        4,
+        BlockHashOptions {
+            block_mm_infos: Some(&[BlockExtraInfo::for_padded_images([hash])]),
+            ..Default::default()
+        },
+    )[0];
+    assert_ne!(wide, expected);
+    let keys = json!([[mark_mm_hash_for_extra_key(hash)]]);
+    let mut map = json!({
+        "type": "BlockStored", "block_hashes": [1], "block_size": 4,
+        "token_ids": [10, 99, 99, 20],
+    });
+    let normalize = |wire: &serde_json::Value| {
+        let raw = from_slice(&to_vec_named(wire).unwrap()).unwrap();
+        let event = ZmqEventNormalizer::new(4)
+            .with_image_token_id(Some(99))
+            .normalize(raw, 1, WorkerWithDpRank::new(1, 0))
+            .unwrap();
+        let KvCacheEventData::Stored(stored) = event.event.data else {
+            panic!("expected store")
+        };
+        stored.blocks[0].tokens_hash
+    };
+    map["extra_keys"] = keys.clone();
+    assert_eq!(normalize(&map), wide);
+    let tuple = json!([
+        "BlockStored",
+        [1],
+        null,
+        [10, 99, 99, 20],
+        4,
+        null,
+        "GPU",
+        null,
+        keys
+    ]);
+    assert_eq!(normalize(&tuple), wide);
+
+    // Explicit block metadata takes precedence, including on the TRT-LLM relay.
+    map["block_mm_infos"] = json!([{"mm_objects": [{"mm_hash": hash, "offsets": []}]}]);
+    assert_eq!(normalize(&map), expected);
+    map.as_object_mut().unwrap().remove("extra_keys");
+    assert_eq!(normalize(&map), expected);
 }
 
 #[test]
