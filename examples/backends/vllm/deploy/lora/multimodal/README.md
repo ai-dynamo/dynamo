@@ -284,8 +284,8 @@ curl -X POST http://localhost:8000/v1/chat/completions -H "Content-Type: applica
 | `DYN_REQUEST_PLANE` | Transport plane (TCP for multimodal to avoid NATS 1MB limit) | `tcp` |
 | `DYN_LORA_ENABLED` | Enable LoRA support | `true` |
 | `DYN_LORA_PATH` | Local cache path for LoRA files | `/tmp/dynamo_loras_multimodal` |
-| `DYN_SYSTEM_ENABLED` | Enable system management API | `true` |
-| `DYN_SYSTEM_PORT` | Port for LoRA management API | `9090` |
+| `DYN_SYSTEM_ENABLED` | Deprecated and ignored; `DYN_SYSTEM_PORT` controls the system management API | `true` |
+| `DYN_SYSTEM_PORT` | Port for the system and LoRA management API; a positive value enables it | `9090` |
 | `AWS_ENDPOINT` | MinIO/S3 endpoint URL | `http://minio:9000` |
 | `AWS_ACCESS_KEY_ID` | MinIO access key | From secret |
 | `AWS_SECRET_ACCESS_KEY` | MinIO secret key | From secret |

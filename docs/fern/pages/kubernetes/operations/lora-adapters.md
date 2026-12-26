@@ -74,7 +74,7 @@ The following Kubernetes and local workflows use vLLM. For the aggregated SGLang
   </Step>
 
   <Step title="Deploy a LoRA-enabled worker">
-    Enable LoRA on the **worker**: set LoRA and system API environment variables, and pass vLLM LoRA flags in `args:`. `DYN_SYSTEM_ENABLED` and `DYN_SYSTEM_PORT` expose load/unload on the worker system port.
+    Enable LoRA on the **worker**: set LoRA and system API environment variables, and pass vLLM LoRA flags in `args:`. A positive `DYN_SYSTEM_PORT` exposes load/unload on the worker system port.
 
     Adapted from the [`agg_lora.yaml` example](https://github.com/ai-dynamo/dynamo/blob/main/examples/backends/vllm/deploy/lora/agg_lora.yaml):
 
@@ -110,8 +110,6 @@ The following Kubernetes and local workflows use vLLM. For the aggregated SGLang
                 value: "true"
               - name: DYN_LORA_PATH
                 value: /tmp/dynamo_loras
-              - name: DYN_SYSTEM_ENABLED
-                value: "true"
               - name: DYN_SYSTEM_PORT
                 value: "9090"
               command:
@@ -144,8 +142,8 @@ The following Kubernetes and local workflows use vLLM. For the aggregated SGLang
     |----------|-------------|---------|
     | `DYN_LORA_ENABLED` | Enable LoRA adapter support | `false` |
     | `DYN_LORA_PATH` | Local cache directory for downloaded LoRAs | `~/.cache/dynamo_loras` |
-    | `DYN_SYSTEM_ENABLED` | Expose worker load/unload API | `false` |
-    | `DYN_SYSTEM_PORT` | System API port | — |
+    | `DYN_SYSTEM_PORT` | System API port. Set a positive port to expose the worker load/unload API; a negative value disables it. | `-1` (disabled) |
+    | `DYN_SYSTEM_ENABLED` | Deprecated and ignored. `DYN_SYSTEM_PORT` controls the system API. | — |
     | `AWS_ACCESS_KEY_ID` | S3 access key from the environment credential provider | — |
     | `AWS_SECRET_ACCESS_KEY` | S3 secret key from the environment credential provider | — |
     | `AWS_PROFILE` | Shared AWS configuration and credentials profile | `default` |
@@ -307,7 +305,6 @@ The following Kubernetes and local workflows use vLLM. For the aggregated SGLang
     ```bash
     export DYN_LORA_ENABLED=true
     export DYN_LORA_PATH=/tmp/dynamo_loras
-    export DYN_SYSTEM_ENABLED=true
     export DYN_SYSTEM_PORT=8081
 
     python -m dynamo.frontend &

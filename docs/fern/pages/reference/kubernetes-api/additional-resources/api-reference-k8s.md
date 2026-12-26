@@ -5110,9 +5110,9 @@ This filter follows the operator's namespace naming contract. A separate deploym
 
 | Variable | Purpose | Default | Type |
 | --- | --- | --- | --- |
-| `DYN_SYSTEM_ENABLED` | Enables the system HTTP server for health checks and metrics | `true` | `string` (boolean) |
+| `DYN_SYSTEM_ENABLED` | Deprecated and ignored by the runtime. `DYN_SYSTEM_PORT` alone controls the system HTTP server. | `true` | `string` (boolean) |
 | `DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS` | Endpoints whose health status is used for readiness | `["generate"]` | `string` (JSON array) |
-| `DYN_SYSTEM_PORT` | Port for the system HTTP server (health, metrics) | `9090` | `int` |
+| `DYN_SYSTEM_PORT` | Port for the system HTTP server (health, metrics). This value alone enables the server: a negative value disables it, `0` binds a random free port, and a positive value binds that port. | `9090` | `int` |
 | `DYN_HEALTH_CHECK_ENABLED` | Disables the legacy health check mechanism in favor of the system server | `false` | `string` (boolean) |
 | `NIXL_TELEMETRY_ENABLE` | Set to `y` to enable transfer telemetry. When unset, the engine decides whether to collect statistics. | Unset for workloads created by operator 1.9.0 or later. Earlier or unknown origins default to `n` where the engine and runtime share a container. | `string` |
 | `NIXL_TELEMETRY_EXPORTER` | Set to `prometheus` to expose transfer metrics. | Unset | `string` |
