@@ -80,7 +80,8 @@ spec:
           memory: "120Gi"
           gpu: "8"
       envs:
-        # Required: exposes the :9090 system server that serves the
+        # Deprecated and ignored by the runtime; the operator-injected
+        # DYN_SYSTEM_PORT=9090 exposes the :9090 system server that serves the
         # /engine/control/scale_elastic_ep and /engine/control/is_scaling_elastic_ep
         # routes registered by the SGLang worker.
         - name: DYN_SYSTEM_ENABLED
