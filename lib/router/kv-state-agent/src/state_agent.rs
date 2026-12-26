@@ -35,7 +35,8 @@ use dynamo_kv_events::event::{KvCacheEvent, KvCacheEventData};
 use dynamo_kv_events::placement::PlacementEvent;
 use dynamo_kv_events::residency::{ResidencyDomain, ResidencyOwner, StorageTier};
 use dynamo_kv_events::zmq_wire::{
-    EventDedupFilter, EventDedupPolicy, KvEventOwnership, ZmqEventFilterReason, ZmqEventNormalizer,
+    EventDedupFilter, EventDedupPolicy, KvEventOwnership, TokenlessFillConfig,
+    ZmqEventFilterReason, ZmqEventNormalizer,
 };
 use dynamo_kv_indexer::host::{
     CanonicalIdentityMaterial, ExplicitIdentityMap, KvIndexerMetrics, KvStateAgentIdentity,
@@ -121,6 +122,7 @@ impl KvStateAgentVllmSource {
             .with_video_token_id(self.video_token_id)
             .with_engine_owned_mm_identity(self.engine_owned_mm_identity)
             .with_mm_request_cache_scope(self.mm_request_cache_scope)
+            .with_tokenless_fill(TokenlessFillConfig::from_env())
     }
 }
 

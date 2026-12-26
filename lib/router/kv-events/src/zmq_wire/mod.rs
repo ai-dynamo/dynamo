@@ -33,6 +33,9 @@ mod mm_labels;
 mod snapshot;
 #[cfg(test)]
 mod tests;
+mod tokenless_fill;
+#[cfg(test)]
+mod tokenless_fill_tests;
 mod trtllm;
 mod types;
 
@@ -46,6 +49,7 @@ pub use extra_keys::{
 };
 pub use filter::KvCacheSpecKind;
 pub use snapshot::ZmqNormalizerSnapshot;
+pub use tokenless_fill::TokenlessFillConfig;
 pub use trtllm::IMAGE_ROUTING_UUID_PREFIX;
 pub use types::{
     BlockHashValue, ExtraKeyItem, KvEventBatch, KvEventOwnership, KvTokenIds, Locality, RawKvEvent,
@@ -131,6 +135,12 @@ pub struct ZmqEventNormalizer {
     /// so repeated stores of a recurrent group are not counted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     idempotent_stores: bool,
+    /// Device-tier block identities that index the tokenless host-tier stores of vLLM's lazy CPU
+    /// offload. See [`Self::with_tokenless_fill`]. Derived from the stream, so a snapshot leaves
+    /// it out and a restored normalizer starts it empty with the default configuration; a clone
+    /// keeps the configuration and starts it empty.
+    #[serde(skip)]
+    tokenless_fill: tokenless_fill::TokenlessFill,
 }
 
 const STORAGE_TIERS: usize = 4;
@@ -232,6 +242,7 @@ impl ZmqEventNormalizer {
             recurrent_presence: FxHashMap::default(),
             recurrent_copies: FxHashMap::default(),
             idempotent_stores: false,
+            tokenless_fill: tokenless_fill::TokenlessFill::default(),
         }
     }
 
@@ -251,7 +262,17 @@ impl ZmqEventNormalizer {
             recurrent_presence: FxHashMap::default(),
             recurrent_copies: FxHashMap::default(),
             idempotent_stores: false,
+            tokenless_fill: tokenless_fill::TokenlessFill::default(),
         }
+    }
+
+    /// Index tokenless host-tier stores, which vLLM's lazy CPU offload publishes, under the
+    /// identity conversion gave the device-tier store of the same block (see `tokenless_fill`).
+    /// On by default, recording device-tier stores from the first event. Engine sources pass
+    /// [`TokenlessFillConfig::from_env`]; a normalizer restored from a snapshot needs it again.
+    pub fn with_tokenless_fill(mut self, config: TokenlessFillConfig) -> Self {
+        self.tokenless_fill = tokenless_fill::TokenlessFill::new(config);
+        self
     }
 
     /// Opt in only when every downstream consumer supports recurrent checkpoints.
@@ -617,7 +638,23 @@ impl ZmqEventNormalizer {
                 if !self.engine_mm.prepare_store(&mut raw, worker, tier) {
                     return Some(empty_removal(event_id, worker, tier));
                 }
-                let mut event = convert(raw)?;
+                let filled = self.tokenless_fill.fill_host_store(
+                    &raw,
+                    tier,
+                    event_id,
+                    worker,
+                    self.kv_block_size,
+                );
+                let mut event = match filled {
+                    Some(event) => event,
+                    None => convert(raw)?,
+                };
+                // Recorded in engine hashes, before translation, as host copies name them.
+                if tier == StorageTier::Device
+                    && let KvCacheEventData::Stored(store) = &event.event.data
+                {
+                    self.tokenless_fill.record_device_store(worker, store);
+                }
                 if !self.engine_mm.translate_store(&mut event, worker, tier) {
                     event.event.data = KvCacheEventData::Removed(KvCacheRemoveData {
                         block_hashes: Vec::new(),
@@ -625,13 +662,20 @@ impl ZmqEventNormalizer {
                 }
                 Some(event)
             }
-            RawKvEvent::BlockRemoved { .. } => {
+            RawKvEvent::BlockRemoved {
+                ref block_hashes, ..
+            } => {
+                if tier == StorageTier::Device {
+                    self.tokenless_fill
+                        .forget_device_blocks(worker, block_hashes);
+                }
                 let mut event = convert(raw)?;
                 self.engine_mm.translate_remove(&mut event, worker, tier);
                 Some(event)
             }
             RawKvEvent::AllBlocksCleared { .. } => {
                 self.engine_mm.clear(worker);
+                self.tokenless_fill.clear(worker);
                 convert(raw)
             }
             RawKvEvent::Ignored => None,

@@ -798,6 +798,17 @@ pub mod router {
     /// `EventPlaneSubjectBus` + `BatchedStateSyncHandle` path instead of the legacy
     /// `sequence.rs` publisher/ingress tasks. Defaults to `false`.
     pub const DYN_ENABLE_SEQUENCE_REPLICA_SYNC_V2: &str = "DYN_ENABLE_SEQUENCE_REPLICA_SYNC_V2";
+
+    /// Index the tokenless host-tier stores of vLLM's lazy CPU offload under the identity of the
+    /// device-tier store of the same block. On by default; a falsy value turns it off. Read where
+    /// a KV event normalizer is built: the worker's KV event publisher, the standalone indexer
+    /// and the KV state agent.
+    pub const DYN_KV_EVENTS_FILL_TOKENLESS_OFFLOAD_STORES: &str =
+        "DYN_KV_EVENTS_FILL_TOKENLESS_OFFLOAD_STORES";
+
+    /// Most device-tier blocks per worker rank whose identity that fill keeps; defaults to
+    /// 4,194,304. A positive integer.
+    pub const DYN_KV_EVENTS_TOKENLESS_FILL_CAPACITY: &str = "DYN_KV_EVENTS_TOKENLESS_FILL_CAPACITY";
 }
 
 /// Request plane transport environment variables
@@ -1255,6 +1266,8 @@ mod tests {
             router::DYN_ROUTER_POLICY_CONFIG,
             router::DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS,
             router::DYN_ENABLE_SEQUENCE_REPLICA_SYNC_V2,
+            router::DYN_KV_EVENTS_FILL_TOKENLESS_OFFLOAD_STORES,
+            router::DYN_KV_EVENTS_TOKENLESS_FILL_CAPACITY,
             request_plane::DYN_REQUEST_PLANE,
             request_plane::DYN_REQUEST_PLANE_CODEC,
             response_plane::DYN_RESPONSE_PLANE,

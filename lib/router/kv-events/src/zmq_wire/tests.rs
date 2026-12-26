@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use rmp_serde::{from_slice, to_vec, to_vec_named};
+use rstest::rstest;
 use serde::Serialize;
 use serde_bytes::ByteBuf;
 
@@ -2986,32 +2987,75 @@ fn malformed_checkpoint_store_is_filtered_before_it_takes_an_event_id() {
 /// vLLM's CPU offload tier publishes a HostPinned placeholder with the same hash,
 /// no parent and no salt (ai-dynamo/dynamo#18052). It is a lower-tier copy of
 /// the salted GPU block, so the salted chain must keep inheriting the namespace.
-#[test]
-fn test_host_pinned_unsalted_copy_keeps_cache_namespace() {
+/// The placeholder itself stays unsalted. With the tokenless fill it is indexed
+/// as the GPU block it copies, namespace included; without, it indexes nothing.
+#[rstest]
+#[case::without_fill(false, None)]
+#[case::with_fill(true, Some("tenant-a"))]
+fn test_host_pinned_unsalted_copy_keeps_cache_namespace(
+    #[case] fill: bool,
+    #[case] indexed_namespace: Option<&str>,
+) {
     let worker = WorkerWithDpRank::new(7, 0);
-    let mut normalizer = ZmqEventNormalizer::new(2);
+    let config = if fill {
+        TokenlessFillConfig::default()
+    } else {
+        TokenlessFillConfig::disabled()
+    };
+    let mut normalizer = ZmqEventNormalizer::new(2).with_tokenless_fill(config);
+    let cpu_placeholder = |block_hash| {
+        let mut placeholder = namespaced_block_stored(block_hash, None, None, "CPU");
+        if let RawKvEvent::BlockStored { token_ids, .. } = &mut placeholder {
+            token_ids.clear();
+        }
+        placeholder
+    };
+    // The fill records device blocks once the source has published a placeholder.
+    assert!(
+        normalizer
+            .normalize(cpu_placeholder(9), 1, worker)
+            .is_some()
+    );
 
     let salted_gpu = namespaced_block_stored(1, None, Some("tenant-a"), "GPU");
-    assert!(normalizer.preprocess(salted_gpu, worker).is_some());
+    assert!(normalizer.normalize(salted_gpu, 2, worker).is_some());
 
-    let mut cpu_placeholder = namespaced_block_stored(1, None, None, "CPU");
-    if let RawKvEvent::BlockStored { token_ids, .. } = &mut cpu_placeholder {
-        token_ids.clear();
-    }
     let cpu_placeholder = normalizer
-        .preprocess(cpu_placeholder, worker)
+        .preprocess(cpu_placeholder(1), worker)
         .expect("CPU placeholder must still be applied");
     let RawKvEvent::BlockStored {
         cache_namespace, ..
-    } = cpu_placeholder
+    } = &cpu_placeholder
     else {
         panic!("expected BlockStored");
     };
-    assert_eq!(cache_namespace, None);
+    assert_eq!(*cache_namespace, None);
     assert!(matches!(
         &normalizer.cache_namespaces[&(worker, 1)],
         CacheNamespaceState::Namespaced(ns) if ns.as_ref() == "tenant-a"
     ));
+    let cpu_copy = normalizer
+        .normalize_preprocessed(cpu_placeholder, 3, worker)
+        .expect("CPU placeholder converts");
+    let KvCacheEventData::Stored(cpu_copy) = cpu_copy.event.data else {
+        panic!("expected a store");
+    };
+    let indexed: Vec<_> = cpu_copy
+        .blocks
+        .iter()
+        .map(|block| block.tokens_hash)
+        .collect();
+    let expected: Vec<_> = indexed_namespace
+        .map(|namespace| {
+            let options = BlockHashOptions {
+                cache_namespace: Some(namespace),
+                ..Default::default()
+            };
+            compute_block_hash_for_seq(&[10, 11], 2, options)[0]
+        })
+        .into_iter()
+        .collect();
+    assert_eq!(indexed, expected);
 
     let gpu_child = namespaced_block_stored(2, Some(1), None, "GPU");
     let child = normalizer
