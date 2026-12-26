@@ -1207,7 +1207,7 @@ class DynamoVllmConfig(ConfigBase):
             )
 
     def _validate_text_mode_lora(self) -> None:
-        if not self.use_vllm_tokenizer or self.embedding_worker:
+        if not self.use_vllm_tokenizer or self.embedding_worker or self.headless:
             return
         if self.disaggregation_mode not in (
             DisaggregationMode.AGGREGATED,

@@ -92,7 +92,7 @@ For development, use the [devcontainer](https://github.com/ai-dynamo/dynamo/tree
 | **GB200 Support** | ✅ | Container functional on main |
 
 > [!NOTE]
-> vLLM LoRA support applies to generative workers. `--enable-lora` cannot be combined with `--endpoint-types realtime` or `--classify-worker`; embedding and other pooling workers do not expose the LoRA lifecycle endpoints.
+> vLLM LoRA support applies to generative workers. `--enable-lora` cannot be combined with `--endpoint-types realtime`, `--classify-worker` or `--use-vllm-tokenizer`; embedding and other pooling workers do not expose the LoRA lifecycle endpoints.
 
 ## Feature Interactions
 
