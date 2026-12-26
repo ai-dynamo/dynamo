@@ -1073,6 +1073,7 @@ impl PrefillRouter {
         }
 
         let mut selected_prefill_worker = None;
+        let ingress_at = std::time::Instant::now();
         let prefill_result = async {
             let dispatched = self
                 .dispatch_prefill(
@@ -1091,8 +1092,15 @@ impl PrefillRouter {
             {
                 lc.sent(worker);
             }
-            self.finish_prefill_dispatch(&req, dispatched, prefill_phase_barrier)
-                .await
+            self.finish_prefill_dispatch(
+                &req,
+                dispatched,
+                prefill_phase_barrier,
+                handoff,
+                engine_ctx.clone(),
+                ingress_at,
+            )
+            .await
         }
         .await;
         let RemotePrefill {
@@ -1270,6 +1278,9 @@ impl PrefillRouter {
         request: &PreprocessedRequest,
         dispatch: PrefillDispatch<PreparedPrefill>,
         prefill_phase_barrier: OwnedSemaphorePermit,
+        handoff: EncoderHandoff,
+        client: Arc<dyn AsyncEngineContext>,
+        ingress_at: std::time::Instant,
     ) -> Result<RemotePrefill> {
         let PrefillDispatch {
             metadata: prepared,
@@ -1294,18 +1305,34 @@ impl PrefillRouter {
             )
         } else {
             drop(prefill_phase_barrier);
-            match Self::consume_prefill_stream(stream, tracker, self.task_guard.clone()).await? {
+            let pre_handoff_cancel = (prepared.supports_cancel_anytime
+                && handoff != EncoderHandoff::MustConsume)
+                .then_some(client);
+            match Self::consume_prefill_stream_with_cancel(
+                stream,
+                tracker,
+                self.task_guard.clone(),
+                pre_handoff_cancel,
+            )
+            .await?
+            {
                 PrefillCompletion::Handoff {
                     result,
                     worker_link,
                     completion,
                 } => {
                     let outcome = match extract_bootstrap_info(&result.disaggregated_params) {
-                        Some(bootstrap_info) => PrefillOutcome::Bootstrap {
-                            bootstrap_info,
-                            worker_id: prepared.worker_id,
-                            prefill_dp_rank: prepared.prefill_dp_rank,
-                        },
+                        Some(bootstrap_info) => {
+                            crate::metrics::observe_prefill_decode_defer(
+                                &self.model_name,
+                                ingress_at.elapsed(),
+                            );
+                            PrefillOutcome::Bootstrap {
+                                bootstrap_info,
+                                worker_id: prepared.worker_id,
+                                prefill_dp_rank: prepared.prefill_dp_rank,
+                            }
+                        }
                         None => PrefillOutcome::Completed {
                             result,
                             worker_id: prepared.worker_id,

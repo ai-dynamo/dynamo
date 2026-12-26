@@ -21,7 +21,9 @@ use dynamo_http_server::server::{build_tls_acceptor, listen_socket_addr};
 use dynamo_metrics::frontend_perf::ensure_frontend_perf_metrics_registered_prometheus;
 use dynamo_metrics::request::{Metrics, Registry};
 use dynamo_model_card::local_model::LocalModel;
-use dynamo_router_host::metrics::{RoutingOverheadMetrics, register_router_queue_metrics};
+use dynamo_router_host::metrics::{
+    RoutingOverheadMetrics, register_prefill_router_metrics, register_router_queue_metrics,
+};
 use dynamo_runtime::DistributedRuntime;
 use dynamo_runtime::config::env_is_truthy;
 use dynamo_runtime::config::environment_names::llm as env_llm;
@@ -253,11 +255,15 @@ impl FrontendCore {
         let router_overhead = config
             .router_id
             .map(|router_id| RoutingOverheadMetrics::register(&registry, router_id));
-        let optional: [(&str, Result<(), String>); 7] = [
+        let optional: [(&str, Result<(), String>); 8] = [
             // Updated by KvScheduler on enqueue, update and free.
             (
                 "router queue",
                 register_router_queue_metrics(&registry).map_err(|e| e.to_string()),
+            ),
+            (
+                "prefill router",
+                register_prefill_router_metrics(&registry).map_err(|e| e.to_string()),
             ),
             (
                 "routing overhead",

@@ -802,7 +802,7 @@ impl Protocol for Adapter {
                 .as_ref()
                 .is_some_and(|meta| meta.finish_reason.is_some()),
             Some(Item::Error(_)) => true,
-            None => false,
+            Some(Item::PrefillStarted(_)) | None => false,
         }
     }
 
