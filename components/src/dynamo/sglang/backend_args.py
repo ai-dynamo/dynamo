@@ -166,7 +166,11 @@ class DynamoSGLangArgGroup(ArgGroup):
             flag_name="--enable-rl",
             env_var="DYN_SGL_ENABLE_RL",
             default=False,
-            help="Enable RL metadata upload support.",
+            help=(
+                "Enable RL request handling: upload per-request metadata "
+                "(nvext.metadata_upload) and use SGLang's default sampling params "
+                "for token-in requests. Registers no engine routes; use --engine-route."
+            ),
         )
         add_argument(
             g,
