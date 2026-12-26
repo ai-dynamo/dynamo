@@ -470,7 +470,7 @@ impl crate::host::WorkerSelectionPolicyHostExt for WorkerSelectionPolicy {
         let cache_snapshot = request.cache_snapshot();
         let has_eligible_worker = match prepared {
             Some(prepared) => {
-                // Whether any row is left once the kernel dropped full workers' rows.
+                // Whether any row is left once the kernel dropped full ranks' rows.
                 let has_eligible_worker = !prepared.rows.is_empty();
                 state.adopt_prepared(request, &cache_snapshot, source, prepared)?;
                 has_eligible_worker
@@ -979,9 +979,8 @@ impl PreparedRows {
         self.stale_loads = Some(stale.iter().copied().collect());
     }
 
-    /// Drop the rows `keep` refuses, keeping the rest in order: the kernel removes the rows of
-    /// workers whose every rank is past the reject thresholds at selection, after the rows
-    /// were built. A policy recounts the best eligible cached prefix from the rows it adopts.
+    /// Drop the rows `keep` refuses, keeping the rest in order: the kernel removes the row of
+    /// each rank past the reject thresholds at selection, after the rows were built. A policy recounts the best eligible cached prefix from the rows it adopts.
     pub fn retain(&mut self, keep: impl FnMut(&CandidateData) -> bool) {
         self.rows.retain(keep);
     }

@@ -72,9 +72,8 @@ impl<'a> RoutingEligibility<'a> {
         }
     }
 
-    /// Skip workers whose every rank the request's load projection found past the host's
-    /// reject thresholds, exactly like one in the host's overloaded set. The projection pass
-    /// counts full ranks per worker; selection only consults the count.
+    /// Skip ranks the request's load projection found past the host's reject thresholds.
+    /// The projection also counts full ranks per worker to skip fully overloaded workers.
     #[inline]
     pub(crate) fn with_full_worker_ranks(mut self, full_ranks: &'a FullRankCounts) -> Self {
         if !full_ranks.is_empty() {
@@ -84,16 +83,20 @@ impl<'a> RoutingEligibility<'a> {
     }
 
     /// Whether every one of the worker's `dp_size` ranks is past the reject thresholds.
-    // TODO: Look into rank granularity: the projection pass already judges every rank, so
-    // selection could skip a full rank instead of a worker whose every rank is full.
     #[inline]
     pub(crate) fn is_worker_full(&self, worker_id: WorkerId, dp_size: u32) -> bool {
         self.reject
             .is_some_and(|check| check.full_ranks.worker_is_full(worker_id, dp_size))
     }
 
-    /// Whether some worker has a rank past the reject thresholds, so selection skips any
-    /// worker whose every rank is.
+    /// Whether the request's load projection found this rank past the reject thresholds.
+    #[inline]
+    pub(crate) fn is_rank_full(&self, worker: WorkerWithDpRank) -> bool {
+        self.reject
+            .is_some_and(|check| check.full_ranks.rank_counted_full(worker))
+    }
+
+    /// Whether some worker has a rank past the reject thresholds.
     #[inline]
     pub(crate) fn skips_full_workers(&self) -> bool {
         self.reject.is_some()
@@ -253,9 +256,7 @@ impl<'a> RoutingEligibility<'a> {
             });
         }
 
-        if self.is_worker_overloaded(worker.worker_id)
-            || self.is_worker_full(worker.worker_id, config.data_parallel_size())
-        {
+        if self.is_worker_overloaded(worker.worker_id) || self.is_rank_full(worker) {
             return Err(WorkerEligibilityError::WorkerOverloaded {
                 worker_id: worker.worker_id,
             });
@@ -279,6 +280,9 @@ impl<'a> RoutingEligibility<'a> {
             };
             return predicate(worker, config);
         }
+
+        let mut predicate =
+            |worker, config: &C| !self.is_rank_full(worker) && predicate(worker, config);
 
         if let Some(target) = self.affinity_target {
             let Some(config) = workers.get(&target.worker_id) else {
@@ -373,8 +377,7 @@ impl<'a> RoutingEligibility<'a> {
         let ranks = config.data_parallel_start_rank()
             ..config.data_parallel_start_rank() + config.data_parallel_size();
         // A target that names a full rank stops restricting selection, even while another rank
-        // keeps the worker below the reject thresholds. Selection itself still skips only full
-        // workers (see the TODO on `is_worker_full`).
+        // keeps the worker below the reject thresholds.
         target.dp_rank.map_or(!ranks.is_empty(), |rank| {
             ranks.contains(&rank)
                 && !self.reject.is_some_and(|check| {

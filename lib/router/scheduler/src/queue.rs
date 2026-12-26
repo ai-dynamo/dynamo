@@ -4098,7 +4098,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepared_rows_drop_only_workers_whose_every_rank_is_full() {
+    async fn prepared_rows_drop_full_workers() {
         let prepared_queue = make_prepared_queue_with(2, 2, false, Box::new(LeastLoaded));
         let queue = &prepared_queue.queue;
         *prepared_queue.reject.lock().unwrap() = half_budget_reject();
@@ -4126,6 +4126,108 @@ mod tests {
             Err(KvSchedulerError::AllEligibleWorkersOverloaded)
         ));
         assert_eq!(prepared_queue.prepared_selections(), 3);
+    }
+
+    struct HighestOverlapRecordingCandidates(Arc<StdMutex<Vec<WorkerWithDpRank>>>);
+
+    impl dynamo_worker_selection::WorkerPicker for HighestOverlapRecordingCandidates {
+        fn required_worker_inputs(&self) -> WorkerInputs {
+            WorkerInputs::CACHE
+        }
+
+        fn pick(
+            &self,
+            _request: &dynamo_worker_selection::WorkerSelectionRequest<'_>,
+            input: dynamo_worker_selection::WorkerInputView<'_>,
+        ) -> Result<usize, dynamo_worker_selection::WorkerSelectionPolicyError> {
+            self.0.lock().unwrap().extend(
+                input
+                    .candidates()
+                    .iter()
+                    .map(|candidate| candidate.worker()),
+            );
+            Ok(input
+                .cache()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .max_by(|(_, left), (_, right)| {
+                    left.device_overlap_blocks()
+                        .total_cmp(&right.device_overlap_blocks())
+                })
+                .map(|(row, _)| row)
+                .unwrap())
+        }
+    }
+
+    /// A full rank's prepared row never reaches the policy, even when it caches the longest
+    /// prefix and another rank of its worker has room.
+    #[tokio::test]
+    async fn prepared_rows_drop_a_full_rank_of_a_worker_with_room() {
+        rows_drop_a_full_rank_of_a_worker_with_room(true).await;
+    }
+
+    #[tokio::test]
+    async fn fresh_rows_drop_a_full_rank_of_a_worker_with_room() {
+        rows_drop_a_full_rank_of_a_worker_with_room(false).await;
+    }
+
+    async fn rows_drop_a_full_rank_of_a_worker_with_room(prepare: bool) {
+        let offered = Arc::new(StdMutex::new(Vec::new()));
+        let prepared_queue = make_prepared_queue_with(
+            2,
+            2,
+            false,
+            Box::new(HighestOverlapRecordingCandidates(Arc::clone(&offered))),
+        );
+        let queue = &prepared_queue.queue;
+        *prepared_queue.reject.lock().unwrap() = half_budget_reject();
+        let full_rank = WorkerWithDpRank::new(0, 0);
+        hold_prefill(queue, "held", full_rank, 48).await;
+        offered.lock().unwrap().clear();
+
+        let (mut request, rx) = make_request("request", 16);
+        request.overlap.tier_overlap_blocks.device =
+            FxHashMap::from_iter([(full_rank, 3), (WorkerWithDpRank::new(0, 1), 1)]);
+        if prepare {
+            let prepared = queue.prepare_candidates(&request, None);
+            enqueue_prepared(queue, request, prepared).await;
+        } else {
+            enqueue_prepared(queue, request, None).await;
+        }
+        let selected = rx.await.unwrap().unwrap().response.best_worker;
+
+        let offered = offered.lock().unwrap();
+        assert!(!offered.contains(&full_rank), "offered {offered:?}");
+        assert!(
+            offered.contains(&WorkerWithDpRank::new(0, 1)),
+            "offered {offered:?}"
+        );
+        assert_eq!(selected, WorkerWithDpRank::new(0, 1));
+        assert_eq!(prepared_queue.prepared_selections(), usize::from(prepare));
+    }
+
+    #[tokio::test]
+    async fn pinned_full_rank_is_rejected_while_its_sibling_has_room() {
+        let prepared_queue = make_prepared_queue_with(1, 2, false, Box::new(LeastLoaded));
+        let queue = &prepared_queue.queue;
+        *prepared_queue.reject.lock().unwrap() = half_budget_reject();
+        let full_rank = WorkerWithDpRank::new(0, 0);
+        hold_prefill(queue, "held", full_rank, 48).await;
+
+        let (mut request, rx) = make_request("pinned-full", 16);
+        request.pinned_worker = Some(full_rank);
+        queue.enqueue(request).await;
+        assert!(matches!(
+            rx.await.unwrap(),
+            Err(KvSchedulerError::PinnedWorkerOverloaded { worker_id: 0 })
+        ));
+
+        let sibling = WorkerWithDpRank::new(0, 1);
+        let (mut request, rx) = make_request("pinned-sibling", 16);
+        request.pinned_worker = Some(sibling);
+        queue.enqueue(request).await;
+        assert_eq!(rx.await.unwrap().unwrap().response.best_worker, sibling);
     }
 
     #[tokio::test]
