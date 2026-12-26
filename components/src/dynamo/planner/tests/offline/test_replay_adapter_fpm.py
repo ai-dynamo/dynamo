@@ -432,6 +432,113 @@ def test_replay_engine_caps_keeps_single_rank_defaults():
 
 
 @pytest.mark.parametrize(
+    "source, resolved_dp",
+    [
+        ("engine", 2),
+        ("metadata", 2),
+        ("metadata", 1),
+        ("dp1-metadata", 1),
+        ("default", 1),
+    ],
+    ids=[
+        "canonical",
+        "matching-metadata",
+        "resolved-mismatch",
+        "explicit-mismatch",
+        "metadata-default",
+    ],
+)
+def test_offline_dp_decode_checks_timing_source_before_bootstrap(
+    monkeypatch, source, resolved_dp
+):
+    decode_calls = []
+
+    class Session:
+        def __init__(self, config):
+            self.config = dict(config)
+            if source != "default" and config["worker_type"] == "decode":
+                self.config["attention_dp"] = resolved_dp
+
+        def predict_prefill(self, batch_size, isl, prefix):
+            return 2.0 + isl * 0.01
+
+        def predict_decode(self, batch_size, isl, osl):
+            decode_calls.append((batch_size, isl))
+            return 8.0 + batch_size * 0.1 + isl * 0.002
+
+    monkeypatch.setattr(replay_planner, "create_session", Session)
+
+    def timing_config(role, ranks):
+        return {
+            "model": "example/model",
+            "system": "h200_sxm",
+            "backend": "vllm",
+            "worker_type": role,
+            "attention_dp": ranks,
+        }
+
+    def args(role, ranks):
+        engine = {
+            "worker_type": role,
+            "max_num_batched_tokens": 256,
+            "max_num_seqs": 128,
+            "num_gpu_blocks": 8192,
+            "block_size": 16,
+        }
+        if source == "engine":
+            engine["timing_model"] = {
+                "type": "external",
+                "provider": "ais",
+                "config": timing_config(role, ranks),
+            }
+        return {"dp_size": ranks, "engine": engine}
+
+    metadata = None
+    if source != "engine":
+        configs = {
+            "prefill": timing_config("prefill", 1),
+            "decode": timing_config("decode", 1 if source == "dp1-metadata" else 2),
+        }
+        if source == "default":
+            configs["decode"].pop("attention_dp")
+        metadata = {
+            role: {"provider": "ais", "config": config}
+            for role, config in configs.items()
+        }
+
+    with replay_planner.prepare_planner_replay(
+        extra_engine_args=None,
+        prefill_engine_args=args("prefill", 1),
+        decode_engine_args=args("decode", 2),
+        performance_model_metadata=metadata,
+        planner_config_arg=PlannerConfig(
+            mode="disagg",
+            backend="vllm",
+            optimization_target="sla",
+            enable_throughput_scaling=True,
+            enable_load_scaling=False,
+            load_min_observations=4,
+        ),
+    ) as adapter:
+        model = adapter._engine._orchestrator.get_regression("decode")
+        status = adapter._bootstrap_metadata
+        if resolved_dp == 2:
+            assert status["status"] == "installed"
+            assert decode_calls
+            assert model.has_sufficient_data()
+            assert model.find_engine_capacity_rps(isl=512, osl=128) is not None
+        else:
+            assert status["status"] == "decode_timing_topology_mismatch"
+            assert status["decode_source_attention_dp"] == 1
+            assert status["decode_target_attention_dp"] == 2
+            assert status["decode_fpm_count"] == 0
+            assert not decode_calls
+            assert model.find_engine_capacity_rps(isl=512, osl=128) is None
+            prefill = adapter._engine._orchestrator.get_regression("prefill")
+            assert prefill.has_sufficient_data()
+
+
+@pytest.mark.parametrize(
     "identity_source", ["legacy_metadata", "canonical_metadata", "engine_config"]
 )
 def test_disagg_bootstrap_uses_role_specific_performance_model_identities(
@@ -464,9 +571,15 @@ def test_disagg_bootstrap_uses_role_specific_performance_model_identities(
             return False
 
         def install_benchmark_fpms(
-            self, *, agg_fpms=None, prefill_fpms=None, decode_fpms=None
+            self,
+            *,
+            agg_fpms=None,
+            prefill_fpms=None,
+            decode_fpms=None,
+            predicted_symmetric_decode=False,
         ):
             assert agg_fpms is None
+            assert not predicted_symmetric_decode
             self.prefill_fpms = prefill_fpms
             self.decode_fpms = decode_fpms
 
