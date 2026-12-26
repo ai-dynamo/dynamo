@@ -22,8 +22,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from functools import partial
 from typing import Any, Final, TypeVar
 from urllib.parse import unquote, urlparse
@@ -52,6 +53,7 @@ __all__ = [
     "decode_data_uri",
     "decode_data_uri_head",
     "describe_media_source",
+    "drain_on_cancel",
     "is_local_media_url",
     "off_loop_if_large",
     "read_local_media_bytes",
@@ -60,6 +62,21 @@ __all__ = [
 # Schemes this module can turn into bytes. http(s) is deliberately absent: it
 # belongs to fetch_bytes, which applies SSRF revalidation on every redirect hop.
 LOCAL_MEDIA_SCHEMES = frozenset({"file", "data"})
+
+
+async def drain_on_cancel(work: Awaitable[_T]) -> _T:
+    """Keep the caller's permit until non-interruptible work has stopped."""
+    task = asyncio.ensure_future(work)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        # Neither cancelling to_thread nor leaving a shared decode stops it.
+        # A stop and a disconnect can both cancel the caller while it drains.
+        drained = asyncio.gather(task, return_exceptions=True)
+        while not drained.done():
+            with suppress(asyncio.CancelledError):
+                await asyncio.shield(drained)
+        raise
 
 
 def is_local_media_url(url: str) -> bool:

@@ -20,8 +20,8 @@ import inspect
 import logging
 import os
 import re
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import ExitStack, asynccontextmanager
 from dataclasses import asdict, dataclass
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Optional, Protocol, Union
@@ -64,7 +64,11 @@ from dynamo.trtllm.conversation_affinity import (
     conversation_params_for,
     engine_conversation_affinity_enabled,
 )
-from dynamo.trtllm.engine import TensorRTLLMEngine
+from dynamo.trtllm.engine import (
+    PreprocessingFailed,
+    TensorRTLLMEngine,
+    release_preprocessed_inputs,
+)
 from dynamo.trtllm.engine_monitor import exit_worker_on_fatal_error
 from dynamo.trtllm.errors import (
     guided_decoding_error_to_invalid_argument,
@@ -218,8 +222,8 @@ class TRTLLMEnginePauseController:
 
 
 class _Abortable(Protocol):
-    """Structural type for objects that support abort(). Satisfied by both
-    GenerationResult and _DeferredAbort."""
+    """Structural type for objects that support abort(). Satisfied by
+    GenerationResult, _DeferredAbort and _AbortableTask."""
 
     @property
     def finished(self) -> bool:
@@ -284,6 +288,52 @@ class _DeferredAbort:
             return
         self._generation_result.abort()
         logging.debug("Deferred abort: deferred path, engine abort fired")
+
+
+class _AbortableTask:
+    """An asyncio task that abort() cancels."""
+
+    def __init__(self, task: asyncio.Task) -> None:
+        self._task = task
+
+    @property
+    def finished(self) -> bool:
+        return self._task.done()
+
+    def abort(self) -> None:
+        self._task.cancel()
+
+
+class _PreprocessSlot:
+    """A request's hold on one of the engine's preprocessing slots.
+
+    The request takes it before it first decodes media, which an image decode
+    shared with other requests may do from another task, and gives it back once
+    its inputs are preprocessed or the request ends.
+    """
+
+    def __init__(self, slots: asyncio.Semaphore) -> None:
+        self._slots = slots
+        self._lock = asyncio.Lock()
+        self._held = False
+        self._released = False
+
+    async def take(self) -> None:
+        async with self._lock:
+            if self._held or self._released:
+                return
+            await self._slots.acquire()
+            if self._released:
+                # The request ended while it waited.
+                self._slots.release()
+            else:
+                self._held = True
+
+    def release(self) -> None:
+        self._released = True
+        if self._held:
+            self._held = False
+            self._slots.release()
 
 
 @dataclass
@@ -879,12 +929,21 @@ class HandlerBase(BaseGenerativeHandler):
 
         return disaggregated_params, ep_disaggregated_params, epd_metadata
 
+    def _prefill_prompt(self, epd_metadata: dict) -> Optional[str]:
+        """A decode request with a prefill prompt can skip media loading."""
+        if self.disaggregation_mode == DisaggregationMode.DECODE and epd_metadata:
+            return epd_metadata.get("_prefill_prompt") or epd_metadata.get(
+                "_epd_processed_prompt"
+            )
+        return None
+
     async def _prepare_input_for_generation(
         self,
         request: dict,
         embeddings: Optional[Union[torch.Tensor, dict]],
         ep_disaggregated_params: Optional[Any],
         epd_metadata: dict,
+        decode_gate: Optional[Callable[[], Awaitable[None]]] = None,
     ) -> Any:
         """
         Prepare input for TRT-LLM generation (handles multimodal/text flows).
@@ -899,25 +958,15 @@ class HandlerBase(BaseGenerativeHandler):
             embeddings: Optional embeddings tensor/dict from encode worker
             ep_disaggregated_params: Optional params from encode worker (EPD flow)
             epd_metadata: Metadata from prefill worker (DECODE optimization)
+            decode_gate: Awaited before media is decoded or loaded into memory
 
         Returns:
             Processed input for TRT-LLM (dict with prompt/token_ids, or raw token_ids)
         """
         # DECODE mode: Use prefill metadata to skip re-processing multimodal content
         # Per TRT-LLM team: DECODE never needs to reload images - KV cache has the context
-        has_prefill_metadata = epd_metadata and (
-            epd_metadata.get("_prefill_prompt")
-            or epd_metadata.get("_epd_processed_prompt")
-        )
-
-        if (
-            self.disaggregation_mode == DisaggregationMode.DECODE
-            and has_prefill_metadata
-        ):
-            # Use prompt/token_ids from PREFILL, skip image re-processing
-            prefill_prompt = epd_metadata.get("_prefill_prompt") or epd_metadata.get(
-                "_epd_processed_prompt"
-            )
+        prefill_prompt = self._prefill_prompt(epd_metadata)
+        if prefill_prompt:
             prefill_token_ids = epd_metadata.get(
                 "_prefill_prompt_token_ids"
             ) or epd_metadata.get("_epd_prompt_token_ids")
@@ -955,7 +1004,7 @@ class HandlerBase(BaseGenerativeHandler):
         # PREFILL/ENCODE/AGGREGATED: Process multimodal content if available
         if self.multimodal_processor:
             mm_result = await self.multimodal_processor.process_openai_request(
-                request, embeddings, ep_disaggregated_params
+                request, embeddings, ep_disaggregated_params, decode_gate=decode_gate
             )
             if mm_result:
                 return mm_result
@@ -1057,38 +1106,78 @@ class HandlerBase(BaseGenerativeHandler):
         ep_disaggregated_params: Optional[DisaggregatedParams] = None,
     ) -> AsyncGenerator[dict, None]:
         """Track in-flight count, reject during sleep, then delegate to implementation."""
-        routing = request.get("routing") or {}
-        if self.first_token_source is not None:
-            self.first_token_source.bind(context, routing.get("dp_rank"))
-        started = await self._mark_request_started()
-        if not started:
-            yield {
-                "finish_reason": {
-                    "error": "Worker is temporarily rejecting new requests"
-                },
-                "token_ids": [],
-            }
-            return
-        # prefill / decode / aggregated all run through here, so one pair of
-        # request-scoped NVTX ranges covers every role. Built inside the try so a
-        # failure cannot skip _mark_request_finished(); arguments only when enabled.
-        nvtx_stages: Any = _nvtx.NO_STAGES
+        # A remote encoder may already have exported tensors before we check
+        # for a stop or reject a request. Only successful submission transfers
+        # these handles to the engine.
+        encoder_exports = None
         try:
-            if _nvtx.REQUEST_ENABLED:
-                nvtx_stages = _nvtx.handler_stages(
-                    self.disaggregation_mode.name.lower(), context.id()
-                )
-            async for chunk in self._generate_locally_impl(
-                request,
-                context,
-                embeddings,
-                ep_disaggregated_params,
-                nvtx_stages=nvtx_stages,
-            ):
-                yield chunk
+            if ep_disaggregated_params is not None:
+                from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+
+                encoder_exports = ExitStack()
+                for handle in (
+                    *(ep_disaggregated_params.multimodal_embedding_handles or ()),
+                    ep_disaggregated_params.mrope_position_ids_handle,
+                    ep_disaggregated_params.mrope_position_deltas_handle,
+                ):
+                    if handle is not None:
+                        encoder_exports.callback(
+                            SharedTensorContainer.release_dict, handle
+                        )
+
+            routing = request.get("routing") or {}
+            if self.first_token_source is not None:
+                self.first_token_source.bind(context, routing.get("dp_rank"))
+            started = await self._mark_request_started()
+            if not started:
+                yield {
+                    "finish_reason": {
+                        "error": "Worker is temporarily rejecting new requests"
+                    },
+                    "token_ids": [],
+                }
+                return
+            # prefill / decode / aggregated all run through here, so one pair of
+            # request-scoped NVTX ranges covers every role. Built inside the try so a
+            # failure cannot skip _mark_request_finished(); arguments only when enabled.
+            nvtx_stages: Any = _nvtx.NO_STAGES
+            try:
+                if _nvtx.REQUEST_ENABLED:
+                    nvtx_stages = _nvtx.handler_stages(
+                        self.disaggregation_mode.name.lower(), context.id()
+                    )
+                slot = _PreprocessSlot(self.engine.preprocess_slots)
+                try:
+                    async for chunk in self._generate_locally_impl(
+                        request,
+                        context,
+                        embeddings,
+                        ep_disaggregated_params,
+                        nvtx_stages=nvtx_stages,
+                        preprocess_slot=slot,
+                        encoder_exports=encoder_exports,
+                    ):
+                        yield chunk
+                finally:
+                    slot.release()
+            finally:
+                nvtx_stages.close()
+                await self._mark_request_finished()
         finally:
-            nvtx_stages.close()
-            await self._mark_request_finished()
+            if encoder_exports is not None:
+                encoder_exports.close()
+
+    def _check_media_cancellation(self, context: Context) -> None:
+        """Catch stops that race with the previous stage's monitor exiting."""
+        if self.shutdown_event is not None and self.shutdown_event.is_set():
+            raise EngineShutdown("Engine was shut down during preprocessing.")
+        current = asyncio.current_task()
+        if (
+            (current is not None and current.cancelling())
+            or context.is_stopped()
+            or context.is_killed()
+        ):
+            raise asyncio.CancelledError
 
     async def _generate_locally_impl(
         self,
@@ -1097,6 +1186,8 @@ class HandlerBase(BaseGenerativeHandler):
         embeddings: Optional[Union[torch.Tensor, dict]] = None,
         ep_disaggregated_params: Optional[DisaggregatedParams] = None,
         nvtx_stages: Any = _nvtx.NO_STAGES,
+        preprocess_slot: Optional[_PreprocessSlot] = None,
+        encoder_exports: Optional[ExitStack] = None,
     ) -> AsyncGenerator[dict, None]:
         """
         Generate responses based on the disaggregation mode in the request.
@@ -1106,6 +1197,9 @@ class HandlerBase(BaseGenerativeHandler):
             context: Context object for cancellation handling
             embeddings: Optional tensor or dict containing embeddings for multimodal processing
             ep_disaggregated_params: Optional DisaggregatedParams from encode worker (full EPD flow)
+            preprocess_slot: Taken before the request decodes media and given back
+                once its inputs are preprocessed; the caller releases it when the
+                request ends
         """
         global _decode_token_cap_warned
 
@@ -1181,10 +1275,49 @@ class HandlerBase(BaseGenerativeHandler):
             epd_metadata,
         ) = self._setup_disaggregated_params_for_mode(request, ep_disaggregated_params)
 
-        # Prepare input for generation (handles multimodal/text flows)
-        processed_input = await self._prepare_input_for_generation(
-            request, embeddings, ep_disaggregated_params, epd_metadata
+        # Decoded media is held until it is preprocessed, so a request that
+        # loads media takes its preprocessing slot before decoding it. Audio
+        # clips and images can fetch before occupying a slot.
+        decode_gate = (
+            preprocess_slot.take
+            if preprocess_slot is not None
+            and self.multimodal_processor is not None
+            and self._request_has_multimodal(request)
+            # Remote decode must submit even a stopped request so staged KV
+            # transfers complete before _DeferredAbort runs.
+            and not self._prefill_prompt(epd_metadata)
+            else None
         )
+        # A request stopped before it starts loads nothing.
+        if decode_gate is not None and (context.is_stopped() or context.is_killed()):
+            return
+
+        # Prepare input for generation (handles multimodal/text flows)
+        preparing = self._prepare_input_for_generation(
+            request,
+            embeddings,
+            ep_disaggregated_params,
+            epd_metadata,
+            decode_gate=decode_gate,
+        )
+        if decode_gate is None:
+            processed_input = await preparing
+        else:
+            # A stop or shutdown while the request fetches its media, waits for a
+            # slot or decodes cancels the loading.
+            loading = asyncio.create_task(preparing)
+            try:
+                async with self._cancellation_monitor(_AbortableTask(loading), context):
+                    processed_input = await loading
+            except asyncio.CancelledError:
+                current = asyncio.current_task()
+                if not loading.cancelled() or (
+                    current is not None and current.cancelling()
+                ):
+                    raise
+                return
+            # The completed task also holds the raw media dictionary.
+            del loading
 
         # Check if there is an error in the publisher error queue
         publishers_error = (
@@ -1425,8 +1558,38 @@ class HandlerBase(BaseGenerativeHandler):
             }
             generate_async = self.engine.llm.generate_async
             nvtx_stages.end_prepare()
+            preprocessing = None
             try:
+                if self._request_has_images(processed_input):
+                    # Preprocessing images, video or audio in generate_async blocks
+                    # the event loop, so preprocess them on a thread first. A stop
+                    # or shutdown meanwhile cancels the preprocessing.
+                    self._check_media_cancellation(context)
+                    preprocessing = asyncio.create_task(
+                        self.engine.preprocess(
+                            processed_input, sampling_params, disaggregated_params
+                        )
+                    )
+                    async with self._cancellation_monitor(
+                        _AbortableTask(preprocessing), context
+                    ):
+                        generate_kwargs["inputs"] = await preprocessing
+                    # Only the prompt and the fact this was a multimodal request
+                    # are needed for prefill metadata and usage during streaming.
+                    processed_input = {"prompt": processed_input.get("prompt")}
+                if (
+                    preprocessing is not None
+                    or decode_gate is not None
+                    or encoder_exports is not None
+                ):
+                    self._check_media_cancellation(context)
+                # The slot is given back once the inputs are preprocessed.
+                if preprocess_slot is not None:
+                    preprocess_slot.release()
                 generation_result = generate_async(**generate_kwargs)
+                preprocessing = None  # The engine now owns the exported handles.
+                if encoder_exports is not None:
+                    encoder_exports.pop_all()
             except RequestError as e:
                 if (
                     self._engine_death_shutdown is not None
@@ -1465,6 +1628,20 @@ class HandlerBase(BaseGenerativeHandler):
                 # text private to server logs (unlike InvalidArgument, HttpError
                 # diagnostics are not echoed to clients unless allowlisted).
                 raise HttpError(400, error_msg) from e
+            except PreprocessingFailed as e:
+                # Preprocessing runs before the engine sees the request, so its
+                # failure ends this request and the worker keeps serving.
+                logging.error("Request %s: %s", request_id, e, exc_info=True)
+                yield {
+                    "finish_reason": {"error": str(e)},
+                    "token_ids": [],
+                }
+                return
+            finally:
+                # Cancellation can land after the task returned but before its
+                # result reached this coroutine, including during monitor exit.
+                if preprocessing is not None:
+                    release_preprocessed_inputs(preprocessing)
 
             # Log the Dynamo-to-engine request-ID mapping exactly once per
             # request, immediately after submission. This is the only place the

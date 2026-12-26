@@ -1,19 +1,33 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
+import contextvars
 import enum
+import functools
 import logging
+import threading
 import time
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 from typing import Any, Optional
 
+import tensorrt_llm.llmapi.llm as trtllm_llm_module
 from tensorrt_llm import LLM, MultimodalEncoder
 from tensorrt_llm.llmapi.llm import BaseLLM
 from transformers import PretrainedConfig
 
+from dynamo.llm.exceptions import EngineShutdown
 from dynamo.trtllm.constants import DisaggregationMode
 from dynamo.trtllm.engine_monitor import TrtllmEngineMonitor
+from dynamo.trtllm.preprocess_pool import (
+    InProcessLock,
+    PreprocessPool,
+    ProcessorCall,
+    record_input_processor_calls,
+    shm_allocation,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +35,92 @@ logger = logging.getLogger(__name__)
 # (missing @register_vision_encoder). These handle vision encoding
 # inside the main model (prefill/decode) instead.
 _UNSUPPORTED_STANDALONE_ENCODER_ARCHS = {"Llama4ForConditionalGeneration"}
+
+# Requests that may hold decoded media per preprocessing thread: one being
+# preprocessed and one waiting for it.
+_PREPROCESS_SLOTS_PER_THREAD = 2
+
+# How long shutdown waits for running preprocessing before it shuts the LLM down.
+_PREPROCESS_DRAIN_TIMEOUT_S = 30.0
+
+
+class PreprocessingFailed(Exception):
+    """A request's multimodal input preprocessing failed in a way that leaves the
+    worker able to serve other requests."""
+
+
+# TensorRT-LLM 1.4.0rc5 installs the handle tree only after exporting its
+# last tensor. Until then release_handles() cannot see the earlier exports.
+_export_lock = threading.Lock()
+_export_cleanup: dict[int, ExitStack] = {}
+
+
+@contextmanager
+def _rollback_partial_exports() -> Iterator[None]:
+    """Own each exported tensor until preprocessing returns the complete tree."""
+    from tensorrt_llm._torch.shared_tensor import (
+        SharedTensorContainer,
+        _SharedTensorRebuildMethodRegistry,
+    )
+
+    thread = threading.get_ident()
+    with ExitStack() as cleanup:
+        # Pool calls can overlap while the in-process lock is released. Share
+        # the hook, but only record exports from the preprocessing thread.
+        with _export_lock:
+            if not _export_cleanup:
+                original = SharedTensorContainer.dump_to_dict
+
+                @functools.wraps(original)
+                def dump(container):
+                    owner = _export_cleanup.get(threading.get_ident())
+                    if (
+                        owner is not None
+                        and container.method_key
+                        == _SharedTensorRebuildMethodRegistry.REBUILD_CPU
+                    ):
+                        # PyTorch's CPU reducer puts storage at index 1.
+                        # Avoid calling deprecated TypedStorage methods.
+                        storage = container.tensor_handle[1]
+                        with shm_allocation(
+                            getattr(storage, "_untyped_storage", storage)
+                        ):
+                            handle = original(container)
+                    else:
+                        handle = original(container)
+                    if owner is not None:
+                        owner.callback(SharedTensorContainer.release_dict, handle)
+                    return handle
+
+                setattr(SharedTensorContainer, "dump_to_dict", dump)
+            _export_cleanup[thread] = cleanup
+        try:
+            yield
+            cleanup.pop_all()
+        finally:
+            with _export_lock:
+                del _export_cleanup[thread]
+                if not _export_cleanup:
+                    setattr(
+                        SharedTensorContainer,
+                        "dump_to_dict",
+                        SharedTensorContainer.dump_to_dict.__wrapped__,
+                    )
+
+
+def release_preprocessed_inputs(future: Future[Any] | asyncio.Future[Any]) -> None:
+    """Release the shared tensors of preprocessed inputs that will not be submitted."""
+    if future.cancelled() or future.exception() is not None:
+        return
+    multimodal_params = getattr(future.result(), "multimodal_params", None)
+    if multimodal_params is not None:
+        multimodal_params.release_handles()
+
+
+def _close_started_pool(future: Future[PreprocessPool]) -> None:
+    """Close a preprocessing pool that started after startup was cancelled."""
+    if not future.cancelled() and future.exception() is None:
+        future.result().close()
 
 
 class Backend(str, enum.Enum):
@@ -37,6 +137,18 @@ class TensorRTLLMEngine:
     ) -> None:
         self._llm: Optional[LLM] = None
         self._health_monitor: Optional[TrtllmEngineMonitor] = None
+        self._preprocess_pool: Optional[PreprocessPool] = None
+        # Threads that run multimodal input preprocessing: one per pool process, or
+        # one without a pool. The executor is created on first use.
+        self._preprocess_threads = 1
+        self._preprocess_executor: Optional[ThreadPoolExecutor] = None
+        # Held by a preprocessing thread except while a pool process works for it.
+        self._in_process = InProcessLock()
+        self._unrouted_warned = False
+        # Bounds the requests that hold decoded media until it is preprocessed.
+        self.preprocess_slots = asyncio.Semaphore(_PREPROCESS_SLOTS_PER_THREAD)
+        # Set once shutdown starts, after which no new preprocessing starts.
+        self._preprocess_closed = False
         self.disaggregation_mode = (
             disaggregation_mode
             if disaggregation_mode is not None
@@ -99,11 +211,149 @@ class TensorRTLLMEngine:
                 # (model path, backend settings, KV cache config, disaggregation settings, etc.)
                 self._llm = self._llm_cls(**self.engine_args)
 
+    async def start_preprocess_pool(
+        self, num_processes: int, processor_calls: list[ProcessorCall]
+    ) -> None:
+        """Run the LLM's multimodal input processing in ``num_processes`` processes.
+
+        ``processor_calls`` are the create_input_processor calls recorded while the
+        LLM was built.
+        """
+        starter = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="mm-preprocess-start"
+        )
+        future = starter.submit(
+            PreprocessPool.start,
+            trtllm_llm_module,
+            self.llm,
+            processor_calls,
+            num_processes,
+            self._in_process,
+        )
+        starter.shutdown(wait=False)
+        try:
+            pool = await asyncio.wrap_future(future)
+        except asyncio.CancelledError:
+            # The processes keep starting, so close the pool once they have.
+            future.add_done_callback(_close_started_pool)
+            raise
+        self._preprocess_pool = pool
+        self._preprocess_threads = num_processes
+        self.preprocess_slots = asyncio.Semaphore(
+            _PREPROCESS_SLOTS_PER_THREAD * num_processes
+        )
+
+    async def preprocess(
+        self, inputs: Any, sampling_params: Any, disaggregated_params: Any
+    ) -> Any:
+        """Run the LLM's input preprocessing for one request off the event loop.
+
+        Requests are preprocessed one at a time, or one per process when a
+        preprocessing pool runs: the steps that stay in this process run one
+        request at a time either way. Raises EngineShutdown once shutdown has
+        started, and PreprocessingFailed when preprocessing fails other than on
+        an invalid request.
+        """
+        if self._preprocess_closed:
+            raise EngineShutdown("Engine was shut down during preprocessing.")
+        if self._preprocess_executor is None:
+            self._preprocess_executor = ThreadPoolExecutor(
+                max_workers=self._preprocess_threads,
+                thread_name_prefix="mm-preprocess",
+            )
+        preprocess = self.llm.preprocess
+        in_process = self._in_process
+        # TensorRT-LLM looks up its hashing input processor for each request with
+        # media, which is how such a request reaches the pool.
+        pool = (
+            self._preprocess_pool
+            if isinstance(inputs, dict)
+            and inputs.get("multi_modal_data")
+            and getattr(disaggregated_params, "multimodal_embedding_handles", None)
+            is None
+            else None
+        )
+        # A cancelled call stays queued until a thread takes it, and the
+        # cancellation's traceback keeps this frame alive until then. So the
+        # call reads its inputs from a list that the cancel empties, and the
+        # frame keeps no reference of its own.
+        pending = [inputs]
+        del inputs
+
+        def run() -> Any:
+            with in_process.held(), _rollback_partial_exports():
+                lookups = pool.lookups_on_this_thread() if pool is not None else 0
+                preprocessed = preprocess(
+                    pending.pop(), sampling_params, disaggregated_params
+                )
+                if pool is not None and pool.lookups_on_this_thread() == lookups:
+                    self._warn_unrouted()
+                return preprocessed
+
+        # Keep the caller's context variables, as asyncio.to_thread does.
+        future = self._preprocess_executor.submit(contextvars.copy_context().run, run)
+        try:
+            preprocessed = await asyncio.wrap_future(future)
+        except asyncio.CancelledError:
+            # Preprocessing that already started still finishes, and its result
+            # holds shared tensors until they are released.
+            if future.cancel():
+                pending.clear()
+            else:
+                future.add_done_callback(release_preprocessed_inputs)
+            raise
+        except (ValueError, TypeError, NotImplementedError):
+            # An invalid request keeps its type, which the handler reports.
+            raise
+        except Exception as e:
+            raise PreprocessingFailed(
+                f"Multimodal input preprocessing failed: {e}"
+            ) from e
+        if self._preprocess_closed:
+            # The LLM is shutting down and cannot take these inputs.
+            release_preprocessed_inputs(future)
+            raise EngineShutdown("Engine was shut down during preprocessing.")
+        return preprocessed
+
+    def _warn_unrouted(self) -> None:
+        if self._unrouted_warned:
+            return
+        self._unrouted_warned = True
+        logger.warning(
+            "A multimodal request was preprocessed in the worker process instead of "
+            "the preprocessing processes, because TensorRT-LLM did not look up its "
+            "hashing input processor for it"
+        )
+
     async def cleanup(self) -> None:
         await self.stop_health_monitor()
-        self.shutdown()
+        self._preprocess_closed = True
+        try:
+            if self._preprocess_executor is not None:
+                # Running preprocessing still uses the LLM, so wait for it off the
+                # event loop, for a bounded time in case a call hangs.
+                try:
+                    await asyncio.wait_for(
+                        asyncio.to_thread(self._preprocess_executor.shutdown),
+                        _PREPROCESS_DRAIN_TIMEOUT_S,
+                    )
+                except asyncio.TimeoutError:
+                    logger.warning(
+                        "Multimodal preprocessing did not finish within %.0f s of "
+                        "shutdown; shutting the engine down anyway",
+                        _PREPROCESS_DRAIN_TIMEOUT_S,
+                    )
+        finally:
+            self.shutdown()
 
     def shutdown(self) -> None:
+        self._preprocess_closed = True
+        if self._preprocess_executor is not None:
+            self._preprocess_executor.shutdown(wait=False, cancel_futures=True)
+            self._preprocess_executor = None
+        if self._preprocess_pool is not None:
+            self._preprocess_pool.close()
+            self._preprocess_pool = None
         if self._llm:
             try:
                 self._llm.shutdown()
@@ -201,6 +451,7 @@ async def get_llm_engine(
     engine_args: dict[str, Any],
     disaggregation_mode: Optional[DisaggregationMode] = None,
     component_gauges: Any = None,
+    mm_preprocess_processes: int = 0,
 ) -> AsyncGenerator[TensorRTLLMEngine, None]:
     """Get TensorRT-LLM engine instance with load time tracking.
 
@@ -208,19 +459,31 @@ async def get_llm_engine(
         engine_args: Engine configuration arguments.
         disaggregation_mode: Optional disaggregation mode configuration.
         component_gauges: Optional LLMBackendGauges instance for recording load time.
+        mm_preprocess_processes: Processes for multimodal input processing; 0
+            keeps it in the worker process.
     """
     # Time engine initialization
     start_time = time.time()
 
     engine = TensorRTLLMEngine(engine_args, disaggregation_mode)
+    processor_calls: list[ProcessorCall] = []
     try:
-        await engine.initialize()
+        if mm_preprocess_processes:
+            # The preprocessing processes build their input processors with the
+            # LLM's create_input_processor call, so record it as the LLM is built.
+            with record_input_processor_calls(trtllm_llm_module) as processor_calls:
+                await engine.initialize()
+        else:
+            await engine.initialize()
         load_time = time.time() - start_time
         logger.debug(f"TensorRT-LLM engine initialized in {load_time:.2f}s")
 
         # Record model load time immediately after measurement
         if component_gauges:
             component_gauges.set_model_load_time(load_time)
+
+        if mm_preprocess_processes:
+            await engine.start_preprocess_pool(mm_preprocess_processes, processor_calls)
 
         yield engine
     except Exception as e:

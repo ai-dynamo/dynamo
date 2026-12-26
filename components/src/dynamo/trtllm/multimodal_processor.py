@@ -41,10 +41,15 @@ from dynamo.common.multimodal.codec_errors import (
     video_decoder_missing,
 )
 from dynamo.common.multimodal.image_loader import (
+    DecodeGate,
     ImageLoader,
     image_cache_scope_from_request,
 )
-from dynamo.common.multimodal.media_source import decode_data_uri, describe_media_source
+from dynamo.common.multimodal.media_source import (
+    decode_data_uri,
+    describe_media_source,
+    drain_on_cancel,
+)
 from dynamo.common.multimodal.nvdec_decoder import probe_video_codec, should_use_nvdec
 from dynamo.common.multimodal.video_loader import VideoLoader
 from dynamo.common.utils.token_ids import token_ids_to_list
@@ -82,8 +87,14 @@ def _nvdec_video_data(content: bytes, num_frames: int) -> VideoData:
     from dynamo.common.multimodal.nvdec_decoder import decode_video_nvdec
 
     frames_np, meta = decode_video_nvdec(content, num_frames)  # (N,H,W,3) uint8 RGB
-    stacked = frames_np.astype("float32") * (1.0 / 255.0)
-    nchw = torch.from_numpy(stacked).permute(0, 3, 1, 2).contiguous()
+    # Convert to contiguous float32 with a single copy and scale it in place, so
+    # that only one full-size float32 array is allocated.
+    nchw = (
+        torch.from_numpy(frames_np)
+        .permute(0, 3, 1, 2)
+        .to(torch.float32, memory_format=torch.contiguous_format)
+        .mul_(1.0 / 255.0)
+    )
     frames_pt = list(torch.unbind(nchw, dim=0))
     fps = float(meta.get("fps") or 0.0)
     total = int(meta["total_num_frames"])
@@ -353,13 +364,14 @@ class MultimodalRequestProcessor:
         return data
 
     async def load_tensor_from_path_or_url(
-        self, path: str
+        self, path: str, decode_gate: Optional[DecodeGate] = None
     ) -> "torch.Tensor | Dict[str, torch.Tensor]":
         """Load tensors from a local .safetensors path or URL.
 
         Returns a single tensor for single-key files (e.g. LLaVA-NeXT),
         or a dict of tensors for multi-key files (e.g. Maverick/Scout).
-        Only .safetensors format is accepted.
+        Only .safetensors format is accepted. ``decode_gate`` is awaited
+        before the tensors are loaded, after a URL's bytes are fetched.
         """
         parsed = urlparse(path)
         lower_path = parsed.path.lower()
@@ -392,6 +404,8 @@ class MultimodalRequestProcessor:
                     max_bytes=self.max_file_size_bytes,
                     read_timeout=_EMBEDDING_FETCH_READ_TIMEOUT_S,
                 )
+                if decode_gate is not None:
+                    await decode_gate()
                 data = safetensors_load(content)
                 return self._unwrap_safetensors(data)
             except RuntimeError:
@@ -432,6 +446,8 @@ class MultimodalRequestProcessor:
                         f"File size ({file_size // (1024*1024)}MB) exceeds "
                         f"maximum allowed size ({self.max_file_size_bytes // (1024*1024)}MB)"
                     )
+                if decode_gate is not None:
+                    await decode_gate()
                 data = safetensors_load_file(str(resolved_path))
                 return self._unwrap_safetensors(data)
             except RuntimeError:
@@ -490,7 +506,11 @@ class MultimodalRequestProcessor:
         return text, image_urls, embedding_paths
 
     async def process_openai_request(
-        self, request: Dict, embeddings: Any, ep_disaggregated_params: Any
+        self,
+        request: Dict,
+        embeddings: Any,
+        ep_disaggregated_params: Any,
+        decode_gate: Optional[DecodeGate] = None,
     ) -> Optional[Any]:
         """
         Prepare an OpenAI request for TRT-LLM multimodal inference.
@@ -499,6 +519,9 @@ class MultimodalRequestProcessor:
         1. EPD Case 1: Encoder fully processed (has _epd_processed_prompt)
         2. EPD Case 2: NIXL embeddings (embeddings parameter is not None)
         3. PD Flow: Rust pre-tokenized with direct media loading
+
+        ``decode_gate`` is awaited before the request's media is decoded or
+        loaded into memory, and after any fetch.
 
         Returns dict compatible with TRT-LLM's generate_async:
         {
@@ -590,6 +613,8 @@ class MultimodalRequestProcessor:
             logging.info(
                 f"Using NIXL embeddings from encoder: shape={embeddings.shape if hasattr(embeddings, 'shape') else 'N/A'}"
             )
+            if decode_gate is not None:
+                await decode_gate()
 
             # Same structure as PD flow (TRT-LLM expects dict with "image" key)
             image_embeddings = (
@@ -659,6 +684,7 @@ class MultimodalRequestProcessor:
                         pil_images = await self.image_loader.load_image_batch(
                             image_urls,
                             cache_scope=image_cache_scope_from_request(request),
+                            decode_gate=decode_gate,
                         )
                         if pil_images:
                             processed_mm_data["image"] = pil_images
@@ -677,7 +703,7 @@ class MultimodalRequestProcessor:
                 if embedding_paths:
                     try:
                         raw_loaded = [
-                            await self.load_tensor_from_path_or_url(path)
+                            await self.load_tensor_from_path_or_url(path, decode_gate)
                             for path in embedding_paths
                         ]
                         loaded_embeddings = []
@@ -767,14 +793,20 @@ class MultimodalRequestProcessor:
                                 policy=self._url_policy,
                                 max_bytes=self.max_file_size_bytes,
                             )
+                        if decode_gate is not None:
+                            await decode_gate()
                         # Dual decode path: H.264/H.265 via NVDEC (hardware); other
                         # codecs via the vendor cv2 loader. NVDEC failure falls back.
                         nvdec_video = None
                         codec = probe_video_codec(content)
                         if should_use_nvdec(codec):
                             try:
-                                nvdec_video = await asyncio.to_thread(
-                                    _nvdec_video_data, content, self.num_video_frames
+                                nvdec_video = await drain_on_cancel(
+                                    asyncio.to_thread(
+                                        _nvdec_video_data,
+                                        content,
+                                        self.num_video_frames,
+                                    )
                                 )
                             except Exception as exc:  # noqa: BLE001 - fall back
                                 logging.warning(
@@ -788,12 +820,18 @@ class MultimodalRequestProcessor:
                             with tempfile.NamedTemporaryFile(
                                 suffix=".mp4"
                             ) as video_file:
-                                await asyncio.to_thread(video_file.write, content)
-                                await asyncio.to_thread(video_file.flush)
+                                await drain_on_cancel(
+                                    asyncio.to_thread(video_file.write, content)
+                                )
+                                await drain_on_cancel(
+                                    asyncio.to_thread(video_file.flush)
+                                )
                                 try:
                                     videos.append(
-                                        await async_load_video(
-                                            video_file.name, self.num_video_frames
+                                        await drain_on_cancel(
+                                            async_load_video(
+                                                video_file.name, self.num_video_frames
+                                            )
                                         )
                                     )
                                 except ImportError as exc:
@@ -810,10 +848,15 @@ class MultimodalRequestProcessor:
                                         cause=str(exc),
                                     ) from exc
                     else:
+                        # This loader fetches and decodes in one call.
+                        if decode_gate is not None:
+                            await decode_gate()
                         try:
                             videos.append(
-                                await async_load_video(
-                                    normalized_url, self.num_video_frames
+                                await drain_on_cancel(
+                                    async_load_video(
+                                        normalized_url, self.num_video_frames
+                                    )
                                 )
                             )
                         except ImportError as exc:
@@ -852,7 +895,11 @@ class MultimodalRequestProcessor:
                     # CPU work that grows with the frame count: run it off the
                     # event loop, as the decode is.
                     videos = [
-                        (await asyncio.to_thread(_video_frames_to_uint8, v))
+                        (
+                            await drain_on_cancel(
+                                asyncio.to_thread(_video_frames_to_uint8, v)
+                            )
+                        )
                         if isinstance(v.frames[0], torch.Tensor)
                         else v
                         for v in videos
@@ -861,8 +908,13 @@ class MultimodalRequestProcessor:
                 logging.info("Loaded %d video(s)", len(videos))
 
             if audio_items:
+                # A mixed request can already own a slot. It must bypass
+                # prefetchers waiting for that same slot.
+                if processed_mm_data and decode_gate is not None:
+                    await decode_gate()
+                    decode_gate = None
                 processed_mm_data["audio"] = await self.audio_loader.load_audio_batch(
-                    audio_items
+                    audio_items, decode_gate=decode_gate
                 )
                 logging.debug("Loaded %d audio clip(s)", len(audio_items))
 
