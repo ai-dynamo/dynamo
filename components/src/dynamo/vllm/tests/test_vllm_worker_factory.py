@@ -1732,7 +1732,7 @@ async def test_fpm_relay_starts_only_after_shadow_election(
     # An Elastic EP scale starts its relays through the same setup.
     launch_call = relay.call_args
     handler.start_fpm_relays(vllm_config)
-    assert relay.call_args == launch_call
+    assert relay.call_args_list == [launch_call, launch_call]
     benchmark_wait.assert_awaited_once()
     register.assert_awaited_once()
     if startup != "shadow":

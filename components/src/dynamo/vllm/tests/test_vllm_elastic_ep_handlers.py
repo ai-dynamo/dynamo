@@ -242,6 +242,7 @@ def _make_self(engine: _FakeVllmEngine, shutdown_log: list) -> SimpleNamespace:
         _scale_ep_lock=asyncio.Lock(),
         _scale_ep_in_progress=False,
         engine_client=engine,
+        config=SimpleNamespace(engine_args=SimpleNamespace()),
         _shutdown_worker=_shutdown_worker,
         _shutdown_on_engine_dead=_shutdown_on_engine_dead,
         dp_range=(0, engine.vllm_config.parallel_config.data_parallel_size),
@@ -356,6 +357,22 @@ def test_scale_success(prev_dp, new_dp):
         )
     else:
         handler.start_kv_publishers.assert_not_called()
+
+
+@pytest.mark.parametrize("prev_dp,new_dp", [(2, 3), (3, 2)])
+def test_state_agent_mode_warns_about_added_ranks(prev_dp, new_dp):
+    # State-agent mode has no per-rank publishers to start, so a grow publishes
+    # ranks that send no KV events. Say so instead of failing silently.
+    engine = _FakeVllmEngine(prev_dp=prev_dp)
+    with patch("dynamo.vllm.handlers.state_agent_settings", return_value=object()):
+        result, shutdown = _run(engine, {"new_data_parallel_size": new_dp})
+
+    assert shutdown == []
+    assert result["status"] == "ok"
+    if new_dp > prev_dp:
+        assert "KV state-agent mode" in result["warning"]
+    else:
+        assert "warning" not in result
 
 
 def test_scale_success_survives_a_failed_dp_range_publish():

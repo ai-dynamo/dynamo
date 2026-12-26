@@ -1671,6 +1671,16 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             # The engine has already scaled, so a failure from here on is still
             # a success, reported as a warning.
             warnings = _reconcile_dp_rank_sources(self, self.dp_range)
+            if (
+                self.dp_range[1] > old_dp_range[1]
+                and state_agent_settings(self.config) is not None
+            ):
+                # The state agent fixes its ranks at startup, so routing still
+                # reaches the added ranks but finds no cached prefixes on them.
+                warnings.append(
+                    "KV state-agent mode does not start KV event sources for "
+                    "added DP ranks, so routers see no cached prefixes on them"
+                )
             if self.generate_endpoint is not None:
                 try:
                     await update_model_data_parallel_range(
