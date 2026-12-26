@@ -53,6 +53,8 @@ Three environment variables control Dynamo's internal draining. Set the HTTP tim
 
 The defaults are sound for most deployments. Raise the relevant timeout only for long generations or sustained high utilization. Keep every internal timeout below `terminationGracePeriodSeconds` so Dynamo can finish its own cleanup before Kubernetes force-kills the pod.
 
+Set `DYN_GRACEFUL_SHUTDOWN_GRACE_PERIOD_SECS` to a finite number of seconds. Python workers log a warning and use the default of 5 seconds for invalid values, including `nan` and `inf`. Negative finite values are clamped to 0.
+
 </Step>
 
 <Step title="Enable migration so drained requests retry">
