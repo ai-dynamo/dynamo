@@ -102,6 +102,9 @@ impl Default for WorkerCapacitySnapshot {
 /// Supplies a non-blocking cached MDC capacity and discovery snapshot.
 pub trait WorkerCapacityProvider: Send + Sync + 'static {
     fn snapshot(&self) -> Arc<WorkerCapacitySnapshot>;
+
+    /// Subscribe to changes that require a fresh snapshot and a gate recheck.
+    fn on_change(&self, _recheck: super::DispatchRecheck) {}
 }
 
 impl<F> WorkerCapacityProvider for F

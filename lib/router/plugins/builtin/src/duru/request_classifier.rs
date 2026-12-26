@@ -605,7 +605,9 @@ impl HeadRanks for LaneHead<'_> {
 
 impl DispatchGate for DuruGate {
     fn attach(&self, recheck: DispatchRecheck) {
-        let _ = self.inner.recheck.set(recheck);
+        if self.inner.recheck.set(recheck.clone()).is_ok() {
+            self.inner.capacity_cache.watch_changes(recheck);
+        }
     }
 
     fn prepare(

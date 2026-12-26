@@ -69,6 +69,14 @@ pub fn prefill_request_classifier_context(
     RequestClassifierContext::with_shared_block_size(block_size, workers).for_prefill(decode_pool)
 }
 
+/// Attach the host's decode-capacity notifications to a prefill classifier context.
+pub fn with_decode_pool_changes(
+    context: RequestClassifierContext,
+    subscribe: impl Fn(crate::DispatchRecheck) + Send + Sync + 'static,
+) -> RequestClassifierContext {
+    context.with_decode_pool_changes(subscribe)
+}
+
 /// The view of one queue head a dispatch gate reads, over the facts of the queued request.
 /// The queue builds one per head it asks the gate about.
 pub fn dispatch_head<'a>(

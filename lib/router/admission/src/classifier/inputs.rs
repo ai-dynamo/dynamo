@@ -17,6 +17,7 @@ pub struct RequestClassifierContext {
     workers: Arc<dyn Fn() -> Vec<WorkerInfo> + Send + Sync>,
     serving_role: WorkerType,
     decode_pool: Option<DecodePoolReader>,
+    decode_pool_changes: Option<Arc<dyn Fn(super::DispatchRecheck) + Send + Sync>>,
 }
 
 /// The decode pool behind a disaggregated prefill hop, as the prefill classifier sees it.
@@ -65,6 +66,7 @@ impl RequestClassifierContext {
             workers: Arc::new(workers),
             serving_role: WorkerType::Aggregated,
             decode_pool: None,
+            decode_pool_changes: None,
         }
     }
 
@@ -76,6 +78,22 @@ impl RequestClassifierContext {
         self.serving_role = WorkerType::Prefill;
         self.decode_pool = Some(Arc::new(decode_pool));
         self
+    }
+
+    pub(crate) fn with_decode_pool_changes(
+        mut self,
+        subscribe: impl Fn(super::DispatchRecheck) + Send + Sync + 'static,
+    ) -> Self {
+        self.decode_pool_changes = Some(Arc::new(subscribe));
+        self
+    }
+
+    /// Register a notification when the decode pool's capacity changes. Clear any cached
+    /// capacity before waking the gate, so its next check reads the changed pool.
+    pub fn on_decode_pool_change(&self, recheck: super::DispatchRecheck) {
+        if let Some(subscribe) = &self.decode_pool_changes {
+            subscribe(recheck);
+        }
     }
 
     /// The KV block size of the workers this context reports. A host that keeps one

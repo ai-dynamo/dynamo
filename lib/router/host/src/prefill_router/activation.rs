@@ -181,7 +181,7 @@ impl PrefillRouter {
             queueing_configured: false,
             classifier_runtime: Arc::new(std::sync::OnceLock::new()),
             classifier_workers: Arc::new(parking_lot::RwLock::new(None)),
-            classifier_decode_pool: Arc::new(std::sync::OnceLock::new()),
+            classifier_decode_pool: Arc::new(super::DecodePoolState::default()),
             provider,
             cancel_token: tokio_util::sync::CancellationToken::new(),
             decode_router_mode,
@@ -330,7 +330,7 @@ impl PrefillRouter {
             queueing_configured,
             classifier_runtime: Arc::new(std::sync::OnceLock::new()),
             classifier_workers: Arc::new(parking_lot::RwLock::new(None)),
-            classifier_decode_pool: Arc::new(std::sync::OnceLock::new()),
+            classifier_decode_pool: Arc::new(super::DecodePoolState::default()),
             provider: provider.clone(),
             cancel_token: cancel_token.clone(),
             decode_router_mode,
@@ -554,6 +554,11 @@ impl PrefillRouter {
                                 },
                                 move || super::decode_pool_capacity(&decode_pool),
                             );
+                        let decode_pool = Arc::clone(&context.classifier_decode_pool);
+                        let classifier_ctx = dynamo_admission::host::with_decode_pool_changes(
+                            classifier_ctx,
+                            move |recheck| decode_pool.rechecks.lock().push(recheck),
+                        );
                         let runtime = plugins
                             .build_request_classifier_runtime(
                                 classifier_ctx,

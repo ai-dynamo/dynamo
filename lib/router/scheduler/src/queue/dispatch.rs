@@ -16,6 +16,30 @@ fn unconstrained(request: &SchedulingRequest) -> bool {
         && !request.routing_constraints.has_hard_constraints()
 }
 
+struct GateWorkerConfig {
+    dp_start: u32,
+    dp_size: u32,
+    taints: HashSet<String>,
+}
+
+impl WorkerConfigLike for GateWorkerConfig {
+    fn data_parallel_start_rank(&self) -> u32 {
+        self.dp_start
+    }
+    fn data_parallel_size(&self) -> u32 {
+        self.dp_size
+    }
+    fn max_num_batched_tokens(&self) -> Option<u64> {
+        None
+    }
+    fn total_kv_blocks(&self) -> Option<u64> {
+        None
+    }
+    fn taints(&self) -> &HashSet<String> {
+        &self.taints
+    }
+}
+
 /// The ranks a dispatch gate may name for one queued head. The available workers, after any
 /// eligibility refresh, and the overloaded set are resolved at most once per gate question,
 /// when the gate first asks about a rank, so its per-rank questions are set and allow-list
@@ -24,6 +48,7 @@ struct HeadRanks<'q, C> {
     queued: &'q QueuedRequest,
     workers: &'q watch::Receiver<HashMap<WorkerId, C>>,
     eligibility: &'q QueueEligibility,
+    configs: &'q OnceCell<HashMap<WorkerId, GateWorkerConfig>>,
     available: OnceCell<Option<Arc<WorkerIdSet>>>,
     overloaded: OnceCell<Option<Arc<HashSet<WorkerId>>>>,
 }
@@ -33,14 +58,35 @@ impl<'q, C: WorkerConfigLike> HeadRanks<'q, C> {
         eligibility: &'q QueueEligibility,
         workers: &'q watch::Receiver<HashMap<WorkerId, C>>,
         queued: &'q QueuedRequest,
+        configs: &'q OnceCell<HashMap<WorkerId, GateWorkerConfig>>,
     ) -> Self {
         Self {
             queued,
             workers,
             eligibility,
+            configs,
             available: OnceCell::new(),
             overloaded: OnceCell::new(),
         }
+    }
+
+    fn configs(&self) -> &HashMap<WorkerId, GateWorkerConfig> {
+        self.configs.get_or_init(|| {
+            self.workers
+                .borrow()
+                .iter()
+                .map(|(&id, config)| {
+                    (
+                        id,
+                        GateWorkerConfig {
+                            dp_start: config.data_parallel_start_rank(),
+                            dp_size: config.data_parallel_size(),
+                            taints: config.taints().clone(),
+                        },
+                    )
+                })
+                .collect()
+        })
     }
 
     fn available(&self) -> Option<&WorkerIdSet> {
@@ -63,14 +109,13 @@ impl<'q, C: WorkerConfigLike> HeadRanks<'q, C> {
     }
 
     /// Whether selection may place the head on `worker`, its load aside.
-    // Borrowed per rank, not across the gate's call: its capacity provider may read this watch.
     fn is_eligible(&self, worker: WorkerWithDpRank) -> bool {
         let request = &self.queued.request;
         request.pinned_worker.is_none_or(|pinned| pinned == worker)
             && request
                 .eligibility()
                 .with_available_workers(self.available())
-                .validate_worker_rank(&self.workers.borrow(), worker)
+                .validate_worker_rank(self.configs(), worker)
                 .is_ok()
     }
 
@@ -86,7 +131,7 @@ impl<'q, C: WorkerConfigLike> HeadRanks<'q, C> {
             .eligibility_with_overloaded(overloaded.as_deref())
             .with_available_workers(self.available())
             .with_full_worker_ranks(full_ranks)
-            .affinity_target_is_eligible(&self.workers.borrow(), worker.into())
+            .affinity_target_is_eligible(self.configs(), worker.into())
     }
 }
 
@@ -146,6 +191,8 @@ struct DispatchPass<'a, P: SequencePublisher, C> {
     /// Whether the available workers leave out a configured worker, read at most once per
     /// pass.
     available_narrowed: OnceCell<bool>,
+    // Release the watch before a gate or its capacity provider can read it again.
+    gate_workers: OnceCell<HashMap<WorkerId, GateWorkerConfig>>,
     /// Per class, the room answer its unconstrained heads share; all None as the pass starts.
     class_room: &'a [Cell<Option<bool>>],
     decay_now: Instant,
@@ -206,8 +253,9 @@ impl<'a, P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'a, P
         let ask_head = |key: LaneKey, request_id: &str, ask: &dyn Fn(&HeadRanks<'_, C>) -> bool| {
             let mut last = last_head.borrow_mut();
             if !matches!(&*last, Some((last_key, id, _)) if *last_key == key && id == request_id) {
-                let head = lane_head(key, request_id)
-                    .map(|queued| HeadRanks::new(self.eligibility, self.workers, queued));
+                let head = lane_head(key, request_id).map(|queued| {
+                    HeadRanks::new(self.eligibility, self.workers, queued, &self.gate_workers)
+                });
                 *last = Some((key, request_id.to_owned(), head));
             }
             last.as_ref()
@@ -253,7 +301,7 @@ impl<'a, P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'a, P
         queued: &QueuedRequest,
     ) -> LaneCheck {
         if let Some(gate) = self.gate {
-            let head = HeadRanks::new(self.eligibility, self.workers, queued);
+            let head = HeadRanks::new(self.eligibility, self.workers, queued, &self.gate_workers);
             if !gate_allows(
                 gate,
                 &class.name,
@@ -404,6 +452,7 @@ impl<
             full_ranks: RefCell::new(&mut self.gate_full_ranks),
             full_ranks_fresh: Cell::new(false),
             available_narrowed: OnceCell::new(),
+            gate_workers: OnceCell::new(),
             class_room: Cell::from_mut(&mut self.class_room[..]).as_slice_of_cells(),
             decay_now,
         };
