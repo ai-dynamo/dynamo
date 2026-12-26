@@ -240,6 +240,45 @@ def test_deadline_required_rps_scales_the_absolute_replica_floor():
     assert plan.diagnostics.planned_batch_capacity_rps == 20.0
 
 
+@pytest.mark.parametrize(
+    "ready, per_replica, online, remaining, batch_cap, required_floor, expected_floor",
+    [
+        (3, 5.4, 5.4, 108, None, 3, 3),
+        (3, 5.4, 5.4, 109, None, 4, 4),
+        (3, 5.4, 5.4, 109, 10.8, 4, 3),
+        (4, 5.4, 5.4, 109, 10.8, 4, 3),
+        (3, 2.3, 1.0, 59, None, 3, 3),
+        (3, 2.3, 1.0, 60, None, 4, 4),
+        (3, 2.3, 1.0, 60, 5.9, 4, 3),
+        (3, 2.3, 1.0000000001, 59, None, 4, 4),
+        (1, 1.0, 1.0, 1, 5e-16, 2, 2),
+    ],
+)
+def test_deadline_floors_at_batch_capacity(
+    ready, per_replica, online, remaining, batch_cap, required_floor, expected_floor
+):
+    plan = _plan(
+        _tick_input(
+            ready_replicas=ready,
+            expected_replicas=ready,
+            online_offered_rps=online,
+            jobs=[
+                _job(
+                    "job-a",
+                    remaining_requests=remaining,
+                    deadline_offset_s=10.0,
+                )
+            ],
+        ),
+        _config(
+            safe_rps_per_ready_replica=per_replica, max_batch_admission_rps=batch_cap
+        ),
+    )
+
+    assert plan.diagnostics.required_replica_floor == required_floor
+    assert plan.replica_floor == expected_floor
+
+
 def test_cold_start_and_finalization_margins_reduce_deadline_window():
     plan = _plan(
         _tick_input(
@@ -920,6 +959,27 @@ def test_best_effort_drain_keeps_a_floor_that_can_sustain_it():
     assert plan.replica_floor == 10
     assert plan.drain_limit.max_admission_rps <= (plan.replica_floor * 10.0 - 90.0)
     assert plan.diagnostics.minimum_deadline_slack_s is None
+
+
+@pytest.mark.parametrize("deadline_offset_s", [None, 100.0])
+def test_draining_current_headroom_does_not_request_an_extra_replica(deadline_offset_s):
+    plan = _plan(
+        _tick_input(
+            ready_replicas=3,
+            expected_replicas=3,
+            online_offered_rps=1.0,
+            jobs=[
+                _job(
+                    "job-a", remaining_requests=100, deadline_offset_s=deadline_offset_s
+                )
+            ],
+        ),
+        _config(safe_rps_per_ready_replica=5.4),
+    )
+
+    assert plan.diagnostics.required_replica_floor == 1
+    assert plan.drain_limit.max_admission_rps == pytest.approx(15.2)
+    assert plan.replica_floor == 3
 
 
 def test_drain_is_clipped_when_replica_ceiling_cannot_sustain_headroom():

@@ -313,9 +313,10 @@ def plan_batch_schedule(
         required_replica_floor = max(
             config.min_replicas,
             scale_from_zero_floor,
-            math.ceil(
-                (online_offered_rps + required_batch_rps)
-                / config.safe_rps_per_ready_replica
+            _replicas_for_demand(
+                online_offered_rps,
+                required_batch_rps,
+                config.safe_rps_per_ready_replica,
             ),
         )
         if required_replica_floor > config.max_replicas:
@@ -327,9 +328,8 @@ def plan_batch_schedule(
     if config.max_batch_admission_rps is not None:
         actionable_batch_rps = min(actionable_batch_rps, config.max_batch_admission_rps)
     if math.isfinite(actionable_batch_rps):
-        actionable_floor = math.ceil(
-            (online_offered_rps + actionable_batch_rps)
-            / config.safe_rps_per_ready_replica
+        actionable_floor = _replicas_for_demand(
+            online_offered_rps, actionable_batch_rps, config.safe_rps_per_ready_replica
         )
         replica_floor = min(
             config.max_replicas,
@@ -361,10 +361,14 @@ def plan_batch_schedule(
     # while another scaling opinion simultaneously reduced the fleet to the
     # deadline-only floor.
     if candidate_drain_cap_rps > 0:
-        drain_sustaining_floor = math.ceil(
-            (online_offered_rps + candidate_drain_cap_rps)
-            / config.safe_rps_per_ready_replica
+        drain_sustaining_floor = _replicas_for_demand(
+            online_offered_rps,
+            candidate_drain_cap_rps,
+            config.safe_rps_per_ready_replica,
         )
+        # The drain is bounded by current headroom. Rounding its rate back
+        # to a replica count must not trigger a scale-up.
+        drain_sustaining_floor = min(drain_sustaining_floor, usable_replicas)
         replica_floor = min(
             config.max_replicas,
             max(replica_floor, drain_sustaining_floor),
@@ -447,6 +451,25 @@ def plan_batch_schedule(
         lease_duration_s=config.drain_lease_duration_s,
         diagnostics=diagnostics,
     )
+
+
+def _replicas_for_demand(
+    online_rps: float, batch_rps: float, rps_per_replica: float
+) -> int:
+    total_rps = online_rps + batch_rps
+    replicas = math.ceil(total_rps / rps_per_replica)
+    if replicas <= 1:
+        return replicas
+
+    # Subtracting online traffic can round headroom below an exact fit.
+    # Compare totals, but never discard a batch when online traffic alone
+    # consumes the smaller fleet's entire capacity.
+    capacity = (replicas - 1) * rps_per_replica
+    if batch_rps > 0 and capacity <= online_rps:
+        return replicas
+    if math.isclose(total_rps, capacity, rel_tol=1e-15):
+        return replicas - 1
+    return replicas
 
 
 def _replica_capacity(
