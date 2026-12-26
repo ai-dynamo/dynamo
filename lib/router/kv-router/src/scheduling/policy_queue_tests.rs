@@ -783,6 +783,151 @@ fn shared_group_stand_in_expiry_hands_the_role_on() {
 }
 
 #[test]
+fn shared_group_stand_in_expiry_with_successor_preserves_order() {
+    let mut queue = PolicyQueue::with_class_budget_expiry(&controlled_delay_profile());
+    let now = Instant::now();
+    let after = |secs| now + std::time::Duration::from_secs(secs);
+
+    enqueue_due(&mut queue, None, Some(after(10)), lane_of(11), "req_a1");
+    enqueue_due(&mut queue, None, Some(after(30)), lane_of(22), "req_b1");
+    enqueue_due(&mut queue, None, Some(after(120)), lane_of(22), "req_b2");
+    enqueue_due(&mut queue, None, Some(after(45)), lane_of(33), "req_c1");
+
+    let room = std::cell::Cell::new(false);
+    let predicate = |_: usize, _: &PolicyClassConfig, _: &&'static str| {
+        if room.get() {
+            LaneCheck::Dispatch
+        } else {
+            LaneCheck::Blocked(BlockReason::SharedCapacity)
+        }
+    };
+    assert!(queue.pop_next(predicate).is_none());
+    assert_eq!(queue.class_blocked_lane_count(0), 3);
+
+    room.set(true);
+    queue.recheck_blocked_lanes(RecheckScope::Capacity);
+    assert_eq!(queue.pop_next(predicate).unwrap().into_payload(), "req_a1");
+    assert_eq!(queue.class_blocked_lane_count(0), 1);
+
+    // Stand-in lane 22 loses its head (+30s) while keeping a later entry (+120s).
+    // Handing the role on lets blocked lane 33 (+45s) compete and dispatch first.
+    let expired = queue.take_expired(0, after(31));
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].payload(), &"req_b1");
+    queue.assert_indexes_match_entries();
+
+    assert_eq!(queue.pop_next(predicate).unwrap().into_payload(), "req_c1");
+    assert_eq!(queue.pop_next(predicate).unwrap().into_payload(), "req_b2");
+    assert!(queue.pop_next(predicate).is_none());
+    queue.assert_indexes_match_entries();
+}
+
+#[test]
+fn shared_group_stand_in_yields_to_more_urgent_arrival_in_blocked_lane() {
+    let mut queue = PolicyQueue::new(&edf_profile());
+    let now = Instant::now();
+    let after = |secs| now + std::time::Duration::from_secs(secs);
+
+    enqueue_due(&mut queue, None, Some(after(10)), lane_of(11), "req_a1");
+    enqueue_due(&mut queue, None, Some(after(60)), lane_of(22), "req_b1");
+    enqueue_due(&mut queue, None, Some(after(95)), lane_of(33), "req_c1");
+
+    let room = std::cell::Cell::new(false);
+    let predicate = |_: usize, _: &PolicyClassConfig, _: &&'static str| {
+        if room.get() {
+            LaneCheck::Dispatch
+        } else {
+            LaneCheck::Blocked(BlockReason::SharedCapacity)
+        }
+    };
+    assert!(queue.pop_next(predicate).is_none());
+    assert_eq!(queue.class_blocked_lane_count(0), 3);
+
+    room.set(true);
+    queue.recheck_blocked_lanes(RecheckScope::Capacity);
+    assert_eq!(queue.pop_next(predicate).unwrap().into_payload(), "req_a1");
+    assert_eq!(queue.class_blocked_lane_count(0), 1);
+
+    // A more urgent arrival (+20s) in blocked lane 33 outranks promoted stand-in lane 22 (+60s).
+    enqueue_due(
+        &mut queue,
+        None,
+        Some(after(20)),
+        lane_of(33),
+        "req_c_urgent",
+    );
+    queue.assert_indexes_match_entries();
+
+    assert_eq!(
+        queue.pop_next(predicate).unwrap().into_payload(),
+        "req_c_urgent"
+    );
+    assert_eq!(queue.pop_next(predicate).unwrap().into_payload(), "req_b1");
+    assert_eq!(queue.pop_next(predicate).unwrap().into_payload(), "req_c1");
+    assert!(queue.pop_next(predicate).is_none());
+    queue.assert_indexes_match_entries();
+}
+
+#[test]
+fn shared_group_reblocks_cleanly_when_room_vanishes_after_stand_in_handoff() {
+    let mut queue = PolicyQueue::with_class_budget_expiry(&controlled_delay_profile());
+    let now = Instant::now();
+    let after = |secs| now + std::time::Duration::from_secs(secs);
+
+    enqueue_due(&mut queue, None, Some(after(10)), lane_of(11), "req_a1");
+    enqueue_due(&mut queue, None, Some(after(30)), lane_of(22), "req_b1");
+    enqueue_due(&mut queue, None, Some(after(120)), lane_of(22), "req_b2");
+    enqueue_due(&mut queue, None, Some(after(75)), lane_of(33), "req_c1");
+    enqueue_due(&mut queue, None, Some(after(95)), lane_of(44), "req_d1");
+
+    let room = std::cell::Cell::new(false);
+    let predicate = |_: usize, _: &PolicyClassConfig, _: &&'static str| {
+        if room.get() {
+            LaneCheck::Dispatch
+        } else {
+            LaneCheck::Blocked(BlockReason::SharedCapacity)
+        }
+    };
+    assert!(queue.pop_next(predicate).is_none());
+
+    room.set(true);
+    queue.recheck_blocked_lanes(RecheckScope::Capacity);
+    assert_eq!(queue.pop_next(predicate).unwrap().into_payload(), "req_a1");
+
+    // Stand-in lane 22 expires (+30s) promoting lane 33 (+75s), then lane 44 gets an urgent
+    // arrival (+45s) outranking lane 33. Before dispatch, the fleet fills back up.
+    assert_eq!(queue.take_expired(0, after(31)).len(), 1);
+    assert_eq!(queue.class_lane_block_reason(0, lane_of(33)), None);
+    enqueue_due(
+        &mut queue,
+        None,
+        Some(after(45)),
+        lane_of(44),
+        "req_d_urgent",
+    );
+    assert_eq!(queue.class_lane_block_reason(0, lane_of(44)), None);
+    queue.assert_indexes_match_entries();
+    room.set(false);
+    assert!(queue.pop_next(predicate).is_none());
+    for lane_id in [22, 33, 44] {
+        assert_eq!(
+            queue.class_lane_block_reason(0, lane_of(lane_id)),
+            Some(BlockReason::SharedCapacity)
+        );
+    }
+    queue.assert_indexes_match_entries();
+
+    // Once room returns, all remaining entries drain in exact EDF order.
+    room.set(true);
+    queue.recheck_blocked_lanes(RecheckScope::Capacity);
+    for expected in ["req_d_urgent", "req_c1", "req_d1", "req_b2"] {
+        assert_eq!(queue.pop_next(predicate).unwrap().into_payload(), expected);
+    }
+    assert!(queue.pop_next(predicate).is_none());
+    queue.assert_indexes_match_entries();
+}
+
+#[test]
 fn shared_capacity_lanes_are_probed_once_per_capacity_recheck() {
     let mut queue = PolicyQueue::new(&edf_profile());
     for id in 1..=3 {
