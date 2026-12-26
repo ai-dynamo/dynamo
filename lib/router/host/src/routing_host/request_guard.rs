@@ -654,6 +654,9 @@ pub(super) struct RequestGuard {
     kv_hit: Option<KvHitTracking>,
     affinity_lease: Option<AffinityLease>,
     _attempt_lease: Option<LoraDemandLease>,
+    /// The routing decision to record again when the worker completes the
+    /// request. Set only for an approximate TTL primary: see [`Self::complete`].
+    completion_record: Option<RoutingDecisionHashes>,
 }
 
 impl RequestGuard {
@@ -724,6 +727,7 @@ impl RequestGuard {
             kv_hit,
             affinity_lease: None,
             _attempt_lease: None,
+            completion_record: None,
         }
     }
 
@@ -758,6 +762,7 @@ impl RequestGuard {
             kv_hit: None,
             affinity_lease: None,
             _attempt_lease: attempt_lease,
+            completion_record: None,
         }
     }
 
@@ -806,6 +811,40 @@ impl RequestGuard {
 
     pub(super) fn has_approximate_lru(&self) -> bool {
         self.approximate_lru.is_some()
+    }
+
+    /// Record `hashes` again when the worker completes this request. For an
+    /// approximate TTL primary, whose blocks expire a TTL after their latest
+    /// recorded decision.
+    pub(super) fn record_again_on_completion(&mut self, hashes: RoutingDecisionHashes) {
+        self.completion_record = Some(hashes);
+    }
+
+    /// The worker has just used the routed prefix, so its blocks are the most
+    /// recently used they will be. Recording the decision again restarts their
+    /// TTL from here instead of from the routing decision: a request that
+    /// queued and prefilled for longer than the TTL would otherwise leave its
+    /// next turn nothing to match, while the worker still holds the blocks.
+    async fn record_routing_decision_on_completion(&mut self) {
+        let Some(hashes) = self.completion_record.take() else {
+            return;
+        };
+        let RequestCleanup::Kv(cleanup) = &self.cleanup else {
+            return;
+        };
+        if let Err(error) = cleanup
+            .chooser
+            .record_routing_decision_hashes(hashes, cleanup.worker)
+            .await
+        {
+            tracing::warn!(
+                request_id = %cleanup.context_id,
+                worker_id = cleanup.worker.worker_id,
+                dp_rank = cleanup.worker.dp_rank,
+                error = %error,
+                "Failed to record the routing decision again at completion"
+            );
+        }
     }
 
     pub(super) async fn acquire_approximate_lru(
@@ -979,6 +1018,8 @@ impl RequestGuard {
         // Metrics must observe the completed request before cleanup releases its state.
         self.observability
             .record_metrics(self.record_itl_at_completion);
+        // Only a completed request: an aborted one may never have stored its blocks.
+        self.record_routing_decision_on_completion().await;
         self.cleanup.finish().await;
     }
 

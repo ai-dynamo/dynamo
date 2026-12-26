@@ -123,6 +123,16 @@ impl Indexer {
         !matches!(self.recording_target(), RouteRecordingTarget::Disabled)
     }
 
+    /// Whether routing decisions populate a primary index in this process: an
+    /// approximate primary that no engine events back. Decisions that go to
+    /// the predict-on-route overlay, or to a remote primary, return `false`.
+    pub fn records_routing_decisions_on_local_primary(&self) -> bool {
+        matches!(
+            self.recording_target(),
+            RouteRecordingTarget::PrimaryLocal(_) | RouteRecordingTarget::PrimaryConcurrent(_)
+        )
+    }
+
     fn recording_target(&self) -> RouteRecordingTarget<'_> {
         match self {
             Self::Single {
