@@ -80,8 +80,10 @@ class DynamoSGLangArgGroup(ArgGroup):
             "--tokenizer-worker-num to N; a --tokenizer-worker-num above 1 that "
             "differs from N is an error, and --tokenizer-worker-num N alone runs N "
             "gateways as well. Decode and prefill LLM workers only; not with "
-            "--enable-lora, --enable-forward-pass-metrics or snapshot mode. Child 0 "
-            "takes DYN_SYSTEM_PORT, the other children bind a random system port.",
+            "--enable-lora or snapshot mode. With --enable-forward-pass-metrics, "
+            "single-node engines only: child 0 relays the metrics for the engine. "
+            "Child 0 takes DYN_SYSTEM_PORT, the other children bind a random "
+            "system port.",
         )
         add_negatable_bool_argument(
             g,

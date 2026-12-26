@@ -58,7 +58,13 @@ impl Producer {
     }
 }
 
-async fn check_wire(endpoint: &Endpoint, producer: Producer, first_rank: usize) -> Result<()> {
+/// `worker_id` is the identity every received frame must carry.
+async fn check_wire(
+    endpoint: &Endpoint,
+    producer: Producer,
+    first_rank: usize,
+    worker_id: &str,
+) -> Result<()> {
     let mut subscriber = EventSubscriber::for_endpoint(endpoint, "forward-pass-metrics").await?;
     let mut connected = [false; 2];
     while !connected.iter().all(|seen| *seen) {
@@ -71,6 +77,7 @@ async fn check_wire(endpoint: &Endpoint, producer: Producer, first_rank: usize) 
             tokio::time::timeout(Duration::from_millis(55), subscriber.next()).await
         {
             let frame: Value = rmp_serde::from_slice(&event?.payload)?;
+            assert_eq!(frame["worker_id"], worker_id);
             connected[frame["dp_rank"].as_u64().unwrap() as usize - first_rank] = true;
         }
     }
@@ -89,7 +96,7 @@ async fn check_wire(endpoint: &Endpoint, producer: Producer, first_rank: usize) 
                     producer.send(1, Some(id - 1)).await?;
                 }
             }
-            sample = next_numbered(&mut subscriber, first_rank) => {
+            sample = next_numbered(&mut subscriber, first_rank, worker_id) => {
                 let (rank, iteration) = sample?;
                 assert!(latest[rank].is_none_or(|previous| previous < iteration));
                 latest[rank] = Some(iteration);
@@ -114,7 +121,7 @@ async fn check_wire(endpoint: &Endpoint, producer: Producer, first_rank: usize) 
                 producer.send(0, Some(fast_id)).await?;
                 fast_id += 2;
             }
-            sample = next_numbered(&mut subscriber, first_rank) => {
+            sample = next_numbered(&mut subscriber, first_rank, worker_id) => {
                 let (rank, iteration) = sample?;
                 if iteration >= start {
                     if rank == 0 {
@@ -134,10 +141,12 @@ async fn check_wire(endpoint: &Endpoint, producer: Producer, first_rank: usize) 
 async fn next_numbered(
     subscriber: &mut EventSubscriber,
     first_rank: usize,
+    worker_id: &str,
 ) -> Result<(usize, u64)> {
     loop {
         let event = subscriber.next().await.context("FPM stream closed")??;
         let frame: Value = rmp_serde::from_slice(&event.payload)?;
+        assert_eq!(frame["worker_id"], worker_id);
         if let Some(id) = frame["iteration_id"].as_u64() {
             return Ok((frame["dp_rank"].as_u64().unwrap() as usize - first_rank, id));
         }
@@ -158,6 +167,7 @@ async fn check_publishers(ipc_dir: &Path) -> Result<()> {
             sinks,
         },
         0,
+        "worker",
     )
     .await?;
 
@@ -169,8 +179,16 @@ async fn check_publishers(ipc_dir: &Path) -> Result<()> {
         sockets.push(bind_pub_socket(&url).await?);
         urls.push(url);
     }
-    let relay =
-        tokio::task::block_in_place(|| FpmEventRelay::for_ranks(endpoint.clone(), 4, urls))?;
+    // The producer stamps "worker"; the relay re-stamps every frame, as a
+    // gateway child does with the shared schedulers' frames.
+    let relay = tokio::task::block_in_place(|| {
+        FpmEventRelay::for_ranks_with_worker_id(
+            endpoint.clone(),
+            4,
+            urls,
+            Some("gateway-child".into()),
+        )
+    })?;
     check_wire(
         &endpoint,
         Producer::Relay {
@@ -178,6 +196,7 @@ async fn check_publishers(ipc_dir: &Path) -> Result<()> {
             sockets,
         },
         4,
+        "gateway-child",
     )
     .await?;
     drt.shutdown();

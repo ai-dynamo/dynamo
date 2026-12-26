@@ -1555,12 +1555,33 @@ class FpmEventRelay:
 
     @staticmethod
     def for_ranks(
-        endpoint: Endpoint, first_rank: int, zmq_endpoints: list[str]
+        endpoint: Endpoint,
+        first_rank: int,
+        zmq_endpoints: list[str],
+        *,
+        worker_id: Optional[str] = None,
     ) -> FpmEventRelay:
         """Subscribe to the ZMQ PUB endpoints of one worker-local group.
 
         Frames carry DP ranks in ``range(first_rank, first_rank + len(zmq_endpoints))``.
         TCP and IPC endpoints may be supplied in any order.
+
+        When ``worker_id`` is set, every frame's ``worker_id`` is re-stamped with it.
+        For engines started before the serving process's identity was known (the
+        SGLang multi-process gateway).
+        """
+        ...
+
+    @staticmethod
+    def progress_only(
+        endpoint: Endpoint,
+        zmq_endpoints: list[str],
+    ) -> FpmEventRelay:
+        """Subscribe only to report completed forward passes to this process's
+        canary health check, for an engine whose metrics another process publishes.
+
+        Publishes nothing to the event plane. A no-op when canary health checks are
+        off. For the SGLang gateway children other than child 0.
         """
         ...
 

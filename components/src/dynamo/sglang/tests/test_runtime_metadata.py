@@ -483,6 +483,75 @@ async def test_hicache_publish_failure_preserves_core_capacity(
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "child_index, worker_id, expected",
+    [
+        (None, None, None),  # not a gateway child
+        ("0", "11", None),  # child 0 relays the engine's FPM
+        ("1", "12", False),  # sibling with its own id (etcd / file discovery)
+        ("1", "11", None),  # sibling sharing child 0's id (Kubernetes discovery)
+    ],
+)
+async def test_fpm_publisher_flag_only_on_siblings_with_their_own_id(
+    register, monkeypatch, child_index, worker_id, expected
+):
+    from dynamo.common.forward_pass_metrics import FPM_PUBLISHER_KEY
+
+    if child_index is None:
+        monkeypatch.delenv("DYN_SGLANG_GATEWAY_PARENT_PID", raising=False)
+        monkeypatch.delenv("DYN_SGLANG_GATEWAY_CHILD_INDEX", raising=False)
+    else:
+        monkeypatch.setenv("DYN_SGLANG_GATEWAY_PARENT_PID", "4242")
+        monkeypatch.setenv("DYN_SGLANG_GATEWAY_CHILD_INDEX", child_index)
+    server_args = SimpleNamespace(
+        allow_auto_truncate=False,
+        context_length=4096,
+        disaggregation_mode=None,
+        enable_forward_pass_metrics=True,
+        # The leader stamps the schedulers' FPM; with Kubernetes discovery every
+        # process of the pod shares this id.
+        forward_pass_metrics_worker_id="11",
+        hicache_write_policy="write_back",
+        max_prefill_tokens=None,
+        page_size=16,
+        speculative_algorithm="NONE",
+        speculative_num_steps=None,
+    )
+    dynamo_args = register.DynamoConfig()
+    dynamo_args.enable_local_indexer = False
+    engine = SimpleNamespace(
+        _scheduler_init_result=SimpleNamespace(
+            scheduler_infos=[{"max_total_num_tokens": 1024}]
+        ),
+        tokenizer_manager=SimpleNamespace(
+            context_len=4096,
+            validate_total_tokens=True,
+            num_reserved_tokens=4,
+        ),
+    )
+    capacity = SimpleNamespace(
+        max_num_seqs=None,
+        max_num_batched_tokens=1024,
+        total_kv_blocks=64,
+    )
+    monkeypatch.setattr(register, "model_card_dp_rank_bounds", lambda _: (0, 1))
+    monkeypatch.setattr(register, "get_sglang_worker_group_id", lambda _: None)
+    monkeypatch.setattr(register, "effective_gateway_workers", lambda *_: 4)
+    monkeypatch.setattr(
+        register, "_get_bootstrap_info_for_config", lambda _: (None, None)
+    )
+    monkeypatch.setattr(register, "_get_mooncake_runtime_data", lambda _: None)
+    monkeypatch.setattr(register, "runtime_capacity", lambda *_: capacity)
+
+    runtime_config = await register.get_runtime_config(
+        engine, server_args, dynamo_args, worker_id=worker_id
+    )
+
+    flag = runtime_config.runtime_data.get(FPM_PUBLISHER_KEY)
+    assert (None if flag is None else json.loads(flag)) == expected
+
+
 # Expected values follow SGLang MooncakeStore's `config_prefix`: backend tag (when
 # not None) then served model name with "/" -> "-", joined with "_".
 @pytest.mark.parametrize(

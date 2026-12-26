@@ -128,14 +128,32 @@ DYN_SYSTEM_PORT=8081 python -m dynamo.sglang --model-path Qwen/Qwen3-0.6B --enab
 Both SGLang engine metrics (`sglang:*` prefix) and Dynamo runtime metrics (`dynamo_*` prefix) are served from the same endpoint.
 
 A value above 1 for `--gateway-workers` or `--tokenizer-worker-num` requests multiple gateway
-processes for one SGLang engine. The worker fails at startup when this mode is combined with
-forward-pass metrics, because the schedulers report the engine leader's identity while the
-gateway children serve the requests.
+processes for one SGLang engine. Forward-pass metrics keep working in this mode: gateway child 0
+relays the shared schedulers' metrics under its own worker identity, and the other children mark
+their model cards as not publishing them. A Planner that takes the replica count from the
+DynamoGraphDeployment (`environment: kubernetes`) therefore sees one worker per engine. A Planner
+with `environment: virtual` counts every gateway child as a worker, so its worker-count check
+does not match the single forward-pass metrics worker of each engine.
 
-The Dynamo Kubernetes operator sets `DYN_FORWARDPASS_METRIC_PORT` on workers, which enables
-these metrics even when the recipe omits `--enable-forward-pass-metrics`. When moving a
-standalone recipe to an operator-managed worker, keep `--gateway-workers` and
-`--tokenizer-worker-num` at `1` (the default).
+Upgrade the Planner before you enable gateway mode with forward-pass metrics. With etcd or file
+discovery each gateway child registers its own worker id, and an older Planner, such as
+v1.7.1, expects forward-pass metrics from every one of them. The children that publish none
+then count as `missing_fpm`, and the Planner discards the load data of the whole pool.
+
+On a multi-node engine (`--nnodes` above 1), gateway mode with forward-pass metrics is not
+supported yet, and the worker fails at startup. Keep `--gateway-workers` and
+`--tokenizer-worker-num` at `1` (the default) there. This also applies to operator-managed
+workers: the Dynamo Kubernetes operator sets `DYN_FORWARDPASS_METRIC_PORT`, which enables
+these metrics even when the recipe omits `--enable-forward-pass-metrics`.
+
+With Kubernetes discovery, in pod mode (the default) and in container mode
+(`DYN_KUBE_DISCOVERY_MODE=container`), all gateway children of a worker share one instance id
+and one discovery record. One child then serves every request, and the worker logs a warning at
+startup. With the ZMQ event plane (the default), the child that registers last can also remove
+the forward-pass metrics channel, so gateway mode with forward-pass metrics fails at startup in
+this setup. Operator-managed workers use Kubernetes discovery and get these metrics through
+`DYN_FORWARDPASS_METRIC_PORT`, so keep `--gateway-workers` and `--tokenizer-worker-num` at `1`
+there. See [#21006](https://github.com/ai-dynamo/dynamo/issues/21006).
 
 For metric details, see the SGLang tab of [Engine Observability](../observability.mdx). For a visualization
 walkthrough, see [Metrics and Dashboards](../../../../../cli/operations/observability.mdx#view-metrics-and-dashboards).
