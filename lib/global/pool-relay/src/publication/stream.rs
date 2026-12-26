@@ -7,8 +7,7 @@
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_stream::stream;
 use dynamo_kv_indexer::cuckoo::ProducerIdentity;
@@ -22,7 +21,6 @@ use super::hub::PublicationHubSubscription;
 use super::source::PublicationError;
 
 const SNAPSHOT_BOOTSTRAP_QUEUE_CAPACITY: usize = 1;
-const SNAPSHOT_SEND_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 type PublicationResult = Result<Arc<PublicationFrame>, PublicationError>;
 type BoxedPublicationStream = Pin<Box<dyn Stream<Item = PublicationResult> + Send + 'static>>;
@@ -254,32 +252,36 @@ impl SnapshotBootstrap {
         let (sender, receiver) = mpsc::channel(SNAPSHOT_BOOTSTRAP_QUEUE_CAPACITY);
         let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
+        let runtime = tokio::runtime::Handle::current();
         let task = tokio::task::spawn_blocking(move || {
             let _encoding_permit = encoding_permit;
-            for mut frame in frames {
-                let stalled_since = Instant::now();
-                loop {
-                    if task_cancel.is_cancelled() {
-                        return SnapshotEncoderExit::Cancelled;
+            for frame in frames {
+                if task_cancel.is_cancelled() {
+                    return SnapshotEncoderExit::Cancelled;
+                }
+                let frame = match sender.try_send(frame) {
+                    Ok(()) => continue,
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        return SnapshotEncoderExit::ReceiverClosed;
                     }
-                    match sender.try_send(frame) {
-                        Ok(()) => break,
-                        Err(mpsc::error::TrySendError::Closed(_)) => {
-                            return SnapshotEncoderExit::ReceiverClosed;
-                        }
-                        Err(mpsc::error::TrySendError::Full(returned)) => {
-                            frame = returned;
-                            let elapsed = stalled_since.elapsed();
-                            if elapsed >= progress_timeout {
-                                return SnapshotEncoderExit::ProgressTimeout;
+                    Err(mpsc::error::TrySendError::Full(frame)) => frame,
+                };
+
+                let result = runtime.block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = task_cancel.cancelled() => Err(SnapshotEncoderExit::Cancelled),
+                        result = tokio::time::timeout(progress_timeout, sender.send(frame)) => {
+                            match result {
+                                Ok(Ok(())) => Ok(()),
+                                Ok(Err(_)) => Err(SnapshotEncoderExit::ReceiverClosed),
+                                Err(_) => Err(SnapshotEncoderExit::ProgressTimeout),
                             }
-                            sleep(
-                                progress_timeout
-                                    .saturating_sub(elapsed)
-                                    .min(SNAPSHOT_SEND_POLL_INTERVAL),
-                            );
                         }
                     }
+                });
+                if let Err(exit) = result {
+                    return exit;
                 }
             }
             SnapshotEncoderExit::Complete
@@ -441,6 +443,39 @@ mod tests {
                 .is_none()
         );
         assert_eq!(produced.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn cancelling_bootstrap_releases_encoder_while_queue_is_full() {
+        let permits = Arc::new(Semaphore::new(1));
+        let permit = permits.clone().acquire_owned().await.unwrap();
+        let produced = Arc::new(AtomicUsize::new(0));
+        let frames = CountingFrames {
+            frame: frame(identity(1), 4, 4, PublicationFrameKind::SnapshotChunk),
+            remaining: 3,
+            produced: produced.clone(),
+        };
+        let mut bootstrap = SnapshotBootstrap::spawn(frames, permit, Duration::from_secs(30));
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while produced.load(Ordering::Relaxed) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("snapshot encoder must fill the queue");
+
+        bootstrap.cancel.cancel();
+        let task = bootstrap.task.take().expect("snapshot encoder task");
+        let exit = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("cancellation must wake the encoder")
+            .expect("encoder task must complete");
+        assert_eq!(exit, SnapshotEncoderExit::Cancelled);
+        assert!(permits.try_acquire().is_ok());
+        assert_eq!(produced.load(Ordering::Relaxed), 2);
+        assert!(bootstrap.receiver.recv().await.is_some());
+        assert!(bootstrap.receiver.recv().await.is_none());
     }
 
     #[tokio::test]
