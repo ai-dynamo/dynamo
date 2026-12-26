@@ -26,25 +26,42 @@ targets = [
 
 [licenses]
 confidence-threshold = 0.93
-allow = [
-    "MIT-0",
-    "MIT",
-    "Apache-2.0",
-    "Apache-2.0 WITH LLVM-exception",
-    "ISC",
-    "0BSD",
-    "BSD-2-Clause",
-    "BSD-3-Clause",
-    "OpenSSL",
-    "Unicode-3.0",
-    "BSL-1.0",
-    "MPL-2.0",
-    "CDLA-Permissive-2.0",
-    "Zlib",
-    "NCSA",
-    "CC0-1.0",
-    "Unicode-DFS-2016",
-    "WTFPL"
+# Keep global allowances to the six OSRB self-checkout licenses.
+allow = ["Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "MIT", "Zlib"]
+
+# Match each previously reviewed crate and license across version updates.
+# Changes to usage, linkage or distribution still need separate review.
+exceptions = [
+    { name = "borrow-or-share", allow = ["MIT-0"] },
+    { name = "colored", allow = ["MPL-2.0"] },
+    { name = "ffmpeg-next", allow = ["WTFPL"] },
+    { name = "ffmpeg-sys-next", allow = ["WTFPL"] },
+    { name = "icu_collections", allow = ["Unicode-3.0"] },
+    { name = "icu_locale_core", allow = ["Unicode-3.0"] },
+    { name = "icu_normalizer", allow = ["Unicode-3.0"] },
+    { name = "icu_normalizer_data", allow = ["Unicode-3.0"] },
+    { name = "icu_properties", allow = ["Unicode-3.0"] },
+    { name = "icu_properties_data", allow = ["Unicode-3.0"] },
+    { name = "icu_provider", allow = ["Unicode-3.0"] },
+    { name = "litemap", allow = ["Unicode-3.0"] },
+    { name = "notify", allow = ["CC0-1.0"] },
+    { name = "option-ext", allow = ["MPL-2.0"] },
+    { name = "potential_utf", allow = ["Unicode-3.0"] },
+    { name = "target-lexicon", allow = ["Apache-2.0 WITH LLVM-exception"] },
+    { name = "tiny-keccak", allow = ["CC0-1.0"] },
+    { name = "tinystr", allow = ["Unicode-3.0"] },
+    { name = "unicode-ident", allow = ["Unicode-3.0"] },
+    { name = "unicode_names2", allow = ["Unicode-DFS-2016"] },
+    { name = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
+    { name = "writeable", allow = ["Unicode-3.0"] },
+    { name = "xxhash-rust", allow = ["BSL-1.0"] },
+    { name = "yoke", allow = ["Unicode-3.0"] },
+    { name = "yoke-derive", allow = ["Unicode-3.0"] },
+    { name = "zerofrom", allow = ["Unicode-3.0"] },
+    { name = "zerofrom-derive", allow = ["Unicode-3.0"] },
+    { name = "zerotrie", allow = ["Unicode-3.0"] },
+    { name = "zerovec", allow = ["Unicode-3.0"] },
+    { name = "zerovec-derive", allow = ["Unicode-3.0"] },
 ]
 
 # TODO exceptions
