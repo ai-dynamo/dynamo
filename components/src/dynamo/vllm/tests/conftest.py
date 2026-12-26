@@ -153,8 +153,8 @@ def make_cli_args_fixture(module_name: str):
     return mock_cli_args
 
 
-@pytest.fixture
-def clear_dyn_vllm_env(monkeypatch):
+@pytest.fixture(autouse=True)
+def _clear_dyn_vllm_env(monkeypatch):
     """Drop inherited DYN_VLLM_* settings, which act as CLI defaults."""
     for name in list(os.environ):
         if name.startswith("DYN_VLLM_"):

@@ -640,12 +640,10 @@ class TestParseArgsLoraExclusivity:
         with pytest.raises(ValueError, match="enable-lora"):
             self._parse(["--classify-worker", "--enable-lora"])
 
-    @pytest.mark.usefixtures("clear_dyn_vllm_env")
     def test_rerank_worker_with_systemone_serial_is_rejected(self):
         with pytest.raises(ValueError, match="--rerank-worker"):
             self._parse(["--rerank-worker", "--systemone-serial"])
 
-    @pytest.mark.usefixtures("clear_dyn_vllm_env")
     def test_rerank_worker_with_enable_lora_is_rejected(self):
         with pytest.raises(ValueError, match="enable-lora"):
             self._parse(["--rerank-worker", "--enable-lora"])

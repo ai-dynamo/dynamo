@@ -188,7 +188,6 @@ def test_custom_jinja_template_invalid_path(mock_vllm_cli):
         parse_args()
 
 
-@pytest.mark.usefixtures("clear_dyn_vllm_env")
 def test_rerank_worker_accepts_score_template_with_vllm_tokenizer(mock_vllm_cli):
     """The rerank worker renders the score template itself."""
     mock_vllm_cli(
