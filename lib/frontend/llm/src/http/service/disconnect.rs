@@ -242,7 +242,25 @@ impl Default for StreamMonitorOptions {
     }
 }
 
-fn openai_stream_error(_error: &(dyn std::error::Error + 'static)) -> (ErrorType, String) {
+#[derive(Debug, thiserror::Error)]
+#[error("Frontend shutdown deadline exceeded")]
+pub(super) struct FrontendShutdownTimeout;
+
+fn openai_stream_error(error: &(dyn std::error::Error + 'static)) -> (ErrorType, String) {
+    if let Some(timeout) = error
+        .source()
+        .and_then(|source| source.downcast_ref::<FrontendShutdownTimeout>())
+    {
+        let body = serde_json::json!({
+            "error": {
+                "message": timeout.to_string(),
+                "type": "frontend_shutdown_timeout",
+                "code": StatusCode::GATEWAY_TIMEOUT.as_u16(),
+            }
+        })
+        .to_string();
+        return (ErrorType::ResponseTimeout, body);
+    }
     let error = SanitizedError::Internal;
     let body = serde_json::json!({
         "error": {
