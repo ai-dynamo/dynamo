@@ -442,6 +442,55 @@ fn store_with_a_different_lookahead_than_registered_is_filtered() {
     );
 }
 
+/// Frontends older than v1.8.0 hash a request's blocks with at most one lookahead
+/// token. A store hashed with a wider lookahead keeps that hash in `tokens_hash`
+/// for them, and puts its full hash in `lookahead_tokens_hash`.
+#[test]
+fn wide_lookahead_store_sets_lookahead_tokens_hash() {
+    let blocks = |lookahead: serde_json::Value| {
+        let placement = convert_event(
+            vllm_store(serde_json::json!({ "lookahead_token_ids": lookahead })),
+            42,
+            2,
+            WorkerWithDpRank::new(7, 0),
+            &Arc::new(AtomicU32::new(0)),
+            None,
+            None,
+        )
+        .unwrap();
+        let KvCacheEventData::Stored(stored) = placement.event.data else {
+            panic!("expected BlockStored");
+        };
+        stored.blocks
+    };
+    let request_hashes = |tokens: &[u32], lookahead_tokens| {
+        compute_block_hash_for_seq(
+            tokens,
+            2,
+            BlockHashOptions {
+                lookahead_tokens,
+                ..Default::default()
+            },
+        )
+    };
+    let plain = request_hashes(&[10, 11, 12, 13], None);
+    let lookahead = request_hashes(&[10, 11, 12, 13, 14, 15], Some(2));
+    for (i, block) in blocks(serde_json::json!([[12, 13], [14, 15]]))
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(block.tokens_hash, plain[i]);
+        assert_eq!(block.lookahead_tokens_hash, Some(lookahead[i]));
+    }
+
+    // Every frontend already hashes a one-token lookahead.
+    let eagle = request_hashes(&[10, 11, 12, 13, 14], Some(1));
+    for (i, block) in blocks(serde_json::json!([[12], [14]])).iter().enumerate() {
+        assert_eq!(block.tokens_hash, eagle[i]);
+        assert_eq!(block.lookahead_tokens_hash, None);
+    }
+}
+
 /// vLLM's CPU offload tier stores come in two shapes. Its placeholder
 /// names a hash with no tokens, so it has no lookahead to compare and
 /// passes. A copy with tokens but no lookahead (LMCache, the simple CPU

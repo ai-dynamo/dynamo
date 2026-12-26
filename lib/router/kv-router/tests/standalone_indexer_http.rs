@@ -64,6 +64,7 @@ fn store_event(
             block_hash: ExternalSequenceBlockHash(sequence_hash),
             tokens_hash: LocalBlockHash(local_hash),
             mm_extra_info: None,
+            lookahead_tokens_hash: None,
         })
         .collect();
 

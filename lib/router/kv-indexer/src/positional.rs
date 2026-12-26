@@ -411,7 +411,7 @@ impl PositionalIndexer {
 
         for (i, block_data) in blocks.into_iter().enumerate() {
             let position = start_pos + i;
-            let local_hash = block_data.tokens_hash;
+            let local_hash = block_data.routing_tokens_hash();
             let seq_hash = block_data.block_hash;
 
             match self.index.entry((position, local_hash)) {
@@ -571,6 +571,7 @@ impl PositionalIndexer {
                                 block_hash: seq_hash,
                                 tokens_hash: local_hash,
                                 mm_extra_info: None,
+                                lookahead_tokens_hash: None,
                             }],
                         }),
                         dp_rank: worker.dp_rank,

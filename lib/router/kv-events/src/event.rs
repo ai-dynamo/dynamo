@@ -93,12 +93,29 @@ pub struct KvCacheStoreData {
 pub struct KvCacheStoredBlockData {
     /// The hash of the block.
     pub block_hash: ExternalSequenceBlockHash,
-    /// The hash of the tokens in the block.
+    /// The hash of the tokens in the block. SGLang and vLLM with EAGLE also hash
+    /// the one token after the block. vLLM with a wider lookahead hashes only the
+    /// block's tokens here, for Dynamo frontends older than v1.8.0, and puts its
+    /// full hash in `lookahead_tokens_hash`.
     pub tokens_hash: LocalBlockHash,
     /// Extra multimodal metadata for this block
     /// Note: Do NOT use skip_serializing_if with bincode - it breaks deserialization
     /// because bincode is positional and expects all fields to be present.
     pub mm_extra_info: Option<BlockExtraInfo>,
+    /// The hash of the tokens in the block plus the `L` tokens after it. Only vLLM
+    /// workers that hash with `L > 1` (multi-module MTP) set it. Dynamo frontends
+    /// v1.8.0 and later index the block by this hash when it is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lookahead_tokens_hash: Option<LocalBlockHash>,
+}
+
+impl KvCacheStoredBlockData {
+    /// The hash that Dynamo v1.8.0 and later index the block by:
+    /// `lookahead_tokens_hash` when it is set, otherwise `tokens_hash`.
+    #[inline]
+    pub fn routing_tokens_hash(&self) -> LocalBlockHash {
+        self.lookahead_tokens_hash.unwrap_or(self.tokens_hash)
+    }
 }
 
 /// Represents the data associated with a removed cache event.
@@ -648,6 +665,7 @@ mod tests {
                     block_hash: ExternalSequenceBlockHash(0),
                     mm_extra_info: None,
                     tokens_hash: LocalBlockHash(13226331709069118873),
+                    lookahead_tokens_hash: None,
                 }],
             }),
             dp_rank: 0,
@@ -666,5 +684,43 @@ mod tests {
         } else {
             panic!("Expected KvCacheEventData::Stored");
         }
+    }
+
+    /// `KvCacheStoredBlockData` as Dynamo frontends before v1.8.0 define it.
+    #[derive(Serialize, Deserialize, Debug, PartialEq)]
+    struct StoredBlockBefore18 {
+        block_hash: ExternalSequenceBlockHash,
+        tokens_hash: LocalBlockHash,
+        mm_extra_info: Option<BlockExtraInfo>,
+    }
+
+    #[test]
+    fn stored_block_wire_shape_across_versions() {
+        let tokens_hash = LocalBlockHash(1);
+        let lookahead = LocalBlockHash(2);
+        let block = |lookahead_tokens_hash| KvCacheStoredBlockData {
+            block_hash: ExternalSequenceBlockHash(9),
+            tokens_hash,
+            mm_extra_info: None,
+            lookahead_tokens_hash,
+        };
+        let before = StoredBlockBefore18 {
+            block_hash: ExternalSequenceBlockHash(9),
+            tokens_hash,
+            mm_extra_info: None,
+        };
+
+        // Without a wide lookahead, the bytes are the ones a worker before v1.8.0 sends.
+        let bytes = rmp_serde::to_vec_named(&block(None)).unwrap();
+        assert_eq!(bytes, rmp_serde::to_vec_named(&before).unwrap());
+        let decoded: KvCacheStoredBlockData = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(decoded.routing_tokens_hash(), tokens_hash);
+
+        // With one, a frontend before v1.8.0 ignores the new key and reads `tokens_hash`.
+        let bytes = rmp_serde::to_vec_named(&block(Some(lookahead))).unwrap();
+        let older: StoredBlockBefore18 = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(older, before);
+        let decoded: KvCacheStoredBlockData = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(decoded.routing_tokens_hash(), lookahead);
     }
 }

@@ -58,6 +58,7 @@ pub(crate) fn dynamo_kv_event(
                         block_hash: ExternalSequenceBlockHash(block.block_hash),
                         tokens_hash: LocalBlockHash(block.tokens_hash),
                         mm_extra_info: None,
+                        lookahead_tokens_hash: None,
                     })
                     .collect(),
             });

@@ -318,8 +318,10 @@ impl EngineMmState {
             let engine_id = block.block_hash.0;
             let mut already_indexed;
             let key = (worker, engine_id);
-            let dynamo_id =
-                compute_next_seq_hash(parent_effective.unwrap_or(MM_CHAIN_ROOT), block.tokens_hash);
+            let dynamo_id = compute_next_seq_hash(
+                parent_effective.unwrap_or(MM_CHAIN_ROOT),
+                block.routing_tokens_hash(),
+            );
             match self.ids.get(&key) {
                 Some(existing) if existing.dynamo_id != dynamo_id => {
                     // The engine re-stored a block with a different label.

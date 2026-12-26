@@ -424,7 +424,7 @@ impl RadixTree {
 
         let mut remaining = store.blocks.as_slice();
         while !remaining.is_empty() {
-            let first_local = remaining[0].tokens_hash;
+            let first_local = remaining[0].routing_tokens_hash();
             let child = parent.borrow().children.get(&first_local).cloned();
 
             let Some(child) = child else {
@@ -467,7 +467,9 @@ impl RadixTree {
                     .edge
                     .iter()
                     .zip(remaining)
-                    .take_while(|((local_hash, _), block)| *local_hash == block.tokens_hash)
+                    .take_while(|((local_hash, _), block)| {
+                        *local_hash == block.routing_tokens_hash()
+                    })
                     .count();
                 (edge_len, match_len)
             };
@@ -494,7 +496,7 @@ impl RadixTree {
                     child_ref.internal = true;
                     child_ref
                         .children
-                        .insert(tail[0].tokens_hash, tail_node.clone());
+                        .insert(tail[0].routing_tokens_hash(), tail_node.clone());
                 }
                 self.update_lookup_for_blocks(worker, tail, &tail_node);
                 duplicate_store = false;

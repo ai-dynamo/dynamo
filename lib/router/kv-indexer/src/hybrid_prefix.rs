@@ -2239,6 +2239,7 @@ mod tests {
                                 block_hash,
                                 tokens_hash,
                                 mm_extra_info: None,
+                                lookahead_tokens_hash: None,
                             })
                             .collect(),
                     }),
@@ -2268,6 +2269,7 @@ mod tests {
                                 block_hash: hash,
                                 tokens_hash: LocalBlockHash(0),
                                 mm_extra_info: None,
+                                lookahead_tokens_hash: None,
                             }],
                         }),
                     },

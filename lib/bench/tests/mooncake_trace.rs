@@ -923,11 +923,13 @@ fn open_loop_preparation_preserves_query_first_ties_and_removed_blocks() -> anyh
                                 block_hash: ExternalSequenceBlockHash(21),
                                 tokens_hash: LocalBlockHash(101),
                                 mm_extra_info: None,
+                                lookahead_tokens_hash: None,
                             },
                             KvCacheStoredBlockData {
                                 block_hash: ExternalSequenceBlockHash(22),
                                 tokens_hash: LocalBlockHash(102),
                                 mm_extra_info: None,
+                                lookahead_tokens_hash: None,
                             },
                         ],
                     }),
@@ -1125,6 +1127,7 @@ fn host_store(
                         block_hash: ExternalSequenceBlockHash(hash),
                         tokens_hash: LocalBlockHash(hash + 100),
                         mm_extra_info: None,
+                        lookahead_tokens_hash: None,
                     })
                     .collect(),
             }),
