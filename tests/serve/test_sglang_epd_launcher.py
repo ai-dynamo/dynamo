@@ -39,6 +39,9 @@ def test_epd_gpu_placement(tmp_path, options, devices, groups):
     recorder = tmp_path / "record"
     recorder.write_text(
         """#!/bin/bash
+if [[ "$1" == */launch_options.py ]]; then
+    exec "$TEST_PYTHON" "$@"
+fi
 if [[ "$*" == *sglang.launch_server* ]]; then
     while (($#)); do
         case "$1" in
@@ -60,11 +63,12 @@ sleep 0.3
         "SGLANG_PYTHON": str(recorder),
         "DYNAMO_SIDECAR_BIN": str(recorder),
         "DYN_LAUNCH_WAIT_ALL": "1",
+        "TEST_PYTHON": sys.executable,
     }
     if devices is not None:
         env["CUDA_VISIBLE_DEVICES"] = devices
     result = subprocess.run(
-        [str(LAUNCHER), *options],
+        ["bash", str(LAUNCHER), *options],
         env=env,
         capture_output=True,
         text=True,
@@ -90,6 +94,8 @@ def test_epd_roles_follow_the_native_encoder_contract(tmp_path):
 from pathlib import Path
 records = Path(os.environ["RECORDS"])
 argv = sys.argv[1:]
+if argv[0].endswith("/launch_options.py"):
+    os.execv(sys.executable, [sys.executable, *argv])
 if "sglang.launch_server" in argv:
     assert argv[argv.index("--encoder-transfer-backend") + 1] == "zmq_to_scheduler"
     assert "--grpc-mode" not in argv and "--disaggregation-mode" not in argv
@@ -124,6 +130,7 @@ elif "--grpc-endpoint" in argv:
     }
     result = subprocess.run(
         [
+            "bash",
             str(LAUNCHER),
             "--encoders",
             "2",
@@ -175,7 +182,7 @@ elif "--grpc-endpoint" in argv:
 )
 def test_epd_launcher_rejects_unsupported_topologies(options, message):
     result = subprocess.run(
-        [str(LAUNCHER), *options],
+        ["bash", str(LAUNCHER), *options],
         env={"PATH": os.environ["PATH"]},
         capture_output=True,
         text=True,

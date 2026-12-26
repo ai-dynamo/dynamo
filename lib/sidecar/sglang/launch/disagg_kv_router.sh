@@ -37,6 +37,7 @@ while [[ $# -gt 0 ]]; do
             echo "Usage: $0 [--model|--model-path <name>] [SGLang engine options...]"
             echo
             echo "Additional options are passed to all four SGLang engines."
+            echo "Keep all HTTP and gRPC port ranges separate. Each local DP rank adds its rank to both base ports."
             echo
             echo "Environment overrides:"
             echo "  DYNAMO_SIDECAR_BIN      Require this absolute native binary path (no fallback)"
@@ -92,11 +93,23 @@ dyn_worker_ports SGLANG_PREFILL1 1 HTTP=30000 GRPC=30010 KV_EVENT=5557
 dyn_worker_ports SGLANG_PREFILL2 2 HTTP=30020 GRPC=30030 KV_EVENT=5567
 dyn_worker_ports SGLANG_DECODE1 3 HTTP=30040 GRPC=30050 KV_EVENT=5577
 dyn_worker_ports SGLANG_DECODE2 4 HTTP=30060 GRPC=30070 KV_EVENT=5587
-SGLANG_LISTENERS=$(sglang_listener_count "${EXTRA_ARGS[@]}")
-sglang_check_listener_ports "$SGLANG_PREFILL1_HTTP_PORT" "$SGLANG_PREFILL1_GRPC_PORT" "$SGLANG_LISTENERS"
-sglang_check_listener_ports "$SGLANG_PREFILL2_HTTP_PORT" "$SGLANG_PREFILL2_GRPC_PORT" "$SGLANG_LISTENERS"
-sglang_check_listener_ports "$SGLANG_DECODE1_HTTP_PORT" "$SGLANG_DECODE1_GRPC_PORT" "$SGLANG_LISTENERS"
-sglang_check_listener_ports "$SGLANG_DECODE2_HTTP_PORT" "$SGLANG_DECODE2_GRPC_PORT" "$SGLANG_LISTENERS"
+DYN_SYSTEM_PORT1="${DYN_SYSTEM_PORT1:-8081}"
+DYN_SYSTEM_PORT2="${DYN_SYSTEM_PORT2:-8082}"
+DYN_SYSTEM_PORT3="${DYN_SYSTEM_PORT3:-8083}"
+DYN_SYSTEM_PORT4="${DYN_SYSTEM_PORT4:-8084}"
+sglang_read_launch_options "$SGLANG_PYTHON" 1 "${EXTRA_ARGS[@]}"
+launch_ranges=(
+    DYN_SYSTEM_PORT1 "$DYN_SYSTEM_PORT1" 1
+    DYN_SYSTEM_PORT2 "$DYN_SYSTEM_PORT2" 1
+    DYN_SYSTEM_PORT3 "$DYN_SYSTEM_PORT3" 1
+    DYN_SYSTEM_PORT4 "$DYN_SYSTEM_PORT4" 1
+)
+for worker in SGLANG_PREFILL1 SGLANG_PREFILL2 SGLANG_DECODE1 SGLANG_DECODE2; do
+    http="${worker}_HTTP_PORT" grpc="${worker}_GRPC_PORT" kv="${worker}_KV_EVENT_PORT"
+    launch_ranges+=("$http" "${!http}" "$SGLANG_LISTENERS" "$grpc" "${!grpc}" "$SGLANG_LISTENERS")
+    sglang_append_kv_ranges "$kv" "${!kv}" "$SGLANG_LISTENERS"
+done
+sglang_check_port_ranges "${launch_ranges[@]}"
 SGLANG_PAGE_SIZE="${SGLANG_PAGE_SIZE:-64}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-4096}"
 MAX_CONCURRENT_SEQS="${MAX_CONCURRENT_SEQS:-2}"
@@ -123,8 +136,6 @@ CUDA_VISIBLE_DEVICES="$SGLANG_PREFILL1_GPU" \
 "$SGLANG_PYTHON" -m sglang.launch_server \
     --model-path "$MODEL" \
     --host "$SGLANG_HOST" \
-    --port "$SGLANG_PREFILL1_HTTP_PORT" \
-    --grpc-port "$SGLANG_PREFILL1_GRPC_PORT" \
     --incremental-streaming-output \
     --disaggregation-mode prefill \
     --disaggregation-transfer-backend nixl \
@@ -133,15 +144,15 @@ CUDA_VISIBLE_DEVICES="$SGLANG_PREFILL1_GPU" \
     --context-length "$MAX_MODEL_LEN" \
     --max-running-requests "$MAX_CONCURRENT_SEQS" \
     $GPU_MEM_ARGS \
-    "${EXTRA_ARGS[@]}" &
+    "${EXTRA_ARGS[@]}" \
+    --port "$SGLANG_PREFILL1_HTTP_PORT" \
+    --grpc-port "$SGLANG_PREFILL1_GRPC_PORT" &
 
 # shellcheck disable=SC2086 # GPU_MEM_ARGS intentionally expands into multiple flags.
 CUDA_VISIBLE_DEVICES="$SGLANG_PREFILL2_GPU" \
 "$SGLANG_PYTHON" -m sglang.launch_server \
     --model-path "$MODEL" \
     --host "$SGLANG_HOST" \
-    --port "$SGLANG_PREFILL2_HTTP_PORT" \
-    --grpc-port "$SGLANG_PREFILL2_GRPC_PORT" \
     --incremental-streaming-output \
     --disaggregation-mode prefill \
     --disaggregation-transfer-backend nixl \
@@ -150,15 +161,15 @@ CUDA_VISIBLE_DEVICES="$SGLANG_PREFILL2_GPU" \
     --context-length "$MAX_MODEL_LEN" \
     --max-running-requests "$MAX_CONCURRENT_SEQS" \
     $GPU_MEM_ARGS \
-    "${EXTRA_ARGS[@]}" &
+    "${EXTRA_ARGS[@]}" \
+    --port "$SGLANG_PREFILL2_HTTP_PORT" \
+    --grpc-port "$SGLANG_PREFILL2_GRPC_PORT" &
 
 # shellcheck disable=SC2086 # GPU_MEM_ARGS intentionally expands into multiple flags.
 CUDA_VISIBLE_DEVICES="$SGLANG_DECODE1_GPU" \
 "$SGLANG_PYTHON" -m sglang.launch_server \
     --model-path "$MODEL" \
     --host "$SGLANG_HOST" \
-    --port "$SGLANG_DECODE1_HTTP_PORT" \
-    --grpc-port "$SGLANG_DECODE1_GRPC_PORT" \
     --incremental-streaming-output \
     --disaggregation-mode decode \
     --disaggregation-transfer-backend nixl \
@@ -167,15 +178,15 @@ CUDA_VISIBLE_DEVICES="$SGLANG_DECODE1_GPU" \
     --context-length "$MAX_MODEL_LEN" \
     --max-running-requests "$MAX_CONCURRENT_SEQS" \
     $GPU_MEM_ARGS \
-    "${EXTRA_ARGS[@]}" &
+    "${EXTRA_ARGS[@]}" \
+    --port "$SGLANG_DECODE1_HTTP_PORT" \
+    --grpc-port "$SGLANG_DECODE1_GRPC_PORT" &
 
 # shellcheck disable=SC2086 # GPU_MEM_ARGS intentionally expands into multiple flags.
 CUDA_VISIBLE_DEVICES="$SGLANG_DECODE2_GPU" \
 "$SGLANG_PYTHON" -m sglang.launch_server \
     --model-path "$MODEL" \
     --host "$SGLANG_HOST" \
-    --port "$SGLANG_DECODE2_HTTP_PORT" \
-    --grpc-port "$SGLANG_DECODE2_GRPC_PORT" \
     --incremental-streaming-output \
     --disaggregation-mode decode \
     --disaggregation-transfer-backend nixl \
@@ -184,23 +195,25 @@ CUDA_VISIBLE_DEVICES="$SGLANG_DECODE2_GPU" \
     --context-length "$MAX_MODEL_LEN" \
     --max-running-requests "$MAX_CONCURRENT_SEQS" \
     $GPU_MEM_ARGS \
-    "${EXTRA_ARGS[@]}" &
+    "${EXTRA_ARGS[@]}" \
+    --port "$SGLANG_DECODE2_HTTP_PORT" \
+    --grpc-port "$SGLANG_DECODE2_GRPC_PORT" &
 
-DYN_SYSTEM_PORT="${DYN_SYSTEM_PORT1:-8081}" \
+DYN_SYSTEM_PORT="$DYN_SYSTEM_PORT1" \
     "${SIDECAR_CMD[@]}" \
     --grpc-endpoint "${SGLANG_HOST}:${SGLANG_PREFILL1_GRPC_PORT}" \
     --bootstrap-host "$SGLANG_BOOTSTRAP_HOST" &
 
-DYN_SYSTEM_PORT="${DYN_SYSTEM_PORT2:-8082}" \
+DYN_SYSTEM_PORT="$DYN_SYSTEM_PORT2" \
     "${SIDECAR_CMD[@]}" \
     --grpc-endpoint "${SGLANG_HOST}:${SGLANG_PREFILL2_GRPC_PORT}" \
     --bootstrap-host "$SGLANG_BOOTSTRAP_HOST" &
 
-DYN_SYSTEM_PORT="${DYN_SYSTEM_PORT3:-8083}" \
+DYN_SYSTEM_PORT="$DYN_SYSTEM_PORT3" \
     "${SIDECAR_CMD[@]}" \
     --grpc-endpoint "${SGLANG_HOST}:${SGLANG_DECODE1_GRPC_PORT}" &
 
-DYN_SYSTEM_PORT="${DYN_SYSTEM_PORT4:-8084}" \
+DYN_SYSTEM_PORT="$DYN_SYSTEM_PORT4" \
     "${SIDECAR_CMD[@]}" \
     --grpc-endpoint "${SGLANG_HOST}:${SGLANG_DECODE2_GRPC_PORT}" &
 

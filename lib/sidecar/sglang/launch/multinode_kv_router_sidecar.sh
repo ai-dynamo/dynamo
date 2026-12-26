@@ -72,7 +72,20 @@ MAX_MODEL_LEN="${MAX_MODEL_LEN:-4096}"
 MAX_CONCURRENT_SEQS="${MAX_CONCURRENT_SEQS:-32}"
 HTTP_PORT="${DYN_HTTP_PORT:-8000}"
 GPU_MEM_ARGS=$(build_sglang_gpu_mem_args)
-sglang_check_listener_ports "$SGLANG_HTTP_PORT" "$SGLANG_GRPC_PORT" $((DP_SIZE / NNODES))
+DYN_SYSTEM_PORT="${DYN_SYSTEM_PORT:-8081}"
+sglang_read_launch_options "$SGLANG_PYTHON" 1 --attn-dp-size "$DP_SIZE" "$@"
+if (( SGLANG_LISTENERS < NNODES || SGLANG_LISTENERS % NNODES != 0 )); then
+    echo "The SGLang listener count must be divisible by NNODES" >&2
+    exit 1
+fi
+LOCAL_LISTENERS=$((SGLANG_LISTENERS / NNODES))
+launch_ranges=(
+    SGLANG_HTTP_PORT "$SGLANG_HTTP_PORT" "$LOCAL_LISTENERS"
+    SGLANG_GRPC_PORT "$SGLANG_GRPC_PORT" "$LOCAL_LISTENERS"
+    DYN_SYSTEM_PORT "$DYN_SYSTEM_PORT" 1
+)
+sglang_append_kv_ranges SGLANG_KV_EVENT_PORT "$SGLANG_KV_EVENT_PORT" "$LOCAL_LISTENERS" "$((NODE_RANK * LOCAL_LISTENERS))"
+sglang_check_port_ranges "${launch_ranges[@]}"
 ENGINE_ROLE_ARGS=()
 SIDECAR_ARGS=()
 case "$SGLANG_HOST" in
@@ -108,16 +121,17 @@ trap dynamo_exit_trap EXIT
 # shellcheck disable=SC2086 # GPU_MEM_ARGS intentionally expands into multiple flags.
 "$SGLANG_PYTHON" -m sglang.launch_server \
     --model-path "$MODEL" \
-    --host "$SGLANG_HOST" --port "$SGLANG_HTTP_PORT" --grpc-port "$SGLANG_GRPC_PORT" \
+    --host "$SGLANG_HOST" \
     --incremental-streaming-output \
     --nnodes "$NNODES" --node-rank "$NODE_RANK" --dist-init-addr "$DIST_INIT_ADDR" \
     --tp-size "$TP_SIZE" --attn-dp-size "$DP_SIZE" \
     --kv-events-config "{\"publisher\":\"zmq\",\"endpoint\":\"tcp://127.0.0.1:${SGLANG_KV_EVENT_PORT}\",\"bind\":true,\"topic\":\"\"}" \
     --page-size "$SGLANG_PAGE_SIZE" --context-length "$MAX_MODEL_LEN" \
     --max-running-requests "$MAX_CONCURRENT_SEQS" \
-    "${ENGINE_ROLE_ARGS[@]}" $GPU_MEM_ARGS "$@" &
+    "${ENGINE_ROLE_ARGS[@]}" $GPU_MEM_ARGS "$@" \
+    --port "$SGLANG_HTTP_PORT" --grpc-port "$SGLANG_GRPC_PORT" &
 
-DYN_SYSTEM_PORT="${DYN_SYSTEM_PORT:-8081}" \
+DYN_SYSTEM_PORT="$DYN_SYSTEM_PORT" \
     "${SIDECAR_CMD[@]}" \
     --grpc-endpoint "http://$SIDECAR_HOST:$SGLANG_GRPC_PORT" "${SIDECAR_ARGS[@]}" &
 

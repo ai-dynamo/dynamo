@@ -56,6 +56,15 @@ lib/sidecar/sglang/launch/agg.sh
 
 The scripts start SGLang with `SGLANG_RUST_SERVER=1`.
 
+Configure engine HTTP and gRPC ports with the indexed
+`DYN_ENGINE_HTTP_PORT{N}` and `DYN_ENGINE_GRPC_PORT{N}` variables where
+supported, or with the launcher-specific variables listed in its `--help`,
+such as `SGLANG_HTTP_PORT` and `SGLANG_GRPC_PORT` for `agg.sh`. The engine
+and sidecar share these settings.
+Before starting workers, the launchers compare their local HTTP, gRPC, ZMQ
+publisher and fixed sidecar system port ranges. For SGLang YAML settings, pass
+`--config PATH`. Explicit SGLang arguments take precedence over YAML settings.
+
 In a second terminal:
 
 ```bash

@@ -75,8 +75,15 @@ CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
 
 HTTP_PORT="${DYN_HTTP_PORT:-8000}"
 GPU_MEM_ARGS=$(build_sglang_gpu_mem_args)
-sglang_check_listener_ports "$SGLANG_HTTP_PORT" "$SGLANG_GRPC_PORT" \
-    "$(sglang_listener_count "${EXTRA_ARGS[@]}")"
+DYN_SYSTEM_PORT="${DYN_SYSTEM_PORT:-8081}"
+sglang_read_launch_options "$SGLANG_PYTHON" 0 "${EXTRA_ARGS[@]}"
+launch_ranges=(
+    SGLANG_HTTP_PORT "$SGLANG_HTTP_PORT" "$SGLANG_LISTENERS"
+    SGLANG_GRPC_PORT "$SGLANG_GRPC_PORT" "$SGLANG_LISTENERS"
+    DYN_SYSTEM_PORT "$DYN_SYSTEM_PORT" 1
+)
+sglang_append_kv_ranges SGLANG_KV_EVENT_PORT none "$SGLANG_LISTENERS"
+sglang_check_port_ranges "${launch_ranges[@]}"
 
 print_launch_banner "Launching SGLang Native-gRPC Sidecar (1 GPU)" "$MODEL" "$HTTP_PORT" \
     "SGLang HTTP: http://${SGLANG_HOST}:${SGLANG_HTTP_PORT}" \
@@ -90,15 +97,15 @@ CUDA_VISIBLE_DEVICES="$CUDA_VISIBLE_DEVICES" \
 "$SGLANG_PYTHON" -m sglang.launch_server \
     --model-path "$MODEL" \
     --host "$SGLANG_HOST" \
-    --port "$SGLANG_HTTP_PORT" \
-    --grpc-port "$SGLANG_GRPC_PORT" \
     --incremental-streaming-output \
     --context-length "$MAX_MODEL_LEN" \
     --max-running-requests "$MAX_CONCURRENT_SEQS" \
     $GPU_MEM_ARGS \
-    "${EXTRA_ARGS[@]}" &
+    "${EXTRA_ARGS[@]}" \
+    --port "$SGLANG_HTTP_PORT" \
+    --grpc-port "$SGLANG_GRPC_PORT" &
 
-DYN_SYSTEM_PORT="${DYN_SYSTEM_PORT:-8081}" \
+DYN_SYSTEM_PORT="$DYN_SYSTEM_PORT" \
     "${SIDECAR_CMD[@]}" \
     --grpc-endpoint "${SGLANG_HOST}:${SGLANG_GRPC_PORT}" &
 
