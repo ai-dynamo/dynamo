@@ -6,6 +6,7 @@ use tonic_v14 as tonic;
 
 use std::collections::HashSet;
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,7 +20,7 @@ use axum::{Json, Router};
 use clap::Parser;
 use dynamo_backend_common::engine::RoutingHints;
 use dynamo_backend_common::testing::{mock_context, run_conformance};
-use dynamo_backend_common::transport::HttpEndpoint;
+use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint};
 use dynamo_backend_common::{
     AsyncEngineContext, BackendError, DynamoError, FinishReason, GenerateContext,
     GuidedDecodingOptions, LLMEngine, LLMEngineOutput, PreprocessedRequest, SamplingOptions,
@@ -39,6 +40,7 @@ use crate::args::Args;
 use crate::decode::{DecodeCapabilities, DecodeClient};
 use crate::engine::{RequestPlan, TilertSidecarEngine};
 use crate::error::is_kind;
+use crate::prefill::PrefillClient;
 
 const FIRST_TOKEN: u32 = 42;
 const EOS: u32 = 1;
@@ -1010,6 +1012,7 @@ async fn startup_fails_when_an_engine_cannot_be_checked() {
             .contains("unavailable through the standard gRPC health API"),
         "{error}"
     );
+    assert!(is_kind(&error, BackendError::CannotConnect), "{error}");
 
     let closed = TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -1024,6 +1027,35 @@ async fn startup_fails_when_an_engine_cannot_be_checked() {
         .await
         .unwrap_err();
     assert!(is_kind(&error, BackendError::CannotConnect), "{error}");
+}
+
+#[tokio::test]
+async fn prefill_with_a_retry_interval_past_the_clocks_range_fails_at_the_deadline() {
+    let fakes = start_fakes().await;
+    fakes
+        .health
+        .set_service_status("vllm.Inference", ServingStatus::NotServing)
+        .await;
+    // What `--grpc-retry-interval-secs 18446744073709551615` produces.
+    let transport = GrpcTransportConfig {
+        connections: NonZeroUsize::MIN,
+        retry_interval: Duration::from_secs(u64::MAX),
+        ..Default::default()
+    };
+    let endpoint = GrpcEndpoint::parse(&fakes.grpc, "test").unwrap();
+    let deadline = Instant::now() + Duration::from_millis(200);
+
+    let error = bounded(PrefillClient::connect(&endpoint, transport, deadline))
+        .await
+        .err()
+        .expect("a prefill that never serves fails startup");
+    assert!(is_kind(&error, BackendError::CannotConnect), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("did not become SERVING before the startup deadline"),
+        "{error}"
+    );
 }
 
 #[tokio::test]

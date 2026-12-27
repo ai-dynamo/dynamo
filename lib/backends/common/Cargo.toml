@@ -29,7 +29,7 @@ testing = []
 # Forwards to dynamo-runtime's integration feature for `create_test_drt_async`.
 integration = ["dynamo-runtime/integration"]
 # The v14 protobuf/tonic surface of `transport`, for engines generated against prost 0.14.
-tonic-v14 = ["dep:tonic-v14", "dep:prost-types-v14", "dep:prost-v14"]
+tonic-v14 = ["dep:tonic-v14", "dep:prost-types-v14", "dep:prost-v14", "dep:tonic-health-v14"]
 
 [dependencies]
 dynamo-runtime = { workspace = true }
@@ -71,6 +71,7 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 tonic = { workspace = true }
 tonic-v14 = { workspace = true, optional = true }
+tonic-health-v14 = { workspace = true, optional = true }
 tracing = { workspace = true }
 tracing-opentelemetry = { workspace = true }
 url = { workspace = true }

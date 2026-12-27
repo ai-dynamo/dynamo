@@ -11,6 +11,8 @@ use crate::DynamoError;
 use crate::error::invalid_argument;
 
 mod endpoint;
+#[cfg(feature = "tonic-v14")]
+mod health;
 mod json;
 mod packed_ids;
 mod pool;
@@ -22,6 +24,7 @@ pub mod v14 {
     use prost_v14 as prost;
     use tonic_v14 as tonic;
 
+    pub use super::health::{NotServing, wait_until_serving};
     pub use super::status::status_to_dynamo_v14 as status_to_dynamo;
     pub use super::status::{
         is_broken_stream_v14 as is_broken_stream,
