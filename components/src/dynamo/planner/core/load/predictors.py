@@ -137,6 +137,10 @@ class ARIMAPredictor(BasePredictor):
         self._raw_buffer: list[float] = []
         # Pending raw points to incrementally update the fitted model with.
         self._pending_raw_updates: list[float] = []
+        # Recent one-interval errors, to compare the model with the last value.
+        self._model_forecast: float | None = None
+        self._model_error = 0.0
+        self._last_value_error = 0.0
         use_log1p = config.load_predictor_log1p
         self._requested_mode = (
             ARIMAPredictor.Mode.LOG1P if use_log1p else ARIMAPredictor.Mode.RAW
@@ -157,6 +161,12 @@ class ARIMAPredictor(BasePredictor):
         super().add_data_point(value)
         if len(self.data_buffer) > prev_len:
             raw = max(0.0, float(self.data_buffer[-1]))
+            if self._model_forecast is not None:
+                model_miss = abs(raw - self._model_forecast)
+                last_value_miss = abs(raw - self._raw_buffer[-1])
+                self._model_error = 0.9 * self._model_error + model_miss
+                self._last_value_error = 0.9 * self._last_value_error + last_value_miss
+                self._model_forecast = None
             self._raw_buffer.append(raw)
             self._pending_raw_updates.append(raw)
             # Keep `data_buffer` in the model space.
@@ -285,8 +295,12 @@ class ARIMAPredictor(BasePredictor):
                 self.model = None
                 return self.get_last_value()
             if self._mode == ARIMAPredictor.Mode.LOG1P:
-                return max(0.0, math.expm1(forecast))
-            return max(0.0, forecast)
+                forecast = math.expm1(forecast)
+            self._model_forecast = max(0.0, forecast)
+            if self._model_error > self._last_value_error:
+                # A model fitted once, e.g. a mean, cannot follow a level change.
+                return self.get_last_value()
+            return self._model_forecast
         except Exception as e:
             if strict:
                 raise
