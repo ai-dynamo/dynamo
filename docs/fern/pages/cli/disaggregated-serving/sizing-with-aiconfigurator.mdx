@@ -99,9 +99,14 @@ Choose a highly ranked row that meets the SLA. Translate its output into the loc
 | `replicas` | Number of worker processes to launch |
 | Prefill and decode rows | Separate worker pools for disaggregated serving |
 
-For example, apply a `tp4pp1` recommendation to a vLLM worker:
+The AIConfigurator environment does not include Dynamo. Leave it and activate the environment where
+Dynamo is installed before you launch workers. For example, apply a `tp4pp1` recommendation to a
+vLLM worker:
 
 ```bash
+deactivate
+# Activate the environment where Dynamo is installed, for example:
+# source .venv/bin/activate
 CUDA_VISIBLE_DEVICES=0,1,2,3 python -m dynamo.vllm \
   --model Qwen/Qwen3-32B-FP8 \
   --tensor-parallel-size 4

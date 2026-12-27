@@ -43,5 +43,4 @@ def test_long_error_and_message_stay_on_one_line(tmp_path):
         assert len(matching) == 1, lines
         value = matching[0][len(f"{key}:") :].strip().strip("'\"")
         assert value == expected, lines
-    # Every line is either a top-level key or nothing; no folded continuations.
     assert all(not line.startswith(" ") for line in lines), lines
