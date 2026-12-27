@@ -549,12 +549,8 @@ async fn handler_anthropic_messages(
     let context = request.context();
 
     // Create connection handles
-    let (mut connection_handle, stream_handle) = create_connection_monitor(
-        context.clone(),
-        Some(state.metrics_clone()),
-        cancellation_labels,
-    )
-    .await;
+    let (mut connection_handle, stream_handle) =
+        create_connection_monitor(context, Some(state.metrics_clone()), cancellation_labels).await;
 
     let response = tokio::spawn(
         anthropic_messages(
@@ -786,59 +782,59 @@ async fn anthropic_messages(
 
     tracing::trace!("Issuing generate call for Anthropic messages");
 
+    let request_ctx = request.context();
     let engine_stream = engine.generate(request).await.map_err(|e| {
+        let mut mark_error = |error_type| {
+            mark_inflight_error(&mut inflight_guard, request_ctx.as_ref(), error_type);
+        };
         // Deadline is checked before overload so a chain carrying both markers
         // keeps the deadline outcome, matching the OpenAI surface: HTTP 429
         // (`rate_limit_error`) with a `Cancelled` metric label and no
         // rejection accounting.
         if let Some(error) = dynamo_error::queue_deadline_error(e.as_ref()) {
             dynamo_metrics::request::record_failure(error);
-            inflight_guard.mark_error(dynamo_metrics::request::ErrorType::Cancelled);
+            mark_error(ErrorType::Cancelled);
             return anthropic_error_unrecorded(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limit_error",
                 dynamo_error::REQUEST_DEADLINE_EXCEEDED_MESSAGE,
             );
         }
-        if dynamo_error::request_was_rejected(e.as_ref()) {
+        let error = if dynamo_error::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&model, dynamo_metrics::request::Endpoint::AnthropicMessages);
-            return AnthropicHandlerError::sanitized(
+            AnthropicHandlerError::sanitized(
                 SanitizedError::Overloaded,
                 format!("{e:#}"),
                 ErrorType::Overload,
             )
-            .into_marked_response(&mut inflight_guard);
-        }
-        if dynamo_error::request_was_cancelled(e.as_ref()) {
-            return AnthropicHandlerError::sanitized(
+        } else if dynamo_error::request_was_cancelled(e.as_ref()) {
+            AnthropicHandlerError::sanitized(
                 SanitizedError::Cancelled,
                 format!("{e:#}"),
                 ErrorType::Cancelled,
             )
-            .into_marked_response(&mut inflight_guard);
-        }
-        if let Some(error) = find_canonical_error_in_chain(e.as_ref())
+        } else if let Some(error) = find_canonical_error_in_chain(e.as_ref())
             && let Some(response) = anthropic_semantic_error(error)
         {
-            inflight_guard.mark_error(super::openai::metric_error_type_for_class(error.class()));
+            mark_error(super::openai::metric_error_type_for_class(error.class()));
             return response;
-        }
-        if dynamo_error::request_was_unavailable(e.as_ref()) {
-            return AnthropicHandlerError::sanitized(
+        } else if dynamo_error::request_was_unavailable(e.as_ref()) {
+            AnthropicHandlerError::sanitized(
                 SanitizedError::Unavailable,
                 format!("{e:#}"),
                 ErrorType::Unavailable,
             )
-            .into_marked_response(&mut inflight_guard);
-        }
-        AnthropicHandlerError::sanitized(
-            SanitizedError::Internal,
-            format!("Failed to generate Anthropic completions: {e}"),
-            ErrorType::Internal,
-        )
-        .into_marked_response(&mut inflight_guard)
+        } else {
+            AnthropicHandlerError::sanitized(
+                SanitizedError::Internal,
+                format!("Failed to generate Anthropic completions: {e}"),
+                ErrorType::Internal,
+            )
+        };
+        mark_error(error.metric_error_type.clone());
+        error.into_response()
     })?;
 
     let ctx = engine_stream.context();

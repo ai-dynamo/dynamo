@@ -24,6 +24,7 @@ use dynamo_model_card::{endpoint_type::EndpointType, model_card::ModelDeployment
 use dynamo_runtime::metrics::prometheus_names::{frontend_service, name_prefix};
 use dynamo_runtime::{
     CancellationToken,
+    engine::AsyncEngineContext,
     error::{DynamoError, ErrorType as DynamoErrorType},
     pipeline::{
         AsyncEngine, AsyncEngineContextProvider, ManyOut, ResponseStream, SingleIn, async_trait,
@@ -102,9 +103,19 @@ fn audio_response(
     })
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy)]
+enum AudioTail {
+    Complete,
+    Failed,
+    ErrorFrame,
+    BadData,
+    KilledEof,
+}
+
 struct ChunkedAudioEngine {
     release: Arc<tokio::sync::Notify>,
+    tail: AudioTail,
+    stop: bool,
 }
 
 #[async_trait]
@@ -125,10 +136,30 @@ impl
         let request_id = ctx.id().to_string();
         let model = request.model.unwrap_or_default();
         let release = self.release.clone();
+        let tail = self.tail;
+        let stop = self.stop;
         let stream = stream! {
             yield audio_response(&request_id, &model, "pcm", b"first-", "in_progress");
             release.notified().await;
-            yield audio_response(&request_id, &model, "pcm", b"second", "completed");
+            // Stop and yield in the same poll so the ready frame wins the biased select.
+            if stop {
+                ctx.stop();
+            }
+            match tail {
+                AudioTail::Complete => {
+                    yield audio_response(&request_id, &model, "pcm", b"second", "completed");
+                }
+                AudioTail::Failed => {
+                    yield audio_response(&request_id, &model, "pcm", b"", "failed");
+                }
+                AudioTail::ErrorFrame => yield Annotated::from_error("audio generation failed"),
+                AudioTail::BadData => {
+                    let mut frame = audio_response(&request_id, &model, "pcm", b"", "completed");
+                    frame.data.as_mut().unwrap().data[0].b64_json = None;
+                    yield frame;
+                }
+                AudioTail::KilledEof => ctx.kill(),
+            }
         };
 
         Ok(ResponseStream::new(Box::pin(stream), response_ctx))
@@ -465,22 +496,55 @@ struct AlwaysFailEngine {}
 const INVALID_ARGUMENT_MESSAGE: &str =
     "Received multimodal data but multimodal processing is not enabled";
 
-/// Emit a typed backend error either as the first frame or during aggregation.
-/// The disconnect tests wait until the handler is polling for the error.
-#[derive(Default)]
-struct InvalidArgumentEngine {
-    delay: std::time::Duration,
-    after_data: bool,
-    waiting: Option<Arc<tokio::sync::Notify>>,
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum BackendFailure {
+    GenerateInvalidArgument,
+    GenerateInternal,
+    #[default]
+    FirstFrame,
+    AfterData,
 }
 
-impl InvalidArgumentEngine {
-    fn error_stream<T: Send + Sync + 'static>(
+/// Fail at dispatch or in the response stream, optionally waiting for a disconnect.
+#[derive(Default)]
+struct BackendErrorEngine {
+    delay: std::time::Duration,
+    failure: BackendFailure,
+    waiting: Option<Arc<tokio::sync::Notify>>,
+    batch_sibling: Option<std::sync::OnceLock<Arc<dyn AsyncEngineContext>>>,
+}
+
+impl BackendErrorEngine {
+    async fn respond<T: Send + Sync + 'static>(
         &self,
-        ctx: Arc<dyn dynamo_runtime::engine::AsyncEngineContext>,
+        ctx: Arc<dyn AsyncEngineContext>,
         first: impl FnOnce() -> T,
-    ) -> ManyOut<Annotated<T>> {
-        let first = self.after_data.then(first);
+    ) -> Result<ManyOut<Annotated<T>>, Error> {
+        if matches!(
+            self.failure,
+            BackendFailure::GenerateInvalidArgument | BackendFailure::GenerateInternal
+        ) {
+            // A batch links a prompt only once generate returns a stream. Let
+            // the first prompt observe the disconnect while the second fails.
+            let cancellation = if let Some(sibling) = &self.batch_sibling {
+                if sibling.set(ctx.clone()).is_ok() {
+                    return Ok(ResponseStream::new(Box::pin(futures::stream::empty()), ctx));
+                }
+                sibling.get().unwrap()
+            } else {
+                &ctx
+            };
+            if let Some(waiting) = &self.waiting {
+                waiting.notify_one();
+                cancellation.killed().await;
+            }
+            if self.failure == BackendFailure::GenerateInternal {
+                anyhow::bail!("mock dispatch failure");
+            }
+            return Err(invalid_argument_error().into());
+        }
+
+        let first = (self.failure == BackendFailure::AfterData).then(first);
         let waiting = self.waiting.clone();
         let delay = self.delay;
         let worker = ctx.clone();
@@ -496,27 +560,29 @@ impl InvalidArgumentEngine {
             }
             yield invalid_argument_error_frame();
         };
-        ResponseStream::new(Box::pin(stream), ctx)
+        Ok(ResponseStream::new(Box::pin(stream), ctx))
     }
 }
 
 /// Engine that rejects during request admission, before a response stream exists.
 struct AdmissionInvalidArgumentEngine {}
 
+fn invalid_argument_error() -> DynamoError {
+    use dynamo_runtime::error::BackendError;
+    DynamoError::builder()
+        .error_type(DynamoErrorType::Backend(BackendError::InvalidArgument))
+        .message(INVALID_ARGUMENT_MESSAGE)
+        .public_message(INVALID_ARGUMENT_MESSAGE)
+        .build()
+}
+
 fn invalid_argument_error_frame<T>() -> Annotated<T> {
-    use dynamo_runtime::error::{BackendError, ErrorType as DynErrorType};
     Annotated {
         data: None,
         id: None,
         event: Some("error".to_string()),
         comment: None,
-        error: Some(
-            DynamoError::builder()
-                .error_type(DynErrorType::Backend(BackendError::InvalidArgument))
-                .message(INVALID_ARGUMENT_MESSAGE)
-                .public_message(INVALID_ARGUMENT_MESSAGE)
-                .build(),
-        ),
+        error: Some(invalid_argument_error()),
     }
 }
 
@@ -526,17 +592,18 @@ impl
         SingleIn<NvCreateChatCompletionRequest>,
         ManyOut<Annotated<NvCreateChatCompletionStreamResponse>>,
         Error,
-    > for InvalidArgumentEngine
+    > for BackendErrorEngine
 {
     async fn generate(
         &self,
         request: SingleIn<NvCreateChatCompletionRequest>,
     ) -> Result<ManyOut<Annotated<NvCreateChatCompletionStreamResponse>>, Error> {
-        Ok(self.error_stream(request.context(), || {
+        self.respond(request.context(), || {
             request
                 .response_generator(request.id().to_string())
                 .create_choice(0, Some("first".into()), None, None)
-        }))
+        })
+        .await
     }
 }
 
@@ -546,17 +613,18 @@ impl
         SingleIn<NvCreateCompletionRequest>,
         ManyOut<Annotated<NvCreateCompletionResponse>>,
         Error,
-    > for InvalidArgumentEngine
+    > for BackendErrorEngine
 {
     async fn generate(
         &self,
         request: SingleIn<NvCreateCompletionRequest>,
     ) -> Result<ManyOut<Annotated<NvCreateCompletionResponse>>, Error> {
-        Ok(self.error_stream(request.context(), || {
+        self.respond(request.context(), || {
             request
                 .response_generator(request.id().to_string())
                 .create_choice(0, Some("first".into()), None, None)
-        }))
+        })
+        .await
     }
 }
 
@@ -2099,7 +2167,7 @@ async fn test_streaming_responses_returns_4xx_on_backend_invalid_argument() {
         .add_chat_completions_model(
             "invalid-arg-model",
             card.mdcsum(),
-            Arc::new(InvalidArgumentEngine::default()),
+            Arc::new(BackendErrorEngine::default()),
         )
         .unwrap();
 
@@ -2141,9 +2209,9 @@ async fn test_streaming_responses_returns_4xx_on_backend_invalid_argument() {
 
 const DELAYED_ERROR_MODEL: &str = "delayed-error-model";
 
-async fn start_invalid_argument_service(
+async fn start_backend_error_service(
     check: BackendErrorCheck,
-    engine: InvalidArgumentEngine,
+    engine: BackendErrorEngine,
 ) -> (
     u16,
     Arc<Metrics>,
@@ -2177,8 +2245,8 @@ async fn start_invalid_argument_service(
     (port, metrics, token, task)
 }
 
-/// A disconnect must win over a late worker error. The same error on a live
-/// connection must still reach the client as HTTP 400 and count as validation.
+/// A disconnect wins over a late worker error. A live request keeps its
+/// original error message, HTTP status and metric classification.
 #[rstest::rstest]
 #[case::completion(Endpoint::Completions, "/v1/completions", serde_json::json!({"prompt": "hi"}))]
 #[case::batch(Endpoint::Completions, "/v1/completions", serde_json::json!({"prompt": ["a", "b"]}))]
@@ -2194,15 +2262,22 @@ async fn test_unary_backend_error_metrics(
     #[case] endpoint: Endpoint,
     #[case] path: &str,
     #[case] mut body: serde_json::Value,
-    #[values(false, true)] after_data: bool,
+    #[values(
+        BackendFailure::GenerateInvalidArgument,
+        BackendFailure::GenerateInternal,
+        BackendFailure::FirstFrame,
+        BackendFailure::AfterData
+    )]
+    failure: BackendFailure,
     #[values(false, true)] disconnect: bool,
 ) {
     let waiting = disconnect.then(|| Arc::new(tokio::sync::Notify::new()));
-    let (port, metrics, token, task) = start_invalid_argument_service(
+    let (port, metrics, token, task) = start_backend_error_service(
         BackendErrorCheck::UntilFirstEvent,
-        InvalidArgumentEngine {
-            after_data,
+        BackendErrorEngine {
+            failure,
             waiting: waiting.clone(),
+            batch_sibling: body["prompt"].is_array().then(Default::default),
             ..Default::default()
         },
     )
@@ -2212,6 +2287,7 @@ async fn test_unary_backend_error_metrics(
     body["stream"] = false.into();
     let request = reqwest::Client::new()
         .post(format!("http://localhost:{port}{path}"))
+        .timeout(std::time::Duration::from_secs(5))
         .json(&body)
         .send();
     if let Some(waiting) = waiting {
@@ -2232,18 +2308,38 @@ async fn test_unary_backend_error_metrics(
         )
         .await;
     } else {
-        let response = timeout(std::time::Duration::from_secs(5), request)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let response = request.await.unwrap();
+        let status = response.status();
+        let body: serde_json::Value = response.json().await.unwrap();
+        let anthropic = matches!(endpoint, Endpoint::AnthropicMessages);
+        let message = if anthropic {
+            &body["error"]["message"]
+        } else {
+            &body["message"]
+        };
+        let error_type = if failure == BackendFailure::GenerateInternal {
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(
+                message,
+                if anthropic {
+                    "Internal server error"
+                } else {
+                    "Failed to generate completions"
+                }
+            );
+            ErrorType::Internal
+        } else {
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(message, INVALID_ARGUMENT_MESSAGE);
+            ErrorType::Validation
+        };
         compare_counter(
             &metrics,
             DELAYED_ERROR_MODEL,
             &endpoint,
             &RequestType::Unary,
             &Status::Error,
-            &ErrorType::Validation,
+            &error_type,
             1,
         );
         assert_eq!(metrics.get_inflight_count(DELAYED_ERROR_MODEL), 0);
@@ -2251,7 +2347,7 @@ async fn test_unary_backend_error_metrics(
     stop_http_service(token, task).await;
 }
 
-/// Delay before `InvalidArgumentEngine` emits its error frame in the tests
+/// Delay before `BackendErrorEngine` emits its error frame in the tests
 /// below: longer than any bounded peek window they configure, shorter than
 /// the request timeouts.
 ///
@@ -2266,9 +2362,9 @@ async fn post_streaming_with_check(
     path: &str,
     body: serde_json::Value,
 ) -> (StatusCode, String) {
-    let (port, _, token, task) = start_invalid_argument_service(
+    let (port, _, token, task) = start_backend_error_service(
         check,
-        InvalidArgumentEngine {
+        BackendErrorEngine {
             delay: BACKEND_ERROR_DELAY,
             ..Default::default()
         },
@@ -2539,7 +2635,7 @@ fn anthropic_stream_body() -> serde_json::Value {
 /// Chat engine whose first event is a capacity rejection after `delay`.
 ///
 /// A rejection is the pre-commit error whose classification the wire status
-/// cannot reproduce: `InvalidArgumentEngine`'s bare 400 carries none, and
+/// cannot reproduce: `BackendErrorEngine`'s bare 400 carries none, and
 /// `classify_error_for_metrics` falls back to `Internal` for it — which is what
 /// an unclassified guard already reports.
 struct OverloadedEngine {
@@ -3038,10 +3134,28 @@ async fn test_batch_preflight_error_kills_sibling_prompts() {
     task.await.unwrap().unwrap();
 }
 
+#[rstest::rstest]
+#[case::completed(AudioTail::Complete, false, ErrorType::None)]
+#[case::graceful_eof(AudioTail::Complete, true, ErrorType::None)]
+#[case::killed_eof(AudioTail::KilledEof, false, ErrorType::Cancelled)]
+#[case::failed(AudioTail::Failed, false, ErrorType::Internal)]
+#[case::stopped_failed(AudioTail::Failed, true, ErrorType::Cancelled)]
+#[case::error_frame(AudioTail::ErrorFrame, false, ErrorType::Internal)]
+#[case::stopped_error_frame(AudioTail::ErrorFrame, true, ErrorType::Cancelled)]
+#[case::bad_data(AudioTail::BadData, false, ErrorType::Internal)]
+#[case::stopped_bad_data(AudioTail::BadData, true, ErrorType::Cancelled)]
 #[tokio::test]
-async fn test_audio_speech_streams_worker_chunks() {
-    let engine = Arc::new(ChunkedAudioEngine::default());
-    let (port, _, cancel_token, task) = start_audio_service(engine.clone()).await;
+async fn test_audio_speech_streams_worker_chunks(
+    #[case] tail: AudioTail,
+    #[case] stop: bool,
+    #[case] expected: ErrorType,
+) {
+    let engine = Arc::new(ChunkedAudioEngine {
+        release: Arc::new(tokio::sync::Notify::new()),
+        tail,
+        stop,
+    });
+    let (port, metrics, cancel_token, task) = start_audio_service(engine.clone()).await;
 
     let response = timeout(
         std::time::Duration::from_secs(1),
@@ -3070,13 +3184,45 @@ async fn test_audio_speech_streams_worker_chunks() {
     assert_eq!(first, "first-");
 
     engine.release.notify_one();
-    let second = timeout(std::time::Duration::from_secs(1), chunks.next())
-        .await
-        .expect("second chunk should arrive after release")
-        .unwrap()
-        .unwrap();
-    assert_eq!(second, "second");
-    assert!(chunks.next().await.is_none());
+    timeout(std::time::Duration::from_secs(2), async {
+        match tail {
+            AudioTail::Complete => {
+                assert_eq!(chunks.next().await.unwrap().unwrap(), "second");
+                assert!(chunks.next().await.is_none());
+            }
+            AudioTail::KilledEof => assert!(chunks.next().await.is_none()),
+            _ => assert!(chunks.next().await.unwrap().is_err()),
+        }
+    })
+    .await
+    .expect("audio stream should finish after release");
+
+    if matches!(expected, ErrorType::Cancelled) {
+        request_metrics::assert_cancelled(
+            &metrics,
+            "audio-model",
+            Endpoint::Audios,
+            RequestType::Stream,
+        )
+        .await;
+    } else {
+        let status = if matches!(expected, ErrorType::None) {
+            Status::Success
+        } else {
+            Status::Error
+        };
+        wait_for_counter(
+            &metrics,
+            "audio-model",
+            &Endpoint::Audios,
+            &RequestType::Stream,
+            &status,
+            &expected,
+            1,
+        )
+        .await;
+        assert_eq!(metrics.get_inflight_count("audio-model"), 0);
+    }
 
     stop_http_service(cancel_token, task).await;
 }

@@ -1655,12 +1655,8 @@ async fn handler_completions(
     let context = request.context();
 
     // create the connection handles
-    let (mut connection_handle, stream_handle) = create_connection_monitor(
-        context.clone(),
-        Some(state.metrics_clone()),
-        cancellation_labels,
-    )
-    .await;
+    let (mut connection_handle, stream_handle) =
+        create_connection_monitor(context, Some(state.metrics_clone()), cancellation_labels).await;
 
     // possibly long running task
     // if this returns a streaming response, the stream handle will be armed and captured by the response stream
@@ -1814,6 +1810,7 @@ async fn completions_single(
     // issue the generate call on the engine
     // Covers preprocessing, routing and the wire handoff to the worker.
     let nvtx_generate = dynamo_nvtx_keyed_range!("frontend.http.completions.generate", nvtx_key);
+    let request_ctx = request.context();
     let stream = engine.generate(request).await.map_err(|e| {
         if dynamo_error::request_was_rejected(e.as_ref()) {
             state
@@ -1822,7 +1819,7 @@ async fn completions_single(
         }
         let err_response =
             engine_error_response(e, runtime_lora.is_some(), "Failed to generate completions");
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        mark_response_error(&mut inflight_guard, request_ctx.as_ref(), &err_response);
         err_response
     })?;
     drop(nvtx_generate);
@@ -2182,7 +2179,7 @@ async fn completions_batch(
             }
             let err_response =
                 engine_error_response(e, runtime_lora.is_some(), "Failed to generate completions");
-            inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+            mark_response_error(&mut inflight_guard, parent_ctx.as_ref(), &err_response);
             err_response
         })?;
         drop(nvtx_generate);
@@ -3190,12 +3187,8 @@ async fn handler_chat_completions(
     }
 
     // create the connection handles
-    let (mut connection_handle, stream_handle) = create_connection_monitor(
-        context.clone(),
-        Some(state.metrics_clone()),
-        cancellation_labels,
-    )
-    .await;
+    let (mut connection_handle, stream_handle) =
+        create_connection_monitor(context, Some(state.metrics_clone()), cancellation_labels).await;
 
     // Keep the HTTP-side guard armed while awaiting the detached task. A client
     // disconnect drops this handler, but the task can continue until a backend
@@ -4945,6 +4938,7 @@ async fn chat_completions(
     // Covers preprocessing, routing and the wire handoff to the worker — everything
     // between the validated request and a live response stream.
     let nvtx_generate = dynamo_nvtx_keyed_range!("frontend.http.chat.generate", nvtx_key);
+    let request_ctx = request.context();
     let stream = engine.generate(request).await.map_err(|e| {
         if dynamo_error::request_was_rejected(e.as_ref()) {
             state
@@ -4953,7 +4947,7 @@ async fn chat_completions(
         }
         let err_response =
             engine_error_response(e, runtime_lora.is_some(), "Failed to generate completions");
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        mark_response_error(&mut inflight_guard, request_ctx.as_ref(), &err_response);
         err_response
     })?;
     drop(nvtx_generate);
@@ -5573,12 +5567,8 @@ async fn handler_responses(
     let context = request.context();
 
     // create the connection handles
-    let (mut connection_handle, stream_handle) = create_connection_monitor(
-        context.clone(),
-        Some(state.metrics_clone()),
-        cancellation_labels,
-    )
-    .await;
+    let (mut connection_handle, stream_handle) =
+        create_connection_monitor(context, Some(state.metrics_clone()), cancellation_labels).await;
 
     let response = tokio::spawn(
         responses(state, template, request, stream_handle, tool_indices).in_current_span(),
@@ -5895,6 +5885,7 @@ async fn responses(
     tracing::trace!("Issuing generate call for responses");
 
     // issue the generate call on the engine
+    let request_ctx = request.context();
     let engine_stream = engine.generate(request).await.map_err(|e| {
         if dynamo_error::request_was_rejected(e.as_ref()) {
             state
@@ -5902,7 +5893,7 @@ async fn responses(
                 .inc_rejection(&model, dynamo_metrics::request::Endpoint::Responses);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to generate completions");
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        mark_response_error(&mut inflight_guard, request_ctx.as_ref(), &err_response);
         err_response
     })?;
 
@@ -7467,14 +7458,17 @@ async fn audio_speech(
                     biased;
                     item = stream.next() => {
                         let Some(annotated) = item else {
-                            inflight.mark_ok();
+                            // A ready EOF can win the select even after a disconnect.
+                            if !ctx.is_killed() {
+                                inflight.mark_ok();
+                            }
                             stream_handle.disarm();
                             break;
                         };
                         let annotated = match annotated.ok() {
                             Ok(annotated) => annotated,
                             Err(e) => {
-                                inflight.mark_error(ErrorType::Internal);
+                                mark_inflight_error(&mut inflight, ctx.as_ref(), ErrorType::Internal);
                                 stream_handle.disarm();
                                 yield Err(std::io::Error::other(e.to_string()));
                                 break;
@@ -7484,7 +7478,7 @@ async fn audio_speech(
                             continue;
                         };
                         if response.status == "failed" {
-                            inflight.mark_error(ErrorType::Internal);
+                            mark_inflight_error(&mut inflight, ctx.as_ref(), ErrorType::Internal);
                             stream_handle.disarm();
                             yield Err(std::io::Error::other(
                                 response.error.unwrap_or_else(|| "Audio generation failed".to_string())
@@ -7498,7 +7492,7 @@ async fn audio_speech(
                                 }
                             }
                             Err(e) => {
-                                inflight.mark_error(ErrorType::Internal);
+                                mark_inflight_error(&mut inflight, ctx.as_ref(), ErrorType::Internal);
                                 stream_handle.disarm();
                                 yield Err(std::io::Error::other(e));
                                 break;
