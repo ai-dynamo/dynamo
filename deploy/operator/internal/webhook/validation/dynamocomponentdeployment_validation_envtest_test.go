@@ -43,6 +43,9 @@ const (
 	admissionSGLangBackend = "sglang"
 	admissionVLLMBackend   = "vllm"
 	admissionTRTLLMBackend = "trtllm"
+
+	singleNodeCheckpointMessage = "Dynamo Snapshot requires a single node. Omit multinode or disable checkpointing"
+	aggregatedCheckpointMessage = "TensorRT-LLM checkpointing requires an aggregated worker. Disable checkpointing for prefill and decode components"
 )
 
 type dcdAdmissionTestCase struct {
@@ -55,6 +58,7 @@ type dcdAdmissionTestCase struct {
 	wantSchemaErr      string
 	wantCELErr         string
 	wantWebhookErrs    []string
+	wantFieldErrors    field.ErrorList
 	wantWarnings       []string
 	wantOriginVersion  *string
 	wantPodAnnotations map[string]string
@@ -76,6 +80,36 @@ func TestDynamoComponentDeploymentValidator_Validate(t *testing.T) {
 			Limits: &nvidiacomv1alpha1.ResourceItem{GPU: "1"},
 		}
 	)
+
+	t.Log("Prepare single-node decode checkpoints with the backend inferred from the launch command")
+	sglangDecode := betaDCDForAdmission(func(dcd *nvidiacomv1beta1.DynamoComponentDeployment) {
+		dcd.Spec.BackendFramework = ""
+		dcd.Spec.ComponentType = nvidiacomv1beta1.ComponentTypeDecode
+		dcd.Spec.PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.sglang"}
+		dcd.Spec.Experimental = &nvidiacomv1beta1.ExperimentalSpec{Checkpoint: &nvidiacomv1beta1.ComponentCheckpointConfig{Enabled: true}}
+	})
+	trtllmDecode := sglangDecode.DeepCopy()
+	trtllmDecode.Spec.PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.trtllm"}
+	aggregatedTRTLLM := trtllmDecode.DeepCopy()
+	aggregatedTRTLLM.Spec.ComponentType = nvidiacomv1beta1.ComponentTypeWorker
+	disabledTRTLLM := trtllmDecode.DeepCopy()
+	disabledTRTLLM.Spec.Experimental.Checkpoint.Enabled = false
+
+	t.Log("Change metadata and checkpoint settings independently on a stored decode worker")
+	labeledDecode := trtllmDecode.DeepCopy()
+	labeledDecode.Labels = map[string]string{"updated": "true"}
+	changedCheckpoint := trtllmDecode.DeepCopy()
+	changedCheckpoint.Spec.Experimental.Checkpoint.TargetContainerName = "other"
+	checkpointPath := field.NewPath("spec", "experimental", "checkpoint")
+
+	t.Log("Prepare a legacy alpha checkpoint that changes disaggregated roles")
+	alphaPrefill := alphaDCDForAdmission(func(dcd *nvidiacomv1alpha1.DynamoComponentDeployment) {
+		dcd.Spec.BackendFramework = admissionTRTLLMBackend
+		dcd.Spec.SubComponentType = "prefill"
+		dcd.Spec.Checkpoint = &nvidiacomv1alpha1.ServiceCheckpointConfig{Enabled: true}
+	})
+	alphaDecode := alphaPrefill.DeepCopy()
+	alphaDecode.Spec.SubComponentType = "decode"
 
 	tests := []dcdAdmissionTestCase{
 		{name: "standalone DCD rejects runtime power", deployment: betaDCDForAdmission(func(dcd *nvidiacomv1beta1.DynamoComponentDeployment) {
@@ -568,6 +602,49 @@ func TestDynamoComponentDeploymentValidator_Validate(t *testing.T) {
 				dcd.Spec.RuntimeVersionOverride = "10000.0.0"
 			}),
 			wantSchemaErr: `spec.runtimeVersionOverride: Invalid value: "10000.0.0": spec.runtimeVersionOverride in body should match '^(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})$'`,
+		},
+
+		// Checkpoint rules.
+		{
+			name: "checkpoint topology rejects multinode SGLang with role templates",
+			deployment: betaDCDForAdmission(func(dcd *nvidiacomv1beta1.DynamoComponentDeployment) {
+				dcd.Spec.BackendFramework = admissionSGLangBackend
+				setBetaExplicitMultinodeRoleTemplates(&dcd.Spec.DynamoComponentDeploymentSharedSpec, 2)
+				dcd.Spec.Experimental = &nvidiacomv1beta1.ExperimentalSpec{Checkpoint: &nvidiacomv1beta1.ComponentCheckpointConfig{Enabled: true}}
+			}),
+			wantFieldErrors: field.ErrorList{field.Forbidden(checkpointPath, singleNodeCheckpointMessage)},
+		},
+		{name: "checkpoint topology accepts single-node SGLang decode", deployment: sglangDecode},
+		{name: "checkpoint topology accepts an inferred aggregated TensorRT-LLM worker", deployment: aggregatedTRTLLM},
+		{name: "checkpoint topology ignores disabled TensorRT-LLM decode checkpointing", deployment: disabledTRTLLM},
+		{
+			name:               "checkpoint topology admits metadata edits to an unchanged legacy inferred backend",
+			seedWithoutWebhook: true, oldDeployment: trtllmDecode, deployment: labeledDecode,
+		},
+		{
+			name:            "checkpoint topology rejects inferred TensorRT-LLM decode",
+			deployment:      trtllmDecode,
+			wantFieldErrors: field.ErrorList{field.Forbidden(checkpointPath, aggregatedCheckpointMessage)},
+		},
+		{
+			name:          "checkpoint topology rechecks a command-only engine change from SGLang to TensorRT-LLM",
+			oldDeployment: sglangDecode, deployment: trtllmDecode,
+			wantFieldErrors: field.ErrorList{field.Forbidden(checkpointPath, aggregatedCheckpointMessage)},
+		},
+		{
+			name:               "checkpoint topology rejects changes to an unsupported legacy checkpoint",
+			seedWithoutWebhook: true, oldDeployment: trtllmDecode, deployment: changedCheckpoint,
+			wantFieldErrors: field.ErrorList{field.Forbidden(checkpointPath, aggregatedCheckpointMessage)},
+		},
+		{
+			name:            "checkpoint topology reports the submitted alpha path for a prefill worker",
+			deployment:      alphaPrefill,
+			wantFieldErrors: field.ErrorList{field.Forbidden(field.NewPath("spec", "checkpoint"), aggregatedCheckpointMessage)},
+		},
+		{
+			name:               "checkpoint topology rechecks a legacy prefill worker changed to decode",
+			seedWithoutWebhook: true, oldDeployment: alphaPrefill, deployment: alphaDecode,
+			wantFieldErrors: field.ErrorList{field.Forbidden(field.NewPath("spec", "checkpoint"), aggregatedCheckpointMessage)},
 		},
 		{
 			checkpointOff: true,
@@ -2284,6 +2361,7 @@ func TestDynamoComponentDeploymentValidator_Validate(t *testing.T) {
 				wantSchemaError:    tt.wantSchemaErr,
 				wantCELError:       tt.wantCELErr,
 				wantWebhookErrors:  tt.wantWebhookErrs,
+				wantFieldErrors:    tt.wantFieldErrors,
 				wantWarnings:       tt.wantWarnings,
 			}
 			if tt.checkpointOff && tt.oldDeployment != nil {

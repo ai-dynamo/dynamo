@@ -28,6 +28,7 @@ import (
 	nvidiacomv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	disaggregatedset "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/disaggregatedset"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dra"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
@@ -164,6 +165,31 @@ func supportedWorkloadProviders() []string {
 // the controller implements.
 func isSupportedWorkloadProvider(value string) bool {
 	return slices.Contains(supportedWorkloadProviders(), value)
+}
+
+// servingComponentFrameworks returns the per-component framework inputs to rendering.
+// dgd must not be nil. Resolution errors are reported separately on spec.backendFramework.
+func servingComponentFrameworks(dgd *nvidiacomv1beta1.DynamoGraphDeployment, grovePathway bool) (map[string]string, error) {
+	// Resolve the framework the generated DCDs carry so admission matches rendering.
+	graphBackendFramework, frameworkErr := dynamo.BackendFrameworkForGeneratedDCDs(dgd)
+	if frameworkErr != nil {
+		graphBackendFramework = dgd.Spec.BackendFramework
+	}
+
+	// Resolve each component against the framework its serving rendering path uses.
+	var dsSelection map[string]string
+	if dgd.Annotations[consts.KubeAnnotationWorkloadProvider] == consts.WorkloadProviderDisaggregatedSet {
+		selection, _ := disaggregatedset.Select(dgd)
+		dsSelection = selection.ComponentToRole
+	}
+	componentFrameworks := make(map[string]string, len(dgd.Spec.Components))
+	for i := range dgd.Spec.Components {
+		component := &dgd.Spec.Components[i]
+		componentFrameworks[component.ComponentName] = dynamo.ServingPathBackendFramework(
+			dgd, component, graphBackendFramework, grovePathway, dsSelection,
+		)
+	}
+	return componentFrameworks, frameworkErr
 }
 
 func grovePathwayForDynamoGraphDeployment(

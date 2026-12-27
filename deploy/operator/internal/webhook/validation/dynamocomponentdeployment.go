@@ -184,9 +184,13 @@ func (v *dynamoComponentDeploymentValidation) validateDynamoComponentDeploymentS
 		grovePathway                      = false
 		validateInferencePoolAvailability = false
 	)
+
+	// An empty prior framework still allows inference from the old command.
 	var oldSharedSpec *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec
+	var oldBackendFramework *string
 	if oldSpec != nil {
 		oldSharedSpec = &oldSpec.DynamoComponentDeploymentSharedSpec
+		oldBackendFramework = &oldSpec.BackendFramework
 	}
 
 	var allErrs field.ErrorList
@@ -219,6 +223,7 @@ func (v *dynamoComponentDeploymentValidation) validateDynamoComponentDeploymentS
 			grovePathway:                      grovePathway,
 			validateInferencePoolAvailability: validateInferencePoolAvailability,
 			backendFramework:                  spec.BackendFramework,
+			oldBackendFramework:               oldBackendFramework,
 			oldComponent:                      oldSharedSpec,
 		},
 	)...)

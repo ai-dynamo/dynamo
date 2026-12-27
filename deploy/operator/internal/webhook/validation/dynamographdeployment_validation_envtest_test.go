@@ -116,6 +116,37 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 	const invalidZeroWatts = powerPath + ".limitWattsPerGPU: Invalid value: 0: " + powerPath + ".limitWattsPerGPU in body should be greater than or equal to 1"
 	const outsidePowerScope = powerPath + ": Forbidden: runtime power limits are outside the validated scope for the selected workload provider and component topology"
 
+	t.Log("Prepare a checkpointed decode component that inherits the backend from a sibling")
+	inheritedDecode := betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+		setBetaDCDPathRouting(dgd)
+		setBetaCustomWorkerBesideVLLMSibling(dgd)
+		decode := dgd.GetComponentByName("worker-b")
+		decode.ComponentType = nvidiacomv1beta1.ComponentTypeDecode
+		decode.Experimental = &nvidiacomv1beta1.ExperimentalSpec{Checkpoint: &nvidiacomv1beta1.ComponentCheckpointConfig{Enabled: true}}
+	})
+	inheritedTRTLLM := inheritedDecode.DeepCopy()
+	betaWorkerComponent(inheritedTRTLLM).PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.trtllm"}
+
+	mixedBackends := inheritedDecode.DeepCopy()
+	mixedBackends.GetComponentByName("worker-b").PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.trtllm"}
+	consistentTRTLLM := mixedBackends.DeepCopy()
+	betaWorkerComponent(consistentTRTLLM).PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.trtllm"}
+
+	t.Log("Prepare a legacy multinode checkpoint and a repair that disables it")
+	multinodeDecode := betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+		worker := betaWorkerComponent(dgd)
+		worker.ComponentType = nvidiacomv1beta1.ComponentTypeDecode
+		worker.Multinode = &nvidiacomv1beta1.MultinodeSpec{NodeCount: 2}
+		worker.Experimental = &nvidiacomv1beta1.ExperimentalSpec{Checkpoint: &nvidiacomv1beta1.ComponentCheckpointConfig{Enabled: true}}
+	})
+	resizedDecode := multinodeDecode.DeepCopy()
+	betaWorkerComponent(resizedDecode).Multinode.NodeCount = 3
+	failoverDecode := multinodeDecode.DeepCopy()
+	betaWorkerComponent(failoverDecode).Experimental.Failover = &nvidiacomv1beta1.FailoverSpec{Mode: nvidiacomv1beta1.GMSModeIntraPod, NumShadows: 1}
+	disabledDecode := multinodeDecode.DeepCopy()
+	betaWorkerComponent(disabledDecode).Experimental.Checkpoint.Enabled = false
+	checkpointPath := field.NewPath("spec", "components").Index(1).Child("experimental", "checkpoint")
+
 	t.Log("Prepare role mutations with a private value in complete Pod templates")
 	roleMutationOld := betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 		worker := betaWorkerComponent(dgd)
@@ -2382,6 +2413,73 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 		},
 
 		// Checkpoint rules.
+		{
+			name:            "checkpoint topology rejects multinode vLLM decode",
+			deployment:      multinodeDecode,
+			wantFieldErrors: field.ErrorList{field.Forbidden(checkpointPath, singleNodeCheckpointMessage)},
+		},
+		{
+			name:               "checkpoint topology admits an unrelated edit to an unchanged legacy violation",
+			seedWithoutWebhook: true, oldDeployment: multinodeDecode, deployment: dgdAdmissionWithLabel(t, multinodeDecode),
+		},
+		{
+			name:               "checkpoint topology rechecks changes to the node count alongside immutability",
+			seedWithoutWebhook: true, oldDeployment: multinodeDecode, deployment: resizedDecode,
+			wantFieldErrors: field.ErrorList{
+				field.Forbidden(checkpointPath, singleNodeCheckpointMessage),
+				field.Invalid(field.NewPath("spec", "components").Index(1).Child("multinode", "nodeCount"), int32(3), apivalidation.FieldImmutableErrorMsg),
+			},
+		},
+		{
+			name:               "checkpoint topology rechecks entry into ordinary Snapshot after removing failover",
+			seedWithoutWebhook: true, oldDeployment: failoverDecode, deployment: multinodeDecode,
+			wantFieldErrors: field.ErrorList{field.Forbidden(checkpointPath, singleNodeCheckpointMessage)},
+		},
+		{
+			name:               "checkpoint topology allows disabling a legacy multinode checkpoint",
+			seedWithoutWebhook: true, oldDeployment: multinodeDecode, deployment: disabledDecode,
+		},
+		{
+			name:          "checkpoint topology rejects re-enabling a multinode checkpoint",
+			oldDeployment: disabledDecode, deployment: multinodeDecode,
+			wantFieldErrors: field.ErrorList{field.Forbidden(checkpointPath, singleNodeCheckpointMessage)},
+		},
+		{
+			name:          "checkpoint topology rejects a sibling switching the inherited decode backend to TensorRT-LLM",
+			oldDeployment: inheritedDecode, deployment: inheritedTRTLLM,
+			wantFieldErrors: field.ErrorList{field.Forbidden(field.NewPath("spec", "components").Index(2).Child("experimental", "checkpoint"), aggregatedCheckpointMessage)},
+		},
+		{
+			name:               "checkpoint topology rechecks decode after resolving inconsistent graph backends",
+			seedWithoutWebhook: true, oldDeployment: mixedBackends, deployment: consistentTRTLLM,
+			wantFieldErrors: field.ErrorList{field.Forbidden(field.NewPath("spec", "components").Index(2).Child("experimental", "checkpoint"), aggregatedCheckpointMessage)},
+		},
+		{
+			name: "checkpoint topology rejects TensorRT-LLM prefill even with an explicit snapshot",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Spec.BackendFramework = trtllmBackendFramework
+				worker := betaWorkerComponent(dgd)
+				worker.ComponentType = nvidiacomv1beta1.ComponentTypePrefill
+				worker.Experimental = &nvidiacomv1beta1.ExperimentalSpec{
+					Checkpoint: &nvidiacomv1beta1.ComponentCheckpointConfig{Enabled: true, CheckpointRef: new("existing-snapshot")},
+				}
+			}),
+			wantFieldErrors: field.ErrorList{field.Forbidden(checkpointPath, aggregatedCheckpointMessage)},
+		},
+		{
+			name: "checkpoint topology reports both violations on the submitted alpha service",
+			deployment: alphaDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
+				dgd.Spec.BackendFramework = trtllmBackendFramework
+				worker := dgd.Spec.Services[dgdAdmissionWorkerName]
+				worker.SubComponentType = "decode"
+				worker.Multinode = &nvidiacomv1alpha1.MultinodeSpec{NodeCount: 2}
+				worker.Checkpoint = &nvidiacomv1alpha1.ServiceCheckpointConfig{Enabled: true}
+			}),
+			wantFieldErrors: field.ErrorList{
+				field.Forbidden(field.NewPath("spec", "services").Key(dgdAdmissionWorkerName).Child("checkpoint"), singleNodeCheckpointMessage),
+				field.Forbidden(field.NewPath("spec", "services").Key(dgdAdmissionWorkerName).Child("checkpoint"), aggregatedCheckpointMessage),
+			},
+		},
 		{
 			name: "v1beta1 valid checkpoint configuration reaches the webhook",
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {

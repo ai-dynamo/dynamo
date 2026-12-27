@@ -26,7 +26,6 @@ import (
 	nvidiacomv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
-	disaggregatedset "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/disaggregatedset"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
 	dynamolpx "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
@@ -71,6 +70,7 @@ type dynamoGraphDeploymentSpecValidationOptions struct {
 	generation              int64
 	workloadProvider        string
 	componentFrameworks     map[string]string
+	oldComponentFrameworks  map[string]string
 	backendFrameworkErr     error
 	grovePathway            bool
 	grovePathwayRequirement string
@@ -235,34 +235,34 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeployment(
 	groveEnabled := features.MustGateFrom(v.ctx).Enabled(features.Grove)
 	grovePathway, grovePathwayRequirement := grovePathwayForDynamoGraphDeployment(groveEnabled, dgd)
 	workloadProvider := dgd.Annotations[consts.KubeAnnotationWorkloadProvider]
+
+	// The backend of an unchanged component can change through a sibling.
+	componentFrameworks, frameworkErr := servingComponentFrameworks(dgd, grovePathway)
 	var oldComponents map[string]*nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec
+	var oldComponentFrameworks map[string]string
 	if oldDGD != nil {
 		oldComponents = componentsByName(oldDGD.Spec.Components)
-	}
-	// Resolve the framework the generated DCDs carry so admission matches rendering.
-	graphBackendFramework, frameworkErr := dynamo.BackendFrameworkForGeneratedDCDs(dgd)
-	if frameworkErr != nil {
-		graphBackendFramework = dgd.Spec.BackendFramework
+		for i := range dgd.Spec.Components {
+			component := &dgd.Spec.Components[i]
+			if dynamo.GetCheckpoint(component) == nil || dynamo.GetCheckpoint(oldComponents[component.ComponentName]) == nil {
+				continue
+			}
+
+			// An inconsistent old graph has no resolved backend to grandfather.
+			oldGrovePathway, _ := grovePathwayForDynamoGraphDeployment(groveEnabled, oldDGD)
+			if frameworks, err := servingComponentFrameworks(oldDGD, oldGrovePathway); err == nil {
+				oldComponentFrameworks = frameworks
+			}
+			break
+		}
 	}
 
-	// Resolve each component against the framework its serving rendering path uses.
-	var dsSelection map[string]string
-	if workloadProvider == consts.WorkloadProviderDisaggregatedSet {
-		selection, _ := disaggregatedset.Select(dgd)
-		dsSelection = selection.ComponentToRole
-	}
-	componentFrameworks := make(map[string]string, len(dgd.Spec.Components))
-	for i := range dgd.Spec.Components {
-		component := &dgd.Spec.Components[i]
-		componentFrameworks[component.ComponentName] = dynamo.ServingPathBackendFramework(
-			dgd, component, graphBackendFramework, grovePathway, dsSelection,
-		)
-	}
 	specOpts := dynamoGraphDeploymentSpecValidationOptions{
 		alphaServices:           alphaServices,
 		generation:              dgd.Generation,
 		workloadProvider:        workloadProvider,
 		componentFrameworks:     componentFrameworks,
+		oldComponentFrameworks:  oldComponentFrameworks,
 		backendFrameworkErr:     frameworkErr,
 		grovePathway:            grovePathway,
 		grovePathwayRequirement: grovePathwayRequirement,
@@ -549,6 +549,13 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 			}
 		}
 
+		// Preserve an empty framework for command inference only when the old graph resolved.
+		var oldComponentFramework *string
+		if framework, ok := opts.oldComponentFrameworks[component.ComponentName]; ok {
+			oldComponentFramework = &framework
+		}
+
+		// Apply the serving path's backend to both launch and failover checks.
 		componentFramework := opts.componentFrameworks[component.ComponentName]
 		allErrs = append(allErrs, validateElasticEPRequiresCommand(componentFramework, component, componentPath)...)
 		allErrs = append(allErrs, dynamo.ValidateSnapshotFailover(component, componentPath, componentFramework)...)
@@ -573,6 +580,7 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 				providerOverridesSupported:        true,
 				workloadProvider:                  opts.workloadProvider,
 				backendFramework:                  componentFramework,
+				oldBackendFramework:               oldComponentFramework,
 				oldComponent:                      opts.oldComponents[component.ComponentName],
 				groveUpdateStrategy:               opts.groveUpdateStrategy,
 				groveStrategyChanged:              opts.oldGroveUpdateStrategy != opts.groveUpdateStrategy,

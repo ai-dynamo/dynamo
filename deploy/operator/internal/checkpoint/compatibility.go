@@ -42,6 +42,33 @@ func ValidateCheckpointCompatibility(experimental *nvidiacomv1beta1.Experimental
 	return violations
 }
 
+// Topology holds the resolved inputs to Snapshot admission. A checkpoint
+// captures one engine process, even when several GPUs back that process.
+type Topology struct {
+	NodeCount     int32
+	ComponentType nvidiacomv1beta1.ComponentType
+	Backend       nvidiacomv1beta1.BackendType
+}
+
+// Validate returns independent topology violations for an enabled checkpoint.
+// Keep admission separate from the stored-object checks so upgrades do not stop existing workloads.
+func (t Topology) Validate() []error {
+	var violations []error
+
+	// Automatic capture renders only the leader of a multinode component.
+	if t.NodeCount > 1 {
+		violations = append(violations, errors.New("Dynamo Snapshot requires a single node. Omit multinode or disable checkpointing"))
+	}
+
+	// TensorRT-LLM exposes Snapshot only on the aggregated worker path.
+	if t.Backend == nvidiacomv1beta1.BackendTypeTrtllm &&
+		(t.ComponentType == nvidiacomv1beta1.ComponentTypePrefill || t.ComponentType == nvidiacomv1beta1.ComponentTypeDecode) {
+		violations = append(violations, errors.New("TensorRT-LLM checkpointing requires an aggregated worker. Disable checkpointing for prefill and decode components"))
+	}
+
+	return violations
+}
+
 // snapshotRestoreEnvironmentNames must match KUBERNETES_REQUIRED_ENV_NAMES,
 // KUBERNETES_OPTIONAL_ENV_NAMES, and RESTORE_RUNTIME_ENV_NAMES in
 // components/src/dynamo/common/snapshot/constants.py, except HF_HUB_OFFLINE.
