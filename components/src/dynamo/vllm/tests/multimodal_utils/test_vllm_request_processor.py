@@ -2810,20 +2810,35 @@ def test_qwen_handoff_uses_engine_resize_kwargs(
 
 
 @pytest.mark.parametrize(
-    "model_type, expected_grid",
+    "engine_kwargs, model_type, expected_grid",
     [
-        pytest.param("qwen2_5_vl", [[1, 54, 94], [1, 4, 4]], id="engine_wins"),
-        pytest.param("qwen3_vl", [[1, 80, 140], [1, 4, 4]], id="request_wins"),
+        pytest.param(
+            {"min_pixels": 3136, "max_pixels": 1003520},
+            "qwen2_5_vl",
+            [[1, 54, 94], [1, 4, 4]],
+            id="qwen2_paired_engine_pixels_win",
+        ),
+        pytest.param(
+            {"min_pixels": 3136, "max_pixels": 1003520},
+            "qwen3_vl",
+            [[1, 80, 140], [1, 4, 4]],
+            id="qwen3_request_size_wins",
+        ),
+        pytest.param(
+            {"max_pixels": 1003520},
+            "qwen2_5_vl",
+            [[1, 80, 140], [1, 4, 4]],
+            id="qwen2_request_size_wins_with_unpaired_engine_limit",
+        ),
     ],
 )
 def test_qwen_handoff_request_size_with_engine_pixel_limits(
-    monkeypatch, model_type, expected_grid
+    monkeypatch, engine_kwargs, model_type, expected_grid
 ):
-    """vLLM resolves a request's size against the engine's min_pixels/max_pixels
-    differently for each Qwen-VL generation."""
+    """Qwen2/2.5 uses engine pixels only as a pair; Qwen3 uses request size."""
     handoff = _qwen_handoff(
         monkeypatch,
-        {"min_pixels": 3136, "max_pixels": 1003520},
+        engine_kwargs,
         {"size": {"shortest_edge": 3136, "longest_edge": 12845056}},
         model_type,
     )
