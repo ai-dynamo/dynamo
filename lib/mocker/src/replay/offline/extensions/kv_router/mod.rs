@@ -1113,9 +1113,9 @@ impl OfflineReplayRouter {
     /// approximate index's routing decisions whose TTL has passed. Neither changes load, so this
     /// never admits queued requests on its own.
     fn apply_due_kv_events(&mut self, now_ms: f64) -> Result<()> {
-        while let Some((_, events)) = self
-            .lagged_kv_events
-            .pop_front_if(|(visible_ms, _)| *visible_ms <= now_ms)
+        while let Some((visible_ms, _)) = self.lagged_kv_events.front()
+            && *visible_ms <= now_ms
+            && let Some((_, events)) = self.lagged_kv_events.pop_front()
         {
             self.on_kv_events(events)?;
         }
@@ -3662,6 +3662,26 @@ policy_classes:
             .on_request_arrival(&request(2, 7), Some(hashes), 50.0)
             .unwrap();
         assert_eq!(visible.admissions[0].best_available_overlap_blocks, 1);
+    }
+
+    #[test]
+    fn lagged_kv_events_drain_due_batches_in_fifo_order() {
+        let mut router = OfflineReplayRouter::new(&replay_args(), None, None, 1).unwrap();
+        router.set_kv_event_lag_ms(50.0).unwrap();
+
+        // Each batch needs the preceding batch's block as its parent.
+        for (first, at_ms) in [0.0, 10.0, 20.0].into_iter().enumerate() {
+            let id = first as u64 + 1;
+            let event = chain_store_event(0, id, first, &[LocalBlockHash(id)], StorageTier::Device);
+            router.on_kv_events_at(vec![event], at_ms).unwrap();
+        }
+
+        router.apply_due_kv_events(60.0).unwrap();
+        assert_eq!(router.debug_snapshot(60.0).indexer.total_cached_blocks, 2);
+        router.apply_due_kv_events(70.0).unwrap();
+        assert_eq!(router.debug_snapshot(70.0).indexer.total_cached_blocks, 3);
+        assert!(router.lagged_kv_events.is_empty());
+        router.apply_due_kv_events(80.0).unwrap();
     }
 
     #[test]
