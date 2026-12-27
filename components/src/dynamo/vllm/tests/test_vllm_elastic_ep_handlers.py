@@ -345,8 +345,6 @@ def test_scale_success(prev_dp, new_dp):
     # (and the planner drops the pool's metrics) unless one relay covers each.
     assert published_with == [(list(range(new_dp)), list(range(new_dp)))]
     assert launch_relay.stopped
-    # Surviving ranks keep their publishers; removed ranks' are shut down, and
-    # only added ranks get new ones.
     for rank, publisher in launch_publishers.items():
         assert publisher.stopped == (rank >= new_dp)
         assert rank >= new_dp or handler.kv_publishers[rank] is publisher
