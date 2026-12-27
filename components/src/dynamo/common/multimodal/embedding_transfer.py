@@ -10,6 +10,7 @@ import tempfile
 import time
 import uuid
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from queue import Queue
 from typing import Any, Awaitable, List, Optional
 
@@ -18,6 +19,7 @@ import torch
 from pydantic import BaseModel
 from safetensors import torch as safetensors_torch
 
+from dynamo.common.constants import EmbeddingTransferMode
 from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.common.utils.runtime import run_async
 
@@ -980,3 +982,22 @@ class NixlReadEmbeddingReceiver(AbstractEmbeddingReceiver):
             if not dynamic_descriptor:
                 self.warmedup_descriptors.put(descriptor)
             del self.inuse_descriptors[tensor_id]
+
+
+EMBEDDING_SENDER_FACTORIES: dict[
+    EmbeddingTransferMode, Callable[[], AbstractEmbeddingSender]
+] = {
+    EmbeddingTransferMode.LOCAL: LocalEmbeddingSender,
+    EmbeddingTransferMode.NIXL_WRITE: NixlWriteEmbeddingSender,
+    EmbeddingTransferMode.NIXL_READ: NixlReadEmbeddingSender,
+}
+
+EMBEDDING_RECEIVER_FACTORIES: dict[
+    EmbeddingTransferMode, Callable[[], AbstractEmbeddingReceiver]
+] = {
+    EmbeddingTransferMode.LOCAL: LocalEmbeddingReceiver,
+    EmbeddingTransferMode.NIXL_WRITE: NixlWriteEmbeddingReceiver,
+    # [gluo FIXME] can't use pre-registered tensor as NIXL requires descriptors
+    # to be at matching size, need to overwrite nixl connect library
+    EmbeddingTransferMode.NIXL_READ: lambda: NixlReadEmbeddingReceiver(max_items=0),
+}

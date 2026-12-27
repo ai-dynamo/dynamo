@@ -861,6 +861,7 @@ async def _load_rgba(loader: ImageLoader, source: str) -> Image.Image:
 
 async def test_frontend_decoded_read_keeps_alpha_channel() -> None:
     """The NIXL read returns all four channels, so the loader's conversion sees the alpha."""
+    pytest.importorskip("torch", reason="NIXL reads use torch tensors")
     decoded_meta = {
         "nixl_metadata": "metadata",
         "nixl_descriptor": {"addr": 1, "size": 16},
