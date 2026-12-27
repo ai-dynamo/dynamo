@@ -845,39 +845,6 @@ pub struct Usage {
     pub output_tokens_count: usize,
 }
 
-impl CompletionContext {
-    /// Create a new CompletionContext
-    pub fn new(prompt: String, system_prompt: Option<String>) -> Self {
-        Self {
-            prompt,
-            system_prompt,
-        }
-    }
-
-    /// Create a new CompletionContext with only a prompt
-    pub fn from_prompt(prompt: String) -> Self {
-        Self {
-            prompt,
-            system_prompt: None,
-        }
-    }
-
-    /// Create a new CompletionContext with a prompt and system prompt
-    pub fn with_system_prompt(prompt: String, system_prompt: String) -> Self {
-        Self {
-            prompt,
-            system_prompt: Some(system_prompt),
-        }
-    }
-}
-
-// todo(ryan) - create a builder for chat context
-impl From<CompletionContext> for PromptType {
-    fn from(context: CompletionContext) -> Self {
-        PromptType::Completion(context)
-    }
-}
-
 #[cfg(test)]
 mod tests {
 
@@ -1025,21 +992,6 @@ mod tests {
                 reason,
                 "{rendered} did not round trip"
             );
-        }
-    }
-
-    #[test]
-    fn test_completion_context_into_prompt_type() {
-        let prompt = "Hello, world!".to_string();
-        let system_prompt = "This is a system prompt.".to_string();
-        let context = CompletionContext::with_system_prompt(prompt.clone(), system_prompt.clone());
-        let prompt_type: PromptType = context.into();
-
-        if let PromptType::Completion(completion_context) = prompt_type {
-            assert_eq!(completion_context.prompt, prompt);
-            assert_eq!(completion_context.system_prompt, Some(system_prompt));
-        } else {
-            panic!("Expected a Completion variant");
         }
     }
 
