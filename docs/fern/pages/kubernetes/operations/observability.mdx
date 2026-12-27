@@ -211,12 +211,16 @@ spec:
   services:
     Worker:
       extraPodSpec:
-        containers:
-          - name: main
-            ports:
-              - name: engine-http
-                containerPort: 30000
+        mainContainer:
+          ports:
+            - name: engine-http
+              containerPort: 30000
 ```
+
+Set `main` container fields under `extraPodSpec.mainContainer`. The operator ignores an
+`extraPodSpec.containers` entry named `main`, because that list holds only additional containers.
+In the v1beta1 API, add the same `ports` entry to the `podTemplate.spec.containers` entry named
+`main`, as in the NIXL example above.
 
 Engine flags and port numbers differ by backend (for example, SGLang needs `--host 0.0.0.0` and
 `--enable-metrics` on port `30000`; vLLM binds `0.0.0.0` on port `8000` by default; TensorRT-LLM
