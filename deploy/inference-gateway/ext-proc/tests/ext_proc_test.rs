@@ -42,11 +42,17 @@ struct MockPicker {
 
 #[tonic::async_trait]
 impl EndpointPicker for MockPicker {
+    const ROUTES: dynamo_ext_proc::picker::Routes = dynamo_ext_proc::Router::ROUTES;
+
     async fn pick(
         &self,
         req: &RequestInfo,
         _endpoints: &[Endpoint],
     ) -> Result<PickResult, PickError> {
+        assert_eq!(
+            req.route,
+            dynamo_ext_proc::picker::RequestRoute::ChatCompletions
+        );
         *self.observed_headers.lock().unwrap() = req.headers.clone();
         Ok(self.result.clone())
     }
@@ -107,9 +113,6 @@ async fn test_pick_result_translates_to_ext_proc_mutations() {
             .unwrap();
     });
 
-    // Give server a moment to start
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
     // Connect client
     let mut client = ExternalProcessorClient::connect(format!("http://{addr}"))
         .await
@@ -127,6 +130,11 @@ async fn test_pick_result_translates_to_ext_proc_mutations() {
             ext_proc::HttpHeaders {
                 headers: Some(HeaderMap {
                     headers: vec![
+                        HeaderValue {
+                            key: ":path".to_string(),
+                            raw_value: b"/gateway/v1/chat/completions?trace=1".to_vec(),
+                            ..Default::default()
+                        },
                         HeaderValue {
                             key: "content-type".to_string(),
                             raw_value: b"application/json".to_vec(),

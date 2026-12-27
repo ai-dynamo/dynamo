@@ -106,8 +106,6 @@ pub enum Stage {
     /// Request headers received until the end of the request body: the
     /// gateway streaming the client's body to the EPP.
     ReceiveBody,
-    /// Reading the `model` field out of the request body.
-    ModelProbe,
     /// Parsing the request body into the typed request.
     Parse,
     /// Chat requests: waiting for a tokenization slot (one per core) and a
@@ -145,9 +143,8 @@ pub enum Stage {
 
 impl Stage {
     #[cfg(test)]
-    const ALL: [Stage; 13] = [
+    const ALL: [Stage; 12] = [
         Stage::ReceiveBody,
-        Stage::ModelProbe,
         Stage::Parse,
         Stage::BlockingWait,
         Stage::Template,
@@ -164,7 +161,6 @@ impl Stage {
     fn label(self) -> &'static str {
         match self {
             Stage::ReceiveBody => "receive_body",
-            Stage::ModelProbe => "model_probe",
             Stage::Parse => "parse",
             Stage::BlockingWait => "blocking_wait",
             Stage::Template => "template",

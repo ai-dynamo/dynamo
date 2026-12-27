@@ -425,6 +425,47 @@ models:
     }
 
     #[tokio::test]
+    async fn passthrough_books_without_a_prompt_and_honors_session_affinity() {
+        let mut cfg = test_config();
+        cfg.session_affinity_ttl_secs = Some(60.0);
+        let selector = Selector::new(&cfg, RouterPluginRegistry::default())
+            .await
+            .unwrap();
+        register(
+            &selector,
+            vec![schedulable_registration(1), schedulable_registration(2)],
+        )
+        .await;
+        let request = |id, session: &str, worker| {
+            let mut request = select_request(id);
+            request.token_ids.clear();
+            request.session_id = Some(session.into());
+            request.allowed_worker_ids = Some(HashSet::from([worker]));
+            request
+        };
+        let first = selector
+            .select_and_reserve(request("a", "s", 1))
+            .await
+            .unwrap();
+        assert_eq!(first.worker_id, 1);
+        assert_eq!(first.effective_prefill_tokens, 0);
+        assert_eq!(first.overlap.longest_matched, 0);
+        selector.free_reservation("a").await.unwrap();
+        assert!(
+            selector
+                .select_and_reserve(request("b", "s", 2))
+                .await
+                .is_err()
+        );
+        let other = selector
+            .select_and_reserve(request("c", "t", 2))
+            .await
+            .unwrap();
+        assert_eq!(other.worker_id, 2);
+        selector.free_reservation("c").await.unwrap();
+    }
+
+    #[tokio::test]
     async fn over_long_session_id_is_a_bad_request() {
         let mut cfg = test_config();
         cfg.session_affinity_ttl_secs = Some(60.0);

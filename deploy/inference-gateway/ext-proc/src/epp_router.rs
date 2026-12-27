@@ -13,7 +13,7 @@
 //! - a [`Selector`] (in-process, runtime-free selection service) that picks a
 //!   worker.
 //!
-//! On each request it tokenizes the prompt, asks the selection service for a
+//! On chat requests it tokenizes the prompt, asks the selection service for a
 //! worker constrained to the currently-Ready pods, and tells Envoy where to send
 //! the request via routing headers.
 
@@ -37,8 +37,8 @@ use serde::Deserialize;
 
 use crate::epp_standalone_config::{EppStandaloneConfig, RendererProtocol};
 use crate::picker::{
-    CacheSaltForwarding, Endpoint, EndpointPicker, PickError, PickResult, RequestInfo,
-    resolve_cache_namespace,
+    CHAT_COMPLETIONS, CacheSaltForwarding, Endpoint, EndpointPicker, MODELS, PickError, PickResult,
+    RequestInfo, RequestRoute, Routes, resolve_cache_namespace,
 };
 use crate::pod_discovery::PodDiscovery;
 use crate::render_client::RenderClient;
@@ -78,7 +78,8 @@ pub struct EppRouter {
     inflight: Arc<Semaphore>,
 }
 
-/// Routing inputs parsed from a standalone EPP request.
+/// An empty prompt lets the selector use load and session affinity without KV overlap.
+#[derive(Default)]
 struct TokenizeResult {
     token_ids: Vec<u32>,
     priority_jump: Option<f64>,
@@ -243,7 +244,7 @@ struct RoutingNvExt {
 }
 
 /// Case-insensitive lookup of the first non-empty, trimmed value for `name`.
-fn first_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+pub(crate) fn first_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(name))
@@ -253,6 +254,8 @@ fn first_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a s
 
 #[tonic::async_trait]
 impl EndpointPicker for EppRouter {
+    const ROUTES: Routes = &[CHAT_COMPLETIONS, MODELS];
+
     async fn pick(
         &self,
         req: &RequestInfo,
@@ -310,7 +313,7 @@ impl EndpointPicker for EppRouter {
 
         // Body-less requests (no prompt to tokenize) route to any Ready worker,
         // staying inside the subset when one was given.
-        if req.body.is_empty() {
+        if req.route == RequestRoute::Models {
             let endpoint = match &allowed {
                 Some(ids) => {
                     let worker_id = *ids.iter().next().ok_or(PickError::NoEndpoints)?;
@@ -336,10 +339,14 @@ impl EndpointPicker for EppRouter {
             cache_namespace,
             expected_output_tokens,
             strip_nvext,
-        } = self
-            .tokenize(req.body.clone(), &req.headers)
-            .await
-            .map_err(|e| e.into_pick_error(&req.request_id))?;
+        } = match req.route {
+            RequestRoute::ChatCompletions => self
+                .tokenize(req.body.clone(), &req.headers)
+                .await
+                .map_err(|e| e.into_pick_error(&req.request_id))?,
+            RequestRoute::Passthrough => TokenizeResult::default(),
+            _ => return Err(PickError::InvalidRequest("unsupported render route".into())),
+        };
         let policy_class = requested_policy_class(&req.headers)?;
 
         // EPP-minted booking key (not the reused `x-request-id`): stays

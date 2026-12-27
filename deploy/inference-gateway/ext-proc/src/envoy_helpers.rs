@@ -118,10 +118,9 @@ pub fn collect_headers(header_map: &HeaderMap) -> Vec<(String, String)> {
 
 /// Lookup a header value from a collected header list (case-insensitive).
 pub fn find_header<'a>(headers: &'a [(String, String)], key: &str) -> Option<&'a str> {
-    let key_lower = key.to_ascii_lowercase();
     headers
         .iter()
-        .find(|(k, _)| k.to_ascii_lowercase() == key_lower)
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
         .map(|(_, v)| v.as_str())
 }
 
@@ -234,7 +233,14 @@ pub fn build_response_header_response() -> ProcessingResponse {
 
 /// Build chunked body responses for request path.
 pub fn build_request_body_responses(body: &[u8]) -> Vec<ProcessingResponse> {
-    build_chunked_body_responses(body, true)
+    build_request_body_chunk_responses(body, true)
+}
+
+pub(crate) fn build_request_body_chunk_responses(
+    body: &[u8],
+    end_of_stream: bool,
+) -> Vec<ProcessingResponse> {
+    build_chunked_body_responses(body, end_of_stream)
         .into_iter()
         .map(|common_resp| ProcessingResponse {
             response: Some(

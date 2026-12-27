@@ -57,6 +57,11 @@ use dynamo_frontend_protocols::openai::chat_completions::{
 };
 use dynamo_model_card::frontend_config::ChatTemplateDefaults;
 
+/// Default OpenAI HTTP paths shared with the inference gateway's endpoint pickers.
+pub const CHAT_COMPLETIONS_PATH: &str = "/v1/chat/completions";
+pub const COMPLETIONS_PATH: &str = "/v1/completions";
+pub const MODELS_PATH: &str = "/v1/models";
+
 /// Layer the frontend's default chat template kwargs under the request's own. The chat
 /// handlers call this before they resolve thinking controls, so every later reader sees
 /// the merged request.
