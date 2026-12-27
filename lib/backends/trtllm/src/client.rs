@@ -17,7 +17,9 @@ use sha2::Sha256;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 use dynamo_backend_common::error::connection_timeout;
-use dynamo_backend_common::transport::v14::{GrpcChannelPool, is_broken_stream, response_status};
+use dynamo_backend_common::transport::v14::{
+    GrpcChannelPool, is_broken_stream, response_status, traced_request,
+};
 use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
 use dynamo_backend_common::{BackendError, DynamoError, ErrorType};
 use tonic::transport::Channel;
@@ -175,7 +177,7 @@ impl TrtllmClient {
         target_dp_rank: Option<u32>,
         parent_affinity: Option<(&str, &str)>,
     ) -> Result<tonic::Streaming<pb::GenerateResponse>, DynamoError> {
-        let mut rpc = tonic::Request::new(request);
+        let mut rpc = traced_request(request);
         if let Some(rank) = target_dp_rank {
             rpc.metadata_mut().insert(
                 TARGET_DP_RANK_METADATA_KEY,

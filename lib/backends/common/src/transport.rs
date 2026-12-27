@@ -16,6 +16,7 @@ mod packed_ids;
 mod pool;
 mod prompt_codec;
 mod status;
+mod trace;
 
 #[cfg(feature = "tonic-v14")]
 pub mod v14 {
@@ -28,8 +29,9 @@ pub mod v14 {
         stream_status_to_dynamo_v14 as stream_status_to_dynamo,
     };
 
-    // Keep connection policy identical across Tonic versions.
+    // Keep connection policy and trace metadata identical across Tonic versions.
     include!("transport/pool.rs");
+    include!("transport/trace.rs");
 
     // The generate codec for this tonic and prost.
     mod prompt_codec {
@@ -53,6 +55,7 @@ pub use prompt_codec::{PromptField, encode_prompt_request, generate_stream};
 pub use status::{
     cancelled, is_broken_stream, protocol_error, status_to_dynamo, stream_status_to_dynamo,
 };
+pub use trace::traced_request;
 
 // A tonic encode failure can reset the stream and look like a disconnected
 // worker. Reject oversized requests before opening the RPC.

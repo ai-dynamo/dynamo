@@ -41,6 +41,62 @@ use ConformanceFailure::*;
 
 const DEFAULT_CANCEL_DEADLINE: Duration = Duration::from_secs(2);
 
+/// Exercise a real engine client and inspect the metadata received by its fake server.
+#[cfg(feature = "tonic-v14")]
+pub async fn check_generate_trace_metadata(
+    generate: impl AsyncFn() -> tonic_v14::metadata::MetadataMap,
+) {
+    use tracing::{Instrument, instrument::WithSubscriber};
+    use tracing_subscriber::{Layer, layer::SubscriberExt};
+
+    let send = async || {
+        tokio::time::timeout(Duration::from_secs(5), generate())
+            .await
+            .expect("generate timed out")
+    };
+    // Only this span supplies fixed IDs in place of an OpenTelemetry exporter.
+    let subscriber = tracing_subscriber::registry().with(
+        dynamo_runtime::logging::DistributedTraceIdLayer.with_filter(
+            tracing_subscriber::filter::filter_fn(|meta| meta.name() == "engine.generate"),
+        ),
+    );
+    async {
+        let oversized = format!("vendor=one{}", " ".repeat(8192));
+        for (tracestate, expected) in [
+            (Some("vendor=one, other=two"), Some("vendor=one, other=two")),
+            (Some(" a=one,\tb=two "), Some("a=one, b=two")),
+            (None, None),
+            (Some("caf\u{e9}=1"), None),
+            (Some("vendor=caf\u{e9}"), None),
+            (Some(oversized.as_str()), None),
+        ] {
+            let span = tracing::info_span!(
+                "engine.generate",
+                trace_id = "0af7651916cd43dd8448eb211c80319c",
+                span_id = "b7ad6b7169203331",
+                trace_flags = "00",
+                tracestate,
+            );
+            let metadata = send().instrument(span).await;
+            assert_eq!(
+                metadata.get("traceparent").map(|v| v.to_str().unwrap()),
+                Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00")
+            );
+            assert_eq!(
+                metadata.get("tracestate").map(|v| v.as_bytes()),
+                expected.map(str::as_bytes)
+            );
+        }
+    }
+    .with_subscriber(subscriber)
+    .await;
+
+    // Reuse the connection without a trace layer. No previous context may leak.
+    let metadata = send().await;
+    assert!(!metadata.contains_key("traceparent"));
+    assert!(!metadata.contains_key("tracestate"));
+}
+
 /// Fresh, non-cancelled context suitable for a single `generate` call.
 pub fn mock_context() -> Arc<dyn AsyncEngineContext> {
     Context::<()>::new(()).context()

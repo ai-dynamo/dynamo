@@ -8,7 +8,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use dynamo_backend_common::DynamoError;
-use dynamo_backend_common::transport::v14::{GrpcChannelPool, generate_stream};
+use dynamo_backend_common::transport::v14::{GrpcChannelPool, generate_stream, traced_request};
 use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until, timeout_at};
@@ -230,7 +230,7 @@ impl VllmClient {
         request: pb::GenerateRequest,
         data_parallel_rank: Option<u32>,
     ) -> Result<tonic::Streaming<pb::GenerateResponse>, DynamoError> {
-        let mut request = tonic::Request::new(request);
+        let mut request = traced_request(request);
         if let Some(rank) = data_parallel_rank {
             request
                 .metadata_mut()

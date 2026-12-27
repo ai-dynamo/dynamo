@@ -42,6 +42,7 @@ mod kv_routing;
 #[derive(Clone, Default)]
 struct FakeTrtllm {
     requests: Arc<Mutex<Vec<pb::GenerateRequest>>>,
+    generate_metadata: Arc<Mutex<Vec<tonic::metadata::MetadataMap>>>,
     target_dp_ranks: Arc<Mutex<Vec<Option<String>>>>,
     affinity_headers: Arc<Mutex<Vec<(String, String)>>>,
     aborts: Arc<Mutex<Vec<String>>>,
@@ -120,7 +121,8 @@ impl pb::inference_server::Inference for FakeTrtllm {
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_string),
         );
-        let request = request.into_inner();
+        let (metadata, _, request) = request.into_parts();
+        self.generate_metadata.lock().await.push(metadata);
         self.requests.lock().await.push(request.clone());
 
         let request_id = request.request_id.clone();
@@ -563,6 +565,28 @@ async fn collect(
         .map(|item| item.expect("stream item"))
         .collect()
         .await
+}
+
+#[tokio::test]
+async fn trace_context_rides_in_generate_metadata() {
+    let service = FakeTrtllm::default();
+    service.kv_routing.store(true, Ordering::SeqCst);
+    service.dp_size.store(2, Ordering::SeqCst);
+    let server = FakeServer::start(service).await;
+    let engine = engine_with_kv_routing(&server.endpoint);
+    engine.start(0).await.expect("start");
+    dynamo_backend_common::testing::check_generate_trace_metadata(async || {
+        let mut req = request();
+        req.routing = Some(dynamo_backend_common::engine::RoutingHints {
+            dp_rank: Some(1),
+            ..Default::default()
+        });
+        collect(&engine, req).await;
+        let metadata = server.service.generate_metadata.lock().await.pop().unwrap();
+        assert_eq!(metadata.get("openengine-target-dp-rank").unwrap(), "1");
+        metadata
+    })
+    .await;
 }
 
 /// `PrefillReady` is the prefill worker's terminal chunk: no tokens, and the

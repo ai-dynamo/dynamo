@@ -23,6 +23,65 @@ use tonic_health::pb::health_check_response::ServingStatus;
 use tonic_health::pb::health_client::HealthClient;
 use tower::util::MapRequestLayer;
 
+#[test]
+fn traced_request_uses_the_current_span_and_only_w3c_headers() {
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let _interest = crate::test_utils::tracing_interest_guard();
+    tracing::subscriber::with_default(tracing_subscriber::registry(), || {
+        tracing::info_span!("engine.generate").in_scope(|| {
+            assert!(super::traced_request(()).metadata().is_empty());
+        });
+    });
+
+    let subscriber =
+        tracing_subscriber::registry().with(dynamo_runtime::logging::DistributedTraceIdLayer);
+    tracing::subscriber::with_default(subscriber, || {
+        for (trace_id, span_id) in [
+            ("00000000000000000000000000000000", "b7ad6b7169203331"),
+            ("0af7651916cd43dd8448eb211c80319c", "0000000000000000"),
+            ("0AF7651916CD43DD8448EB211C80319C", "b7ad6b7169203331"),
+        ] {
+            let span = tracing::info_span!(
+                "engine.generate",
+                trace_id,
+                span_id,
+                tracestate = "vendor=one"
+            );
+            let request = span.in_scope(|| super::traced_request(()));
+            assert!(request.metadata().is_empty());
+        }
+        for (tracestate, expected) in [
+            (Some("vendor=opaque"), Some("vendor=opaque")),
+            (None, None),
+            (Some("vendor=bad\r\nother=header"), None),
+            (Some("invalid"), None),
+        ] {
+            let span = tracing::info_span!(
+                "engine.generate",
+                trace_id = "0af7651916cd43dd8448eb211c80319c",
+                parent_id = "1111111111111111",
+                span_id = "b7ad6b7169203331",
+                trace_flags = "01",
+                tracestate,
+                request_id = "internal",
+                x_request_id = "external",
+            );
+            let request = span.in_scope(|| super::traced_request(()));
+            let metadata = request.metadata();
+            assert_eq!(metadata.len(), if expected.is_some() { 2 } else { 1 });
+            assert_eq!(
+                metadata.get("traceparent").unwrap(),
+                "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+            );
+            assert_eq!(
+                metadata.get("tracestate").map(|v| v.to_str().unwrap()),
+                expected
+            );
+        }
+    });
+}
+
 fn config() -> GrpcTransportConfig {
     GrpcTransportConfig {
         connections: NonZeroUsize::new(3).unwrap(),
