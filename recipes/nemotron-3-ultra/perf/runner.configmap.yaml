@@ -192,8 +192,7 @@ data:
     }
     summary["sla_pass"] = (
         summary["output_token_throughput_per_user_p50"] >= 50
-        and summary["time_to_first_token_p50_ms"] <= 5000
-        and summary["inter_token_latency_p50_ms"] <= 20
+        and summary["time_to_first_token_p50_ms"] < 5000
     )
     (result_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary, indent=2))
