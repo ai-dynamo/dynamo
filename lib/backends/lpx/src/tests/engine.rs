@@ -80,14 +80,11 @@ async fn a_retry_interval_past_the_clocks_range_ends_the_model_info_wait() {
     let fake = FakeEngine::new(AGG);
     *fake.0.model_info_status.lock().unwrap() = Some(tonic::Code::Unavailable);
     let server = FakeServer::start(fake).await;
-    let deadline = startup_deadline(Duration::from_secs(5)).unwrap();
-    let error = client(&server)
-        .await
-        .wait_for_model_info(
-            deadline,
-            Duration::from_secs(u64::MAX),
-            Duration::from_millis(200),
-        )
+    let client = client(&server).await;
+    let startup_budget = Duration::from_secs(5);
+    let deadline = startup_deadline(startup_budget).unwrap();
+    let error = client
+        .wait_for_model_info(deadline, Duration::from_secs(u64::MAX), startup_budget)
         .await
         .expect_err("no retry fits before the deadline");
     assert_backend(&error, BackendError::ConnectionTimeout);
