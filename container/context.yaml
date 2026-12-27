@@ -60,8 +60,8 @@ dynamo:
 
   nats_version: v2.14.9
   nats_commit: 9ece5884153a3e39a3904d53210b9b8b26dd7364
-  etcd_version: v3.5.35
-  etcd_commit: b0dc93710686bba178c9b6408e545be21d27b2ce
+  etcd_version: v3.5.37
+  etcd_commit: 2f2d50fba667842387f67a5dfcbbeb497768a5a2
 
   # PyPI NIXL version for the frontend, runtime and dev images.
   # Keep nixl-sys in lib/memory/Cargo.toml at the same version.
