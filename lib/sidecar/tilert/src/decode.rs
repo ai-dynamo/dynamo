@@ -251,7 +251,11 @@ impl DecodeClient {
                 Ok(response) => format!("HTTP {}", response.status()),
                 Err(error) => error.to_string(),
             };
-            if Instant::now() + retry_interval >= deadline {
+            // A retry interval past the clock's range ends the wait, like one past the deadline.
+            if Instant::now()
+                .checked_add(retry_interval)
+                .is_none_or(|next| next >= deadline)
+            {
                 return Err(cannot_connect(format!(
                     "TileRT decode at {} did not become healthy before the startup deadline: {last}",
                     self.base

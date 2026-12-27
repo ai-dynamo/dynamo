@@ -424,10 +424,13 @@ impl TrtllmClient {
                 Ok(Err(status)) => last = format!("{}: {}", status.code(), status.message()),
                 Err(_) => break,
             }
-            let next_attempt = Instant::now() + retry_interval;
-            if next_attempt >= deadline {
+            // A retry interval past the clock's range ends the wait, like one past the deadline.
+            let Some(next_attempt) = Instant::now()
+                .checked_add(retry_interval)
+                .filter(|next| *next < deadline)
+            else {
                 break;
-            }
+            };
             tracing::info!(model, reason = %last, "waiting for TensorRT-LLM GetModelInfo");
             sleep_until(next_attempt).await;
         }

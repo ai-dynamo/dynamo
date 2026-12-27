@@ -1069,6 +1069,30 @@ async fn start_waits_for_a_server_that_is_not_serving_yet() {
     }
 }
 
+#[tokio::test]
+async fn start_with_a_retry_interval_past_the_clocks_range_stops_waiting() {
+    let service = FakeTrtllm::default();
+    service.unavailable_model_info.store(true, Ordering::SeqCst);
+    let server = FakeServer::start(service).await;
+    let engine = engine_with(
+        &server.endpoint,
+        GrpcTransportConfig {
+            retry_interval: Duration::from_secs(u64::MAX),
+            startup_deadline: Duration::from_secs(5),
+            ..transport(1)
+        },
+        Some(8192),
+        AGG,
+    );
+
+    let error = engine
+        .start(0)
+        .await
+        .expect_err("no retry fits before the deadline");
+    assert!(error.to_string().contains("GetModelInfo"), "{error}");
+    assert_eq!(server.service.model_info_calls.load(Ordering::SeqCst), 1);
+}
+
 /// The public model name must not replace the path used to load artifacts.
 #[tokio::test]
 async fn engine_registers_reported_name_separately_from_model_path() {

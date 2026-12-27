@@ -1043,7 +1043,9 @@ async fn prefill_with_a_retry_interval_past_the_clocks_range_fails_at_the_deadli
         ..Default::default()
     };
     let endpoint = GrpcEndpoint::parse(&fakes.grpc, "test").unwrap();
-    let deadline = Instant::now() + Duration::from_millis(200);
+    // The wait runs to the deadline, which only has to outlast a busy test
+    // machine connecting to the fake server.
+    let deadline = Instant::now() + Duration::from_secs(2);
 
     let error = bounded(PrefillClient::connect(&endpoint, transport, deadline))
         .await
@@ -1056,6 +1058,20 @@ async fn prefill_with_a_retry_interval_past_the_clocks_range_fails_at_the_deadli
             .contains("did not become SERVING before the startup deadline"),
         "{error}"
     );
+}
+
+#[tokio::test]
+async fn decode_with_a_retry_interval_past_the_clocks_range_fails_without_waiting() {
+    let fakes = start_fakes().await;
+    fakes.shared.lock().unwrap().unhealthy = true;
+    let decode = DecodeClient::new(HttpEndpoint::parse(&fakes.decode, "test").unwrap()).unwrap();
+    let deadline = Instant::now() + STEP;
+
+    let error = bounded(decode.wait_healthy(deadline, Duration::from_secs(u64::MAX)))
+        .await
+        .unwrap_err();
+    assert!(is_kind(&error, BackendError::CannotConnect), "{error}");
+    assert!(error.to_string().contains("HTTP 503"), "{error}");
 }
 
 #[tokio::test]
