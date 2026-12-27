@@ -36,9 +36,8 @@ use derive_builder::Builder;
 use futures::{StreamExt, TryStreamExt};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
-use tokio::fs::File as TokioFile;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -81,24 +80,11 @@ impl Client {
         format!("{}:{}", info.host, info.port)
     }
 
-    /// fetch the list of streams
-    pub async fn list_streams(&self) -> Result<Vec<String>> {
-        let names = self.js_ctx.stream_names();
-        let stream_names: Vec<String> = names.try_collect().await?;
-        Ok(stream_names)
-    }
-
     /// fetch the list of consumers for a given stream
     pub async fn list_consumers(&self, stream_name: &str) -> Result<Vec<String>> {
         let stream = self.js_ctx.get_stream(stream_name).await?;
         let consumers: Vec<String> = stream.consumer_names().try_collect().await?;
         Ok(consumers)
-    }
-
-    pub async fn stream_info(&self, stream_name: &str) -> Result<jetstream::stream::State> {
-        let mut stream = self.js_ctx.get_stream(stream_name).await?;
-        let info = stream.info().await?;
-        Ok(info.state.clone())
     }
 
     pub async fn get_stream(&self, name: &str) -> Result<jetstream::stream::Stream> {
@@ -167,45 +153,6 @@ impl Client {
                 anyhow::bail!("NATS get_object_store error: {err}");
             }
         }
-    }
-
-    /// Upload file to NATS at this URL
-    pub async fn object_store_upload(&self, filepath: &Path, nats_url: &Url) -> anyhow::Result<()> {
-        let mut disk_file = TokioFile::open(filepath).await?;
-
-        let (bucket_name, key) = url_to_bucket_and_key(nats_url)?;
-        let bucket = self.get_or_create_bucket(&bucket_name, true).await?;
-
-        let key_meta = async_nats::jetstream::object_store::ObjectMetadata {
-            name: key.to_string(),
-            ..Default::default()
-        };
-        bucket.put(key_meta, &mut disk_file).await.map_err(|e| {
-            anyhow::anyhow!("Failed uploading to bucket / object store {bucket_name}/{key}: {e}")
-        })?;
-
-        Ok(())
-    }
-
-    /// Download file from NATS at this URL
-    pub async fn object_store_download(
-        &self,
-        nats_url: &Url,
-        filepath: &Path,
-    ) -> anyhow::Result<()> {
-        let mut disk_file = TokioFile::create(filepath).await?;
-
-        let (bucket_name, key) = url_to_bucket_and_key(nats_url)?;
-        let bucket = self.get_or_create_bucket(&bucket_name, false).await?;
-
-        let mut obj_reader = bucket.get(&key).await.map_err(|e| {
-            anyhow::anyhow!(
-                "Failed downloading from bucket / object store {bucket_name}/{key}: {e}"
-            )
-        })?;
-        let _bytes_copied = tokio::io::copy(&mut obj_reader, &mut disk_file).await?;
-
-        Ok(())
     }
 
     /// Delete a bucket and all it's contents from the NATS object store
@@ -949,42 +896,6 @@ impl NatsQueue {
 
             // Timeout - no messages available
             Err(_) => Ok(None),
-        }
-    }
-
-    /// Get the number of messages currently in the queue
-    pub async fn get_queue_size(&mut self) -> Result<u64> {
-        self.ensure_connection().await?;
-
-        if let Some(client) = &self.client {
-            // Get consumer info to get pending messages count
-            let stream = client.jetstream().get_stream(&self.stream_name).await?;
-            let consumer_name = self
-                .consumer_name
-                .clone()
-                .unwrap_or_else(|| "worker-group".to_string());
-            let mut consumer: jetstream::consumer::PullConsumer = stream
-                .get_consumer(&consumer_name)
-                .await
-                .map_err(|e| anyhow::anyhow!("Failed to get consumer: {}", e))?;
-            let info = consumer.info().await?;
-
-            Ok(info.num_pending)
-        } else {
-            Err(anyhow::anyhow!("Client not connected"))
-        }
-    }
-
-    /// Get the total number of messages currently in the stream
-    pub async fn get_stream_messages(&mut self) -> Result<u64> {
-        self.ensure_connection().await?;
-
-        if let Some(client) = &self.client {
-            let mut stream = client.jetstream().get_stream(&self.stream_name).await?;
-            let info = stream.info().await?;
-            Ok(info.state.messages)
-        } else {
-            Err(anyhow::anyhow!("Client not connected"))
         }
     }
 
