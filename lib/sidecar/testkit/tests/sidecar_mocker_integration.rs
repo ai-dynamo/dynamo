@@ -2059,3 +2059,25 @@ async fn lpx_visible_stop_tokens_preserve_tool_delimiters() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_retry_interval_past_the_clocks_range_fails_at_the_health_deadline() {
+    use std::time::Duration;
+
+    use dynamo_backend_common::transport::v14::NotServing;
+    use tokio::time::Instant;
+
+    let mut fixture =
+        vllm_fixture::Fixture::start(Controller::default(), FixtureConfig::default()).await;
+    fixture.set_health(Some(false));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let error = bounded(
+        "shared gRPC health deadline",
+        fixture.wait_until_inference_serving(deadline, Duration::from_secs(u64::MAX)),
+    )
+    .await
+    .expect_err("an engine that never serves fails startup");
+    assert!(matches!(error, NotServing::Deadline(_)), "{error:?}");
+    fixture.health_check_received().await;
+    fixture.shutdown().await;
+}
