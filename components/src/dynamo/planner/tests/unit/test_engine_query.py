@@ -151,7 +151,7 @@ def test_aggregated_decode_uses_learned_prefill_mix():
         worker_type="aggregated",
         estimate=lambda _metrics: 12.0,
     )
-    model.tune_with_fpms(
+    model._prefill_workload.observe_iterations(
         [
             [
                 ForwardPassMetrics(
@@ -164,7 +164,8 @@ def test_aggregated_decode_uses_learned_prefill_mix():
                     wall_time=0.012,
                 )
             ]
-        ]
+        ],
+        attention_dp_size=1,
     )
 
     estimate_s = model.get_scheduled_decode_itl(
@@ -232,7 +233,23 @@ def test_aggregated_capacity_derives_ttft_itl_and_e2e():
     assert capacity.eligible
 
 
-def test_attention_dp_synthetic_work_is_split_across_ranks():
+def _slowest_rank_ms(metrics_by_rank: list[dict[str, Any]]) -> float:
+    """A pass lasts as long as its slowest rank; AISimulate rejects KV without a request."""
+    rank_ms = []
+    for metrics in metrics_by_rank:
+        scheduled = metrics["scheduled_requests"]
+        if scheduled["sum_decode_kv_tokens"] and not scheduled["num_decode_requests"]:
+            raise ValueError("decode KV token sum requires num_decode_requests > 0")
+        rank_ms.append(
+            1.0
+            + 0.5 * scheduled["sum_prefill_tokens"]
+            + 2.0 * scheduled["num_decode_requests"]
+            + 0.01 * scheduled["sum_decode_kv_tokens"]
+        )
+    return max(rank_ms)
+
+
+def test_attention_dp_capacity_search_loads_every_rank_to_its_own_limit():
     model, forward_pass_model = _model(
         worker_type="decode",
         estimate=lambda _metrics: 10.0,
@@ -242,16 +259,50 @@ def test_attention_dp_synthetic_work_is_split_across_ranks():
 
     capacity = model.find_engine_capacity_rps(EngineCapacityRequest(isl=10, osl=2))
 
+    # max_num_seqs is the limit of one rank: both ranks decode two requests.
     assert capacity is not None
-    metrics_by_rank = forward_pass_model.estimate_calls[-1]
-    assert [metrics["dp_rank"] for metrics in metrics_by_rank] == [0, 1]
-    assert (
-        sum(
-            metrics["scheduled_requests"]["num_decode_requests"]
-            for metrics in metrics_by_rank
+    assert capacity.rps == pytest.approx(2 * 2 / (2 * 0.010))
+    scheduled_by_rank = [
+        (
+            metrics["dp_rank"],
+            metrics["scheduled_requests"]["num_decode_requests"],
+            metrics["scheduled_requests"]["sum_decode_kv_tokens"],
         )
-        == 2
+        for metrics in forward_pass_model.estimate_calls[-1]
+    ]
+    assert scheduled_by_rank == [(0, 2, 22), (1, 2, 22)]
+
+
+@pytest.mark.parametrize(
+    "worker_type,isl,osl",
+    [
+        ("prefill", 30, 8),
+        ("prefill", 250, 8),  # longer than one batch: prefilled in chunks
+        ("decode", 30, 8),
+        ("aggregated", 30, 8),
+    ],
+)
+def test_attention_dp_capacity_is_rank_count_times_one_rank(worker_type, isl, osl):
+    request = EngineCapacityRequest(
+        isl=isl, osl=osl, ttft_sla_s=5.0, itl_sla_s=5.0, e2e_latency_sla_s=50.0
     )
+    one_rank, _ = _model(worker_type=worker_type, estimate=_slowest_rank_ms)
+    four_ranks, forward_pass_model = _model(
+        worker_type=worker_type, estimate=_slowest_rank_ms, attention_dp_size=4
+    )
+
+    single = one_rank.find_engine_capacity_rps(request)
+    multi = four_ranks.find_engine_capacity_rps(request)
+
+    assert single is not None and multi is not None
+    assert multi.rps == pytest.approx(4 * single.rps)
+    assert (multi.ttft_s, multi.itl_s, multi.e2e_latency_s, multi.eligible) == (
+        single.ttft_s,
+        single.itl_s,
+        single.e2e_latency_s,
+        single.eligible,
+    )
+    assert all(len(call) == 4 for call in forward_pass_model.estimate_calls)
 
 
 def test_attention_dp_rejects_duplicate_ranks():

@@ -1,0 +1,49 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: dsv41-flash-sglang-gb300-disagg-agentic
+spec:
+  components:
+    # A strategic merge puts patched components first. Name the Frontend so the
+    # rendered manifest keeps the canonical order.
+    - name: Frontend
+    - name: PrefillWorker
+      podTemplate:
+        spec:
+          nodeSelector: &gb300
+            nvidia.com/gpu.product: NVIDIA-GB300
+          resourceClaims:
+            - name: roce
+              resourceClaimTemplateName: dsv41-flash-sglang-gb300-disagg-agentic-roce-4
+          containers:
+            - name: main
+              env: &roceEnv
+                # Mooncake discovers the claimed RoCE devices (rocep*s0 on these nodes).
+                - {name: MOONCAKE_PROTOCOL, value: rdma}
+                # These nodes load no nvidia_peermem; register GPU memory through DMA-BUF.
+                - {name: WITH_NVIDIA_PEERMEM, value: "0"}
+                # eth0 is the pod network. Keep NCCL and Gloo bootstrap off the RoCE NICs.
+                - {name: NCCL_SOCKET_IFNAME, value: eth0}
+                - {name: GLOO_SOCKET_IFNAME, value: eth0}
+              resources:
+                claims: &roceUse
+                  - name: roce
+    - name: DecodeWorker
+      roles:
+        - name: leader
+          podTemplate:
+            spec: &decodePod
+              nodeSelector: *gb300
+              resourceClaims:
+                - name: roce
+                  resourceClaimTemplateName: dsv41-flash-sglang-gb300-disagg-agentic-roce-8
+              containers:
+                - name: main
+                  env: *roceEnv
+                  resources:
+                    claims: *roceUse
+        - name: worker
+          podTemplate:
+            spec: *decodePod

@@ -13,6 +13,7 @@ while Dynamo runtime metrics are available immediately after component creation.
 
 import enum
 import logging
+import os
 import re
 import threading
 from collections.abc import Mapping
@@ -34,8 +35,8 @@ if TYPE_CHECKING:
 # Auto-label injection: always injects dynamo_namespace, dynamo_component, dynamo_endpoint labels
 # into engine metrics based on the endpoint hierarchy.
 #
-# Rust counterpart: lib/runtime/src/metrics.rs create_metric() function
-# Label constants defined in: lib/runtime/src/metrics/prometheus_names.rs labels module
+# Rust counterpart: lib/metrics/src/lib.rs create_metric() function
+# Label constants defined in: lib/metrics/src/prometheus_names.rs labels module
 
 
 # Single source of truth for embedding cache metric names.
@@ -83,6 +84,22 @@ _SHARED_IMAGE_CACHE_DURATION_BUCKETS = (
     2.0,
     4.0,
 )
+
+
+# Comma-separated metric name prefixes that are appended to each backend's
+# built-in allowlist, so custom engine components can expose their metrics.
+EXTRA_METRIC_PREFIXES_ENV_VAR = "DYN_EXTRA_METRIC_PREFIXES"
+
+
+def get_extra_metric_prefixes() -> list[str]:
+    """Parse DYN_EXTRA_METRIC_PREFIXES into a list of metric name prefixes.
+
+    Segments are stripped of surrounding whitespace and empty segments are
+    ignored. Prefixes must match the engine's metric names exactly (e.g.
+    "myconnector_", "vllm:")
+    """
+    raw = os.environ.get(EXTRA_METRIC_PREFIXES_ENV_VAR, "")
+    return [prefix.strip() for prefix in raw.split(",") if prefix.strip()]
 
 
 def register_engine_metrics_callback(
@@ -162,11 +179,11 @@ def register_engine_metrics_callback(
 
     if namespace_name and component_name:
         # Extract hierarchy information
-        # Mirrors Rust auto-label injection in lib/runtime/src/metrics.rs create_metric()
+        # Mirrors Rust auto-label injection in lib/metrics/src/lib.rs create_metric()
         endpoint_name_final = endpoint_name or "generate"
 
         # Add auto-labels using constants from prometheus_names.labels
-        # These align with Rust auto-labels defined in lib/runtime/src/metrics/prometheus_names.rs
+        # These align with Rust auto-labels defined in lib/metrics/src/prometheus_names.rs
         auto_labels = {
             labels.NAMESPACE: namespace_name,  # "dynamo_namespace"
             labels.COMPONENT: component_name,  # "dynamo_component"

@@ -23,3 +23,9 @@ PCRE2_SYS_STATIC = "1"
 SWAGGER_UI_DOWNLOAD_URL = { value = "https://github.com/swagger-api/swagger-ui/archive/refs/tags/v5.33.1.zip", force = true }
 # Build jemalloc for 64 KiB pages so one aarch64 sidecar runs on 4, 16 and 64 KiB page kernels.
 AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_LG_PAGE = { value = "16", force = true }
+# libzmq declares its command queue entries 64-byte aligned, but zeromq-src omits
+# these defines, so it allocates them with plain malloc. The target-cpu above stops
+# cc from pinning C++ to -march=x86-64; where the compiler defaults to AVX (Ubuntu
+# 26.04 amd64v3 gcc), aligned stores into those queues fault in zmq_close.
+# Remove once zeromq-src defines them.
+CXXFLAGS_x86_64_unknown_linux_gnu = "-DHAVE_POSIX_MEMALIGN=1 -DZMQ_CACHELINE_SIZE=64"

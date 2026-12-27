@@ -383,6 +383,20 @@ _PLANNER_LIVE_NAME_HINTS = {
 }
 
 
+# Base fields a live retune sweep sends only at a non-default value: a Run
+# whose Planner image does not know them accepts a base without them.
+PLANNER_RETUNE_SWEEP_OPTIONAL_FIELDS = frozenset(
+    {
+        "load_agg_itl_estimate",
+        "load_scale_cooldown_seconds",
+        "load_scale_down_min_completion_ratio",
+        "load_scale_down_spacing_request_factor",
+        "load_scale_down_hold_share_ticks",
+        "throughput_require_eligible_capacity",
+        "throughput_target_utilization",
+        "throughput_mode",
+    }
+)
 # ``PlannerConfig`` fields a live retune sweep (``retune.executor: dgdr``)
 # sends as the base of each candidate's inner planner, in the
 # ``planner.retune_sweep`` section of a DGDR Request: the fields that decide
@@ -424,6 +438,7 @@ PLANNER_RETUNE_SWEEP_BASE_FIELDS = frozenset(
         "throughput_metrics_source",
         "scheduling",
     }
+    | PLANNER_RETUNE_SWEEP_OPTIONAL_FIELDS
 )
 # ``scheduling`` keys a retune sweep base keeps: the tick cadence. Plugins,
 # the registration gateway and the live tick deadline stay in the Planner.
@@ -436,7 +451,12 @@ def retune_sweep_base(planner: Mapping[str, Any]) -> dict[str, Any]:
     base = {
         key: value
         for key, value in planner.items()
-        if key in PLANNER_RETUNE_SWEEP_BASE_FIELDS and key != "scheduling"
+        if key in PLANNER_RETUNE_SWEEP_BASE_FIELDS
+        and key != "scheduling"
+        and not (
+            key in PLANNER_RETUNE_SWEEP_OPTIONAL_FIELDS
+            and value == PlannerConfig.model_fields[key].default
+        )
     }
     scheduling = planner.get("scheduling")
     if isinstance(scheduling, Mapping):

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -57,6 +58,24 @@ def sglang_dp_layout(server_args: Any) -> tuple[int, bool]:
     return dp_size, getattr(server_args, "ep_join_mode", None) == "scale"
 
 
+def sglang_attention_tp_size(server_args: Any) -> int:
+    """Return the TP width of one attention group.
+
+    Under attention DP, SGLang names HiCache storage keys by the rank inside the
+    attention-TP group (``HiCacheController._generate_storage_config``), so the
+    keys cover ``tp_size // attn_dp_size // attn_cp_size`` ranks, not ``tp_size``.
+    """
+    tp_size = _positive_int(getattr(server_args, "tp_size", 1))
+    _, enable_dp_attention = sglang_dp_layout(server_args)
+    if not enable_dp_attention:
+        return tp_size
+    attn_dp_size = _positive_int(getattr(server_args, "attn_dp_size", 1))
+    if attn_dp_size == 1 and getattr(server_args, "enable_dp_attention", False):
+        attn_dp_size = _positive_int(getattr(server_args, "dp_size", 1))
+    attn_cp_size = _positive_int(getattr(server_args, "attn_cp_size", 1))
+    return max(1, tp_size // attn_dp_size // attn_cp_size)
+
+
 def local_dp_rank_bounds(server_args: Any) -> tuple[int, int]:
     dp_size, enable_dp_attention = sglang_dp_layout(server_args)
     nnodes = getattr(server_args, "nnodes", 1) or 1
@@ -71,6 +90,39 @@ def local_dp_rank_bounds(server_args: Any) -> tuple[int, int]:
         return start_dp_rank, start_dp_rank + local_dp_size
 
     return 0, 1
+
+
+def local_fpm_rank_groups(server_args: Any) -> Iterator[range]:
+    """Yield independent DP ranks separately and group local attention-DP emitters."""
+    dp_size, attention_dp = sglang_dp_layout(server_args)
+    if not attention_dp or getattr(server_args, "ep_join_mode", None) == "scale":
+        for rank in range(*local_dp_rank_bounds(server_args)):
+            yield range(rank, rank + 1)
+        return
+
+    nodes = _positive_int(getattr(server_args, "nnodes", 1))
+    node = getattr(server_args, "node_rank", 0) or 0
+    pp_size = _positive_int(getattr(server_args, "pp_size", 1))
+    nodes_per_stage = max(1, nodes // pp_size)
+    stages_per_node = max(1, pp_size // nodes)
+    first_stage = (node // nodes_per_stage) * stages_per_node
+    if pp_size - 1 not in range(first_stage, first_stage + stages_per_node):
+        return
+
+    # Match SGLang's scheduler placement. A DP rank can span several nodes,
+    # and each CP slice's attention TP leader uses the same DP socket suffix.
+    tp_size = _positive_int(getattr(server_args, "tp_size", dp_size))
+    cp_size = _positive_int(getattr(server_args, "attn_cp_size", 1))
+    attn_tp = max(1, tp_size // dp_size // cp_size)
+    local_tp = tp_size // nodes_per_stage
+    start = (node % nodes_per_stage) * local_tp
+    leaders = range(
+        ((start + attn_tp - 1) // attn_tp) * attn_tp, start + local_tp, attn_tp
+    )
+    if leaders:
+        yield range(
+            leaders[0] // (attn_tp * cp_size), leaders[-1] // (attn_tp * cp_size) + 1
+        )
 
 
 def publishes_kv_events(server_args: Any) -> bool:

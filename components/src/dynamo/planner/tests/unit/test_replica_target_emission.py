@@ -1,10 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Replica-target emission from each native planner mode's ``_apply_effects``."""
+"""Benchmark bootstrap and replica-target emission for each native planner mode.
 
+Covers ``_bootstrap_regression`` (pre-deployment FPM fetch and install) and
+``_apply_effects`` (replica-target emission).
+"""
+
+import logging
 import socket
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 
@@ -18,6 +23,7 @@ from dynamo.planner.core.adapters import (
 )
 from dynamo.planner.core.types import PlannerEffects, ScalingDecision
 from dynamo.planner.environment.state import DeploymentState
+from dynamo.planner.monitoring.perf_metrics import PreDeploymentMetricsUnavailableError
 from dynamo.planner.monitoring.worker_info import WorkerInfo
 
 pytestmark = [
@@ -244,3 +250,155 @@ async def test_prometheus_port_zero_skips_gauges_but_still_scales():
     for role in (PREFILL, DECODE):
         _gauge(planner, role).assert_not_called()
     assert _applied(environment) == [[(role, WORKER_NAMES[role], 2) for role in roles]]
+
+
+FETCH = "dynamo.planner.core.adapters.fetch_pre_deployment_metrics"
+INSTALL_KWARGS = {
+    "prefill": ("prefill_fpms",),
+    "decode": ("decode_fpms",),
+    "agg": ("agg_fpms",),
+    "disagg": ("prefill_fpms", "decode_fpms"),
+}
+# Role whose benchmark fills each installer kwarg; agg uses the decode worker.
+KWARG_ROLE = {"prefill_fpms": PREFILL, "decode_fpms": DECODE, "agg_fpms": DECODE}
+WARNING_LABELS = {
+    "prefill": ["prefill"],
+    "decode": ["decode"],
+    "agg": ["agg"],
+    "disagg": ["prefill", "decode"],
+}
+RUNTIME_NAMESPACE = "test-runtime-namespace"
+
+
+def _make_bootstrap_planner(cls, mode, *, roles_with_info):
+    planner, environment = _make_planner(
+        cls, mode, roles_with_info=roles_with_info, port=0
+    )
+    environment.runtime_namespace.return_value = RUNTIME_NAMESPACE
+    planner._install_benchmark_fpms = AsyncMock()
+    return planner
+
+
+def _fetch_call(planner, role):
+    return call(
+        runtime=planner.runtime,
+        namespace=RUNTIME_NAMESPACE,
+        worker_info=WorkerInfo(k8s_name=WORKER_NAMES[role]),
+        profile_results_dir=planner.config.profile_results_dir,
+        component_type=role,
+        aic_spec=planner.config.aic_interpolation,
+    )
+
+
+def _missing_data_warnings(caplog):
+    return [
+        r.args[0]
+        for r in caplog.records
+        if r.levelno == logging.WARNING
+        and r.getMessage().startswith("No pre-deployment data for")
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cls,mode,roles", MODES)
+async def test_bootstrap_fetches_owned_roles_and_installs_once(cls, mode, roles):
+    planner = _make_bootstrap_planner(cls, mode, roles_with_info=roles)
+    fpms = {role: [MagicMock(name=f"{role.value}-fpm")] for role in roles}
+
+    with patch(
+        FETCH, new=AsyncMock(side_effect=lambda **kw: fpms[kw["component_type"]])
+    ) as fetch:
+        await planner._bootstrap_regression()
+
+    assert fetch.await_args_list == [_fetch_call(planner, role) for role in roles]
+    planner._install_benchmark_fpms.assert_awaited_once_with(
+        **{kw: fpms[KWARG_ROLE[kw]] for kw in INSTALL_KWARGS[mode]}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cls,mode,roles", MODES)
+async def test_bootstrap_installs_none_and_warns_when_no_data(cls, mode, roles, caplog):
+    planner = _make_bootstrap_planner(cls, mode, roles_with_info=roles)
+
+    with (
+        caplog.at_level(logging.WARNING, logger="dynamo.planner.core.adapters"),
+        patch(
+            FETCH, new=AsyncMock(side_effect=PreDeploymentMetricsUnavailableError("x"))
+        ) as fetch,
+    ):
+        await planner._bootstrap_regression()
+
+    assert fetch.await_args_list == [_fetch_call(planner, role) for role in roles]
+    planner._install_benchmark_fpms.assert_awaited_once_with(
+        **{kw: None for kw in INSTALL_KWARGS[mode]}
+    )
+    assert _missing_data_warnings(caplog) == WARNING_LABELS[mode]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", [PREFILL, DECODE])
+async def test_disagg_bootstrap_isolates_missing_role(missing, caplog):
+    roles = (PREFILL, DECODE)
+    planner = _make_bootstrap_planner(DisaggPlanner, "disagg", roles_with_info=roles)
+    present = DECODE if missing == PREFILL else PREFILL
+    present_fpms = [MagicMock(name="fpm")]
+
+    def fetch_side_effect(**kw):
+        if kw["component_type"] == missing:
+            raise PreDeploymentMetricsUnavailableError("x")
+        return present_fpms
+
+    with (
+        caplog.at_level(logging.WARNING, logger="dynamo.planner.core.adapters"),
+        patch(FETCH, new=AsyncMock(side_effect=fetch_side_effect)) as fetch,
+    ):
+        await planner._bootstrap_regression()
+
+    assert fetch.await_args_list == [_fetch_call(planner, role) for role in roles]
+    planner._install_benchmark_fpms.assert_awaited_once_with(
+        **{f"{missing.value}_fpms": None, f"{present.value}_fpms": present_fpms}
+    )
+    assert _missing_data_warnings(caplog) == [missing.value]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cls,mode,roles_with_info,fetched_roles",
+    [
+        pytest.param(PrefillPlanner, "prefill", (), (), id="prefill"),
+        pytest.param(DecodePlanner, "decode", (), (), id="decode"),
+        pytest.param(AggPlanner, "agg", (), (), id="agg"),
+        pytest.param(DisaggPlanner, "disagg", (DECODE,), (), id="disagg-no-prefill"),
+        # Prefill is fetched first; decode resolution then fails.
+        pytest.param(
+            DisaggPlanner, "disagg", (PREFILL,), (PREFILL,), id="disagg-no-decode"
+        ),
+    ],
+)
+async def test_bootstrap_missing_worker_info_propagates(
+    cls, mode, roles_with_info, fetched_roles
+):
+    planner = _make_bootstrap_planner(cls, mode, roles_with_info=roles_with_info)
+
+    with patch(FETCH, new=AsyncMock(return_value=[])) as fetch:
+        with pytest.raises(RuntimeError, match="Missing worker info"):
+            await planner._bootstrap_regression()
+
+    assert fetch.await_args_list == [
+        _fetch_call(planner, role) for role in fetched_roles
+    ]
+    planner._install_benchmark_fpms.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cls,mode,roles", MODES)
+async def test_bootstrap_other_fetch_errors_propagate(cls, mode, roles):
+    planner = _make_bootstrap_planner(cls, mode, roles_with_info=roles)
+
+    with patch(FETCH, new=AsyncMock(side_effect=ValueError("bad benchmark"))) as fetch:
+        with pytest.raises(ValueError, match="bad benchmark"):
+            await planner._bootstrap_regression()
+
+    assert fetch.await_args_list == [_fetch_call(planner, roles[0])]
+    planner._install_benchmark_fpms.assert_not_called()

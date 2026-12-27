@@ -10,7 +10,6 @@ import (
 	"slices"
 	"testing"
 
-	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -24,10 +23,7 @@ func TestRuntimePreservesAuthoredStartup(t *testing.T) {
 		name           string
 		family         lpuArchitecture
 		devicesPerNode int
-		conductor      bool
 	}{
-		{name: "XT conductor", family: lp20, conductor: true},
-		{name: "HX conductor", family: lp30, conductor: true},
 		{name: "XT worker", family: lp20, devicesPerNode: 8},
 		{name: "HX worker", family: lp30, devicesPerNode: 16},
 	} {
@@ -99,12 +95,8 @@ func TestRuntimePreservesAuthoredStartup(t *testing.T) {
 				}
 				before := pod.DeepCopy()
 
-				t.Log("Apply runtime bindings for the selected family and role")
-				if role.conductor {
-					configureNodeLocalConductorRuntime(&pod, "allocation")
-				} else {
-					configureAgentScheduling(&pod, role.family, role.devicesPerNode)
-				}
+				t.Log("Apply runtime bindings for the selected family")
+				configureAgentScheduling(&pod, role.family, role.devicesPerNode)
 
 				t.Log("Retain the sidecar and bind only the authored main runtime")
 				require.Len(t, pod.Containers, 2)
@@ -113,16 +105,9 @@ func TestRuntimePreservesAuthoredStartup(t *testing.T) {
 				require.Equal(t, authored.Command, container.Command)
 				require.Equal(t, authored.Args, container.Args)
 				require.Equal(t, authored.Name, container.Name)
-				if role.conductor {
-					require.Equal(t, "allocation", testContainerEnvValue(container.Env, "LPX_ALLOCATION"))
-				}
 				require.Equal(t, authored.SecurityContext, container.SecurityContext)
 
 				t.Log("Keep static environment values template-owned, including intentional omission")
-				if role.conductor {
-					container.Env = slices.DeleteFunc(slices.Clone(container.Env), func(variable corev1.EnvVar) bool { return variable.Name == "LPX_ALLOCATION" })
-					authored.Env = slices.DeleteFunc(slices.Clone(authored.Env), func(variable corev1.EnvVar) bool { return variable.Name == "LPX_ALLOCATION" })
-				}
 				require.Equal(t, authored.Env, container.Env)
 				require.Equal(t, authored.EnvFrom, container.EnvFrom)
 				require.Equal(t, authored.StartupProbe, container.StartupProbe)
@@ -139,39 +124,7 @@ func TestRuntimePreservesAuthoredStartup(t *testing.T) {
 	}
 }
 
-func TestAllocationPrecedesAuthoredReferences(t *testing.T) {
-	for _, test := range []struct {
-		name     string
-		bindings []corev1.EnvVar
-	}{
-		{name: "absent"},
-		{name: "existing", bindings: []corev1.EnvVar{{Name: allocationEnvVar, Value: "stale"}}},
-		{name: "duplicates", bindings: []corev1.EnvVar{
-			{Name: allocationEnvVar, Value: "stale"},
-			{Name: allocationEnvVar, ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}},
-		}},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			t.Log("Author environment references before any stale allocation bindings")
-			authored := []corev1.EnvVar{
-				{Name: "NOVA_ALLOCATION", Value: "$(LPX_ALLOCATION)"},
-				{Name: "OTHER", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}},
-			}
-			pod := corev1.PodSpec{Containers: []corev1.Container{{
-				Name: commonconsts.MainContainerName, Command: []string{"custom-conductor"}, Args: []string{"--workers", "$(LPX_ALLOCATION)"},
-				Env: append(slices.Clone(authored), test.bindings...),
-			}}}
-			want := pod.Containers[0].DeepCopy()
-			want.Env = append([]corev1.EnvVar{{Name: allocationEnvVar, Value: "agt0:agt1"}}, authored...)
-
-			t.Log("Publish exactly one authoritative allocation before references without changing startup or other environment")
-			configureNodeLocalConductorRuntime(&pod, "agt0:agt1")
-			require.Equal(t, *want, pod.Containers[0])
-		})
-	}
-}
-
-func TestModelPathsPrecedeAuthoredReferences(t *testing.T) {
+func TestModelPathsResolveSelectedBuilds(t *testing.T) {
 	for _, test := range []struct {
 		name     string
 		family   lpuArchitecture
@@ -214,43 +167,10 @@ func TestModelPathsPrecedeAuthoredReferences(t *testing.T) {
 				want = append(want, corev1.EnvVar{Name: name, Value: path})
 			}
 
-			t.Log("Author dependent values before duplicate forged bindings")
-			runtimeVariable := "A_RUNTIME_MODEL"
-			if test.pipeline == PipelineHybrid {
-				runtimeVariable = "GAS_DIR"
-			}
-			authored := []corev1.EnvVar{
-				{Name: runtimeVariable, Value: "$(" + names[0] + ")"},
-				{Name: "OTHER", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}},
-			}
-			container := corev1.Container{Command: []string{"custom-runtime"}, Args: []string{"--unchanged"}, Env: slices.Clone(authored)}
-			for _, name := range names {
-				container.Env = append(container.Env, corev1.EnvVar{Name: name, Value: "stale"}, corev1.EnvVar{Name: name, Value: "duplicate"})
-			}
-			wantContainer := container.DeepCopy()
-			wantContainer.Env = append(slices.Clone(want), authored...)
-
-			t.Log("Include regular and init containers across Pods, including containers without model-path references")
-			containerLists := [][]corev1.Container{
-				{container},
-				{{Name: "prepare", Env: []corev1.EnvVar{{Name: "KEEP", Value: "unchanged"}}}},
-				{{Name: "metrics"}},
-				{*container.DeepCopy()},
-			}
-			wantLists := [][]corev1.Container{
-				{*wantContainer},
-				{{Name: "prepare", Env: append(slices.Clone(want), corev1.EnvVar{Name: "KEEP", Value: "unchanged"})}},
-				{{Name: "metrics", Env: slices.Clone(want)}},
-				{*wantContainer.DeepCopy()},
-			}
-
-			t.Log("Publish only the first draft and final target once in every container, before all authored references")
-			require.NoError(t, applyModelPaths(containerLists, projections, "/custom/models"))
-			require.Equal(t, wantLists, containerLists)
-
-			t.Log("Repeated rendering keeps environment order, startup and authoritative values unchanged")
-			require.NoError(t, applyModelPaths(containerLists, projections, "/custom/models"))
-			require.Equal(t, wantLists, containerLists)
+			t.Log("Publish only the first draft and final target with the resolved storage paths")
+			paths, err := modelPaths(projections, "/custom/models")
+			require.NoError(t, err)
+			require.Equal(t, want, paths)
 		})
 	}
 }
@@ -271,17 +191,11 @@ func TestModelPathsRejectInvalidReferences(t *testing.T) {
 				projections = append(projections, &ModelProjection{pipeline: test.pipeline})
 			}
 			projections[len(projections)-1].configuredBuild.path = "gs://registry/../outside"
-			containerLists := [][]corev1.Container{
-				{{Env: []corev1.EnvVar{{Name: "KEEP", Value: "unchanged"}}}},
-				{{Env: []corev1.EnvVar{{Name: "INIT", Value: "unchanged"}}}},
-			}
-			before := [][]corev1.Container{{*containerLists[0][0].DeepCopy()}, {*containerLists[1][0].DeepCopy()}}
-
-			t.Log("Report the failing binding without changing any container's environment")
-			err := applyModelPaths(containerLists, projections, "/custom/models")
+			t.Log("Report the failing binding before any environment mutation is possible")
+			paths, err := modelPaths(projections, "/custom/models")
 			require.ErrorContains(t, err, "resolve "+test.name)
 			require.ErrorContains(t, err, "bad path segment")
-			require.Equal(t, before, containerLists)
+			require.Nil(t, paths)
 		})
 	}
 }

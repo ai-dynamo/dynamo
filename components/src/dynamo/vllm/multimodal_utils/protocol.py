@@ -17,20 +17,10 @@
 import json
 from typing import Any, List, Literal, Optional, Tuple, Union
 
-import msgspec
 import torch
-from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator
-from pydantic_core import core_schema
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from typing_extensions import NotRequired
 from vllm.inputs import TokensPrompt  # noqa: F401
-
-try:
-    # vllm >= 0.19.0: MultiModalUUIDDict moved to vllm.inputs
-    from vllm.inputs import MultiModalUUIDDict  # noqa: F401
-except ImportError:
-    # vllm < 0.19.0: MultiModalUUIDDict lives in vllm.multimodal.inputs
-    from vllm.multimodal.inputs import MultiModalUUIDDict  # noqa: F401
-
 from vllm.logprobs import PromptLogprobs
 from vllm.outputs import CompletionOutput
 from vllm.sampling_params import SamplingParams
@@ -69,15 +59,6 @@ class PatchedTokensPrompt(TokensPrompt):
     multi_modal_data: NotRequired[Optional[Any]]  # type: ignore
 
 
-# Monkey-patch the SamplingParams type to add a dummy core schema so pydantic can validate it
-# Sampling params is a mspspec struct
-# SamplingParams is defined here: https://github.com/vllm-project/vllm/blob/a4c402a756fa3213caf9d2cde0e4ceb2d57727f2/vllm/sampling_params.py#L88
-
-SamplingParams.__get_pydantic_core_schema__ = classmethod(
-    lambda cls, source, handler: core_schema.any_schema()
-)
-
-
 class vLLMGenerateRequest(BaseModel):
     """
     Serializable class of all the fields vLLM engine requires for inference
@@ -90,36 +71,10 @@ class vLLMGenerateRequest(BaseModel):
 
     @field_validator("sampling_params", mode="before")
     @classmethod
-    def parse_sampling_params(cls, v: Any) -> SamplingParams:
+    def parse_sampling_params(cls, v: Any) -> Any:
         if isinstance(v, str):
             v = json.loads(v)
-        if isinstance(v, dict):
-            # Workaround for vLLM SamplingParams serialization/deserialization issue.
-            #
-            # Problem: When SamplingParams is serialized via msgspec.json.encode(),
-            # Python sets are converted to JSON arrays (lists). The serialized dict
-            # includes private fields like _all_stop_token_ids. Upon deserialization,
-            # passing this dict to SamplingParams(**dict) causes __post_init__ to fail
-            # because it expects _all_stop_token_ids to be a set (to call .update()),
-            # but it's now a list.
-            #
-            # Solution: Filter out private fields (starting with '_') which are
-            # internal state that should be computed by __post_init__, not passed
-            # from serialized data. Public fields like stop_token_ids are preserved.
-            v = {k: val for k, val in v.items() if not k.startswith("_")}
-            return SamplingParams(**v)
         return v
-
-    @field_serializer("sampling_params")
-    def serialize_sampling_params(self, value: SamplingParams) -> dict[str, Any]:
-        """Serialize SamplingParams, filtering out private fields.
-
-        This is the primary fix for the set→list serialization issue.
-        Private fields like _all_stop_token_ids are filtered out here
-        so they never get sent over the wire.
-        """
-        serialized = json.loads(msgspec.json.encode(value))
-        return {k: v for k, v in serialized.items() if not k.startswith("_")}
 
     model_config = ConfigDict(
         arbitrary_types_allowed=True,
@@ -187,6 +142,7 @@ class MultiModalGroup(BaseModel):
 
 class vLLMMultimodalRequest(vLLMGenerateRequest):
     model_config = ConfigDict(arbitrary_types_allowed=True)
+    sampling_params: SamplingParams = Field(default_factory=SamplingParams)
     # LoRA adapter name (matches the name used in load_lora)
     model: Optional[str] = None
     # Decode-only worker can have None for multimodal_inputs

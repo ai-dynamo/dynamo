@@ -113,9 +113,11 @@ test, use `BlockReplicaSets` instead.
 `make setup-clustertest` creates or reuses the named Kind cluster, writes a
 dedicated kubeconfig under `bin/`, installs the Dynamo, LWS, Grove, and Volcano
 PodGroup CRDs, and loads caller-provided planner and operator images. New
-clusters use the pinned Kubernetes 1.36 node image. Both images must be regular
-production images built from the checkout under test; the cluster harness does
-not build or modify application images. DGDR tests use the operator image's
+clusters use the pinned Kubernetes 1.36 node image. Both images must be built
+from the checkout under test. The planner image can also be the CI-only
+`-aisim-data` variant, which is the production planner image plus the AISim
+op-latency tables. The cluster harness does not build or modify application
+images. DGDR tests use the operator image's
 `dgd-apply-overrides` binary when a scenario customizes its generated DGD.
 
 ```bash
@@ -128,6 +130,9 @@ DYNAMO_CLUSTERTEST_PROFILER_IMAGE=dynamo-planner:clustertest \
 
 `make envtest` runs the API-only suite, `make clustertest` runs the Kind-backed
 suite, and `make integration` runs both after preparing the standard Kind
-cluster with the supplied images. Full PR CI passes the production images
-created by `planner-build` and `operator`; the lightweight operator pre-merge
-job runs only the API-only suite.
+cluster with the supplied images. Full PR CI passes the operator image from
+`operator` and the `-aisim-data` planner image from `planner-build`. With the
+tables in the image, the DGDR Jobs do not download them from Hugging Face. So
+PR CI does not cover the first download of those tables by the production
+planner image. The lightweight operator pre-merge job runs only the API-only
+suite.

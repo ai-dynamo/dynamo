@@ -227,7 +227,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn observation_state_requires_seal_before_harvest() {
+    async fn a_sealed_buffer_reports_its_count_and_harvests_its_records() {
         let mut state = WorkerObservationState::default();
         let (install_tx, install_rx) = oneshot::channel();
         state.install(EventCompletionWriter::new(Instant::now(), 1), install_tx);

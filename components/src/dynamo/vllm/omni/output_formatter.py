@@ -963,12 +963,13 @@ class AudioFormatter:
                 return None
             return self._error_response(request_id, "No audio generated")
 
-        # DELTA output drains the audio key but can retain sample-rate metadata.
+        # DELTA output drains the audio key but can retain sample-rate metadata
+        # and Qwen3-TTS's undrained running ``codec_frames`` (vllm-omni#8619).
         # It is not a media result or a failure. Aggregate completion and health
         # probes still require nonempty audio elsewhere in the response stream.
         if (
             isinstance(mm_output, Mapping)
-            and set(mm_output) == {"sr"}
+            and set(mm_output) <= {"sr", "codec_frames"}
             and (
                 stream_state is not None
                 or (aggregate_state is not None and not aggregate_state.cumulative)
@@ -1490,6 +1491,17 @@ class AudioFormatter:
         sf.write(buf, audio_np, sample_rate, format=sf_format, **kwargs)
         return buf.getvalue(), media_type
 
+    def no_audio_response(self, request_id: str) -> Dict[str, Any]:
+        """Build the failed response for a request that produced no audio.
+
+        Args:
+            request_id: Identifier included in the response.
+
+        Returns:
+            Dict[str, Any]: Serialized failed audio response.
+        """
+        return self._error_response(request_id, "No audio generated")
+
     def _error_response(self, request_id: str, error: str) -> Dict[str, Any]:
         """Build a failed audio-speech response.
 
@@ -1678,3 +1690,14 @@ class OutputFormatter:
         return await self._formatters["audio"].finish_aggregate(
             request_id, aggregate_state, **ctx
         )
+
+    def no_audio_response(self, request_id: str) -> Dict[str, Any]:
+        """Build the failed response for an audio request that produced no audio.
+
+        Args:
+            request_id: Identifier included in the response.
+
+        Returns:
+            Dict[str, Any]: Serialized failed audio response.
+        """
+        return self._formatters["audio"].no_audio_response(request_id)

@@ -3,7 +3,7 @@
 
 //! Utilities for handling tasks.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::future::Future;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;

@@ -114,7 +114,7 @@ Rust types. Native definitions and guarded import corrections describe these ser
 Derived schemas for optional fields can allow null even when serializers omit absent fields.
 The export does not establish runtime numeric limits or cover every conditional value and
 response variant. Non-stream error body schemas remain a coverage gap. See the
-[response-schema tests](https://github.com/ai-dynamo/dynamo/blob/main/lib/llm/tests/protocols/openapi_response_schema.rs)
+[response-schema tests](https://github.com/ai-dynamo/dynamo/blob/main/lib/frontend/llm/tests/protocols/openapi_response_schema.rs)
 for export assertions and serialization fixtures.
 
 ## Additional Handling Beyond the Comparator

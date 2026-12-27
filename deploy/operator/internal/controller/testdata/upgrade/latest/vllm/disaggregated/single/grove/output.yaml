@@ -48,20 +48,10 @@ spec:
             - -m
             - dynamo.frontend
             env:
-            - name: DYNAMO_PORT
-              value: '8000'
-            - name: DYN_COMPONENT
-              value: frontend
-            - name: DYN_DISCOVERY_BACKEND
-              value: kubernetes
-            - name: DYN_HTTP_PORT
-              value: '8000'
             - name: DYN_NAMESPACE
               value: upgrade-latest-vllm-disaggregated-single-grove-workers
-            - name: DYN_NAMESPACE_PREFIX
-              value: upgrade-latest-vllm-disaggregated-single-grove-workers
-            - name: DYN_NAMESPACE_PREFIX_STRICT
-              value: 'true'
+            - name: DYN_COMPONENT
+              value: frontend
             - name: DYN_PARENT_DGD_K8S_NAME
               value: workers
             - name: DYN_PARENT_DGD_K8S_NAMESPACE
@@ -78,6 +68,16 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.uid
+            - name: DYN_DISCOVERY_BACKEND
+              value: kubernetes
+            - name: DYNAMO_PORT
+              value: '8000'
+            - name: DYN_HTTP_PORT
+              value: '8000'
+            - name: DYN_NAMESPACE_PREFIX
+              value: upgrade-latest-vllm-disaggregated-single-grove-workers
+            - name: DYN_NAMESPACE_PREFIX_STRICT
+              value: 'true'
             image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.6.0
             livenessProbe:
               failureThreshold: 3
@@ -152,34 +152,14 @@ spec:
             - -m
             - dynamo.vllm
             env:
-            - name: DYN_COMPONENT
-              value: prefill
-            - name: DYN_DISCOVERY_BACKEND
-              value: kubernetes
-            - name: DYN_FORWARDPASS_METRIC_PORT
-              value: '20380'
-            - name: DYN_HEALTH_CHECK_ENABLED
-              value: 'true'
             - name: DYN_NAMESPACE
               value: upgrade-latest-vllm-disaggregated-single-grove-workers
-            - name: DYN_NAMESPACE_WORKER_SUFFIX
-              value: $var:worker-hash
+            - name: DYN_COMPONENT
+              value: prefill
             - name: DYN_PARENT_DGD_K8S_NAME
               value: workers
             - name: DYN_PARENT_DGD_K8S_NAMESPACE
               value: upgrade-latest-vllm-disaggregated-single-grove
-            - name: DYN_SYSTEM_ENABLED
-              value: 'true'
-            - name: DYN_SYSTEM_PORT
-              value: '9090'
-            - name: DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS
-              value: '["generate"]'
-            - name: NIXL_TELEMETRY_ENABLE
-              value: n
-            - name: NIXL_TELEMETRY_EXPORTER
-              value: prometheus
-            - name: NIXL_TELEMETRY_PROMETHEUS_PORT
-              value: '19090'
             - name: POD_NAME
               valueFrom:
                 fieldRef:
@@ -192,6 +172,26 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.uid
+            - name: DYN_DISCOVERY_BACKEND
+              value: kubernetes
+            - name: DYN_SYSTEM_ENABLED
+              value: 'true'
+            - name: DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS
+              value: '["generate"]'
+            - name: DYN_SYSTEM_PORT
+              value: '9090'
+            - name: DYN_HEALTH_CHECK_ENABLED
+              value: 'true'
+            - name: NIXL_TELEMETRY_ENABLE
+              value: n
+            - name: NIXL_TELEMETRY_EXPORTER
+              value: prometheus
+            - name: NIXL_TELEMETRY_PROMETHEUS_PORT
+              value: '19090'
+            - name: DYN_FORWARDPASS_METRIC_PORT
+              value: '20380'
+            - name: DYN_NAMESPACE_WORKER_SUFFIX
+              value: $var:worker-hash
             image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.6.0
             livenessProbe:
               failureThreshold: 3
@@ -269,34 +269,14 @@ spec:
             - -m
             - dynamo.vllm
             env:
-            - name: DYN_COMPONENT
-              value: decode
-            - name: DYN_DISCOVERY_BACKEND
-              value: kubernetes
-            - name: DYN_FORWARDPASS_METRIC_PORT
-              value: '20380'
-            - name: DYN_HEALTH_CHECK_ENABLED
-              value: 'true'
             - name: DYN_NAMESPACE
               value: upgrade-latest-vllm-disaggregated-single-grove-workers
-            - name: DYN_NAMESPACE_WORKER_SUFFIX
-              value: $var:worker-hash
+            - name: DYN_COMPONENT
+              value: decode
             - name: DYN_PARENT_DGD_K8S_NAME
               value: workers
             - name: DYN_PARENT_DGD_K8S_NAMESPACE
               value: upgrade-latest-vllm-disaggregated-single-grove
-            - name: DYN_SYSTEM_ENABLED
-              value: 'true'
-            - name: DYN_SYSTEM_PORT
-              value: '9090'
-            - name: DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS
-              value: '["generate"]'
-            - name: NIXL_TELEMETRY_ENABLE
-              value: n
-            - name: NIXL_TELEMETRY_EXPORTER
-              value: prometheus
-            - name: NIXL_TELEMETRY_PROMETHEUS_PORT
-              value: '19090'
             - name: POD_NAME
               valueFrom:
                 fieldRef:
@@ -309,6 +289,26 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.uid
+            - name: DYN_DISCOVERY_BACKEND
+              value: kubernetes
+            - name: DYN_SYSTEM_ENABLED
+              value: 'true'
+            - name: DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS
+              value: '["generate"]'
+            - name: DYN_SYSTEM_PORT
+              value: '9090'
+            - name: DYN_HEALTH_CHECK_ENABLED
+              value: 'true'
+            - name: NIXL_TELEMETRY_ENABLE
+              value: n
+            - name: NIXL_TELEMETRY_EXPORTER
+              value: prometheus
+            - name: NIXL_TELEMETRY_PROMETHEUS_PORT
+              value: '19090'
+            - name: DYN_FORWARDPASS_METRIC_PORT
+              value: '20380'
+            - name: DYN_NAMESPACE_WORKER_SUFFIX
+              value: $var:worker-hash
             image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.6.0
             livenessProbe:
               failureThreshold: 3

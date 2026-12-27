@@ -199,7 +199,7 @@ async def prepare_snapshot_engine(
     logger.info(
         f"SGLang engine loaded in {time.time() - start_time:.2f}s (snapshot mode)"
     )
-    config.validate_engine_server_args(engine.server_args)
+    config.validate_dcp_attention_backend(engine.server_args)
     runtime_server_args = resolved_server_args(engine.server_args)
     await warmup_engine(engine, runtime_server_args)
 

@@ -1375,7 +1375,7 @@ def test_get_graph_deployment(k8s_api, mock_custom_api):
         result = k8s_api.get_graph_deployment("parent-dgd")
 
         assert result == mock_deployment
-        mock_get.assert_called_once_with("parent-dgd")
+        mock_get.assert_called_once_with("parent-dgd", request_timeout=None)
 
 
 def test_get_graph_deployment_not_found(k8s_api, mock_custom_api):
@@ -1628,6 +1628,22 @@ def test_list_and_partition_pods_uses_one_dgd_scoped_request(k8s_api, mock_core_
         "prefill": [prefill],
         "decode": [decode],
     }
+
+
+def test_kube_reads_pass_request_timeout(k8s_api, mock_core_api, mock_custom_api):
+    mock_core_api.list_namespaced_pod.return_value = MagicMock(items=[])
+    mock_custom_api.get_namespaced_custom_object.return_value = {}
+
+    k8s_api.list_pods_for_graph("my-dgd", request_timeout=(3, 10))
+    k8s_api.get_graph_deployment("my-dgd", request_timeout=(3, 10))
+
+    assert mock_core_api.list_namespaced_pod.call_args.kwargs["_request_timeout"] == (
+        3,
+        10,
+    )
+    assert mock_custom_api.get_namespaced_custom_object.call_args.kwargs[
+        "_request_timeout"
+    ] == (3, 10)
 
 
 def test_worker_pods_settled_terminating_pod_correct_annotation_blocks(

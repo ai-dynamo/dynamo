@@ -1,14 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Restore-time context capture and reload helpers for Dynamo snapshot."""
+"""Restore-time environment and configuration helpers for Dynamo snapshot."""
 
-import json
 import logging
 import os
 from inspect import isawaitable
 from pathlib import Path
-from typing import Awaitable, Callable, Mapping, TypeVar
+from typing import Awaitable, Callable, TypeVar
 
 from dynamo.common.snapshot.constants import (
     KUBERNETES_OPTIONAL_ENV_NAMES,
@@ -16,7 +15,7 @@ from dynamo.common.snapshot.constants import (
     RESTORE_RUNTIME_ENV_NAMES,
     SNAPSHOT_CONTROL_DIR,
     SNAPSHOT_CONTROL_DIR_ENV,
-    SNAPSHOT_RESTORE_CONTEXT_FILE,
+    SNAPSHOT_REFRESH_ENVIRONMENT_FILE,
     SNAPSHOT_RESTORE_STANDBY_ENV,
 )
 
@@ -44,12 +43,11 @@ async def refresh_snapshot_restore_config(
 ) -> ConfigT:
     """Apply restore env, then rebuild backend config through normal parsing.
 
-    The restore-context file is created by the restore standby process in the
-    new Pod before CRIU resumes the snapshotted process. Once resumed, apply
-    that env first and then re-run the runtime parser so fields derived from env
-    (namespace, discovery backend, request plane, event plane, etc.) follow the
-    same CLI/env precedence as a cold start. This avoids brittle ad hoc patches
-    to an already-parsed config object.
+    Read the restore Pod's env that Snapshot publishes. Apply that env first
+    and then re-run the runtime parser so fields derived from env (namespace,
+    discovery backend, request plane, event plane, etc.) follow the same CLI/env
+    precedence as a cold start. This avoids brittle ad hoc patches to an
+    already-parsed config object.
 
     Args:
         parse_config: Zero-argument callable that returns a config object after
@@ -114,68 +112,55 @@ def parse_snapshot_restore_runtime_config(argv: list[str] | None) -> object:
 
 
 def apply_snapshot_restore_env() -> dict[str, str | None]:
-    """Load restore-context JSON and apply its runtime env to ``os.environ``."""
+    """Apply the restore Pod's env that Snapshot publishes to ``os.environ``.
 
-    # Load the restore-context JSON captured by the restore standby process. It
-    # contains the target container's actual restore-time env after Kubernetes
-    # resolved literals, Downward API values, ConfigMaps, and Secrets.
-    control_dir = os.environ.get(SNAPSHOT_CONTROL_DIR_ENV, SNAPSHOT_CONTROL_DIR)
-    context_path = Path(control_dir) / SNAPSHOT_RESTORE_CONTEXT_FILE
-    if not context_path.is_file():
-        raise RuntimeError(f"snapshot restore context file not found: {context_path}")
-
-    source = str(context_path)
-    try:
-        restore_context = json.loads(context_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise RuntimeError(
-            f"invalid snapshot restore context from {source}: {exc}"
-        ) from exc
-
-    if not isinstance(restore_context, dict):
-        raise RuntimeError("snapshot restore context requires an object payload")
-    env_config = restore_context.get("env")
-    if not isinstance(env_config, dict):
-        raise RuntimeError("snapshot restore context requires an object env field")
-    return _apply_restore_env(env_config, source=source)
-
-
-def write_snapshot_restore_context(control_dir: str | None = None) -> None:
-    """Capture restore-time environment into the snapshot-control volume.
-
-    The restore standby process runs in the new Pod before CRIU restores the old
-    process image. Capturing here lets Kubernetes resolve all env sources
-    (literal env, Downward API, ConfigMap, and Secret refs) without teaching the
-    operator how to copy runtime env values.
-
-    Args:
-        control_dir: Optional snapshot-control directory override. Defaults to
-            ``DYN_SNAPSHOT_CONTROL_DIR`` or ``/snapshot-control``.
+    A restored process keeps the source Pod's env. Before it restores, the
+    Snapshot agent writes the restore container's env to
+    ``refresh-environment`` in the control directory, in the format of
+    ``/proc/<pid>/environ``.
     """
 
-    # Capture only the non-secret env names Dynamo needs after restore. Missing
-    # values are written as null so stale snapshot-time env can be cleared.
-    context = {
-        "env": {
-            name: os.environ.get(name) if name in os.environ else None
-            for name in sorted(_SUPPORTED_RESTORE_ENV_NAMES)
-        },
-    }
+    control_dir = (
+        os.environ.get("SNAPSHOT_CONTROL_DIR")
+        or os.environ.get(SNAPSHOT_CONTROL_DIR_ENV)
+        or SNAPSHOT_CONTROL_DIR
+    )
+    environment_path = Path(control_dir) / SNAPSHOT_REFRESH_ENVIRONMENT_FILE
+    try:
+        environment = environment_path.read_bytes()
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            f"snapshot restore environment not found: {environment_path}"
+        ) from exc
 
-    # Write atomically into the shared snapshot-control volume before exec'ing
-    # the inert standby process that snapshot-agent restores into.
-    control_path = Path(
-        control_dir or os.environ.get(SNAPSHOT_CONTROL_DIR_ENV, SNAPSHOT_CONTROL_DIR)
+    # Clear capture-time values for settings absent from the restore Pod.
+    restored_env: dict[str, str | None] = dict.fromkeys(
+        sorted(_SUPPORTED_RESTORE_ENV_NAMES)
     )
-    control_path.mkdir(parents=True, exist_ok=True)
-    context_file = control_path / SNAPSHOT_RESTORE_CONTEXT_FILE
-    tmp_path = context_file.with_name(f".{context_file.name}.tmp")
-    tmp_path.write_text(
-        json.dumps(context, sort_keys=True, separators=(",", ":")) + "\n",
-        encoding="utf-8",
+    for entry in environment.split(b"\0"):
+        key, separator, raw_value = entry.partition(b"=")
+        name = os.fsdecode(key)
+        if separator and name in restored_env:
+            restored_env[name] = os.fsdecode(raw_value)
+
+    applied: list[str] = []
+    cleared: list[str] = []
+    for name, value in restored_env.items():
+        if value is None:
+            os.environ.pop(name, None)
+            cleared.append(name)
+        else:
+            os.environ[name] = value
+            applied.append(name)
+    logger.info(
+        "Applied snapshot restore environment",
+        extra={
+            "source": str(environment_path),
+            "applied_env": applied,
+            "cleared_env": cleared,
+        },
     )
-    tmp_path.replace(context_file)
-    logger.info("Captured snapshot restore context at %s", context_file)
+    return restored_env
 
 
 def _validate_kubernetes_restore_env_for_config(config: object) -> None:
@@ -198,46 +183,14 @@ def _validate_kubernetes_restore_env() -> None:
             )
 
 
-def _apply_restore_env(
-    env_config: Mapping[str, object],
-    source: str,
-) -> dict[str, str | None]:
-    applied = []
-    cleared = []
-    restored_env: dict[str, str | None] = {}
-    for env_name, value in env_config.items():
-        if env_name not in _SUPPORTED_RESTORE_ENV_NAMES:
-            logger.warning("Ignoring unsupported snapshot restore env %s", env_name)
-            continue
-        if value is None:
-            os.environ.pop(env_name, None)
-            cleared.append(env_name)
-            restored_env[env_name] = None
-            continue
-        if not isinstance(value, str):
-            raise RuntimeError(
-                f"snapshot restore runtime env {env_name} must be a string or null"
-            )
-        os.environ[env_name] = value
-        applied.append(env_name)
-        restored_env[env_name] = value
-
-    logger.info(
-        "Applied snapshot restore context runtime env",
-        extra={
-            "source": source,
-            "applied_env": sorted(applied),
-            "cleared_env": sorted(cleared),
-        },
-    )
-    return restored_env
-
-
 def maybe_run_restore_standby_mode() -> None:
-    """Capture restore env and sleep when restore standby mode is enabled."""
+    """Sleep when restore standby mode is enabled.
+
+    Nodes without the Snapshot restore proxy run the restore container's own
+    command, which must stay inert while the agent restores beside it.
+    """
 
     if os.environ.get(SNAPSHOT_RESTORE_STANDBY_ENV) != "1":
         return
 
-    write_snapshot_restore_context()
     os.execvp("sleep", ["sleep", "infinity"])

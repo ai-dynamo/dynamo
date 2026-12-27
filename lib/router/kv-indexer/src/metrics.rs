@@ -12,6 +12,13 @@ use dynamo_kv_events::event::{KvCacheEventData, KvCacheEventError, RouterEvent};
 
 static IGNORED_RESIDENCY_EVENT_COUNT: AtomicU64 = AtomicU64::new(0);
 
+/// How many events this process has ignored for an unsupported residency
+/// domain. Every indexer counts into it, so a test can only watch it rise.
+#[cfg(test)]
+pub(crate) fn ignored_residency_events() -> u64 {
+    IGNORED_RESIDENCY_EVENT_COUNT.load(Ordering::Relaxed)
+}
+
 /// Lightweight, `Copy` discriminant for [`KvCacheEventData`].
 ///
 /// Extracted before the event is moved into `apply_event()`, then passed to

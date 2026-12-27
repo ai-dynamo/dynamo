@@ -29,12 +29,12 @@ func projectModels(intent ModelProjectionInput) ([]*ModelProjection, error) {
 	build := intent.Build
 	hybrid := intent.Pipeline == PipelineHybrid
 
-	// The LPU-only conductor can launch only one unit per model.
+	// LPU-only execution supports only one unit per model.
 	if !hybrid && build.lpuUnits.Len() != 1 {
 		return nil, fmt.Errorf("%w: LPU-only workloads require exactly one lpuUnits entry per model; this bundle has %d",
 			ErrUnsupportedRuntime, build.lpuUnits.Len())
 	}
-	units, localPartitionIDs, err := selectRemoteUnits(intent.LocalPartitions, intent.Pipeline, build.lpuUnits)
+	units, localPartitionIDs, cyborgPartitions, err := selectRemoteUnits(intent.LocalPartitions, intent.Pipeline, build.lpuUnits)
 	if err != nil {
 		return nil, err
 	}
@@ -118,6 +118,7 @@ func projectModels(intent ModelProjectionInput) ([]*ModelProjection, error) {
 			connectors:        connectors,
 			agentReplicas:     agentReplicas,
 			localPartitionIDs: localPartitionIDs,
+			cyborgPartitions:  cyborgPartitions,
 			checkpoint:        checkpoint,
 		})
 	}

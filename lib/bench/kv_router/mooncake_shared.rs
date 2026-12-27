@@ -18,6 +18,7 @@ use dynamo_bench::kv_router_common::replay::WorkerReplayArtifacts;
 use dynamo_bench::kv_router_common::trace_gen::WorkerTimelines;
 
 use super::mooncake_lower_tier::derive_kvcr_layer;
+use super::mooncake_recurrent::{CheckpointPolicy, derive_checkpoint_layer};
 
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,12 +204,22 @@ pub struct MooncakeBenchmarkConfig {
 /// A single entry in a worker's merged benchmark timeline.
 #[derive(Clone)]
 pub(crate) enum WorkerTraceEntry {
-    Request(Vec<LocalBlockHash>),
+    Request {
+        hashes: Vec<LocalBlockHash>,
+        /// The prompt's length in tokens: the router derives from it how many blocks the
+        /// engine can reuse.
+        input_length: usize,
+    },
     Event {
         event: KvCacheEvent,
         storage_tier: StorageTier,
         /// Published by the worker's KVCR cache owner rather than the worker itself.
         cache_owner: bool,
+    },
+    /// A change to a hybrid worker's complete checkpoints.
+    Checkpoint {
+        event: KvCacheEvent,
+        storage_tier: StorageTier,
     },
 }
 
@@ -262,6 +273,9 @@ pub(crate) struct MooncakeTraceTotals {
     pub(crate) cpu_tier: HostTierTotals,
     /// KVCR's DRAM tier, owned by the worker's KVCR cache owner.
     pub(crate) kvcr: HostTierTotals,
+    /// A hybrid worker's checkpoint stream, on every tier: one event per checkpoint change. The
+    /// live memberships are the checkpoints on device at the end.
+    pub(crate) checkpoints: HostTierTotals,
 }
 
 impl MooncakeTraceTotals {
@@ -292,6 +306,7 @@ impl MooncakeTraceTotals {
             removed_blocks: self.removed_blocks * factor,
             cpu_tier: self.cpu_tier.expanded(factor),
             kvcr: self.kvcr.expanded(factor),
+            checkpoints: self.checkpoints.expanded(factor),
         }
     }
 
@@ -341,14 +356,15 @@ fn merge_event_worker_trace(
             let request = requests.next().expect("peeked request must exist");
             merged.push(WorkerTrace {
                 timestamp_us: request.timestamp_us,
-                entry: WorkerTraceEntry::Request(
-                    request
+                entry: WorkerTraceEntry::Request {
+                    hashes: request
                         .replay_hashes
                         .local_block_hashes
                         .into_iter()
                         .map(LocalBlockHash)
                         .collect(),
-                ),
+                    input_length: request.input_length,
+                },
             });
         } else {
             let event = events.next().expect("peeked event must exist");
@@ -418,6 +434,19 @@ impl MergedMooncakeBenchmark {
             block_size: self.block_size,
         })
     }
+
+    pub(crate) fn with_checkpoint_layer(self, policy: CheckpointPolicy) -> Self {
+        let worker_traces = self
+            .worker_traces
+            .into_inner()
+            .into_iter()
+            .map(|timeline| derive_checkpoint_layer(timeline, policy))
+            .collect();
+        Self {
+            worker_traces: WorkerTimelines::new(worker_traces),
+            block_size: self.block_size,
+        }
+    }
 }
 
 pub(crate) fn prepare_scaled_benchmark(
@@ -438,9 +467,10 @@ pub(crate) fn prepare_scaled_benchmark(
     for timeline in worker_traces.iter() {
         let mut cpu_tier_live = HashSet::new();
         let mut kvcr_live = HashSet::new();
+        let mut checkpoints_live = HashSet::new();
         for entry in timeline {
             match &entry.entry {
-                WorkerTraceEntry::Request(hashes) => {
+                WorkerTraceEntry::Request { hashes, .. } => {
                     totals.requests += 1;
                     totals.request_blocks += hashes.len();
                 }
@@ -479,12 +509,43 @@ pub(crate) fn prepare_scaled_benchmark(
                         totals.removed_events += 1;
                         totals.removed_blocks += remove.block_hashes.len();
                     }
-                    KvCacheEventData::Cleared => totals.cleared_events += 1,
+                    KvCacheEventData::Cleared => {
+                        totals.cleared_events += 1;
+                        // A worker's clear drops its checkpoints too.
+                        checkpoints_live.clear();
+                    }
                 },
+                WorkerTraceEntry::Checkpoint {
+                    event,
+                    storage_tier,
+                } => {
+                    let counted = storage_tier.is_gpu();
+                    match &event.data {
+                        KvCacheEventData::Stored(store) => {
+                            totals.checkpoints.stored_events += 1;
+                            totals.checkpoints.stored_blocks += store.blocks.len();
+                            if counted {
+                                checkpoints_live
+                                    .extend(store.blocks.iter().map(|block| block.block_hash.0));
+                            }
+                        }
+                        KvCacheEventData::Removed(remove) => {
+                            totals.checkpoints.removed_events += 1;
+                            totals.checkpoints.removed_blocks += remove.block_hashes.len();
+                            if counted {
+                                for hash in &remove.block_hashes {
+                                    checkpoints_live.remove(&hash.0);
+                                }
+                            }
+                        }
+                        KvCacheEventData::Cleared => {}
+                    }
+                }
             }
         }
         totals.cpu_tier.live_memberships += cpu_tier_live.len();
         totals.kvcr.live_memberships += kvcr_live.len();
+        totals.checkpoints.live_memberships += checkpoints_live.len();
     }
 
     PreparedMooncakeBenchmark {

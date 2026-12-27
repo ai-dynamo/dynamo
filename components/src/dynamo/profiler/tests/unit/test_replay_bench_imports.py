@@ -34,6 +34,9 @@ def bench_without_aisimulate(monkeypatch):
 
     # Block imports even when another test has already loaded AISimulate.
     monkeypatch.setattr(builtins, "__import__", without_aisimulate)
+    # The AIC copy imports AISimulate when it loads, so make it load again.
+    for name in [m for m in sys.modules if m.startswith("dynamo.profiler.aic.")]:
+        monkeypatch.delitem(sys.modules, name)
 
     # Isolate bench.py from sibling modules that require Dynamo's native runtime.
     # Its source and AISimulate import remain real; no package initializer runs.
@@ -71,5 +74,5 @@ def test_aic_comparison_requires_aisimulate_at_call_time(bench_without_aisimulat
         bench.compare_aic_and_replay_disagg(spec)
 
     assert exc.value.name is not None
-    assert exc.value.name.split(".")[0] == "aisim"
+    assert exc.value.name.split(".")[0] in {"aisim", "aisim_core"}
     assert attempts == [exc.value.name]

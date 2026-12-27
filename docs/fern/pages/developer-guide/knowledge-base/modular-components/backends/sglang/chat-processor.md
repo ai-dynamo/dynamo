@@ -39,11 +39,15 @@ CUDA_VISIBLE_DEVICES=0 python -m dynamo.sglang \
 
 ## DeepSeek Prompt Encoding
 
-For DeepSeek V4 and V4.1 checkpoints identified by checkpoint metadata, the processor prefers SGLang's recipe renderer when that module is available, including when the tokenizer has a chat template. An explicit `--chat-template` override takes precedence over checkpoint encoding. This path requires the checkpoint's fast tokenizer and the `deepseek-recipe` package supplied by the SGLang installation. SGLang v0.5.22 keeps the existing V4 encoder path. V4.1 checkpoints without a chat template require the recipe renderer available in SGLang v0.5.23 or newer; they cannot fall back to the V4 encoder.
+For DeepSeek V4 and V4.1 checkpoints identified by checkpoint metadata, the processor prefers SGLang's recipe renderer when that module is available, including when the tokenizer has a chat template. An explicit `--chat-template` override takes precedence over checkpoint encoding. If SGLang lacks the recipe renderer and the tokenizer supplies a chat template, Dynamo uses the tokenizer's template.
+
+SGLang's recipe renderer requires the checkpoint's fast tokenizer and the `deepseek-recipe` package supplied by the SGLang installation. SGLang v0.5.22 can use the legacy encoder for V4 checkpoints. The legacy encoder supports V4 only. For a V4.1 checkpoint without a chat template, use the recipe renderer available in SGLang v0.5.23 or newer.
 
 Recipe encoding rejects `continue_final_message=true` combined with thinking because the current output parser does not track the continued prompt's reasoning state. Continuation with thinking disabled remains supported.
 
-Dynamo continues to own sampling settings, constrained decoding, and output parsing. Image URLs must match the recipe's placeholder order; requests with a different order or UUID-only images are rejected before inference.
+Dynamo manages sampling settings and constrained decoding. For eligible DeepSeek V4 and V4.1 requests, Dynamo uses SGLang's native recipe output parser. See [Frontend Configuration](../../../../../reference/components/frontend-configuration.mdx) for the parser flags and fallback behavior.
+
+The DeepSeek V4 recipe rejects image inputs. For DeepSeek V4.1 recipe requests, image URLs reach the worker in the rendered placeholder order, including when parallel tool results arrive out of call order. Repeated URLs retain separate image slots. Requests with missing or additional images, changed image multiplicities, or UUID-only images are rejected before inference.
 
 ## Frontend Arguments
 
@@ -58,8 +62,13 @@ These arguments are passed to the **frontend** (not the worker) when using `--dy
 
 ### Environment Variables
 
+For each parser, an explicit CLI argument takes precedence over its environment variable.
+When neither is set, Dynamo reads the parser name from the worker's model card.
+
 | Variable | Default | Description |
 |----------|---------|-------------|
+| `DYN_TOOL_CALL_PARSER` | `None` | Same as `--tool-call-parser`. |
+| `DYN_REASONING_PARSER` | `None` | Same as `--reasoning-parser`. |
 | `DYN_ISOLATE_TOOL_CALL_MARKERS` | `false` | Same as `--isolate-tool-call-markers`. |
 | `DYN_SGLANG_STREAM_INTERVAL` | `20` | Number of tokens to accumulate before detokenizing. Higher values improve throughput. The first chunk always emits immediately (interval=1) to minimize time-to-first-token. |
 
@@ -127,7 +136,7 @@ Most tool-call formats open and close a call with a delimiter that the tokenizer
 
 The processor uses the token ids to keep the two apart.
 
-**Parsing by token id** is always on when both delimiters of the configured parser are single tokens of the served model's tokenizer (Hunyuan's suffixed delimiters are resolved from that tokenizer). The tool-call parser is opened only by the opening delimiter's token id and closed by the closing id; a delimiter the model spells out of ordinary sub-words is returned as `content`, and a call that contains a spelled-out delimiter is returned as `content` whole. When the delimiters are not single tokens, the parser keeps its previous text-only behavior and the frontend logs a warning once.
+**Parsing by token id** is enabled when both delimiters of the configured parser are single tokens of the served model's tokenizer (Hunyuan's suffixed delimiters are resolved from that tokenizer). The tool-call parser is opened only by the opening delimiter's token id and closed by the closing id; a delimiter the model spells out of ordinary sub-words is returned as `content`, and a call that contains a spelled-out delimiter is returned as `content` whole. When the delimiters are not single tokens, the parser keeps its previous text-only behavior and the frontend logs a warning once.
 
 **`--isolate-tool-call-markers`** (opt-in) tokenizes message content that contains a delimiter without added-token matching, so the model sees `<`, `tool`, `_call`, `>` and has no single token to copy back. Delimiters the chat template itself emits (the tool instructions, earlier assistant `tool_calls`) keep their ids, and content without a delimiter tokenizes exactly as before. A request is rejected instead of being encoded with the delimiter ids when:
 
@@ -149,6 +158,18 @@ python -m dynamo.frontend \
 ```
 
 The parser separates think tag content into the `reasoning_content` field and regular content into the `content` field.
+
+## GLM Output Compatibility
+
+With `--tool-call-parser glm47` and either `--reasoning-parser glm45` or no reasoning parser, Dynamo follows the installed SGLang detectors separately for streaming and non-streaming output. When the tokenizer provides dedicated tool delimiters, streaming GLM buffers each candidate call through its closing delimiter or stream completion. Dynamo sends the candidate to the native detector only if it passes the [output token ID check](#echoed-delimiters). Non-streaming Chat Completions requests use the batch parsers. `/v1/responses` and `/v1/messages` stream internally, so they use the streaming detectors. An always-thinking GLM-5.3 template keeps its initial reasoning state even when a request supplies `enable_thinking=false`.
+
+At stream completion, Dynamo emits buffered tool calls and text in order. This preserves trailing text and complete tool calls that native SGLang 0.5.23 can leave buffered at some chunk boundaries. Streaming Chat Completions clients may receive more server-sent events (SSE) because Dynamo can emit these items in separate chunks. All data chunks for a completion share one ID. The chunk that ends the choice carries `finish_reason`. When requested, the stream ends with a usage chunk. With `stream_options.include_usage` and `stream_options.continuous_usage_stats` enabled, earlier chunks can also carry usage.
+
+Dynamo filters empty or unoffered tool names and preserves the arguments that the native detector emits. SGLang 1.0 streams later calls through its ordered detector. With older detectors, malformed arguments can prevent later calls from being emitted.
+
+A Dynamo SGLang LLM worker advertises full-assistant EBNF when the installed SGLang exposes `SamplingParams.ebnf_full_assistant`. With that capability, the frontend preserves the native GLM grammar for automatic, required, and named tool choices, and uses the rendered prompt to determine whether the grammar should include reasoning. The frontend uses its existing guidance selection when the engine returns no full-assistant grammar, the request sets a thinking-token budget, or the worker set lacks the capability. Model generation, prompt tokens, and HTTP framing can still differ.
+
+During a rolling upgrade within the same worker set, each frontend keeps routing to the compatible workers it admitted first. Workers that advertise a different full-assistant EBNF capability stay out of that frontend's routing pool. Once all workers in the active group leave discovery, the frontend can admit the waiting group and route traffic to it once its serving pipeline is ready.
 
 ## Migration from `--use-sglang-tokenizer`
 

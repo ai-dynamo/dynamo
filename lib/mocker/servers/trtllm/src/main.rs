@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use tonic_health_v14 as tonic_health;
+use tonic_v14 as tonic;
+
 use std::net::SocketAddr;
 use std::path::Path;
 
@@ -8,9 +11,9 @@ use anyhow::{Context, bail};
 use clap::Parser;
 use dynamo_mocker::common::protocols::EngineType;
 use dynamo_mocker::common::protocols::MockerConfig;
+use dynamo_trtllm::proto::control_server::ControlServer;
+use dynamo_trtllm::proto::inference_server::InferenceServer;
 use dynamo_trtllm_mocker::{MockerServerConfig, ServerMode, TrtllmMockerService};
-use dynamo_trtllm_sidecar::proto::control_server::ControlServer;
-use dynamo_trtllm_sidecar::proto::inference_server::InferenceServer;
 use serde_json::{Map, Value};
 
 #[derive(Parser, Debug)]

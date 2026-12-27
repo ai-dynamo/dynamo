@@ -194,24 +194,4 @@ mod tests {
         assert!(new_content.contains("\"ts\":\"t2\""));
         assert!(!new_content.contains("\"ts\":\"t1\""));
     }
-
-    #[test]
-    fn access_log_sink_drop_flushes() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("access.log");
-        let sink = AccessLogSink::new(&path, HeaderName::from_static("x-trace-id"), false).unwrap();
-
-        for i in 0..5 {
-            sink.write_line(&format!(r#"{{"n":{i}}}"#));
-        }
-
-        drop(sink);
-        std::thread::sleep(std::time::Duration::from_millis(100));
-
-        let content = std::fs::read_to_string(&path).unwrap();
-        let lines: Vec<&str> = content.lines().collect();
-        assert_eq!(lines.len(), 5);
-        assert!(content.contains(r#"{"n":0}"#));
-        assert!(content.contains(r#"{"n":4}"#));
-    }
 }

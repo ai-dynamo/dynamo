@@ -133,7 +133,11 @@ class TensorRTLLMEngine:
         if self._llm is None:
             return None
         executor = getattr(self._llm, "_executor", None)
-        return getattr(executor, "_fatal_error", None)
+        fatal_error = getattr(executor, "_fatal_error", None)
+        if fatal_error is not None:
+            return fatal_error
+        # The single-process executor keeps a dead event loop's error on its engine.
+        return getattr(getattr(executor, "engine", None), "_event_loop_error", None)
 
     def start_health_monitor(
         self, runtime: Optional[Any] = None, shutdown_event: Optional[Any] = None

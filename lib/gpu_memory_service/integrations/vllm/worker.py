@@ -217,7 +217,9 @@ class GMSWorker(_BaseWorker):
         return available
 
     def _determine_available_memory_before_gms_publish(self) -> int:
-        if not is_scratch_kv_enabled():
+        # Let vLLM profile and honor explicit sizes so writers and importers
+        # derive the same KV layout despite different memory footprints.
+        if not is_scratch_kv_enabled() or self.cache_config.kv_cache_memory_bytes:
             return super().determine_available_memory()
 
         import vllm.envs as envs
@@ -283,6 +285,12 @@ class GMSWorker(_BaseWorker):
         )
 
         return int(projected_available)
+
+    def extensible_kv_cache_unsupported_reason(self) -> Optional[str]:
+        # vLLM maps an extensible KV cache itself, outside the GMS KV pool.
+        if is_scratch_kv_enabled() or self.model_config.enable_sleep_mode:
+            return "GMS allocates the KV cache"
+        return super().extensible_kv_cache_unsupported_reason()
 
     def initialize_from_config(self, kv_cache_config) -> None:
         """Allocate KV cache backing.

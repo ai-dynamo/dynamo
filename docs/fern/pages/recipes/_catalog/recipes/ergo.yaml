@@ -1,0 +1,122 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+id: ergo
+title: Ergo
+page: pages/recipes/model-recipes/ergo.mdx
+provider: amazon
+model:
+  name: Ergo
+status: experimental
+targets:
+- id: sglang-agg-gb300
+  badge: optimized
+  recommended: true
+  hardware:
+    gpu: GB300
+    count: 8
+  runtime:
+    framework: sglang
+    image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.8.0-ergo-dev.1
+  topology: aggregated
+  techniques:
+  - tp8
+  - expert-parallel
+  - dspark
+  - mnnvl
+  workload:
+    type: agentic-trace-replay
+    traffic: AgentX (semianalysis_cc_traces_weka_062126), 1200 s
+  deploy:
+    asset: recipes/ergo/sglang/agg-gb300-agentic/deploy-gb300.yaml
+  benchmark:
+    tool: aiperf
+    asset: recipes/ergo/perf/perf.yaml
+  expected_performance:
+    available: true
+    summary: 87.9 output tok/s/GPU, 142.4 user tok/s P50, TTFT P50 0.49 s at concurrency 48 (acceptance length pinned to 4.28); GPQA-Diamond 0.909, IFEval prompt strict 0.924
+- id: sglang-disagg-gb300
+  badge: optimized
+  recommended: false
+  hardware:
+    gpu: GB300
+    count: 16
+  runtime:
+    framework: sglang
+    image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.8.0-ergo-dev.1
+  topology: disaggregated
+  techniques:
+  - tp8
+  - expert-parallel
+  - dspark
+  - disaggregated-prefill-decode
+  - mooncake
+  - mnnvl
+  workload:
+    type: agentic-trace-replay
+    traffic: AgentX (semianalysis_cc_traces_weka_062126), 1200 s
+  deploy:
+    asset: recipes/ergo/sglang/disagg-gb300-agentic/deploy-gb300.yaml
+  benchmark:
+    tool: aiperf
+    asset: recipes/ergo/perf/perf.yaml
+  expected_performance:
+    available: true
+    summary: 106.7 output tok/s/GPU, 114.7 user tok/s P50, TTFT P50 1.18 s at concurrency 96 (acceptance length pinned to 4.28)
+- id: sglang-agg-b200
+  badge: optimized
+  recommended: false
+  hardware:
+    gpu: B200
+    count: 8
+  runtime:
+    framework: sglang
+    image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.8.0-ergo-dev.1
+  topology: aggregated
+  techniques:
+  - tp8
+  - expert-parallel
+  - dspark
+  - hicache
+  - kv-routing
+  workload:
+    type: agentic-trace-replay
+    traffic: AgentX (semianalysis_cc_traces_weka_062126), 1200 s
+  deploy:
+    asset: recipes/ergo/sglang/agg-b200-agentic/deploy-b200.yaml
+  benchmark:
+    tool: aiperf
+    asset: recipes/ergo/perf/perf.yaml
+  expected_performance:
+    available: true
+    summary: 103.9 output tok/s/GPU, 82.0 user tok/s P50, TTFT P50 0.65 s at concurrency 66 (acceptance length pinned to 4.28); GPQA-Diamond 0.934, IFEval prompt strict 0.919
+- id: sglang-disagg-b200
+  badge: functional
+  recommended: false
+  hardware:
+    gpu: B200
+    count: 16
+  runtime:
+    framework: sglang
+    image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.8.0-ergo-dev.1
+  topology: disaggregated
+  techniques:
+  - tp8
+  - expert-parallel
+  - dspark
+  - disaggregated-prefill-decode
+  - mooncake
+  - hicache
+  - kv-routing
+  workload:
+    type: agentic-trace-replay
+    traffic: AgentX (semianalysis_cc_traces_weka_062126), 1200 s
+  deploy:
+    asset: recipes/ergo/sglang/disagg-b200-agentic/deploy-b200.yaml
+  benchmark:
+    tool: aiperf
+    asset: recipes/ergo/perf/perf.yaml
+  expected_performance:
+    available: true
+    summary: 32.8 output tok/s/GPU, 145.4 user tok/s P50, TTFT P50 0.94 s at concurrency 32 (acceptance length pinned to 4.28); GPQA-Diamond 0.899, IFEval prompt strict 0.891
+maintainer: Shubham Gandhi

@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+$ kubectl -n perf-test get pods -l nvidia.com/dynamo-graph-deployment-name=vllm-disagg --show-labels
+NAME                                             READY   STATUS    RESTARTS   AGE   LABELS
+vllm-disagg-frontend-6cb6b98f6d-k2xqm            1/1     Running   0          14m   nvidia.com/dynamo-component=Frontend,nvidia.com/dynamo-component-type=frontend,nvidia.com/dynamo-graph-deployment-name=vllm-disagg,pod-template-hash=6cb6b98f6d
+vllm-disagg-vllmprefillworker-597df7988b-lj4dh   1/1     Running   0          14m   nvidia.com/dynamo-component=VllmPrefillWorker,nvidia.com/dynamo-component-type=prefill,nvidia.com/dynamo-graph-deployment-name=vllm-disagg,pod-template-hash=597df7988b
+vllm-disagg-vllmdecodeworker-85bd776bdc-5n2mw    1/1     Running   0          14m   nvidia.com/dynamo-component=VllmDecodeWorker,nvidia.com/dynamo-component-type=decode,nvidia.com/dynamo-graph-deployment-name=vllm-disagg,pod-template-hash=85bd776bdc
+vllm-disagg-vllmdecodeworker-85bd776bdc-p7r9k    1/1     Running   0          14m   nvidia.com/dynamo-component=VllmDecodeWorker,nvidia.com/dynamo-component-type=decode,nvidia.com/dynamo-graph-deployment-name=vllm-disagg,pod-template-hash=85bd776bdc
+
+$ kubectl -n demo get pods -l nvidia.com/dynamo-graph-deployment-name=qwen-agg --show-labels
+NAME                                 READY   STATUS    RESTARTS   AGE   LABELS
+qwen-agg-frontend-6f7468857f-v8lm4   1/1     Running   0          23m   nvidia.com/dynamo-component=Frontend,nvidia.com/dynamo-component-type=frontend,nvidia.com/dynamo-graph-deployment-name=qwen-agg,pod-template-hash=6f7468857f
+qwen-agg-worker-55b5d9876b-4fd8q     1/1     Running   0          23m   nvidia.com/dynamo-component=Worker,nvidia.com/dynamo-component-type=worker,nvidia.com/dynamo-graph-deployment-name=qwen-agg,pod-template-hash=55b5d9876b
+qwen-agg-worker-55b5d9876b-m76s5     1/1     Running   0          23m   nvidia.com/dynamo-component=Worker,nvidia.com/dynamo-component-type=worker,nvidia.com/dynamo-graph-deployment-name=qwen-agg,pod-template-hash=55b5d9876b

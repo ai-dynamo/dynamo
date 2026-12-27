@@ -8,7 +8,7 @@ subtitle: Examples for custom load predictors and the VirtualConnector for non-K
 Planner-specific examples for advanced configuration and non-Kubernetes
 integrations. For DGDR manifests, see
 [DGDR Templates](../../../../recipes/kubernetes-templates/dgdr.mdx). For the full configuration
-reference, see the [Planner Guide](planner-guide.md).
+reference, see the [Planner Configuration reference](../../../../reference/components/planner-configuration.mdx).
 
 ## Direct Deployments Without Profiling ConfigMaps
 
@@ -31,7 +31,7 @@ for the deployment prerequisites and workflow.
 ## Compare Autoscaling Policies with Planner Gym
 
 **Experimental.** [Planner Gym](https://github.com/ai-dynamo/dynamo/tree/main/gyms/planner-gym)
-compares Dynamo Planner, a KEDA/HPA policy port, reactive scaling, and fixed
+compares Planner, a KEDA/HPA policy port, reactive scaling, and fixed
 capacity on the same CPU replay substrate. Its
 [getting started guide](https://github.com/ai-dynamo/dynamo/blob/main/gyms/planner-gym/docs/getting-started.md)
 runs a two-policy comparison using the public Mooncake trace bundled with
@@ -178,6 +178,6 @@ for a complete example.
 
 ## Related Documentation
 
-- [Planner Guide](planner-guide.md) -- Planner configuration reference
+- [Planner Configuration reference](../../../../reference/components/planner-configuration.mdx) -- Fields, defaults, and validation
 - [DGDR Templates](../../../../recipes/kubernetes-templates/dgdr.mdx) -- DGDR YAML examples
 - [Profiler Guide](../profiler/profiler-guide.md) -- Profiling workflow

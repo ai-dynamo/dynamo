@@ -18,6 +18,7 @@ from dynamo.llm.exceptions import InvalidArgument
 
 from .args import Config
 from .engine_monitor import VllmEngineMonitor
+from .errors import WORKER_SCOPED_ERRORS, worker_scoped_error
 
 _TRANSCRIPTION_IMPORT_ERROR: ImportError | None = None
 # Errors vLLM raises for a bad request. VLLMClientError (vLLM's 4xx base, which
@@ -176,6 +177,8 @@ class TranscriptionWorkerHandler:
             # Only InvalidArgument carries its message to the client, as in
             # handlers.py; otherwise a VLLMClientError is reported as a 500.
             raise InvalidArgument(str(error)) from error
+        except WORKER_SCOPED_ERRORS as error:
+            raise worker_scoped_error(error) from error
         if ErrorResponse is not None and isinstance(result, ErrorResponse):
             raise HttpError(result.error.code, result.error.message)
         if not hasattr(result, "model_dump"):

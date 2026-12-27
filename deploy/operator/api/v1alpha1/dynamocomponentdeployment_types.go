@@ -46,6 +46,16 @@ type DynamoComponentDeploymentSpec struct {
 	// +optional
 	BackendFramework string `json:"backendFramework,omitempty"`
 
+	// Env supplies general environment defaults, distinct from component Envs
+	// and extraPodSpec.mainContainer.env. It maps directly to v1beta1 spec.env.
+	// Container-specific definitions take precedence. Semantic ordering is
+	// selected by the immutable operator origin; older origins retain legacy
+	// composition. No default is applied.
+	// For origins >= 1.8.0, admission requires unique names within this list,
+	// even when the list is unchanged on update. Component overrides remain allowed.
+	// +optional
+	Env []corev1.EnvVar `json:"env,omitempty"`
+
 	// DynamoComponentDeploymentSharedSpec embeds common deployment and runtime
 	// settings that apply to the component (resources, scaling, ingress, etc.).
 	DynamoComponentDeploymentSharedSpec `json:",inline"`
@@ -88,6 +98,14 @@ type DynamoComponentDeploymentSharedSpec struct {
 	// lpx.enabled setting, and may change incompatibly.
 	// +optional
 	ComponentType string `json:"componentType,omitempty"`
+
+	// Retune requests operator-owned trace storage and frontend admin wiring for
+	// a Planner component. It is a native field with the same semantics as beta:
+	// only componentType planner accepts it, and enabled Retune requires exactly
+	// one frontend selected by type in the DGD and a traceStorage PVC reference.
+	// Absent or disabled Retune does not change ordinary rendering or autoscaling.
+	// +optional
+	Retune *v1beta1.RetuneSpec `json:"retune,omitempty"`
 
 	// SubComponentType indicates the sub-role of this component (for example, "prefill").
 	// +optional

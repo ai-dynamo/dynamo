@@ -248,6 +248,7 @@ All three targets serve `Qwen/Qwen3-32B-FP8`; they differ in runtime, GPU count,
 - This page is the FP8 alternative to the BF16 [Qwen3-32B](qwen3-32b.mdx) recipe.
 - The TRT-LLM and vLLM targets use different traffic shapes (4K vs 2K ISL) and different GPU counts; normalize traffic before making backend performance claims.
 - The aggregated config uses CUDA graphs for optimized inference, and KV cache uses FP8 dtype for memory efficiency.
+- The TensorRT-LLM engine ConfigMaps set `kv_cache_config.free_gpu_memory_fraction: 0.7`, so the KV cache can use up to 70% of the GPU memory that is free after the model weights and buffers are allocated. This value replaces the `--free-gpu-memory-fraction` worker flag. If you tune it, change both the ConfigMap value and the flag. See [Engine argument precedence](../../reference/backends/tensorrt-llm-configuration.mdx#engine-argument-precedence).
 - `--max-model-len 8192` is set in `vllm/disagg/deploy.yaml` for A100 40 GB compatibility; remove or increase it on H100/H200.
 - Update `storageClassName` in `model-cache/model-cache.yaml` before deploying.
 

@@ -15,6 +15,8 @@ from typing import Any
 
 import numpy as np
 
+from dynamo.common.output_token_limit import cap_output_tokens
+
 #: Adapt float32 audio chunks and generated-token feedback to vLLM StreamingInput.
 StreamingInputFactory = Callable[
     [AsyncGenerator[np.ndarray, None], "asyncio.Queue[list[int]]"],
@@ -31,9 +33,15 @@ ChatCompletionFactory = Callable[
 #: Prefill cumulative user-text updates alongside committed chat history, and
 #: return the engine request holding that prefix once updates end. Cancellation
 #: must complete engine cleanup before returning. Takes the same tool options as
-#: ``ChatCompletionFactory`` so both render one prefix.
+#: ``ChatCompletionFactory`` so both render one prefix. The last argument is set on
+#: commit; then feed nothing and return promptly: the answer sends the rest.
 TextPrefillFactory = Callable[
-    [list[dict[str, Any]], AsyncGenerator[str, None], dict[str, Any]],
+    [
+        list[dict[str, Any]],
+        AsyncGenerator[str, None],
+        dict[str, Any],
+        "TextPrefillCommit",
+    ],
     Coroutine[Any, Any, "HeldTextRequest | None"],
 ]
 
@@ -42,6 +50,30 @@ logger = logging.getLogger(__name__)
 _HELD_REQUEST: contextvars.ContextVar[HeldTextRequest | None] = contextvars.ContextVar(
     "realtime_held_text_request", default=None
 )
+
+
+class TextPrefillCommit:
+    """Commit flag for one text prefill; setting it also cancels the prefill's render.
+
+    A commit makes the in-flight render obsolete. Cancelling it inside ``set()``
+    rather than from the prefill task stops it before its next step queues more
+    work on vLLM's renderer pool; a pool job that already started still runs.
+    """
+
+    def __init__(self) -> None:
+        self._set = False
+        self.render: asyncio.Future[Any] | None = None
+
+    def is_set(self) -> bool:
+        return self._set
+
+    def __call__(self) -> bool:
+        return self.is_set()
+
+    def set(self) -> None:
+        self._set = True
+        if self.render is not None:
+            self.render.cancel()
 
 
 def validate_vllm_parsers(
@@ -341,6 +373,7 @@ def build_realtime_text_factories(
     tool_parser: str | None = None,
     reasoning_parser: str | None = None,
     default_chat_template_kwargs: dict[str, Any] | None = None,
+    output_token_limit: int | None = None,
 ) -> tuple[ChatCompletionFactory, TextPrefillFactory]:
     """Bind final-generation and prefix-warming callbacks to one vLLM engine.
 
@@ -416,6 +449,10 @@ def build_realtime_text_factories(
         tool_parser=tool_parser,
         default_chat_template_kwargs=default_chat_template_kwargs,
     )
+    # vLLM resolves omitted budgets against this ceiling, so leave the request field unset.
+    serving.override_max_tokens = cap_output_tokens(
+        getattr(serving, "override_max_tokens", None), output_token_limit
+    )
 
     async def create_chat_completion(
         messages: list[dict[str, Any]],
@@ -468,6 +505,7 @@ def build_realtime_text_factories(
         messages: list[dict[str, Any]],
         updates: AsyncGenerator[str, None],
         tool_options: dict[str, Any],
+        committed: TextPrefillCommit,
     ) -> HeldTextRequest | None:
         held: HeldTextRequest | None = None
         try:
@@ -475,14 +513,42 @@ def build_realtime_text_factories(
                 text = text[: text.rfind(" ") + 1].rstrip()
                 if not text:
                     continue
-                token_ids, request = await render_tokens(
-                    [*messages, {"role": "user", "content": text}],
-                    tool_options,
+                render = asyncio.ensure_future(
+                    render_tokens(
+                        [*messages, {"role": "user", "content": text}],
+                        tool_options,
+                    )
                 )
+                # A commit cancels this render so the handoff does not wait for it;
+                # the callback only retrieves a late error, never the result.
+                render.add_done_callback(
+                    lambda task: task.cancelled() or task.exception()
+                )
+                committed.render = render
+                try:
+                    # Not ``await render``: a render cancelled by commit would raise
+                    # into the CancelledError branch below and close ``held``.
+                    await asyncio.wait((render,))
+                finally:
+                    render.cancel()
+                # Once committed, the answer sends the rest; feeding now adds an engine
+                # step it waits on. Recheck after every await before feed().
+                if committed.is_set():
+                    break
+                token_ids, request = render.result()
                 if held is not None and not held.extends(token_ids):
                     await held.close()
                     held = None
+                    if committed.is_set():
+                        break
                 if held is None:
+                    # EngineCore's decoder needs a bool here; resolve the nullable
+                    # field as the answer does so the held request can be reused.
+                    skip_special_tokens = request.skip_special_tokens
+                    if skip_special_tokens is None:
+                        skip_special_tokens = serving.default_sampling_params.get(
+                            "skip_special_tokens", True
+                        )
                     held = HeldTextRequest(
                         engine_client,
                         make_chunk,
@@ -491,7 +557,7 @@ def build_realtime_text_factories(
                             max_tokens=1,
                             ignore_eos=True,
                             output_kind=RequestOutputKind.DELTA,
-                            skip_special_tokens=request.skip_special_tokens,
+                            skip_special_tokens=skip_special_tokens,
                             spaces_between_special_tokens=(
                                 request.spaces_between_special_tokens
                             ),

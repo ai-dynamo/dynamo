@@ -1,11 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use axum::body::Body;
+use axum::body::{Body, Bytes, HttpBody};
 use axum::http::Response;
-use futures::StreamExt;
+use http_body::{Frame, SizeHint};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 use tokio::sync::Notify;
 
@@ -99,14 +101,21 @@ impl ServiceObserver {
     ///
     /// Draining makes readiness fail and causes request admission checks to
     /// reject new inference requests while existing response bodies continue.
+    /// Once entered, the stage cannot move back to `Ready`.
     pub fn start_draining(&self) {
-        tracing::info!(
-            previous_stage = ?self.stage(),
-            inflight_requests = self.inflight_count(),
-            "frontend service entering draining stage"
-        );
-        self.stage
-            .store(ServiceStage::Draining.as_u8(), Ordering::Release);
+        let moved = self
+            .stage
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |stage| {
+                (ServiceStage::from_u8(stage) == ServiceStage::Ready)
+                    .then_some(ServiceStage::Draining.as_u8())
+            });
+        if let Ok(previous) = moved {
+            tracing::info!(
+                previous_stage = ?ServiceStage::from_u8(previous),
+                inflight_requests = self.inflight_count(),
+                "frontend service entering draining stage"
+            );
+        }
     }
 
     /// Mark the frontend as stopping.
@@ -114,13 +123,19 @@ impl ServiceObserver {
     /// Stopping is entered after inflight requests drain or the graceful
     /// shutdown timeout expires.
     pub fn start_stopping(&self) {
-        tracing::info!(
-            previous_stage = ?self.stage(),
-            inflight_requests = self.inflight_count(),
-            "frontend service entering stopping stage"
-        );
-        self.stage
-            .store(ServiceStage::Stopping.as_u8(), Ordering::Release);
+        let moved = self
+            .stage
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |stage| {
+                (ServiceStage::from_u8(stage) != ServiceStage::Stopping)
+                    .then_some(ServiceStage::Stopping.as_u8())
+            });
+        if let Ok(previous) = moved {
+            tracing::info!(
+                previous_stage = ?ServiceStage::from_u8(previous),
+                inflight_requests = self.inflight_count(),
+                "frontend service entering stopping stage"
+            );
+        }
     }
 
     /// Track one admitted inference response body.
@@ -171,6 +186,14 @@ pub struct InflightPermit {
     observer: Arc<ServiceObserver>,
 }
 
+impl InflightPermit {
+    /// Whether the service that issued this permit still admits requests. A holder
+    /// that outlives one request, such as a stream of them, asks this before each.
+    pub fn is_ready(&self) -> bool {
+        self.observer.is_ready()
+    }
+}
+
 impl Drop for InflightPermit {
     fn drop(&mut self) {
         if self
@@ -178,7 +201,7 @@ impl Drop for InflightPermit {
             .inflight_inference
             .fetch_sub(1, Ordering::AcqRel)
             == 1
-            && self.observer.stage() != ServiceStage::Ready
+            && !self.observer.is_ready()
         {
             self.observer.inflight_zero.notify_waiters();
         }
@@ -190,9 +213,93 @@ pub fn track_inflight_response(response: Response<Body>, permit: InflightPermit)
     let (parts, body) = response.into_parts();
     // Keep the permit alive until the full response body, including streams,
     // finishes or is dropped.
-    let stream = body.into_data_stream().map(move |result| {
-        let _permit = &permit;
-        result
-    });
-    Response::from_parts(parts, Body::from_stream(stream))
+    Response::from_parts(
+        parts,
+        Body::new(InflightResponseBody {
+            body,
+            _permit: permit,
+        }),
+    )
+}
+
+/// Preserve framing metadata and trailers while holding the response's admission.
+struct InflightResponseBody {
+    body: Body,
+    _permit: InflightPermit,
+}
+
+impl HttpBody for InflightResponseBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.get_mut().body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::header;
+
+    #[tokio::test]
+    async fn inflight_body_preserves_trailers_and_holds_admission() {
+        use http_body_util::{BodyExt, StreamBody};
+
+        let observer = Arc::new(ServiceObserver::default());
+        let trailers = axum::http::HeaderMap::from_iter([(
+            header::HeaderName::from_static("x-checksum"),
+            header::HeaderValue::from_static("done"),
+        )]);
+        let frames = futures::stream::iter([
+            Ok::<_, std::convert::Infallible>(Frame::data(Bytes::from_static(b"data"))),
+            Ok(Frame::trailers(trailers.clone())),
+        ]);
+        let mut body = track_inflight_response(
+            Response::new(Body::new(StreamBody::new(frames))),
+            observer.acquire_inflight(),
+        )
+        .into_body();
+
+        assert_eq!(body.size_hint().exact(), None);
+        assert!(!body.is_end_stream());
+        assert_eq!(observer.inflight_count(), 1);
+        let frame = body.frame().await.unwrap().unwrap();
+        assert_eq!(frame.into_data().unwrap(), "data");
+        assert_eq!(observer.inflight_count(), 1);
+        let frame = body.frame().await.unwrap().unwrap();
+        assert_eq!(frame.into_trailers().unwrap(), trailers);
+        assert!(body.frame().await.is_none());
+        assert_eq!(observer.inflight_count(), 1);
+        drop(body);
+        assert_eq!(observer.inflight_count(), 0);
+    }
+
+    #[test]
+    fn service_stage_transitions_are_monotonic_once_draining() {
+        let observer = ServiceObserver::default();
+        assert_eq!(observer.stage(), ServiceStage::Ready);
+        assert!(observer.is_ready());
+
+        observer.start_draining();
+        assert_eq!(observer.stage(), ServiceStage::Draining);
+        assert!(!observer.is_ready());
+
+        // Stopping is final: a late drain request does not move the stage back.
+        observer.start_stopping();
+        assert_eq!(observer.stage(), ServiceStage::Stopping);
+        observer.start_draining();
+        assert_eq!(observer.stage(), ServiceStage::Stopping);
+    }
 }

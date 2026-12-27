@@ -1,0 +1,1366 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Generated from observed API objects; do not edit historical inputs.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  annotations:
+    nvidia.com/last-applied-generation: "1"
+    nvidia.com/last-applied-hash: c844e2ff314f1b476f94f18700c3d9c7d7ce0b5a8e8963c7cfca6889b3a5880b
+  creationTimestamp: "2000-01-01T00:00:00Z"
+  generation: 1
+  labels:
+    nvidia.com/dynamo-component: frontend
+    nvidia.com/dynamo-graph-deployment-name: workers
+    nvidia.com/dynamo-namespace: upgrade-history-1-8-0-vllm-disaggregated-multi-a85b7312d87ac359
+  name: workers-frontend
+  namespace: upgrade-history-1-8-0-vllm-disaggregated-multi-component
+  ownerReferences:
+    - apiVersion: nvidia.com/v1beta1
+      blockOwnerDeletion: true
+      controller: true
+      kind: DynamoComponentDeployment
+      name: workers-frontend
+      uid: 00000000-0000-0000-0000-000000000000
+  resourceVersion: "1"
+  uid: 00000000-0000-0000-0000-000000000000
+spec:
+  progressDeadlineSeconds: 600
+  replicas: 1
+  revisionHistoryLimit: 10
+  selector:
+    matchLabels:
+      nvidia.com/selector: workers-frontend
+  strategy:
+    rollingUpdate:
+      maxSurge: 25%
+      maxUnavailable: 25%
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        nvidia.com/dynamo-component: frontend
+        nvidia.com/dynamo-component-type: frontend
+        nvidia.com/dynamo-discovery-backend: kubernetes
+        nvidia.com/dynamo-discovery-enabled: "true"
+        nvidia.com/dynamo-graph-deployment-name: workers
+        nvidia.com/dynamo-namespace: upgrade-history-1-8-0-vllm-disaggregated-multi-a85b7312d87ac359
+        nvidia.com/metrics-enabled: "true"
+        nvidia.com/selector: workers-frontend
+    spec:
+      containers:
+        - command:
+            - python3
+            - -m
+            - dynamo.frontend
+          env:
+            - name: DYN_NAMESPACE
+              value: upgrade-history-1-8-0-vllm-disaggregated-multi-a85b7312d87ac359
+            - name: DYN_COMPONENT
+              value: frontend
+            - name: DYN_PARENT_DGD_K8S_NAME
+              value: workers
+            - name: DYN_PARENT_DGD_K8S_NAMESPACE
+              value: upgrade-history-1-8-0-vllm-disaggregated-multi-component
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  apiVersion: v1
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  apiVersion: v1
+                  fieldPath: metadata.namespace
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  apiVersion: v1
+                  fieldPath: metadata.uid
+            - name: DYN_DISCOVERY_BACKEND
+              value: kubernetes
+            - name: DYNAMO_PORT
+              value: "8000"
+            - name: DYN_HTTP_PORT
+              value: "8000"
+            - name: DYN_NAMESPACE_PREFIX
+              value: upgrade-history-1-8-0-vllm-disaggregated-multi-a85b7312d87ac359
+            - name: DYN_NAMESPACE_PREFIX_STRICT
+              value: "true"
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.6.0
+          imagePullPolicy: IfNotPresent
+          livenessProbe:
+            failureThreshold: 3
+            httpGet:
+              path: /live
+              port: http
+              scheme: HTTP
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            successThreshold: 1
+            timeoutSeconds: 1
+          name: main
+          ports:
+            - containerPort: 8000
+              name: http
+              protocol: TCP
+          readinessProbe:
+            failureThreshold: 3
+            httpGet:
+              path: /health
+              port: http
+              scheme: HTTP
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            successThreshold: 1
+            timeoutSeconds: 3
+          resources: {}
+          startupProbe:
+            failureThreshold: 30
+            httpGet:
+              path: /live
+              port: http
+              scheme: HTTP
+            periodSeconds: 10
+            successThreshold: 1
+            timeoutSeconds: 1
+          terminationMessagePath: /dev/termination-log
+          terminationMessagePolicy: File
+          volumeMounts:
+            - mountPath: /dev/shm
+              name: shared-memory
+      dnsPolicy: ClusterFirst
+      restartPolicy: Always
+      schedulerName: default-scheduler
+      securityContext:
+        fsGroup: 1000
+      serviceAccount: workers-k8s-service-discovery
+      serviceAccountName: workers-k8s-service-discovery
+      terminationGracePeriodSeconds: 60
+      volumes:
+        - emptyDir:
+            medium: Memory
+            sizeLimit: 8Gi
+          name: shared-memory
+status:
+  conditions:
+    - lastTransitionTime: "2026-12-21T12:12:20Z"
+      lastUpdateTime: "2026-12-21T12:12:20Z"
+      message: 'Failed to create new replica set "workers-frontend-5c787c8ffb": replicasets.apps "workers-frontend-5c787c8ffb" is forbidden: exceeded quota: clusterenv-block-workloads, requested: count/replicasets.apps=1, used: count/replicasets.apps=0, limited: count/replicasets.apps=0'
+      reason: ReplicaSetCreateError
+      status: "False"
+      type: Progressing
+---
+apiVersion: leaderworkerset.x-k8s.io/v1
+kind: LeaderWorkerSet
+metadata:
+  annotations:
+    nvidia.com/last-applied-generation: "1"
+    nvidia.com/last-applied-hash: 6905c8b9c10009d4e6aaa545bfcbc548e081ded9b7703dfca4ff4bf66564d98e
+  creationTimestamp: "2000-01-01T00:00:00Z"
+  generation: 1
+  labels:
+    nvidia.com/dynamo-component: decode
+    nvidia.com/dynamo-graph-deployment-name: workers
+    nvidia.com/dynamo-namespace: upgrade-history-1-8-0-vllm-disaggregated-multi-a85b7312d87ac359
+    nvidia.com/dynamo-sub-component-type: decode
+    nvidia.com/dynamo-worker-hash: 7dc71d00
+  name: workers-decode-7dc71d00-0
+  namespace: upgrade-history-1-8-0-vllm-disaggregated-multi-component
+  ownerReferences:
+    - apiVersion: nvidia.com/v1beta1
+      blockOwnerDeletion: true
+      controller: true
+      kind: DynamoComponentDeployment
+      name: workers-decode-7dc71d00
+      uid: 00000000-0000-0000-0000-000000000000
+  resourceVersion: "1"
+  uid: 00000000-0000-0000-0000-000000000000
+spec:
+  leaderWorkerTemplate:
+    leaderTemplate:
+      metadata:
+        labels:
+          nvidia.com/dynamo-component: decode
+          nvidia.com/dynamo-component-type: decode
+          nvidia.com/dynamo-discovery-backend: kubernetes
+          nvidia.com/dynamo-discovery-enabled: "true"
+          nvidia.com/dynamo-graph-deployment-name: workers
+          nvidia.com/dynamo-namespace: upgrade-history-1-8-0-vllm-disaggregated-multi-a85b7312d87ac359
+          nvidia.com/dynamo-sub-component-type: decode
+          nvidia.com/dynamo-worker-hash: 7dc71d00
+          nvidia.com/metrics-enabled: "true"
+          role: leader
+      spec:
+        containers:
+          - args:
+              - --model-path
+              - Qwen/Qwen3-0.6B
+              - --disaggregation-mode
+              - decode
+            command:
+              - python3
+              - -m
+              - dynamo.vllm
+            env:
+              - name: DYN_NAMESPACE
+                value: upgrade-history-1-8-0-vllm-disaggregated-multi-a85b7312d87ac359
+              - name: DYN_COMPONENT
+                value: decode
+              - name: DYN_PARENT_DGD_K8S_NAME
+                value: workers
+              - name: DYN_PARENT_DGD_K8S_NAMESPACE
+                value: upgrade-history-1-8-0-vllm-disaggregated-multi-component
+              - name: POD_NAME
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.name
+              - name: POD_NAMESPACE
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.namespace
+              - name: POD_UID
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.uid
+              - name: DYN_DISCOVERY_BACKEND
+                value: kubernetes
+              - name: DYN_SYSTEM_ENABLED
+                value: "true"
+              - name: DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS
+                value: '["generate"]'
+              - name: DYN_SYSTEM_PORT
+                value: "9090"
+              - name: DYN_HEALTH_CHECK_ENABLED
+                value: "true"
+              - name: NIXL_TELEMETRY_ENABLE
+                value: "n"
+              - name: NIXL_TELEMETRY_EXPORTER
+                value: prometheus
+              - name: NIXL_TELEMETRY_PROMETHEUS_PORT
+                value: "19090"
+              - name: DYN_FORWARDPASS_METRIC_PORT
+                value: "20380"
+              - name: DYN_NAMESPACE_WORKER_SUFFIX
+                value: 7dc71d00
+              - name: DYNAMO_LEADER_ADDRESS
+                value: $(LWS_LEADER_ADDRESS)
+              - name: DYNAMO_RANK
+                value: $(LWS_WORKER_INDEX)
+              - name: VLLM_NIXL_SIDE_CHANNEL_HOST
+                valueFrom:
+                  fieldRef:
+                    fieldPath: status.podIP
+            image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.6.0
+            livenessProbe:
+              failureThreshold: 3
+              httpGet:
+                path: /live
+                port: system
+              periodSeconds: 5
+              timeoutSeconds: 4
+            name: main
+            ports:
+              - containerPort: 9090
+                name: system
+                protocol: TCP
+              - containerPort: 19090
+                name: nixl
+                protocol: TCP
+            readinessProbe:
+              failureThreshold: 3
+              httpGet:
+                path: /health
+                port: system
+              periodSeconds: 10
+              timeoutSeconds: 4
+            resources:
+              limits:
+                nvidia.com/gpu: "1"
+            startupProbe:
+              failureThreshold: 720
+              httpGet:
+                path: /live
+                port: system
+              periodSeconds: 10
+              timeoutSeconds: 5
+            volumeMounts:
+              - mountPath: /dev/shm
+                name: shared-memory
+        restartPolicy: Always
+        securityContext:
+          fsGroup: 1000
+        serviceAccountName: workers-k8s-service-discovery
+        terminationGracePeriodSeconds: 60
+        volumes:
+          - emptyDir:
+              medium: Memory
+              sizeLimit: 8Gi
+            name: shared-memory
+    restartPolicy: RecreateGroupOnPodRestart
+    size: 2
+    workerTemplate:
+      metadata:
+        labels:
+          nvidia.com/dynamo-component: decode
+          nvidia.com/dynamo-component-type: decode
+          nvidia.com/dynamo-discovery-backend: kubernetes
+          nvidia.com/dynamo-discovery-enabled: "true"
+          nvidia.com/dynamo-graph-deployment-name: workers
+          nvidia.com/dynamo-namespace: upgrade-history-1-8-0-vllm-disaggregated-multi-a85b7312d87ac359
+          nvidia.com/dynamo-sub-component-type: decode
+          nvidia.com/dynamo-worker-hash: 7dc71d00
+          nvidia.com/metrics-enabled: "true"
+          role: worker
+      spec:
+        containers:
+          - args:
+              - --model-path
+              - Qwen/Qwen3-0.6B
+              - --disaggregation-mode
+              - decode
+            command:
+              - python3
+              - -m
+              - dynamo.vllm
+            env:
+              - name: DYN_NAMESPACE
+                value: upgrade-history-1-8-0-vllm-disaggregated-multi-a85b7312d87ac359
+              - name: DYN_COMPONENT
+                value: decode
+              - name: DYN_PARENT_DGD_K8S_NAME
+                value: workers
+              - name: DYN_PARENT_DGD_K8S_NAMESPACE
+                value: upgrade-history-1-8-0-vllm-disaggregated-multi-component
+              - name: POD_NAME
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.name
+              - name: POD_NAMESPACE
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.namespace
+              - name: POD_UID
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.uid
+              - name: DYN_DISCOVERY_BACKEND
+                value: kubernetes
+              - name: DYN_SYSTEM_ENABLED
+                value: "true"
+              - name: DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS
+                value: '["generate"]'
+              - name: DYN_SYSTEM_PORT
+                value: "9090"
+              - name: DYN_HEALTH_CHECK_ENABLED
+                value: "true"
+              - name: NIXL_TELEMETRY_ENABLE
+                value: "n"
+              - name: NIXL_TELEMETRY_EXPORTER
+                value: prometheus
+              - name: NIXL_TELEMETRY_PROMETHEUS_PORT
+                value: "19090"
+              - name: DYN_FORWARDPASS_METRIC_PORT
+                value: "20380"
+              - name: DYN_NAMESPACE_WORKER_SUFFIX
+                value: 7dc71d00
+              - name: DYNAMO_LEADER_ADDRESS
+                value: $(LWS_LEADER_ADDRESS)
+              - name: DYNAMO_RANK
+                value: $(LWS_WORKER_INDEX)
+              - name: VLLM_NIXL_SIDE_CHANNEL_HOST
+                valueFrom:
+                  fieldRef:
+                    fieldPath: status.podIP
+            image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.6.0
+            name: main
+            ports:
+              - containerPort: 9090
+                name: system
+                protocol: TCP
+              - containerPort: 19090
+                name: nixl
+                protocol: TCP
+            resources:
+              limits:
+                nvidia.com/gpu: "1"
+            volumeMounts:
+              - mountPath: /dev/shm
+                name: shared-memory
+        restartPolicy: Always
+        securityContext:
+          fsGroup: 1000
+        serviceAccountName: workers-k8s-service-discovery
+        terminationGracePeriodSeconds: 60
+        volumes:
+          - emptyDir:
+              medium: Memory
+              sizeLimit: 8Gi
+            name: shared-memory
+  networkConfig:
+    subdomainPolicy: Shared
+  replicas: 2
+  rolloutStrategy:
+    rollingUpdateConfiguration:
+      maxSurge: 0
+      maxUnavailable: 1
+      partition: 0
+    type: RollingUpdate
+  startupPolicy: LeaderCreated
+---
+apiVersion: leaderworkerset.x-k8s.io/v1
+kind: LeaderWorkerSet
+metadata:
+  annotations:
+    nvidia.com/last-applied-generation: "1"
+    nvidia.com/last-applied-hash: a4c6fd5d821aeb0bad3001f07f10a8ab51e8ea90a8d263e0c818964a97670423
+  creationTimestamp: "2000-01-01T00:00:00Z"
+  generation: 1
+  labels:
+    nvidia.com/dynamo-component: prefill
+    nvidia.com/dynamo-graph-deployment-name: workers
+    nvidia.com/dynamo-namespace: upgrade-history-1-8-0-vllm-disaggregated-multi-a85b7312d87ac359
+    nvidia.com/dynamo-sub-component-type: prefill
+    nvidia.com/dynamo-worker-hash: 7dc71d00
+  name: workers-prefill-7dc71d00-0
+  namespace: upgrade-history-1-8-0-vllm-disaggregated-multi-component
+  ownerReferences:
+    - apiVersion: nvidia.com/v1beta1
+      blockOwnerDeletion: true
+      controller: true
+      kind: DynamoComponentDeployment
+      name: workers-prefill-7dc71d00
+      uid: 00000000-0000-0000-0000-000000000000
+  resourceVersion: "1"
+  uid: 00000000-0000-0000-0000-000000000000
+spec:
+  leaderWorkerTemplate:
+    leaderTemplate:
+      metadata:
+        labels:
+          nvidia.com/dynamo-component: prefill
+          nvidia.com/dynamo-component-type: prefill
+          nvidia.com/dynamo-discovery-backend: kubernetes
+          nvidia.com/dynamo-discovery-enabled: "true"
+          nvidia.com/dynamo-graph-deployment-name: workers
+          nvidia.com/dynamo-namespace: upgrade-history-1-8-0-vllm-disaggregated-multi-a85b7312d87ac359
+          nvidia.com/dynamo-sub-component-type: prefill
+          nvidia.com/dynamo-worker-hash: 7dc71d00
+          nvidia.com/metrics-enabled: "true"
+          role: leader
+      spec:
+        containers:
+          - args:
+              - --model-path
+              - Qwen/Qwen3-0.6B
+              - --disaggregation-mode
+              - prefill
+            command:
+              - python3
+              - -m
+              - dynamo.vllm
+            env:
+              - name: DYN_NAMESPACE
+                value: upgrade-history-1-8-0-vllm-disaggregated-multi-a85b7312d87ac359
+              - name: DYN_COMPONENT
+                value: prefill
+              - name: DYN_PARENT_DGD_K8S_NAME
+                value: workers
+              - name: DYN_PARENT_DGD_K8S_NAMESPACE
+                value: upgrade-history-1-8-0-vllm-disaggregated-multi-component
+              - name: POD_NAME
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.name
+              - name: POD_NAMESPACE
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.namespace
+              - name: POD_UID
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.uid
+              - name: DYN_DISCOVERY_BACKEND
+                value: kubernetes
+              - name: DYN_SYSTEM_ENABLED
+                value: "true"
+              - name: DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS
+                value: '["generate"]'
+              - name: DYN_SYSTEM_PORT
+                value: "9090"
+              - name: DYN_HEALTH_CHECK_ENABLED
+                value: "true"
+              - name: NIXL_TELEMETRY_ENABLE
+                value: "n"
+              - name: NIXL_TELEMETRY_EXPORTER
+                value: prometheus
+              - name: NIXL_TELEMETRY_PROMETHEUS_PORT
+                value: "19090"
+              - name: DYN_FORWARDPASS_METRIC_PORT
+                value: "20380"
+              - name: DYN_NAMESPACE_WORKER_SUFFIX
+                value: 7dc71d00
+              - name: DYNAMO_LEADER_ADDRESS
+                value: $(LWS_LEADER_ADDRESS)
+              - name: DYNAMO_RANK
+                value: $(LWS_WORKER_INDEX)
+              - name: VLLM_NIXL_SIDE_CHANNEL_HOST
+                valueFrom:
+                  fieldRef:
+                    fieldPath: status.podIP
+            image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.6.0
+            livenessProbe:
+              failureThreshold: 3
+              httpGet:
+                path: /live
+                port: system
+              periodSeconds: 5
+              timeoutSeconds: 4
+            name: main
+            ports:
+              - containerPort: 9090
+                name: system
+                protocol: TCP
+              - containerPort: 19090
+                name: nixl
+                protocol: TCP
+            readinessProbe:
+              failureThreshold: 3
+              httpGet:
+                path: /health
+                port: system
+              periodSeconds: 10
+              timeoutSeconds: 4
+            resources:
+              limits:
+                nvidia.com/gpu: "1"
+            startupProbe:
+              failureThreshold: 720
+              httpGet:
+                path: /live
+                port: system
+              periodSeconds: 10
+              timeoutSeconds: 5
+            volumeMounts:
+              - mountPath: /dev/shm
+                name: shared-memory
+        restartPolicy: Always
+        securityContext:
+          fsGroup: 1000
+        serviceAccountName: workers-k8s-service-discovery
+        terminationGracePeriodSeconds: 60
+        volumes:
+          - emptyDir:
+              medium: Memory
+              sizeLimit: 8Gi
+            name: shared-memory
+    restartPolicy: RecreateGroupOnPodRestart
+    size: 2
+    workerTemplate:
+      metadata:
+        labels:
+          nvidia.com/dynamo-component: prefill
+          nvidia.com/dynamo-component-type: prefill
+          nvidia.com/dynamo-discovery-backend: kubernetes
+          nvidia.com/dynamo-discovery-enabled: "true"
+          nvidia.com/dynamo-graph-deployment-name: workers
+          nvidia.com/dynamo-namespace: upgrade-history-1-8-0-vllm-disaggregated-multi-a85b7312d87ac359
+          nvidia.com/dynamo-sub-component-type: prefill
+          nvidia.com/dynamo-worker-hash: 7dc71d00
+          nvidia.com/metrics-enabled: "true"
+          role: worker
+      spec:
+        containers:
+          - args:
+              - --model-path
+              - Qwen/Qwen3-0.6B
+              - --disaggregation-mode
+              - prefill
+            command:
+              - python3
+              - -m
+              - dynamo.vllm
+            env:
+              - name: DYN_NAMESPACE
+                value: upgrade-history-1-8-0-vllm-disaggregated-multi-a85b7312d87ac359
+              - name: DYN_COMPONENT
+                value: prefill
+              - name: DYN_PARENT_DGD_K8S_NAME
+                value: workers
+              - name: DYN_PARENT_DGD_K8S_NAMESPACE
+                value: upgrade-history-1-8-0-vllm-disaggregated-multi-component
+              - name: POD_NAME
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.name
+              - name: POD_NAMESPACE
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.namespace
+              - name: POD_UID
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.uid
+              - name: DYN_DISCOVERY_BACKEND
+                value: kubernetes
+              - name: DYN_SYSTEM_ENABLED
+                value: "true"
+              - name: DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS
+                value: '["generate"]'
+              - name: DYN_SYSTEM_PORT
+                value: "9090"
+              - name: DYN_HEALTH_CHECK_ENABLED
+                value: "true"
+              - name: NIXL_TELEMETRY_ENABLE
+                value: "n"
+              - name: NIXL_TELEMETRY_EXPORTER
+                value: prometheus
+              - name: NIXL_TELEMETRY_PROMETHEUS_PORT
+                value: "19090"
+              - name: DYN_FORWARDPASS_METRIC_PORT
+                value: "20380"
+              - name: DYN_NAMESPACE_WORKER_SUFFIX
+                value: 7dc71d00
+              - name: DYNAMO_LEADER_ADDRESS
+                value: $(LWS_LEADER_ADDRESS)
+              - name: DYNAMO_RANK
+                value: $(LWS_WORKER_INDEX)
+              - name: VLLM_NIXL_SIDE_CHANNEL_HOST
+                valueFrom:
+                  fieldRef:
+                    fieldPath: status.podIP
+            image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.6.0
+            name: main
+            ports:
+              - containerPort: 9090
+                name: system
+                protocol: TCP
+              - containerPort: 19090
+                name: nixl
+                protocol: TCP
+            resources:
+              limits:
+                nvidia.com/gpu: "1"
+            volumeMounts:
+              - mountPath: /dev/shm
+                name: shared-memory
+        restartPolicy: Always
+        securityContext:
+          fsGroup: 1000
+        serviceAccountName: workers-k8s-service-discovery
+        terminationGracePeriodSeconds: 60
+        volumes:
+          - emptyDir:
+              medium: Memory
+              sizeLimit: 8Gi
+            name: shared-memory
+  networkConfig:
+    subdomainPolicy: Shared
+  replicas: 2
+  rolloutStrategy:
+    rollingUpdateConfiguration:
+      maxSurge: 0
+      maxUnavailable: 1
+      partition: 0
+    type: RollingUpdate
+  startupPolicy: LeaderCreated
+---
+apiVersion: nvidia.com/v1beta1
+kind: DynamoComponentDeployment
+metadata:
+  annotations:
+    nvidia.com/dcd-spec: '{"version":1,"spec":{"resources":{"limits":{"gpu":"1"}},"extraPodSpec":{"mainContainer":{"name":"","resources":{}}}},"rawJSON":[{"path":"serviceName","nil":true}]}'
+    nvidia.com/last-applied-generation: "1"
+    nvidia.com/last-applied-hash: 81b8e1cdd4140ac0b48dd368f51a6a29cdcf990b20eadf8eb362ad09225a3c9f
+  creationTimestamp: "2000-01-01T00:00:00Z"
+  finalizers:
+    - nvidia.com/finalizer
+  generation: 1
+  labels:
+    nvidia.com/dynamo-component: decode
+    nvidia.com/dynamo-graph-deployment-name: workers
+    nvidia.com/dynamo-namespace: upgrade-history-1-8-0-vllm-disaggregated-multi-a85b7312d87ac359
+    nvidia.com/dynamo-worker-hash: 7dc71d00
+  name: workers-decode-7dc71d00
+  namespace: upgrade-history-1-8-0-vllm-disaggregated-multi-component
+  ownerReferences:
+    - apiVersion: nvidia.com/v1beta1
+      blockOwnerDeletion: true
+      controller: true
+      kind: DynamoGraphDeployment
+      name: workers
+      uid: 00000000-0000-0000-0000-000000000000
+  resourceVersion: "1"
+  uid: 00000000-0000-0000-0000-000000000000
+spec:
+  backendFramework: vllm
+  multinode:
+    nodeCount: 2
+  name: decode
+  podTemplate:
+    metadata:
+      annotations:
+        nvidia.com/dynamo-operator-origin-version: 1.8.0
+      labels:
+        nvidia.com/dynamo-worker-hash: 7dc71d00
+    spec:
+      containers:
+        - args:
+            - --model-path
+            - Qwen/Qwen3-0.6B
+            - --disaggregation-mode
+            - decode
+          command:
+            - python3
+            - -m
+            - dynamo.vllm
+          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.6.0
+          name: main
+          resources:
+            limits:
+              nvidia.com/gpu: "1"
+  replicas: 2
+  type: decode
+status:
+  component:
+    componentKind: LeaderWorkerSet
+    componentNames:
+      - workers-decode-7dc71d00-0
+    gpusPerEngine: 2
+    gpusPerReplica: 2
+    readyReplicas: 0
+    replicas: 0
+    runtimeNamespace: upgrade-history-1-8-0-vllm-disaggregated-multi-a85b7312d87ac359-7dc71d00
+    servedModelName: Qwen/Qwen3-0.6B
+    updatedReplicas: 0
+  conditions:
+    - lastTransitionTime: "2026-12-21T12:12:20Z"
+      message: LeaderWorkerSet is not ready
+      reason: LeaderWorkerSetNotReady
+      status: "False"
+      type: Available
+    - lastTransitionTime: "2026-12-21T12:12:20Z"
+      message: DynamoComponent is not ready
+      reason: ComponentNotReady
+      status: "False"
+      type: DynamoComponentReady
+  observedGeneration: 1
+---
+apiVersion: nvidia.com/v1beta1
+kind: DynamoComponentDeployment
+metadata:
+  annotations:
+    nvidia.com/dcd-spec: '{"version":1,"spec":{},"rawJSON":[{"path":"serviceName","nil":true}]}'
+    nvidia.com/last-applied-generation: "1"
+    nvidia.com/last-applied-hash: 9318561f2c1d940790e59881a3543f80f6de324d146a6967335d9875091a2a0f
+  creationTimestamp: "2000-01-01T00:00:00Z"
+  finalizers:
+    - nvidia.com/finalizer
+  generation: 1
+  labels:
+    nvidia.com/dynamo-component: frontend
+    nvidia.com/dynamo-graph-deployment-name: workers
+    nvidia.com/dynamo-namespace: upgrade-history-1-8-0-vllm-disaggregated-multi-a85b7312d87ac359
+  name: workers-frontend
+  namespace: upgrade-history-1-8-0-vllm-disaggregated-multi-component
+  ownerReferences:
+    - apiVersion: nvidia.com/v1beta1
+      blockOwnerDeletion: true
+      controller: true
+      kind: DynamoGraphDeployment
+      name: workers
+      uid: 00000000-0000-0000-0000-000000000000
+  resourceVersion: "1"
+  uid: 00000000-0000-0000-0000-000000000000
+spec:
+  backendFramework: vllm
+  name: frontend
+  podTemplate:
+    metadata:
+      annotations:
+        nvidia.com/dynamo-operator-origin-version: 1.8.0
+    spec:
+      containers:
+        - command:
+            - python3
+            - -m
+            - dynamo.frontend
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.6.0
+          name: main
+  replicas: 1
+  type: frontend
+status:
+  component:
+    availableReplicas: 0
+    componentKind: Deployment
+    componentNames:
+      - workers-frontend
+    gpusPerEngine: 0
+    gpusPerReplica: 0
+    readyReplicas: 0
+    replicas: 0
+    runtimeNamespace: upgrade-history-1-8-0-vllm-disaggregated-multi-a85b7312d87ac359
+    updatedReplicas: 0
+  conditions:
+    - lastTransitionTime: "2026-12-21T12:12:20Z"
+      message: Deployment is not ready
+      reason: DeploymentNotReady
+      status: "False"
+      type: Available
+    - lastTransitionTime: "2026-12-21T12:12:20Z"
+      message: DynamoComponent is not ready
+      reason: ComponentNotReady
+      status: "False"
+      type: DynamoComponentReady
+  observedGeneration: 1
+---
+apiVersion: nvidia.com/v1beta1
+kind: DynamoComponentDeployment
+metadata:
+  annotations:
+    nvidia.com/dcd-spec: '{"version":1,"spec":{"resources":{"limits":{"gpu":"1"}},"extraPodSpec":{"mainContainer":{"name":"","resources":{}}}},"rawJSON":[{"path":"serviceName","nil":true}]}'
+    nvidia.com/last-applied-generation: "1"
+    nvidia.com/last-applied-hash: 48e7bd83b867ebe77c64ae58dc444f4a76adf013663f37f259acfbfd22e888ef
+  creationTimestamp: "2000-01-01T00:00:00Z"
+  finalizers:
+    - nvidia.com/finalizer
+  generation: 1
+  labels:
+    nvidia.com/dynamo-component: prefill
+    nvidia.com/dynamo-graph-deployment-name: workers
+    nvidia.com/dynamo-namespace: upgrade-history-1-8-0-vllm-disaggregated-multi-a85b7312d87ac359
+    nvidia.com/dynamo-worker-hash: 7dc71d00
+  name: workers-prefill-7dc71d00
+  namespace: upgrade-history-1-8-0-vllm-disaggregated-multi-component
+  ownerReferences:
+    - apiVersion: nvidia.com/v1beta1
+      blockOwnerDeletion: true
+      controller: true
+      kind: DynamoGraphDeployment
+      name: workers
+      uid: 00000000-0000-0000-0000-000000000000
+  resourceVersion: "1"
+  uid: 00000000-0000-0000-0000-000000000000
+spec:
+  backendFramework: vllm
+  multinode:
+    nodeCount: 2
+  name: prefill
+  podTemplate:
+    metadata:
+      annotations:
+        nvidia.com/dynamo-operator-origin-version: 1.8.0
+      labels:
+        nvidia.com/dynamo-worker-hash: 7dc71d00
+    spec:
+      containers:
+        - args:
+            - --model-path
+            - Qwen/Qwen3-0.6B
+            - --disaggregation-mode
+            - prefill
+          command:
+            - python3
+            - -m
+            - dynamo.vllm
+          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.6.0
+          name: main
+          resources:
+            limits:
+              nvidia.com/gpu: "1"
+  replicas: 2
+  type: prefill
+status:
+  component:
+    componentKind: LeaderWorkerSet
+    componentNames:
+      - workers-prefill-7dc71d00-0
+    gpusPerEngine: 2
+    gpusPerReplica: 2
+    readyReplicas: 0
+    replicas: 0
+    runtimeNamespace: upgrade-history-1-8-0-vllm-disaggregated-multi-a85b7312d87ac359-7dc71d00
+    servedModelName: Qwen/Qwen3-0.6B
+    updatedReplicas: 0
+  conditions:
+    - lastTransitionTime: "2026-12-21T12:12:20Z"
+      message: LeaderWorkerSet is not ready
+      reason: LeaderWorkerSetNotReady
+      status: "False"
+      type: Available
+    - lastTransitionTime: "2026-12-21T12:12:20Z"
+      message: DynamoComponent is not ready
+      reason: ComponentNotReady
+      status: "False"
+      type: DynamoComponentReady
+  observedGeneration: 1
+---
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  annotations:
+    nvidia.com/current-worker-hash-v2: 7dc71d00
+    nvidia.com/dynamo-operator-origin-version: 1.8.0
+    nvidia.com/enable-grove: "false"
+    nvidia.com/workload-provider: component
+  creationTimestamp: "2000-01-01T00:00:00Z"
+  finalizers:
+    - nvidia.com/finalizer
+  generation: 1
+  name: workers
+  namespace: upgrade-history-1-8-0-vllm-disaggregated-multi-component
+  resourceVersion: "1"
+  uid: 00000000-0000-0000-0000-000000000000
+spec:
+  backendFramework: vllm
+  components:
+    - name: frontend
+      podTemplate:
+        spec:
+          containers:
+            - command:
+                - python3
+                - -m
+                - dynamo.frontend
+              image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.6.0
+              name: main
+      replicas: 1
+      type: frontend
+    - multinode:
+        nodeCount: 2
+      name: prefill
+      podTemplate:
+        spec:
+          containers:
+            - args:
+                - --model-path
+                - Qwen/Qwen3-0.6B
+                - --disaggregation-mode
+                - prefill
+              command:
+                - python3
+                - -m
+                - dynamo.vllm
+              image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.6.0
+              name: main
+              resources:
+                limits:
+                  nvidia.com/gpu: "1"
+      replicas: 2
+      type: prefill
+    - multinode:
+        nodeCount: 2
+      name: decode
+      podTemplate:
+        spec:
+          containers:
+            - args:
+                - --model-path
+                - Qwen/Qwen3-0.6B
+                - --disaggregation-mode
+                - decode
+              command:
+                - python3
+                - -m
+                - dynamo.vllm
+              image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.6.0
+              name: main
+              resources:
+                limits:
+                  nvidia.com/gpu: "1"
+      replicas: 2
+      type: decode
+status:
+  components:
+    decode:
+      componentKind: LeaderWorkerSet
+      componentNames:
+        - workers-decode-7dc71d00-0
+      gpusPerEngine: 2
+      gpusPerReplica: 2
+      readyReplicas: 0
+      replicas: 0
+      runtimeNamespace: upgrade-history-1-8-0-vllm-disaggregated-multi-a85b7312d87ac359-7dc71d00
+      servedModelName: Qwen/Qwen3-0.6B
+      updatedReplicas: 0
+    frontend:
+      availableReplicas: 0
+      componentKind: Deployment
+      componentNames:
+        - workers-frontend
+      gpusPerEngine: 0
+      gpusPerReplica: 0
+      readyReplicas: 0
+      replicas: 0
+      runtimeNamespace: upgrade-history-1-8-0-vllm-disaggregated-multi-a85b7312d87ac359
+      updatedReplicas: 0
+    prefill:
+      componentKind: LeaderWorkerSet
+      componentNames:
+        - workers-prefill-7dc71d00-0
+      gpusPerEngine: 2
+      gpusPerReplica: 2
+      readyReplicas: 0
+      replicas: 0
+      runtimeNamespace: upgrade-history-1-8-0-vllm-disaggregated-multi-a85b7312d87ac359-7dc71d00
+      servedModelName: Qwen/Qwen3-0.6B
+      updatedReplicas: 0
+  conditions:
+    - lastTransitionTime: "2026-12-21T12:12:20Z"
+      message: 'Resources not ready: workers-decode-7dc71d00: Component deployment not ready - Available condition not true; workers-frontend: Component deployment not ready - Available condition not true; workers-prefill-7dc71d00: Component deployment not ready - Available condition not true'
+      observedGeneration: 1
+      reason: some_resources_are_not_ready
+      status: "False"
+      type: Ready
+  observedGeneration: 1
+  state: pending
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  annotations:
+    nvidia.com/last-applied-generation: "1"
+    nvidia.com/last-applied-hash: 0d454cc8266ac38ed6453ee2ef3cf6d9dd237faebc63af22f67ca911e106796c
+  creationTimestamp: "2000-01-01T00:00:00Z"
+  labels:
+    app.kubernetes.io/component: rbac
+    app.kubernetes.io/managed-by: dynamo-operator
+    app.kubernetes.io/name: workers-k8s-service-discovery
+  name: workers-k8s-service-discovery-role
+  namespace: upgrade-history-1-8-0-vllm-disaggregated-multi-component
+  ownerReferences:
+    - apiVersion: nvidia.com/v1beta1
+      blockOwnerDeletion: true
+      controller: true
+      kind: DynamoGraphDeployment
+      name: workers
+      uid: 00000000-0000-0000-0000-000000000000
+  resourceVersion: "1"
+  uid: 00000000-0000-0000-0000-000000000000
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - endpoints
+      - pods
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - discovery.k8s.io
+    resources:
+      - endpointslices
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - nvidia.com
+    resources:
+      - dynamoworkermetadatas
+    verbs:
+      - create
+      - get
+      - list
+      - watch
+      - update
+      - patch
+      - delete
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  annotations:
+    nvidia.com/last-applied-generation: "1"
+    nvidia.com/last-applied-hash: 75bd479212e0c88a8bbc22912d40be786d195aba03b99250573e60ac5af5f61e
+  creationTimestamp: "2000-01-01T00:00:00Z"
+  labels:
+    app.kubernetes.io/component: rbac
+    app.kubernetes.io/managed-by: dynamo-operator
+    app.kubernetes.io/name: workers-k8s-service-discovery
+  name: workers-k8s-service-discovery-binding
+  namespace: upgrade-history-1-8-0-vllm-disaggregated-multi-component
+  ownerReferences:
+    - apiVersion: nvidia.com/v1beta1
+      blockOwnerDeletion: true
+      controller: true
+      kind: DynamoGraphDeployment
+      name: workers
+      uid: 00000000-0000-0000-0000-000000000000
+  resourceVersion: "1"
+  uid: 00000000-0000-0000-0000-000000000000
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: workers-k8s-service-discovery-role
+subjects:
+  - kind: ServiceAccount
+    name: workers-k8s-service-discovery
+    namespace: upgrade-history-1-8-0-vllm-disaggregated-multi-component
+---
+apiVersion: v1
+data:
+  wait-for-leader.py: |
+    import socket, time, json, ssl, urllib.request, os
+
+    SA = "/var/run/secrets/kubernetes.io/serviceaccount"
+    host = os.environ["LEADER_HOST"]
+    port = int(os.environ["LEADER_PORT"])
+
+    def _k8s_ctx():
+        return ssl.create_default_context(cafile=f"{SA}/ca.crt")
+
+    def _k8s_headers():
+        token = open(f"{SA}/token").read()
+        return {"Authorization": f"Bearer {token}"}
+
+    def _k8s_api():
+        ns = open(f"{SA}/namespace").read()
+        return f"https://kubernetes.default.svc/api/v1/namespaces/{ns}/pods"
+
+    def resolve_leader_ip():
+        # gethostbyname is IPv4-only; fall back to IPv6 for IPv6-only clusters.
+        try:
+            return socket.gethostbyname(host)
+        except socket.gaierror:
+            return socket.getaddrinfo(host, None, socket.AF_INET6, socket.SOCK_STREAM)[0][4][0]
+
+    def leader_pod_is_healthy():
+        try:
+            ip = resolve_leader_ip()
+        except socket.gaierror:
+            return False, "DNS resolution failed", None, None
+        try:
+            req = urllib.request.Request(
+                f"{_k8s_api()}?fieldSelector=status.podIP={ip}",
+                headers=_k8s_headers(),
+            )
+            resp = json.loads(urllib.request.urlopen(req, context=_k8s_ctx(), timeout=5).read())
+            pods = resp.get("items", [])
+            if not pods:
+                return False, f"no pod found with IP {ip}", None, ip
+            pod = pods[0]
+            name = pod["metadata"].get("name", "unknown")
+            uid = pod["metadata"].get("uid", "unknown")
+            phase = pod.get("status", {}).get("phase")
+            deletion_ts = pod["metadata"].get("deletionTimestamp")
+            info = f"ip={ip} pod={name} uid={uid} phase={phase} deletionTimestamp={deletion_ts}"
+            if deletion_ts:
+                return False, f"pod {name} is terminating", info, ip
+            if phase != "Running":
+                return False, f"pod {name} phase is {phase}", info, ip
+            return True, "", info, ip
+        except Exception as e:
+            # Fall back to TCP-only when the API is unavailable (e.g. 403 no RBAC)
+            return True, f"K8s API unavailable ({e}), falling back to TCP", f"ip={ip}", ip
+
+    print(f"Waiting for leader master port at {host}:{port}...", flush=True)
+    time.sleep(5)
+    start = time.monotonic()
+    last_status = start
+    last_err = ""
+    while True:
+        healthy, reason, pod_info, leader_ip = leader_pod_is_healthy()
+        if healthy:
+            try:
+                s = socket.create_connection((leader_ip, port), timeout=2)
+                s.close()
+                elapsed = time.monotonic() - start
+                print(f"Leader master port ready (waited {elapsed:.1f}s) [{pod_info}]", flush=True)
+                break
+            except Exception as e:
+                last_err = f"tcp: {type(e).__name__}: {e} [{pod_info}]"
+        else:
+            last_err = f"{reason} [{pod_info}]" if pod_info else reason
+        now = time.monotonic()
+        if now - last_status >= 30:
+            print(f"Still waiting for {host}:{port}... ({now - start:.0f}s elapsed, last: {last_err})", flush=True)
+            last_status = now
+        time.sleep(5)
+kind: ConfigMap
+metadata:
+  annotations:
+    nvidia.com/last-applied-generation: "1"
+    nvidia.com/last-applied-hash: a615bfc016f57bef619ea5c67d88da24755349bb07efff9da0b2c79f18d6d076
+  creationTimestamp: "2000-01-01T00:00:00Z"
+  labels:
+    nvidia.com/dynamo-graph-deployment-name: workers
+  name: workers-wait-leader-script
+  namespace: upgrade-history-1-8-0-vllm-disaggregated-multi-component
+  ownerReferences:
+    - apiVersion: nvidia.com/v1beta1
+      blockOwnerDeletion: true
+      controller: true
+      kind: DynamoGraphDeployment
+      name: workers
+      uid: 00000000-0000-0000-0000-000000000000
+  resourceVersion: "1"
+  uid: 00000000-0000-0000-0000-000000000000
+---
+apiVersion: v1
+kind: Service
+metadata:
+  annotations:
+    nvidia.com/last-applied-generation: "1"
+    nvidia.com/last-applied-hash: 634546f2159a543650dd313d1521d150b47c5765689c206d809b9adf955bcd9c
+  creationTimestamp: "2000-01-01T00:00:00Z"
+  labels:
+    nvidia.com/dynamo-component: decode
+    nvidia.com/dynamo-discovery-backend: kubernetes
+    nvidia.com/dynamo-discovery-enabled: "true"
+    nvidia.com/dynamo-graph-deployment-name: workers
+    nvidia.com/dynamo-namespace: upgrade-history-1-8-0-vllm-disaggregated-multi-a85b7312d87ac359
+    nvidia.com/dynamo-sub-component-type: decode
+    nvidia.com/dynamo-worker-hash: 7dc71d00
+  name: workers-decode-7dc71d00
+  namespace: upgrade-history-1-8-0-vllm-disaggregated-multi-component
+  ownerReferences:
+    - apiVersion: nvidia.com/v1beta1
+      blockOwnerDeletion: true
+      controller: true
+      kind: DynamoComponentDeployment
+      name: workers-decode-7dc71d00
+      uid: 00000000-0000-0000-0000-000000000000
+  resourceVersion: "1"
+  uid: 00000000-0000-0000-0000-000000000000
+spec:
+  clusterIP: 10.96.66.120
+  clusterIPs:
+    - 10.96.66.120
+  internalTrafficPolicy: Cluster
+  ipFamilies:
+    - IPv4
+  ipFamilyPolicy: SingleStack
+  ports:
+    - name: system
+      port: 9090
+      protocol: TCP
+      targetPort: system
+  selector:
+    nvidia.com/dynamo-component: decode
+    nvidia.com/dynamo-component-type: decode
+    nvidia.com/dynamo-namespace: upgrade-history-1-8-0-vllm-disaggregated-multi-a85b7312d87ac359
+    role: leader
+  sessionAffinity: None
+  type: ClusterIP
+status:
+  loadBalancer: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  annotations:
+    nvidia.com/last-applied-generation: "1"
+    nvidia.com/last-applied-hash: df96f6ea311a6b7ab55405e1f55a5a810c855959ec43b4942777fb480f9ad373
+  creationTimestamp: "2000-01-01T00:00:00Z"
+  labels:
+    nvidia.com/dynamo-component: frontend
+    nvidia.com/dynamo-discovery-backend: kubernetes
+    nvidia.com/dynamo-discovery-enabled: "true"
+    nvidia.com/dynamo-graph-deployment-name: workers
+    nvidia.com/dynamo-namespace: upgrade-history-1-8-0-vllm-disaggregated-multi-a85b7312d87ac359
+  name: workers-frontend
+  namespace: upgrade-history-1-8-0-vllm-disaggregated-multi-component
+  ownerReferences:
+    - apiVersion: nvidia.com/v1beta1
+      blockOwnerDeletion: true
+      controller: true
+      kind: DynamoComponentDeployment
+      name: workers-frontend
+      uid: 00000000-0000-0000-0000-000000000000
+  resourceVersion: "1"
+  uid: 00000000-0000-0000-0000-000000000000
+spec:
+  clusterIP: 10.96.10.34
+  clusterIPs:
+    - 10.96.10.34
+  internalTrafficPolicy: Cluster
+  ipFamilies:
+    - IPv4
+  ipFamilyPolicy: SingleStack
+  ports:
+    - name: http
+      port: 8000
+      protocol: TCP
+      targetPort: http
+  selector:
+    nvidia.com/dynamo-component: frontend
+    nvidia.com/dynamo-component-type: frontend
+    nvidia.com/dynamo-namespace: upgrade-history-1-8-0-vllm-disaggregated-multi-a85b7312d87ac359
+  sessionAffinity: None
+  type: ClusterIP
+status:
+  loadBalancer: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  annotations:
+    nvidia.com/last-applied-generation: "1"
+    nvidia.com/last-applied-hash: 61a98d3eabe395e07399ef920a4b85e7af68dbf70a00512ea93c5f82a5e2be1c
+  creationTimestamp: "2000-01-01T00:00:00Z"
+  labels:
+    nvidia.com/dynamo-component: prefill
+    nvidia.com/dynamo-discovery-backend: kubernetes
+    nvidia.com/dynamo-discovery-enabled: "true"
+    nvidia.com/dynamo-graph-deployment-name: workers
+    nvidia.com/dynamo-namespace: upgrade-history-1-8-0-vllm-disaggregated-multi-a85b7312d87ac359
+    nvidia.com/dynamo-sub-component-type: prefill
+    nvidia.com/dynamo-worker-hash: 7dc71d00
+  name: workers-prefill-7dc71d00
+  namespace: upgrade-history-1-8-0-vllm-disaggregated-multi-component
+  ownerReferences:
+    - apiVersion: nvidia.com/v1beta1
+      blockOwnerDeletion: true
+      controller: true
+      kind: DynamoComponentDeployment
+      name: workers-prefill-7dc71d00
+      uid: 00000000-0000-0000-0000-000000000000
+  resourceVersion: "1"
+  uid: 00000000-0000-0000-0000-000000000000
+spec:
+  clusterIP: 10.96.4.62
+  clusterIPs:
+    - 10.96.4.62
+  internalTrafficPolicy: Cluster
+  ipFamilies:
+    - IPv4
+  ipFamilyPolicy: SingleStack
+  ports:
+    - name: system
+      port: 9090
+      protocol: TCP
+      targetPort: system
+  selector:
+    nvidia.com/dynamo-component: prefill
+    nvidia.com/dynamo-component-type: prefill
+    nvidia.com/dynamo-namespace: upgrade-history-1-8-0-vllm-disaggregated-multi-a85b7312d87ac359
+    role: leader
+  sessionAffinity: None
+  type: ClusterIP
+status:
+  loadBalancer: {}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  annotations:
+    nvidia.com/last-applied-generation: "1"
+    nvidia.com/last-applied-hash: 44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a
+  creationTimestamp: "2000-01-01T00:00:00Z"
+  labels:
+    app.kubernetes.io/component: rbac
+    app.kubernetes.io/managed-by: dynamo-operator
+    app.kubernetes.io/name: workers-k8s-service-discovery
+  name: workers-k8s-service-discovery
+  namespace: upgrade-history-1-8-0-vllm-disaggregated-multi-component
+  ownerReferences:
+    - apiVersion: nvidia.com/v1beta1
+      blockOwnerDeletion: true
+      controller: true
+      kind: DynamoGraphDeployment
+      name: workers
+      uid: 00000000-0000-0000-0000-000000000000
+  resourceVersion: "1"
+  uid: 00000000-0000-0000-0000-000000000000

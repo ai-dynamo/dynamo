@@ -1,0 +1,79 @@
+{
+  "art-chat": {
+    "converter": "scripts/frozen_converters/43deb1a95e61f42e8c48cb0a95aebc9aab3604956d7882bffe42bc12330d8a71.py",
+    "converter_sha256": "43deb1a95e61f42e8c48cb0a95aebc9aab3604956d7882bffe42bc12330d8a71",
+    "expected_base_sha256": "eaf26c6e31fd7f895339b7099eeffd54787015791fb24f7d00c4a8ebdc2878ca",
+    "expected_requests": 409310,
+    "expected_bytes": 297959160
+  },
+  "azure-2024-code": {
+    "converter": "scripts/frozen_converters/1e817b0fdb1fdfc5ac57b648f264c34e251176f37ca5b66ab72baab17b778455.py",
+    "converter_sha256": "1e817b0fdb1fdfc5ac57b648f264c34e251176f37ca5b66ab72baab17b778455",
+    "expected_base_sha256": "1f1237c12a791358bc1e123de4b296d941dc2e8f4e63bb367438130e579e1ccc",
+    "expected_requests": 3210786,
+    "expected_bytes": 1620765027
+  },
+  "azure-2024-conv": {
+    "converter": "scripts/frozen_converters/1e817b0fdb1fdfc5ac57b648f264c34e251176f37ca5b66ab72baab17b778455.py",
+    "converter_sha256": "1e817b0fdb1fdfc5ac57b648f264c34e251176f37ca5b66ab72baab17b778455",
+    "expected_base_sha256": "b8cb1530d3a1b11f0877a6347a7b5bebe0063217a46a69911cb9e3de796a2401",
+    "expected_requests": 4449089,
+    "expected_bytes": 1647238285
+  },
+  "burstgpt-3": {
+    "converter": "scripts/frozen_converters/43deb1a95e61f42e8c48cb0a95aebc9aab3604956d7882bffe42bc12330d8a71.py",
+    "converter_sha256": "43deb1a95e61f42e8c48cb0a95aebc9aab3604956d7882bffe42bc12330d8a71",
+    "expected_base_sha256": "f7e61ca09a834ca5bae1a49c8b6aced6d341d66ccdd91d76e30aaa464fddad70",
+    "expected_requests": 391084,
+    "expected_bytes": 71457234
+  },
+  "mooncake-conversation": {
+    "converter": "scripts/frozen_converters/4fd856eff9f2a3068cc9997201c898ac673b913810a47b0c4cd05f984026978d.py",
+    "converter_sha256": "4fd856eff9f2a3068cc9997201c898ac673b913810a47b0c4cd05f984026978d",
+    "expected_base_sha256": "b2a49cb6ccfce386832c2320b1821ca62543af38eb9d5b1988ee003b69479a5f",
+    "expected_requests": 12031,
+    "expected_bytes": 3428642
+  },
+  "mooncake-synthetic": {
+    "converter": "scripts/frozen_converters/4fd856eff9f2a3068cc9997201c898ac673b913810a47b0c4cd05f984026978d.py",
+    "converter_sha256": "4fd856eff9f2a3068cc9997201c898ac673b913810a47b0c4cd05f984026978d",
+    "expected_base_sha256": "411df637e17f2ba0eb1bd6a45b91120bad4cb6f8a2eaee68ba741a2183f778db",
+    "expected_requests": 3993,
+    "expected_bytes": 1227838
+  },
+  "mooncake-toolagent": {
+    "converter": "scripts/frozen_converters/4fd856eff9f2a3068cc9997201c898ac673b913810a47b0c4cd05f984026978d.py",
+    "converter_sha256": "4fd856eff9f2a3068cc9997201c898ac673b913810a47b0c4cd05f984026978d",
+    "expected_base_sha256": "48b627ceec0162534a8e4558f940f0942c9504fba74c9bd634e72977d755a446",
+    "expected_requests": 23608,
+    "expected_bytes": 5306069
+  },
+  "qwen-coder": {
+    "converter": "scripts/frozen_converters/43deb1a95e61f42e8c48cb0a95aebc9aab3604956d7882bffe42bc12330d8a71.py",
+    "converter_sha256": "43deb1a95e61f42e8c48cb0a95aebc9aab3604956d7882bffe42bc12330d8a71",
+    "expected_base_sha256": "5a6001dd18d74db64cf8a1461620af5bcb1d34e3a848b487b7ef749293fec08a",
+    "expected_requests": 43011,
+    "expected_bytes": 118501958
+  },
+  "qwen-thinking": {
+    "converter": "scripts/frozen_converters/43deb1a95e61f42e8c48cb0a95aebc9aab3604956d7882bffe42bc12330d8a71.py",
+    "converter_sha256": "43deb1a95e61f42e8c48cb0a95aebc9aab3604956d7882bffe42bc12330d8a71",
+    "expected_base_sha256": "3e7e5753981f1be0e4942b23c7a417492554680d082ba2d93403808e8de83d17",
+    "expected_requests": 10812,
+    "expected_bytes": 25142942
+  },
+  "qwen-toc": {
+    "converter": "scripts/frozen_converters/43deb1a95e61f42e8c48cb0a95aebc9aab3604956d7882bffe42bc12330d8a71.py",
+    "converter_sha256": "43deb1a95e61f42e8c48cb0a95aebc9aab3604956d7882bffe42bc12330d8a71",
+    "expected_base_sha256": "7529d4e558fbd76bcefe13575cea6364a3b5b7cb38626bb055f413494c7877c5",
+    "expected_requests": 43058,
+    "expected_bytes": 51919647
+  },
+  "ragpulse": {
+    "converter": "scripts/frozen_converters/4fd856eff9f2a3068cc9997201c898ac673b913810a47b0c4cd05f984026978d.py",
+    "converter_sha256": "4fd856eff9f2a3068cc9997201c898ac673b913810a47b0c4cd05f984026978d",
+    "expected_base_sha256": "c17175868f414716fc1d796a03f7359d4c0fb1debf014f58d53aab59eb9a7fba",
+    "expected_requests": 1050,
+    "expected_bytes": 522343
+  }
+}

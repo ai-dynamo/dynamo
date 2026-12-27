@@ -100,9 +100,11 @@ class Config:
         dynamo_args: DynamoConfig,
         *,
         attention_backend_from_cli: bool = False,
+        auto_fpm_source: str | None = None,
     ) -> None:
         self.server_args = server_args
         self.dynamo_args = dynamo_args
+        self.auto_fpm_source = auto_fpm_source
         # Whether the launch named an attention backend itself. Only the CLI
         # knows this; the resolved configuration reports the same field whether
         # SGLang chose the value or the user did.
@@ -137,19 +139,15 @@ class Config:
         else:
             return DisaggregationMode.AGGREGATED
 
-    def validate_engine_server_args(self, server_args: Any) -> None:
-        """Re-run the launch checks a built engine's configuration can answer.
-
-        Call this on ``engine.server_args`` before the engine takes a request
-        of any kind, including a warmup one.
-        """
+    def validate_dcp_attention_backend(self, server_args: Any) -> None:
+        """Check the resolved attention backend before serving or warmup."""
         _validate_dcp_attention_backend(
             server_args, backend_from_cli=self.attention_backend_from_cli
         )
 
     def use_resolved_server_args(self, server_args: Any) -> Any:
         """Switch post-runtime Dynamo code to SGLang's resolved configuration."""
-        self.validate_engine_server_args(server_args)
+        self.validate_dcp_attention_backend(server_args)
         self.server_args = resolved_server_args(server_args)
         return self.server_args
 
@@ -176,6 +174,7 @@ def _diffusion_generator_kwargs(server_args: Any) -> dict[str, Any]:
 
 
 CUDA_COREDUMP_WAIT_ENV = "SGLANG_CUDA_COREDUMP_BEFORE_CRASH_WAIT_SECS"
+MAX_NEW_TOKENS_LIMIT_ENV = "SGLANG_MAX_NEW_TOKENS_LIMIT"
 
 
 def _default_cuda_coredump_wait(server_args: Any) -> None:
@@ -198,6 +197,19 @@ def _default_cuda_coredump_wait(server_args: Any) -> None:
         "CUDA user-triggered coredumps are disabled; setting %s=0",
         CUDA_COREDUMP_WAIT_ENV,
     )
+
+
+def _export_output_token_limit(limit: Optional[int]) -> None:
+    """Let SGLang's scheduler bound omitted budgets after tokenization."""
+    if limit is None:
+        return
+    try:
+        existing = int(os.environ.get(MAX_NEW_TOKENS_LIMIT_ENV, ""))
+    except ValueError:
+        existing = 0
+    if existing > 0:
+        limit = min(limit, existing)
+    os.environ[MAX_NEW_TOKENS_LIMIT_ENV] = str(limit)
 
 
 def _unsupported_fpm_trace_role(dynamo_config: DynamoConfig) -> Optional[str]:
@@ -313,11 +325,8 @@ def _validate_dcp_attention_backend(
     and the scheduler dies on the first real request. Fail here instead, before
     the worker registers and starts taking traffic.
 
-    Call this twice: once on the arguments the CLI produced, which catches a
-    backend the user named, and once on the engine's own configuration, which
-    is the only place a backend SGLang chose for itself can be read. SGLang
-    SGLang keeps ``ServerArgs`` at what the caller asked for and resolves in a
-    separate pass, so at CLI time an automatic backend is still ``None``.
+    Check before engine construction and again on the engine's configuration
+    to catch backends SGLang selected automatically.
     """
     # Diffusion/video argument stubs and older SGLang releases omit dcp_size.
     dcp_size = int(getattr(server_args, "dcp_size", 1) or 1)
@@ -853,14 +862,12 @@ async def parse_args(args: list[str]) -> Config:
             )
         parsed_args.enable_memory_saver = True
 
-    fpm_source = _forward_pass_metrics_source(dynamo_config)
-    if (
-        not snapshot_enabled
-        and fpm_source
-        and not getattr(parsed_args, "enable_forward_pass_metrics", False)
-    ):
+    auto_fpm_source = _forward_pass_metrics_source(dynamo_config)
+    if snapshot_enabled or getattr(parsed_args, "enable_forward_pass_metrics", False):
+        auto_fpm_source = None
+    elif auto_fpm_source:
         parsed_args.enable_forward_pass_metrics = True
-        logging.info("Enabled forward_pass_metrics from %s", fpm_source)
+        logging.info("Enabled forward_pass_metrics from %s", auto_fpm_source)
 
     if (
         parsed_args.dllm_algorithm
@@ -937,7 +944,9 @@ async def parse_args(args: list[str]) -> Config:
         )
 
     backend_from_cli = _attention_backend_from_cli(parsed_args)
-    _validate_dcp_attention_backend(server_args, backend_from_cli=backend_from_cli)
+    # FPM workers run this model lookup after SGLang normalizes --quantization unquant.
+    if not parsed_args.enable_forward_pass_metrics:
+        _validate_dcp_attention_backend(server_args, backend_from_cli=backend_from_cli)
 
     if dynamo_config.use_sglang_tokenizer:
         warnings.warn(
@@ -978,9 +987,13 @@ async def parse_args(args: list[str]) -> Config:
     dynamo_config.use_kv_events = use_kv_events
 
     logging.debug(f"Dynamo configs: {dynamo_config}")
+    _export_output_token_limit(dynamo_config.max_output_tokens)
 
     return Config(
-        server_args, dynamo_config, attention_backend_from_cli=backend_from_cli
+        server_args,
+        dynamo_config,
+        attention_backend_from_cli=backend_from_cli,
+        auto_fpm_source=auto_fpm_source,
     )
 
 

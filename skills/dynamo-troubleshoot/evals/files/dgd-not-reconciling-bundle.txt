@@ -1,0 +1,141 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Synthetic Dynamo Debug Bundle Test Fixture (Offline Eval)
+# Bundle schema: scripts/collect_dynamo_debug_bundle.py --namespace dynamo-demo --deployment-name qwen-agg
+# Synthetic test data only; not collected from a live cluster.
+
+=== context.txt ===
+$ kubectl config current-context
+
+RETURN_CODE=0
+
+STDOUT
+demo-cluster-synthetic
+
+STDERR
+
+=== namespace.txt ===
+$ kubectl get namespace dynamo-demo -o yaml
+
+RETURN_CODE=0
+
+STDOUT
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: dynamo-demo
+status:
+  phase: Active
+
+STDERR
+
+=== nodes.txt ===
+$ kubectl get nodes -o wide
+
+RETURN_CODE=0
+
+STDOUT
+NAME          STATUS   ROLES    AGE   VERSION   INTERNAL-IP   EXTERNAL-IP   OS-IMAGE             KERNEL-VERSION       CONTAINER-RUNTIME
+gpu-node-01   Ready    worker   42d   v1.31.4   10.0.1.11     <none>        Ubuntu 22.04.5 LTS   5.15.0-119-generic   containerd://1.7.20
+gpu-node-02   Ready    worker   42d   v1.31.4   10.0.1.12     <none>        Ubuntu 22.04.5 LTS   5.15.0-119-generic   containerd://1.7.20
+
+STDERR
+
+=== storageclass.txt ===
+$ kubectl get storageclass
+
+RETURN_CODE=0
+
+STDOUT
+NAME                   PROVISIONER             RECLAIMPOLICY   VOLUMEBINDINGMODE      ALLOWVOLUMEEXPANSION   AGE
+local-nvme (default)   rancher.io/local-path   Delete          WaitForFirstConsumer   false                  42d
+
+STDERR
+
+=== pvc.txt ===
+$ kubectl get pvc -n dynamo-demo -o wide
+
+RETURN_CODE=0
+
+STDOUT
+NAME          STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS   AGE
+model-cache   Bound    pvc-01a2b3c4-d5e6-7890-abcd-ef1234567890   200Gi      RWO            local-nvme     3h
+
+STDERR
+
+=== dgd.txt ===
+$ kubectl get dynamographdeployment -n dynamo-demo -o wide
+
+RETURN_CODE=0
+
+STDOUT
+NAME       READY   BACKEND   AGE
+qwen-agg   False   vllm      18m
+
+STDERR
+
+=== pods.txt ===
+$ kubectl get pods -n dynamo-demo -o wide
+
+RETURN_CODE=0
+
+STDOUT
+No resources found in dynamo-demo namespace.
+
+STDERR
+
+=== services.txt ===
+$ kubectl get svc -n dynamo-demo -o wide
+
+RETURN_CODE=0
+
+STDOUT
+No resources found in dynamo-demo namespace.
+
+STDERR
+
+=== describe_dgd.txt ===
+$ kubectl describe dynamographdeployment qwen-agg -n dynamo-demo
+
+RETURN_CODE=0
+
+STDOUT
+Name:         qwen-agg
+Namespace:    dynamo-demo
+API Version:  nvidia.com/v1alpha1
+Kind:         DynamoGraphDeployment
+Spec:
+  Backend Framework:  vllm
+  Pvcs:
+    Create:  false
+    Name:    qwen-agg-cache
+  Services:
+    Frontend:
+      Replicas:  1
+    VllmWorker:
+      Replicas:  1
+      Volume Mounts:
+        Mount Point:  /cache
+        Name:         qwen-agg-cache
+Status:
+  Conditions:
+    Message:              failed to reconcile top-level PVCs: legacy top-level PVC "qwen-agg-cache" does not exist and create is not enabled: persistentvolumeclaims "qwen-agg-cache" not found
+    Observed Generation:  1
+    Reason:               failed_to_reconcile_the_resources
+    Status:               False
+    Type:                 Ready
+  State:  failed
+Events:   <none>
+
+STDERR
+
+=== events.txt ===
+$ kubectl get events -n dynamo-demo --sort-by=.lastTimestamp
+
+RETURN_CODE=0
+
+STDOUT
+No resources found in dynamo-demo namespace.
+
+STDERR

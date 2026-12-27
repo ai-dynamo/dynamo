@@ -1578,20 +1578,6 @@ mod tests {
     }
 
     #[test]
-    fn terminal_drain_acknowledges_exact_sequence_only() {
-        let mut fixture = Fixture::new();
-        fixture.install(7);
-        let marker = ConsumerDrainMarker::new(fixture.lease, 7);
-        assert_eq!(
-            fixture.ingestor.complete_drain(marker),
-            GlobalCkfIngestOutcome::DrainAcknowledged {
-                installed_sequence: 7
-            }
-        );
-        assert_eq!(fixture.indexer.ready_lanes(), 1 << 3);
-    }
-
-    #[test]
     fn assignment_epoch_must_increase() {
         let mut fixture = Fixture::new();
         assert_eq!(

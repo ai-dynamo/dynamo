@@ -58,10 +58,10 @@ pub trait AsyncShardHandle: Send + Sync + 'static {
         suffix: &'a [LocalBlockHash],
     ) -> impl Future<Output = Result<OverlapScores, KvRouterError>> + Send + 'a;
 
-    /// Remove all state associated with a worker (fire-and-forget).
+    /// Remove all state associated with a worker.
     fn remove_worker(&self, worker_id: WorkerId) -> impl Future<Output = ()> + Send;
 
-    /// Remove state for a specific (worker_id, dp_rank) pair (fire-and-forget).
+    /// Remove state for a specific (worker_id, dp_rank) pair.
     ///
     /// Semantically narrower than [`remove_worker`]: only the state for the
     /// given `dp_rank` is removed; other dp_ranks of the same `worker_id` are

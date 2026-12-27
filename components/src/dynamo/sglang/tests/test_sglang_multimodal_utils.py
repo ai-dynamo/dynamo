@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import re
 
 import pytest
 
@@ -226,7 +227,14 @@ async def _stream(items):
 
 
 @pytest.mark.asyncio
-async def test_multimodal_stream_keeps_reading_after_one_choice_finishes():
+@pytest.mark.parametrize(
+    ("last_finish", "last_reasoning"),
+    [("length", 2), ("length", 0), ("abort", 2)],
+    ids=["reasoning", "zero-reasoning", "cancelled"],
+)
+async def test_multimodal_stream_keeps_reading_after_one_choice_finishes(
+    last_finish, last_reasoning
+):
     chunks = [
         chunk
         async for chunk in StreamProcessor.process_sglang_stream(
@@ -248,16 +256,28 @@ async def test_multimodal_stream_keeps_reading_after_one_choice_finishes():
                         "index": 0,
                         "output_ids": [],
                         "text": "a",
-                        "meta_info": {"finish_reason": {"type": "stop"}},
+                        "meta_info": {
+                            "finish_reason": {"type": "length"},
+                            "prompt_tokens": 4,
+                            "completion_tokens": 1,
+                            "reasoning_tokens": 0,
+                        },
                     },
                     {
                         "index": 1,
                         "output_ids": [],
                         "text": "b",
-                        "meta_info": {"finish_reason": {"type": "stop"}},
+                        "meta_info": {
+                            "finish_reason": {"type": last_finish},
+                            "prompt_tokens": 4,
+                            "completion_tokens": 2,
+                            "cached_tokens": 1,
+                            "reasoning_tokens": last_reasoning,
+                        },
                     },
                 ]
-            )
+            ),
+            num_choices=2,
         )
     ]
 
@@ -268,6 +288,60 @@ async def test_multimodal_stream_keeps_reading_after_one_choice_finishes():
     assert [output.get("finish_reason") for output in outputs] == [
         None,
         None,
-        "stop",
-        "stop",
+        "length",
+        "cancelled" if last_finish == "abort" else last_finish,
     ]
+
+    assert all("completion_usage" not in output for output in outputs[:-1])
+    if last_finish == "abort":
+        assert "completion_usage" not in outputs[-1]
+    else:
+        expected = {
+            "prompt_tokens": 4,
+            "completion_tokens": 3,
+            "total_tokens": 7,
+            "prompt_tokens_details": {"cached_tokens": 1},
+        }
+        if last_reasoning:
+            expected["completion_tokens_details"] = {"reasoning_tokens": last_reasoning}
+        assert outputs[-1]["completion_usage"] == expected
+
+
+async def _rejecting_stream(chunks, error):
+    for chunk in chunks:
+        yield chunk
+    raise error
+
+
+@pytest.mark.asyncio
+async def test_multimodal_stream_raises_sglang_validation_errors_as_invalid_argument():
+    message = "logit_bias must has keys in [0, 151935], got 999999."
+    stream = StreamProcessor.process_sglang_stream(
+        _rejecting_stream([], ValueError(message))
+    )
+
+    with pytest.raises(InvalidArgument, match=re.escape(message)):
+        await anext(stream)
+
+
+@pytest.mark.asyncio
+async def test_multimodal_stream_keeps_errors_after_output_in_band():
+    chunks = [
+        chunk
+        async for chunk in StreamProcessor.process_sglang_stream(
+            _rejecting_stream(
+                [{"output_ids": [101], "meta_info": {"finish_reason": None}}],
+                ValueError("late failure"),
+            )
+        )
+    ]
+
+    outputs = [json.loads(chunk) for chunk in chunks]
+
+    assert outputs[0]["token_ids"] == [101]
+    assert outputs[1] == {
+        "token_ids": [],
+        "finish_reason": "error",
+        "error": "late failure",
+        "finished": True,
+    }

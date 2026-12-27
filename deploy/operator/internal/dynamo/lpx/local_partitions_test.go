@@ -76,7 +76,7 @@ func TestApplyLocalPartitionIDs(t *testing.T) {
 
 			t.Log("Publish the resolved local partitions into the Cyborg container")
 			container := &corev1.Container{Env: test.env, EnvFrom: test.envFrom}
-			applyLocalPartitionIDs(container, &ModelProjection{localPartitionIDs: test.localIDs})
+			applyLocalPartitionIDs(container, &ModelProjection{localPartitionIDs: test.localIDs}, nil)
 			require.Equal(t, test.wantEnv, container.Env)
 		})
 	}
@@ -91,14 +91,16 @@ func TestRenderHybridLocalPartitions(t *testing.T) {
 		wantStartsAfter  []string
 		wantGroupMembers []string
 		wantLocalEnv     string
+		// wantCyborgPartitions has the scheduler partition count of each unit, in build order.
+		wantCyborgPartitions []int
 	}{
 		{
 			name: "partial selection renders Agents for remote partitions", selection: &dynamov1beta1.LPXLocalPartitions{Mode: dynamov1beta1.LPXLocalPartitionsModeIDs, IDs: []int64{11}},
-			wantAgents: 9, wantStartsAfter: []string{"agt"}, wantGroupMembers: []string{"agt", "cond"}, wantLocalEnv: "11",
+			wantAgents: 9, wantStartsAfter: []string{"agt"}, wantGroupMembers: []string{"agt", "cond"}, wantLocalEnv: "11", wantCyborgPartitions: []int{2, 0},
 		},
 		{
 			name: "all-local selection renders only Cyborg", selection: &dynamov1beta1.LPXLocalPartitions{Mode: dynamov1beta1.LPXLocalPartitionsModeAll},
-			wantStartsAfter: []string{}, wantGroupMembers: []string{"cond"}, wantLocalEnv: "7,11",
+			wantStartsAfter: []string{}, wantGroupMembers: []string{"cond"}, wantLocalEnv: "7,11", wantCyborgPartitions: []int{0, 0},
 		},
 	}
 
@@ -121,10 +123,11 @@ func TestRenderHybridLocalPartitions(t *testing.T) {
 				RuntimeBuildRef: "model-build", LocalPartitions: test.selection,
 			})
 			require.NoError(t, err)
+			require.Equal(t, test.wantCyborgPartitions, projections[0].CyborgPartitions(), "a local unit has no scheduler partition, and each other unit has one for each reservation")
 
 			t.Log("Render the hybrid workload")
 			rendered, err := renderSelectedForTest(renderTestPCS(true), projections, RenderInput{
-				Stages: map[string]corev1.PodTemplateSpec{testRenderComponentName: {Spec: renderTestPodSpec()}},
+				Stages: map[string]PodTemplate{testRenderComponentName: {Template: corev1.PodTemplateSpec{Spec: renderTestPodSpec()}}},
 			})
 			require.NoError(t, err)
 

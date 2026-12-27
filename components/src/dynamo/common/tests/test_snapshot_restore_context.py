@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import json
 import os
 from types import SimpleNamespace
 
@@ -12,7 +11,7 @@ from dynamo.common.snapshot.constants import (
     KUBERNETES_REQUIRED_ENV_NAMES,
     RESTORE_RUNTIME_ENV_NAMES,
     SNAPSHOT_CONTROL_DIR_ENV,
-    SNAPSHOT_RESTORE_CONTEXT_FILE,
+    SNAPSHOT_REFRESH_ENVIRONMENT_FILE,
     SNAPSHOT_RESTORE_STANDBY_ENV,
 )
 from dynamo.common.snapshot.restore_context import (
@@ -29,6 +28,7 @@ def clean_restore_env(monkeypatch):
         *KUBERNETES_REQUIRED_ENV_NAMES,
         *KUBERNETES_OPTIONAL_ENV_NAMES,
         *RESTORE_RUNTIME_ENV_NAMES,
+        "SNAPSHOT_CONTROL_DIR",
         SNAPSHOT_CONTROL_DIR_ENV,
         SNAPSHOT_RESTORE_STANDBY_ENV,
     }
@@ -39,11 +39,51 @@ def clean_restore_env(monkeypatch):
         os.environ.pop(name, None)
 
 
-def write_restore_context(monkeypatch, tmp_path, env):
-    context_path = tmp_path / SNAPSHOT_RESTORE_CONTEXT_FILE
-    context_path.write_text(json.dumps({"env": env}), encoding="utf-8")
+def write_restore_environment(monkeypatch, tmp_path, env, extra=b""):
+    """Write the file the Snapshot agent publishes, in /proc/<pid>/environ format."""
+    environment_path = tmp_path / SNAPSHOT_REFRESH_ENVIRONMENT_FILE
+    environment_path.write_bytes(
+        b"".join(f"{name}={value}".encode() + b"\0" for name, value in env.items())
+        + extra
+    )
     monkeypatch.setenv(SNAPSHOT_CONTROL_DIR_ENV, str(tmp_path))
-    return context_path
+    return environment_path
+
+
+async def test_refresh_uses_restore_pod_identity_before_parsing(monkeypatch, tmp_path):
+    """Restore Pod values replace the source Pod's before the config is parsed."""
+    destination = {
+        name: f"destination-{name}" for name in KUBERNETES_REQUIRED_ENV_NAMES
+    }
+    destination.update(
+        DYN_DISCOVERY_BACKEND="kubernetes",
+        DYN_REQUEST_PLANE="tcp",
+        DYN_EVENT_PLANE="nats",
+    )
+    monkeypatch.setenv("POD_UID", "capture-uid")
+    monkeypatch.setenv("DYN_TCP_RPC_HOST", "capture-host")
+    monkeypatch.setenv("HF_TOKEN", "capture-token")
+    write_restore_environment(
+        monkeypatch, tmp_path, destination, extra=b"HF_TOKEN=secret\xff\0"
+    )
+    monkeypatch.setenv("SNAPSHOT_CONTROL_DIR", str(tmp_path))
+    monkeypatch.setenv(SNAPSHOT_CONTROL_DIR_ENV, str(tmp_path / "legacy"))
+
+    def parse_config():
+        for name, value in destination.items():
+            assert os.environ[name] == value
+        assert "DYN_TCP_RPC_HOST" not in os.environ
+        assert os.environ["HF_TOKEN"] == "capture-token"
+        return SimpleNamespace(
+            namespace=os.environ["DYN_NAMESPACE"],
+            discovery_backend=os.environ["DYN_DISCOVERY_BACKEND"],
+            request_plane=os.environ["DYN_REQUEST_PLANE"],
+            event_plane=os.environ["DYN_EVENT_PLANE"],
+        )
+
+    config = await refresh_snapshot_restore_config(SimpleNamespace(), parse_config)
+
+    assert config.namespace == destination["DYN_NAMESPACE"]
 
 
 def test_apply_snapshot_restore_env_applies_and_clears_values(monkeypatch, tmp_path):
@@ -54,17 +94,14 @@ def test_apply_snapshot_restore_env_applies_and_clears_values(monkeypatch, tmp_p
     monkeypatch.setenv("DYN_TCP_RESPONSE_STREAM_HOST", "192.0.2.20")
     monkeypatch.setenv("DYN_TCP_RESPONSE_STREAM_PORT", "8080")
     monkeypatch.setenv("DYN_TCP_LISTEN_BACKLOG", "128")
-    write_restore_context(
+    write_restore_environment(
         monkeypatch,
         tmp_path,
         {
             "DYN_DISCOVERY_BACKEND": "etcd",
-            "DYN_REQUEST_PLANE": None,
-            "DYN_EVENT_PLANE_HOST": None,
             "DYN_TCP_RPC_HOST": "198.51.100.15",
             "DYN_TCP_RPC_PORT": "25001",
             "DYN_TCP_RESPONSE_STREAM_HOST": "198.51.100.20",
-            "DYN_TCP_RESPONSE_STREAM_PORT": None,
             "DYN_TCP_LISTEN_BACKLOG": "8192",
             "UNSUPPORTED_ENV": "ignored",
         },
@@ -72,14 +109,15 @@ def test_apply_snapshot_restore_env_applies_and_clears_values(monkeypatch, tmp_p
 
     restored = apply_snapshot_restore_env()
 
-    assert restored == {
+    # Names the restore Pod does not set are cleared.
+    assert restored["DYN_REQUEST_PLANE"] is None
+    assert restored["DYN_EVENT_PLANE_HOST"] is None
+    assert restored["DYN_TCP_RESPONSE_STREAM_PORT"] is None
+    assert {name: value for name, value in restored.items() if value} == {
         "DYN_DISCOVERY_BACKEND": "etcd",
-        "DYN_REQUEST_PLANE": None,
-        "DYN_EVENT_PLANE_HOST": None,
         "DYN_TCP_RPC_HOST": "198.51.100.15",
         "DYN_TCP_RPC_PORT": "25001",
         "DYN_TCP_RESPONSE_STREAM_HOST": "198.51.100.20",
-        "DYN_TCP_RESPONSE_STREAM_PORT": None,
         "DYN_TCP_LISTEN_BACKLOG": "8192",
     }
     assert os.environ["DYN_DISCOVERY_BACKEND"] == "etcd"
@@ -103,7 +141,7 @@ async def test_refresh_snapshot_restore_config_reparses_runtime_fields(
         event_plane="zmq",
         engine_args=SimpleNamespace(enable_sleep_mode=True),
     )
-    write_restore_context(
+    write_restore_environment(
         monkeypatch,
         tmp_path,
         {
@@ -146,14 +184,13 @@ async def test_refresh_snapshot_restore_config_supports_async_parser(
         event_plane="zmq",
         server_args=SimpleNamespace(enable_memory_saver=True),
     )
-    write_restore_context(
+    write_restore_environment(
         monkeypatch,
         tmp_path,
         {
             "DYN_NAMESPACE": "restore-ns",
             "DYN_DISCOVERY_BACKEND": "mem",
             "DYN_REQUEST_PLANE": "tcp",
-            "DYN_EVENT_PLANE": None,
         },
     )
 
@@ -190,11 +227,7 @@ async def test_refresh_snapshot_restore_config_supports_runtime_selector(
         ),
         server_args=SimpleNamespace(enable_memory_saver=True),
     )
-    context_path = tmp_path / SNAPSHOT_RESTORE_CONTEXT_FILE
-    context_path.write_text(
-        json.dumps({"env": {"DYN_NAMESPACE": "restore-ns"}}), encoding="utf-8"
-    )
-    monkeypatch.setenv(SNAPSHOT_CONTROL_DIR_ENV, str(tmp_path))
+    write_restore_environment(monkeypatch, tmp_path, {"DYN_NAMESPACE": "restore-ns"})
 
     refreshed = await refresh_snapshot_restore_config(
         config,
@@ -224,7 +257,7 @@ async def test_refresh_snapshot_restore_config_validates_kubernetes_env(
         request_plane="nats",
         event_plane="zmq",
     )
-    write_restore_context(
+    write_restore_environment(
         monkeypatch,
         tmp_path,
         {

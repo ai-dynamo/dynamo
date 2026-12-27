@@ -492,3 +492,4 @@ watch 'curl -s localhost:8000/metrics | grep -E "(migration|rejection)"'
 - [Request Cancellation](request-cancellation-architecture.md) - Cancellation implementation
 - [Health Check Reference](../../../../reference/observability/health-checks.mdx) - Health monitoring
 - [Metrics Catalog](../../../../reference/observability/metrics-catalog.mdx) - Available metrics for monitoring
+- [Test Fault Handling](test-fault-handling.mdx) - Cause each failure by hand on one machine and read the metrics
