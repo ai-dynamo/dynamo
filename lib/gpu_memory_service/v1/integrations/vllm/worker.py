@@ -8,8 +8,10 @@ Dynamo selects this worker when ``DYN_GMS_USE_V1=true``.
 
 from __future__ import annotations
 
+import logging
 from contextlib import AbstractContextManager
 
+from gpu_memory_service.integrations.vllm.utils import configure_gms_worker_logging
 from gpu_memory_service.v1.integrations.vllm.backend import BACKEND_NAME
 from vllm.v1.worker.gpu_worker import Worker
 
@@ -24,6 +26,11 @@ class GMSV1Worker(Worker):
         return super()._get_sleep_mode_backend()
 
     def init_device(self) -> None:
+        # Spawned ranks only configure the vllm logger. In-process workers
+        # already log through Dynamo's root handlers.
+        if not logging.getLogger().handlers and logging.getLogger("vllm").handlers:
+            configure_gms_worker_logging()
+
         model_config = self.vllm_config.model_config
         if not model_config.enable_sleep_mode:
             raise RuntimeError("GMS V1 requires vLLM sleep mode")
