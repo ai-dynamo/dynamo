@@ -57,6 +57,10 @@ MRDMA and its four qualified RDMA interfaces.
   The worker containers use `IPC_LOCK` and `SYS_RESOURCE` to lock memory and raise the
   locked-memory limit. Allow 4 CPUs and 16 GiB for the frontend, plus 4 CPUs and 8 GiB for
   the AIPerf client.
+- The GB300 worker tolerations apply only to the workers. The frontend and AIPerf Job
+  each need an eligible node. If all available nodes have `nvidia.com/gpu=present:NoSchedule`
+  or `kubernetes.io/arch=arm64:NoSchedule` taints, add matching tolerations to the frontend
+  `podTemplate.spec` and the AIPerf Job's `spec.template.spec` before deployment.
 - A `shared-model-cache` PVC containing the Ultra model view, or permission to create the
   approximately 1200 GiB PVC and populate it.
 - A Hugging Face token with access to the checkpoint when populating the model cache.

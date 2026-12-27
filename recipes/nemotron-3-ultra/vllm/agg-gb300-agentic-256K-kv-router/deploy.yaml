@@ -203,8 +203,6 @@ spec:
             readOnly: true
           - name: runtime-tmp
             mountPath: "/tmp"
-          - name: dshm
-            mountPath: "/dev/shm"
         volumes:
         - name: shared-model-cache
           persistentVolumeClaim:
@@ -212,7 +210,3 @@ spec:
             readOnly: true
         - name: runtime-tmp
           emptyDir: {}
-        - name: dshm
-          emptyDir:
-            medium: Memory
-            sizeLimit: 64Gi

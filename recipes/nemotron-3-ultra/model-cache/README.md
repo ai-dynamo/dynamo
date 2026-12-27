@@ -2,18 +2,17 @@
 
 ## Required Model View
 
-Expected worker path (all B200 + H200 recipes share this):
+All Nemotron-3-Ultra profiles use the same worker path.
 
 ```text
 /opt/models/patched/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4
 ```
 
-Source repo and revision:
+The download Job uses the following Hugging Face repository.
 
 ```text
 nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4
 https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4
-revision: main, or set `MODEL_REVISION` to the release-pinned commit when provided
 ```
 
 The DGD recipes expose the same public model ID as the served model name:
@@ -37,23 +36,38 @@ ultra_v3_reasoning_parser.py
 | Manifest | Purpose |
 |---|---|
 | `model-cache.yaml` | Namespace-local PVC contract for fresh namespaces. Edit `storageClassName` for the target cluster before apply. Do not apply over an existing platform-managed `shared-model-cache` PVC because PVC storage class and capacity are immutable. |
-| `model-download.yaml` | No-GPU model population job. Downloads the pinned revision into the exact patched model path. |
+| `model-download.yaml` | No-GPU model population job. Downloads the selected revision into the exact patched model path. |
 | `model-validate.yaml` | No-GPU validation job. Fails with an actionable message if the model view is missing. |
 
 ## Usage
 
-Then dry-run and apply in the target namespace. If the namespace already has a platform-managed `shared-model-cache`, skip `model-cache.yaml`; server-side dry-run against the existing PVC may warn about immutable field changes even though the platform cache itself is valid.
+Run these commands from this directory with `NAMESPACE` set. If the cluster provides
+`shared-model-cache`, skip PVC creation. If the cache already contains the required
+revision, skip the download and run validation. The validation Job checks the model
+files but cannot confirm the checkpoint revision.
 
 ```bash
 kubectl -n "${NAMESPACE}" apply --dry-run=server -f model-cache.yaml
-kubectl -n "${NAMESPACE}" apply --dry-run=server -f model-download.yaml
-kubectl -n "${NAMESPACE}" apply --dry-run=server -f model-validate.yaml
-
 kubectl -n "${NAMESPACE}" apply -f model-cache.yaml
-kubectl -n "${NAMESPACE}" apply -f model-download.yaml
+```
+
+The download Job defaults to `main`. To reproduce the GB300 256K benchmark, use the
+checkpoint below. For other profiles, set `MODEL_REVISION` to the desired revision.
+Render the Job once so the dry run and the download use the same checkpoint.
+
+```bash
+MODEL_REVISION=02462641f13d3af838b904f48195b9bb8a1e4ebc
+kubectl set env --local -f model-download.yaml -o yaml \
+  MODEL_REVISION="${MODEL_REVISION}" > model-download.rendered.yaml
+kubectl -n "${NAMESPACE}" apply --dry-run=server -f model-download.rendered.yaml
+kubectl -n "${NAMESPACE}" apply -f model-download.rendered.yaml
 kubectl -n "${NAMESPACE}" wait --for=condition=Complete job/nemotron-ultra-model-download --timeout=12h
+```
+
+Validate the populated cache before deploying the workers.
+
+```bash
+kubectl -n "${NAMESPACE}" apply --dry-run=server -f model-validate.yaml
 kubectl -n "${NAMESPACE}" apply -f model-validate.yaml
 kubectl -n "${NAMESPACE}" wait --for=condition=Complete job/nemotron-ultra-model-validate --timeout=30m
 ```
-
-If the platform already provides `shared-model-cache`, skip `model-cache.yaml` and `model-download.yaml`, then run `model-validate.yaml` before applying a server recipe.
