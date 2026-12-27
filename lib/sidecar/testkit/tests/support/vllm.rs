@@ -66,9 +66,10 @@ impl Fixture {
         retry_interval: Duration,
     ) -> Result<(), NotServing> {
         let endpoint = GrpcEndpoint::parse(&self.server.endpoint(), "test").unwrap();
-        let pool = GrpcChannelPool::connect("test", &endpoint, GrpcTransportConfig::default(), true)
-            .await
-            .unwrap();
+        let pool =
+            GrpcChannelPool::connect("test", &endpoint, GrpcTransportConfig::default(), true)
+                .await
+                .unwrap();
         wait_until_serving(
             &pool,
             InferenceServer::<ControlledService>::NAME,
