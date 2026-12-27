@@ -20,9 +20,8 @@ pytestmark = [
 
 
 def test_long_error_and_message_stay_on_one_line(tmp_path):
-    # The output-copier sidecar reads `error:` and `message:` with
-    # `grep "^key:" | sed 's/^key: *//' | tr -d '"' | tr -d "'"`, so anything
-    # PyYAML folds onto a continuation line never reaches the DGDR condition.
+    # The output-copier sidecar reads each key with a line-oriented `grep "^key:"`,
+    # so a value PyYAML folds onto a continuation line never reaches the DGDR.
     long_error = (
         "No profiled layout fits the 8-GPU budget for Qwen/Qwen3-32B-FP8 on h200_sxm: "
         "the smallest layout that meets TTFT 600 ms and TPOT 25 ms needs 16 GPUs. "
