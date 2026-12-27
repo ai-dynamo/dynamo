@@ -171,7 +171,6 @@ class TestUploadToFs:
 
     @pytest.mark.asyncio
     async def test_upload_writes_user_path_inside_root(self, tmp_path):
-        """An ordinary per-user path is written under the root."""
         fs = get_fs((tmp_path / "media").as_uri())
         storage_path = "users/user123/generations/req/img.png"
 
