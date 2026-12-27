@@ -42,8 +42,8 @@ use std::{
 use tokio::time::timeout;
 use tokio_util::codec::FramedRead;
 
-#[path = "common/unary_metrics.rs"]
-mod unary_metrics;
+#[path = "common/request_metrics.rs"]
+mod request_metrics;
 
 #[path = "common/ports.rs"]
 mod ports;
@@ -247,14 +247,14 @@ async fn start_audio_service(
     (port, state.metrics_clone(), token, task)
 }
 
-async fn stop_audio_service(
+async fn stop_http_service(
     token: CancellationToken,
     task: tokio::task::JoinHandle<anyhow::Result<()>>,
 ) {
     token.cancel();
     timeout(std::time::Duration::from_secs(2), task)
         .await
-        .expect("audio service did not stop")
+        .expect("HTTP service did not stop")
         .unwrap()
         .unwrap();
 }
@@ -465,12 +465,39 @@ struct AlwaysFailEngine {}
 const INVALID_ARGUMENT_MESSAGE: &str =
     "Received multimodal data but multimodal processing is not enabled";
 
-/// Engine that yields a single `Backend(InvalidArgument)` error frame as the
-/// first stream event after `delay` — modeling a text-only model refusing
-/// multimodal input. A non-zero delay models a backend that fails only after
-/// the frontend's bounded peek window has elapsed.
+/// Emit a typed backend error either as the first frame or during aggregation.
+/// The disconnect tests wait until the handler is polling for the error.
+#[derive(Default)]
 struct InvalidArgumentEngine {
     delay: std::time::Duration,
+    after_data: bool,
+    waiting: Option<Arc<tokio::sync::Notify>>,
+}
+
+impl InvalidArgumentEngine {
+    fn error_stream<T: Send + Sync + 'static>(
+        &self,
+        ctx: Arc<dyn dynamo_runtime::engine::AsyncEngineContext>,
+        first: impl FnOnce() -> T,
+    ) -> ManyOut<Annotated<T>> {
+        let first = self.after_data.then(first);
+        let waiting = self.waiting.clone();
+        let delay = self.delay;
+        let worker = ctx.clone();
+        let stream = stream! {
+            if let Some(data) = first {
+                yield Annotated::from_data(data);
+            }
+            if let Some(waiting) = waiting {
+                waiting.notify_one();
+                worker.killed().await;
+            } else if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            yield invalid_argument_error_frame();
+        };
+        ResponseStream::new(Box::pin(stream), ctx)
+    }
 }
 
 /// Engine that rejects during request admission, before a response stream exists.
@@ -505,14 +532,11 @@ impl
         &self,
         request: SingleIn<NvCreateChatCompletionRequest>,
     ) -> Result<ManyOut<Annotated<NvCreateChatCompletionStreamResponse>>, Error> {
-        let (_request, context) = request.transfer(());
-        let ctx = context.context();
-        let delay = self.delay;
-        let stream = stream! {
-            tokio::time::sleep(delay).await;
-            yield invalid_argument_error_frame();
-        };
-        Ok(ResponseStream::new(Box::pin(stream), ctx))
+        Ok(self.error_stream(request.context(), || {
+            request
+                .response_generator(request.id().to_string())
+                .create_choice(0, Some("first".into()), None, None)
+        }))
     }
 }
 
@@ -528,14 +552,11 @@ impl
         &self,
         request: SingleIn<NvCreateCompletionRequest>,
     ) -> Result<ManyOut<Annotated<NvCreateCompletionResponse>>, Error> {
-        let (_request, context) = request.transfer(());
-        let ctx = context.context();
-        let delay = self.delay;
-        let stream = stream! {
-            tokio::time::sleep(delay).await;
-            yield invalid_argument_error_frame();
-        };
-        Ok(ResponseStream::new(Box::pin(stream), ctx))
+        Ok(self.error_stream(request.context(), || {
+            request
+                .response_generator(request.id().to_string())
+                .create_choice(0, Some("first".into()), None, None)
+        }))
     }
 }
 
@@ -2078,9 +2099,7 @@ async fn test_streaming_responses_returns_4xx_on_backend_invalid_argument() {
         .add_chat_completions_model(
             "invalid-arg-model",
             card.mdcsum(),
-            Arc::new(InvalidArgumentEngine {
-                delay: std::time::Duration::ZERO,
-            }),
+            Arc::new(InvalidArgumentEngine::default()),
         )
         .unwrap();
 
@@ -2122,6 +2141,116 @@ async fn test_streaming_responses_returns_4xx_on_backend_invalid_argument() {
 
 const DELAYED_ERROR_MODEL: &str = "delayed-error-model";
 
+async fn start_invalid_argument_service(
+    check: BackendErrorCheck,
+    engine: InvalidArgumentEngine,
+) -> (
+    u16,
+    Arc<Metrics>,
+    CancellationToken,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+    let (listener, port) = bind_random_port().await;
+    let service = HttpService::builder()
+        .port(port)
+        .enable_chat_endpoints(true)
+        .enable_cmpl_endpoints(true)
+        .streaming_backend_error_check(check)
+        .build()
+        .unwrap();
+    let state = service.state_clone();
+    let metrics = state.metrics_clone();
+    let card = ModelDeploymentCard::with_name_only(DELAYED_ERROR_MODEL);
+    let engine = Arc::new(engine);
+    state
+        .manager()
+        .add_chat_completions_model(DELAYED_ERROR_MODEL, card.mdcsum(), engine.clone())
+        .unwrap();
+    state
+        .manager()
+        .add_completions_model(DELAYED_ERROR_MODEL, card.mdcsum(), engine)
+        .unwrap();
+
+    let token = CancellationToken::new();
+    let task = service.spawn_with_listener(token.clone(), listener).await;
+    wait_for_service_ready(port).await;
+    (port, metrics, token, task)
+}
+
+/// A disconnect must win over a late worker error. The same error on a live
+/// connection must still reach the client as HTTP 400 and count as validation.
+#[rstest::rstest]
+#[case::completion(Endpoint::Completions, "/v1/completions", serde_json::json!({"prompt": "hi"}))]
+#[case::batch(Endpoint::Completions, "/v1/completions", serde_json::json!({"prompt": ["a", "b"]}))]
+#[case::chat(
+    Endpoint::ChatCompletions,
+    "/v1/chat/completions",
+    delayed_error_chat_body()
+)]
+#[case::responses(Endpoint::Responses, "/v1/responses", serde_json::json!({"input": "hi"}))]
+#[case::anthropic(Endpoint::AnthropicMessages, "/v1/messages", anthropic_stream_body())]
+#[tokio::test]
+async fn test_unary_backend_error_metrics(
+    #[case] endpoint: Endpoint,
+    #[case] path: &str,
+    #[case] mut body: serde_json::Value,
+    #[values(false, true)] after_data: bool,
+    #[values(false, true)] disconnect: bool,
+) {
+    let waiting = disconnect.then(|| Arc::new(tokio::sync::Notify::new()));
+    let (port, metrics, token, task) = start_invalid_argument_service(
+        BackendErrorCheck::UntilFirstEvent,
+        InvalidArgumentEngine {
+            after_data,
+            waiting: waiting.clone(),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    body["model"] = DELAYED_ERROR_MODEL.into();
+    body["stream"] = false.into();
+    let request = reqwest::Client::new()
+        .post(format!("http://localhost:{port}{path}"))
+        .json(&body)
+        .send();
+    if let Some(waiting) = waiting {
+        // Drop the pending HTTP request only once the worker reaches the gate.
+        timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                result = request => panic!("request finished before disconnect: {result:?}"),
+                _ = waiting.notified() => {}
+            }
+        })
+        .await
+        .expect("worker did not reach the error gate");
+        request_metrics::assert_cancelled(
+            &metrics,
+            DELAYED_ERROR_MODEL,
+            endpoint,
+            RequestType::Unary,
+        )
+        .await;
+    } else {
+        let response = timeout(std::time::Duration::from_secs(5), request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        compare_counter(
+            &metrics,
+            DELAYED_ERROR_MODEL,
+            &endpoint,
+            &RequestType::Unary,
+            &Status::Error,
+            &ErrorType::Validation,
+            1,
+        );
+        assert_eq!(metrics.get_inflight_count(DELAYED_ERROR_MODEL), 0);
+    }
+    stop_http_service(token, task).await;
+}
+
 /// Delay before `InvalidArgumentEngine` emits its error frame in the tests
 /// below: longer than any bounded peek window they configure, shorter than
 /// the request timeouts.
@@ -2137,33 +2266,14 @@ async fn post_streaming_with_check(
     path: &str,
     body: serde_json::Value,
 ) -> (StatusCode, String) {
-    let (listener, port) = bind_random_port().await;
-    let service = HttpService::builder()
-        .port(port)
-        .enable_chat_endpoints(true)
-        .enable_cmpl_endpoints(true)
-        .streaming_backend_error_check(check)
-        .build()
-        .unwrap();
-    let state = service.state_clone();
-
-    let token = CancellationToken::new();
-    let cancel_token = token.clone();
-    let task = tokio::spawn(async move { service.run_with_listener(token, listener).await });
-    wait_for_service_ready(port).await;
-
-    let card = ModelDeploymentCard::with_name_only(DELAYED_ERROR_MODEL);
-    let engine = Arc::new(InvalidArgumentEngine {
-        delay: BACKEND_ERROR_DELAY,
-    });
-    state
-        .manager()
-        .add_chat_completions_model(DELAYED_ERROR_MODEL, card.mdcsum(), engine.clone())
-        .unwrap();
-    state
-        .manager()
-        .add_completions_model(DELAYED_ERROR_MODEL, card.mdcsum(), engine)
-        .unwrap();
+    let (port, _, token, task) = start_invalid_argument_service(
+        check,
+        InvalidArgumentEngine {
+            delay: BACKEND_ERROR_DELAY,
+            ..Default::default()
+        },
+    )
+    .await;
 
     // Bound the headers too, not just the body: under `UntilFirstEvent` the
     // status is what the wait holds, so a regression there hangs here rather
@@ -2184,8 +2294,7 @@ async fn post_streaming_with_check(
         .expect("response body did not finish")
         .unwrap_or_default();
 
-    cancel_token.cancel();
-    task.await.unwrap().unwrap();
+    stop_http_service(token, task).await;
     (status, text)
 }
 
@@ -2969,7 +3078,7 @@ async fn test_audio_speech_streams_worker_chunks() {
     assert_eq!(second, "second");
     assert!(chunks.next().await.is_none());
 
-    stop_audio_service(cancel_token, task).await;
+    stop_http_service(cancel_token, task).await;
 }
 
 #[tokio::test]
@@ -3022,7 +3131,7 @@ async fn test_audio_speech_buffers_complete_response_with_content_length() {
         );
         assert_eq!(response.bytes().await.unwrap(), "complete-audio");
 
-        stop_audio_service(cancel_token, task).await;
+        stop_http_service(cancel_token, task).await;
     }
 }
 
@@ -3091,7 +3200,7 @@ async fn test_audio_speech_alias_meters_under_primary_model(#[case] stop: bool) 
     assert_eq!(counter(PRIMARY), 1);
     assert_eq!(counter(ALIAS), 0);
 
-    stop_audio_service(token, task).await;
+    stop_http_service(token, task).await;
 }
 
 async fn disconnect_audio_speech(
@@ -3137,13 +3246,20 @@ async fn disconnect_audio_speech(
     .await
     .expect("disconnect must cancel the engine context");
 
-    stop_audio_service(cancel_token, task).await;
+    stop_http_service(cancel_token, task).await;
     metrics
 }
 
 #[tokio::test]
 async fn test_audio_speech_disconnect_before_first_chunk_cancels_engine() {
-    disconnect_audio_speech("pcm", "b64_json", None).await;
+    let metrics = disconnect_audio_speech("pcm", "b64_json", None).await;
+    request_metrics::assert_cancelled(
+        &metrics,
+        "audio-model",
+        Endpoint::Audios,
+        RequestType::Stream,
+    )
+    .await;
 }
 
 #[rstest::rstest]
@@ -3158,7 +3274,13 @@ async fn test_audio_speech_unary_disconnect_is_metered_as_cancelled(
 ) {
     let first = status.map(|s| audio_response("id", "audio-model", "mp3", b"audio", s));
     let metrics = disconnect_audio_speech("mp3", data_source, first).await;
-    unary_metrics::assert_cancelled(&metrics, "audio-model", Endpoint::Audios).await;
+    request_metrics::assert_cancelled(
+        &metrics,
+        "audio-model",
+        Endpoint::Audios,
+        RequestType::Unary,
+    )
+    .await;
 }
 
 /// Audio engine that must not receive a request. The frontend rejects the
@@ -3403,6 +3525,7 @@ impl
 #[case::stream("wav", RequestType::Stream, false, ErrorType::Validation)]
 #[case::unary("mp3", RequestType::Unary, false, ErrorType::Validation)]
 #[case::stopped("mp3", RequestType::Unary, true, ErrorType::Cancelled)]
+#[case::stopped_stream("pcm", RequestType::Stream, true, ErrorType::Cancelled)]
 #[tokio::test]
 async fn test_audio_speech_failed_status_metrics(
     #[case] format: &str,
@@ -3444,7 +3567,7 @@ async fn test_audio_speech_failed_status_metrics(
         1,
     );
 
-    stop_audio_service(cancel_token, task).await;
+    stop_http_service(cancel_token, task).await;
 }
 
 /// Engine registered only so the classify/pooling routes resolve a model; the

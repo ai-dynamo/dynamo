@@ -22,8 +22,8 @@ use dynamo_runtime::pipeline::{
 };
 use reqwest::StatusCode;
 
-#[path = "common/unary_metrics.rs"]
-mod unary_metrics;
+#[path = "common/request_metrics.rs"]
+mod request_metrics;
 
 const MODEL: &str = "test-whisper";
 const ALIAS: &str = "test-whisper-alias";
@@ -388,6 +388,12 @@ async fn client_disconnect_cancels_transcription(#[case] send_item: bool) {
     .await
     .expect("client disconnect did not cancel transcription inference");
 
-    unary_metrics::assert_cancelled(&service.metrics, MODEL, Endpoint::Transcriptions).await;
+    request_metrics::assert_cancelled(
+        &service.metrics,
+        MODEL,
+        Endpoint::Transcriptions,
+        RequestType::Unary,
+    )
+    .await;
     service.shutdown().await;
 }

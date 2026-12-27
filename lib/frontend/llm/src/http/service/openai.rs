@@ -111,7 +111,7 @@ use dynamo_http_server::disconnect::{ConnectionHandle, create_connection_monitor
 #[cfg(test)]
 use dynamo_lora::runtime::resolve_runtime_lora_model;
 use dynamo_lora::runtime::{RuntimeLoraConfig, RuntimeLoraError, RuntimeLoraSelection};
-use dynamo_metrics::request::{CancellationLabels, Endpoint, ErrorType};
+use dynamo_metrics::request::{CancellationLabels, Endpoint, ErrorType, InflightGuard};
 use dynamo_model_card::request_template::{RequestTemplate, resolve_request_model};
 use dynamo_preprocessor::{
     PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY, REQUEST_PARSING_OPTIONS_CONTEXT_KEY,
@@ -545,6 +545,28 @@ pub(super) fn extract_error_type_from_response(response: &ErrorResponse) -> Erro
         .metric_error_type
         .clone()
         .unwrap_or_else(|| classify_error_for_metrics(response.0))
+}
+
+/// A detached worker can return an error while unwinding after a stop or kill.
+/// Keep cancellation in the metrics without changing the HTTP response.
+pub(super) fn mark_inflight_error(
+    guard: &mut InflightGuard,
+    ctx: &dyn AsyncEngineContext,
+    error_type: ErrorType,
+) {
+    guard.mark_error(if ctx.is_stopped() {
+        ErrorType::Cancelled
+    } else {
+        error_type
+    });
+}
+
+pub(super) fn mark_response_error(
+    guard: &mut InflightGuard,
+    ctx: &dyn AsyncEngineContext,
+    response: &ErrorResponse,
+) {
+    mark_inflight_error(guard, ctx, extract_error_type_from_response(response));
 }
 
 fn responses_conversion_error_response(error: anyhow::Error) -> ErrorResponse {
@@ -1913,7 +1935,7 @@ async fn completions_single(
             .await
             .map_err(|error_response| {
                 tracing::error!(request_id, "Backend error detected: {:?}", error_response);
-                inflight_guard.mark_error(extract_error_type_from_response(&error_response));
+                mark_response_error(&mut inflight_guard, ctx.as_ref(), &error_response);
                 error_response
             })?;
 
@@ -1927,7 +1949,7 @@ async fn completions_single(
                     e,
                     &format!("Failed to fold completions stream for {request_id}"),
                 );
-                inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+                mark_response_error(&mut inflight_guard, ctx.as_ref(), &err_response);
                 err_response
             })?;
 
@@ -2304,7 +2326,7 @@ async fn completions_batch(
                     e,
                     &format!("Failed to fold completions stream for {request_id}"),
                 );
-                inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+                mark_response_error(&mut inflight_guard, ctx.as_ref(), &err_response);
                 err_response
             })?;
 
@@ -5186,7 +5208,7 @@ async fn chat_completions(
             .await
             .map_err(|error_response| {
                 tracing::error!(request_id, "Backend error detected: {:?}", error_response);
-                inflight_guard.mark_error(extract_error_type_from_response(&error_response));
+                mark_response_error(&mut inflight_guard, ctx.as_ref(), &error_response);
                 error_response
             })?;
 
@@ -5201,7 +5223,7 @@ async fn chat_completions(
                         e,
                         "Failed to parse chat completion response",
                     );
-                    inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+                    mark_response_error(&mut inflight_guard, ctx.as_ref(), &err_response);
                     err_response
                 })?;
 
@@ -5209,14 +5231,14 @@ async fn chat_completions(
             .project_response(&mut response)
             .map_err(|error| {
                 let response = ErrorMessage::from_anyhow(error, "Invalid custom tool output");
-                inflight_guard.mark_error(extract_error_type_from_response(&response));
+                mark_response_error(&mut inflight_guard, ctx.as_ref(), &response);
                 response
             })?;
 
         if let Some(allowlist) = allowed_tools {
             allowlist.validate_response(&response).map_err(|error| {
                 let response = ErrorMessage::from_anyhow(error, "Invalid tool call output");
-                inflight_guard.mark_error(extract_error_type_from_response(&response));
+                mark_response_error(&mut inflight_guard, ctx.as_ref(), &response);
                 response
             })?;
         }
@@ -6047,7 +6069,7 @@ async fn responses(
             .await
             .map_err(|error_response| {
                 tracing::error!(request_id, "Backend error detected: {:?}", error_response);
-                inflight_guard.mark_error(extract_error_type_from_response(&error_response));
+                mark_response_error(&mut inflight_guard, ctx.as_ref(), &error_response);
                 error_response
             })?;
 
@@ -6059,7 +6081,7 @@ async fn responses(
                         e,
                         "Failed to fold responses stream",
                     );
-                    inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+                    mark_response_error(&mut inflight_guard, ctx.as_ref(), &err_response);
                     err_response
                 })?;
 
@@ -6074,7 +6096,7 @@ async fn responses(
                     );
                     let err_response =
                         ErrorMessage::internal_server_error("Failed to convert internal response");
-                    inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+                    mark_response_error(&mut inflight_guard, ctx.as_ref(), &err_response);
                     err_response
                 })?;
 
@@ -7355,12 +7377,6 @@ async fn audio_speech(
 
     let ctx = request.context();
     inflight.mark_error(ErrorType::Cancelled);
-    // A unary worker can still report an error while unwinding after a disconnect.
-    let mut mark_error = |error_type| {
-        if streams_audio_chunks || !ctx.is_stopped() {
-            inflight.mark_error(error_type);
-        }
-    };
     let stream = engine.generate(request).await.map_err(|e| {
         if dynamo_error::request_was_rejected(e.as_ref()) {
             state
@@ -7368,14 +7384,14 @@ async fn audio_speech(
                 .inc_rejection(&metric_model, dynamo_metrics::request::Endpoint::Audios);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to generate audio");
-        mark_error(extract_error_type_from_response(&err_response));
+        mark_response_error(&mut inflight, ctx.as_ref(), &err_response);
         err_response
     })?;
 
     let stream = check_for_backend_error(stream, BackendErrorCheck::UntilFirstEvent)
         .await
         .inspect_err(|error_response| {
-            mark_error(extract_error_type_from_response(error_response));
+            mark_response_error(&mut inflight, ctx.as_ref(), error_response);
         })?;
 
     let mut http_queue_guard = Some(http_queue_guard);
@@ -7394,7 +7410,7 @@ async fn audio_speech(
                 let err_response = ErrorMessage::internal_server_error(
                     "Audio stream ended without producing data",
                 );
-                inflight.mark_error(extract_error_type_from_response(&err_response));
+                mark_response_error(&mut inflight, ctx.as_ref(), &err_response);
                 return Err(err_response);
             };
             let annotated = annotated.ok().map_err(|e| {
@@ -7402,14 +7418,14 @@ async fn audio_speech(
                     "Audio stream failed before producing data",
                     e.to_string(),
                 );
-                inflight.mark_error(extract_error_type_from_response(&err_response));
+                mark_response_error(&mut inflight, ctx.as_ref(), &err_response);
                 err_response
             })?;
             let Some(response) = annotated.data else {
                 continue;
             };
             if response.status == "failed" {
-                inflight.mark_error(ErrorType::Validation);
+                mark_inflight_error(&mut inflight, ctx.as_ref(), ErrorType::Validation);
                 return Ok((StatusCode::BAD_REQUEST, Json(response)).into_response());
             }
             if !response.data.is_empty() {
@@ -7427,13 +7443,13 @@ async fn audio_speech(
                 "Failed to decode audio stream",
                 e,
             );
-            inflight.mark_error(extract_error_type_from_response(&err_response));
+            mark_response_error(&mut inflight, ctx.as_ref(), &err_response);
             err_response
         })?;
         if first_chunks.is_empty() {
             let err_response =
                 ErrorMessage::internal_server_error("Audio response did not contain data");
-            inflight.mark_error(extract_error_type_from_response(&err_response));
+            mark_response_error(&mut inflight, ctx.as_ref(), &err_response);
             return Err(err_response);
         }
 
@@ -7514,13 +7530,13 @@ async fn audio_speech(
         .map_err(|e| {
             let err_response =
                 ErrorMessage::from_anyhow(anyhow::Error::new(e), "Failed to fold audio stream");
-            mark_error(extract_error_type_from_response(&err_response));
+            mark_response_error(&mut inflight, ctx.as_ref(), &err_response);
             err_response
         })?;
 
     if response.status == "failed" {
         let response = (StatusCode::BAD_REQUEST, Json(response)).into_response();
-        mark_error(ErrorType::Validation);
+        mark_inflight_error(&mut inflight, ctx.as_ref(), ErrorType::Validation);
         return Ok(response);
     }
 
@@ -7535,13 +7551,13 @@ async fn audio_speech(
                 "Failed to decode audio response",
                 e,
             );
-            mark_error(extract_error_type_from_response(&err_response));
+            mark_response_error(&mut inflight, ctx.as_ref(), &err_response);
             err_response
         })?;
         if chunks.is_empty() {
             let err_response =
                 ErrorMessage::internal_server_error("Audio response did not contain data");
-            mark_error(extract_error_type_from_response(&err_response));
+            mark_response_error(&mut inflight, ctx.as_ref(), &err_response);
             return Err(err_response);
         }
 
@@ -7559,7 +7575,7 @@ async fn audio_speech(
                     "Failed to build audio response",
                     e.to_string(),
                 );
-                mark_error(extract_error_type_from_response(&err_response));
+                mark_response_error(&mut inflight, ctx.as_ref(), &err_response);
                 err_response
             })?
     } else {

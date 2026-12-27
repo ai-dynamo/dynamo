@@ -64,7 +64,9 @@ use dynamo_model_card::request_template::{RequestTemplate, resolve_request_model
 // Re-use helpers from the openai module (sibling under service/)
 use super::error::invalid_argument;
 use super::metadata::{attach_x_request_id, extract_metadata_from_http};
-use super::openai::{get_or_create_request_id, warn_nvext_disabled};
+use super::openai::{
+    get_or_create_request_id, mark_inflight_error, mark_response_error, warn_nvext_disabled,
+};
 use dynamo_error::http::{
     ClientErrorAction, SanitizedError, find_canonical_error_in_chain, http_action_for_error,
 };
@@ -1024,9 +1026,7 @@ async fn anthropic_messages(
         let stream_with_check = super::openai::check_for_backend_error(engine_stream, check)
             .await
             .map_err(|error_response| {
-                inflight_guard.mark_error(super::openai::extract_error_type_from_response(
-                    &error_response,
-                ));
+                mark_response_error(&mut inflight_guard, ctx.as_ref(), &error_response);
                 anthropic_backend_error_response(error_response)
             })?;
 
@@ -1058,7 +1058,7 @@ async fn anthropic_messages(
                     } else {
                         super::openai::metric_error_type_for_class(error.class())
                     };
-                    inflight_guard.mark_error(error_type);
+                    mark_inflight_error(&mut inflight_guard, ctx.as_ref(), error_type);
                     anthropic_non_streaming_aggregation_error(error)
                 })?;
 
