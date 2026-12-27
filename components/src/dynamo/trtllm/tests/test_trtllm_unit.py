@@ -273,8 +273,6 @@ def test_config_rejects_removed_kvbm_connector(monkeypatch):
     monkeypatch.delenv("DYN_CONNECTOR", raising=False)
     config_none = parse_args(["--connector", "none"])
     assert config_none.connector == ["none"]
-    assert config_none.has_connector("none") is True
-    assert config_none.has_connector("kvbm") is False
 
     with pytest.raises(ValueError, match="KVBM integration has been removed"):
         parse_args(["--connector", "kvbm"])

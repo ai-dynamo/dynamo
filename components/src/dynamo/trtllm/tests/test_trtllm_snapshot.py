@@ -37,7 +37,6 @@ def _snapshot_config(**overrides):
         "disaggregation_mode": DisaggregationMode.AGGREGATED,
         "encode_endpoint": "",
         "frontend_decoding": False,
-        "has_connector": lambda name: False,
     }
     values.update(overrides)
     return SimpleNamespace(**values)
