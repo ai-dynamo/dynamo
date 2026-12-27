@@ -329,7 +329,7 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
                     );
                     return;
                 };
-                let (expired_request_ids, load) = {
+                let load = {
                     let slot = &table.slots[idx];
                     let mut seq = slot.sequences.write();
                     let outcome = seq.add_request_with_prefill_tracking(
@@ -347,10 +347,14 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
                             outcome.membership_delta,
                             load,
                         );
-                    (outcome.expired_request_ids, load)
+                    self.forget_expired_requests(
+                        event_worker,
+                        &mut seq,
+                        &outcome.expired_request_ids,
+                    );
+                    load
                 };
                 drop(table);
-                self.forget_expired_requests(&expired_request_ids);
                 let prefilled_booking = (pending_event
                     == Some(PendingWorkerEvent::MarkPrefillCompleted))
                 .then(|| booking.clone());

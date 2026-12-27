@@ -1120,8 +1120,8 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
         let (completion, load) = {
             let table = self.workers.read();
             let Some(&idx) = table.index.get(&worker) else {
-                drop(table);
                 return Err(self.stale_request_not_found(
+                    &table,
                     request_id,
                     worker,
                     "mark_prefill_completed",
@@ -1243,8 +1243,12 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
         let load = {
             let table = self.workers.read();
             let Some(&idx) = table.index.get(&worker) else {
-                drop(table);
-                return Err(self.stale_request_not_found(request_id, worker, "add_output_block"));
+                return Err(self.stale_request_not_found(
+                    &table,
+                    request_id,
+                    worker,
+                    "add_output_block",
+                ));
             };
             let mut seq = table.slots[idx].sequences.write();
             if !seq.add_output_blocks(request_id, 1, decay_fraction) {
@@ -1510,13 +1514,22 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
 
     /// Count the requests the expiry guard removed and drop them from the request index.
     /// Every path that drains `expired_request_ids` ends here, so none can skip the count.
-    pub(super) fn forget_expired_requests(&self, expired: &HashSet<RequestId>) {
+    ///
+    /// Callers must pass the write-locked `ActiveSequences` for `worker` so `force_expiry()`
+    /// and index cleanup stay under that slot's write lock.
+    pub(super) fn forget_expired_requests(
+        &self,
+        worker: WorkerWithDpRank,
+        _sequences: &mut ActiveSequences,
+        expired: &HashSet<RequestId>,
+    ) {
         if expired.is_empty() {
             return;
         }
         self.expired_requests
             .fetch_add(expired.len() as u64, Ordering::Relaxed);
-        self.request_index.remove_requests(expired);
+        self.request_index
+            .remove_requests_if_worker(worker, expired);
     }
 
     /// Force expire stale requests across all workers (one-shot).
@@ -1541,7 +1554,7 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
                     load,
                 );
                 removed_request_count += outcome.expired_request_ids.len();
-                self.forget_expired_requests(&outcome.expired_request_ids);
+                self.forget_expired_requests(slot.worker, &mut seq, &outcome.expired_request_ids);
                 self.publish_worker_load_snapshot(slot.worker, load, now);
             }
         }
@@ -1625,7 +1638,7 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
 
         let mut attempted_lazy_registration = false;
 
-        let (expired_request_ids, load, attempt_id) = loop {
+        let (load, attempt_id) = loop {
             let table = self.workers.read();
             let Some(&idx) = table.index.get(&worker) else {
                 drop(table);
@@ -1659,10 +1672,9 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
                 outcome.membership_delta,
                 load,
             );
-            break (outcome.expired_request_ids, load, attempt_id);
+            self.forget_expired_requests(worker, &mut seq, &outcome.expired_request_ids);
+            break (load, attempt_id);
         };
-
-        self.forget_expired_requests(&expired_request_ids);
 
         self.publish_worker_load_snapshot(worker, load, decay_now);
 
@@ -1671,12 +1683,16 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
 
     fn stale_request_not_found(
         &self,
+        _table: &WorkerTable,
         request_id: &RequestId,
         worker: WorkerWithDpRank,
         operation: &'static str,
     ) -> SequenceError {
-        if self.request_index.worker_for(request_id) == Some(worker) {
-            self.request_index.remove_request(request_id);
+        if self
+            .request_index
+            .remove_request_if_worker(request_id, worker)
+            .is_some()
+        {
             tracing::warn!(
                 %request_id,
                 ?worker,
@@ -1711,8 +1727,12 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
         let load = {
             let table = self.workers.read();
             let Some(&idx) = table.index.get(&worker) else {
-                drop(table);
-                return Err(self.stale_request_not_found(request_id, worker, "free_or_mutate"));
+                return Err(self.stale_request_not_found(
+                    &table,
+                    request_id,
+                    worker,
+                    "free_or_mutate",
+                ));
             };
             let slot = &table.slots[idx];
             let mut seq = slot.sequences.write();
@@ -3021,6 +3041,23 @@ mod tests {
 
             assert_eq!(sequences.expired_requests(), 1, "{path}");
             assert_eq!(sequences.request_worker("never-freed"), None, "{path}");
+
+            let now = Instant::now();
+            let retry_attempt = sequences
+                .add_request_admitted(unloaded_sequence_request("never-freed", worker), now)
+                .unwrap();
+            assert_eq!(
+                sequences.request_worker("never-freed"),
+                Some(worker),
+                "{path}"
+            );
+            assert_eq!(
+                sequences
+                    .free_if_booking(&"never-freed".to_string(), worker, retry_attempt, now)
+                    .unwrap(),
+                LifecycleMutationOutcome::Applied,
+                "{path}"
+            );
         }
     }
 
@@ -4371,5 +4408,65 @@ mod tests {
                 .unknown_requests(),
             0
         );
+    }
+
+    #[test]
+    fn forget_expired_requests_keeps_live_booking_on_other_worker() {
+        let sequences = make_multi_sequences();
+        let worker_a = WorkerWithDpRank::new(1, 0);
+        let worker_b = WorkerWithDpRank::new(2, 0);
+        let now = Instant::now();
+        sequences
+            .add_request(
+                SequenceRequest {
+                    request_id: "req-1".to_string(),
+                    token_sequence: Some(vec![1, 2, 3]),
+                    track_prefill_tokens: true,
+                    expected_output_tokens: None,
+                    prefill_load_hint: tracking_hint(12),
+                    worker: worker_b,
+                },
+                now,
+            )
+            .unwrap();
+
+        let expired = HashSet::from(["req-1".to_string()]);
+        {
+            let table = sequences.workers.read();
+            let idx = table.index[&worker_a];
+            let mut seq = table.slots[idx].sequences.write();
+            sequences.forget_expired_requests(worker_a, &mut seq, &expired);
+        }
+
+        assert_eq!(sequences.request_worker("req-1"), Some(worker_b));
+        assert_eq!(
+            sequences.free(&"req-1".to_string(), now).unwrap(),
+            LifecycleMutationOutcome::Applied
+        );
+        sequences.assert_completely_drained(now);
+    }
+
+    #[test]
+    fn stale_request_not_found_keeps_live_booking_on_other_worker() {
+        let sequences = make_multi_sequences();
+        let worker_a = WorkerWithDpRank::new(1, 0);
+        let worker_b = WorkerWithDpRank::new(2, 0);
+        let now = Instant::now();
+        let req_id = "req-1".to_string();
+        sequences
+            .add_request(unloaded_sequence_request(&req_id, worker_b), now)
+            .unwrap();
+
+        let err = {
+            let table = sequences.workers.read();
+            sequences.stale_request_not_found(&table, &req_id, worker_a, "test")
+        };
+        assert!(matches!(err, SequenceError::RequestNotFound { .. }));
+        assert_eq!(sequences.request_worker(&req_id), Some(worker_b));
+        assert_eq!(
+            sequences.free(&req_id, now).unwrap(),
+            LifecycleMutationOutcome::Applied
+        );
+        sequences.assert_completely_drained(now);
     }
 }
