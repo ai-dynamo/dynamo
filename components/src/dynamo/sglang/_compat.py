@@ -253,16 +253,23 @@ def sglang_dsa_supports_decode_context_parallel(server_args: Any) -> bool | None
     return True
 
 
-def sglang_uses_ssm_state(model_config: Any) -> bool:
-    """Return SGLang's ``uses_ssm_state(model_config)``.
+def sglang_tree_holds_ssm_state(model_config: Any, server_args: Any) -> bool:
+    """Return whether SGLang's radix tree holds the model's recurrent state.
 
-    SGLang gives the radix tree a Mamba component exactly when this holds.
+    It does for every model that ``uses_ssm_state()``, except on a decode server
+    whose tree is state-free: that one holds the KV cache only (SGLang 1.0+).
     Deferred: ``kv_cache_builder`` imports the KV pools and the radix cache, and
     this compatibility module is also collected on CPU-only CI hosts.
     """
     from sglang.srt.mem_cache.kv_cache_builder import uses_ssm_state
 
-    return bool(uses_ssm_state(model_config))
+    if not uses_ssm_state(model_config):
+        return False
+    try:
+        from sglang.srt.arg_groups.model_override_base import decode_state_free_radix_of
+    except ImportError:
+        return True
+    return not decode_state_free_radix_of(server_args)
 
 
 def publish_server_args(server_args: Any, *, role: str) -> None:

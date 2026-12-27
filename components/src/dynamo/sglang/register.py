@@ -46,8 +46,8 @@ from dynamo.sglang._compat import (
     filter_supported_async_generate_kwargs,
     sglang_mm_routing_mode,
     sglang_request_token_limit,
+    sglang_tree_holds_ssm_state,
     sglang_uses_mla_backend,
-    sglang_uses_ssm_state,
     supports_disagg_prefill_cancel_anytime,
     supports_full_assistant_ebnf,
 )
@@ -609,18 +609,21 @@ def _get_mooncake_runtime_data(server_args: ServerArgs) -> Optional[dict[str, An
 
 
 def _eagle_enabled_for(
-    speculative_algorithm: Optional[str], model_config: Any = None
+    speculative_algorithm: Optional[str],
+    model_config: Any = None,
+    server_args: Any = None,
 ) -> bool:
     """Whether to publish ``ModelRuntimeConfig.enable_eagle``: does sglang bigram-key KV events?
 
     The KV router uses ``enable_eagle`` to bigram-align the frontend's prompt-block hashes, so it
     must follow the radix tree's own rule (``srt/mem_cache/unified_cache/unified_tree_core.py``):
-    bigram keys only when ``SpeculativeAlgorithm.is_eagle()`` holds AND the tree has no Mamba
-    component. sglang adds that component exactly when ``uses_ssm_state(model_config)`` holds, so
-    hybrid linear-attention models (Qwen3-Next, Qwen3.5, Nemotron-H, Kimi-Linear, ...) publish
-    single-token keys even under EAGLE/MTP. ``is_eagle()`` covers every eagle variant -- currently
-    EAGLE, EAGLE3, FROZEN_KV_MTP. (NEXTN/EAGLE are normalized to EAGLE/FROZEN_KV_MTP in ServerArgs
-    before we see them.) Without ``model_config`` only ``is_eagle()`` is checked.
+    bigram keys only when ``SpeculativeAlgorithm.is_eagle()`` holds AND the tree holds no
+    recurrent state. Hybrid linear-attention models (Qwen3-Next, Qwen3.5, Nemotron-H,
+    Kimi-Linear, ...) keep that state in the tree, so they publish single-token keys even under
+    EAGLE/MTP, except on a state-free decode server (``sglang_tree_holds_ssm_state``).
+    ``is_eagle()`` covers every eagle variant -- currently EAGLE, EAGLE3, FROZEN_KV_MTP.
+    (NEXTN/EAGLE are normalized to EAGLE/FROZEN_KV_MTP in ServerArgs before we see them.)
+    Without ``model_config`` only ``is_eagle()`` is checked.
     """
     try:
         is_eagle = SpeculativeAlgorithm.from_string(speculative_algorithm).is_eagle()
@@ -640,12 +643,12 @@ def _eagle_enabled_for(
     if not is_eagle or model_config is None:
         return is_eagle
     try:
-        return not sglang_uses_ssm_state(model_config)
+        return not sglang_tree_holds_ssm_state(model_config, server_args)
     except Exception as e:
         # Same graceful degradation as above. Keep the is_eagle()-only answer this function gave
         # before it looked at the model; that is wrong only for hybrid linear-attention models.
         logging.warning(
-            "Could not tell whether the model keeps SSM state: %s; deriving enable_eagle from "
+            "Could not tell whether the radix tree holds SSM state: %s; deriving enable_eagle from "
             "speculative_algorithm %r alone.",
             e,
             speculative_algorithm,
@@ -816,7 +819,7 @@ async def get_runtime_config(
     # The tokenizer manager's ModelConfig comes from the same server args as the scheduler's,
     # which decides the radix tree's KV-event hash mode. Encode-only workers have no engine.
     model_config = engine.tokenizer_manager.model_config if engine is not None else None
-    if _eagle_enabled_for(server_args.speculative_algorithm, model_config):
+    if _eagle_enabled_for(server_args.speculative_algorithm, model_config, server_args):
         runtime_config.enable_eagle = True
 
     spec_decode_runtime_data = get_spec_decode_runtime_data(server_args)

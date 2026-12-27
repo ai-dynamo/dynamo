@@ -186,7 +186,7 @@ def test_eagle_enabled_for_hybrid_linear_attention_model(
     # (Qwen3-Next) under EAGLE/MTP publishes single-token keys, so enable_eagle must stay off or
     # the router's bigram prompt hashes never match the worker's events.
     # Lazy imports for the same collection reason as above; the configs need no download.
-    from sglang.srt.configs import Qwen3NextConfig
+    from sglang.srt.configs.qwen3_next import Qwen3NextConfig
     from transformers import LlamaConfig
 
     # The ModelConfig fields sglang's uses_ssm_state() reads.
@@ -199,12 +199,39 @@ def test_eagle_enabled_for_hybrid_linear_attention_model(
     assert register._eagle_enabled_for(speculative_algorithm, model_config) is expected
 
 
+@pytest.mark.parametrize("state_free", [True, False])
+def test_eagle_enabled_for_state_free_decode_tree(register, state_free):
+    # A decode server can keep a hybrid model's recurrent state out of its radix tree. That tree
+    # has bigram keys again, so enable_eagle follows is_eagle() there.
+    from sglang.srt.configs.qwen3_next import Qwen3NextConfig
+
+    overrides = pytest.importorskip("sglang.srt.arg_groups.model_override_base")
+    if not hasattr(overrides, "decode_state_free_radix_of"):
+        pytest.skip("this sglang has no state-free decode tree")
+    model_config = SimpleNamespace(
+        hf_config=Qwen3NextConfig(),
+        linear_attn_registry_result=None,
+        is_draft_model=False,
+    )
+    # The ServerArgs fields sglang's decode_state_free_radix_of() reads.
+    server_args = SimpleNamespace(
+        disaggregation_mode="decode",
+        disaggregation_decode_enable_radix_cache=True,
+        disable_radix_cache=False,
+        decode_state_free_radix_default=state_free,
+    )
+
+    assert register._eagle_enabled_for("EAGLE", model_config, server_args) is state_free
+
+
 def test_eagle_enabled_for_keeps_is_eagle_when_ssm_check_raises(register, monkeypatch):
     # A check that raises keeps the is_eagle()-only answer instead of crashing registration.
-    def fake_uses_ssm_state(_model_config):
+    def fake_tree_holds_ssm_state(_model_config, _server_args):
         raise AttributeError("hf_config")
 
-    monkeypatch.setattr(register, "sglang_uses_ssm_state", fake_uses_ssm_state)
+    monkeypatch.setattr(
+        register, "sglang_tree_holds_ssm_state", fake_tree_holds_ssm_state
+    )
 
     assert register._eagle_enabled_for("EAGLE", SimpleNamespace()) is True
 
