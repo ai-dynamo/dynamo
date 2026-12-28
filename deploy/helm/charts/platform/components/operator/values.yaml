@@ -187,6 +187,10 @@ dynamo:
       frontendPath: /metrics
       # -- Extra labels to add to every PodMonitor resource.
       labels: {}
+      # -- Pod labels to copy onto every sample scraped by the worker PodMonitor.
+      # Keep this list small and low-cardinality because each label is added to
+      # every worker metric series. Labels must be present on the scraped Pods.
+      workerPodTargetLabels: []
       # -- Enable the NIXL telemetry metrics collection on workers.
       # Requires workers with NIXL_TELEMETRY_ENABLE=y in their environment
       nixlTelemetry: false

@@ -82,6 +82,42 @@ When enabled, the chart creates these PodMonitors:
 
 Each endpoint matches on a named container port, so a pod that does not declare that port produces no scrape target for it rather than a failing one.
 
+### Add Pod labels to worker metrics
+
+To retain deployment context with worker metrics, configure the platform chart to copy selected Pod labels to the metrics scraped by `dynamo-worker`. For example, add this label to a worker's existing Pod template in a `v1beta1` DynamoGraphDeployment configured for tensor parallelism of 2:
+
+```yaml
+spec:
+  components:
+  - name: MyWorker
+    podTemplate:
+      metadata:
+        labels:
+          tensor_parallel_size: "2"
+      # Keep the worker's existing podTemplate.spec here.
+```
+
+Then set this Helm value:
+
+```yaml
+dynamo-operator:
+  dynamo:
+    metrics:
+      podMonitors:
+        workerPodTargetLabels:
+          - tensor_parallel_size
+```
+
+Use the value when installing or upgrading the platform chart. Verify that the generated worker Pods have the label; the chart does not create it. With vLLM generation metrics enabled and scraped, the following query groups output tokens per second by the label:
+
+```promql
+sum by (tensor_parallel_size) (rate(vllm:generation_tokens_total[5m]))
+```
+
+The default list is empty. The configured labels apply to all endpoints of `dynamo-worker`, including sidecars, but not to other PodMonitors or independently scraped exporters such as DCGM. The labels describe metadata supplied by the deployer, not the configuration observed by an engine; keep them aligned with the engine arguments, and do not use them to infer live elastic state. A Pod label also cannot distinguish engines with different configurations in the same Pod. Only samples scraped after enabling the option carry these labels; existing samples are unchanged and remain available according to the Prometheus retention policy.
+
+Select only a few stable, low-cardinality labels and avoid names that collide with existing metric labels. Adding labels increases per-series metadata and index costs. Changing their values creates new time series, increasing storage over the retention period.
+
 A frontend can move its own Prometheus endpoint by setting `DYN_HTTP_SVC_METRICS_PATH`. When it does, set `dynamo-operator.dynamo.metrics.podMonitors.frontendPath` to the same value. It defaults to `/metrics` and applies only to the two endpoints that scrape a frontend HTTP service: the `dynamo-frontend` monitor and the `dynamo-worker` sidecar endpoint on port `http`. The `engine-http` endpoint has its own `engineMetricsPath`. The remaining endpoints scrape the system status server, which always serves `/metrics`.
 
 > [!WARNING]

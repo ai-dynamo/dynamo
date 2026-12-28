@@ -74,6 +74,10 @@ spec:
   namespaceSelector:
     any: true
   {{- end }}
+  {{- with .Values.dynamo.metrics.podMonitors.workerPodTargetLabels }}
+  podTargetLabels:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   podMetricsEndpoints:
   - interval: 5s
     path: /metrics
