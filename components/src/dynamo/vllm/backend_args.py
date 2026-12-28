@@ -239,8 +239,8 @@ class DynamoVllmArgGroup(ArgGroup):
             flag_name="--embedding-transfer-mode",
             env_var="DYN_VLLM_EMBEDDING_TRANSFER_MODE",
             default=EmbeddingTransferMode.NIXL_WRITE.value,
-            help="Worker embedding transfer mode: 'local' (default, local file system), "
-            "'nixl-write' (NIXL transfer with WRITE), or 'nixl-read' (NIXL transfer with READ).",
+            help="Worker embedding transfer mode: 'nixl-write' (default, NIXL transfer with WRITE), "
+            "'nixl-read' (NIXL transfer with READ), or 'local' (local file system).",
             choices=[m.value for m in EmbeddingTransferMode],
         )
 
