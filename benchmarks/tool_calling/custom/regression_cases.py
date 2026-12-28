@@ -15,6 +15,7 @@ from typing import Any, Callable
 _APIS = ("chat_completions", "responses")
 _QWEN_PROFILES = ("qwen3_coder", "qwen3_coder_xml")
 _MUSE_PROFILES = ("muse_glimmer", "muse_spark", "muse_spark_open")
+_GLM_PROFILES = ("glm5", "glm47")
 _CATALOG_TOKEN = "CATALOG_QUARTZ_73"
 _ALLOWED_REFS = (
     "https://github.com/ai-dynamo/dynamo/pull/18429",
@@ -23,6 +24,7 @@ _ALLOWED_REFS = (
 _REGEX_REFS = ("https://github.com/ai-dynamo/dynamo/pull/17513",)
 _QWEN_REFS = ("https://github.com/ai-dynamo/frontend-crates/pull/570",)
 _MUSE_REFS = ("https://github.com/ai-dynamo/frontend-crates/pull/644",)
+_GLM_REFS = ("https://github.com/ai-dynamo/frontend-crates/pull/883",)
 _MEDIA_REFS = ("https://github.com/ai-dynamo/frontend-crates/pull/283",)
 _RESULT_ORDER_REFS = ("https://github.com/ai-dynamo/frontend-crates/pull/753",)
 _MEDIA_ORDER_REFS = (*_MEDIA_REFS, *_RESULT_ORDER_REFS)
@@ -36,6 +38,7 @@ _MUSE_IDS = (
     "regression_muse_quoted_string_decoded_constraints",
     "regression_muse_marker_string_stays_one_argument",
 )
+_GLM_IDS = ("regression_glm_literal_lt_keeps_argument_types",)
 _VISION_IDS = (
     "regression_tool_images_in_order",
     "regression_tool_images_reverse_order",
@@ -66,11 +69,13 @@ def profile_regression_case_ids(profile: str) -> tuple[str, ...]:
     """Return family-only IDs; complete profiles also need the shared IDs."""
 
     if profile == "all":
-        return (*_QWEN_IDS, *_MUSE_IDS)
+        return (*_QWEN_IDS, *_MUSE_IDS, *_GLM_IDS)
     if profile in _QWEN_PROFILES:
         return _QWEN_IDS
     if profile in _MUSE_PROFILES:
         return _MUSE_IDS
+    if profile in _GLM_PROFILES:
+        return _GLM_IDS
     return ()
 
 
@@ -387,6 +392,60 @@ def _color_image_url(color: str) -> str:
         )
     )
     return "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+
+
+def _literal_lt_cases(case_factory: Callable[..., Any]) -> tuple[Any, ...]:
+    schema = {
+        "type": "object",
+        "properties": {
+            "cond": {
+                "anyOf": [
+                    {"type": "string"},
+                    {
+                        "type": "object",
+                        "properties": {"op": {"type": "string", "enum": ["<", ">"]}},
+                        "required": ["op"],
+                        "additionalProperties": False,
+                    },
+                ]
+            },
+            "limits": {
+                "type": "object",
+                "properties": {"<": {"type": "integer"}},
+                "required": ["<"],
+                "additionalProperties": False,
+            },
+        },
+        "required": ["cond", "limits"],
+        "additionalProperties": False,
+    }
+    return (
+        case_factory(
+            case_id=_GLM_IDS[0],
+            description="a literal < keeps an object argument and an integer under the < key",
+            messages=(
+                {
+                    "role": "user",
+                    "content": (
+                        "Call set_rule exactly once. Set cond to the JSON object "
+                        '{"op": "<"} and limits to the JSON object {"<": 12}.'
+                    ),
+                },
+            ),
+            tools=(_function("set_rule", schema),),
+            tool_choice="auto",
+            parallel_tool_calls=False,
+            exact_tool_calls=1,
+            expected_tool_calls=(
+                {
+                    "name": "set_rule",
+                    "arguments": {"cond": {"op": "<"}, "limits": {"<": 12}},
+                },
+            ),
+            regression_refs=_GLM_REFS,
+            profiles=_GLM_PROFILES,
+        ),
+    )
 
 
 def _media_identity_cases(case_factory: Callable[..., Any]) -> tuple[Any, ...]:
@@ -722,6 +781,8 @@ def build_regression_cases(
         cases.extend(_empty_argument_cases(case_factory))
     if profile == "all" or profile in _MUSE_PROFILES:
         cases.extend(_string_cases(case_factory))
+    if profile == "all" or profile in _GLM_PROFILES:
+        cases.extend(_literal_lt_cases(case_factory))
     cases.extend(_media_identity_cases(case_factory))
     cases.extend(_media_order_cases(case_factory))
     return tuple(cases)

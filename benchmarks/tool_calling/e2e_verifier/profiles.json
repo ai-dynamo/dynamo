@@ -102,6 +102,7 @@
             "regression_qwen_escaped_ref_requires_arguments"
           ],
           "glm5": [
+            "regression_glm_literal_lt_keeps_argument_types",
             "regression_guided_choice_answer_in_content",
             "regression_guided_grammar_answer_in_content",
             "regression_guided_json_answer_in_content",
@@ -109,6 +110,7 @@
             "regression_response_format_answer_in_content"
           ],
           "glm47": [
+            "regression_glm_literal_lt_keeps_argument_types",
             "regression_guided_choice_answer_in_content",
             "regression_guided_grammar_answer_in_content",
             "regression_guided_json_answer_in_content",
