@@ -41,6 +41,7 @@ class SamplingOptions(BaseModel):
     use_beam_search: Optional[bool] = None
     length_penalty: Optional[float] = None
     seed: Optional[int] = None
+    watermarking: Optional[bool] = None
     # Keys arrive as int on the msgpack request plane and as str on JSON; lax mode coerces both.
     logit_bias: Optional[Dict[int, float]] = None
 

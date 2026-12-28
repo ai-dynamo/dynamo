@@ -182,6 +182,14 @@ fn unsupported_requests_are_rejected_before_dispatch() {
             "beam search",
         ),
         (
+            |r| r.sampling_options.watermarking = Some(false),
+            "watermarking",
+        ),
+        (
+            |r| r.sampling_options.watermarking = Some(true),
+            "watermarking",
+        ),
+        (
             |r| {
                 r.sampling_options.logit_bias = Some(std::collections::HashMap::from([(18, -10.0)]))
             },

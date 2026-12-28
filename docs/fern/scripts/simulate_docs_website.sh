@@ -39,6 +39,12 @@
 #  13. Mixed Reference sections (such as Enterprise Support, which combines a
 #      shared reference/general/ page with versioned pages) survive round-two
 #      propagation intact.
+#  14. Reference > Compatibility stays visible in pre-restructure releases
+#      (v1.7.1 only links to it) and hidden where Deployment shows the page
+#      (dev, the new tag), after both propagation rounds.
+#  15. docs.yml versions are Latest, dev, then strictly descending semver,
+#      after the sync and after the release cut.
+#  16. No unversioned redirect shadows a live page of the default version.
 #
 # Usage: ./scripts/simulate_docs_website.sh [TAG]
 #   TAG defaults to v9.9.9 (must not exist on docs-website yet).
@@ -158,10 +164,44 @@ propagate_shared_reference() {
       ENTRIES="$WT/.ref_general.yml" \
         yq -i "(.navigation[] | select(.tab == \"reference\") | .layout) |=
                (load(strenv(ENTRIES)) + [.[] | select([.. | select(has(\"path\")) | .path] | (length > 0 and all_c(test(\"/pages-dev/reference/general/\"))) | not)])" "$vfile"
+      "$PY" "$SRC/scripts/docs_versions.py" fix-compatibility-visibility "$vfile" >/dev/null
     fi
   done
 }
 propagate_shared_reference
+
+# Reference > Compatibility state as "hidden,icon,slug", and the count of
+# visible compatibility.mdx pages in the deployment tab.
+compat_state() {
+  yq -r '[.navigation[] | select(.tab == "reference") | .. | select(tag == "!!map" and has("path"))
+          | select(.path | test("/compatibility\\.mdx$"))][0]
+         | [(.hidden // false), (.icon // ""), (.slug // "")] | join(",")' "$1"
+}
+deployment_compat() {
+  yq '[.navigation[] | select(.tab == "deployment") | .. | select(tag == "!!map" and has("path"))
+       | select(.path | test("/compatibility\\.mdx$")) | select(.hidden != true)] | length' "$1"
+}
+# Latest first, dev second, then strictly descending vX.Y.Z (v1.7.0 above v1.6.2).
+check_version_order() {
+  "$PY" - "$1" <<'PY'
+import sys
+import yaml
+names = [v["display-name"] for v in yaml.safe_load(open(sys.argv[1]))["versions"]]
+releases = names[2:]
+keys = [tuple(int(p) for p in n[1:].split(".")) for n in releases]
+ok = (
+    names[0].startswith("Latest (")
+    and names[1] == "dev"
+    and all(n.startswith("v") for n in releases)
+    and all(a > b for a, b in zip(keys, keys[1:]))
+    and names.index("v1.7.0") < names.index("v1.6.2")
+)
+print("ok" if ok else "FAIL")
+PY
+}
+V171="$WT/fern/versions/v1.7.1.yml"
+[ "$(compat_state "$V171")" = "false,shield-halved,compatibility" ] && s16=ok || s16=FAIL
+assert "14a. v1.7.1.yml: Reference Compatibility visible (round 1)" "$s16"
 
 "$PY" "$WT/fern/scripts/convert_callouts.py" --dir "$WT/fern/pages-dev" >/dev/null
 if [ -d "$WT/fern/translations" ]; then
@@ -178,7 +218,12 @@ cp "$SRC/docs.yml" docs.yml
 yq -i '."landing-page".path = "./index.mdx"' docs.yml
 PRESERVED="$WT/.preserved_versions.yml" \
   yq -i '.versions = load(strenv(PRESERVED))' docs.yml
+"$PY" "$SRC/scripts/docs_versions.py" sort-versions docs.yml >/dev/null
 "$SRC/scripts/ensure_default_version_home.sh" "$WT/fern"
+assert "15a. synced docs.yml versions: Latest, dev, descending semver" "$(check_version_order "$WT/fern/docs.yml")"
+sync_latest_nav=$(yq -r '.versions[0].path' docs.yml)
+"$PY" "$SRC/scripts/docs_versions.py" check-redirects docs.yml "${sync_latest_nav#./}" >/dev/null && s18=ok || s18=FAIL
+assert "16a. no unversioned redirect shadows a synced Latest route" "$s18"
 sync_default_nav=$(yq -r '.versions[0].path' docs.yml)
 sync_default_nav="${sync_default_nav#./}"
 sync_home_count=$(yq '[.navigation[] | select(.tab == "home")] | length' "$sync_default_nav")
@@ -242,17 +287,7 @@ while IFS= read -r f; do
 done < <(find "fern/pages-$TAG/reference/general" -type f)
 perl -pi -e "s|href: /dynamo/dev/|href: /dynamo/$TAG/|g" "$VERSION_FILE"
 
-DEV_IDX=$(yq '.versions | to_entries | map(select(.value.display-name == "dev")) | .[0].key' fern/docs.yml)
-INSERT_IDX=$((DEV_IDX + 1))
-TAG="$TAG" INSERT_IDX="$INSERT_IDX" yq -i '
-  .versions |= (
-    .[:env(INSERT_IDX)] +
-    [{"display-name": env(TAG), "path": ("./versions/" + env(TAG) + ".yml"), "slug": env(TAG), "availability": "stable"}] +
-    .[env(INSERT_IDX):]
-  )
-' fern/docs.yml
-yq -i ".versions[0].path = \"./versions/$TAG.yml\"" fern/docs.yml
-yq -i ".versions[0].display-name = \"Latest ($TAG)\"" fern/docs.yml
+"$PY" "$SRC/scripts/docs_versions.py" insert-release fern/docs.yml "$TAG" >/dev/null
 
 echo "=== ASSERTIONS ==="
 default_nav=$(yq -r '.versions[0].path' fern/docs.yml)
@@ -260,6 +295,15 @@ default_nav="fern/${default_nav#./}"
 default_first_tab=$(yq -r '.navigation[0].tab // ""' "$default_nav")
 [ "$default_first_tab" = "home" ] && s11=ok || s11=FAIL
 assert "10b. released default version starts with the shared Home tab" "$s11"
+
+assert "15b. released docs.yml versions: Latest, dev, descending semver" "$(check_version_order "$WT/fern/docs.yml")"
+"$PY" "$SRC/scripts/docs_versions.py" check-redirects fern/docs.yml "$default_nav" >/dev/null && s19=ok || s19=FAIL
+assert "16b. no unversioned redirect shadows a released Latest route" "$s19"
+for nav in "$WT/fern/versions/dev.yml" "$VERSION_FILE"; do
+  [ "$(compat_state "$nav" | cut -d, -f1)" = "true" ] && \
+    [ "$(deployment_compat "$nav")" -ge 1 ] && s17=ok || s17=FAIL
+  assert "14b. $(basename "$nav"): Compatibility in Deployment, hidden in Reference" "$s17"
+done
 
 # 9 first: everything below assumes the shared group is findable at all. This is
 # the tripwire the old label-keyed selector lacked — it no-opped silently for six
@@ -324,6 +368,10 @@ grep -q "sim-test-page" "$VERSION_FILE" && s6=ok || s6=FAIL
 assert "6. round-two propagation reaches the cut version's nav" "$s6"
 grep -q "path: \.\./pages-$TAG/$TAG_ONLY" "$VERSION_FILE" && s13=ok || s13=FAIL
 assert "11. propagation keeps the tag-only page in the cut version's nav" "$s13"
+[ "$(compat_state "$V171")" = "false,shield-halved,compatibility" ] && s20=ok || s20=FAIL
+assert "14c. v1.7.1.yml: Reference Compatibility visible (round 2)" "$s20"
+[ "$(compat_state "$VERSION_FILE" | cut -d, -f1)" = "true" ] && [ "$(deployment_compat "$VERSION_FILE")" -ge 1 ] && s21=ok || s21=FAIL
+assert "14d. $TAG.yml: Reference Compatibility still hidden (round 2)" "$s21"
 mixed_paths=$(yq -r '.navigation[] | select(.tab == "reference") | .layout[] | select([.. | select(has("path")) | .path] | any_c(test("enterprise-supported-artifacts\\.mdx$"))) | .. | select(has("path")) | .path' "$VERSION_FILE")
 mixed_versioned=$(printf '%s\n' "$mixed_paths" | grep -c "^../pages-$TAG/" || true)
 printf '%s\n' "$mixed_paths" | grep -qxF "../pages-dev/reference/general/enterprise-supported-artifacts.mdx" && \

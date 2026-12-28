@@ -3132,7 +3132,8 @@ async fn handler_chat_completions(
         request.insert(RUNTIME_LORA_CONTEXT_KEY, runtime_lora);
     }
     attach_upstream_elapsed(&mut request, &headers, state.nvext_enabled());
-    if let Some(captured) = dynamo_telemetry::request_trace::payload::capture_http_headers(&headers)
+    if let Some(captured) =
+        dynamo_telemetry::request_trace::payload::capture_http_headers(request.id(), &headers)
     {
         request.insert(
             dynamo_telemetry::request_trace::payload::HTTP_HEADERS_CONTEXT_KEY,
@@ -5539,7 +5540,8 @@ async fn handler_responses(
         explicit_body_affinity,
     )?;
     attach_upstream_elapsed(&mut request, &headers, state.nvext_enabled());
-    if let Some(captured) = dynamo_telemetry::request_trace::payload::capture_http_headers(&headers)
+    if let Some(captured) =
+        dynamo_telemetry::request_trace::payload::capture_http_headers(request.id(), &headers)
     {
         request.insert(
             dynamo_telemetry::request_trace::payload::HTTP_HEADERS_CONTEXT_KEY,

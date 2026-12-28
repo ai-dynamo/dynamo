@@ -224,7 +224,7 @@ Operations:
 | `--cluster-identity-source` | `auto` | `auto`, `flags` or `clusterproperty` |
 | `--region` | node label | Region of the registration; empty reads the `topology.kubernetes.io/region` node label |
 | `--cluster-labels` | none | `k=v,...` labels of the registration |
-| `--lease-ttl` | `30s` | Cluster lease TTL (10 s to 5 m); heartbeat every TTL/3 |
+| `--lease-ttl` | `30s` | Cluster lease TTL (30 s to 5 m, outlasting a leader failover); heartbeat every TTL/3 |
 | `--watch-namespaces` | all | Namespaces exported from and imported into |
 | `--create-namespaces` | `false` | Create missing import namespaces |
 | `--adopt-unmanaged-imports` | `false` | Take over ServiceImports of other implementations |

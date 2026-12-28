@@ -331,6 +331,8 @@ def _sampling_option_params(values: Dict[str, Any]) -> Dict[str, Any]:
         }
     if values.get("seed") is not None:
         params["sampling_seed"] = values.get("seed")
+    if (enabled := values.get("watermarking")) is not None:
+        params["watermark"] = {"enabled": enabled}
     return params
 
 

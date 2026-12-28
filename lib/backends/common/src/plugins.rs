@@ -5,7 +5,7 @@
 //!
 //! An engine plugin connects Dynamo to an inference engine that runs in its own process. Its
 //! author implements one engine trait ([`LLMEngine`], [`RawEngine`], or the experimental
-//! [`ActionEngine`](crate::experimental::actions::ActionEngine)) and registers a named
+//! [`FrameEngine`](crate::experimental::frames::FrameEngine)) and registers a named
 //! provider with [`EnginePluginRegistry`]. The provider builds an [`EngineFactory`], and every
 //! host builds its engines through that one factory:
 //!

@@ -83,7 +83,9 @@ Add `-H 'Content-Type: application/json'` to the request. A `415` can also come 
 {"message":"Request body exceeds the limit of 1 MB set by DYN_HTTP_BODY_LIMIT_MB","type":"Payload Too Large","code":413}
 ```
 
-Raise `DYN_HTTP_BODY_LIMIT_MB` (default 45) on the frontend, or send images as `https://` URLs instead of inline data. See [Set request limits](configure-the-frontend.mdx#configure-the-frontend).
+Raise `DYN_HTTP_BODY_LIMIT_MB` (default 64 MiB) on the frontend, or send images as `https://` URLs instead of inline data.
+
+If the error says `Request payload is too large for this deployment`, check the serialized TCP frame size. The frontend rejects frames over 32 MiB by default even when the HTTP body fits. Raise `DYN_MAX_REQUEST_SIZE_MB` (MiB) or `DYN_TCP_MAX_MESSAGE_SIZE` (bytes) on all workers before updating the frontend. See [Set request limits](configure-the-frontend.mdx#configure-the-frontend).
 
 </Accordion>
 <Accordion title="529 or 503 under load">

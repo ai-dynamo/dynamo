@@ -7,7 +7,7 @@ subtitle: Download a model once for the whole deployment, and start new workers 
 
 A Dynamo deployment spends much of its startup time getting model weights into GPU memory. Every frontend and worker needs the model files, and without coordination each one downloads them from Hugging Face on its own. Model Express (MX) removes that repeated work: a Model Express server downloads each model once and serves it to every Dynamo component, and new workers can copy weights directly from a running worker's GPU memory instead of reading them from storage. The result is faster cold starts, faster scale-out, and far fewer requests to the model hub.
 
-Model Express is a separate open-source project, [ai-dynamo/modelexpress](https://github.com/ai-dynamo/modelexpress). These pages cover using it in a Dynamo deployment. They describe Dynamo's `main` branch, which pins Model Express 0.7.0; Dynamo 1.7.0 ships Model Express 0.8.0.
+Model Express is a separate open-source project, [ai-dynamo/modelexpress](https://github.com/ai-dynamo/modelexpress). These pages cover using it in a Dynamo deployment. They describe Dynamo's `main` branch, which pins Model Express 0.8.0. Dynamo `release/1.8.0` pins Model Express 0.9.0.
 
 ## What It Does for a Deployment
 

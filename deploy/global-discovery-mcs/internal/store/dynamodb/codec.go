@@ -144,6 +144,7 @@ func encodeCluster(rec store.ClusterRecord, expiresAt int64) (item, error) {
 		AgentVersion: rec.AgentVersion,
 		Lease:        leaseTTL(rec.Lease.TTL),
 		RegisteredAt: timestamp(rec.RegisteredAt),
+		InstanceId:   rec.InstanceID,
 	})
 	if err != nil {
 		return item{}, err
@@ -182,6 +183,7 @@ func decodeCluster(it item) (store.ClusterRecord, error) {
 		Labels:       body.Labels,
 		AgentID:      body.AgentId,
 		AgentVersion: body.AgentVersion,
+		InstanceID:   body.InstanceId,
 		Lease: store.Lease{
 			Epoch:     it.LeaseEpoch,
 			TTL:       fromLeaseTTL(body.Lease),

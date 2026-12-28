@@ -253,9 +253,8 @@ RUN set -eux; \
     rm -rf /var/lib/apt/lists/*
 {% endif %}
 
-# Copy attribution files and wheels
+# Copy attribution files
 COPY --chmod=664 --chown=dynamo:0 LICENSE /workspace/
-COPY --chmod=775 --chown=dynamo:0 --from=wheel_builder /opt/dynamo/dist/*.whl /opt/dynamo/wheelhouse/
 
 {% set pip_target = "--system" if device == "cuda" else "--python /opt/venv/bin/python" %}
 {% set python_executable = "python3" if device == "cuda" else "/opt/venv/bin/python" %}
@@ -301,21 +300,6 @@ RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.
 {% endif %}
 
 {% if target not in ("dev", "local-dev") %}
-# Keep the upstream Python solve intact: install only Dynamo-owned wheels and
-# suppress transitive dependency resolution unless a later validation proves a
-# missing package must be added explicitly.
-
-# Install Dynamo runtime wheels and the optional GMS wheel.
-# Use --no-deps to prevent dependency conflicts with the upstream solve.
-RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.cache/uv,sharing=locked \
-    export UV_CACHE_DIR=/root/.cache/uv && \
-    uv pip install {{ pip_target }} --no-deps /opt/dynamo/wheelhouse/ai_dynamo_runtime*.whl && \
-    uv pip install {{ pip_target }} --no-deps /opt/dynamo/wheelhouse/ai_dynamo*any.whl && \
-    if [ "${ENABLE_GPU_MEMORY_SERVICE}" = "true" ]; then \
-        GMS_WHEEL=$(ls /opt/dynamo/wheelhouse/gpu_memory_service*.whl 2>/dev/null | head -1); \
-        if [ -n "$GMS_WHEEL" ]; then uv pip install {{ pip_target }} --no-deps "$GMS_WHEEL"; fi; \
-    fi
-
 {% if context.vllm[device_key].get("vllm_omni_ref", context.vllm.vllm_omni_ref) -%}
 # Layer the released vLLM-Omni package matching the pinned upstream ref while
 # constraining packages already solved in the upstream vLLM image.
@@ -418,13 +402,13 @@ RUN --mount=type=bind,source=./container/deps/vllm/validate_torch_compile_smoke.
     python3 /tmp/validate_torch_compile_smoke.py
 {% endif %}
 
-# Copy the LGPL ffmpeg from wheel_builder: versioned shared libs (libav*.so*,
+# Copy the LGPL ffmpeg from wheel_builder_base: versioned shared libs (libav*.so*,
 # libsw*.so*) + libvpx + the LGPL CLI binary that imageio/diffusers target via
 # IMAGEIO_FFMPEG_EXE, plus the LGPL ffprobe that `vllm-rs` video decode needs (the
 # codec purge removed the distro one). This remains ungated by enable_media_ffmpeg so the
 # media-enabled runtime wheel and the omni video-export path always have their
 # required shared libraries and CLI available.
-RUN --mount=type=bind,from=wheel_builder,source=/usr/local/,target=/tmp/usr/local/ \
+RUN --mount=type=bind,from=wheel_builder_base,source=/usr/local/,target=/tmp/usr/local/ \
     mkdir -p /usr/local/lib/pkgconfig && \
     cp -rnL /tmp/usr/local/include/libav* /tmp/usr/local/include/libsw* /usr/local/include/ && \
     cp -nL /tmp/usr/local/lib/libav*.so* /tmp/usr/local/lib/libsw*.so* /usr/local/lib/ && \
@@ -644,6 +628,25 @@ RUN --mount=type=bind,source=./container/deps/constraints.opencv-build.txt,targe
 # which neither 2.2.4 nor 3.0.0 defines, under suppress(Exception). Re-check that
 # list when the base image moves.
 ENV NVIDIA_DRIVER_CAPABILITIES=video,compute,utility
+{% endif %}
+
+COPY --chmod=775 --chown=dynamo:0 --from=wheel_builder /opt/dynamo/dist/*.whl /opt/dynamo/wheelhouse/
+
+{% if target not in ("dev", "local-dev") %}
+# Keep the upstream Python solve intact: install only Dynamo-owned wheels and
+# suppress transitive dependency resolution unless a later validation proves a
+# missing package must be added explicitly.
+
+# Install Dynamo runtime wheels and the optional GMS wheel.
+# Use --no-deps to prevent dependency conflicts with the upstream solve.
+RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.cache/uv,sharing=locked \
+    export UV_CACHE_DIR=/root/.cache/uv && \
+    uv pip install {{ pip_target }} --no-deps /opt/dynamo/wheelhouse/ai_dynamo_runtime*.whl && \
+    uv pip install {{ pip_target }} --no-deps /opt/dynamo/wheelhouse/ai_dynamo*any.whl && \
+    if [ "${ENABLE_GPU_MEMORY_SERVICE}" = "true" ]; then \
+        GMS_WHEEL=$(ls /opt/dynamo/wheelhouse/gpu_memory_service*.whl 2>/dev/null | head -1); \
+        if [ -n "$GMS_WHEEL" ]; then uv pip install {{ pip_target }} --no-deps "$GMS_WHEEL"; fi; \
+    fi
 {% endif %}
 
 {% if target not in ("dev", "local-dev") and context.vllm.enable_modelexpress == "true" %}

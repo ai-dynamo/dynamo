@@ -15,8 +15,8 @@
 #   2. custom.js parses (node --check).
 #   3. No stale reference/(support|feature)-matrix repo links outside the
 #      allowed remnants.
-#   4. Every absolute /dynamo/dev/reference/... href in components, the data
-#      module, and reference pages resolves to a URL the
+#   4. Every absolute /dynamo/reference/... or /dynamo/dev/reference/... href
+#      in components, the data module, and reference pages resolves to a URL the
 #      index.yml reference tab actually publishes. Catches nav
 #      restructures (e.g. pages moving under a new section slug) that
 #      fern broken-links cannot see because the hrefs live in TSX/JSON.
@@ -46,7 +46,7 @@ fi
 
 echo "== 4/5 absolute reference hrefs match the nav =="
 python3 - <<'PY' || fail=1
-"""Validate /dynamo/dev/reference/... hrefs against index.yml-derived URLs."""
+"""Validate /dynamo/[dev/]reference/... hrefs against index.yml-derived URLs."""
 import pathlib
 import re
 import sys
@@ -70,7 +70,9 @@ def collect(items, prefix, urls):
             # A section carrying a path publishes a page at its own URL.
             if "path" in item:
                 urls.add(f"{prefix}/{slug}")
-            collect(item.get("contents", []), f"{prefix}/{slug}", urls)
+            # skip-slug sections add nothing to their children's URLs.
+            child_prefix = prefix if item.get("skip-slug") else f"{prefix}/{slug}"
+            collect(item.get("contents", []), child_prefix, urls)
 
 
 reference = next(
@@ -95,9 +97,11 @@ if layout is None:
     sys.exit("reference tab has neither a layout nor a General variant")
 
 valid: set[str] = set()
-collect(layout, "/dynamo/dev/reference", valid)
+collect(layout, "/dynamo/reference", valid)
 
-href_re = re.compile(r"/dynamo/dev/reference/[a-z0-9/-]+")
+# Latest hrefs are version-neutral (/dynamo/reference/...); older ones pin
+# dev (/dynamo/dev/reference/...). Both must resolve to the same nav path.
+href_re = re.compile(r"/dynamo/(?:dev/)?reference/[a-z0-9/-]+")
 sources = [
     *pathlib.Path("components").glob("*.tsx"),
     pathlib.Path("components/releases.data.ts"),
@@ -105,19 +109,33 @@ sources = [
     *pathlib.Path("pages/reference").rglob("*.mdx"),
 ]
 bad = []
+neutral = 0
+dev = 0
 for source in sources:
     if not source.exists():
         continue
     for lineno, line in enumerate(source.read_text().splitlines(), 1):
         for href in href_re.findall(line):
-            if href.rstrip("/") not in valid:
+            if href.startswith("/dynamo/dev/"):
+                dev += 1
+            else:
+                neutral += 1
+            path = href.replace("/dynamo/dev/", "/dynamo/", 1).rstrip("/")
+            if path not in valid:
                 bad.append(f"{source}:{lineno}: {href}")
 
 if bad:
     print("\n".join(bad))
     print(f"{len(bad)} absolute reference href(s) do not match any published URL")
     sys.exit(1)
-print(f"clean ({len(valid)} published reference URLs)")
+if neutral == 0:
+    # The data module links release notes on Latest, so a zero count means
+    # the pattern stopped matching and this step would silently pass.
+    sys.exit("no /dynamo/reference/... hrefs scanned; the href pattern is stale")
+print(
+    f"clean ({neutral} neutral + {dev} dev hrefs checked against"
+    f" {len(valid)} published reference URLs)"
+)
 PY
 
 echo "== 5/5 fern broken-links (reference/ scope) =="

@@ -191,6 +191,7 @@ def make_image_payload(
     max_attempts: int = 1,
     repeat_count: int = 1,
     expected_log: Optional[list[str]] = None,
+    seed: Optional[int] = None,
 ) -> ChatPayload:
     """Standard image color-identification payload using MULTIMODAL_IMG_URL.
 
@@ -202,6 +203,7 @@ def make_image_payload(
     for cache smoke coverage.
     ``expected_log`` contains regex patterns that must appear in the deployment
     log, allowing callers to verify that optional multimodal paths were enabled.
+    ``seed`` is sent with the request when set, alongside ``temperature=0``.
     """
     return chat_payload(
         [
@@ -216,6 +218,7 @@ def make_image_payload(
         expected_log=expected_log,
         temperature=0.0,
         max_tokens=100,
+        extra_body={"seed": seed} if seed is not None else None,
         max_attempts=max_attempts,
     )
 

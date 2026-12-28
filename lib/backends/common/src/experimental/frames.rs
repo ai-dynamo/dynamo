@@ -1,44 +1,27 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Engines that serve robot action policies: one bidirectional stream of opaque frames per
-//! client session.
+//! A direct engine that owns its application protocol.
 
 use async_trait::async_trait;
 use dynamo_runtime::pipeline::{ManyIn, ManyOut};
 
-pub use dynamo_frontend_protocols::types::experimental::actions::{
-    ActionFrame, ActionFrameKind, ActionResponse,
-};
+pub use dynamo_frontend_protocols::types::experimental::frames::{Frame, FrameKind, FrameResponse};
 
 use crate::engine::EngineConfig;
 use crate::error::DynamoError;
 
-/// An engine that serves action-policy sessions. The engine owns the session protocol:
-/// the host relays the client's frames to [`generate`](Self::generate) and the frames it
-/// yields back to the client, and never decodes them.
-///
-/// The lifecycle methods keep the contract of the [`LLMEngine`](crate::LLMEngine) methods
-/// of the same name. Today only the direct-mode host serves these engines; see
-/// [`crate::direct`].
-///
-/// A frontend routes sessions to action engines under `--router-mode round-robin`,
-/// `random`, or `least-loaded`. Under any other router mode, discovery rejects the
-/// engine's model card and logs why: the policy is then not served, although the
-/// direct-mode host has started the engine and reports it as serving. The host does
-/// not override the frontend's router mode, so a frontend that hosts action engines
-/// must refuse the other modes when it starts. `dynamo.frontend` does so by name, for
-/// its `policy-scheduler` backend only. It does not check another engine plugin's action
-/// engine, because an engine type does not declare its kind: there, only discovery's
-/// rejection applies.
+/// One replica serving opaque request bodies or bidirectional sessions.
+/// The direct host owns replica selection and lifecycle. A plugin owns the
+/// upstream protocol and must signal setup failure before returning a stream.
 #[async_trait]
-pub trait ActionEngine: Send + Sync + 'static {
+pub trait FrameEngine: Send + Sync + 'static {
     /// Start the engine, or check that it serves, and return what it serves. See
     /// [`LLMEngine::start`](crate::LLMEngine::start).
     async fn start(&self, worker_id: u64) -> Result<EngineConfig, DynamoError>;
 
-    /// Serve one client session. `frames` yields the client's frames until it closes;
-    /// the returned stream yields the engine's frames until the session ends.
+    /// Exchange opaque frames. The plugin owns the handshake and may send the
+    /// first frame before the client sends any input.
     ///
     /// It must fail once [`cleanup`](Self::cleanup) has begun: a session the host was
     /// already opening when it withdrew the engine can still arrive after that.
@@ -57,10 +40,7 @@ pub trait ActionEngine: Send + Sync + 'static {
     /// crate's `error` constructors. The same failure typed with a canonical class, such
     /// as `Unavailable` with the reason `backend.cannot_connect`, is passed on as it is
     /// and leaves the engine in routing.
-    async fn generate(
-        &self,
-        frames: ManyIn<ActionFrame>,
-    ) -> Result<ManyOut<ActionResponse>, DynamoError>;
+    async fn generate(&self, frames: ManyIn<Frame>) -> Result<ManyOut<FrameResponse>, DynamoError>;
 
     /// Resolves once the engine can no longer serve. Default: never resolves. See
     /// [`LLMEngine::engine_lost`](crate::LLMEngine::engine_lost).

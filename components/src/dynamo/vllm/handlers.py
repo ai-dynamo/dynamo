@@ -995,6 +995,7 @@ def build_sampling_params_openai(
         "min_p": "min_p",
         "length_penalty": "length_penalty",
         "use_beam_search": "use_beam_search",
+        "watermarking": "watermarking",
     }
 
     for req_key, param_key in openai_mapping.items():

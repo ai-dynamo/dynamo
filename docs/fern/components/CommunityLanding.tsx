@@ -23,6 +23,7 @@ import {
   eventsInMonth,
   upcomingWithMeeting,
 } from "./community-meeting";
+import { VersionedLink } from "./VersionedLink";
 
 const CALENDAR_URL =
   "https://calendar.google.com/calendar/u/0/r?cid=Y19jMjQ0OGQyZWZiMDllYWMyZGRlZTFmMzQ1MjQxMjQxMzViZDNmNDU1NDg2ODc2OTA1OTEwNWUxOGUxYjk3ZThmQGdyb3VwLmNhbGVuZGFyLmdvb2dsZS5jb20";
@@ -318,7 +319,7 @@ export function CommunityLanding() {
           <p>Contribute code or documentation, propose a larger change, or bring a topic to the community meeting.</p>
         </div>
         <ul>
-          <li><a href="/dynamo/dev/contributing/contribution-guide">Contribution guide <Arrow /></a></li>
+          <li><VersionedLink href="/dynamo/contributing/contribution-guide">Contribution guide <Arrow /></VersionedLink></li>
           <li><a href="https://github.com/ai-dynamo/enhancements" target="_blank" rel="noreferrer">Enhancement proposals <Arrow diagonal /></a></li>
           <li><a href={NOTES_URL} target="_blank" rel="noreferrer">Add a meeting topic <Arrow diagonal /></a></li>
         </ul>

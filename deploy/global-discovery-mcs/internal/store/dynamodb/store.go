@@ -20,6 +20,8 @@
 //
 //   - PutCluster: attribute_not_exists(pk) OR (lease_epoch < :new AND
 //     gen = :seen), retried with the item returned on a failed condition.
+//     The instance check of store.ClusterIDInUse runs on the item read, so
+//     the generation condition makes it atomic.
 //   - Heartbeats: lease_epoch = :epoch; the item returned on a failed
 //     condition tells an unknown record (ErrNotFound) from another epoch
 //     (ErrLeaseEpochMismatch).
@@ -284,6 +286,9 @@ func (s *Store) PutCluster(ctx context.Context, rec store.ClusterRecord, now tim
 			if prev, err = decodeCluster(stored); err != nil {
 				return store.ClusterRecord{}, err
 			}
+		}
+		if store.ClusterIDInUse(prev, found, rec, now) {
+			return store.ClusterRecord{}, store.ErrClusterIDInUse
 		}
 		out := rec.Clone()
 		out.Lease = store.Lease{

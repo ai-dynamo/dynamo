@@ -244,21 +244,21 @@ The worker in the previous step runs **vLLM**. Dynamo also supports **SGLang** a
 <Tab title="vLLM" language="vllm">
 
 ```bash
-export RUNTIME_IMAGE=nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.1
+export RUNTIME_IMAGE=nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
 ```
 
 </Tab>
 <Tab title="SGLang" language="sglang">
 
 ```bash
-export RUNTIME_IMAGE=nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.7.1
+export RUNTIME_IMAGE=nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.8.0
 ```
 
 </Tab>
 <Tab title="TensorRT-LLM" language="trtllm">
 
 ```bash
-export RUNTIME_IMAGE=nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:1.7.1
+export RUNTIME_IMAGE=nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:1.8.0
 ```
 
 </Tab>
@@ -390,7 +390,7 @@ The exact flag differs per backend. vLLM and SGLang take them as CLI args on the
 |---|---|---|---|
 | **TP** | `--tensor-parallel-size` | `--tp` | `tensor_parallel_size` |
 | **PP** | `--pipeline-parallel-size` | `--pp` | `pipeline_parallel_size` |
-| **DP** | `--data-parallel-size` | `--dp` | `enable_attention_dp` |
+| **DP** | `--data-parallel-size` | `--dp` (replicas) or `--attention-data-parallel-size` (attention DP) | `enable_attention_dp` |
 | **EP** (MoE) | `--enable-expert-parallel` | `--ep-size` | `moe_expert_parallel_size` |
 | **MoE TP** | (follows TP) | `--tp` | `moe_tensor_parallel_size` |
 | **nodeCount** | `multinode.nodeCount` | `multinode.nodeCount` | `multinode.nodeCount` |
@@ -482,7 +482,7 @@ To pick actual numbers, start from a **[recipe](https://github.com/ai-dynamo/dyn
 
 **Context length.** There is no uniform DGD field for maximum context length — it is an engine flag: `--max-model-len` (vLLM), `--context-length` (SGLang), or `max_seq_len` in the engine config (TensorRT-LLM). Longer context needs more free GPU memory for the KV cache, so it trades off against parallel size and concurrency. Set it when the default does not match your workload, for example `--max-model-len 32000`.
 
-**Mixture-of-Experts.** MoE models — DeepSeek-R1, Qwen3-235B, Kimi-K2 — add **expert parallelism (EP)** on top of the knobs above, and expose it as **two** sizes: how experts are split (EP) and how the non-expert (attention) weights are split (a tensor-parallel size for the MoE layers). In vLLM, enable EP with `--enable-expert-parallel`, typically alongside `--data-parallel-size` for the attention layers. In SGLang, use `--ep-size` with `--enable-dp-attention`. In TensorRT-LLM, set both `moe_expert_parallel_size` and `moe_tensor_parallel_size` in the engine config. Wide-EP deployments usually pair this with multinode and a fast all-to-all backend (for example `VLLM_ALL2ALL_BACKEND=deepep_low_latency`). For a worked multinode wide-EP example, see the [DeepSeek-R1 recipe](https://github.com/ai-dynamo/dynamo/blob/main/recipes/deepseek-r1/vllm/disagg/deploy_hopper_16gpu.yaml).
+**Mixture-of-Experts.** MoE models — DeepSeek-R1, Qwen3-235B, Kimi-K2 — add **expert parallelism (EP)** on top of the knobs above, and expose it as **two** sizes: how experts are split (EP) and how the non-expert (attention) weights are split (a tensor-parallel size for the MoE layers). In vLLM, enable EP with `--enable-expert-parallel`, typically alongside `--data-parallel-size` for the attention layers. In SGLang, use `--ep-size` for expert parallelism and `--attention-data-parallel-size <size>` for attention data parallelism. In TensorRT-LLM, set both `moe_expert_parallel_size` and `moe_tensor_parallel_size` in the engine config. Wide-EP deployments usually pair this with multinode and a fast all-to-all backend (for example `VLLM_ALL2ALL_BACKEND=deepep_low_latency`). For a worked multinode wide-EP example, see the [DeepSeek-R1 recipe](https://github.com/ai-dynamo/dynamo/blob/main/recipes/deepseek-r1/vllm/disagg/deploy_hopper_16gpu.yaml).
 
 **Multinode.** When TP × PP exceeds the GPUs on one node, set `multinode.nodeCount` on the worker so it spans machines; the operator schedules the pods and wires the engine's cross-node communication (Ray for vLLM, `--dist-init-addr`/`--nnodes` for SGLang, MPI for TensorRT-LLM). This needs Grove or LWS installed. To use different images, resources, placement, or commands for the leader and workers, provide [Role-Specific Pod Templates](../installation/multinode-orchestration.md#role-specific-pod-templates). New multinode components expose provider-independent `DYNAMO_RANK` and `DYNAMO_LEADER_ADDRESS` aliases for custom commands. See [Multinode Deployments](../installation/multinode-orchestration.md) and its [Portable Topology Environment Variables](../installation/multinode-orchestration.md#portable-topology-environment-variables) section, plus the `disagg-multinode.yaml` templates under each backend's `deploy/` folder.
 

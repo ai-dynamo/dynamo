@@ -106,6 +106,8 @@ In direct mode (`python -m dynamo.frontend --direct --engine-url HOST:PORT`) the
 
 ## Operational limits
 
+The SGLang, TensorRT-LLM, LPX, and TileRT sidecars reject explicit `watermarking` values. Omit the field or send `null` to keep the engine default.
+
 Dynamo provides runtime metrics, logs, and request spans. Collect native engine metrics separately. The sidecars do not provide full tracing inside the engine. They do not provide full support for existing dashboards.
 
 The sidecars do not have a supported workflow for service-level agreement (SLA) autoscaling. The planner can discover workers in Kubernetes. The sidecars do not publish or forward per-iteration Forward Pass Metrics (FPM). The default load-based planner needs these metrics to make scaling decisions. Predictive scaling uses a separate code path. That path does not provide a supported autoscaling workflow for sidecars. See [Planner Limitations](../../docs/fern/pages/developer-guide/knowledge-base/modular-components/planner/overview.md#current-limitations).

@@ -405,6 +405,7 @@ mod test_event_processing {
             locality: None,
             ownership: None,
             session_id: None,
+            extra_key_folds: None,
         };
 
         let out = convert_event(
@@ -442,6 +443,7 @@ mod test_event_processing {
             locality: None,
             ownership: None,
             session_id: None,
+            extra_key_folds: None,
         };
         let lora_evt = RawKvEvent::BlockStored {
             block_hashes: vec![BlockHashValue::Unsigned(10)],
@@ -460,6 +462,7 @@ mod test_event_processing {
             locality: None,
             ownership: None,
             session_id: None,
+            extra_key_folds: None,
         };
 
         let wc = Arc::new(AtomicU32::new(0));
@@ -521,6 +524,7 @@ mod test_event_processing {
             locality: None,
             ownership: None,
             session_id: None,
+            extra_key_folds: None,
         };
         let evt2 = RawKvEvent::BlockStored {
             block_hashes: vec![BlockHashValue::Unsigned(10)],
@@ -539,6 +543,7 @@ mod test_event_processing {
             locality: None,
             ownership: None,
             session_id: None,
+            extra_key_folds: None,
         };
 
         let out1 = convert_event(
@@ -2095,6 +2100,7 @@ mod tests_startup_helpers {
                 locality: None,
                 ownership: None,
                 session_id: None,
+                extra_key_folds: None,
             }],
             data_parallel_rank: Some(0),
         };

@@ -61,9 +61,179 @@ Upgrading? Pick the version you run today to see the dependency migration and th
 
   > **Migrate (Rust):** Call `.clone()` on a `CaseWorker` value that a test uses more than once.
 
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Prometheus labels for discovery instance IDs now use lowercase hexadecimal.** This affects `worker_id` on frontend per-worker gauges and runtime-backed Planner per-engine gauges, and the `router_worker_id` and `router_id` labels ([#19460](https://github.com/ai-dynamo/dynamo/pull/19460)).
+
+  > **Migrate:** Update exact-match selectors in dashboards and alerts. For worker 123, change `worker_id="123"` to `worker_id="7b"`. During a rolling upgrade, scope per-worker queries to one exporter version because the same digit-only label can identify different workers. See [Metric Labels](../../observability/metric-labels.mdx#runtime-injected-labels).
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **The frontend host owns the model catalog, the request metrics, and the system routes for every input.** The HTTP, KServe gRPC, and interactive text frontends now start through one host in `dynamo-llm` that discovers models, builds the routers, registers the frontend metrics, serves `/health`, `/live`, and `/metrics`, and drains requests in flight on shutdown. For a client, the HTTP frontend changes only in when a model route is on (see the table). The KServe gRPC frontend no longer starts an HTTP service with every model route disabled: the host serves its system routes on `--grpc-metrics-port`.
+
+| Area | Before | Now |
+| :---- | :---- | :---- |
+| KServe gRPC frontend, `/metrics` | The model configuration and migration metrics were not populated, and the `dynamo_router_*` metrics were not registered | Served, as on the HTTP frontend |
+| KServe gRPC frontend, `--grpc-metrics-port` | Also answered `/v1/models` (the discovered models), `/openapi.json`, and `/docs` | Serves `/health`, `/live`, and `/metrics` |
+| KServe gRPC frontend, shutdown | Stopped accepting connections and waited for open streams | Reports not ready and rejects new inference RPCs while it drains. An open stream ends when the drain starts if it is idle, and after its current response if not. RPCs still running after `DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS` (default 5 s) are cancelled, then it stops |
+| HTTP frontend, which model routes are on | A route turned on when a registered model card named its model type | A route is on while a registered model has an engine for it |
+| HTTP frontend given a TLS certificate or key file that is missing or invalid | A missing file failed after the trace sinks had started; an unreadable or invalid file failed after discovery had started | Fails before the trace sinks, discovery, or any listener starts |
+
+  > **Migrate:** A probe that read `/v1/models` on the KServe gRPC metrics port uses `/health` on that port. The model list is no longer served there; check a model by name with the gRPC `ModelReady` or `ModelMetadata` call. The TLS flags still apply to the HTTP frontend's own port only; the KServe gRPC metrics port stays plain HTTP.
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **`IndexerQueryRequest` has a new public field, `max_reusable_blocks`** ([#16875](https://github.com/ai-dynamo/dynamo/pull/16875)). The Router sets it on every query whose prompt token length it knows, and the indexer applies it only to the workers of a hybrid model (attention plus recurrent state). Rust code that builds the request with a struct literal that lists every field no longer compiles, including through the `dynamo_kv_router` alias. The wire format is unchanged for existing clients: the field is optional, and a sender omits it when it is unset.
+
+  > **Migrate:** End the struct literal with `..Default::default()`, or set `max_reusable_blocks: None`.
+
+<span className="dynref-badge dynref-badge--red">Removed</span> **Frontend engine type aliases moved from `dynamo-frontend-protocols` to `dynamo-discovery`** ([#20042](https://github.com/ai-dynamo/dynamo/pull/20042)). Request and response types remain in `dynamo-frontend-protocols`.
+
+  > **Migrate (Rust):** For engine aliases such as `OpenAIChatCompletionsStreamingEngine` and `OpenAICompletionsUnaryEngine`, depend on `dynamo-discovery` and import from `dynamo_discovery::types`, for example `dynamo_discovery::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine`.
+
 <a id="v180"></a>
 
-## v1.8.0 - Upcoming
+## v1.8.0 - Dec 17, 2026
+
+**ACTION REQUIRED:** the following changes may require updates before upgrading.
+
+### Cluster and Helm Upgrades
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Grove and KAI Scheduler:** The bundled Grove chart and external Grove preflight minimum moved `v0.2.0-beta1` -> `v0.2.1-beta1`, and bundled KAI Scheduler moved `0.17.0` -> `0.19.1` ([#20194](https://github.com/ai-dynamo/dynamo/pull/20194), [#20362](https://github.com/ai-dynamo/dynamo/pull/20362)).
+
+> **Migrate:** Upgrade externally managed Grove and its CRDs to v0.2.1-beta1 or later before upgrading Dynamo, or the Grove preflight fails. Migrate stale stored KAI CRD versions before retrying the Helm upgrade, and keep the KAI staleness setting when using Grove's KAI backend. See [Grove and KAI Scheduler](https://github.com/ai-dynamo/dynamo/blob/release/1.8.0/deploy/helm/charts/platform/README.md#grove-and-kai-scheduler).
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **DGDR v1beta2 APIs:** The operator installs and serves the Request, Run, and Candidate APIs by default. The legacy Helm switch no longer gates Planner live-retune RBAC ([#18313](https://github.com/ai-dynamo/dynamo/pull/18313), [#19424](https://github.com/ai-dynamo/dynamo/pull/19424)).
+
+> **Migrate:** Remove `--dgdr-v1beta2-enabled` from custom operator and CRD-installer commands and drop `dynamo-operator.dgdrV1Beta2.enabled` and `dynamo-operator.dgdrV1Beta2.plannerLiveRetune` from Helm overrides. With `dynamo-operator.upgradeCRD=false` (including namespace-restricted installs), install the matching CRDs before upgrading. See [DGDR v1beta2 Available by Default](https://github.com/ai-dynamo/dynamo/blob/release/1.8.0/deploy/helm/charts/platform/README.md#dgdr-v1beta2-available-by-default).
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Environment variable order:** For DGDs whose operator origin is 1.8.0 or later, the operator now preserves source-list order with topological ordering across layers instead of sorting alphabetically, a specific definition replaces the whole general definition (including `valueFrom`), admission rejects duplicate names in `spec.env` even on unchanged updates, and generated DCDs keep graph defaults in `spec.env` instead of flattening them into the PodTemplate ([#15376](https://github.com/ai-dynamo/dynamo/pull/15376)).
+
+> **Migrate:** Review `spec.env` and each `podTemplate.spec.containers[*].env`, declare source variables before dependents in the same list, de-duplicate `spec.env` names, and update tooling that read defaults from generated DCD containers. Existing DGDs keep legacy output, and recreating one opts it in and causes downtime. See [Environment variable order in newly created DGDs](https://github.com/ai-dynamo/dynamo/blob/release/1.8.0/deploy/helm/charts/platform/README.md#environment-variable-order-in-newly-created-dgds).
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Backend framework admission:** The webhook now resolves `spec.backendFramework` the way rendering does and rejects a DGD or DCD it cannot resolve (accepted, then failed in status -> rejected on `spec.backendFramework`), including on updates ([#20040](https://github.com/ai-dynamo/dynamo/pull/20040)).
+
+> **Migrate:** Make `spec.backendFramework` and the worker `python -m dynamo.<backend>` launcher commands name one framework, and deploy workers of different frameworks as separate DGDs. Stored resources in a mismatched state reject updates until corrected.
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **compilationCache:** Admission now requires `compilationCache.mountPath` unless the resolved backend is vLLM ([#19465](https://github.com/ai-dynamo/dynamo/pull/19465)).
+
+> **Migrate:** Add an explicit `compilationCache.mountPath` (and `volumeMounts[].mountPoint` for v1alpha1 `useAsCompilationCache`) for SGLang and TensorRT-LLM components before applying manifests.
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **DGD status:** A DynamoGraphDeployment now reports `failed` with reason `component_crash_looping` when a component crash-loops (stayed `pending` -> `failed`), and the DCD sets Available=False with reason `ContainerCrashLooping` ([#16426](https://github.com/ai-dynamo/dynamo/pull/16426)).
+
+> **Migrate:** Update automation and health checks (for example Argo CD or CI waits) that assumed crash-looping graphs stay `pending`.
+
+### Engine and Container Upgrades
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **vLLM:** The `ai-dynamo[vllm]` extra now pins vLLM 0.35.0. The CUDA vLLM image uses Python 3.14 and CUDA 13.2 ([#18899](https://github.com/ai-dynamo/dynamo/pull/18899), [#20612](https://github.com/ai-dynamo/dynamo/pull/20612), [#20954](https://github.com/ai-dynamo/dynamo/pull/20954)).
+
+> **Migrate:** Python 3.14 and CUDA 13.2 are required for the v1.8.0 CUDA vLLM image (CPU and XPU images use vLLM 0.34.0).
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **SGLang runtime image:** The CUDA image moved `lmsysorg/sglang:v0.5.23-cu130-runtime` -> `lmsysorg/sglang:v1.0.0-cu130-runtime`, and SGLang 1.0.0 removed `--enable-dp-attention` in favor of `--attention-data-parallel-size` / `--attn-dp-size` ([#19471](https://github.com/ai-dynamo/dynamo/pull/19471)).
+
+> **Migrate:** Rebuild or repull the SGLang CUDA container, replace `--enable-dp-attention` plus `--data-parallel-size` in worker args, or pin the old base image in `container/context.yaml` to stay on SGLang 0.5.23.
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **SGLang sidecars:** Launch scripts and deploy YAMLs now set `SGLANG_RUST_SERVER=1` (Python HTTP server -> SGLang Rust server) and no longer pass `--disaggregation-bootstrap-port` ([#17431](https://github.com/ai-dynamo/dynamo/pull/17431)).
+
+> **Migrate:** Use SGLang v0.5.23 or later and accept the Rust-server limitations (no LoRA adapters, no `--allowed-media-domains`), stop passing `--disaggregation-bootstrap-port`, or keep pinning the previous scripts.
+
+### Frontend and API Clients
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Anthropic Messages API:** `/v1/messages` and `/v1/messages/count_tokens` are now served by default for chat models, usage now reports backend cache-write tokens in `cache_creation_input_tokens` and excludes them from `input_tokens`, and streaming `message_delta` always includes `"stop_sequence": null` when unmatched ([#20025](https://github.com/ai-dynamo/dynamo/pull/20025), [#17991](https://github.com/ai-dynamo/dynamo/pull/17991), [#18345](https://github.com/ai-dynamo/dynamo/pull/18345)).
+
+> **Migrate:** Update clients that sum usage fields to treat `input_tokens`, `cache_read_input_tokens`, and `cache_creation_input_tokens` as non-overlapping, and tolerate an explicit null `stop_sequence`.
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Frontend chat template kwargs:** `--default-chat-template-kwargs` now merges into every chat, Responses, and Anthropic request for all backends (only with `--dyn-chat-processor vllm` -> everywhere), and the SGLang and vLLM workers no longer accept it ([#16570](https://github.com/ai-dynamo/dynamo/pull/16570)).
+
+> **Migrate:** Move the flag from SGLang and vLLM workers to `python -m dynamo.frontend`, and review values such as `{"enable_thinking": false}` since they now affect all backends.
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **OpenAI errors:** OpenAI error responses that a handler or backend has already rendered now keep their HTTP status even with `--reject-media` off, so a rendered 422 reaches the client as 422 (rewritten to 400 -> preserved). Request-body parsing failures and invalid-request errors that the frontend renders, including backend `InvalidArgument` errors, still return HTTP 400 ([#17874](https://github.com/ai-dynamo/dynamo/pull/17874)).
+
+> **Migrate:** Keep treating HTTP 400 as an invalid request. Update clients and gateways that key off HTTP status to also accept a 422 passed through from a backend as a client error, rather than expecting 400.
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Frontend Request Input Validation:** Control-token spellings in request text (for example `<|im_end|>`) now encode as ordinary text by default (`DYN_REQUEST_CONTROL_TOKENS_AS_TEXT=1` implicit), rendered chat prompts with NUL bytes are rejected with HTTP 400, and request bodies with duplicate JSON keys are rejected before dispatch ([#18159](https://github.com/ai-dynamo/dynamo/pull/18159), [#18307](https://github.com/ai-dynamo/dynamo/pull/18307)).
+
+> **Migrate:** Strip NUL bytes and duplicate JSON keys from client request bodies. Set `DYN_REQUEST_CONTROL_TOKENS_AS_TEXT=0` on the Frontend to restore previous control-token tokenization.
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Responses reasoning replay:** `encrypted_content` is now emitted in a new replay encoding by default (legacy base64 -> new encoding) ([#18307](https://github.com/ai-dynamo/dynamo/pull/18307)).
+
+> **Migrate:** Set `DYN_RESPONSES_LEGACY_REASONING_REPLAY=1` on the frontend if clients depend on the legacy payloads.
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **`mistral` parser:** `--dyn-tool-call-parser mistral` and `--dyn-reasoning-parser mistral` now map to the Mistral v11+ (Tekken) `mistral_4` family, and pre-v11 tokenizers are rejected at registration under `DYN_PARSER_VERSION=auto` or `2` ([#18417](https://github.com/ai-dynamo/dynamo/pull/18417)).
+
+> **Migrate:** For pre-v11 checkpoints such as Mistral-7B-Instruct, set `DYN_PARSER_VERSION=1`, or move to a v11+ checkpoint.
+
+### Router and Discovery
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Two-tier routing:** The `dynamo-two-tier-cost-fn` policy now counts host-pinned (CPU) cache blocks in tier ranking (device blocks only -> `device_blocks + host_cache_hit_weight * host_blocks`, default `DYN_ROUTER_HOST_CACHE_HIT_WEIGHT` 0.75) ([#15689](https://github.com/ai-dynamo/dynamo/pull/15689)).
+
+> **Migrate:** Set the host cache weight to 0.0 (`--router-host-cache-hit-weight`, `DYN_ROUTER_HOST_CACHE_HIT_WEIGHT`, or `router.host_cache_hit_weight`) to restore device-only ranking.
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Standalone indexer:** Repeated block store events are now refcounted by default (`idempotent_stores=false`), so a block stays indexed until its last remove ([#18476](https://github.com/ai-dynamo/dynamo/pull/18476)).
+
+> **Migrate:** Register SGLang event sources with `idempotent_stores: true` (or start the indexer with `--idempotent-stores`) so single removes still evict blocks. Leave it false for vLLM.
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Worker selection:** The default policy no longer credits blocks a worker could fetch from a peer, which moved to the new `kvcr` policy ([#17647](https://github.com/ai-dynamo/dynamo/pull/17647)).
+
+> **Migrate:** Set `worker_selection.<role>.type: kvcr` with the same parameters to keep the peer-copy credit.
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Router mode:** `--router-policy-config <file>` with any `--router-mode` other than `kv` now fails at startup (file silently ignored -> error), and the `--router-mode` default resolves to `kv` when a policy file is given ([#18544](https://github.com/ai-dynamo/dynamo/pull/18544)).
+
+> **Migrate:** Remove the conflicting `--router-mode`, or drop the policy file if you want non-KV routing.
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **PoolRelay and `--routing-pool`:** Routing now stops when the last ready Relay view is lost even if discovery candidates remain cached, and Relay started with `--routing-pool` now requires `--routing-pool-region` and registers with Global Discovery on each lease heartbeat ([#17716](https://github.com/ai-dynamo/dynamo/pull/17716), [#18077](https://github.com/ai-dynamo/dynamo/pull/18077)).
+
+> **Migrate:** Keep PoolRelay replicas reachable and ready, pass `--routing-pool-region`, and ensure Global Discovery is reachable from Relays started with `--routing-pool`.
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Multimodal KV routing:** Exact image-aware KV routing now covers only model families planned by `dynamo-multimodal` (Qwen-VL, Qwen3-Omni, Kimi-K2.5/K3, GLM5-Next) plus the in-tree Nemotron adapter, and other families such as LLaVA fall back to text-prefix routing ([#19774](https://github.com/ai-dynamo/dynamo/pull/19774)).
+
+> **Migrate:** If you rely on exact image-aware routing for another family, expect text-prefix routing until it is added.
+
+### Planner and AISim
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **AISimulate packaging:** The Python distribution and package renamed `aisimulate` / `aisimulate_core` -> `aisim` / `aisim_core`, and entry-point groups renamed `aisimulate.*` -> `aisim.*` ([#18745](https://github.com/ai-dynamo/dynamo/pull/18745)).
+
+> **Migrate:** Install `aisim`, update imports, and re-register third-party plugins under the `aisim.*` entry-point groups.
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Planner `ais_perf_model`:** The `roles` mapping was replaced by a single config or a list keyed by `worker_type` ([#18680](https://github.com/ai-dynamo/dynamo/pull/18680)).
+
+> **Migrate:** Flatten `ais_perf_model.roles` entries into one config or a list of configs that each name their `worker_type`.
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Live Retune and Search Space:** Setup moved from DGD root or `spec.experimental` plus hand-written trace env vars, PVC mounts, router args, and admin-port declarations -> `retune.enabled`, `retune.traceStorage.claimName`, and `retune.router.*` on a `planner` component. Admission requires one `frontend` and one `planner` component, Retune Lease state is now format v2 (unreadable by older Planners), and `retune.planner` rejects `min_workers`, `prefill_min_workers`, `decode_min_workers`, `max_num_gpus`, and `min_num_gpus` in favor of searchable `scaling_policy` ([#19493](https://github.com/ai-dynamo/dynamo/pull/19493), [#18111](https://github.com/ai-dynamo/dynamo/pull/18111)).
+
+> **Migrate:** Finish router rollback and cleanup with the old Planner and remove its Retune Leases, move fixed worker/GPU bounds out of the `retune.planner` search space, then enable component `retune` with a ReadWriteMany trace PVC. Restrict access to unauthenticated frontend admin port 8002. See [Live Retune uses explicit component wiring](https://github.com/ai-dynamo/dynamo/blob/release/1.8.0/deploy/helm/charts/platform/README.md#live-retune-uses-explicit-component-wiring).
+
+### Specialized and Single-Backend Changes
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **LPX deployments:** The operator now reads only `deployment.v1.capnp.bin` with explicit `lpuUnits`, no longer reads `manifest.v2.capnp.bin` or legacy placement fields, no longer creates placement ConfigMaps under `/configs`, and rejects a conductor role on LPU-only builds (`lpx-conductor` allowed on any LPX component -> only valid on a hybrid build). The `LpuPipelineRequest` CRD also dropped `allocationMetadata` and `compilerPartitionId` ([#18596](https://github.com/ai-dynamo/dynamo/pull/18596), [#19243](https://github.com/ai-dynamo/dynamo/pull/19243)).
+
+> **Migrate:** Recompile models with a compiler that writes `lpuUnits`, delete every DGD with an LPX component (wait for its `LpuPipelineRequest` objects and Pods to disappear) before upgrading the operator and LPU scheduler together, then remove each `/configs` mount and volume from the manifests and re-apply. Rolling overlap is not supported. Also shorten LPX component and deployment names so derived Pod hostnames stay within 63 characters (now rejected at reconcile). See [LPX units-only deployment contract](https://github.com/ai-dynamo/dynamo/blob/release/1.8.0/deploy/helm/charts/platform/README.md#lpx-units-only-deployment-contract).
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Realtime workers:** The realtime Omni worker now requires a stage config profile that supports `session_mode: duplex`, `--endpoint-types chat,realtime` is rejected at startup, and the realtime text worker aborts startup when `--dyn-tool-call-parser` or `--dyn-reasoning-parser` names a parser vLLM has not registered ([#20116](https://github.com/ai-dynamo/dynamo/pull/20116), [#17520](https://github.com/ai-dynamo/dynamo/pull/17520)).
+
+> **Migrate:** Pass a duplex profile via `--stage-configs-path` or `DYN_OMNI_STAGE_CONFIGS_PATH`, launch separate chat and realtime workers, and use vLLM-registered parser names.
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Beam route:** `/v1/chat/completions` on the Beam route now returns HTTP 400 when it cannot enforce forced `tool_choice`, strict tools, or `parallel_tool_calls:false` (served best-effort -> rejected) ([#17626](https://github.com/ai-dynamo/dynamo/pull/17626)).
+
+> **Migrate:** Supply tool schemas inside OpenAI's strict subset or drop those constraints.
+
+### Deprecated and Removed
+
+<span className="dynref-badge dynref-badge--red">Removed</span> **TRT-LLM KVBM:** The `--connector kvbm` option and the `kvbm.trtllm_integration` Python package were removed ([#17229](https://github.com/ai-dynamo/dynamo/pull/17229)).
+
+> **Migrate:** Remove `--connector kvbm` and KVBM settings from TRT-LLM deployments and use `--publish-kv-events` for KV-event publishing. For vLLM, also remove `DynamoConnector` (`kvbm.vllm_integration.connector`) from `--kv-transfer-config`, as vLLM KVBM integration has been removed.
+
+<span className="dynref-badge dynref-badge--amber">Deprecated</span> **Per-component AIS perf model flags:** Component-specific flags are deprecated in favor of `--ais-perf-model` / `DYN_AIS_PERF_MODEL` / the `ais_perf_model` config key ([#18680](https://github.com/ai-dynamo/dynamo/pull/18680)).
+
+> **Migrate:** Switch to the unified input before the v1.9 removal. Mixing old and new inputs is an error.
+
+<span className="dynref-badge dynref-badge--amber">Deprecated</span> **Anthropic API opt-in:** `--enable-anthropic-api`, `--no-enable-anthropic-api`, `DYN_ENABLE_ANTHROPIC_API`, and the Python `enable_anthropic_api` keyword are deprecated no-ops, with removal planned for v1.9 ([#20025](https://github.com/ai-dynamo/dynamo/pull/20025)).
+
+> **Migrate:** Remove them from launch commands, environments, and entrypoint calls. The Messages API is always on for chat models.
+
+<span className="dynref-badge dynref-badge--amber">Deprecated</span> **Omni realtime selectors:** `--realtime` and `DYN_OMNI_REALTIME=true` are deprecated in favor of `--endpoint-types realtime` and `DYN_ENDPOINT_TYPES=realtime` ([#20116](https://github.com/ai-dynamo/dynamo/pull/20116)).
+
+> **Migrate:** Replace them when launching `dynamo.vllm.omni`.
+
+<span className="dynref-badge dynref-badge--amber">Deprecated</span> **`muse` parser alias:** `--dyn-tool-call-parser muse` and `--dyn-reasoning-parser muse` are deprecated in favor of `muse_glimmer` ([#18252](https://github.com/ai-dynamo/dynamo/pull/18252)).
+
+> **Migrate:** Replace `muse` with `muse_glimmer` (or `muse_spark_open` for Muse Spark Open) before the alias is removed.
+
+<Accordion title="Detailed migration notes and Rust API changes">
 
 <span className="dynref-badge dynref-badge--red">Removed</span> **Removed legacy in-process LMCache (`LMCacheConnectorV1`) support on vLLM CUDA** ([#20224](https://github.com/ai-dynamo/dynamo/issues/20224)). Upstream LMCache `0.5.8` removed the in-process adapter in favor of the standalone multiprocess `lmcache server` (`LMCacheMPConnector`), and vLLM `0.35` ships Python 3.14 where `lmcache==0.5.6` is unavailable. The legacy CUDA launch scripts (`agg_lmcache.sh`, `agg_lmcache_multiproc.sh`, `disagg_lmcache.sh`) have been removed.
 
@@ -72,18 +242,6 @@ Upgrading? Pick the version you run today to see the dependency migration and th
 <span className="dynref-badge dynref-badge--amber">Deprecated</span> **The `tcp` default response plane** ([#20271](https://github.com/ai-dynamo/dynamo/pull/20271)). Dynamo v2.0.0 makes `velo` the default response plane. In v1.8 and v1.9, a frontend or worker started with neither `--response-plane` nor `DYN_RESPONSE_PLANE` set still uses `tcp` and logs a warning at startup. A process with any `DYN_TCP_TLS_*` path set or `DYN_TCP_TLS_INSECURE` true stays on `tcp` after the change, because Velo has no TLS, and does not warn.
 
   > **Migrate:** To keep `tcp`, set `DYN_RESPONSE_PLANE=tcp` (or pass `--response-plane tcp`) on frontends and workers. To switch before v2.0.0, set `DYN_RESPONSE_PLANE=velo` (or pass `--response-plane velo`) on both.
-
-<span className="dynref-badge dynref-badge--amber">Deprecated</span> **Anthropic Messages API enablement options** ([#20025](https://github.com/ai-dynamo/dynamo/pull/20025)). The frontend serves the Anthropic Messages API by default for chat models. The `DYN_ENABLE_ANTHROPIC_API` environment variable, `--enable-anthropic-api` and `--no-enable-anthropic-api` flags, and `EntrypointArgs(enable_anthropic_api=...)` Python keyword are accepted for compatibility but have no effect in v1.8. Setting `DYN_ENABLE_ANTHROPIC_API=0` no longer disables the API. These options warn on use and are scheduled for removal in v1.9.
-
-  > **Migrate:** Unset `DYN_ENABLE_ANTHROPIC_API` and remove the flags or keyword from launch commands and Python callers. No replacement setting is needed.
-
-<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Prometheus labels for discovery instance IDs now use lowercase hexadecimal.** This affects `worker_id` on frontend per-worker gauges and runtime-backed Planner per-engine gauges, and the `router_worker_id` and `router_id` labels ([#19460](https://github.com/ai-dynamo/dynamo/pull/19460)).
-
-  > **Migrate:** Update exact-match selectors in dashboards and alerts. For worker 123, change `worker_id="123"` to `worker_id="7b"`. During a rolling upgrade, scope per-worker queries to one exporter version because the same digit-only label can identify different workers. See [Metric Labels](../../observability/metric-labels.mdx#runtime-injected-labels).
-
-<span className="dynref-badge dynref-badge--blue">Behavioral</span> **The frontend rejects `--router-policy-config` combined with a `--router-mode` other than `kv`.** A policy file now selects each role's worker-selection policy without `--router-mode kv`. Previously, a policy file passed with `round-robin`, `random`, `least-loaded`, `direct`, or `device-aware-weighted` was silently ignored, and so was a policy file passed with no `--router-mode`: that frontend ran `round-robin` and now routes by the file. `--router-mode kv` still works, with or without a policy file.
-
-  > **Migrate:** If you pass a policy file with a `--router-mode` other than `kv`, remove one of the two. If you set `--router-policy-config` or `DYN_ROUTER_POLICY_CONFIG` with no `--router-mode` and want to keep `round-robin`, remove the file. `--router-mode kv --router-policy-config <file>` can drop `--router-mode kv`.
 
 <span className="dynref-badge dynref-badge--red">Removed</span> **Removed the host-only methods, public fields, and host-only names of the Router plugin API** in the `dynamo-kv-router`, `dynamo-worker-selection`, and `dynamo-admission` Rust crates. Only the Router and its hosts call these methods, but they were callable on the types the Router hands a plugin. They are now extension traits in each crate's `host` module, which plugin crates do not import. The plugin API is the two v1.7 modules, `dynamo_kv_router::plugins::worker_selection` for a policy and `dynamo_kv_router::plugins::request_classifier` for a classifier: plugin names keep their paths there, each module now also exports the names both kinds share, and the names only a routing host uses left them. A worker-selection policy factory now receives one context value, as a request classifier's factory does, the per-request value is named `WorkerSelectionRequest`, as a classifier's is named `ClassifyRequest`, and both kinds read the request facts they share through one `RequestInfo`. The table lists what changes for code written against v1.7.
 
@@ -216,7 +374,7 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
 
   > **Migrate:** A `DYN_LOG` filter scoped to `dynamo_llm` or to `dynamo_llm::protocols` must also name `dynamo_frontend_protocols` or the new target, for example `dynamo_frontend_protocols=<level>`. There is no runtime alias, so the old directive no longer selects these lines.
 
-  > **Migrate (Rust):** A crate that imported `dynamo_llm::protocols::...` or `dynamo_llm::types::...` adds `dynamo-frontend-protocols` to its `Cargo.toml` and imports `dynamo_frontend_protocols::...` or `dynamo_frontend_protocols::types::...` for the request and response types. The engine type aliases in `dynamo_llm::types`, such as `OpenAIChatCompletionsStreamingEngine` and `OpenAICompletionsUnaryEngine`, are not in `dynamo-frontend-protocols`, which no longer depends on `dynamo-runtime`. Such a crate adds `dynamo-discovery` instead and imports `dynamo_discovery::types::...`, for example `dynamo_discovery::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine`. The `PreprocessedRequest`, `BackendOutput` and `PreprocessedEmbeddingRequest` that `dynamo_llm::preprocessor` re-exported are under `dynamo_frontend_protocols::worker`, for example `dynamo_frontend_protocols::worker::llm_backend::{PreprocessedRequest, BackendOutput}`. `dynamo-llm` does not re-export any of them.
+  > **Migrate (Rust):** A crate that imported `dynamo_llm::protocols::...` or `dynamo_llm::types::...` adds `dynamo-frontend-protocols` to its `Cargo.toml` and imports `dynamo_frontend_protocols::...` or `dynamo_frontend_protocols::types::...`. The `PreprocessedRequest`, `BackendOutput` and `PreprocessedEmbeddingRequest` that `dynamo_llm::preprocessor` re-exported are under `dynamo_frontend_protocols::worker`, for example `dynamo_frontend_protocols::worker::llm_backend::{PreprocessedRequest, BackendOutput}`. `dynamo-llm` does not re-export any of them.
 
 <span className="dynref-badge dynref-badge--blue">Behavioral</span> **Telemetry and tracing modules moved into `dynamo-telemetry`; Rust imports and log targets follow.** Request tracing, forward-pass metrics tracing, stream recorders, response logprob analysis, and the shared JSONL and bus helpers moved out of the `dynamo-llm` crate into `dynamo-telemetry`, so their module-path log lines report a `dynamo_telemetry` target and Rust code imports them from the new crate.
 
@@ -241,7 +399,6 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
   > **Migrate:** A `DYN_LOG` filter scoped to `dynamo_llm`, `dynamo_llm::preprocessor`, or `dynamo_llm::backend` must also name `dynamo_preprocessor` or the new target, for example `dynamo_preprocessor=<level>`. There is no runtime alias, so the old directive no longer selects these lines.
 
   > **Migrate (Rust):** A crate that imported `dynamo_llm::preprocessor::...` or `dynamo_llm::backend::...` adds `dynamo-preprocessor` to its `Cargo.toml` and imports `dynamo_preprocessor::...` or `dynamo_preprocessor::backend::...`, for example `dynamo_preprocessor::OpenAIPreprocessor` and `dynamo_preprocessor::backend::Backend`. `dynamo-llm` does not re-export them.
-
 
 <span className="dynref-badge dynref-badge--blue">Behavioral</span> **Router state-sync modules moved into `dynamo-state-sync`; Rust imports and log targets follow.** KV index ingest and recovery, the remote indexer, active-sequence replica sync, worker load monitoring, KV event-source membership, and the runtime-config watch moved out of `dynamo-llm` into `dynamo-state-sync` (and the scheduler-load publisher moved to `dynamo_router_host::scheduler_load`), so their module-path log lines report a `dynamo_state_sync` (or `dynamo_router_host::scheduler_load`) target and Rust code imports them from the new crate.
 
@@ -331,18 +488,6 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
 
   > **Migrate:** Update `DYN_LOG` filters from `dynamo_llm::mocker=<level>` to `dynamo_mocker_engine=<level>`, and import moved Rust items directly from their owner crates above. `dynamo-llm` does not re-export them.
 
-<span className="dynref-badge dynref-badge--blue">Behavioral</span> **The frontend host owns the model catalog, the request metrics, and the system routes for every input.** The HTTP, KServe gRPC, and interactive text frontends now start through one host in `dynamo-llm` that discovers models, builds the routers, registers the frontend metrics, serves `/health`, `/live`, and `/metrics`, and drains requests in flight on shutdown. For a client, the HTTP frontend changes only in when a model route is on (see the table). The KServe gRPC frontend no longer starts an HTTP service with every model route disabled: the host serves its system routes on `--grpc-metrics-port`.
-
-| Area | Before | Now |
-| :---- | :---- | :---- |
-| KServe gRPC frontend, `/metrics` | The model configuration and migration metrics were not populated, and the `dynamo_router_*` metrics were not registered | Served, as on the HTTP frontend |
-| KServe gRPC frontend, `--grpc-metrics-port` | Also answered `/v1/models` (the discovered models), `/openapi.json`, and `/docs` | Serves `/health`, `/live`, and `/metrics` |
-| KServe gRPC frontend, shutdown | Stopped accepting connections and waited for open streams | Reports not ready and rejects new inference RPCs while it drains. An open stream ends when the drain starts if it is idle, and after its current response if not. RPCs still running after `DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS` (default 5 s) are cancelled, then it stops |
-| HTTP frontend, which model routes are on | A route turned on when a registered model card named its model type | A route is on while a registered model has an engine for it |
-| HTTP frontend given a TLS certificate or key file that is missing or invalid | A missing file failed after the trace sinks had started; an unreadable or invalid file failed after discovery had started | Fails before the trace sinks, discovery, or any listener starts |
-
-  > **Migrate:** A probe that read `/v1/models` on the KServe gRPC metrics port uses `/health` on that port. The model list is no longer served there; check a model by name with the gRPC `ModelReady` or `ModelMetadata` call. The TLS flags still apply to the HTTP frontend's own port only; the KServe gRPC metrics port stays plain HTTP.
-
 <span className="dynref-badge dynref-badge--blue">Behavioral</span> **Selecting `velo` while TLS is configured uses the tcp response plane** ([#17885](https://github.com/ai-dynamo/dynamo/pull/17885)). Velo has no TLS. A process that selects `velo` while any `DYN_TCP_TLS_*` path is set or `DYN_TCP_TLS_INSECURE` is true now runs on tcp and logs one warning, instead of refusing to start.
 
 <span className="dynref-badge dynref-badge--blue">Behavioral</span> **Frontend HTTP server log targets follow the move into `dynamo-http-server`.** The frontend's listener, service stages, scrape route, and connection monitor moved out of the `dynamo-llm` crate into `dynamo-http-server`, so their log lines report a `dynamo_http_server` target. The request metrics moved into `dynamo-metrics`; see the entry on metrics log targets.
@@ -419,10 +564,6 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
 
   > **Migrate:** Delete the import. If the code depended on one of these for behavior, the `Reason` column names what owns it now; otherwise there is nothing to port.
 
-<span className="dynref-badge dynref-badge--blue">Behavioral</span> **`IndexerQueryRequest` has a new public field, `max_reusable_blocks`** ([#16875](https://github.com/ai-dynamo/dynamo/pull/16875)). The Router sets it on every query whose prompt token length it knows, and the indexer applies it only to the workers of a hybrid model (attention plus recurrent state). Rust code that builds the request with a struct literal that lists every field no longer compiles, including through the `dynamo_kv_router` alias. The wire format is unchanged for existing clients: the field is optional, and a sender omits it when it is unset.
-
-  > **Migrate:** End the struct literal with `..Default::default()`, or set `max_reusable_blocks: None`.
-
 <span className="dynref-badge dynref-badge--blue">Behavioral</span> **Control-token spellings in chat request text tokenize as text by default** ([#18159](https://github.com/ai-dynamo/dynamo/pull/18159)). With `--dyn-chat-processor dynamo`, Jinja chat templates treat recognized control-token spellings in messages, tool definitions, and `response_format` values as ordinary text. Templates can still interpret markers they read from assistant history. Dynamo rejects rendered chat prompts containing NUL bytes before tokenization.
 
   > **Migrate:** For non-Harmony Jinja templates that rely on clients sending control tokens in message text, set `DYN_REQUEST_CONTROL_TOKENS_AS_TEXT=0`.
@@ -430,6 +571,8 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
 <span className="dynref-badge dynref-badge--red">Removed</span> **Removed the C bindings crate `libdynamo_llm` (`lib/bindings/c`)**, which built `libdynamo_llm_capi` and the `llm_engine.h` header. Its only consumer was the Go endpoint picker, which the Rust endpoint picker replaced. The crate was never published to a registry, and no current image ships the library.
 
   > **Migrate:** None in this repository. To publish KV cache events from a worker, use the Python bindings or the Rust crates directly.
+
+</Accordion>
 
 <a id="v171"></a>
 

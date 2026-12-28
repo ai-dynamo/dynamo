@@ -1,17 +1,16 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Robot action-policy sessions: one bidirectional stream per client connection, whose
-//! frames the frontend relays unchanged between the client and the engine serving it.
+//! Opaque messages for a routed request or session.
 
 use bytes::Bytes;
 use dynamo_error::{Annotated, DynamoError, ErrorType, MaybeError};
 use serde::{Deserialize, Serialize};
 
-/// What one [`ActionFrame`] carries.
+/// What one [`Frame`] carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum ActionFrameKind {
+pub enum FrameKind {
     /// A binary message; `data` is its payload, opaque to the frontend.
     Binary,
     /// A text message; `data` is its UTF-8 payload.
@@ -21,11 +20,10 @@ pub enum ActionFrameKind {
     Close,
 }
 
-/// One message of an action-policy session, relayed unchanged between the client
-/// and the engine that owns the session's protocol state.
+/// One message or body chunk.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ActionFrame {
-    pub kind: ActionFrameKind,
+pub struct Frame {
+    pub kind: FrameKind,
     /// The payload, for a text frame too. A worker reads and writes it as binary on the
     /// msgpack request-plane codec and as a base64 string on the JSON one; a plain string
     /// is rejected on msgpack, so that it cannot mean text on one codec and base64 on the
@@ -38,10 +36,10 @@ pub struct ActionFrame {
     pub reason: Option<String>,
 }
 
-impl ActionFrame {
+impl Frame {
     pub fn binary(data: impl Into<Bytes>) -> Self {
         Self {
-            kind: ActionFrameKind::Binary,
+            kind: FrameKind::Binary,
             data: data.into(),
             code: None,
             reason: None,
@@ -52,7 +50,7 @@ impl ActionFrame {
     /// copying it. The peer that turns the frame back into a text message checks the UTF-8.
     pub fn text(data: impl Into<Bytes>) -> Self {
         Self {
-            kind: ActionFrameKind::Text,
+            kind: FrameKind::Text,
             data: data.into(),
             code: None,
             reason: None,
@@ -62,7 +60,7 @@ impl ActionFrame {
     /// A close, with the close code and reason the peer gave, if any.
     pub fn close(code: Option<u16>, reason: Option<String>) -> Self {
         Self {
-            kind: ActionFrameKind::Close,
+            kind: FrameKind::Close,
             data: Bytes::new(),
             code,
             reason,
@@ -70,7 +68,7 @@ impl ActionFrame {
     }
 }
 
-/// How [`ActionFrame::data`] crosses the request plane. Its msgpack codec has a binary
+/// How [`Frame::data`] crosses the request plane. Its msgpack codec has a binary
 /// type, which carries the payload as it is. Its JSON codec has none: serde_json writes a
 /// byte slice as an array of numbers, about 3.6 bytes per payload byte, and reads it back
 /// element by element. There the payload is a base64 string instead. An array is still
@@ -168,15 +166,15 @@ mod payload {
 /// session and leaves the engine routable.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct ActionResponse(pub Annotated<ActionFrame>);
+pub struct FrameResponse(pub Annotated<Frame>);
 
-impl ActionResponse {
-    pub fn from_data(frame: ActionFrame) -> Self {
+impl FrameResponse {
+    pub fn from_data(frame: Frame) -> Self {
         Self(Annotated::from_data(frame))
     }
 }
 
-impl MaybeError for ActionResponse {
+impl MaybeError for FrameResponse {
     fn from_err(error: impl std::error::Error + 'static) -> Self {
         Self(Annotated::from_err(error))
     }
@@ -186,7 +184,7 @@ impl MaybeError for ActionResponse {
             return Some(error);
         }
         let frame = self.0.data.as_ref()?;
-        if frame.kind != ActionFrameKind::Close {
+        if frame.kind != FrameKind::Close {
             return None;
         }
         let kind = match frame.code? {
@@ -202,7 +200,7 @@ impl MaybeError for ActionResponse {
         Some(
             DynamoError::builder()
                 .error_type(kind)
-                .message("action policy closed the session")
+                .message("engine closed the session")
                 .build(),
         )
     }
@@ -229,13 +227,13 @@ mod tests {
             (1014, Some(ErrorType::BackendProtocol)),
             (4001, None),
         ] {
-            let worker = Annotated::from_data(ActionFrame::close(
+            let worker = Annotated::from_data(Frame::close(
                 Some(code),
                 Some("policy response".to_string()),
             ));
             assert!(worker.err().is_none());
             let plain = rmp_serde::to_vec_named(&worker).unwrap();
-            let response: ActionResponse = rmp_serde::from_slice(&plain).unwrap();
+            let response: FrameResponse = rmp_serde::from_slice(&plain).unwrap();
             assert_eq!(response.err().map(|error| error.error_type()), expected);
             assert_eq!(rmp_serde::to_vec_named(&response).unwrap(), plain);
         }
@@ -247,20 +245,17 @@ mod tests {
         use base64::engine::general_purpose::STANDARD;
 
         let payload: Vec<u8> = (0..=255).cycle().take(4096).collect();
-        let frame = ActionFrame::binary(payload.clone());
+        let frame = Frame::binary(payload.clone());
 
         let json = serde_json::to_value(&frame).unwrap();
         assert_eq!(json["data"], serde_json::json!(STANDARD.encode(&payload)));
-        assert_eq!(serde_json::from_value::<ActionFrame>(json).unwrap(), frame);
+        assert_eq!(serde_json::from_value::<Frame>(json).unwrap(), frame);
         let wire = serde_json::to_vec(&frame).unwrap();
         assert!(wire.len() < payload.len() * 3 / 2, "{} bytes", wire.len());
-        assert_eq!(serde_json::from_slice::<ActionFrame>(&wire).unwrap(), frame);
+        assert_eq!(serde_json::from_slice::<Frame>(&wire).unwrap(), frame);
 
         let numbers = serde_json::json!({"kind": "binary", "data": payload});
-        assert_eq!(
-            serde_json::from_value::<ActionFrame>(numbers).unwrap(),
-            frame
-        );
+        assert_eq!(serde_json::from_value::<Frame>(numbers).unwrap(), frame);
 
         let msgpack = rmp_serde::to_vec_named(&frame).unwrap();
         assert!(
@@ -268,66 +263,60 @@ mod tests {
             "{} bytes",
             msgpack.len()
         );
-        assert_eq!(
-            rmp_serde::from_slice::<ActionFrame>(&msgpack).unwrap(),
-            frame
-        );
+        assert_eq!(rmp_serde::from_slice::<Frame>(&msgpack).unwrap(), frame);
     }
 
     #[test]
     fn a_string_payload_is_base64_on_json_and_rejected_on_msgpack() {
         let from_worker = serde_json::json!({"kind": "text", "data": "ping"});
 
-        let json: ActionFrame = serde_json::from_value(from_worker.clone()).unwrap();
+        let json: Frame = serde_json::from_value(from_worker.clone()).unwrap();
         assert_eq!(json.data.as_ref(), [0xa6, 0x29, 0xe0]);
 
         let msgpack = rmp_serde::to_vec_named(&from_worker).unwrap();
-        let rejected = rmp_serde::from_slice::<ActionFrame>(&msgpack).unwrap_err();
+        let rejected = rmp_serde::from_slice::<Frame>(&msgpack).unwrap_err();
         assert!(rejected.to_string().contains("must be bytes"), "{rejected}");
         assert!(!rejected.to_string().contains("ping"), "{rejected}");
 
         // Bytes, and an array of them, are the payload itself.
-        let frame = ActionFrame::text("ping");
+        let frame = Frame::text("ping");
         for wire in [
             rmp_serde::to_vec_named(&frame).unwrap(),
             rmp_serde::to_vec_named(&serde_json::json!({"kind": "text", "data": b"ping"})).unwrap(),
         ] {
-            assert_eq!(rmp_serde::from_slice::<ActionFrame>(&wire).unwrap(), frame);
+            assert_eq!(rmp_serde::from_slice::<Frame>(&wire).unwrap(), frame);
         }
     }
 
     #[test]
     fn a_null_payload_is_empty_on_both_codecs() {
         let from_worker = serde_json::json!({"kind": "close", "data": null, "code": 1000});
-        let frame = ActionFrame::close(Some(1000), None);
+        let frame = Frame::close(Some(1000), None);
 
         assert_eq!(
-            serde_json::from_value::<ActionFrame>(from_worker.clone()).unwrap(),
+            serde_json::from_value::<Frame>(from_worker.clone()).unwrap(),
             frame
         );
         let msgpack = rmp_serde::to_vec_named(&from_worker).unwrap();
-        assert_eq!(
-            rmp_serde::from_slice::<ActionFrame>(&msgpack).unwrap(),
-            frame
-        );
+        assert_eq!(rmp_serde::from_slice::<Frame>(&msgpack).unwrap(), frame);
     }
 
     #[test]
     fn typed_errors_win_and_binary_payloads_stay_opaque() {
         // Only a close reports an error: the fields are public, so a data frame can
         // carry a code, and its payload stays opaque.
-        let mut frame = ActionFrame::binary(Bytes::from_static(&[0xc1, 0xff]));
+        let mut frame = Frame::binary(Bytes::from_static(&[0xc1, 0xff]));
         frame.code = Some(1011);
-        assert!(ActionResponse::from_data(frame).err().is_none());
+        assert!(FrameResponse::from_data(frame).err().is_none());
 
         let original = DynamoError::builder()
             .error_type(ErrorType::Disconnected)
             .message("transport")
             .build();
         let mut annotated = Annotated::from_err(original);
-        annotated.data = Some(ActionFrame::close(Some(1011), None));
+        annotated.data = Some(Frame::close(Some(1011), None));
         assert_eq!(
-            ActionResponse(annotated).err().unwrap().error_type(),
+            FrameResponse(annotated).err().unwrap().error_type(),
             ErrorType::Disconnected
         );
     }

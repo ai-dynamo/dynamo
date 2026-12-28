@@ -15,6 +15,7 @@ use dynamo_kv_hashing::routing::{BlockHashOptions, compute_block_hash_for_seq};
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 use rustc_hash::FxHashSet;
 
+use super::extra_keys::fold_block_hash;
 use super::types::{BlockHashValue, Locality, RawKvEvent};
 
 /// Stores up to this many hashes are checked for a repeat in place.
@@ -114,6 +115,7 @@ pub fn convert_event(
             locality: _,
             ownership: _,
             session_id,
+            extra_key_folds,
         } => {
             let cache_namespace = request_cache_salt.unwrap_or(cache_namespace);
             // Reject self-referencing blocks: all block hashes (including parent) must be unique.
@@ -142,6 +144,24 @@ pub fn convert_event(
                 .into_iter()
                 .map(BlockHashValue::into_u64)
                 .collect();
+            let mut blocks = create_stored_blocks(
+                kv_block_size,
+                &token_ids,
+                &num_block_tokens,
+                &block_hashes_u64,
+                lora_name.as_deref(),
+                cache_namespace.as_deref(),
+                warning_count,
+                block_mm_infos.as_deref(),
+                lookahead_tokens,
+                image_token_id,
+                video_token_id,
+            );
+            for (block, &fold) in blocks.iter_mut().zip(extra_key_folds.iter().flatten()) {
+                if fold {
+                    block.tokens_hash = fold_block_hash(block.tokens_hash, block.block_hash.0);
+                }
+            }
             let event = KvCacheEvent {
                 event_id,
                 data: KvCacheEventData::Stored(KvCacheStoreData {
@@ -149,19 +169,7 @@ pub fn convert_event(
                         .map(BlockHashValue::into_u64)
                         .map(ExternalSequenceBlockHash::from),
                     start_position: None,
-                    blocks: create_stored_blocks(
-                        kv_block_size,
-                        &token_ids,
-                        &num_block_tokens,
-                        &block_hashes_u64,
-                        lora_name.as_deref(),
-                        cache_namespace.as_deref(),
-                        warning_count,
-                        block_mm_infos.as_deref(),
-                        lookahead_tokens,
-                        image_token_id,
-                        video_token_id,
-                    ),
+                    blocks,
                 }),
                 dp_rank,
             };

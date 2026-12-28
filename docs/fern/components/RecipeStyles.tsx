@@ -2213,6 +2213,10 @@ body:has(input[name="recipe-sku"][value="gb200"]:checked) [data-sku]:not([data-s
 body:has(input[name="recipe-sku"][value="gb300"]:checked) [data-sku]:not([data-sku~="gb300"]),
 body:has(input[name="recipe-sku"][value="rtx6000-pro"]:checked) [data-sku]:not([data-sku~="rtx6000-pro"]),
 body:has(input[name="recipe-sku"][value="vr200"]:checked) [data-sku]:not([data-sku~="vr200"]),
+body:has(input[name="recipe-sku"][value="b200-certified"]:checked) [data-sku]:not([data-sku~="b200-certified"]),
+body:has(input[name="recipe-sku"][value="h200-certified"]:checked) [data-sku]:not([data-sku~="h200-certified"]),
+body:has(input[name="recipe-sku"][value="gb200-certified"]:checked) [data-sku]:not([data-sku~="gb200-certified"]),
+body:has(input[name="recipe-sku"][value="gb300-certified"]:checked) [data-sku]:not([data-sku~="gb300-certified"]),
 body:has(input[name="recipe-usecase"][value="chat"]:checked) [data-usecase]:not([data-usecase~="chat"]),
 body:has(input[name="recipe-usecase"][value="agentic"]:checked) [data-usecase]:not([data-usecase~="agentic"]) {
     display: none;
@@ -2224,7 +2228,11 @@ body:has(input[name="recipe-sku"][value="h200"]:checked) [data-highlight-sku~="h
 body:has(input[name="recipe-sku"][value="h100"]:checked) [data-highlight-sku~="h100"],
 body:has(input[name="recipe-sku"][value="gb200"]:checked) [data-highlight-sku~="gb200"],
 body:has(input[name="recipe-sku"][value="gb300"]:checked) [data-highlight-sku~="gb300"],
-body:has(input[name="recipe-sku"][value="rtx6000-pro"]:checked) [data-highlight-sku~="rtx6000-pro"] {
+body:has(input[name="recipe-sku"][value="rtx6000-pro"]:checked) [data-highlight-sku~="rtx6000-pro"],
+body:has(input[name="recipe-sku"][value="b200-certified"]:checked) [data-highlight-sku~="b200-certified"],
+body:has(input[name="recipe-sku"][value="h200-certified"]:checked) [data-highlight-sku~="h200-certified"],
+body:has(input[name="recipe-sku"][value="gb200-certified"]:checked) [data-highlight-sku~="gb200-certified"],
+body:has(input[name="recipe-sku"][value="gb300-certified"]:checked) [data-highlight-sku~="gb300-certified"] {
     background: color-mix(in srgb, var(--nv-color-green) 18%, transparent);
     font-weight: 600;
 }

@@ -5,7 +5,7 @@
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use dynamo_backend_common::experimental::actions::{ActionFrame, ActionFrameKind};
+use dynamo_backend_common::experimental::frames::{Frame, FrameKind};
 use rmp::Marker;
 use serde::Deserialize;
 
@@ -40,11 +40,13 @@ pub(super) struct PolicyRequest {
 }
 
 impl PolicyRequest {
-    pub fn decode(frame: ActionFrame, session: &str, tick: u64) -> Result<Self, ActionFrame> {
+    pub fn decode(frame: Frame, session: &str, tick: u64) -> Result<Self, Frame> {
         match frame.kind {
-            ActionFrameKind::Close => return Err(frame),
-            ActionFrameKind::Text => return Err(close(UNSUPPORTED_DATA, "expected MessagePack")),
-            ActionFrameKind::Binary => {}
+            FrameKind::Close => return Err(frame),
+            FrameKind::Text => {
+                return Err(close(UNSUPPORTED_DATA, "expected MessagePack"));
+            }
+            FrameKind::Binary => {}
         }
         let marker = frame.data.first().copied().map(Marker::from_u8);
         let tagged = match marker {
@@ -94,7 +96,7 @@ impl PolicyRequest {
     /// `unbudgeted` bounds a request that carries no `remaining_ms`, which includes every
     /// stock request. Without it, a scheduler that stops answering would hold the session,
     /// and every stock observation queued behind this one, for as long as it stays connected.
-    pub async fn predict(self, mut client: Client, unbudgeted: Duration) -> ActionFrame {
+    pub async fn predict(self, mut client: Client, unbudgeted: Duration) -> Frame {
         let id = self.observation.request_id.clone();
         let mut request = tonic::Request::new(self.observation);
         // A budget also travels as the gRPC deadline, for the scheduler; a request that
@@ -123,7 +125,7 @@ impl PolicyRequest {
                     return close(INTERNAL_ERROR, "scheduler response ID mismatch");
                 }
                 if !self.tagged {
-                    return ActionFrame::binary(reply.action);
+                    return Frame::binary(reply.action);
                 }
                 ("ok", reply.action)
             }
@@ -141,7 +143,7 @@ impl PolicyRequest {
                 if !self.tagged {
                     // Stock OpenPI clients treat a text frame as a server error and decode
                     // every binary frame as an action.
-                    return ActionFrame::text(format!("policy scheduler: {status}"));
+                    return Frame::text(format!("policy scheduler: {status}"));
                 }
                 (status, Bytes::new())
             }
@@ -151,12 +153,12 @@ impl PolicyRequest {
         let mut bytes = Vec::with_capacity(data.len() + id.len() + 40);
         let reply = ("result/1", id, status, serde_bytes::Bytes::new(&data));
         match rmp_serde::encode::write(&mut bytes, &reply) {
-            Ok(()) => ActionFrame::binary(bytes),
+            Ok(()) => Frame::binary(bytes),
             Err(_) => close(INTERNAL_ERROR, "could not encode scheduler response"),
         }
     }
 }
 
-fn close(code: u16, reason: &str) -> ActionFrame {
-    ActionFrame::close(Some(code), Some(reason.into()))
+fn close(code: u16, reason: &str) -> Frame {
+    Frame::close(Some(code), Some(reason.into()))
 }

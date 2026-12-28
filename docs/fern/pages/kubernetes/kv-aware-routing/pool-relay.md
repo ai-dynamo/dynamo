@@ -225,7 +225,7 @@ metadata:
 rules:
   - apiGroups: ["nvidia.com"]
     resources: ["dynamoworkermetadatas"]
-    verbs: ["get", "list", "watch", "create", "patch", "delete"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   - apiGroups: ["discovery.k8s.io"]
     resources: ["endpointslices"]
     verbs: ["get", "list", "watch"]

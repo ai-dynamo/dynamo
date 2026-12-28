@@ -195,6 +195,7 @@ fn unsupported(request: &PreprocessedRequest) -> Option<&'static str> {
             "best_of other than 1",
         ),
         (sampling.use_beam_search == Some(true), "beam search"),
+        (sampling.watermarking.is_some(), "watermarking"),
         (sampling.guided_decoding.is_some(), "structured output"),
         (
             sampling.top_p.is_some_and(|top_p| top_p != 1.0),

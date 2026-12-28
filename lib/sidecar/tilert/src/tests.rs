@@ -1057,8 +1057,14 @@ fn plan_refuses_settings_the_decode_stage_cannot_honour() {
     // One row for each way a request is refused: a sampling option, keeping the
     // stop token, a token constraint, structured output, and an option the
     // decode server's capabilities rule out.
-    let edits: [(&str, Edit); 7] = [
+    let edits: [(&str, Edit); 9] = [
         ("top_p", |r| r.sampling_options.top_p = Some(0.9)),
+        ("watermarking", |r| {
+            r.sampling_options.watermarking = Some(false)
+        }),
+        ("watermarking", |r| {
+            r.sampling_options.watermarking = Some(true)
+        }),
         ("no_stop_trim", |r| {
             r.output_options.no_stop_trim = Some(true)
         }),

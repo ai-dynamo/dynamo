@@ -308,8 +308,10 @@ impl KserveTransport {
             builder = builder.initial_stream_window_size(size);
         }
 
-        let mut service = GrpcInferenceServiceServer::new(self.clone());
-        if let Some(limit) = dynamo_runtime::config::env_config::max_request_size() {
+        use dynamo_runtime::config::env_config::{DEFAULT_MAX_MESSAGE_SIZE, max_request_size};
+        let mut service = GrpcInferenceServiceServer::new(self.clone())
+            .max_decoding_message_size(DEFAULT_MAX_MESSAGE_SIZE);
+        if let Some(limit) = max_request_size() {
             service = service
                 .max_decoding_message_size(limit.get())
                 .max_encoding_message_size(limit.get());
@@ -1526,6 +1528,9 @@ mod drain_tests {
     use super::inference::model_infer_request::InferInputTensor;
     use super::*;
     use crate::frontend_input::FrontendCore;
+    use dynamo_frontend_protocols::tensor::{
+        FlattenTensor, NvCreateTensorRequest, NvCreateTensorResponse,
+    };
     use dynamo_runtime::pipeline::{
         AsyncEngine, AsyncEngineContextProvider, Error, ManyOut, ResponseStream, SingleIn,
     };
@@ -1678,14 +1683,50 @@ mod drain_tests {
             .forget();
     }
 
+    // Exercise TCP frame validation after KServe has decoded the raw tensor.
+    struct TcpTensorEngine;
+
+    #[async_trait::async_trait]
+    impl
+        AsyncEngine<
+            SingleIn<NvCreateTensorRequest>,
+            ManyOut<Annotated<NvCreateTensorResponse>>,
+            Error,
+        > for TcpTensorEngine
+    {
+        async fn generate(
+            &self,
+            request: SingleIn<NvCreateTensorRequest>,
+        ) -> Result<ManyOut<Annotated<NvCreateTensorResponse>>, Error> {
+            use dynamo_runtime::pipeline::network::egress::{
+                tcp_client::TcpRequestClient, unified_client::RequestPlaneClient,
+            };
+            let (mut request, _) = request.transfer(());
+            let FlattenTensor::Uint8(data) = request.tensors.remove(0).data else {
+                panic!("expected UINT8");
+            };
+            TcpRequestClient::new()?
+                .send_request(
+                    "127.0.0.1:0/generate".into(),
+                    data.into(),
+                    Default::default(),
+                )
+                .await?;
+            unreachable!("oversized frame should fail before connecting")
+        }
+    }
+
     #[tokio::test]
-    async fn kserve_shared_limit_overrides_tonic_default() {
-        use dynamo_runtime::config::environment_names::request_plane::DYN_MAX_REQUEST_SIZE_MB;
+    async fn kserve_accepts_large_requests_unless_configured_lower() {
+        use dynamo_runtime::config::environment_names::request_plane::{
+            DYN_MAX_REQUEST_SIZE_MB, DYN_TCP_MAX_MESSAGE_SIZE,
+        };
         // Isolate process-wide configuration from concurrent tests.
         if std::env::var_os("TEST_KSERVE_LIMIT").is_none() {
             for limit in [None, Some("1"), Some("8")] {
                 let mut child = std::process::Command::new(std::env::current_exe().unwrap());
                 child.env_remove(DYN_MAX_REQUEST_SIZE_MB);
+                child.env(DYN_TCP_MAX_MESSAGE_SIZE, "1024");
                 if let Some(mb) = limit {
                     child.env(DYN_MAX_REQUEST_SIZE_MB, mb);
                 }
@@ -1702,14 +1743,33 @@ mod drain_tests {
         }
         let (core, engine) = core_with_gated_model();
         engine.release.add_permits(1);
+        core.catalog()
+            .add_tensor_model("tcp", "test", Arc::new(TcpTensorEngine))
+            .unwrap();
         let (mut client, server) = serve(&core).await;
+        let tensor = ModelInferRequest {
+            model_name: "tcp".into(),
+            inputs: vec![InferInputTensor {
+                name: "input".into(),
+                datatype: "UINT8".into(),
+                shape: vec![2048],
+                ..Default::default()
+            }],
+            raw_input_contents: vec![vec![0; 2048]],
+            ..Default::default()
+        };
+        let status = tokio::time::timeout(Duration::from_secs(5), client.model_infer(tensor))
+            .await
+            .expect("TCP rejection timed out")
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::OutOfRange, "{status}");
         let mut request = infer_request();
         request.inputs[0].contents.as_mut().unwrap().bytes_contents[0] =
             vec![b'a'; 5 * 1024 * 1024];
         let result = tokio::time::timeout(Duration::from_secs(5), client.model_infer(request))
             .await
             .expect("KServe request timed out");
-        if std::env::var(DYN_MAX_REQUEST_SIZE_MB).as_deref() == Ok("8") {
+        if std::env::var(DYN_MAX_REQUEST_SIZE_MB).as_deref() != Ok("1") {
             result.expect("large request should reach the engine");
         } else {
             assert_eq!(result.unwrap_err().code(), tonic::Code::OutOfRange);

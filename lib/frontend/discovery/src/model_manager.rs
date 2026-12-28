@@ -36,7 +36,7 @@ use dynamo_runtime::{
     protocols::EndpointId,
 };
 
-use crate::types::experimental::actions::ActionBidirectionalEngine;
+use crate::types::experimental::frames::FrameStreamEngine;
 use crate::types::{
     RealtimeBidirectionalEngine,
     generic::tensor::TensorStreamingEngine,
@@ -1430,7 +1430,7 @@ impl ModelManager {
     pub fn select_action_engine(
         &self,
         name: Option<&str>,
-    ) -> Result<ActionBidirectionalEngine, ModelManagerError> {
+    ) -> Result<FrameStreamEngine, ModelManagerError> {
         let catalog = self.catalog.load();
         let model = match name {
             Some(name) => catalog

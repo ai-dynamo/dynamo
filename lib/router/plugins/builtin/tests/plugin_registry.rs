@@ -99,6 +99,120 @@ fn programmatic_factory_is_an_explicit_custom_selection() {
 }
 
 #[test]
+fn duru_registers_classifier_and_worker_selector_and_rejects_unknown_keys() {
+    let mut registry = dynamo_router_policies::default_registry();
+    dynamo_router_policies::register(&mut registry).unwrap();
+
+    let (_file, valid) = config(
+        r#"
+request_classifier:
+  type: duru
+  parameters:
+    alpha: 2.0
+    prefill_budget: 256
+    max_history_tokens_per_session: 4096
+    thunderagent:
+      buffer_per_program: 64
+worker_selection:
+  aggregated: duru
+"#,
+    );
+    let plugins = registry.resolve_plugins(&valid).unwrap();
+    assert!(plugins.request_classifier().is_some());
+    assert!(plugins.worker_selection().is_some());
+    assert!(plugins.has_custom_plugins());
+
+    let (_bad_file, invalid) = config(
+        r#"
+request_classifier:
+  type: duru
+  parameters:
+    not_a_real_key: true
+"#,
+    );
+    assert!(registry.resolve_plugins(&invalid).is_err());
+}
+
+#[test]
+fn duru_requires_a_single_class_per_profile() {
+    let mut registry = dynamo_router_policies::default_registry();
+    dynamo_router_policies::register(&mut registry).unwrap();
+    let single = "policy_classes: [{name: standard, quantum: 1}]";
+    let multiple = r#"
+default_policy_class: standard
+policy_classes:
+  - {name: standard, quantum: 1}
+  - {name: priority, quantum: 4}
+"#;
+    let model = r#"
+models:
+  example:
+    default_policy_class: standard
+    policy_classes:
+      - {name: standard, quantum: 1}
+      - {name: priority, quantum: 4}
+"#;
+    let resolve = |classifier: &str, profile: &str| {
+        let (_file, config) = config(&format!(
+            "request_classifier:\n  type: {classifier}\n{profile}\n"
+        ));
+        registry.resolve_plugins(&config)
+    };
+
+    resolve(
+        "duru",
+        &format!("{single}\nmodels:\n  example:\n    {single}"),
+    )
+    .unwrap();
+    resolve("thunderagent", multiple).unwrap();
+    for profile in [multiple, model] {
+        let error = resolve("duru", profile)
+            .err()
+            .expect("two classes must fail");
+        assert!(
+            error.to_string().contains("one policy class per profile"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn duru_rejects_profiles_that_bypass_the_gate() {
+    let mut registry = dynamo_router_policies::default_registry();
+    dynamo_router_policies::register(&mut registry).unwrap();
+    let resolve = |classifier: &str, profile: &str| {
+        let (_file, config) = config(&format!(
+            "request_classifier:\n  type: {classifier}\n{profile}\n"
+        ));
+        registry.resolve_plugins(&config)
+    };
+
+    for limit in [
+        "request_queue_limit_per_worker",
+        "raw_isl_token_queue_limit_per_worker",
+        "cached_token_queue_limit_per_worker",
+    ] {
+        let profile =
+            |value| format!("policy_classes: [{{name: standard, quantum: 1, {limit}: {value}}}]");
+        let valid = profile(1);
+        let zero = profile(0);
+        resolve("duru", &valid).unwrap();
+        resolve("thunderagent", &zero).unwrap();
+        for invalid in [&zero, &format!("{valid}\nmodels:\n  example:\n    {zero}")] {
+            let error = resolve("duru", invalid)
+                .err()
+                .expect("zero limits bypass the gate");
+            assert!(
+                error
+                    .to_string()
+                    .contains("positive per-worker queue limits"),
+                "{limit}: {error}"
+            );
+        }
+    }
+}
+
+#[test]
 fn registering_named_policies_does_not_replace_the_hosts_default() {
     let fallback = dynamo_router_policies::default_factory();
     let mut registry = dynamo_kv_router::plugins::RouterPluginRegistry::default()

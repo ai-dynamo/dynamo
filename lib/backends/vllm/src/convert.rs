@@ -306,7 +306,7 @@ pub(crate) fn build_generate_request(
         session_id: None,
         media,
         lora_name,
-        watermarking: None,
+        watermarking: sampling.watermarking,
         engine_reasoning_gate,
         media_io_kwargs: None,
         stream_interval: None,

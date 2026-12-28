@@ -30,7 +30,7 @@ use dynamo_backend_common::admission_gate::{
 };
 use dynamo_runtime::dynamo_nvtx_keyed_range;
 use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
-use dynamo_runtime::logging::get_distributed_tracing_context;
+use dynamo_runtime::logging::{current_handle_payload_span, get_distributed_tracing_context};
 use dynamo_runtime::pipeline::network::RequestPlanePayloadCodec;
 use dynamo_runtime::telemetry::LifecycleOperationRole;
 pub use dynamo_runtime::{
@@ -103,7 +103,12 @@ where
     F: FnOnce(Python) -> PyResult<Py<PyAny>> + Send + 'static,
     G: FnOnce(Python) -> PyResult<Vec<(&'static str, Py<PyAny>)>> + Send + 'static,
 {
+    // The span keeps the request fields on the error a raising handler may log.
+    let span = tracing::Span::current();
     let stream = tokio::task::spawn_blocking(move || {
+        let _enter = span.enter();
+        let request_span = current_handle_payload_span();
+        let _request_enter = request_span.enter();
         // Covers GIL acquisition plus the Rust->Python crossing that builds the
         // request object and calls the handler's `generate`. Not token
         // generation: the generator has not been advanced when this range ends.
@@ -617,6 +622,8 @@ where
             let span = tracing::Span::current();
             let error = tokio::task::spawn_blocking(move || {
                 let _enter = span.enter();
+                let request_span = current_handle_payload_span();
+                let _request_enter = request_span.enter();
                 map_python_exception(error)
             })
             .await
@@ -640,95 +647,99 @@ where
 pub(crate) fn map_python_exception(error: PyErr) -> DynamoError {
     Python::attach(|py| {
         error.display(py);
-
-        // Checked before the backend mapping, whose `DynamoException` fallback
-        // would otherwise classify it as `Unknown`.
-        if let Some(error) = worker_unavailable_to_dynamo(py, &error) {
-            return error;
-        }
-        // A `RoutedEngineError` a chat engine let escape keeps its backend's
-        // class and status. No worker endpoint can hold one.
-        if let Some(error) = routed_engine_error_to_dynamo(py, &error) {
-            return error;
-        }
-
-        if let Some((backend_err, message)) = py_exception_to_backend_error(py, &error) {
-            let mut builder = DynamoError::builder()
-                .error_type(ErrorType::Backend(backend_err))
-                .message(message.clone());
-            if backend_err == BackendError::InvalidArgument {
-                builder = builder.public_message(message);
-            }
-            return builder.build();
-        }
-
-        if let Some(error) = http_like_error_to_dynamo(py, &error) {
-            return error;
-        }
-
-        if error.is_instance_of::<pyo3::exceptions::PyGeneratorExit>(py) {
-            return DynamoError::builder()
-                .error_type(ErrorType::Backend(BackendError::EngineShutdown))
-                .message("engine shutting down")
-                .build();
-        }
-
-        let backend_err = if error.is_instance_of::<pyo3::exceptions::PyValueError>(py)
-            || error.is_instance_of::<pyo3::exceptions::PyTypeError>(py)
-        {
-            BackendError::InvalidArgument
-        } else if error.is_instance_of::<pyo3::exceptions::PyTimeoutError>(py) {
-            BackendError::ConnectionTimeout
-        } else if error.is_instance_of::<pyo3::exceptions::PyConnectionRefusedError>(py) {
-            BackendError::CannotConnect
-        } else if error.is_instance_of::<pyo3::exceptions::PyConnectionResetError>(py)
-            || error.is_instance_of::<pyo3::exceptions::PyBrokenPipeError>(py)
-            || error.is_instance_of::<pyo3::exceptions::PyConnectionError>(py)
-        {
-            BackendError::Disconnected
-        } else if error.is_instance_of::<pyo3::exceptions::asyncio::CancelledError>(py) {
-            BackendError::Cancelled
-        } else {
-            BackendError::Unknown
-        };
-
-        let message = if backend_err == BackendError::Unknown {
-            // `display` above only prints to stderr.
-            unclassified_exception_message(py, &error)
-        } else {
-            error.to_string()
-        };
-        DynamoError::builder()
-            .error_type(ErrorType::Backend(backend_err))
-            .message(message)
-            .build()
+        python_exception_to_dynamo(py, &error)
     })
+}
+
+/// Classifies a Python exception, logging one no mapping recognizes.
+pub(crate) fn python_exception_to_dynamo(py: Python<'_>, error: &PyErr) -> DynamoError {
+    // Checked before the backend mapping, whose `DynamoException` fallback
+    // would otherwise classify it as `Unknown`.
+    if let Some(error) = worker_unavailable_to_dynamo(py, error) {
+        return error;
+    }
+    // A `RoutedEngineError` a chat engine let escape keeps its backend's
+    // class and status. No worker endpoint can hold one.
+    if let Some(error) = routed_engine_error_to_dynamo(py, error) {
+        return error;
+    }
+
+    if let Some((backend_err, message)) = py_exception_to_backend_error(py, error) {
+        let mut builder = DynamoError::builder()
+            .error_type(ErrorType::Backend(backend_err))
+            .message(message.clone());
+        if backend_err == BackendError::InvalidArgument {
+            builder = builder.public_message(message);
+        }
+        return builder.build();
+    }
+
+    if let Some(error) = http_like_error_to_dynamo(py, error) {
+        return error;
+    }
+
+    if error.is_instance_of::<pyo3::exceptions::PyGeneratorExit>(py) {
+        return DynamoError::builder()
+            .error_type(ErrorType::Backend(BackendError::EngineShutdown))
+            .message("engine shutting down")
+            .build();
+    }
+
+    let backend_err = if error.is_instance_of::<pyo3::exceptions::PyValueError>(py)
+        || error.is_instance_of::<pyo3::exceptions::PyTypeError>(py)
+    {
+        BackendError::InvalidArgument
+    } else if error.is_instance_of::<pyo3::exceptions::PyTimeoutError>(py) {
+        BackendError::ConnectionTimeout
+    } else if error.is_instance_of::<pyo3::exceptions::PyConnectionRefusedError>(py) {
+        BackendError::CannotConnect
+    } else if error.is_instance_of::<pyo3::exceptions::PyConnectionResetError>(py)
+        || error.is_instance_of::<pyo3::exceptions::PyBrokenPipeError>(py)
+        || error.is_instance_of::<pyo3::exceptions::PyConnectionError>(py)
+    {
+        BackendError::Disconnected
+    } else if error.is_instance_of::<pyo3::exceptions::asyncio::CancelledError>(py) {
+        BackendError::Cancelled
+    } else {
+        BackendError::Unknown
+    };
+
+    let message = if backend_err == BackendError::Unknown {
+        // A traceback printed to stderr does not reach the structured logs.
+        unclassified_exception_message(py, error)
+    } else {
+        error.to_string()
+    };
+    DynamoError::builder()
+        .error_type(ErrorType::Backend(backend_err))
+        .message(message)
+        .build()
 }
 
 /// Logs an exception no mapping classified and returns the message for its
 /// `BackendError::Unknown`, so the cause reaches the structured logs and the
 /// message the frontend logs.
-pub(crate) fn unclassified_exception_message(py: Python<'_>, error: &PyErr) -> String {
+fn unclassified_exception_message(py: Python<'_>, error: &PyErr) -> String {
     let message = message_with_causes(py, error);
     tracing::error!(error = %message, "Python engine raised an unclassified exception");
     message
 }
 
-/// Most `__cause__` links [`message_with_causes`] follows; a chain can be cyclic.
+/// Most chain links [`message_with_causes`] follows; a chain can be cyclic.
 const MAX_CAUSE_DEPTH: usize = 8;
-/// Most characters kept from the innermost cause's text.
+/// Most characters kept from the exception's text and from the innermost cause's.
 const MAX_CAUSE_CHARS: usize = 512;
 
-/// The exception's text then its `raise ... from` chain. Intermediate causes
-/// give only their type name, since wrapper text can embed the prompt and media.
+/// The exception's text then its cause chain. Intermediate causes give only
+/// their type name, since wrapper text can embed the prompt and media.
 fn message_with_causes(py: Python<'_>, error: &PyErr) -> String {
-    let mut message = error.to_string();
-    let mut cause = error.cause(py);
+    let mut message: String = error.to_string().chars().take(MAX_CAUSE_CHARS).collect();
+    let mut cause = chained_cause(py, error);
     for _ in 0..MAX_CAUSE_DEPTH {
         let Some(current) = cause else {
             break;
         };
-        let next = current.cause(py);
+        let next = chained_cause(py, &current);
         message.push_str("; caused by ");
         if next.is_some() {
             match current.get_type(py).qualname() {
@@ -741,6 +752,21 @@ fn message_with_causes(py: Python<'_>, error: &PyErr) -> String {
         cause = next;
     }
     message
+}
+
+/// The exception Python's traceback prints next: `__cause__` from
+/// `raise ... from`, else `__context__` from raising inside `except`, unless
+/// `__suppress_context__` hides it.
+fn chained_cause(py: Python<'_>, error: &PyErr) -> Option<PyErr> {
+    if let Some(cause) = error.cause(py) {
+        return Some(cause);
+    }
+    let suppressed = error
+        .value(py)
+        .getattr("__suppress_context__")
+        .and_then(|value| value.is_truthy())
+        .unwrap_or(false);
+    if suppressed { None } else { error.context(py) }
 }
 
 /// Channel depth between the response-forwarding task and the consumer of

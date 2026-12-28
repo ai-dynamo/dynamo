@@ -1668,6 +1668,9 @@ navigation:
             slug: releases
             collapsed: true
             contents:
+              - page: Dynamo v1.8.0
+                path: pages/reference/general/releases/dynamo-v1-8-0.mdx
+                slug: v1-8-0
               - page: Dynamo v1.7.0
                 path: pages/reference/general/releases/dynamo-v1-7-0.mdx
                 slug: v1-7-0

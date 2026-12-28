@@ -64,6 +64,7 @@ pub use builder::{LlmDispatch, MultimodalCache, RoutingHostBuilder};
 pub(super) use cancellation::cancelled_error;
 use cancellation::{CleanupBudget, DispatchCancellation, StagedKv, await_with_cleanup_policy};
 pub(crate) use hosted::hosted_request;
+pub(crate) use kv::observe_request_inputs;
 use kv_selection::{RoutingRequestParts, SelectionOptions, WorkerSelection};
 use occupancy::HostedOccupancy;
 pub(crate) use request_guard::prompt_private_blocks;

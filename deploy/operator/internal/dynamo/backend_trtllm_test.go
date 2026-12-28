@@ -454,6 +454,7 @@ func validateProbeDetails(t *testing.T, actual, expected *corev1.Probe) {
 func TestTRTLLMBackend_UpdatePodSpec(t *testing.T) {
 	tests := []struct {
 		name                string
+		selectedSecretName  string
 		numberOfNodes       int32
 		role                Role
 		multinodeDeployer   MultinodeDeployer
@@ -489,6 +490,27 @@ func TestTRTLLMBackend_UpdatePodSpec(t *testing.T) {
 			shouldHaveSSHVolume: true,
 		},
 		{
+			name:                "Multinode leader uses the selected graph key",
+			selectedSecretName:  "mpi-ssh-graph",
+			numberOfNodes:       2,
+			role:                RoleLeader,
+			multinodeDeployer:   &GroveMultinodeDeployer{},
+			expectedVolumeCount: 1,
+			shouldHaveSSHVolume: true,
+		},
+		{
+			name:               "Multinode worker preserves an authored Secret volume",
+			selectedSecretName: "mpi-ssh-graph",
+			numberOfNodes:      2,
+			role:               RoleWorker,
+			multinodeDeployer:  &LWSMultinodeDeployer{},
+			initialVolumes: []corev1.Volume{
+				{Name: "authored", Secret: &corev1.SecretVolumeSource{SecretName: mpiRunSecretName, Items: []corev1.KeyToPath{{Key: "known_hosts", Path: "known_hosts"}}}},
+			},
+			expectedVolumeCount: 2,
+			shouldHaveSSHVolume: true,
+		},
+		{
 			name:              "Multinode with existing volumes",
 			numberOfNodes:     2,
 			role:              RoleLeader,
@@ -505,6 +527,7 @@ func TestTRTLLMBackend_UpdatePodSpec(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			backend := &TRTLLMBackend{
 				MpiRunSecretName: mpiRunSecretName,
+				MPISSHSecretName: tt.selectedSecretName,
 			}
 			podSpec := &corev1.PodSpec{
 				Volumes: tt.initialVolumes,
@@ -517,8 +540,16 @@ func TestTRTLLMBackend_UpdatePodSpec(t *testing.T) {
 			}
 			component := &v1alpha1.DynamoComponentDeploymentSharedSpec{}
 
-			// Call UpdatePodSpec
+			t.Log("Generate the MPI volume without changing the authored volumes")
 			backend.UpdatePodSpec(podSpec, tt.numberOfNodes, tt.role, betaComponent(t, component), "test-service", tt.multinodeDeployer)
+
+			for i, volume := range tt.initialVolumes {
+				require.Equal(t, volume, podSpec.Volumes[i])
+			}
+			expectedSecretName := mpiRunSecretName
+			if tt.selectedSecretName != "" {
+				expectedSecretName = tt.selectedSecretName
+			}
 
 			// Check volume count
 			if len(podSpec.Volumes) != tt.expectedVolumeCount {
@@ -534,8 +565,8 @@ func TestTRTLLMBackend_UpdatePodSpec(t *testing.T) {
 					if volume.VolumeSource.Secret == nil {
 						t.Errorf("UpdatePodSpec() SSH volume should use Secret volume source")
 					} else {
-						if volume.VolumeSource.Secret.SecretName != mpiRunSecretName {
-							t.Errorf("UpdatePodSpec() SSH volume secret name = %s, want %s", volume.VolumeSource.Secret.SecretName, mpiRunSecretName)
+						if volume.VolumeSource.Secret.SecretName != expectedSecretName {
+							t.Errorf("UpdatePodSpec() SSH volume secret name = %s, want %s", volume.VolumeSource.Secret.SecretName, expectedSecretName)
 						}
 						if volume.VolumeSource.Secret.DefaultMode == nil || *volume.VolumeSource.Secret.DefaultMode != 0644 {
 							t.Errorf("UpdatePodSpec() SSH volume should have DefaultMode 0644")
@@ -552,7 +583,6 @@ func TestTRTLLMBackend_UpdatePodSpec(t *testing.T) {
 			if !tt.shouldHaveSSHVolume && hasSSHVolume {
 				t.Errorf("UpdatePodSpec() should not add SSH volume for single node deployment")
 			}
-
 		})
 	}
 }

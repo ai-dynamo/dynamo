@@ -242,6 +242,7 @@ impl<T: OpenAISamplingOptionsProvider + CommonExtProvider> SamplingOptionsProvid
             logit_bias,
             guided_decoding,
             include_stop_str_in_output,
+            watermarking: self.common_ext().and_then(|ext| ext.watermarking),
         })
     }
 }

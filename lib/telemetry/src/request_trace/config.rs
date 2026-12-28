@@ -102,6 +102,9 @@ pub struct RequestTracePolicy {
     pub nats_subject: String,
     pub otel_max_payload_bytes: usize,
     pub http_header_capture_list: Vec<String>,
+    /// Fraction of eligible requests that emit a `request_payload` record.
+    /// `1.0` keeps every request. Other record types are not sampled.
+    pub payload_sample_ratio: f64,
     pub tool_events_zmq_endpoint: Option<String>,
     pub tool_events_zmq_topic: Option<String>,
     pub s3_bucket: Option<String>,
@@ -129,6 +132,13 @@ impl RequestTracePolicy {
     pub fn emit_request_payload_records(&self) -> bool {
         self.records
             .contains(&RequestTraceRecordKind::RequestPayload)
+    }
+
+    /// Whether this request's `request_payload` record is captured: payload
+    /// records are enabled and the request is in the configured sample.
+    pub fn should_capture_payload(&self, request_id: &str) -> bool {
+        self.emit_request_payload_records()
+            && payload_sampled(request_id, self.payload_sample_ratio)
     }
 
     pub fn emit_tool_records(&self) -> bool {
@@ -253,6 +263,9 @@ fn load_from_env() -> RequestTracePolicy {
     let router_selection_top_k =
         env_usize(&[env_request_trace::DYN_REQUEST_TRACE_ROUTER_SELECTION_TOP_K])
             .unwrap_or(DEFAULT_ROUTER_SELECTION_TOP_K);
+    let payload_sample_ratio = parse_payload_sample_ratio(
+        env_trimmed(env_request_trace::DYN_REQUEST_TRACE_PAYLOAD_SAMPLE_RATIO).as_deref(),
+    );
 
     RequestTracePolicy {
         enabled,
@@ -269,6 +282,7 @@ fn load_from_env() -> RequestTracePolicy {
         nats_subject,
         otel_max_payload_bytes,
         http_header_capture_list,
+        payload_sample_ratio,
         tool_events_zmq_endpoint,
         tool_events_zmq_topic,
         s3_bucket,
@@ -416,6 +430,22 @@ fn env_u64(names: &[&str]) -> Option<u64> {
     })
 }
 
+fn parse_payload_sample_ratio(value: Option<&str>) -> f64 {
+    let Some(raw) = value else {
+        return 1.0;
+    };
+    match raw.parse::<f64>() {
+        Ok(ratio) if ratio.is_finite() && (0.0..=1.0).contains(&ratio) => ratio,
+        _ => {
+            tracing::warn!(
+                value = %raw,
+                "request trace: invalid DYN_REQUEST_TRACE_PAYLOAD_SAMPLE_RATIO; expected a number between 0.0 and 1.0, keeping every request"
+            );
+            1.0
+        }
+    }
+}
+
 fn parse_file_format(value: &str) -> RequestTraceFileFormat {
     match value.trim().to_lowercase().as_str() {
         "jsonl" => RequestTraceFileFormat::Jsonl,
@@ -435,6 +465,12 @@ pub fn policy() -> &'static RequestTracePolicy {
     POLICY.get_or_init(load_from_env)
 }
 
+/// Fresh policy from the current environment, bypassing the process-wide cache.
+#[cfg(test)]
+pub(crate) fn load_policy_from_env_for_test() -> RequestTracePolicy {
+    load_from_env()
+}
+
 #[inline]
 pub fn is_enabled() -> bool {
     policy().enabled
@@ -452,6 +488,25 @@ pub(crate) fn mark_capture_inactive() {
 pub(crate) fn capture_enabled() -> bool {
     let policy = policy();
     policy.enabled && CAPTURE_STATE.load(Ordering::Acquire) == CAPTURE_ACTIVE
+}
+
+/// Seed for the payload keep decision. Changing it changes which requests are kept.
+const PAYLOAD_SAMPLE_SEED: u64 = 0x7061_796c_6f61_6431;
+
+/// Deterministic keep decision for one request's `request_payload` record.
+///
+/// The request ID's XXH3 hash, scaled to `[0, 1)`, is kept when it is below
+/// `ratio`. Every process makes the same decision for the same ID.
+pub(crate) fn payload_sampled(request_id: &str, ratio: f64) -> bool {
+    if ratio >= 1.0 {
+        return true;
+    }
+    if ratio <= 0.0 {
+        return false;
+    }
+    let hash = dynamo_tokens::compute_hash_v2(request_id.as_bytes(), PAYLOAD_SAMPLE_SEED);
+    // Top 53 bits map exactly onto f64's mantissa, so the value is uniform in [0, 1).
+    ((hash >> 11) as f64 / (1u64 << 53) as f64) < ratio
 }
 
 #[cfg(test)]
@@ -484,6 +539,7 @@ mod tests {
         env_request_trace::DYN_REQUEST_TRACE_TOOL_EVENTS_ZMQ_TOPIC,
         env_request_trace::DYN_REQUEST_TRACE_HTTP_HEADER_CAPTURE_LIST,
         env_request_trace::DYN_REQUEST_TRACE_ROUTER_SELECTION_TOP_K,
+        env_request_trace::DYN_REQUEST_TRACE_PAYLOAD_SAMPLE_RATIO,
         env_audit::DYN_AUDIT_SINKS,
         env_audit::DYN_AUDIT_FORCE_LOGGING,
         env_audit::DYN_AUDIT_CAPACITY,
@@ -980,5 +1036,68 @@ mod tests {
             assert!(policy.tool_events_zmq_endpoint.is_none());
             assert!(policy.tool_events_zmq_topic.is_none());
         });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn payload_sample_ratio_defaults_to_keep_all() {
+        with_request_trace_env(
+            &[(
+                env_request_trace::DYN_REQUEST_TRACE_RECORDS,
+                "request_payload",
+            )],
+            || assert_eq!(load_from_env().payload_sample_ratio, 1.0),
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn payload_sample_ratio_reads_env() {
+        with_request_trace_env(
+            &[
+                (
+                    env_request_trace::DYN_REQUEST_TRACE_RECORDS,
+                    "request_payload",
+                ),
+                (
+                    env_request_trace::DYN_REQUEST_TRACE_PAYLOAD_SAMPLE_RATIO,
+                    " 0.25 ",
+                ),
+            ],
+            || assert_eq!(load_from_env().payload_sample_ratio, 0.25),
+        );
+    }
+
+    #[test]
+    fn payload_sample_ratio_rejects_out_of_range_values() {
+        assert_eq!(parse_payload_sample_ratio(None), 1.0);
+        assert_eq!(parse_payload_sample_ratio(Some("0")), 0.0);
+        assert_eq!(parse_payload_sample_ratio(Some("1")), 1.0);
+        for invalid in ["-0.1", "1.5", "NaN", "inf", "half"] {
+            assert_eq!(parse_payload_sample_ratio(Some(invalid)), 1.0, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn payload_sampled_is_deterministic_and_tracks_ratio() {
+        assert!(payload_sampled("any", 1.0));
+        assert!(!payload_sampled("any", 0.0));
+
+        let ids: Vec<String> = (0..20_000).map(|i| format!("req-{i}")).collect();
+        for ratio in [0.01, 0.1, 0.5] {
+            let kept = ids.iter().filter(|id| payload_sampled(id, ratio)).count();
+            let observed = kept as f64 / ids.len() as f64;
+            assert!(
+                (observed - ratio).abs() < 0.01,
+                "ratio {ratio}: kept {observed}"
+            );
+        }
+        for id in &ids[..100] {
+            assert_eq!(payload_sampled(id, 0.3), payload_sampled(id, 0.3));
+            // A request kept at a lower ratio is also kept at any higher one.
+            if payload_sampled(id, 0.1) {
+                assert!(payload_sampled(id, 0.3));
+            }
+        }
     }
 }

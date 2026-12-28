@@ -51,6 +51,7 @@ def test_build_sampling_params_maps_dynamo_request():
                 "repetition_penalty": 1.1,
                 "seed": 123,
                 "n": 1,
+                "watermarking": None,
                 "guided_decoding": {
                     "choice": ["yes", "no"],
                 },
@@ -135,6 +136,14 @@ def test_build_sampling_params_maps_structural_tag_guided_decoding():
         "begin": "<a>",
         "schema": {"type": "object"},
     }
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_build_sampling_params_rejects_watermarking(enabled):
+    with pytest.raises(InvalidArgument, match="watermarking"):
+        build_sampling_params(
+            {"token_ids": [1], "sampling_options": {"watermarking": enabled}}
+        )
 
 
 def test_build_sampling_params_rejects_multiple_guided_constraints():

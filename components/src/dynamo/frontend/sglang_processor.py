@@ -584,7 +584,7 @@ def _build_dynamo_preproc(
         {int(k): float(v) for k, v in logit_bias.items()} if logit_bias else None
     )
 
-    preproc = {
+    preproc: dict[str, Any] = {
         "model": model_name,
         "token_ids": prompt_token_ids,
         "require_reasoning": require_reasoning,
@@ -629,6 +629,8 @@ def _build_dynamo_preproc(
         "eos_token_ids": _normalize_eos_token_ids(eos_token_ids),
         "annotations": [],
     }
+    if (watermarking := request.get("watermarking")) is not None:
+        preproc["sampling_options"]["watermarking"] = watermarking
 
     try:
         # Forward multimodal URLs so the backend handler can load the media.

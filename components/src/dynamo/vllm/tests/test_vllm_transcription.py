@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from dynamo.llm import HttpError
+from dynamo.llm import exceptions as dynamo_exceptions
 from dynamo.llm.exceptions import InvalidArgument
 from dynamo.vllm import transcription_handler
 from dynamo.vllm.transcription_handler import TranscriptionWorkerHandler
@@ -184,6 +185,39 @@ async def _assert_generate_reports_vllm_request_error(error_name):
                 object(),
             )
         )
+
+
+@pytest.mark.parametrize(
+    ("vllm_error", "dynamo_error"),
+    [
+        ("QueueOverflowError", "WorkerOverloaded"),
+        ("MaxQueuedTokensError", "WorkerOverloaded"),
+        ("EngineFaultedError", "WorkerUnavailable"),
+    ],
+)
+def test_generate_reports_busy_and_faulted_errors_per_worker(vllm_error, dynamo_error):
+    asyncio.run(_assert_generate_reports_worker_scoped_error(vllm_error, dynamo_error))
+
+
+async def _assert_generate_reports_worker_scoped_error(vllm_error, dynamo_error):
+    exceptions = pytest.importorskip("vllm.exceptions")
+    error = getattr(exceptions, vllm_error)()
+    handler = make_handler()
+    handler._run_with_cancellation = AsyncMock(side_effect=error)
+
+    with pytest.raises(getattr(dynamo_exceptions, dynamo_error)) as rejected:
+        await anext(
+            handler.generate(
+                {
+                    "audio_b64": base64.b64encode(b"audio").decode("ascii"),
+                    "filename": "sample.wav",
+                    "response_format": "json",
+                },
+                object(),
+            )
+        )
+
+    assert rejected.value.__cause__ is error
 
 
 @pytest.mark.timeout(5)
