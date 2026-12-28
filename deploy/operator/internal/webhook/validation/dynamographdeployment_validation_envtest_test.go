@@ -147,6 +147,34 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 	betaWorkerComponent(disabledDecode).Experimental.Checkpoint.Enabled = false
 	checkpointPath := field.NewPath("spec", "components").Index(1).Child("experimental", "checkpoint")
 
+	t.Log("Distinguish replacement worker DCDs from in-place updates to a legacy checkpoint")
+	legacyGraph := multinodeDecode.DeepCopy()
+	setBetaDCDPathRouting(legacyGraph)
+	metricsGraph := legacyGraph.DeepCopy()
+	metricsGraph.Annotations[consts.KubeAnnotationEnableMetrics] = consts.KubeLabelValueTrue
+	scaledGraph := legacyGraph.DeepCopy()
+	betaWorkerComponent(scaledGraph).Replicas = new(int32(3))
+	repairedGraph := dgdWithWorkerEnv(legacyGraph)
+	betaWorkerComponent(repairedGraph).Experimental.Checkpoint.Enabled = false
+
+	t.Log("Change a sibling that shares a worker generation with a checkpointed decode component")
+	mixedProvider := inheritedTRTLLM.DeepCopy()
+	mixedProvider.Annotations[consts.KubeAnnotationEnableDisaggregatedSet] = consts.KubeLabelValueTrue
+	betaWorkerComponent(mixedProvider).Multinode = &nvidiacomv1beta1.MultinodeSpec{NodeCount: 2}
+	betaWorkerComponent(mixedProvider).Experimental = &nvidiacomv1beta1.ExperimentalSpec{Checkpoint: &nvidiacomv1beta1.ComponentCheckpointConfig{Enabled: true}}
+	siblingCheckpointPath := field.NewPath("spec", "components").Index(2).Child("experimental", "checkpoint")
+
+	t.Log("Prepare a legacy alpha TensorRT-LLM prefill worker on the component path")
+	alphaCheckpointPrefill := alphaDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
+		dgd.Annotations = map[string]string{consts.KubeAnnotationEnableGrove: consts.KubeLabelValueFalse}
+		dgd.Spec.BackendFramework = trtllmBackendFramework
+		worker := dgd.Spec.Services[dgdAdmissionWorkerName]
+		worker.SubComponentType = "prefill"
+		worker.Checkpoint = &nvidiacomv1alpha1.ServiceCheckpointConfig{Enabled: true}
+	})
+	alphaRollout := alphaCheckpointPrefill.DeepCopy()
+	alphaRollout.Spec.Services[dgdAdmissionWorkerName].ExtraPodSpec.MainContainer.Image = "registry.example/runtime:1.2.0"
+
 	t.Log("Prepare role mutations with a private value in complete Pod templates")
 	roleMutationOld := betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 		worker := betaWorkerComponent(dgd)
@@ -2420,7 +2448,56 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 		},
 		{
 			name:               "checkpoint topology admits an unrelated edit to an unchanged legacy violation",
-			seedWithoutWebhook: true, oldDeployment: multinodeDecode, deployment: dgdAdmissionWithLabel(t, multinodeDecode),
+			seedWithoutWebhook: true, oldDeployment: legacyGraph, deployment: dgdAdmissionWithLabel(t, legacyGraph),
+			wantProvider: consts.WorkloadProviderComponent,
+		},
+		{
+			name:               "checkpoint topology rejects an environment edit that replaces a legacy multinode worker DCD",
+			seedWithoutWebhook: true, oldDeployment: legacyGraph, deployment: dgdWithWorkerEnv(legacyGraph),
+			wantFieldErrors: field.ErrorList{field.Forbidden(checkpointPath, singleNodeCheckpointMessage)},
+		},
+		{
+			name:               "checkpoint topology rejects a propagated annotation that replaces a legacy worker DCD",
+			seedWithoutWebhook: true, oldDeployment: legacyGraph, deployment: metricsGraph,
+			wantFieldErrors: field.ErrorList{field.Forbidden(checkpointPath, singleNodeCheckpointMessage)},
+		},
+		{
+			name:               "checkpoint topology admits scaling a legacy worker DCD in place",
+			seedWithoutWebhook: true, oldDeployment: legacyGraph, deployment: scaledGraph,
+			wantProvider: consts.WorkloadProviderComponent,
+		},
+		{
+			name:               "checkpoint topology admits disabling checkpointing in the same worker rollout",
+			seedWithoutWebhook: true, oldDeployment: legacyGraph, deployment: repairedGraph,
+		},
+		{
+			name:               "checkpoint topology does not assume Grove before the controller adopts a legacy workload",
+			seedWithoutWebhook: true, oldBeforeUpdate: legacyGraph, oldDeployment: multinodeDecode, deployment: dgdWithWorkerEnv(multinodeDecode),
+			wantFieldErrors: field.ErrorList{field.Forbidden(checkpointPath, singleNodeCheckpointMessage)},
+		},
+		{
+			name:               "checkpoint topology admits a legacy Grove worker edit without a replacement DCD",
+			seedWithoutWebhook: true, oldDeployment: multinodeDecode, deployment: dgdWithWorkerEnv(multinodeDecode),
+			wantProvider: consts.WorkloadProviderGrove,
+		},
+		{
+			name:               "checkpoint topology rejects a sibling rollout that replaces a legacy TensorRT-LLM decode DCD",
+			seedWithoutWebhook: true, oldDeployment: inheritedTRTLLM, deployment: dgdWithWorkerEnv(inheritedTRTLLM),
+			wantFieldErrors: field.ErrorList{field.Forbidden(siblingCheckpointPath, aggregatedCheckpointMessage)},
+		},
+		{
+			name:               "checkpoint topology rechecks only DCD workers alongside DisaggregatedSet roles",
+			seedWithoutWebhook: true, oldDeployment: mixedProvider, deployment: dgdWithWorkerEnv(mixedProvider),
+			wantFieldErrors: field.ErrorList{field.Forbidden(siblingCheckpointPath, aggregatedCheckpointMessage)},
+		},
+		{
+			name:          "checkpoint topology admits a sibling rollout with supported decode checkpointing",
+			oldDeployment: inheritedDecode, deployment: dgdWithWorkerEnv(inheritedDecode),
+		},
+		{
+			name:               "checkpoint topology rejects legacy alpha prefill replacement on the submitted checkpoint field",
+			seedWithoutWebhook: true, oldDeployment: alphaCheckpointPrefill, deployment: alphaRollout,
+			wantFieldErrors: field.ErrorList{field.Forbidden(field.NewPath("spec", "services").Key(dgdAdmissionWorkerName).Child("checkpoint"), aggregatedCheckpointMessage)},
 		},
 		{
 			name:               "checkpoint topology rechecks changes to the node count alongside immutability",
@@ -2447,12 +2524,12 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 		{
 			name:          "checkpoint topology rejects a sibling switching the inherited decode backend to TensorRT-LLM",
 			oldDeployment: inheritedDecode, deployment: inheritedTRTLLM,
-			wantFieldErrors: field.ErrorList{field.Forbidden(field.NewPath("spec", "components").Index(2).Child("experimental", "checkpoint"), aggregatedCheckpointMessage)},
+			wantFieldErrors: field.ErrorList{field.Forbidden(siblingCheckpointPath, aggregatedCheckpointMessage)},
 		},
 		{
 			name:               "checkpoint topology rechecks decode after resolving inconsistent graph backends",
 			seedWithoutWebhook: true, oldDeployment: mixedBackends, deployment: consistentTRTLLM,
-			wantFieldErrors: field.ErrorList{field.Forbidden(field.NewPath("spec", "components").Index(2).Child("experimental", "checkpoint"), aggregatedCheckpointMessage)},
+			wantFieldErrors: field.ErrorList{field.Forbidden(siblingCheckpointPath, aggregatedCheckpointMessage)},
 		},
 		{
 			name: "checkpoint topology rejects TensorRT-LLM prefill even with an explicit snapshot",
@@ -5723,6 +5800,14 @@ func setBetaDCDPathRouting(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 		dgd.Annotations = map[string]string{}
 	}
 	dgd.Annotations[consts.KubeAnnotationEnableGrove] = consts.KubeLabelValueFalse
+}
+
+// dgdWithWorkerEnv changes the worker template of a non-nil graph without touching checkpoint settings.
+func dgdWithWorkerEnv(dgd *nvidiacomv1beta1.DynamoGraphDeployment) *nvidiacomv1beta1.DynamoGraphDeployment {
+	updated := dgd.DeepCopy()
+	container := &betaWorkerComponent(updated).PodTemplate.Spec.Containers[0]
+	container.Env = append(container.Env, corev1.EnvVar{Name: "LOG_LEVEL", Value: "debug"})
+	return updated
 }
 
 // setBetaCustomWorkerBesideVLLMSibling clears the graph framework, points the

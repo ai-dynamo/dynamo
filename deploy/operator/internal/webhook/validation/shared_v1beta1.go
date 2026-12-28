@@ -191,6 +191,7 @@ type dynamoComponentDeploymentSharedSpecValidationOptions struct {
 	workloadProvider                  string
 	backendFramework                  string
 	oldBackendFramework               *string
+	sameWorkerGeneration              func() bool // Only DGD updates that manage worker DCDs need this check.
 	oldComponent                      *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec
 	groveUpdateStrategy               grovev1alpha1.UpdateStrategyType
 	groveStrategyChanged              bool
@@ -405,7 +406,10 @@ func (v *sharedValidation) validateDynamoComponentDeploymentSharedSpec(
 			apiequality.Semantic.DeepEqual(config, dynamo.GetCheckpoint(options.oldComponent)) &&
 			!dynamo.UsesSnapshotFailover(options.oldComponent) {
 			oldTopology, oldErr := dynamo.SnapshotTopology(options.oldComponent, *options.oldBackendFramework)
-			if oldErr == nil && oldTopology == topology {
+
+			// A replacement DCD must pass create validation without the old checkpoint exception.
+			if oldErr == nil && oldTopology == topology &&
+				(options.sameWorkerGeneration == nil || options.sameWorkerGeneration()) {
 				violations = nil
 			}
 		}

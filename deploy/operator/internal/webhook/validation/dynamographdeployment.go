@@ -22,10 +22,12 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 
 	nvidiacomv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	disaggregatedset "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/disaggregatedset"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
 	dynamolpx "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
@@ -71,6 +73,7 @@ type dynamoGraphDeploymentSpecValidationOptions struct {
 	workloadProvider        string
 	componentFrameworks     map[string]string
 	oldComponentFrameworks  map[string]string
+	sameWorkerGeneration    func() bool
 	backendFrameworkErr     error
 	grovePathway            bool
 	grovePathwayRequirement string
@@ -271,6 +274,23 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeployment(
 		groveUpdateStrategy:     k8sptr.Deref(updateStrategy, grovev1alpha1.RollingRecreateStrategy),
 		oldGroveUpdateStrategy:  oldStrategy,
 	}
+
+	// A worker edit can replace every worker DCD. Compare the rendered generations
+	// once, only for otherwise eligible legacy checkpoints. A graph without a
+	// recorded provider may adopt existing DCDs even when Grove is the default.
+	if oldComponentFrameworks != nil && workloadProvider != consts.WorkloadProviderGrove {
+		specOpts.sameWorkerGeneration = sync.OnceValue(func() bool {
+			oldHash, err := dynamo.ComputeDGDWorkersSpecHash(oldDGD)
+			if err != nil {
+				return false
+			}
+
+			// Without both hashes we cannot establish that the DCD will be updated in place.
+			newHash, err := dynamo.ComputeDGDWorkersSpecHash(dgd)
+			return err == nil && newHash == oldHash
+		})
+	}
+
 	// Preserve the full old list; duplicate-name ratcheting is limited to legacy origins.
 	if oldDGD != nil {
 		specOpts.oldEnv = oldDGD.Spec.Env
@@ -555,6 +575,12 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 			oldComponentFramework = &framework
 		}
 
+		// DisaggregatedSet owns its multinode roles directly. Other workers still use DCDs.
+		sameWorkerGeneration := opts.sameWorkerGeneration
+		if opts.workloadProvider == consts.WorkloadProviderDisaggregatedSet && disaggregatedset.Owns(component) {
+			sameWorkerGeneration = nil
+		}
+
 		// Apply the serving path's backend to both launch and failover checks.
 		componentFramework := opts.componentFrameworks[component.ComponentName]
 		allErrs = append(allErrs, validateElasticEPRequiresCommand(componentFramework, component, componentPath)...)
@@ -581,6 +607,7 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 				workloadProvider:                  opts.workloadProvider,
 				backendFramework:                  componentFramework,
 				oldBackendFramework:               oldComponentFramework,
+				sameWorkerGeneration:              sameWorkerGeneration,
 				oldComponent:                      opts.oldComponents[component.ComponentName],
 				groveUpdateStrategy:               opts.groveUpdateStrategy,
 				groveStrategyChanged:              opts.oldGroveUpdateStrategy != opts.groveUpdateStrategy,

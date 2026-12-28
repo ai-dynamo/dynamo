@@ -146,6 +146,11 @@ existing violation only while the resolved backend, component type, node count,
 and checkpoint configuration stay unchanged. New components and replacements
 must meet the new requirements.
 
+Changing one worker's image or environment can replace every worker DCD in the
+graph. Admission rejects the parent DGD update if a replacement would keep an
+unsupported checkpoint. You can disable the affected checkpoints in the same
+update. Replica-only changes can still proceed in place.
+
 ##### DynamoPoolRelay cluster IDs are DNS-1123 subdomains
 
 **Change:** A `DynamoPoolRelay`'s `spec.clusterId` must be a DNS-1123 subdomain of at most 128
