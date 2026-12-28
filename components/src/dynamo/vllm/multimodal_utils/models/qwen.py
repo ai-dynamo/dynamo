@@ -10,6 +10,8 @@ from PIL import Image
 from transformers import AutoConfig, AutoImageProcessor
 from transformers.models.qwen2_vl.image_processing_qwen2_vl import smart_resize
 
+from dynamo.common.multimodal.vllm_image import unwrap_vllm_image
+
 logger = logging.getLogger(__name__)
 
 
@@ -111,12 +113,15 @@ def _compute_qwen_grid_thw(
         grid_thw: list of [grid_t, grid_h, grid_w] per image.
         embeddings_shape: [total_tokens, decode_embedding_dim].
     """
-    if isinstance(image_data, Image.Image):
-        images = [image_data]
-    elif isinstance(image_data, list):
-        images = [img for img in image_data if isinstance(img, Image.Image)]
+    if isinstance(image_data, list):
+        images = [
+            unwrapped
+            for item in image_data
+            if isinstance(unwrapped := unwrap_vllm_image(item), Image.Image)
+        ]
     else:
-        return None, None
+        unwrapped = unwrap_vllm_image(image_data)
+        images = [unwrapped] if isinstance(unwrapped, Image.Image) else []
 
     if not images:
         return None, None

@@ -61,11 +61,15 @@ _shared_inkling2_image_loader: ImageLoader | None = None
 
 def _get_shared_image_loader(
     to_rgb: Callable[[Image.Image], Image.Image] | None = None,
+    *,
+    retain_bytes: bool = False,
 ) -> ImageLoader:
     global _shared_image_loader
     if _shared_image_loader is None:
         _shared_image_loader = (
-            ImageLoader() if to_rgb is None else ImageLoader(to_rgb=to_rgb)
+            ImageLoader(retain_bytes=retain_bytes)
+            if to_rgb is None
+            else ImageLoader(to_rgb=to_rgb, retain_bytes=retain_bytes)
         )
         logger.info(
             "DynamoMediaConnector: shared ImageLoader initialized (cache_size=%d)",
@@ -108,11 +112,15 @@ def configure_vllm_media_connector(model_config: Any = None) -> None:
 # Lazy registration — only register if vLLM is available.
 try:
     from urllib3.util import parse_url
-    from vllm.multimodal.media import MEDIA_CONNECTOR_REGISTRY, MediaConnector
+    from vllm.multimodal.media import (
+        MEDIA_CONNECTOR_REGISTRY,
+        MediaConnector,
+        MediaWithBytes,
+    )
     from vllm.multimodal.media.audio import AudioMediaIO
     from vllm.multimodal.media.image import ImageMediaIO
 
-    from dynamo.common.multimodal.vllm_image import vllm_rgb
+    from dynamo.common.multimodal.vllm_image import to_vllm_media, vllm_rgb
 
     @MEDIA_CONNECTOR_REGISTRY.register("dynamo")
     class DynamoMediaConnector(MediaConnector):
@@ -128,17 +136,22 @@ try:
         def __init__(self, **kwargs):
             super().__init__(**kwargs)
             image_kwargs = self.media_io_kwargs.get("image") or {}
-            if image_kwargs.get(DYNAMO_IMAGE_RGB_PROFILE_KEY) == _INKLING2_RGB_PROFILE:
+            self._is_inkling2 = (
+                image_kwargs.get(DYNAMO_IMAGE_RGB_PROFILE_KEY) == _INKLING2_RGB_PROFILE
+            )
+            if self._is_inkling2:
                 self._image_loader = _get_shared_inkling2_image_loader()
             else:
-                self._image_loader = _get_shared_image_loader(vllm_rgb)
+                self._image_loader = _get_shared_image_loader(
+                    vllm_rgb, retain_bytes=True
+                )
 
         async def fetch_image_async(
             self,
             image_url: str,
             *,
             image_mode: str = "RGB",
-        ) -> Image.Image:
+        ) -> Image.Image | MediaWithBytes[Image.Image]:
             """Async image fetch via dynamo's ImageLoader with LRU cache."""
             # ImageLoader bypasses the parent's download, so apply vLLM's
             # --allowed-media-domains here, as it does for audio and video.
@@ -154,7 +167,25 @@ try:
             to_rgb: Callable[[Image.Image], Image.Image] | None = None
             if background != (255, 255, 255):
                 to_rgb = functools.partial(vllm_rgb, background=background)
+            # Wrap standard vLLM RGB loads in MediaWithBytes so vLLM's parser
+            # skips a redundant normalize_image() copy and hashes encoded bytes.
+            # Inkling2 stays bare PIL (its vLLM processor re-opens original_bytes
+            # and already skips generic normalization), and explicit non-RGB
+            # calls keep their existing bare-PIL conversion path.
+            can_wrap = (
+                image_mode == "RGB"
+                and not getattr(self, "_is_inkling2", False)
+                and type(self._image_loader) is ImageLoader
+                and "load_image" not in self._image_loader.__dict__
+                and self._image_loader.retain_bytes
+                and self._image_loader.to_rgb is vllm_rgb
+            )
             try:
+                if can_wrap:
+                    loaded = await self._image_loader.load_image_with_bytes(
+                        image_url, to_rgb=to_rgb
+                    )
+                    return to_vllm_media(loaded, background=background)
                 img = await self._image_loader.load_image(image_url, to_rgb=to_rgb)
             except (UrlValidationError, HttpStatusError, HttpConfigurationError):
                 # These are deliberate client-error verdicts, not signals that

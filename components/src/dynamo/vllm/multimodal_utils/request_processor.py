@@ -44,7 +44,11 @@ from dynamo.common.multimodal.mm_kwargs_transfer import (
     decode_mm_kwargs_item,
 )
 from dynamo.common.multimodal.video_loader import VideoLoader
-from dynamo.common.multimodal.vllm_image import vllm_rgb
+from dynamo.common.multimodal.vllm_image import (
+    to_vllm_media,
+    unwrap_vllm_image,
+    vllm_rgb,
+)
 from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.llm.exceptions import InvalidArgument
 
@@ -318,7 +322,8 @@ def compute_mm_uuids(
             "UUID-only image slots require aligned multi_modal_uuids; "
             "no cache UUID was provided"
         )
-    uuids: list[str | None] = list(compute_mm_uuids_from_images(images))
+    unwrapped_images = [unwrap_vllm_image(image) for image in images]
+    uuids: list[str | None] = list(compute_mm_uuids_from_images(unwrapped_images))
     return {modality: uuids}
 
 
@@ -433,13 +438,25 @@ class VllmMultimodalRequestProcessor:
             getattr(engine_client, "vllm_config", None), "model_config", None
         )
         hf_config = getattr(model_config, "hf_config", None)
-        to_rgb = (
-            inkling2_rgb
-            if getattr(hf_config, "model_type", None) in INKLING2_MODEL_TYPES
-            else vllm_rgb
+        is_inkling2 = getattr(hf_config, "model_type", None) in INKLING2_MODEL_TYPES
+        if use_unified_vision_chunk is None:
+            use_unified_vision_chunk = bool(
+                getattr(
+                    hf_config,
+                    "use_unified_vision_chunk",
+                    False,
+                )
+            )
+        self.use_unified_vision_chunk = use_unified_vision_chunk
+        self._is_inkling2 = is_inkling2
+        self._wrap_images = (
+            image_loader is None and not is_inkling2 and not use_unified_vision_chunk
         )
+        to_rgb = inkling2_rgb if is_inkling2 else vllm_rgb
         self.image_loader = image_loader or ImageLoader(
-            enable_frontend_decoding=enable_frontend_decoding, to_rgb=to_rgb
+            enable_frontend_decoding=enable_frontend_decoding,
+            to_rgb=to_rgb,
+            retain_bytes=self._wrap_images,
         )
         self.video_loader = video_loader or VideoLoader(
             enable_frontend_decoding=enable_frontend_decoding
@@ -461,16 +478,6 @@ class VllmMultimodalRequestProcessor:
         # each is vLLM's native hash. Raw-media renders must not read them.
         self._injected_mm_hashes: dict[str, bool] = {}
         self._injected_mm_hashes_prune_at = _INJECTED_MM_HASHES_PRUNE_AT
-
-        if use_unified_vision_chunk is None:
-            use_unified_vision_chunk = bool(
-                getattr(
-                    hf_config,
-                    "use_unified_vision_chunk",
-                    False,
-                )
-            )
-        self.use_unified_vision_chunk = use_unified_vision_chunk
 
     def _kimi_k3_pad_expansion(self) -> Optional[tuple[int, list[int]]]:
         """Return the structural-pad mapping for Kimi K3.
@@ -850,13 +857,40 @@ class VllmMultimodalRequestProcessor:
                     {URL_VARIANT_KEY: item} if isinstance(item, str) else item
                     for item in image_items
                 ]
+                wrap_images = (
+                    self._wrap_images
+                    and not self.use_unified_vision_chunk
+                    and not self._is_inkling2
+                    and type(self.image_loader) is ImageLoader
+                    and "load_image_batch" not in self.image_loader.__dict__
+                    and "load_image" not in self.image_loader.__dict__
+                    and self.image_loader.retain_bytes
+                    and self.image_loader.to_rgb is vllm_rgb
+                )
                 with _nvtx.annotate("mm_backend:image_download", color="green"):
-                    images = await self.image_loader.load_image_batch(
-                        local_items,
-                        cache_scope=image_cache_scope_from_request(request),
-                        preserve_uuid_slots=True,
-                        to_rgb=image_to_rgb,
-                    )
+                    if wrap_images:
+                        loaded_images = (
+                            await self.image_loader.load_image_batch_with_bytes(
+                                local_items,
+                                cache_scope=image_cache_scope_from_request(request),
+                                preserve_uuid_slots=True,
+                                to_rgb=image_to_rgb,
+                            )
+                        )
+                        effective_background = background or (255, 255, 255)
+                        images: list[Any] = [
+                            None
+                            if loaded is None
+                            else to_vllm_media(loaded, background=effective_background)
+                            for loaded in loaded_images
+                        ]
+                    else:
+                        images = await self.image_loader.load_image_batch(
+                            local_items,
+                            cache_scope=image_cache_scope_from_request(request),
+                            preserve_uuid_slots=True,
+                            to_rgb=image_to_rgb,
+                        )
                 if images:
                     if self.use_unified_vision_chunk:
                         # vLLM reads cache identities from the prompt-level
