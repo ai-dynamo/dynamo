@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 import torch
 
+from dynamo.common.constants import DisaggregationMode
 from dynamo.llm.exceptions import InvalidArgument
 from dynamo.vllm import handlers
 from dynamo.vllm.args import Config
@@ -73,6 +74,7 @@ def test_multimodal_handler_loads_model_source_and_preserves_identity(
     """NGC consumers load resolved files while HF and public names stay unchanged."""
     config = Config()
     config.model = model
+    config.disaggregation_mode = DisaggregationMode.AGGREGATED
     config.engine_args = SimpleNamespace(
         model=str(tmp_path),
         load_format="auto",

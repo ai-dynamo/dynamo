@@ -3499,7 +3499,26 @@ def test_maybe_freeze_gc_after_init_runs_once(monkeypatch, enabled):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("frame_limits_supported", [True, False])
 @pytest.mark.parametrize("enable_lora", [True, False])
+@pytest.mark.parametrize("has_multimodal_config", [True, False])
+@pytest.mark.parametrize(
+    "configured_video_backend,sampling_defaults,portable_video_defaults",
+    [
+        (
+            "pynvvideocodec",
+            {"fps": 1, "max_frames": 32},
+            {"fps": 1, "max_frames": 32, "uniform_sampling": True},
+        ),
+        (
+            "opencv",
+            {"fps": 1, "max_frames": 32},
+            {"fps": 1, "max_frames": 32, "uniform_sampling": True},
+        ),
+        ("opencv", {}, {"uniform_sampling": True}),
+        ("qwen3_vl", {"fps": 1, "max_frames": 32}, {"fps": 1, "max_frames": 32}),
+    ],
+)
 @pytest.mark.parametrize(
     "model_type,worker_type,lora_capable",
     [
@@ -3514,19 +3533,55 @@ def test_maybe_freeze_gc_after_init_runs_once(monkeypatch, enabled):
         ),
     ],
 )
-async def test_register_vllm_model_publishes_lora_registration_contract(
-    monkeypatch, enable_lora, model_type, worker_type, lora_capable
+async def test_register_vllm_model_publishes_registration_contracts(
+    monkeypatch,
+    frame_limits_supported,
+    enable_lora,
+    has_multimodal_config,
+    configured_video_backend,
+    sampling_defaults,
+    portable_video_defaults,
+    model_type,
+    worker_type,
+    lora_capable,
 ):
     vllm_main = _load_vllm_main()
+    sampling_module = sys.modules[vllm_main.model_video_io_defaults.__module__]
+    monkeypatch.setattr(sampling_module, "_model_video_backend", lambda _: "qwen3_vl")
+    monkeypatch.setattr(
+        sampling_module.MULTIMODAL_REGISTRY,
+        "get_processing_info",
+        lambda _: SimpleNamespace(get_video_frame_limits=lambda: {})
+        if frame_limits_supported
+        else SimpleNamespace(),
+    )
     order: list[str] = []
     monkeypatch.setattr(
         vllm_main, "freeze_gc_heap", lambda: order.append("freeze_gc_heap")
     )
     monkeypatch.setattr(vllm_main, "_gc_frozen_after_init", False)
+    video_defaults = {
+        **sampling_defaults,
+        "video_backend": configured_video_backend,
+        "device": "cuda",
+        "pool_size": 2,
+        "seek_mode": "approximate",
+    }
 
     async def fake_register_model(*_args, **kwargs):
         order.append("register_model")
         runtime_data = kwargs["runtime_config"].runtime_data
+        expected_video_defaults = (
+            portable_video_defaults
+            if worker_type == dynamo_llm.WorkerType.Aggregated
+            and has_multimodal_config
+            and frame_limits_supported
+            else {}
+        )
+        assert (
+            json.loads(runtime_data["vllm_video_io_defaults"])
+            == expected_video_defaults
+        )
         if enable_lora and lora_capable:
             assert json.loads(runtime_data["lora_requires_registration"]) is True
             assert kwargs["max_gpu_lora_count"] == 3
@@ -3594,7 +3649,22 @@ async def test_register_vllm_model_publishes_lora_registration_contract(
             kv_transfer_config=None,
         ),
     )
-    vllm_config = Mock(lora_config=None, model_config=Mock(max_model_len=2048))
+    vllm_config = Mock(
+        lora_config=None,
+        model_config=Mock(
+            max_model_len=2048,
+            multimodal_config=(
+                SimpleNamespace(
+                    media_io_kwargs={
+                        "video": video_defaults,
+                        "image": {"image_mode": "RGB"},
+                    }
+                )
+                if has_multimodal_config
+                else None
+            ),
+        ),
+    )
     vllm_config.num_hash_lookahead_tokens = 0
 
     await vllm_main.register_vllm_model(

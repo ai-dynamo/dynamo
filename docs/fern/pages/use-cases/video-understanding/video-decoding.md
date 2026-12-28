@@ -179,7 +179,7 @@ NVDEC as above needs no additional change. Encode performance does not depend on
 |----------|---------|---------|
 | `DYN_DISABLE_NVDEC` | unset | Set to `1` to skip hardware decode. In a shipped image that leaves H.264 and H.265 input with no decoder, so it is a debugging switch rather than a fallback for those codecs. VP8 and VP9 frontend decoding is unaffected. Read as a boolean: `1`/`true`/`yes` disable, anything else does not. |
 | `DYN_NVDEC_GPU_ID` | `0` | GPU ordinal used for decode. |
-| `DYN_MM_VIDEO_NUM_FRAMES` | `32` | Frames sampled uniformly from each clip. |
+| `DYN_MM_VIDEO_NUM_FRAMES` | unset | Maximum frames sampled from each clip. A positive integer samples that many frames uniformly for every model and backend; any other value is ignored with a warning. When unset, frontend decoding and the SGLang and TensorRT-LLM workers sample 32 frames uniformly, and an aggregated vLLM worker uses the model's own vLLM video sampler when one is registered (for example `qwen3_vl` for Qwen3-VL), as `vllm serve` does. Disaggregated vLLM workers, and requests that set a positive `num_frames` or `fps` or the `-1` sentinel, keep uniform sampling on NVDEC. With NVDEC, only some model samplers are followed; the rest, and clips too short for the model's sampler, fall back to uniform sampling. Decoded videos share the request's `VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES` limit as RGB, or the request fails with HTTP 413. See [Video understanding](./overview.md) for details. |
 | `DYN_MM_MAX_FILE_SIZE_MB` | `64` | Maximum size in MiB for each remote image, audio, or video download. TensorRT-LLM uses its backend-specific `--max-file-size-mb` option (`DYN_TRTLLM_MAX_FILE_SIZE_MB`) instead. |
 
 

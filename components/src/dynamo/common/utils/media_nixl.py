@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 import uuid
@@ -95,7 +96,16 @@ async def read_decoded_media_via_nixl(
 
     read_start = time.perf_counter()
     read_op = await connector.begin_read(rdma_metadata, local_descriptor)
-    await read_op.wait_for_completion()
+    try:
+        await read_op.wait_for_completion()
+    except asyncio.CancelledError:
+        # Stop the transfer while its receive tensor and descriptor are still alive.
+        try:
+            with read_op:
+                read_op.cancel()
+        except Exception:
+            logger.exception("Failed to clean up cancelled NIXL media receive")
+        raise
     read_end = time.perf_counter()
 
     logger.debug(

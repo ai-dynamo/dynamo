@@ -1013,9 +1013,16 @@ async fn test_chat_streaming_with_cached_tokens_propagation() {
     let request = create_chat_request(Some(true), Some(true));
     let request_id = "chat-usage-cached-1".to_string();
     let mut response_generator = Box::new(request.response_generator(request_id));
+    let tracker = response_generator.tracker();
+    tracker.record_isl(1432, None);
 
     let ctx = Arc::new(MockContext::new());
-    let backend_stream = create_backend_stream_with_cached_tokens(ctx.clone(), Some(5));
+    let mut outputs = build_backend_outputs_with_cached_tokens(Some(5));
+    outputs[2].completion_usage.as_mut().unwrap().prompt_tokens = 1786;
+    let backend_stream = dynamo_runtime::engine::ResponseStream::new(
+        Box::pin(stream::iter(outputs.into_iter().map(Annotated::from_data))),
+        ctx.clone(),
+    );
 
     // Align ISL if needed
     response_generator.update_isl(0);
@@ -1025,12 +1032,14 @@ async fn test_chat_streaming_with_cached_tokens_propagation() {
         response_generator,
         ctx.clone(),
         false,
-        false,
+        true,
         None,
         Default::default(),
     );
     let chunks: Vec<_> = transformed_stream.collect().await;
 
+    assert_eq!(tracker.input_tokens(), Some(1786));
+    assert_eq!(tracker.isl_tokens(), Some(1432));
     assert_eq!(chunks.len(), 4, "Should have 3 content + 1 usage chunk");
     if let Some(final_resp) = &chunks[3].data {
         let usage = final_resp
@@ -1038,6 +1047,7 @@ async fn test_chat_streaming_with_cached_tokens_propagation() {
             .usage
             .as_ref()
             .expect("Usage must be present");
+        assert_eq!(usage.prompt_tokens, 1786);
         let cached = usage
             .prompt_tokens_details
             .as_ref()

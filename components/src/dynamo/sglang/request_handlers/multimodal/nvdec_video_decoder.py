@@ -162,12 +162,24 @@ class NvdecVideoDecoder(VideoDecoderWrapper):  # type: ignore[misc,valid-type]
 
         if not indices:
             raise ValueError("get_frames_as_tensor requires at least one index")
-        frames = [_frame_to_rgb_hwc(self._decoder[int(i)]) for i in indices]
-        arr = np.ascontiguousarray(np.stack(frames)).astype(np.uint8, copy=False)
-        if arr.ndim != 4 or arr.shape[-1] != 3:
+        first = _frame_to_rgb_hwc(self._decoder[int(indices[0])])
+        if first.ndim != 3 or first.shape[-1] != 3:
             raise RuntimeError(
-                f"NVDEC frames have unexpected shape {arr.shape}; expected (N,H,W,3)"
+                f"NVDEC frames have unexpected shape {(len(indices), *first.shape)}; "
+                "expected (N,H,W,3)"
             )
+        arr = np.empty((len(indices), *first.shape), dtype=np.uint8)
+        arr[0] = first
+        del first
+        for position, index in enumerate(indices[1:], start=1):
+            frame = _frame_to_rgb_hwc(self._decoder[int(index)])
+            if frame.shape != arr.shape[1:]:
+                raise RuntimeError(
+                    f"NVDEC frame has unexpected shape {frame.shape}; "
+                    f"expected {arr.shape[1:]}"
+                )
+            arr[position] = frame
+            del frame
         tensor = torch.from_numpy(arr)
         try:
             return tensor.pin_memory()

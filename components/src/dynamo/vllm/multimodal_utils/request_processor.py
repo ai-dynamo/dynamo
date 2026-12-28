@@ -20,12 +20,15 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 import torch
+import vllm.envs as vllm_envs
 from vllm.config import ModelConfig
 from vllm.inputs import TokensPrompt
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import LruKeyReplicatedSenderCache
 from vllm.multimodal.inputs import MultiModalKwargsItem, PlaceholderRange
 from vllm.multimodal.media.image import ImageMediaIO
+from vllm.multimodal.video import get_video_loader_backend_for_processor
+from vllm.transformers_utils.processor import get_video_processor_cls_name
 
 from dynamo.common.constants import DisaggregationMode
 from dynamo.common.multimodal.audio_loader import AudioLoader
@@ -70,6 +73,11 @@ VIDEO_URL_KEY = "video_url"
 AUDIO_URL_KEY = "audio_url"
 
 MmUuids = dict[str, list[str | None]]
+
+
+class _FrontendMmUuids(dict[str, list[str | None]]):
+    """UUIDs approved by the frontend for exact KV routing."""
+
 
 # Dedicated so that a burst of image hashes cannot occupy asyncio's default
 # executor, which media loading and other to_thread callers share.
@@ -391,6 +399,51 @@ class MultimodalTransferError(RuntimeError):
         )
 
 
+def _model_video_backend(model_config: Any) -> Optional[str]:
+    """The video sampler ``vllm serve`` registers for this model, if any.
+
+    Like ``vllm serve``, it wins over VLLM_VIDEO_LOADER_BACKEND. ``None``
+    keeps vLLM's default loader: no model config, no registered sampler, or
+    unreadable processor config files.
+    """
+    if not isinstance(model_config, ModelConfig):
+        return None
+    try:
+        return get_video_loader_backend_for_processor(
+            get_video_processor_cls_name(model_config)
+        )
+    except (OSError, ValueError) as exc:
+        logger.warning(
+            "Could not resolve the model's video sampler; using vLLM's default "
+            "video loader: %s",
+            exc,
+        )
+        return None
+
+
+def model_video_io_defaults(
+    model_config: Any, *, enable_model_sampling: bool = True
+) -> dict[str, Any]:
+    """Return startup options the model's worker video loader can honor."""
+    defaults = dict(
+        getattr(
+            getattr(model_config, "multimodal_config", None), "media_io_kwargs", {}
+        ).get("video", {})
+    )
+    if (
+        defaults
+        and enable_model_sampling
+        and _model_video_backend(model_config) is not None
+    ):
+        try:
+            info = MULTIMODAL_REGISTRY.get_processing_info(model_config)
+            if getattr(info, "get_video_frame_limits", None) is None:
+                return {}
+        except (OSError, ValueError) as exc:
+            logger.warning("Could not read video frame limits: %s", exc)
+    return defaults
+
+
 def _advertised_mm_transfer(
     request: dict[str, Any],
 ) -> Optional[tuple[dict[str, Any], str, Any]]:
@@ -421,8 +474,15 @@ class VllmMultimodalRequestProcessor:
         audio_loader: Optional[AudioLoader] = None,
         use_unified_vision_chunk: Optional[bool] = None,
         trust_remote_code: bool = False,
+        model_video_sampler: bool = True,
     ) -> None:
-        """Bind the engine client, loaders, and model-specific multimodal policy."""
+        """Bind the engine client, loaders, and model-specific multimodal policy.
+
+        ``model_video_sampler=False`` disables automatic model sampling.
+        Disaggregated workers keep their configured software decoder and
+        uniform NVDEC sampling, since each side loads the video. Workers
+        without multimodal input skip the lookup, which can read the Hub.
+        """
         self.model = model
         self.engine_client = engine_client
         self.enable_multimodal = enable_multimodal
@@ -441,8 +501,40 @@ class VllmMultimodalRequestProcessor:
         self.image_loader = image_loader or ImageLoader(
             enable_frontend_decoding=enable_frontend_decoding, to_rgb=to_rgb
         )
+        video_backend = (
+            _model_video_backend(model_config)
+            if model_video_sampler and enable_multimodal and video_loader is None
+            else None
+        )
+        video_defaults = (
+            model_video_io_defaults(
+                model_config,
+                enable_model_sampling=enable_multimodal and video_loader is None,
+            )
+            if model_video_sampler
+            else {}
+        )
+        video_frame_limits: dict[str, Any] = {}
+        if video_backend is not None:
+            try:
+                info = MULTIMODAL_REGISTRY.get_processing_info(model_config)
+                get_limits = getattr(info, "get_video_frame_limits", None)
+                if get_limits is None:
+                    # vLLM 0.34 cannot budget software frames before allocation.
+                    model_video_sampler = False
+                    video_backend = None
+                    video_defaults = {}
+                else:
+                    video_frame_limits = get_limits()
+            except (OSError, ValueError) as exc:
+                logger.warning("Could not read video frame limits: %s", exc)
         self.video_loader = video_loader or VideoLoader(
-            enable_frontend_decoding=enable_frontend_decoding
+            enable_frontend_decoding=enable_frontend_decoding,
+            video_backend=video_backend,
+            video_io_defaults=video_defaults,
+            max_decoded_bytes=vllm_envs.VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES,
+            model_video_sampler=model_video_sampler,
+            video_frame_limits=video_frame_limits,
         )
         self.audio_loader = audio_loader or AudioLoader(
             enable_frontend_decoding=enable_frontend_decoding
@@ -1172,10 +1264,12 @@ class VllmMultimodalRequestProcessor:
             video_count=len(raw_mm_data.get(VIDEO_URL_KEY, [])),
         )
         if mm_uuids is None:
-            mm_uuids = _build_forwarded_mm_uuids(
+            forwarded = _build_forwarded_mm_uuids(
                 request.get("extra_args") or {},
                 self.use_unified_vision_chunk,
             )
+            if forwarded is not None:
+                mm_uuids = _FrontendMmUuids(forwarded)
         # In EPD mode multi_modal_data carries pre-computed embeddings from the
         # encode worker, not raw images, and raw-image identity lives upstream
         # at the Router / URL-keyed encoder cache.
@@ -1220,12 +1314,21 @@ class VllmMultimodalRequestProcessor:
         background = (
             _request_background(request) if raw_mm_data.get(IMAGE_URL_KEY) else None
         )
+        cache_media_kwargs: dict[str, Any] = {}
         if background is not None:
-            # vLLM hashes media_io_kwargs with each item, so a cached item
-            # with another background is not reused under the same UUID.
-            prompt_kwargs["media_io_kwargs"] = {
-                "image": {"rgba_background_color": list(background)}
-            }
+            cache_media_kwargs["image"] = {"rgba_background_color": list(background)}
+        if raw_mm_data.get(VIDEO_URL_KEY) and not isinstance(
+            mm_uuids, _FrontendMmUuids
+        ):
+            video_kwargs = self.video_loader.video_io_kwargs(
+                _media_io_kwargs(request, "video")
+            )
+            video_kwargs.setdefault(
+                "video_backend", vllm_envs.VLLM_VIDEO_LOADER_BACKEND
+            )
+            cache_media_kwargs["video"] = video_kwargs
+        if cache_media_kwargs:
+            prompt_kwargs["media_io_kwargs"] = cache_media_kwargs
         if custom_data:
             media = multi_modal_data or {}
             if media.keys() & custom_data.keys():

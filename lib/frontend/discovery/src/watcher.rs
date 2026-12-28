@@ -497,13 +497,24 @@ impl ModelWatcher {
                 removed_video_contract |= card.runtime_config.runtime_data.remove(key).is_some();
             }
         }
+        if let Some(defaults) = &spec.video_sampling {
+            card.runtime_config
+                .runtime_data
+                .insert("vllm_video_io_defaults".into(), defaults.clone());
+        } else {
+            removed_video_contract |= card
+                .runtime_config
+                .runtime_data
+                .remove("vllm_video_io_defaults")
+                .is_some();
+        }
         if removed_video_contract {
             tracing::warn!(
                 target: "mm_routing",
                 model_name = card.name(),
                 group = %spec.key.id(),
-                "WorkerSet members publish different Qwen video prompt-expansion contracts; \
-                 exact video routing disabled for this group"
+                "WorkerSet members publish different video settings; \
+                 settings without cohort agreement omitted for this group"
             );
         }
         let router_config =
@@ -1598,7 +1609,8 @@ impl ControllerHost for ModelWatcher {
         mut prepared: Self::Prepared,
         members: &[DesiredInstance],
         adapters: &[DesiredInstance],
-    ) -> anyhow::Result<()> {
+        fallback_adapters: &[DesiredInstance],
+    ) -> anyhow::Result<bool> {
         let group_id = spec.key.id();
         let previous = self
             .manager
@@ -1636,11 +1648,7 @@ impl ControllerHost for ModelWatcher {
         {
             *card = prepared.card.clone();
         }
-        let desired = adapters
-            .iter()
-            .map(|adapter| (adapter.card.name().to_string(), adapter.card.clone()))
-            .collect::<HashMap<_, _>>();
-        self.manager.replace_discovery_group(
+        let used_desired = self.manager.replace_discovery_group_with_fallback(
             &group_id,
             Some(worker_set),
             committed_members,
@@ -1648,7 +1656,22 @@ impl ControllerHost for ModelWatcher {
                 .iter()
                 .map(|adapter| (adapter.key.clone(), adapter.card.clone()))
                 .collect(),
+            Some(
+                fallback_adapters
+                    .iter()
+                    .map(|adapter| (adapter.key.clone(), adapter.card.clone()))
+                    .collect(),
+            ),
         )?;
+        let selected_adapters = if used_desired {
+            adapters
+        } else {
+            fallback_adapters
+        };
+        let desired = selected_adapters
+            .iter()
+            .map(|adapter| (adapter.card.name().to_string(), adapter.card.clone()))
+            .collect::<HashMap<_, _>>();
         self.emit_update(ModelUpdate::Added(prepared.card.clone()));
         for (name, card) in &desired {
             if !adapter_was_available.get(name).copied().unwrap_or(false)
@@ -1667,7 +1690,7 @@ impl ControllerHost for ModelWatcher {
         if prepared.card.model_type.supports_chat() {
             self.notify_on_model.notify_waiters();
         }
-        Ok(())
+        Ok(used_desired)
     }
 
     fn remove_group(&self, key: &GroupKey) {
@@ -1848,7 +1871,7 @@ fn lora_projection_fingerprint(
     Ok(blake3::hash(&serde_json::to_vec(&value)?).to_string())
 }
 
-/// Hashes the published Qwen video prompt-expansion contract.
+/// Hashes published Qwen video prompt-expansion contracts.
 pub(super) fn qwen_video_contract_digest(card: &ModelDeploymentCard) -> Option<String> {
     let mut contracts = serde_json::Map::new();
     for key in [
@@ -1865,6 +1888,41 @@ pub(super) fn qwen_video_contract_digest(card: &ModelDeploymentCard) -> Option<S
     let mut contracts = serde_json::Value::Object(contracts);
     canonicalize_json_object_keys(&mut contracts);
     Some(blake3::hash(contracts.to_string().as_bytes()).to_string())
+}
+
+pub(super) fn video_sampling_digest(card: &ModelDeploymentCard) -> Option<String> {
+    video_sampling_defaults(card)
+        .as_ref()
+        .map(video_sampling_defaults_digest)
+}
+
+pub(super) fn video_sampling_defaults(card: &ModelDeploymentCard) -> Option<serde_json::Value> {
+    let defaults = card
+        .runtime_config
+        .runtime_data
+        .get("vllm_video_io_defaults")?
+        .as_object()
+        .filter(|defaults| !defaults.is_empty())?;
+    let mut defaults = serde_json::Value::Object(defaults.clone());
+    normalize_video_sampling_rates(&mut defaults);
+    Some(defaults)
+}
+
+fn normalize_video_sampling_rates(defaults: &mut serde_json::Value) {
+    for key in ["fps", "sampling_fps", "max_fps"] {
+        if let Some(value) = defaults.get_mut(key)
+            && let Some(rate) = value.as_f64()
+        {
+            *value = serde_json::json!(rate);
+        }
+    }
+}
+
+pub(super) fn video_sampling_defaults_digest(defaults: &serde_json::Value) -> String {
+    let mut defaults = defaults.clone();
+    normalize_video_sampling_rates(&mut defaults);
+    canonicalize_json_object_keys(&mut defaults);
+    blake3::hash(defaults.to_string().as_bytes()).to_string()
 }
 
 /// Keep response-grammar metadata optional without trusting a representative card.
@@ -2097,6 +2155,7 @@ mod tests {
             fingerprint: desired.mdc_checksum.clone(),
             generation: 1,
             video_contract: desired.video_contract.clone(),
+            video_sampling: video_sampling_defaults(&desired.card),
             excludes_images: false,
             encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
             representative: desired,
@@ -2227,6 +2286,7 @@ mod tests {
                 fingerprint: desired.mdc_checksum.clone(),
                 generation: 1,
                 video_contract: desired.video_contract.clone(),
+                video_sampling: video_sampling_defaults(&desired.card),
                 excludes_images: desired.excludes_images,
                 encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
                 representative: desired,
@@ -2474,6 +2534,7 @@ mod tests {
                 fingerprint: desired.mdc_checksum.clone(),
                 generation: 1,
                 video_contract: desired.video_contract.clone(),
+                video_sampling: video_sampling_defaults(&desired.card),
                 excludes_images: desired.excludes_images,
                 encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
                 representative: desired,
@@ -2861,6 +2922,7 @@ mod tests {
             fingerprint: desired.mdc_checksum.clone(),
             generation: 1,
             video_contract: desired.video_contract.clone(),
+            video_sampling: video_sampling_defaults(&desired.card),
             excludes_images: desired.excludes_images,
             encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
             representative: desired,
@@ -2972,6 +3034,45 @@ mod tests {
             qwen_video_contract_digest(&vllm),
             qwen_video_contract_digest(&sglang),
             "engine-specific contracts must not share a cohort fingerprint"
+        );
+
+        let mut with_defaults = vllm.clone();
+        with_defaults.runtime_config.runtime_data.insert(
+            "vllm_video_io_defaults".into(),
+            serde_json::json!({"fps": 1, "num_frames": 8}),
+        );
+        let mut reordered_defaults = vllm.clone();
+        reordered_defaults.runtime_config.runtime_data.insert(
+            "vllm_video_io_defaults".into(),
+            serde_json::json!({"num_frames": 8, "fps": 1.0}),
+        );
+        assert_eq!(
+            qwen_video_contract_digest(&vllm),
+            qwen_video_contract_digest(&with_defaults)
+        );
+        assert_ne!(
+            video_sampling_digest(&vllm),
+            video_sampling_digest(&with_defaults)
+        );
+        assert_eq!(
+            video_sampling_digest(&with_defaults),
+            video_sampling_digest(&reordered_defaults)
+        );
+        assert_eq!(
+            video_sampling_defaults_digest(&serde_json::json!({"fps": 1})),
+            video_sampling_defaults_digest(&serde_json::json!({"fps": 1.0}))
+        );
+        assert_ne!(
+            video_sampling_defaults_digest(&serde_json::json!({"fps": 1})),
+            video_sampling_defaults_digest(&serde_json::json!({"fps": 1.5}))
+        );
+        with_defaults
+            .runtime_config
+            .runtime_data
+            .insert("vllm_video_io_defaults".into(), serde_json::json!({}));
+        assert_eq!(
+            video_sampling_digest(&vllm),
+            video_sampling_digest(&with_defaults)
         );
     }
 
@@ -3804,33 +3905,47 @@ mod tests {
             .runtime_data
             .insert(MAX_LOGPROBS_RUNTIME_KEY.to_string(), 32.into());
 
-        let manager = Arc::new(ModelManager::new());
-        let (events, task) =
-            watch_test_cards(drt.clone(), manager.clone(), RouterConfig::default());
-        apply_discovery_event(&events, discovered_card("dgd-v1", 1, &raised)).await;
-        wait_for_model(&manager, "logprobs-model", |_| true).await;
-        assert_eq!(manager.max_logprobs("logprobs-model"), 32);
+        raised.runtime_config.runtime_data.insert(
+            "vllm_video_io_defaults".into(),
+            serde_json::json!({"fps": 1}),
+        );
+        unpublished.runtime_config.runtime_data.insert(
+            "vllm_video_io_defaults".into(),
+            serde_json::json!({"fps": 2}),
+        );
 
-        // A replica that publishes nothing counts as the default of 20.
-        apply_discovery_event(&events, discovered_card("dgd-v1", 2, &unpublished)).await;
-        assert_eq!(manager.max_logprobs("logprobs-model"), 20);
+        for (initial, replacement, initial_limit, replacement_limit) in [
+            (&raised, &unpublished, 32, 20),
+            (&unpublished, &raised, 20, 32),
+        ] {
+            let manager = Arc::new(ModelManager::new());
+            let (events, task) =
+                watch_test_cards(drt.clone(), manager.clone(), RouterConfig::default());
+            apply_discovery_event(&events, discovered_card("dgd-v1", 1, initial)).await;
+            wait_for_model(&manager, "logprobs-model", |_| true).await;
+            assert_eq!(manager.max_logprobs("logprobs-model"), initial_limit);
 
-        let left = ModelCardInstanceId {
-            namespace: "dgd-v1".to_string(),
-            component: "workers".to_string(),
-            endpoint: "generate".to_string(),
-            instance_id: 2,
-            model_suffix: None,
-        };
-        apply_discovery_event(
-            &events,
-            DiscoveryEvent::Removed(DiscoveryInstanceId::Model(left)),
-        )
-        .await;
-        assert_eq!(manager.max_logprobs("logprobs-model"), 32);
+            // Changing sampling settings retains the serving renderer while it rebuilds.
+            apply_discovery_event(&events, discovered_card("dgd-v1", 2, replacement)).await;
+            assert_eq!(manager.max_logprobs("logprobs-model"), 20);
 
-        drop(events);
-        task.await.unwrap();
+            let left = ModelCardInstanceId {
+                namespace: "dgd-v1".to_string(),
+                component: "workers".to_string(),
+                endpoint: "generate".to_string(),
+                instance_id: 1,
+                model_suffix: None,
+            };
+            apply_discovery_event(
+                &events,
+                DiscoveryEvent::Removed(DiscoveryInstanceId::Model(left)),
+            )
+            .await;
+            assert_eq!(manager.max_logprobs("logprobs-model"), replacement_limit);
+
+            drop(events);
+            task.await.unwrap();
+        }
         runtime.shutdown();
     }
 
@@ -4127,6 +4242,7 @@ request_classifier:
                 fingerprint: desired.mdc_checksum.clone(),
                 generation: instance as u64 + 1,
                 video_contract: desired.video_contract.clone(),
+                video_sampling: video_sampling_defaults(&desired.card),
                 encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
                 excludes_images: desired.excludes_images,
                 representative: desired,
@@ -4297,6 +4413,7 @@ request_classifier:
             generation: 1,
             representative: desired.clone(),
             video_contract: desired.video_contract.clone(),
+            video_sampling: video_sampling_defaults(&desired.card),
             encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
             excludes_images: desired.excludes_images,
         };
@@ -4399,6 +4516,7 @@ request_classifier:
                 generation: 1,
                 representative: desired.clone(),
                 video_contract: desired.video_contract.clone(),
+                video_sampling: video_sampling_defaults(&desired.card),
                 encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
                 excludes_images: desired.excludes_images,
             };
@@ -4478,6 +4596,7 @@ request_classifier:
             generation: 1,
             representative: desired.clone(),
             video_contract: desired.video_contract.clone(),
+            video_sampling: video_sampling_defaults(&desired.card),
             encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
             excludes_images: desired.excludes_images,
         };
@@ -4777,7 +4896,7 @@ request_classifier:
     }
 
     #[tokio::test]
-    async fn encoder_policy_projection_is_local_to_each_prepared_generation() {
+    async fn serving_contract_projection_is_local_to_each_prepared_generation() {
         use crate::controller::EncoderPolicy;
         use dynamo_runtime::{Runtime, distributed::DistributedConfig};
 
@@ -4799,6 +4918,10 @@ request_classifier:
         card.model_input = ModelInput::Tokens;
         card.model_type = ModelType::empty();
         card.worker_type = Some(WorkerType::Prefill);
+        card.runtime_config.runtime_data.insert(
+            "vllm_video_io_defaults".into(),
+            serde_json::json!({"fps": 1, "uniform_sampling": true}),
+        );
         let DiscoveryEvent::Added(discovery) = discovered_card("projected-prefill", 1, &card)
         else {
             unreachable!()
@@ -4819,7 +4942,12 @@ request_classifier:
                 fingerprint: format!("projection-{index}"),
                 generation: index as u64 + 1,
                 representative: desired.clone(),
-                video_contract: None,
+                video_contract: desired.video_contract.clone(),
+                video_sampling: if index == 1 {
+                    Some(serde_json::json!({"fps": 1}))
+                } else {
+                    None
+                },
                 encoder_policy: policy,
                 excludes_images: desired.excludes_images,
             };
@@ -4836,6 +4964,14 @@ request_classifier:
             assert_eq!(workers.card().mdcsum(), checksum);
             assert_eq!(EncoderPolicy::from_card(workers.card()), policy);
             assert_eq!(
+                workers
+                    .card()
+                    .runtime_config
+                    .runtime_data
+                    .get("vllm_video_io_defaults"),
+                (index == 1).then_some(&serde_json::json!({"fps": 1}))
+            );
+            assert_eq!(
                 EncoderPolicy::from_card(&workers.topology_target().unwrap().card),
                 policy
             );
@@ -4847,6 +4983,14 @@ request_classifier:
                     .runtime_data
                     .contains_key("requires_encoder_result")
             );
+            assert_eq!(
+                spec.representative
+                    .card
+                    .runtime_config
+                    .runtime_data
+                    .get("vllm_video_io_defaults"),
+                Some(&serde_json::json!({"fps": 1, "uniform_sampling": true}))
+            );
             prepared_generations.push(prepared);
         }
         // Later generations with the same metadata cache must not mutate earlier cards.
@@ -4857,6 +5001,18 @@ request_classifier:
             assert_eq!(
                 EncoderPolicy::from_card(prepared.worker_set.as_ref().unwrap().card()),
                 expected
+            );
+            assert_eq!(
+                prepared
+                    .worker_set
+                    .as_ref()
+                    .unwrap()
+                    .card()
+                    .runtime_config
+                    .runtime_data
+                    .get("vllm_video_io_defaults"),
+                (expected == EncoderPolicy::EncoderRequired)
+                    .then_some(&serde_json::json!({"fps": 1}))
             );
         }
         drop(prepared_generations);
@@ -4938,6 +5094,7 @@ request_classifier:
             encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
             representative: desired,
             video_contract: None,
+            video_sampling: None,
             excludes_images: false,
         };
         let (_admission_tx, admission_rx) = tokio::sync::watch::channel(vec![1]);
@@ -5051,6 +5208,7 @@ request_classifier:
             encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
             representative: desired,
             video_contract: None,
+            video_sampling: None,
             excludes_images: false,
         };
         let (_admission_tx, admission_rx) = tokio::sync::watch::channel(vec![1]);
@@ -5694,6 +5852,7 @@ request_classifier:
                 fingerprint: desired.mdc_checksum.clone(),
                 generation: index + 1,
                 video_contract: desired.video_contract.clone(),
+                video_sampling: video_sampling_defaults(&desired.card),
                 encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
                 excludes_images: desired.excludes_images,
                 representative: desired.clone(),

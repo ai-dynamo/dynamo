@@ -32,6 +32,7 @@ from vllm.v1.metrics.prometheus import setup_multiprocess_prometheus
 from dynamo.common.config_dump import dump_config
 from dynamo.common.configuration.groups.router_args import build_router_config
 from dynamo.common.model_fetch import fetch_model, needs_local_model_path
+from dynamo.common.multimodal.video_loader import portable_video_io_defaults
 from dynamo.common.snapshot.lifecycle import elect_and_wake
 from dynamo.common.snapshot.restore_context import (
     parse_snapshot_restore_runtime_config,
@@ -70,6 +71,7 @@ from dynamo.runtime import Endpoint
 from dynamo.runtime.logging import configure_dynamo_logging
 from dynamo.vllm.kv_connector_protocols import MULTI_CONNECTOR_WRAPPERS
 from dynamo.vllm.kv_hints import kvcr_host_capacity_blocks, publish_kv_hint_capabilities
+from dynamo.vllm.multimodal_utils.request_processor import model_video_io_defaults
 from dynamo.vllm.nixl_telemetry import allow_nixl_telemetry_capture
 from dynamo.vllm.worker_factory import WorkerFactory
 
@@ -1113,6 +1115,17 @@ async def register_vllm_model(
     publish_vllm_structural_tag_backend(runtime_config, vllm_config)
     publish_vllm_qwen_video_processor_contract(runtime_config, vllm_config)
     publish_vllm_nemotron_video_processor_contract(runtime_config, vllm_config)
+    video_io_defaults = (
+        model_video_io_defaults(vllm_config.model_config)
+        if worker_type == WorkerType.Aggregated
+        and config.enable_multimodal
+        and vllm_config.model_config.multimodal_config is not None
+        else {}
+    )
+    runtime_config.set_engine_specific(
+        "vllm_video_io_defaults",
+        json.dumps(portable_video_io_defaults(video_io_defaults)),
+    )
     dp_range = get_dp_range_for_worker(vllm_config)
     state_agent_enabled = state_agent_settings(config) is not None
     apply_data_parallel_runtime_config(runtime_config, dp_range)

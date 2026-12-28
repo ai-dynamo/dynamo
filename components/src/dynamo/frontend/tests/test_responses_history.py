@@ -251,7 +251,9 @@ def test_native_renderer_tokenizer_skips_template_lookup(metadata):
         request["responses_history_phases"] = ["commentary"]
     # Production always passes a ModelConfig; without one, the wrapper's
     # model_config=None fallback would hide a missing native-renderer check.
-    model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type="mistral"))
+    model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(model_type="mistral"), multimodal_config=None
+    )
     _, _, _, rendered, params = _prepare_request(
         request,
         tokenizer=SimpleNamespace(),
