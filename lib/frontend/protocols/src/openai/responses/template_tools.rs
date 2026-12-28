@@ -653,11 +653,14 @@ impl NvCreateChatCompletionRequest {
         parsers: ConfiguredParsers<'_>,
     ) -> Result<serde_json::Value, serde_json::Error> {
         let mut value = serde_json::to_value(self)?;
-        if let Some(history) = self
+        if let Some((history, result_indices)) = self
             .python_positional_tool_history(parsers)
             .map_err(serde::ser::Error::custom)?
         {
             value["positional_tool_history"] = serde_json::to_value(history)?;
+            if !result_indices.is_empty() {
+                value["positional_tool_result_indices"] = serde_json::to_value(result_indices)?;
+            }
         }
         if let Some(context) = &self.responses_tools {
             if let Some(template_tools) = self.native_template_tools() {

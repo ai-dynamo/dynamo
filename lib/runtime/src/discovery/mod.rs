@@ -36,109 +36,7 @@ pub use utils::watch_and_extract_field;
 /// Largest publisher ID exactly representable by float64-backed JSON metadata.
 pub(crate) const MAX_JSON_SAFE_PUBLISHER_ID: u64 = (1 << 53) - 1;
 
-/// Transport kind for event plane - used for configuration and env var selection.
-///
-/// This enum represents the *type* of transport without connection details.
-/// Use `EventTransport` when you need the full transport configuration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum EventTransportKind {
-    /// NATS Core pub/sub
-    Nats,
-    /// ZMQ pub/sub
-    #[default]
-    Zmq,
-}
-
-impl EventTransportKind {
-    /// Parse from environment variable `DYN_EVENT_PLANE`.
-    ///
-    /// Returns `Zmq` if the variable is not set or is empty: ZMQ is the default
-    /// event plane for all backends. NATS remains available as an explicit opt-in
-    /// (`DYN_EVENT_PLANE=nats`). When you have access to a runtime, prefer
-    /// `DistributedRuntime::default_event_transport_kind`, which resolves the same
-    /// default through the configured discovery backend.
-    ///
-    /// Returns an error for unrecognised values.
-    pub fn from_env() -> Result<Self> {
-        match std::env::var(crate::config::environment_names::event_plane::DYN_EVENT_PLANE)
-            .as_deref()
-        {
-            Ok("nats") => Ok(Self::Nats),
-            Ok("zmq") | Ok("") | Err(_) => Ok(Self::Zmq),
-            Ok(other) => anyhow::bail!(
-                "Invalid DYN_EVENT_PLANE value '{}'. Valid values: 'nats', 'zmq'",
-                other
-            ),
-        }
-    }
-
-    /// Logs a warning if an invalid value is encountered.
-    pub fn from_env_or_default() -> Self {
-        Self::from_env().unwrap_or_else(|e| {
-            tracing::warn!("{e}, defaulting to ZMQ");
-            Self::Zmq
-        })
-    }
-
-    /// Get the default codec for this transport kind.
-    /// NATS defaults to JSON, ZMQ defaults to MsgPack.
-    pub fn default_codec(&self) -> EventCodecKind {
-        match self {
-            Self::Nats => EventCodecKind::Json,
-            Self::Zmq => EventCodecKind::Msgpack,
-        }
-    }
-}
-
-/// Codec kind for event plane serialization.
-///
-/// This enum represents the serialization format for event envelopes and payloads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EventCodecKind {
-    /// JSON codec - human-readable, good for debugging
-    Json,
-    /// MessagePack codec - compact binary format
-    Msgpack,
-}
-
-impl EventCodecKind {
-    /// Parse from environment variable `DYN_EVENT_PLANE_CODEC`.
-    /// Returns None if not set, allowing transport to select default.
-    /// Returns error for invalid values.
-    pub fn from_env() -> Result<Option<Self>> {
-        match std::env::var(crate::config::environment_names::event_plane::DYN_EVENT_PLANE_CODEC)
-            .as_deref()
-        {
-            Err(_) => Ok(None), // Not set
-            Ok("") => Ok(None), // Empty
-            Ok("json") => Ok(Some(Self::Json)),
-            Ok("msgpack") => Ok(Some(Self::Msgpack)),
-            Ok(other) => anyhow::bail!(
-                "Invalid DYN_EVENT_PLANE_CODEC value '{}'. Valid values: 'json', 'msgpack'",
-                other
-            ),
-        }
-    }
-
-    /// Parse from environment variable with transport-specific default.
-    /// Logs a warning if an invalid value is encountered.
-    pub fn from_env_or_transport_default(transport: EventTransportKind) -> Self {
-        Self::from_env()
-            .unwrap_or_else(|e| {
-                tracing::warn!(
-                    "{}, defaulting to {:?} for {:?}",
-                    e,
-                    transport.default_codec(),
-                    transport
-                );
-                None
-            })
-            .unwrap_or_else(|| transport.default_codec())
-    }
-}
-
+pub use dynamo_planes::event_plane::{EventCodecKind, EventTransportKind};
 /// Transport configuration for event plane channels.
 ///
 /// This enum carries both the transport kind and its connection configuration.
@@ -922,42 +820,7 @@ impl DiscoveryInstance {
     }
 }
 
-/// Unique identifier for an endpoint instance
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct EndpointInstanceId {
-    pub namespace: String,
-    pub component: String,
-    pub endpoint: String,
-    pub instance_id: u64,
-}
-
-impl EndpointInstanceId {
-    /// Converts to a path string.
-    pub fn to_path(&self) -> String {
-        format!(
-            "{}/{}/{}/{:x}",
-            self.namespace, self.component, self.endpoint, self.instance_id
-        )
-    }
-
-    /// Parses an endpoint instance path.
-    pub fn from_path(path: &str) -> Result<Self> {
-        let parts: Vec<&str> = path.split('/').collect();
-        if parts.len() != 4 {
-            anyhow::bail!(
-                "Invalid EndpointInstanceId path: expected 4 parts, got {}",
-                parts.len()
-            );
-        }
-        Ok(Self {
-            namespace: parts[0].to_string(),
-            component: parts[1].to_string(),
-            endpoint: parts[2].to_string(),
-            instance_id: u64::from_str_radix(parts[3], 16)
-                .map_err(|e| anyhow::anyhow!("Invalid instance_id hex: {}", e))?,
-        })
-    }
-}
+pub use dynamo_planes::EndpointInstanceId;
 
 /// Unique identifier for a model card instance
 /// The combination of (namespace, component, endpoint, instance_id, model_suffix) uniquely identifies a model card

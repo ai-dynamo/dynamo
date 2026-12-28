@@ -63,7 +63,7 @@ pub use worker_query_endpoint::{
 use zmq_listener::start_zmq_listener;
 
 /// Events the worker-local KV indexer keeps for router queries (the most recent ones).
-pub const WORKER_KV_INDEXER_BUFFER_SIZE: usize = 1024;
+pub const WORKER_KV_INDEXER_BUFFER_SIZE: usize = 4_096;
 const MAX_BATCHING_TIMEOUT_MS: u64 = 15_000;
 pub const DEFAULT_BATCHING_TIMEOUT_MS: Option<u64> = None;
 pub const DEFAULT_MAX_BATCH_BLOCKS: usize = 128;

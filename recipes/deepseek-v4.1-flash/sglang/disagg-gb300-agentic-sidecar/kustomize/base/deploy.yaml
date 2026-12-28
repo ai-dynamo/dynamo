@@ -1,0 +1,410 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# DeepSeek-V4.1-Flash on SGLang with the Dynamo sidecar, disaggregated, on GB300 NVL72.
+# Seven DEP2 prefill workers (one Pod each) and one DEP16 decode worker across four
+# Pods: 30 GPUs.
+#
+# Engine settings are the InferenceX AgentX point
+# dsv41flash-fp4-gb300-dynamo-sglang-agentic-dspark-disagg-hicache, c6600
+# (benchmarks/multi_node/srt-slurm-recipes/dsv41flash/sglang/gb300-fp4/agentx/
+# disagg-dep16-hicache-variants.yaml, override_7p1d_dep2_dep16_b128_c6600),
+# translated from srt-slurm to a DynamoGraphDeployment. The engine is the stock
+# SGLang image InferenceX measured; Dynamo runs beside it as a sidecar.
+#
+# Sidecar layout: each worker Pod runs SGLang's Rust server (SGLANG_RUST_SERVER=1)
+# as the `main` container, with HTTP on 30000+k and gRPC (sglang.api.v1) on 30100+k
+# for local DP rank k. Keep the two ranges apart: with gRPC on 30001, rank 1's HTTP
+# listener and rank 0's gRPC listener both bind 30001 and the engine exits after
+# loading. The Dynamo sidecar runs as a native sidecar container (an
+# init container with restartPolicy Always), dials the first listener on loopback,
+# discovers the rest, and serves every rank in its Pod. SGLang v0.5.23 and later
+# need dynamo-sidecar 1.8.0 or later.
+#
+# KV moves over the NVLink fabric (Mooncake with MC_FORCE_MNNVL), so every worker
+# must sit in one NVLink domain. InferenceX also gives Mooncake the node's RDMA NICs
+# (MOONCAKE_PROTOCOL=rdma); deploy-aws-roce.yaml does the same on AWS GB300 nodes.
+# Prefill keeps evicted prefixes in host DRAM (HiCache).
+#
+# ComputeDomain channels: the NVIDIA DRA driver gives each node one IMEX channel,
+# and a per-Pod claim template places one channel Pod per node. As written, the
+# seven prefill Pods therefore use seven nodes (11 nodes in total). InferenceX packs
+# two prefill workers per node (8 nodes); to do the same, split PrefillWorker per
+# node in a cluster Kustomization and give each pair one shared, named ResourceClaim.
+#
+# Requirements: Dynamo operator 1.7.0 or later (multinode sidecar roles), NVIDIA DRA
+# driver with ComputeDomain support, and a ReadWriteMany `shared-model-cache` PVC
+# that holds deepseek-ai/DeepSeek-V4.1-Flash.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dsv41-flash-sglang-gb300-disagg-agentic-sglang-config
+data:
+  prefill.yaml: |-
+    model-path: deepseek-ai/DeepSeek-V4.1-Flash
+    served-model-name: deepseek-ai/DeepSeek-V4.1-Flash
+    trust-remote-code: true
+    # The Rust server has no DeepSeek-V4.1 image pipeline: serve text only.
+    disable-multimodal: true
+    host: 0.0.0.0
+    port: 30000
+    grpc-port: 30100
+    incremental-streaming-output: true
+    disaggregation-mode: prefill
+    # The local warmup request has no real decode peer and can hold readiness for
+    # its full timeout; srt-slurm skips it for disaggregated engines too.
+    skip-server-warmup: true
+    disaggregation-transfer-backend: mooncake
+    kv-events-config: {publisher: zmq, endpoint: "tcp://*:5557", topic: ""}
+    tensor-parallel-size: 2
+    attn-dp-size: 2
+    expert-parallel-size: 2
+    enable-dp-lm-head: true
+    enable-dp-attention-local-control-broadcast: true
+    moe-a2a-backend: megamoe
+    dsv4-attn-backend: flashmla_mega
+    chunked-prefill-size: 65536
+    max-prefill-tokens: 32768
+    max-running-requests: 128
+    swa-prefix-tails: 2048
+    enable-hierarchical-cache: true
+    hicache-ratio: 2.9
+    hicache-mem-layout: page_first_direct
+    hicache-io-backend: direct
+    hicache-write-policy: write_back
+    mem-fraction-static: 0.85
+    speculative-algorithm: DSPARK
+    speculative-dspark-block-size: 5
+    # The native parsers gate guided decoding. Dynamo builds the response from
+    # --dyn-reasoning-parser and --dyn-tool-call-parser.
+    reasoning-parser: auto
+    tool-call-parser: auto
+    stream-interval: 32
+    watchdog-timeout: 3600
+    grpc-response-timeout-secs: 3600
+    enable-metrics: true
+    weight-loader-prefetch-checkpoints: true
+    model-loader-extra-config: {enable_multithread_load: true}
+    # The 14 prefill ranks split Engram rows among themselves and meet once, at
+    # startup, through group_store. SGLang needs it empty for each deployment
+    # and no server can reclaim its slot alone (InferenceX uses the job's new log
+    # directory): empty it and restart every prefill Pod together.
+    # InferenceX uses host placement, which needs Extended GPU Memory (EGM); GPU
+    # placement costs about 13.5 GB of HBM per prefill GPU.
+    engram-config: {placement: gpu, replication: group_shards, group_size: 14, group_store: /shared-model-cache/.dsv41-flash-sglang-gb300-engram-group-store}
+
+  decode.yaml: |-
+    model-path: deepseek-ai/DeepSeek-V4.1-Flash
+    served-model-name: deepseek-ai/DeepSeek-V4.1-Flash
+    trust-remote-code: true
+    disable-multimodal: true
+    host: 0.0.0.0
+    port: 30000
+    grpc-port: 30100
+    incremental-streaming-output: true
+    disaggregation-mode: decode
+    skip-server-warmup: true
+    disaggregation-transfer-backend: mooncake
+    nnodes: 4
+    tensor-parallel-size: 16
+    attn-dp-size: 16
+    expert-parallel-size: 16
+    load-balance-method: total_tokens
+    enable-dp-lm-head: true
+    enable-dp-attention-local-control-broadcast: true
+    enable-fp32-lm-head: true
+    moe-a2a-backend: megamoe
+    dsv4-attn-backend: flashmla_mega
+    disaggregation-decode-extra-slots: 256
+    max-running-requests: 2048
+    cuda-graph-max-bs-decode: 128
+    stream-interval: 32
+    swa-prefix-tails: 2048
+    mem-fraction-static: 0.75
+    enable-eplb: true
+    ep-num-redundant-experts: 16
+    eplb-rebalance-num-iterations: 15000
+    expert-distribution-recorder-buffer-size: 1000
+    speculative-algorithm: DSPARK
+    speculative-dspark-block-size: 5
+    reasoning-parser: auto
+    tool-call-parser: auto
+    watchdog-timeout: 3600
+    grpc-response-timeout-secs: 3600
+    enable-metrics: true
+    weight-loader-prefetch-checkpoints: true
+    model-loader-extra-config: {enable_multithread_load: true}
+    engram-config: {lookup: peer_read}
+---
+apiVersion: resource.nvidia.com/v1beta1
+kind: ComputeDomain
+metadata:
+  name: dsv41-flash-sglang-gb300-disagg-agentic-compute-domain
+spec:
+  # numNodes 0 lets the driver size the domain from the Pods that claim it.
+  numNodes: 0
+  channel:
+    allocationMode: Single
+    resourceClaimTemplate:
+      name: dsv41-flash-sglang-gb300-disagg-agentic-compute-domain-channel
+---
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: dsv41-flash-sglang-gb300-disagg-agentic
+spec:
+  backendFramework: sglang
+  components:
+  - name: Frontend
+    type: frontend
+    replicas: 1
+    podTemplate:
+      spec:
+        containers:
+        - name: main
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.8.0
+          imagePullPolicy: IfNotPresent
+          command: [python3]
+          args:
+          - -m
+          - dynamo.frontend
+          - --http-port=8000
+          - --router-session-affinity-ttl-secs=14400
+          # Keep prefill off the lockstep decode ranks: None disables each busy check.
+          - --active-decode-blocks-threshold=None
+          - --active-prefill-tokens-threshold=None
+          - --active-prefill-tokens-threshold-frac=None
+          env:
+          - {name: HF_HUB_OFFLINE, value: "1"}
+          - {name: TRANSFORMERS_OFFLINE, value: "1"}
+          - {name: DYN_ROUTER_MODE, value: kv}
+          # Agentic requests run longer than the 300 s default lease.
+          - {name: DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS, value: "3600"}
+          - {name: DYN_TOKENIZER, value: fastokens}
+          # The default budget comes from the cgroup memory limit; this Pod sets none.
+          - {name: DYN_TOKENIZER_CACHE_BYTES, value: "8000000000"}
+          # As InferenceX: a shallower per-connection request queue than the 1024 default.
+          - {name: DYN_TCP_CHANNEL_BUFFER, value: "128"}
+          # Requests reach a worker after a queue at this load; 5 s is too short.
+          - {name: DYN_TCP_REQUEST_TIMEOUT, value: "60"}
+          ports:
+          - {name: http, containerPort: 8000, protocol: TCP}
+          # No CPU limit, so the frontend can burst into idle cores.
+          resources:
+            requests: {cpu: "16", memory: 128Gi}
+
+  - name: PrefillWorker
+    type: prefill
+    replicas: 7
+    sharedMemorySize: 96Gi  # NCCL and DP-attention host buffers for every local rank
+    podTemplate:
+      spec:
+        resourceClaims:
+        - name: compute-domain-channel
+          resourceClaimTemplateName: dsv41-flash-sglang-gb300-disagg-agentic-compute-domain-channel
+        terminationGracePeriodSeconds: 60
+        volumes:
+        - name: shared-model-cache
+          persistentVolumeClaim: {claimName: shared-model-cache}
+        - name: sglang-config
+          configMap: {name: dsv41-flash-sglang-gb300-disagg-agentic-sglang-config}
+        initContainers:
+        - name: runtime
+          image: &sidecar-image nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:1.8.0
+          imagePullPolicy: IfNotPresent
+          restartPolicy: Always
+          command: [dynamo-sglang-sidecar]
+          args:
+          - --grpc-endpoint=127.0.0.1:30100
+          # Decode fetches KV from the Pod that holds it.
+          - --bootstrap-host=$(POD_IP)
+          - --grpc-startup-deadline-secs=3600
+          # The Dynamo frontend parses reasoning and tool calls.
+          - --dyn-tool-call-parser=deepseek_v41
+          - --dyn-reasoning-parser=deepseek_v41
+          env: &sidecar-env
+          - {name: HF_HOME, value: /shared-model-cache}
+          - {name: HF_HUB_OFFLINE, value: "1"}
+          - {name: TRANSFORMERS_OFFLINE, value: "1"}
+          - {name: DYN_TCP_REQUEST_TIMEOUT, value: "60"}
+          - name: POD_IP
+            valueFrom: {fieldRef: {fieldPath: status.podIP}}
+          # Backend admission rejects turns with 529 once a DP rank is full; let
+          # the engine scheduler queue them instead.
+          - {name: DYN_BACKEND_ADMISSION_ENGINE_REQUEST_LIMIT, value: "10000"}
+          - {name: DYN_BACKEND_ADMISSION_ENGINE_REQUEST_WAITING_LIMIT, value: "10000"}
+          - {name: DYN_BACKEND_ADMISSION_REQUEST_QUEUE_LIMIT, value: "10000"}
+          resources: &sidecar-resources
+            requests: {cpu: "4", memory: 16Gi}
+          volumeMounts: &model-cache
+          - {name: shared-model-cache, mountPath: /shared-model-cache}
+        containers:
+        - name: main
+          image: &sglang-image lmsysorg/sglang:nightly-dev-cu13-20261128-96367507@sha256:59f1dd900b4dcad7152790d5e921058736cd578ef95a466816ab86960ab55b3b
+          imagePullPolicy: IfNotPresent
+          command: [python3, -m, sglang.launch_server]
+          args:
+          # SGLang reads the YAML only when --config is its own argument;
+          # --config=<path> is accepted but the file is ignored.
+          - --config
+          - /etc/sglang/prefill.yaml
+          # SGLang's YAML config rejects these BooleanOptional flags.
+          - --enable-decoder-swa-bounded-replay
+          - --enable-encoder-swa-bounded-replay
+          env:
+          - {name: HF_HOME, value: /shared-model-cache}
+          - {name: HF_HUB_OFFLINE, value: "1"}
+          - {name: TRANSFORMERS_OFFLINE, value: "1"}
+          # The sidecar talks to SGLang's Rust server (sglang.api.v1).
+          - {name: SGLANG_RUST_SERVER, value: "1"}
+          # The image runs SGLang from a source checkout, where the default (auto)
+          # may rebuild the Rust extension at startup; use the bundled build.
+          - {name: SGLANG_RUST_BUILD_MODE, value: never}
+          # As InferenceX. SGLang turns NCCL cuMem off on single-node engines unless
+          # it is set; MNNVL needs it.
+          - {name: NCCL_CUMEM_ENABLE, value: "1"}
+          - {name: NCCL_MNNVL_ENABLE, value: "1"}
+          - {name: SGLANG_DSV4_KV_LAYOUT, value: v41_new}
+          # Warmup (DeepGEMM JIT, autotuning) outlasts the 300 s defaults.
+          - {name: SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT, value: "3600"}
+          - {name: SGLANG_DISAGGREGATION_WAITING_TIMEOUT, value: "3600"}
+          # Decode polls each prefill's /health (3 s timeout, every 5 s). With the
+          # Rust server that shares the busy engine's port, which stalls during lazy
+          # CUDA-graph capture and long prefills; the default two misses drop every
+          # in-flight transfer. Allow 2 minutes.
+          - {name: SGLANG_DISAGGREGATION_HEARTBEAT_MAX_FAILURE, value: "24"}
+          - {name: SGLANG_MOONCAKE_CUSTOM_MEM_POOL, value: "True"}
+          - {name: SGLANG_OPT_DSV41_BF16_INDEX_LOGITS, value: "1"}
+          - {name: SGLANG_OPT_DSV41_MEGA_MHC_PREFILL, value: "1"}
+          - {name: SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK, value: "65536"}
+          # Mooncake moves KV over the NVLink fabric and binds to the Pod IP.
+          - {name: MC_FORCE_MNNVL, value: "1"}
+          - {name: MC_ENABLE_DEST_DEVICE_AFFINITY, value: "1"}
+          - name: MC_TCP_BIND_ADDRESS
+            valueFrom: {fieldRef: {fieldPath: status.podIP}}
+          # For a throughput benchmark at InferenceX's acceptance length, uncomment
+          # these on both prefill and decode workers: see
+          # recipes/deepseek-v4.1-flash/perf/README.md.
+          # - {name: SGLANG_SIMULATE_ACC_LEN, value: "3.51"}
+          # - {name: SGLANG_SIMULATE_ACC_METHOD, value: match-expected}
+          # - {name: SGLANG_SIMULATE_ACC_TOKEN_MODE, value: real-draft-token}
+          securityContext: &engine-security
+            runAsUser: 0
+            runAsGroup: 0
+            capabilities: {add: [IPC_LOCK, SYS_PTRACE, SYS_RESOURCE]}
+          # With a sidecar, the operator probes `runtime` and leaves `main` as
+          # written, so probe rank 0's HTTP /health on the Rust server here, keeping
+          # the operator's 7,200 s startup budget. Under a full AgentX burst the
+          # first traffic captures CUDA graphs lazily (about 1 minute) and /health
+          # stalls well past 5 s, so readiness and liveness tolerate minutes of
+          # slow answers before acting.
+          startupProbe: &startup-probe
+            httpGet: &health {path: /health, port: 30000}
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 720
+          readinessProbe: &readiness-probe
+            httpGet: *health
+            periodSeconds: 10
+            timeoutSeconds: 30
+            failureThreshold: 12
+          livenessProbe: &liveness-probe
+            httpGet: *health
+            periodSeconds: 30
+            timeoutSeconds: 60
+            failureThreshold: 10
+          resources:
+            claims: &cd-channel-use
+            - name: compute-domain-channel
+            limits: {nvidia.com/gpu: "2"}
+            # Above the default: Engram rows and the HiCache tier live in host memory.
+            requests: {nvidia.com/gpu: "2", cpu: "48", memory: 400Gi, ephemeral-storage: 64Gi}
+          volumeMounts: &engine-mounts
+          - {name: shared-model-cache, mountPath: /shared-model-cache}
+          - {name: sglang-config, mountPath: /etc/sglang, readOnly: true}
+
+  # One DEP16 engine over four Pods. Every Pod runs the same engine command, with
+  # its node rank from DYNAMO_RANK, and its own sidecar for its 4 ranks.
+  - name: DecodeWorker
+    type: decode
+    replicas: 1
+    sharedMemorySize: 96Gi  # NCCL and DP-attention host buffers for every local rank
+    multinode:
+      nodeCount: 4
+    roles:
+    - name: leader
+      podTemplate: &decode-pod
+        spec:
+          resourceClaims:
+          - name: compute-domain-channel
+            resourceClaimTemplateName: dsv41-flash-sglang-gb300-disagg-agentic-compute-domain-channel
+          terminationGracePeriodSeconds: 60
+          volumes:
+          - name: shared-model-cache
+            persistentVolumeClaim: {claimName: shared-model-cache}
+          - name: sglang-config
+            configMap: {name: dsv41-flash-sglang-gb300-disagg-agentic-sglang-config}
+          initContainers:
+          - name: runtime
+            image: *sidecar-image
+            imagePullPolicy: IfNotPresent
+            restartPolicy: Always
+            command: [dynamo-sglang-sidecar]
+            args:
+            - --grpc-endpoint=127.0.0.1:30100
+            - --grpc-startup-deadline-secs=3600
+            - --dyn-tool-call-parser=deepseek_v41
+            - --dyn-reasoning-parser=deepseek_v41
+            env: *sidecar-env
+            resources: *sidecar-resources
+            volumeMounts: *model-cache
+          containers:
+          - name: main
+            image: *sglang-image
+            imagePullPolicy: IfNotPresent
+            command: [python3, -m, sglang.launch_server]
+            args:
+            - --config
+            - /etc/sglang/decode.yaml
+            - --enable-decoder-swa-bounded-replay
+            # Rendezvous at the leader. The operator injects DYNAMO_RANK and
+            # DYNAMO_LEADER_ADDRESS, which only the command line expands.
+            - --node-rank=$(DYNAMO_RANK)
+            - --dist-init-addr=$(DYNAMO_LEADER_ADDRESS):29500
+            env:
+            - {name: HF_HOME, value: /shared-model-cache}
+            - {name: HF_HUB_OFFLINE, value: "1"}
+            - {name: TRANSFORMERS_OFFLINE, value: "1"}
+            - {name: SGLANG_RUST_SERVER, value: "1"}
+            - {name: SGLANG_RUST_BUILD_MODE, value: never}
+            - {name: NCCL_CUMEM_ENABLE, value: "1"}
+            - {name: NCCL_MNNVL_ENABLE, value: "1"}
+            - {name: SGLANG_DSV4_KV_LAYOUT, value: v41_new}
+            - {name: SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT, value: "3600"}
+            - {name: SGLANG_DISAGGREGATION_WAITING_TIMEOUT, value: "3600"}
+            - {name: SGLANG_DISAGGREGATION_HEARTBEAT_MAX_FAILURE, value: "24"}
+            - {name: SGLANG_MOONCAKE_CUSTOM_MEM_POOL, value: "True"}
+            - {name: SGLANG_OPT_DSV41_BF16_INDEX_LOGITS, value: "1"}
+            - {name: SGLANG_OPT_DSV41_MEGA_MHC_PREFILL, value: "1"}
+            - {name: SGLANG_OPT_DEEPGEMM_MEGA_GATE, value: "1"}
+            - {name: SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK, value: "16384"}
+            - {name: MC_FORCE_MNNVL, value: "1"}
+            - {name: MC_ENABLE_DEST_DEVICE_AFFINITY, value: "1"}
+            - name: MC_TCP_BIND_ADDRESS
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+            # - {name: SGLANG_SIMULATE_ACC_LEN, value: "3.51"}
+            # - {name: SGLANG_SIMULATE_ACC_METHOD, value: match-expected}
+            # - {name: SGLANG_SIMULATE_ACC_TOKEN_MODE, value: real-draft-token}
+            securityContext: *engine-security
+            startupProbe: *startup-probe
+            readinessProbe: *readiness-probe
+            livenessProbe: *liveness-probe
+            resources:
+              claims: *cd-channel-use
+              limits: {nvidia.com/gpu: "4"}
+              # Above the default: four engine processes, each with its own
+              # host-side CUDA state.
+              requests: {nvidia.com/gpu: "4", cpu: "120", memory: 600Gi, ephemeral-storage: 64Gi}
+            volumeMounts: *engine-mounts
+    - name: worker
+      podTemplate: *decode-pod

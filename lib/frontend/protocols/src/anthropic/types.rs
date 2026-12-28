@@ -1565,6 +1565,7 @@ mod tests {
             inner: dynamo_protocols::types::CreateChatCompletionResponse {
                 id: "chatcmpl-xyz".into(),
                 choices: vec![dynamo_protocols::types::ChatChoice {
+                    token_ids: None,
                     index: 0,
                     message: dynamo_protocols::types::ChatCompletionResponseMessage {
                         content: Some(dynamo_protocols::types::ChatCompletionMessageContent::Text(
@@ -1647,6 +1648,7 @@ mod tests {
                 inner: dynamo_protocols::types::CreateChatCompletionResponse {
                     id: "chatcmpl-cache-write".into(),
                     choices: vec![dynamo_protocols::types::ChatChoice {
+                        token_ids: None,
                         index: 0,
                         message: dynamo_protocols::types::ChatCompletionResponseMessage {
                             content: Some(
@@ -1741,6 +1743,7 @@ mod tests {
             inner: dynamo_protocols::types::CreateChatCompletionResponse {
                 id: "chatcmpl-no-usage".into(),
                 choices: vec![dynamo_protocols::types::ChatChoice {
+                    token_ids: None,
                     index: 0,
                     message: dynamo_protocols::types::ChatCompletionResponseMessage {
                         content: Some(dynamo_protocols::types::ChatCompletionMessageContent::Text(
@@ -2498,6 +2501,7 @@ mod anthropic_types_tests {
             inner: dynamo_protocols::types::CreateChatCompletionResponse {
                 id: "chatcmpl-order".into(),
                 choices: vec![dynamo_protocols::types::ChatChoice {
+                    token_ids: None,
                     index: 0,
                     message: dynamo_protocols::types::ChatCompletionResponseMessage {
                         content: Some(dynamo_protocols::types::ChatCompletionMessageContent::Text(
@@ -2632,6 +2636,7 @@ mod anthropic_types_tests {
             inner: dynamo_protocols::types::CreateChatCompletionResponse {
                 id: "chatcmpl-wiring".into(),
                 choices: vec![dynamo_protocols::types::ChatChoice {
+                    token_ids: None,
                     index: 0,
                     message: dynamo_protocols::types::ChatCompletionResponseMessage {
                         content: None,

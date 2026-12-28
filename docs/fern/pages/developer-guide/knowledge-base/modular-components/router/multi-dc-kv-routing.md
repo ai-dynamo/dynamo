@@ -15,19 +15,7 @@ For flags and defaults, see [Pool Relay Configuration](../../../../reference/com
 
 ## Architecture
 
-```mermaid
-flowchart LR
-    subgraph CLUSTER["One discovery cluster"]
-        E["Workers"] -->|"KV events"| K["Endpoint-local pools"]
-        E -->|"model cards + availability"| T["Serving topology"]
-        E -->|"KV occupancy"| L["Pool load"]
-        K --> P["Universal publisher"]
-        T --> P
-        L --> P
-    end
-    P --> W["WAN Protobuf/gRPC adapter"]
-    W --> C["Consumer"]
-```
+![Inside one discovery cluster, workers send KV events, which build endpoint-local KV pools; model cards and availability, which build the serving topology; and KV occupancy, which builds pool load. The Pool Relay's universal publisher combines the three and sends them through the WAN adapter (Protobuf over gRPC) to consumers outside the cluster, which decide how to query and use them.](../../../../../assets/img/router-pool-relay.svg)
 
 Relay runs as a Dynamo component using the shared runtime. Its two discovery projections are:
 

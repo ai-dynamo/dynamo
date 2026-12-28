@@ -22,12 +22,13 @@ Dynamo operator-created pods default to **60 seconds**. Set a longer value when 
 time or high utilization can keep admitted requests active beyond that window:
 
 ```yaml
-apiVersion: nvidia.com/v1alpha1
+apiVersion: nvidia.com/v1beta1
 kind: DynamoGraphDeployment
 spec:
-  services:
-    worker:
-      extraPodSpec:
+  components:
+  - name: worker
+    podTemplate:
+      spec:
         terminationGracePeriodSeconds: 180  # allow time for request draining
 ```
 
@@ -109,3 +110,4 @@ If you author your own worker with the Dynamo SDK, the `graceful_shutdown` param
 - [Request Migration](request-migration.md) - How interrupted requests migrate to healthy workers
 - [Request Cancellation Architecture](../../developer-guide/knowledge-base/concepts/fault-tolerance/request-cancellation-architecture.md) - Canceling in-flight requests
 - [Health Check Reference](../../reference/observability/health-checks.mdx) - Liveness and readiness endpoints
+- [Test Fault Handling](../../developer-guide/knowledge-base/concepts/fault-tolerance/test-fault-handling.mdx#stop-a-worker-gracefully) - Stop a worker with SIGTERM and confirm it drains

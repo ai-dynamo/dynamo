@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import sys
+from functools import wraps
 from types import SimpleNamespace
 
 import pytest
@@ -408,3 +409,47 @@ class TestSchedulerMetricsIpcName:
         )
         assert first == second != other
         assert first.startswith("ipc://") and first.endswith("abc")
+
+
+def test_scheduler_wrapper_gives_draft_kv_views_follows_target_swa_ids(
+    telemetry_env,
+):
+    """SGLang 1.0.0 DFLASH with unified memory reads this on a fused draft view.
+
+    Without it every rank raises ``AttributeError`` on its first request.
+    """
+    mha = pytest.importorskip("sglang.srt.mem_cache.kv.layout.mha")
+    from sglang.srt.mem_cache.kv.memory.views import KVLayoutView
+
+    # Set, then delete, so teardown leaves the class as it was before the test,
+    # including when the wrapper below adds the attribute.
+    telemetry_env.setattr(KVLayoutView, "follows_target_swa_ids", None, raising=False)
+    telemetry_env.delattr(KVLayoutView, "follows_target_swa_ids")
+    telemetry_env.setenv("NIXL_TELEMETRY_ENABLE", "n")
+    scheduler_result = object()
+
+    @wraps(_run_scheduler_process)
+    def run_scheduler_with_draft_view(*args, **kwargs):
+        assert object.__new__(mha.DraftMHAView).follows_target_swa_ids is False
+        return scheduler_result
+
+    telemetry_env.setitem(
+        sys.modules,
+        "sglang.srt.managers.scheduler",
+        SimpleNamespace(run_scheduler_process=run_scheduler_with_draft_view),
+    )
+
+    result = run_scheduler_process_with_rank_fixups(
+        _server_args(),
+        SimpleNamespace(metrics_ipc_name="ipc:///tmp/m"),
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        None,
+        None,
+    )
+
+    assert result is scheduler_result

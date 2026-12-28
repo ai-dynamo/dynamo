@@ -22,6 +22,9 @@ data:
     # serialization for a throughput win, at the cost of bursty delivery.
     stream_interval: 5
 ---
+# Mounts: the sidecar loads the tokenizer from its own --model-path. Point it at
+# the same model as the engine; if it is a local path, mount it into `runtime`.
+
 apiVersion: nvidia.com/v1beta1
 kind: DynamoGraphDeployment
 metadata:
@@ -142,6 +145,8 @@ spec:
         initContainers:
         # Dynamo runtime starts first and receives discovery env and probes.
         - name: runtime
+          # dynamo-sidecar ships the native binary. On a Dynamo runtime image
+          # (tensorrtllm-runtime), use command: [python3, -m, dynamo.trtllm.sidecar].
           image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
           restartPolicy: Always
           command:

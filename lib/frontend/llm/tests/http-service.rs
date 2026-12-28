@@ -120,12 +120,6 @@ impl
         let ctx = context.context();
         let response_ctx = ctx.clone();
         let request_id = ctx.id().to_string();
-        assert_eq!(
-            request
-                .nvext
-                .and_then(|nvext| nvext.frontend_accepts_audio_chunks),
-            Some(true)
-        );
         let model = request.model.unwrap_or_default();
         let release = self.release.clone();
         let stream = stream! {
@@ -160,13 +154,6 @@ impl
         let ctx = context.context();
         let response_ctx = ctx.clone();
         let request_id = ctx.id().to_string();
-        assert_ne!(
-            request
-                .nvext
-                .as_ref()
-                .and_then(|nvext| nvext.frontend_accepts_audio_chunks),
-            Some(true)
-        );
         let output_format = request.response_format.unwrap_or_else(|| "wav".to_string());
         let model = request.model.unwrap_or_default();
         let waiting = self.waiting.clone();

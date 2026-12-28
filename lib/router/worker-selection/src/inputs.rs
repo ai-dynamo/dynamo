@@ -439,7 +439,7 @@ pub struct WorkerInputView<'a> {
     load: Option<&'a [WorkerLoadInput]>,
     // Set only on the KV path, for a picker that declared RESIDENT_BLOCKS.
     resident_blocks: Option<&'a dyn ResidentBlockSource>,
-    decode_progress: Option<&'a crate::host::DecodeProgressSource<'a>>,
+    decode_progress: Option<&'a dyn crate::host::DecodeProgressSource>,
 }
 
 /// Where a picker's rows come from.
@@ -693,7 +693,7 @@ impl<'a> WorkerInputView<'a> {
 
     pub(crate) fn with_decode_progress(
         mut self,
-        progress: Option<&'a crate::host::DecodeProgressSource<'a>>,
+        progress: Option<&'a dyn crate::host::DecodeProgressSource>,
     ) -> Self {
         self.decode_progress = progress;
         self
@@ -703,11 +703,23 @@ impl<'a> WorkerInputView<'a> {
         self,
         row: usize,
     ) -> Option<dynamo_slot_tracker::host::DecodeProgress> {
-        let lookup = self.decode_progress?;
+        self.decode_progress?
+            .complete(self.progress_worker_for_row(row)?)
+    }
+
+    pub(crate) fn partial_decode_progress_for_row(
+        self,
+        row: usize,
+    ) -> Option<dynamo_slot_tracker::host::PartialDecodeProgress> {
+        self.decode_progress?
+            .partial(self.progress_worker_for_row(row)?)
+    }
+
+    fn progress_worker_for_row(self, row: usize) -> Option<WorkerWithDpRank> {
         let PickerRows::Materialized { candidates, .. } = self.rows else {
             return None;
         };
-        lookup(candidates.get(row)?.worker)
+        Some(candidates.get(row)?.worker)
     }
 
     /// Number of rows, equal to the length of [`Self::candidates`].

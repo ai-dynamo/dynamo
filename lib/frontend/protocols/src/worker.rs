@@ -462,6 +462,10 @@ pub struct SamplingOptions {
 
     /// Guided Decoding Options
     pub guided_decoding: Option<GuidedDecodingOptions>,
+
+    /// Per-request watermark override. The engine owns the default and enforcement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watermarking: Option<bool>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -878,6 +882,18 @@ impl From<CompletionContext> for PromptType {
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn watermarking_is_optional_on_the_worker_wire() {
+        let mut options: SamplingOptions = serde_json::from_str(r#"{"seed":7}"#).unwrap();
+        let wire = serde_json::to_value(&options).unwrap();
+        assert!(wire.get("watermarking").is_none());
+
+        options.watermarking = Some(false);
+        let wire = serde_json::to_value(options).unwrap();
+        assert_eq!(wire["watermarking"], false);
+        assert_eq!(wire["seed"], 7);
+    }
 
     fn all_finish_reasons() -> Vec<FinishReason> {
         vec![

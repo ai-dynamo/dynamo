@@ -378,6 +378,7 @@ mod tests {
 
         async fn serve_mock(
             response: inference::ModelInferResponse,
+            receive_limit: usize,
         ) -> (String, oneshot::Sender<()>) {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -387,7 +388,10 @@ mod tests {
             let (stop_tx, stop_rx) = oneshot::channel::<()>();
             tokio::spawn(async move {
                 tonic::transport::Server::builder()
-                    .add_service(GrpcInferenceServiceServer::new(service))
+                    .add_service(
+                        GrpcInferenceServiceServer::new(service)
+                            .max_decoding_message_size(receive_limit),
+                    )
                     .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
                         let _ = stop_rx.await;
                     })
@@ -400,10 +404,43 @@ mod tests {
         async fn grpc_client(
             response: inference::ModelInferResponse,
         ) -> (TritonClient, oneshot::Sender<()>) {
-            let (endpoint, stop) = serve_mock(response).await;
+            let (endpoint, stop) = serve_mock(response, 4 * 1024 * 1024).await;
             let endpoint = GrpcEndpoint::parse(&endpoint, "test").unwrap();
             let grpc = GrpcClient::connect(&endpoint, transport()).await.unwrap();
             (TritonClient::from_grpc(grpc), stop)
+        }
+
+        #[tokio::test]
+        async fn grpc_message_limits_distinguish_requests_from_responses() {
+            use dynamo_backend_common::{BackendError, ErrorType};
+            let response = inference::ModelInferResponse {
+                raw_output_contents: vec![vec![0; 4096]],
+                ..Default::default()
+            };
+            let (endpoint, _stop) = serve_mock(response, 2048).await;
+            let endpoint = GrpcEndpoint::parse(&endpoint, "test").unwrap();
+            let mut config = transport();
+            config.max_message_size_bytes = std::num::NonZeroUsize::new(4096).unwrap();
+            let client = GrpcClient::connect(&endpoint, config).await.unwrap();
+
+            // The same tonic diagnostic can describe either direction.
+            for (bytes, kind, diagnostic) in [
+                (0, BackendError::Unknown, "the limit is: 4096"),
+                (2048, BackendError::InvalidArgument, "the limit is: 2048"),
+                (
+                    4096,
+                    BackendError::InvalidArgument,
+                    "exceeds the 4096-byte limit",
+                ),
+            ] {
+                let request = inference::ModelInferRequest {
+                    raw_input_contents: vec![vec![0; bytes]],
+                    ..Default::default()
+                };
+                let error = client.infer(request).await.unwrap_err();
+                assert_eq!(error.error_type(), ErrorType::Backend(kind), "{error}");
+                assert!(error.to_string().contains(diagnostic), "{error}");
+            }
         }
 
         /// Catches gRPC-only regressions that the HTTP tests above cannot see.

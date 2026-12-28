@@ -13,7 +13,7 @@
 
 mod publish_policy;
 
-use publish_policy::{Frame, PublishPolicy};
+use publish_policy::{Frame, PublishPolicy, Sampler};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -29,8 +29,11 @@ use dynamo_runtime::SystemHealth;
 use dynamo_runtime::component::{Component, Endpoint};
 use dynamo_runtime::traits::DistributedRuntimeProvider;
 use dynamo_runtime::transports::event_plane::EventPublisher;
+use dynamo_runtime::utils::retry::Backoff;
 
-use dynamo_runtime::transports::zmq::sockets::{connect_sub_socket, multipart_message};
+use dynamo_runtime::transports::zmq::sockets::{
+    SubSocket, connect_sub_socket, connect_zmq_socket, multipart_message,
+};
 
 const FPM_TOPIC: &str = "forward-pass-metrics";
 const FPM_VERSION: i32 = 1;
@@ -99,22 +102,7 @@ fn tap_relay_fpm(payload: &bytes::Bytes, trace: Option<&dynamo_telemetry::fpm_tr
     }
 }
 
-fn tap_direct_fpm_with<F>(payload: &[u8], tap: F)
-where
-    F: FnOnce(bytes::Bytes),
-{
-    tap(bytes::Bytes::copy_from_slice(payload));
-}
-
-fn tap_direct_fpm(payload: &[u8], trace: Option<&dynamo_telemetry::fpm_trace::FpmTrace>) {
-    if let Some(trace) = trace {
-        tap_direct_fpm_with(payload, |payload| {
-            trace.publish_payload(payload);
-        });
-    }
-}
-
-/// A relay that bridges ForwardPassMetrics from a local raw ZMQ PUB socket
+/// A relay that bridges ForwardPassMetrics from local raw ZMQ PUB endpoints
 /// to the Dynamo event plane.
 pub struct FpmEventRelay {
     cancel: CancellationToken,
@@ -127,28 +115,48 @@ impl FpmEventRelay {
     /// - `zmq_endpoint`: Local ZMQ PUB address to subscribe to
     ///   (e.g., `tcp://127.0.0.1:20380`).
     pub fn new(endpoint: Endpoint, zmq_endpoint: String) -> Result<Self> {
+        Self::for_ranks(endpoint, 0, vec![zmq_endpoint])
+    }
+
+    /// Subscribe to the ZMQ PUB endpoints of one worker-local group. The frames' DP
+    /// ranks span `first_rank..first_rank + zmq_endpoints.len()` in any endpoint order.
+    pub fn for_ranks(
+        endpoint: Endpoint,
+        first_rank: u32,
+        zmq_endpoints: Vec<String>,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            !zmq_endpoints.is_empty(),
+            "expected at least one FPM IPC endpoint"
+        );
+        let policy = PublishPolicy::from_env();
         let component = endpoint.component();
         let rt = component.drt().runtime().secondary();
-        let cancel = CancellationToken::new();
-        let cancel_clone = cancel.clone();
-
-        let trace = rt.block_on(init_fpm_trace(component));
-        let progress = EngineProgress::new(&endpoint);
-        let policy = PublishPolicy::from_env();
-
-        let publisher =
-            rt.block_on(async { EventPublisher::for_endpoint(&endpoint, FPM_TOPIC).await })?;
-
-        rt.spawn(Self::relay_loop(
-            zmq_endpoint,
-            publisher,
-            cancel_clone,
-            trace,
-            progress,
-            policy,
-        ));
-
-        Ok(Self { cancel })
+        let relay = Self {
+            cancel: CancellationToken::new(),
+        };
+        let start = |sockets: Vec<String>, policy| -> Result<()> {
+            let sampler = Sampler::new(policy, first_rank, sockets.len());
+            let trace = rt.block_on(init_fpm_trace(component));
+            let publisher = rt.block_on(EventPublisher::for_endpoint(&endpoint, FPM_TOPIC))?;
+            rt.spawn(Self::relay_loop(
+                sockets,
+                publisher,
+                relay.cancel.clone(),
+                trace,
+                EngineProgress::new(&endpoint),
+                sampler,
+            ));
+            Ok(())
+        };
+        if policy.is_on_change() {
+            start(zmq_endpoints, policy)?;
+        } else {
+            for socket in zmq_endpoints {
+                start(vec![socket], PublishPolicy::Full)?;
+            }
+        }
+        Ok(relay)
     }
 
     /// Shut down the relay task.
@@ -157,22 +165,19 @@ impl FpmEventRelay {
     }
 
     async fn relay_loop(
-        zmq_endpoint: String,
+        mut zmq_endpoints: Vec<String>,
         publisher: EventPublisher,
         cancel: CancellationToken,
         trace: Option<dynamo_telemetry::fpm_trace::FpmTrace>,
         mut progress: EngineProgress,
-        mut policy: PublishPolicy,
+        mut sampler: Sampler<bytes::Bytes>,
     ) {
-        let socket = match connect_sub_socket(&zmq_endpoint, None).await {
-            Ok(socket) => socket,
-            Err(error) => {
-                tracing::error!(endpoint = %zmq_endpoint, error = %error, "FPM relay: failed to connect");
-                return;
-            }
-        };
-        let mut socket = socket;
-        tracing::info!("FPM relay: connected to {zmq_endpoint}");
+        let mut socket: Option<SubSocket> = None;
+        let mut backoff = Backoff::new(Duration::from_millis(100), Duration::from_secs(5));
+        let mut first_attempt = true;
+        let retry = tokio::time::sleep(Duration::ZERO);
+        tokio::pin!(retry);
+        let mut ready = Vec::new();
 
         loop {
             tokio::select! {
@@ -181,7 +186,14 @@ impl FpmEventRelay {
                     tracing::info!("FPM relay: shutting down");
                     break;
                 }
-                result = socket.next() => {
+                _ = &mut retry, if !zmq_endpoints.is_empty() => {
+                    connect_pending(&mut socket, &mut zmq_endpoints, first_attempt).await;
+                    first_attempt = false;
+                    if !zmq_endpoints.is_empty() {
+                        retry.as_mut().reset(tokio::time::Instant::now() + backoff.next_delay());
+                    }
+                }
+                result = async { socket.as_mut()?.next().await }, if socket.is_some() => {
                     match result {
                         Some(Ok(frames)) => {
                             let mut frames = multipart_message(frames);
@@ -190,17 +202,16 @@ impl FpmEventRelay {
                                 let payload = bytes::Bytes::from(frames.swap_remove(2));
                                 // Before the publish, so a slow event plane does not
                                 // delay this frame's signal to the health check.
-                                let frame = if policy.is_on_change() {
+                                let frame = if sampler.policy.is_on_change() {
                                     Frame::from_relay(&payload)
                                 } else {
                                     None
                                 };
                                 progress.note_frame(&payload, frame.as_ref());
                                 tap_relay_fpm(&payload, trace.as_ref());
-                                if policy.should_publish(frame.as_ref())
-                                    && let Err(error) = policy.publish(frame, publisher.publish_bytes_ref(&payload)).await
-                                {
-                                    tracing::warn!(%error, "FPM relay: event plane publish failed");
+                                let single = sampler.select(frame, payload, &mut ready);
+                                for (frame, payload) in single.into_iter().chain(ready.drain(..)) {
+                                    sampler.record_send(frame, publisher.publish_bytes_ref(&payload).await);
                                 }
                             } else {
                                 tracing::warn!(
@@ -227,6 +238,41 @@ impl FpmEventRelay {
 impl Drop for FpmEventRelay {
     fn drop(&mut self) {
         self.cancel.cancel();
+    }
+}
+
+/// ZMQ handles reconnection once it accepts an address. Retry only explicit connect errors.
+async fn connect_pending(
+    socket: &mut Option<SubSocket>,
+    endpoints: &mut Vec<String>,
+    first_attempt: bool,
+) {
+    let mut connected = Vec::new();
+    let mut index = 0;
+    while index < endpoints.len() {
+        let endpoint = &endpoints[index];
+        let result = match socket {
+            Some(sub) => connect_zmq_socket(sub, endpoint),
+            None => connect_sub_socket(endpoint, None)
+                .await
+                .map(|sub| *socket = Some(sub)),
+        };
+        match result {
+            Ok(()) => {
+                connected.push(endpoints.swap_remove(index));
+            }
+            Err(error) => {
+                if first_attempt {
+                    tracing::warn!(%endpoint, %error, "FPM relay subscription failed, retrying");
+                } else {
+                    tracing::debug!(%endpoint, %error, "FPM relay subscription retry failed");
+                }
+                index += 1;
+            }
+        }
+    }
+    if !connected.is_empty() {
+        tracing::info!(endpoints = ?connected, "FPM relay subscribed to ZMQ endpoints");
     }
 }
 
@@ -411,11 +457,31 @@ fn serialize_fpm(
 /// numbers its iterations.
 type RankFrame = (ForwardPassSnapshot, Option<u64>);
 
+#[derive(Clone)]
 struct PendingFpm {
     snapshot: ForwardPassSnapshot,
     iteration_id: Option<u64>,
     dp_rank: u32,
     counter_id: i64,
+}
+
+impl PendingFpm {
+    fn encode(&self, buffer: &mut Vec<u8>, worker_id: &str) -> Result<()> {
+        serialize_fpm_into(
+            buffer,
+            &self.snapshot,
+            worker_id,
+            self.dp_rank,
+            self.counter_id,
+            self.iteration_id,
+        )
+    }
+}
+
+#[derive(Clone)]
+enum DirectPayload {
+    Traced(bytes::Bytes),
+    Snapshot(PendingFpm),
 }
 
 /// Live FPM sink that forwards snapshots to the `FpmDirectPublisher`'s
@@ -465,6 +531,7 @@ impl FpmDirectPublisher {
         worker_id: String,
         dp_size: u32,
     ) -> Result<(Self, Vec<FpmPublisher>)> {
+        let mut sampler = Sampler::new(PublishPolicy::from_env(), 0, dp_size as usize);
         let component = endpoint.component();
         let rt = component.drt().runtime().secondary();
         let cancel = CancellationToken::new();
@@ -472,7 +539,6 @@ impl FpmDirectPublisher {
         let publisher = EventPublisher::for_endpoint(&endpoint, FPM_TOPIC).await?;
         let trace = init_fpm_trace(component).await;
         let mut progress = EngineProgress::new(&endpoint);
-        let mut policy = PublishPolicy::from_env();
 
         // Shared channel: per-dp_rank tasks send snapshots here. A single publisher task
         // serializes them into a reusable buffer and preserves event-plane publish ordering.
@@ -483,6 +549,7 @@ impl FpmDirectPublisher {
         let publisher_worker_id = worker_id.clone();
         rt.spawn(async move {
             let mut payload = Vec::new();
+            let mut ready = Vec::new();
             loop {
                 tokio::select! {
                     biased;
@@ -493,33 +560,31 @@ impl FpmDirectPublisher {
                                 if pending.snapshot.wall_time_secs > 0.0 {
                                     progress.note();
                                 }
-                                let frame = policy.is_on_change().then(|| Frame::from_direct(&pending));
-                                let publish = policy.should_publish(frame.as_ref());
-                                if !publish && trace.is_none() {
-                                    continue;
-                                }
-                                match serialize_fpm_into(
-                                    &mut payload,
-                                    &pending.snapshot,
-                                    &publisher_worker_id,
-                                    pending.dp_rank,
-                                    pending.counter_id,
-                                    pending.iteration_id,
-                                ) {
-                                    Ok(()) => {
-                                        tap_direct_fpm(&payload, trace.as_ref());
-                                        if publish
-                                            && let Err(error) = policy.publish(frame, publisher.publish_bytes_ref(&payload)).await
-                                        {
-                                            tracing::warn!(%error, "FPM direct publisher: event plane publish failed");
+                                let frame = sampler.policy.is_on_change().then(|| Frame::from_direct(&pending));
+                                let input = if let Some(trace) = &trace {
+                                    if let Err(error) = pending.encode(&mut payload, &publisher_worker_id) {
+                                        tracing::warn!(%error, "FPM direct publisher: serialization failed");
+                                        continue;
+                                    }
+                                    let encoded = bytes::Bytes::copy_from_slice(&payload);
+                                    trace.publish_payload(encoded.clone());
+                                    DirectPayload::Traced(encoded)
+                                } else {
+                                    DirectPayload::Snapshot(pending)
+                                };
+                                let single = sampler.select(frame, input, &mut ready);
+                                for (frame, input) in single.into_iter().chain(ready.drain(..)) {
+                                    let bytes = match &input {
+                                        DirectPayload::Traced(bytes) => bytes.as_ref(),
+                                        DirectPayload::Snapshot(pending) => {
+                                            if let Err(error) = pending.encode(&mut payload, &publisher_worker_id) {
+                                                tracing::warn!(%error, "FPM direct publisher: serialization failed");
+                                                continue;
+                                            }
+                                            &payload
                                         }
-                                    }
-                                    Err(e) => {
-                                        tracing::warn!(
-                                            "FPM serialization failed for dp_rank {}: {e}",
-                                            pending.dp_rank
-                                        );
-                                    }
+                                    };
+                                    sampler.record_send(frame, publisher.publish_bytes_ref(bytes).await);
                                 }
                             }
                             None => break,
@@ -642,6 +707,56 @@ mod tests {
     use super::*;
     use serde::Deserialize;
     use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn connect_pending_keeps_failed_addresses_and_reuses_a_healthy_socket() {
+        let mut socket = None;
+        let invalid = "invalid-transport://rank0";
+        let mut pending = vec![invalid.to_owned()];
+        connect_pending(&mut socket, &mut pending, true).await;
+        assert!(socket.is_none());
+        assert_eq!(pending, [invalid]);
+
+        let ipc = tempfile::tempdir().unwrap();
+        pending.push(format!("ipc://{}/rank1", ipc.path().display()));
+        connect_pending(&mut socket, &mut pending, false).await;
+        assert!(socket.is_some());
+        assert_eq!(pending, [invalid]);
+        pending[0] = format!("ipc://{}/rank0", ipc.path().display());
+        connect_pending(&mut socket, &mut pending, false).await;
+        assert!(pending.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disconnected_relay_waits_for_retry_and_can_be_cancelled() -> Result<()> {
+        use dynamo_runtime::distributed::DistributedConfig;
+        use dynamo_runtime::{DistributedRuntime, Runtime};
+
+        let drt =
+            DistributedRuntime::new(Runtime::from_current()?, DistributedConfig::process_local())
+                .await?;
+        let endpoint = drt
+            .namespace("test")?
+            .component("worker")?
+            .endpoint("relay");
+        let cancel = CancellationToken::new();
+        let relay = FpmEventRelay::relay_loop(
+            vec!["invalid-transport://rank0".into()],
+            EventPublisher::for_endpoint(&endpoint, FPM_TOPIC).await?,
+            cancel.clone(),
+            None,
+            EngineProgress::new(&endpoint),
+            Sampler::new(PublishPolicy::Full, 0, 1),
+        );
+        tokio::pin!(relay);
+        assert!(futures::poll!(&mut relay).is_pending());
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert!(futures::poll!(&mut relay).is_pending());
+        cancel.cancel();
+        assert!(futures::poll!(&mut relay).is_ready());
+        drt.shutdown();
+        Ok(())
+    }
 
     #[test]
     fn left_out_needs_a_peer_that_reported_later_and_recently() {
