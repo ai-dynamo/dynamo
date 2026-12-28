@@ -19,7 +19,9 @@ import dynamo.global_planner.kubernetes_capacity_manager as kcm_module
 from dynamo.global_planner.capacity_manager import PoolSpec
 from dynamo.global_planner.gpu_cost import GpuCostConfig, GpuCostResolver
 from dynamo.global_planner.kubernetes_capacity_manager import KubernetesCapacityManager
+from dynamo.global_planner.orchestrator import Orchestrator, ScaleStatus
 from dynamo.planner import SubComponentType, TargetReplica
+from dynamo.planner.connectors.clients.kubernetes_api import KubernetesAPI
 from dynamo.planner.errors import GPUShapeUnavailableError
 
 pytestmark = [
@@ -260,6 +262,99 @@ def test_observe_parses_typed_components():
         gpu_per_replica=2,
         component_name="decode-svc",
     )
+
+
+def _scaling_adapter(dgd_name, component_name, replicas):
+    return {
+        "metadata": {
+            "name": f"{dgd_name}-{component_name}",
+            "ownerReferences": [
+                {
+                    "apiVersion": "nvidia.com/v1beta1",
+                    "kind": "DynamoGraphDeployment",
+                    "name": dgd_name,
+                    "uid": "dgd-uid",
+                    "controller": True,
+                }
+            ],
+        },
+        "spec": {
+            "replicas": replicas,
+            "dgdRef": {"name": dgd_name, "componentName": component_name},
+        },
+    }
+
+
+def _install_adapter_connector(cm, adapter_result):
+    """8 prefill replicas in the DGD; the adapter read gives ``adapter_result``."""
+    spec = _dgd_spec(prefill_replicas=8, decode_replicas=2)
+    spec["metadata"].update(name="my-dgd", uid="dgd-uid")
+    spec["spec"]["components"][0]["scalingAdapter"] = {}
+    # Not a budgeted pool, so its adapter must not be read.
+    spec["spec"]["components"].append(
+        {"name": "Frontend", "type": "frontend", "replicas": 1, "scalingAdapter": {}}
+    )
+
+    def read(plural, name, **_):
+        if plural == "dynamographdeployments":
+            return spec
+        assert name == "my-dgd-prefill-svc"
+        if isinstance(adapter_result, Exception):
+            raise adapter_result
+        return adapter_result
+
+    connector = _install_connector(cm, "default/my-dgd", spec)
+    with patch("dynamo.planner.connectors.clients.kubernetes_api.config"):
+        connector.kube_api = KubernetesAPI("default")
+    connector.kube_api.custom_api = MagicMock()
+    connector.kube_api.custom_api.get_namespaced_custom_object.side_effect = read
+    return connector
+
+
+@pytest.mark.asyncio
+async def test_budget_uses_scaling_adapter_target():
+    """The DGD replicas of a component with an adapter can be out of date."""
+    cm = KubernetesCapacityManager("default")
+    connector = _install_adapter_connector(
+        cm, _scaling_adapter("my-dgd", "prefill-svc", 4)
+    )
+    pools = cm.observe(require_complete=True)["default/my-dgd"]
+    assert pools["prefill"].current_replicas == 4
+    assert pools["decode"].current_replicas == 2
+
+    # 6 -> 8 GPUs. Against the DGD replicas it would look like a scale-down.
+    orch = Orchestrator(cm, managed_deployments=None, max_total_gpus=5)
+    outcome = await orch.submit(
+        "default/my-dgd",
+        [
+            TargetReplica(
+                sub_component_type=SubComponentType.PREFILL, desired_replicas=6
+            )
+        ],
+        blocking=False,
+        deployment_name="my-dgd",
+        caller_name="default-my-dgd",
+    )
+    assert outcome.status is ScaleStatus.REJECTED
+    connector.set_component_replicas.assert_not_called()
+
+
+def test_observe_missing_scaling_adapter_uses_dgd_replicas():
+    cm = KubernetesCapacityManager("default")
+    _install_adapter_connector(cm, ApiException(status=404))
+    pools = cm.observe(require_complete=True)["default/my-dgd"]
+    assert pools["prefill"].current_replicas == 8
+
+
+@pytest.mark.parametrize(
+    "adapter_result",
+    [ApiException(status=403), _scaling_adapter("other-dgd", "prefill-svc", 4)],
+)
+def test_observe_untrusted_scaling_adapter_fails_closed(adapter_result):
+    cm = KubernetesCapacityManager("default")
+    _install_adapter_connector(cm, adapter_result)
+    with pytest.raises(RuntimeError, match="Failed to read deployment"):
+        cm.observe(require_complete=True)
 
 
 def test_observe_multinode_scales_gpu_count():

@@ -126,16 +126,55 @@ def test_above_ceiling_accepts_only_requests_that_free_gpus():
     assert not _mediate(orch, "default/a", targets, prefill_only).approved
 
 
-def test_zero_ceiling_forbids_scale_down():
+def test_zero_ceiling_accepts_only_scale_down_to_zero():
     orch = _decider(max_total_gpus=0)
     pools = _pools(ns__a=(4, 4, 1))
     assert not _mediate(orch, "ns/a", _targets(prefill=3), pools).approved
+    assert _mediate(orch, "ns/a", _targets(prefill=0, decode=0), pools).approved
 
 
 def test_floor_holds_without_ceiling():
     orch = _decider(min_total_gpus=6)
     pools = _pools(ns__a=(3, 3, 1))
     assert not _mediate(orch, "ns/a", _targets(prefill=2), pools).approved
+
+
+def test_below_floor_accepts_only_requests_that_add_gpus():
+    orch = _decider(max_total_gpus=8, min_total_gpus=5)
+    pools = _pools(ns__a=(1, 1, 1))
+
+    # 2 -> 3 GPUs: still below the floor, but closer to it.
+    assert _mediate(orch, "ns/a", _targets(prefill=2), pools).approved
+    assert _mediate(orch, "ns/a", _targets(prefill=2, decode=1), pools).approved
+
+    for targets in (
+        _targets(prefill=0),
+        _targets(prefill=1, decode=1),
+        _targets(prefill=3, decode=0),  # adds 1 GPU, but stops a Pod
+    ):
+        result = _mediate(orch, "ns/a", targets, pools)
+        assert not result.approved
+        assert "below floor" in result.reject_message
+
+    # A pool that is not in the snapshot could be a scale-down.
+    prefill_only = _pools(ns__a=(1, None, 1))
+    targets = _targets(prefill=2, decode=1)
+    assert not _mediate(orch, "ns/a", targets, prefill_only).approved
+
+
+def test_below_floor_accepts_scale_up_without_ceiling():
+    orch = _decider(min_total_gpus=5)
+    pools = _pools(ns__a=(1, 1, 1))
+    assert _mediate(orch, "ns/a", _targets(prefill=2), pools).approved
+
+
+def test_below_floor_scale_up_respects_ceiling():
+    # The config rejects min > max, but the Orchestrator itself does not.
+    orch = _decider(max_total_gpus=2, min_total_gpus=6)
+    pools = _pools(ns__a=(1, 1, 1))
+    result = _mediate(orch, "ns/a", _targets(prefill=2), pools)
+    assert not result.approved
+    assert "exceeds ceiling (2)" in result.reject_message
 
 
 def test_floor_rejects_unpaired_scale_down():

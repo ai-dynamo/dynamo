@@ -106,10 +106,13 @@ class Orchestrator:
     Budget enforcement:
     - ``max_total_gpus`` is a ceiling; scale-ups that would exceed it are
       rejected unless a cached opposite-direction intent can be paired.
-      While the total is above it, requests that only scale down are accepted.
+      A request that only scales down is accepted even if the total after it is
+      still above a positive ceiling.
     - ``min_total_gpus`` is a floor; scale-downs that would drop below it are
       denied unless a cached opposite-direction intent from another participant
       can be paired with them (intra- or cross-participant).
+      A request that only scales up is accepted even if the total after it is
+      still below the floor.
     - Paired transfers may land up to ``tolerance`` GPUs **below** ``min``, where
       tolerance = max per-replica GPU across the pools actually being paired.
       ``max`` is a hard cluster-capacity bound and is never relaxed.
@@ -557,20 +560,32 @@ class Orchestrator:
         standalone_ok, standalone_reason = self._bounds_for_total(
             total_standalone, internally_paired, standalone_tolerance
         )
-        only_frees = net_delta < 0 and all(
-            (pool := pools.get(t.sub_component_type.value)) is not None
-            and t.desired_replicas <= pool.current_replicas
+        replica_deltas = [
+            t.desired_replicas - pools[t.sub_component_type.value].current_replicas
             for t in targets
+            if t.sub_component_type.value in pools
+        ]
+        all_pools_known = len(replica_deltas) == len(targets)
+        only_frees = (
+            all_pools_known and net_delta < 0 and all(d <= 0 for d in replica_deltas)
+        )
+        only_adds = (
+            all_pools_known and net_delta > 0 and all(d >= 0 for d in replica_deltas)
         )
         if only_frees and 0 < self.max_total_gpus < total_standalone:
             # Already above the ceiling: accept each step down, because no
             # single deployment may be able to free enough GPUs at once.
-            # A ceiling of 0 forbids all scaling, so it stays strict.
             standalone_ok = True
+        elif only_adds and total_standalone < self.min_total_gpus:
+            # Already below the floor: accept each step up in the same way, but
+            # never past the ceiling.
+            standalone_ok = (
+                self.max_total_gpus < 0 or total_standalone <= self.max_total_gpus
+            )
 
-        # TODO(global-planner): Rework boundary and partner selection to allow
-        # monotonic recovery from below the floor, compute tolerance only from
-        # selected pools, and prefer an already-valid standalone request.
+        # TODO(global-planner): Rework boundary and partner selection to compute
+        # tolerance only from selected pools, and prefer an already-valid
+        # standalone request.
         # Multi-partner packing: pack as many opposite-direction cached intents
         # as fit within the band, partially consuming one over-sized candidate if
         # needed.

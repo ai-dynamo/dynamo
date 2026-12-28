@@ -262,6 +262,35 @@ class KubernetesCapacityManager(CapacityManager):
         return service.get_gpu_shape(deployment).gpus_per_replica
 
     @staticmethod
+    def _target_replicas(
+        connector: KubernetesConnector, deployment: dict, service: Service
+    ) -> int:
+        """Return the replica target that ``scale`` writes for a component.
+
+        With a scaling adapter this is the adapter's target; the operator copies
+        it to the DGD later. A missing adapter falls back to the DGD replicas,
+        from which the operator creates it, so one new deployment does not block
+        scaling for all others.
+        """
+        if "scalingAdapter" not in service.service:
+            return service.number_replicas()
+        kube_api = connector.kube_api
+        try:
+            adapter = kube_api.get_service_scaling_adapter(
+                connector.parent_dgd_name, service.name
+            )
+        except ApiException as exc:
+            if exc.status != 404:
+                raise
+            return service.number_replicas()
+        rejection = kube_api.scaling_adapter_identity_rejection(
+            deployment, service.name, adapter
+        )
+        if rejection is not None:
+            raise ValueError(rejection)
+        return kube_api.get_scaling_adapter_desired_replicas(adapter)
+
+    @staticmethod
     def _record_pool_component(
         components_by_pool: dict[str, str],
         pool_key: str,
@@ -334,7 +363,7 @@ class KubernetesCapacityManager(CapacityManager):
             pools[pool_key] = PoolSpec(
                 sub_type=pool_key,
                 component_name=component_name,
-                current_replicas=service.number_replicas(),
+                current_replicas=self._target_replicas(connector, deployment, service),
                 gpu_per_replica=gpu_per_replica,
             )
         return pools
