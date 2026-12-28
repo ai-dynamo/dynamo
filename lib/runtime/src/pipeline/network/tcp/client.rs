@@ -665,9 +665,7 @@ async fn handle_reader(
                     }
                     None => {
                         tracing::debug!("tcp stream closed by server");
-                        if (!alive_tx.is_closed() || send_failed.load(Ordering::Acquire))
-                            && !context.is_stopped()
-                        {
+                        if !alive_tx.is_closed() && !context.is_stopped() {
                             cancellation_seen = true;
                             record_upstream_cancellation(context.as_ref(), "eof");
                             context.kill();
@@ -677,16 +675,18 @@ async fn handle_reader(
                 }
             }
             _ = alive_tx.closed() => {
-                // The writer can see the peer's close before this reader reads
-                // the peer's Kill or EOF. A failed send then stands in for them.
-                if send_failed.load(Ordering::Acquire) && !context.is_stopped() {
-                    cancellation_seen = true;
-                    record_upstream_cancellation(context.as_ref(), "send_error");
-                    context.kill();
-                }
                 break;
             }
         }
+    }
+    // The writer can see the peer's close before this reader reads the peer's
+    // Kill or EOF. Its failed send then stands in for them, whichever arm ended
+    // the loop. The writer already checked that the request was live, because
+    // the failure itself leads the producer to stop this context.
+    if !cancellation_seen && send_failed.load(Ordering::Acquire) {
+        cancellation_seen = true;
+        record_upstream_cancellation(context.as_ref(), "send_error");
+        context.kill();
     }
     if cancellation_seen && let Some(counter) = &cancellation_counter {
         counter.inc();
@@ -743,8 +743,12 @@ async fn handle_writer(
                 "failed to send message to network; possible disconnect: {:?}",
                 e
             );
-            // Set before `alive_rx` is dropped so the reader sees it on wake.
-            send_failed.store(true, Ordering::Release);
+            // Check liveness here, before the producer reacts to this failure
+            // by stopping the context. Set before `alive_rx` is dropped so the
+            // reader sees it on wake.
+            if !context.is_stopped() {
+                send_failed.store(true, Ordering::Release);
+            }
             send_sentinel = false;
             break;
         }
@@ -1041,15 +1045,15 @@ mod tests {
     }
 
     /// A send that fails because the peer left counts one cancellation even
-    /// when the reader never reads a Kill or EOF, and a Kill read earlier is
-    /// not counted again.
+    /// when the reader never reads a Kill or EOF, and even when the producer
+    /// stops the context in reaction to that failure before the reader runs.
     #[tokio::test]
     async fn test_peer_close_during_send_counts_one_cancellation() {
-        for control in [None, Some(ControlMessage::Kill)] {
+        for stopped_before_reader in [false, true] {
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                // The reader's peer stays open and silent after any control, so
-                // the reader can only leave when the writer finishes.
-                let (reader_io, reader_peer) = tokio::io::duplex(64);
+                // The reader's peer stays open and silent, so the reader can
+                // only leave because the writer has finished.
+                let (reader_io, _reader_peer) = tokio::io::duplex(64);
                 let (writer_io, mut writer_peer) = tokio::io::duplex(1);
                 let reader =
                     FramedRead::new(Box::new(reader_io) as BoxRead, TwoPartCodec::default());
@@ -1060,18 +1064,11 @@ mod tests {
                 let send_failed = Arc::new(AtomicBool::new(false));
                 let controller = Arc::new(Controller::default());
                 let counter = IntCounter::new("tcp_close_during_send", "send regression").unwrap();
-                let reader_task = tokio::spawn(handle_reader(
-                    reader,
-                    controller.clone(),
-                    alive_tx,
-                    send_failed.clone(),
-                    Some(counter.clone()),
-                ));
                 let writer_task = tokio::spawn(handle_writer(
                     writer,
                     bytes_rx,
                     alive_rx,
-                    send_failed,
+                    send_failed.clone(),
                     controller.clone(),
                 ));
                 bytes_tx
@@ -1081,22 +1078,37 @@ mod tests {
 
                 // Reading the first byte proves the writer is inside send.
                 writer_peer.read_exact(&mut [0]).await.unwrap();
-                let mut reader_peer = FramedWrite::new(reader_peer, TwoPartCodec::default());
-                if let Some(control) = &control {
-                    reader_peer.send(control_message(control)).await.unwrap();
-                    controller.killed().await;
-                }
                 drop(writer_peer);
-
                 writer_task.await.unwrap().unwrap();
-                reader_task.await.unwrap();
-                assert!(controller.is_killed(), "control={control:?}");
-                assert_eq!(counter.get(), 1, "control={control:?}");
-                drop(reader_peer);
+                if stopped_before_reader {
+                    // Stands in for the push handler, whose next publish fails
+                    // once the writer has dropped `bytes_rx`.
+                    controller.stop_generating();
+                }
+
+                handle_reader(
+                    reader,
+                    controller.clone(),
+                    alive_tx,
+                    send_failed,
+                    Some(counter.clone()),
+                )
+                .await;
+                assert!(
+                    controller.is_killed(),
+                    "stopped_before_reader={stopped_before_reader}"
+                );
+                assert_eq!(
+                    counter.get(),
+                    1,
+                    "stopped_before_reader={stopped_before_reader}"
+                );
             })
             .await
             .unwrap_or_else(|_| {
-                panic!("reader must exit after a failed send: control={control:?}")
+                panic!(
+                    "reader must exit after a failed send: stopped_before_reader={stopped_before_reader}"
+                )
             });
         }
     }
