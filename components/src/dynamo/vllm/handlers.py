@@ -1111,6 +1111,11 @@ def _as_exact_int(value: object) -> Optional[int]:
     return None
 
 
+def _is_post_scale_operational_error(error: Exception) -> bool:
+    # Rust bindings raise the exact built-in Exception for operational failures.
+    return type(error) is Exception or isinstance(error, (RuntimeError, OSError))
+
+
 def _reconcile_dp_rank_sources(handler, dp_range: tuple[int, int]) -> list[str]:
     """Match the worker's per-rank KV event publishers and FPM relays to ``dp_range``.
 
@@ -1137,6 +1142,11 @@ def _reconcile_dp_rank_sources(handler, dp_range: tuple[int, int]) -> list[str]:
                     handler.start_kv_publishers(vllm_config, dp_ranks=added) or {}
                 )
             except Exception as err:
+                if not _is_post_scale_operational_error(err):
+                    logger.exception(
+                        "[ElasticEP] Unexpected KV publisher startup error"
+                    )
+                    raise
                 errors.append(
                     f"failed to start KV event publishers for DP ranks {added}: {err}"
                 )
@@ -1147,6 +1157,9 @@ def _reconcile_dp_rank_sources(handler, dp_range: tuple[int, int]) -> list[str]:
         try:
             relays = handler.start_fpm_relays(vllm_config)
         except Exception as err:
+            if not _is_post_scale_operational_error(err):
+                logger.exception("[ElasticEP] Unexpected FPM relay startup error")
+                raise
             errors.append(
                 f"failed to start FPM relays for DP ranks {start}..{start + size}: {err}"
             )
@@ -1686,6 +1699,11 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                         self.generate_endpoint, *self.dp_range
                     )
                 except Exception as publish_err:
+                    if not _is_post_scale_operational_error(publish_err):
+                        logger.exception(
+                            "[ElasticEP] Unexpected range publication error"
+                        )
+                        raise
                     # Nothing republishes the base model card, so routers keep
                     # the old range until the worker restarts.
                     warnings.append(
@@ -1698,7 +1716,10 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                 response["warning"] = "; ".join(warnings)
             return response
         except Exception as e:
-            logger.error(f"[ElasticEP] Scaling failed: {e}")
+            if not _is_post_scale_operational_error(e):
+                logger.exception("[ElasticEP] Unexpected scaling error")
+                raise
+            logger.error("[ElasticEP] Scaling failed: %s", e)
             return {"status": "error", "message": str(e)}
         finally:
             async with self._scale_ep_lock:

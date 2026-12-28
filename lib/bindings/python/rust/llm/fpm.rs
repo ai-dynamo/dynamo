@@ -31,7 +31,7 @@ use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
 use dynamo_runtime::component::Endpoint as RuntimeEndpoint;
 use dynamo_runtime::discovery::{
     DiscoveryEvent, DiscoveryInstance, DiscoveryInstanceId, DiscoveryQuery, ModelCardInstanceId,
-    ModelTaintsUpdate,
+    ModelRuntimeUpdate,
 };
 use dynamo_runtime::traits::DistributedRuntimeProvider;
 use dynamo_runtime::transports::event_plane::EventSubscriber;
@@ -856,7 +856,7 @@ fn insert_worker_model_card(
 
 fn update_worker_model_card_runtime(
     workers: &DashMap<String, WorkerFpm>,
-    update: &ModelTaintsUpdate,
+    update: &ModelRuntimeUpdate,
 ) -> anyhow::Result<bool> {
     let worker_id = update.id.instance_id.to_string();
     let Some(mut worker) = workers.get_mut(&worker_id) else {
@@ -1161,7 +1161,7 @@ impl FpmEventSubscriber {
                                     }
                                     tracing::debug!(worker_id = %wid, "FPM tracker: model card added");
                                 }
-                                Some(Ok(DiscoveryEvent::ModelTaintsUpdated(update))) => {
+                                Some(Ok(DiscoveryEvent::ModelRuntimeUpdated(update))) => {
                                     match update_worker_model_card_runtime(&workers, &update) {
                                         Ok(true) => tracing::debug!(
                                             instance_id = update.id.instance_id,
@@ -1795,7 +1795,7 @@ mod tests {
         assert!(
             update_worker_model_card_runtime(
                 &cards,
-                &ModelTaintsUpdate {
+                &ModelRuntimeUpdate {
                     id: id.clone(),
                     taints: vec!["blue".to_string(), "gpu".to_string()],
                     data_parallel_start_rank: 0,
@@ -1821,7 +1821,7 @@ mod tests {
         assert!(
             update_worker_model_card_runtime(
                 &cards,
-                &ModelTaintsUpdate {
+                &ModelRuntimeUpdate {
                     id: id.clone(),
                     taints: vec!["blue".to_string(), "gpu".to_string()],
                     data_parallel_start_rank: 0,
@@ -1838,7 +1838,7 @@ mod tests {
         assert!(
             !update_worker_model_card_runtime(
                 &cards,
-                &ModelTaintsUpdate {
+                &ModelRuntimeUpdate {
                     id: card_id(99, None),
                     taints: vec!["unknown".to_string()],
                     data_parallel_start_rank: 0,

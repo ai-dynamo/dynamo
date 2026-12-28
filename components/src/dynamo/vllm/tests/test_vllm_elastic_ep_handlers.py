@@ -373,7 +373,8 @@ def test_state_agent_mode_warns_about_added_ranks(prev_dp, new_dp):
         assert "warning" not in result
 
 
-def test_scale_success_survives_a_failed_dp_range_publish():
+@pytest.mark.parametrize("error_type", [Exception, RuntimeError, OSError])
+def test_scale_success_survives_a_failed_dp_range_publish(error_type):
     # The engine has already scaled, so a failure to start a relay or to update
     # discovery must not turn the scale into an error or a restart.
     engine = _FakeVllmEngine(prev_dp=2)
@@ -381,8 +382,9 @@ def test_scale_success_survives_a_failed_dp_range_publish():
     handler = _make_self(engine, shutdown)
     _add_rank_sources(handler)
     launch_relays = handler.fpm_relays
-    handler.start_fpm_relays.side_effect = RuntimeError("relay bind failed")
-    publish = AsyncMock(side_effect=RuntimeError("discovery unavailable"))
+    handler.start_kv_publishers.side_effect = error_type("publisher bind failed")
+    handler.start_fpm_relays.side_effect = error_type("relay bind failed")
+    publish = AsyncMock(side_effect=error_type("discovery unavailable"))
 
     result, _ = _run(
         engine, {"new_data_parallel_size": 3}, fake_self=handler, publish=publish
@@ -391,12 +393,40 @@ def test_scale_success_survives_a_failed_dp_range_publish():
     assert shutdown == []
     assert result["status"] == "ok"
     assert "discovery unavailable" in result["warning"]
+    assert "publisher bind failed" in result["warning"]
     assert "relay bind failed" in result["warning"]
     assert handler.dp_range == (0, 3)
     # The launch relay keeps relaying the ranks it covers.
     assert handler.fpm_relays is launch_relays
     assert not launch_relays[0].stopped
     publish.assert_awaited_once_with(_GENERATE_ENDPOINT, 0, 3)
+
+
+@pytest.mark.parametrize("source", ["kv", "fpm", "discovery"])
+@pytest.mark.parametrize("error_type", [TypeError, AttributeError, ValueError])
+def test_scale_reraises_unexpected_post_scale_errors(source, error_type):
+    engine = _FakeVllmEngine(prev_dp=2)
+    shutdown: list[str] = []
+    handler = _make_self(engine, shutdown)
+    _add_rank_sources(handler)
+    publish = AsyncMock()
+    error = error_type("unexpected post-scale failure")
+    if source == "kv":
+        handler.start_kv_publishers.side_effect = error
+    elif source == "fpm":
+        handler.start_fpm_relays.side_effect = error
+    else:
+        publish.side_effect = error
+
+    with pytest.raises(error_type, match="unexpected post-scale failure") as raised:
+        _run(engine, {"new_data_parallel_size": 3}, fake_self=handler, publish=publish)
+
+    assert raised.value is error
+    assert shutdown == []
+    assert handler.dp_range == (0, 3)
+    assert handler._scale_ep_in_progress is False
+    if source != "discovery":
+        publish.assert_not_awaited()
 
 
 def test_validation_error_does_not_restart_the_worker():

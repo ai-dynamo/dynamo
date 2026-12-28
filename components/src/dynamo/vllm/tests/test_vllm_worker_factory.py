@@ -8,7 +8,7 @@ import copy
 import json
 import logging
 from types import SimpleNamespace
-from unittest.mock import ANY, AsyncMock, Mock, patch
+from unittest.mock import ANY, AsyncMock, Mock, call, patch
 
 import pytest
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -1701,12 +1701,13 @@ async def test_fpm_relay_starts_only_after_shadow_election(
         "dynamo.vllm.worker_factory._await_benchmark_then_restore_workers",
         benchmark_wait,
     )
+    endpoint = _restored_endpoint()
     task = asyncio.create_task(
         _enter_restore_path(
             path,
             snapshot if startup == "snapshot" else None,
             register,
-            _restored_endpoint(),
+            endpoint,
             factory=factory,
             gms_shadow_mode=startup == "shadow",
         )
@@ -1730,9 +1731,16 @@ async def test_fpm_relay_starts_only_after_shadow_election(
 
     relay.assert_called_once()
     # An Elastic EP scale starts its relays through the same setup.
-    launch_call = relay.call_args
-    handler.start_fpm_relays(vllm_config)
-    assert relay.call_args_list == [launch_call, launch_call]
+    worker_config = register.call_args.args[3]
+    scaled_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(data_parallel_size=2)
+    )
+    assert scaled_config is not vllm_config
+    handler.start_fpm_relays(scaled_config)
+    assert relay.call_args_list == [
+        call(worker_config, endpoint, vllm_config),
+        call(worker_config, endpoint, scaled_config),
+    ]
     benchmark_wait.assert_awaited_once()
     register.assert_awaited_once()
     if startup != "shadow":

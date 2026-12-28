@@ -73,7 +73,7 @@ fn base_runtime_config_watch(
                         configs.insert(id.instance_id, card.runtime_config);
                     }
                 }
-                Ok(DiscoveryEvent::ModelTaintsUpdated(update)) => {
+                Ok(DiscoveryEvent::ModelRuntimeUpdated(update)) => {
                     if update.id.model_suffix.is_some() {
                         continue;
                     }
@@ -208,7 +208,7 @@ pub async fn runtime_config_watch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dynamo_runtime::discovery::{DiscoveryInstance, ModelCardInstanceId, ModelTaintsUpdate};
+    use dynamo_runtime::discovery::{DiscoveryInstance, ModelCardInstanceId, ModelRuntimeUpdate};
 
     fn model_instance(
         instance_id: u64,
@@ -351,12 +351,14 @@ mod tests {
         );
 
         let updated_taints = vec!["blue".to_string(), "gpu".to_string()];
-        tx.send(Ok(DiscoveryEvent::ModelTaintsUpdated(ModelTaintsUpdate {
-            id: id.clone(),
-            taints: updated_taints.clone(),
-            data_parallel_start_rank: 0,
-            data_parallel_size: 1,
-        })))
+        tx.send(Ok(DiscoveryEvent::ModelRuntimeUpdated(
+            ModelRuntimeUpdate {
+                id: id.clone(),
+                taints: updated_taints.clone(),
+                data_parallel_start_rank: 0,
+                data_parallel_size: 1,
+            },
+        )))
         .unwrap();
         configs.changed().await.unwrap();
         assert_eq!(
@@ -364,12 +366,14 @@ mod tests {
             updated_taints.iter().cloned().collect()
         );
 
-        tx.send(Ok(DiscoveryEvent::ModelTaintsUpdated(ModelTaintsUpdate {
-            id: id.clone(),
-            taints: updated_taints,
-            data_parallel_start_rank: 0,
-            data_parallel_size: 1,
-        })))
+        tx.send(Ok(DiscoveryEvent::ModelRuntimeUpdated(
+            ModelRuntimeUpdate {
+                id: id.clone(),
+                taints: updated_taints,
+                data_parallel_start_rank: 0,
+                data_parallel_size: 1,
+            },
+        )))
         .unwrap();
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), configs.changed())
@@ -377,15 +381,17 @@ mod tests {
                 .is_err()
         );
 
-        tx.send(Ok(DiscoveryEvent::ModelTaintsUpdated(ModelTaintsUpdate {
-            id: ModelCardInstanceId {
-                instance_id: 99,
-                ..id.clone()
+        tx.send(Ok(DiscoveryEvent::ModelRuntimeUpdated(
+            ModelRuntimeUpdate {
+                id: ModelCardInstanceId {
+                    instance_id: 99,
+                    ..id.clone()
+                },
+                taints: vec!["unknown".to_string()],
+                data_parallel_start_rank: 0,
+                data_parallel_size: 1,
             },
-            taints: vec!["unknown".to_string()],
-            data_parallel_start_rank: 0,
-            data_parallel_size: 1,
-        })))
+        )))
         .unwrap();
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), configs.changed())
@@ -394,15 +400,17 @@ mod tests {
         );
         assert_eq!(configs.borrow().len(), 1);
 
-        tx.send(Ok(DiscoveryEvent::ModelTaintsUpdated(ModelTaintsUpdate {
-            id: ModelCardInstanceId {
-                model_suffix: Some("adapter".to_string()),
-                ..id.clone()
+        tx.send(Ok(DiscoveryEvent::ModelRuntimeUpdated(
+            ModelRuntimeUpdate {
+                id: ModelCardInstanceId {
+                    model_suffix: Some("adapter".to_string()),
+                    ..id.clone()
+                },
+                taints: vec!["blue".to_string(), "gpu".to_string()],
+                data_parallel_start_rank: 0,
+                data_parallel_size: 4,
             },
-            taints: vec!["blue".to_string(), "gpu".to_string()],
-            data_parallel_start_rank: 0,
-            data_parallel_size: 4,
-        })))
+        )))
         .unwrap();
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), configs.changed())
@@ -410,12 +418,14 @@ mod tests {
                 .is_err()
         );
 
-        tx.send(Ok(DiscoveryEvent::ModelTaintsUpdated(ModelTaintsUpdate {
-            id,
-            taints: vec!["blue".to_string(), "gpu".to_string()],
-            data_parallel_start_rank: 0,
-            data_parallel_size: 2,
-        })))
+        tx.send(Ok(DiscoveryEvent::ModelRuntimeUpdated(
+            ModelRuntimeUpdate {
+                id,
+                taints: vec!["blue".to_string(), "gpu".to_string()],
+                data_parallel_start_rank: 0,
+                data_parallel_size: 2,
+            },
+        )))
         .unwrap();
         configs.changed().await.unwrap();
         let config = configs.borrow_and_update().get(&7).unwrap().clone();

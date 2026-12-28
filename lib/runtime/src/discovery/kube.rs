@@ -570,11 +570,28 @@ impl Discovery for KubeDiscoveryClient {
                             DiscoveryEvent::Removed(id) => {
                                 known.remove(id).is_some().then(|| ("removed", id.clone()))
                             }
-                            DiscoveryEvent::ModelTaintsUpdated(update) => {
+                            DiscoveryEvent::ModelRuntimeUpdated(update) => {
                                 let id = DiscoveryInstanceId::Model(update.id.clone());
-                                known
-                                    .contains_key(&id)
-                                    .then_some(("model_taints_updated", id))
+                                if let Some(DiscoveryInstance::Model { card_json, .. }) =
+                                    known.get_mut(&id)
+                                    && let Some(runtime_config) = card_json
+                                        .get_mut("runtime_config")
+                                        .and_then(serde_json::Value::as_object_mut)
+                                {
+                                    runtime_config
+                                        .insert("taints".into(), serde_json::json!(update.taints));
+                                    runtime_config.insert(
+                                        "data_parallel_start_rank".into(),
+                                        update.data_parallel_start_rank.into(),
+                                    );
+                                    runtime_config.insert(
+                                        "data_parallel_size".into(),
+                                        update.data_parallel_size.into(),
+                                    );
+                                    Some(("model_taints_updated", id))
+                                } else {
+                                    None
+                                }
                             }
                             // The daemon publishes incremental events only.
                             DiscoveryEvent::Resync(_) => None,
@@ -652,7 +669,7 @@ mod tests {
     use crate::component::TransportType;
     use crate::discovery::startup_contract as contract;
     use crate::discovery::{
-        EventScope, EventTransport, ModelTaintsUpdate, reconcile_discovery_snapshot,
+        EventScope, EventTransport, ModelRuntimeUpdate, reconcile_discovery_snapshot,
     };
     use std::collections::HashSet;
 
@@ -961,6 +978,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lagged_model_watch_recovers_the_range_after_a_forwarded_grow() {
+        let original = model_with_taint("old");
+        let DiscoveryInstanceId::Model(id) = original.id() else {
+            unreachable!()
+        };
+        let (client, state_tx) = client_with(&[]);
+        let mut metadata = DiscoveryMetadata::new();
+        metadata.register_model_card(original.clone()).unwrap();
+        client
+            .list_state
+            .write()
+            .await
+            .insert(original.instance_id(), Arc::new(metadata));
+        state_tx.send_replace(DaemonState::Ready);
+        let mut events = client
+            .list_and_watch(
+                DiscoveryQuery::EndpointModels {
+                    namespace: "ns".to_string(),
+                    component: "worker".to_string(),
+                    endpoint: "generate".to_string(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        while !matches!(contract::next(&mut events).await, DiscoveryEvent::Resync(_)) {}
+        let grown = DiscoveryEvent::ModelRuntimeUpdated(ModelRuntimeUpdate {
+            id: id.clone(),
+            taints: vec!["new".to_string()],
+            data_parallel_start_rank: 0,
+            data_parallel_size: 3,
+        });
+        client.event_tx.send(grown.clone()).unwrap();
+        assert_eq!(contract::next(&mut events).await, grown);
+
+        // The authoritative snapshot is back at the launch range. Overflow the
+        // broadcast channel so recovery must compare it with the forwarded grow.
+        for _ in 0..17 {
+            client
+                .event_tx
+                .send(DiscoveryEvent::Removed(DiscoveryInstanceId::Model(
+                    ModelCardInstanceId {
+                        instance_id: 99,
+                        ..id.clone()
+                    },
+                )))
+                .unwrap();
+        }
+        assert_eq!(
+            contract::next(&mut events).await,
+            DiscoveryEvent::ModelRuntimeUpdated(ModelRuntimeUpdate {
+                id,
+                taints: vec!["old".to_string()],
+                data_parallel_start_rank: 0,
+                data_parallel_size: 1,
+            })
+        );
+        assert_eq!(
+            contract::next(&mut events).await,
+            DiscoveryEvent::Resync(vec![original])
+        );
+    }
+
+    #[tokio::test]
     async fn list_and_watch_waits_for_ready_unless_cancelled_or_the_daemon_ended() {
         let (client, state_tx) = client_with(&[]);
         let client = Arc::new(client);
@@ -1109,7 +1190,7 @@ mod tests {
         };
         assert_eq!(
             events,
-            vec![DiscoveryEvent::ModelTaintsUpdated(ModelTaintsUpdate {
+            vec![DiscoveryEvent::ModelRuntimeUpdated(ModelRuntimeUpdate {
                 id,
                 taints: vec!["updated".to_string()],
                 data_parallel_start_rank: 0,

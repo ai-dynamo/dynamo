@@ -299,7 +299,7 @@ fn reconcile_discovery_event(
             membership.remove_publisher(publisher_id);
         }
         Ok(DiscoveryEvent::Added(_))
-        | Ok(DiscoveryEvent::ModelTaintsUpdated(_))
+        | Ok(DiscoveryEvent::ModelRuntimeUpdated(_))
         | Ok(DiscoveryEvent::Removed(_))
         | Ok(DiscoveryEvent::Resync(_)) => {}
         Err(error) => {

@@ -796,7 +796,7 @@ mod tests {
     use crate::component::TransportType;
     use crate::discovery::startup_contract as contract;
     use crate::discovery::{
-        EventChannelQuery, EventSourceQuery, EventTransport, ModelTaintsUpdate,
+        EventChannelQuery, EventSourceQuery, EventTransport, ModelRuntimeUpdate,
     };
     use crate::protocols::EndpointId;
     use futures::StreamExt;
@@ -936,7 +936,7 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert_eq!(
             events[0],
-            DiscoveryEvent::ModelTaintsUpdated(ModelTaintsUpdate {
+            DiscoveryEvent::ModelRuntimeUpdated(ModelRuntimeUpdate {
                 id: id.clone(),
                 taints: vec![
                     "dynamo.topology/zone=west".to_string(),
@@ -1497,7 +1497,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 event,
-                DiscoveryEvent::ModelTaintsUpdated(ModelTaintsUpdate {
+                DiscoveryEvent::ModelRuntimeUpdated(ModelRuntimeUpdate {
                     id: id.clone(),
                     taints: vec!["dynamo.topology/zone=west".to_string(), taint.to_string(),],
                     data_parallel_start_rank: 0,
@@ -1517,7 +1517,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             event,
-            DiscoveryEvent::ModelTaintsUpdated(ModelTaintsUpdate {
+            DiscoveryEvent::ModelRuntimeUpdated(ModelRuntimeUpdate {
                 id: id.clone(),
                 taints: vec!["dynamo.topology/zone=west".to_string(), "third".to_string()],
                 data_parallel_start_rank: 0,

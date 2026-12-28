@@ -7,7 +7,7 @@ use std::sync::Arc;
 use dynamo_router_protocol::worker::WorkerId;
 use dynamo_runtime::discovery::DiscoveryEvent;
 use dynamo_runtime::discovery::{
-    DiscoveryInstance, DiscoveryInstanceId, ModelCardInstanceId, ModelTaintsUpdate,
+    DiscoveryInstance, DiscoveryInstanceId, ModelCardInstanceId, ModelRuntimeUpdate,
 };
 use dynamo_runtime::protocols::EndpointId;
 
@@ -217,7 +217,7 @@ impl PartialEq for StoredModelCard {
 }
 
 impl StoredModelCard {
-    fn update_runtime(&mut self, update: ModelTaintsUpdate) -> bool {
+    fn update_runtime(&mut self, update: ModelRuntimeUpdate) -> bool {
         let normalized = update.taints.iter().cloned().collect();
         let config = &mut self.card.runtime_config;
         if config.taints == normalized
@@ -410,7 +410,7 @@ impl MembershipState {
                 }
                 false
             }
-            DiscoveryEvent::ModelTaintsUpdated(update) => {
+            DiscoveryEvent::ModelRuntimeUpdated(update) => {
                 if !filter.matches(&endpoint_id(&update.id)) {
                     return false;
                 }
@@ -1326,7 +1326,7 @@ mod tests {
         assert!(state.apply(DiscoveryEvent::Added(base_instance), &filter));
 
         assert!(state.apply(
-            DiscoveryEvent::ModelTaintsUpdated(ModelTaintsUpdate {
+            DiscoveryEvent::ModelRuntimeUpdated(ModelRuntimeUpdate {
                 id: id.clone(),
                 taints: vec!["blue".to_string(), "gpu".to_string()],
                 data_parallel_start_rank: 0,
@@ -1343,7 +1343,7 @@ mod tests {
         );
 
         assert!(!state.apply(
-            DiscoveryEvent::ModelTaintsUpdated(ModelTaintsUpdate {
+            DiscoveryEvent::ModelRuntimeUpdated(ModelRuntimeUpdate {
                 id: id.clone(),
                 taints: vec!["blue".to_string(), "gpu".to_string()],
                 data_parallel_start_rank: 0,
@@ -1352,7 +1352,7 @@ mod tests {
             &filter,
         ));
         assert!(state.apply(
-            DiscoveryEvent::ModelTaintsUpdated(ModelTaintsUpdate {
+            DiscoveryEvent::ModelRuntimeUpdated(ModelRuntimeUpdate {
                 id: id.clone(),
                 taints: vec!["blue".to_string(), "gpu".to_string()],
                 data_parallel_start_rank: 0,
@@ -1371,7 +1371,7 @@ mod tests {
             Ok(0..2)
         );
         assert!(!state.apply(
-            DiscoveryEvent::ModelTaintsUpdated(ModelTaintsUpdate {
+            DiscoveryEvent::ModelRuntimeUpdated(ModelRuntimeUpdate {
                 id: ModelCardInstanceId {
                     instance_id: 99,
                     ..id

@@ -1053,7 +1053,7 @@ pub enum DiscoveryEvent {
     /// [`DiscoveryInstanceId`]. Consumers of endpoint watches must replace the previous value.
     Added(DiscoveryInstance),
     /// The routing taints or the data-parallel rank range of an existing model card changed.
-    ModelTaintsUpdated(ModelTaintsUpdate),
+    ModelRuntimeUpdated(ModelRuntimeUpdate),
     /// An instance was removed (identified by its unique ID)
     Removed(DiscoveryInstanceId),
     /// The full set of instances that match the query at one moment.
@@ -1070,7 +1070,7 @@ pub enum DiscoveryEvent {
 /// Carries the card's complete normalized taint set and its data-parallel rank range after
 /// the change, whichever of them changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModelTaintsUpdate {
+pub struct ModelRuntimeUpdate {
     pub id: ModelCardInstanceId,
     pub taints: Vec<String>,
     pub data_parallel_start_rank: u32,
@@ -1401,8 +1401,8 @@ pub(crate) fn classify_discovery_change(
         let DiscoveryInstanceId::Model(id) = candidate.id() else {
             unreachable!("model discovery instance must have a model id")
         };
-        return Ok(Some(DiscoveryEvent::ModelTaintsUpdated(
-            ModelTaintsUpdate {
+        return Ok(Some(DiscoveryEvent::ModelRuntimeUpdated(
+            ModelRuntimeUpdate {
                 id,
                 taints: sorted_taints(candidate_taints),
                 data_parallel_start_rank: candidate_range.start_rank,
@@ -1823,7 +1823,7 @@ pub(crate) mod startup_contract {
         ];
         let expected = [
             DiscoveryEvent::Added(third),
-            DiscoveryEvent::ModelTaintsUpdated(ModelTaintsUpdate {
+            DiscoveryEvent::ModelRuntimeUpdated(ModelRuntimeUpdate {
                 id: second_id,
                 taints: vec!["updated".to_string()],
                 data_parallel_start_rank: 0,
@@ -2044,7 +2044,7 @@ mod model_taint_update_tests {
 
         assert_eq!(
             classify_discovery_change(Some(&existing), &candidate).unwrap(),
-            Some(DiscoveryEvent::ModelTaintsUpdated(ModelTaintsUpdate {
+            Some(DiscoveryEvent::ModelRuntimeUpdated(ModelRuntimeUpdate {
                 id,
                 taints: vec![
                     "blue".to_string(),
@@ -2074,7 +2074,7 @@ mod model_taint_update_tests {
 
         assert_eq!(
             classify_discovery_change(Some(&existing), &candidate).unwrap(),
-            Some(DiscoveryEvent::ModelTaintsUpdated(ModelTaintsUpdate {
+            Some(DiscoveryEvent::ModelRuntimeUpdated(ModelRuntimeUpdate {
                 id,
                 taints: vec!["dynamo.topology/zone=west".to_string(), "gpu".to_string()],
                 data_parallel_start_rank: 0,
