@@ -19,7 +19,7 @@ def get_dynamo_kv_event_source(engine: EngineCore) -> tuple[int, str]:
         if host in ("", "*", "0.0.0.0", "::"):
             raise RuntimeError("KV event publisher needs a reachable node IP")
         endpoint = get_tcp_uri(host, int(port))
-    return engine.vllm_config.parallel_config.data_parallel_rank, endpoint
+    return engine.vllm_config.parallel_config.data_parallel_index, endpoint
 
 
 def install_kv_event_source_utility() -> None:

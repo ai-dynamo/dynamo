@@ -26,7 +26,7 @@ def _engine(config):
     return SimpleNamespace(
         scheduler=SimpleNamespace(get_kv_event_publisher_config=lambda: config),
         vllm_config=SimpleNamespace(
-            parallel_config=SimpleNamespace(data_parallel_rank=7)
+            parallel_config=SimpleNamespace(data_parallel_rank=0, data_parallel_index=7)
         ),
     )
 

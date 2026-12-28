@@ -35,6 +35,7 @@ from dynamo.frontend.thinking import apply_default_thinking_mode_to_template_kwa
 from dynamo.llm import ModelInput, ModelType, WorkerType, register_model
 from dynamo.runtime import DistributedRuntime, Endpoint
 
+from . import envs
 from .args import Config
 from .cache_info import configure_kv_event_block_size
 from .capacity import per_rank_kv_blocks
@@ -1848,6 +1849,42 @@ class WorkerFactory:
             )
         return None
 
+    async def _setup_fpm_routing(
+        self,
+        config: Config,
+        generate_endpoint: Endpoint,
+        vllm_config: VllmConfig,
+        engine_client: AsyncLLM,
+    ) -> Optional[list]:
+        parallel = vllm_config.parallel_config
+        if (
+            parallel.data_parallel_backend == "ray"
+            and not parallel.data_parallel_external_lb
+            and not parallel.data_parallel_hybrid_lb
+            and (envs.is_set("DYN_FORWARDPASS_METRIC_PORT") or config.fpm_trace)
+        ):
+            sources = await asyncio.wait_for(
+                engine_client.engine_core.call_utility_all_async(
+                    "get_dynamo_fpm_source"
+                ),
+                timeout=30,
+            )
+            publisher_endpoints = dict(sources)
+            start, size = get_dp_range_for_worker(vllm_config)
+            if len(publisher_endpoints) != len(sources) or set(
+                publisher_endpoints
+            ) != set(range(start, start + size)):
+                raise RuntimeError(
+                    "FPM publisher addresses do not cover the current DP ranks"
+                )
+            return self.setup_fpm_relay(
+                config,
+                generate_endpoint,
+                vllm_config,
+                publisher_endpoints=publisher_endpoints,
+            )
+        return self.setup_fpm_relay(config, generate_endpoint, vllm_config)
+
     async def create(
         self,
         runtime: DistributedRuntime,
@@ -2712,7 +2749,9 @@ class WorkerFactory:
 
         # A sleeping shadow has no discovery card; relay only after it is elected.
         # Snapshot restore already elected and synchronized the child's worker ID.
-        fpm_relays = self.setup_fpm_relay(config, generate_endpoint, vllm_config)
+        fpm_relays = await self._setup_fpm_routing(
+            config, generate_endpoint, vllm_config, engine_client
+        )
         if fpm_relays:
             handler.fpm_relays = fpm_relays
             handler.start_fpm_relays = functools.partial(
@@ -2990,7 +3029,9 @@ class WorkerFactory:
 
         # A sleeping shadow has no discovery card; relay only after it is elected.
         # Snapshot restore already elected and synchronized the child's worker ID.
-        fpm_relays = self.setup_fpm_relay(config, generate_endpoint, vllm_config)
+        fpm_relays = await self._setup_fpm_routing(
+            config, generate_endpoint, vllm_config, engine_client
+        )
         if fpm_relays:
             handler.fpm_relays = fpm_relays
             handler.start_fpm_relays = functools.partial(
