@@ -613,7 +613,7 @@ pub async fn update_model_taints(
 
 /// Checks a new rank range against the limits startup registration applies, so routers
 /// do not drop a worker whose update they would reject.
-fn validate_data_parallel_range(start_rank: u32, size: u32) -> anyhow::Result<()> {
+pub fn validate_data_parallel_range(start_rank: u32, size: u32) -> anyhow::Result<()> {
     ModelRuntimeConfig {
         data_parallel_start_rank: start_rank,
         data_parallel_size: size,

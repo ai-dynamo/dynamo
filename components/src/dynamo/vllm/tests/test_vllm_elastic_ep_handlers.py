@@ -396,7 +396,6 @@ def test_scale_success_survives_a_failed_dp_range_publish(error_type):
     assert "publisher bind failed" in result["warning"]
     assert "relay bind failed" in result["warning"]
     assert handler.dp_range == (0, 3)
-    # The launch relay keeps relaying the ranks it covers.
     assert handler.fpm_relays is launch_relays
     assert not launch_relays[0].stopped
     publish.assert_awaited_once_with(_GENERATE_ENDPOINT, 0, 3)

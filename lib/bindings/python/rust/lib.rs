@@ -7,6 +7,7 @@ use dynamo_model_card::local_model::{
     LocalModel, register_model_card,
     update_model_data_parallel_range as update_model_data_parallel_range_rs,
     update_model_taints as update_model_taints_rs,
+    validate_data_parallel_range,
 };
 use dynamo_runtime::discovery::EventTransportKind;
 use dynamo_runtime::distributed::{DiscoveryBackend, DistributedConfig, RequestPlaneMode};
@@ -1239,6 +1240,7 @@ fn update_model_data_parallel_range<'p>(
     start_rank: u32,
     size: u32,
 ) -> PyResult<Bound<'p, PyAny>> {
+    validate_data_parallel_range(start_rank, size).map_err(to_pyerr)?;
     // The engine already serves the new range, so the gate follows it even
     // when the discovery update below fails.
     endpoint
