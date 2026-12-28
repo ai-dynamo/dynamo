@@ -3,17 +3,22 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
 from dynamo.common.native_offloading import native_offloading_capacity
 
 # SGLang is optional during marker-only test collection.
+get_sglang_model_config: Callable[[Any], Any] | None
 try:
     from sglang.srt.configs.model_config import is_deepseek_v4
 
-    from dynamo.sglang._compat import get_sglang_model_config
+    from dynamo.sglang._compat import (
+        get_sglang_model_config as _get_sglang_model_config,
+    )
+
+    get_sglang_model_config = _get_sglang_model_config
 except ImportError:
     is_deepseek_v4 = None
     get_sglang_model_config = None
