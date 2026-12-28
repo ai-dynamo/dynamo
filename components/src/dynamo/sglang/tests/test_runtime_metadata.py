@@ -408,14 +408,18 @@ def test_hicache_native_offloading_capacity_ignores_invalid_values(value):
 )
 @pytest.mark.usefixtures("register")
 def test_hicache_derives_ratio_based_capacity(tmp_path, hf_config, expected):
-    (tmp_path / "config.json").write_text(json.dumps(hf_config))
+    # SGLang caches parsed configs by model path, and pytest can reuse a passed
+    # test's tmp_path name, so give each config its own path.
+    model_dir = tmp_path / hf_config["model_type"]
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(json.dumps(hf_config))
     parser = argparse.ArgumentParser()
     ServerArgs.add_cli_args(parser)
     server_args = ServerArgs.from_cli_args(
         parser.parse_args(
             [
                 "--model-path",
-                str(tmp_path),
+                str(model_dir),
                 "--enable-hierarchical-cache",
                 "--hicache-ratio",
                 "2.9",
