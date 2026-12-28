@@ -3302,6 +3302,61 @@ def test_build_sampling_params_openai_root_thinking_token_budget_overrides_nvext
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "window", "admission_cap"),
+    [
+        ("full_attention", None, None),
+        ("mla_attention", None, None),
+        ("sliding_window", 4096, 261),
+        ("sliding_window_mla", 4096, None),
+        ("mamba", None, None),
+        ("hybrid", 4096, None),
+    ],
+)
+async def test_configured_prefill_kv_allocation_follows_single_group(
+    kind, window, admission_cap
+):
+    from dynamo.vllm.cache_info import (
+        PREFILL_KV_ALLOCATION_KEY,
+        configure_kv_event_block_size,
+    )
+
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(block_size=16),
+        additional_config=None,
+        max_in_flight_tokens=64,
+        model_config=SimpleNamespace(max_model_len=32768),
+        speculative_config=None,
+        num_lookahead_tokens=4 if window is None else 0,
+        scheduler_config=SimpleNamespace(watermark=0.25),
+    )
+
+    async def group_metadata(_method):
+        if kind == "hybrid":
+            return [
+                {"kind": "full_attention", "block_size": 16},
+                {"kind": "sliding_window", "block_size": 16, "sliding_window": window},
+            ]
+        return [{"kind": kind, "block_size": 16, "sliding_window": window}]
+
+    engine = SimpleNamespace(
+        engine_core=SimpleNamespace(call_utility_async=group_metadata)
+    )
+
+    await configure_kv_event_block_size(engine, config)
+    allocation = config.additional_config.get(PREFILL_KV_ALLOCATION_KEY)
+    if kind in ("sliding_window_mla", "mamba", "hybrid"):
+        assert allocation == "unsupported"
+    else:
+        assert allocation["block_size"] == 16
+        assert allocation["reserved_blocks"] == 1
+        assert allocation["max_admission_blocks"] == admission_cap
+        assert allocation["watermark"] == 0.25
+        if window is None:
+            assert allocation["lookahead_tokens"] == 4
+
+
+@pytest.mark.asyncio
 async def test_generate_text_mode_applies_nvext_cache_salt():
     from dynamo.vllm.handlers import DecodeWorkerHandler
 
@@ -3594,7 +3649,9 @@ async def test_register_vllm_model_publishes_lora_registration_contract(
             kv_transfer_config=None,
         ),
     )
-    vllm_config = Mock(lora_config=None, model_config=Mock(max_model_len=2048))
+    vllm_config = Mock(
+        additional_config={}, lora_config=None, model_config=Mock(max_model_len=2048)
+    )
     vllm_config.num_hash_lookahead_tokens = 0
 
     await vllm_main.register_vllm_model(
