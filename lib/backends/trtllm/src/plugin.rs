@@ -158,6 +158,7 @@ mod tests {
             connect_attempt_timeout: Duration::from_secs(7),
             retry_interval: Duration::from_secs(2),
             startup_deadline: Duration::from_secs(11),
+            ..GrpcTransportConfig::default()
         };
         expected.context_length = Some(8192);
         expected.subagent_affinity_auth_key = Some("secret".to_string());

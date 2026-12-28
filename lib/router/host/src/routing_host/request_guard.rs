@@ -866,13 +866,22 @@ impl RequestGuard {
         };
         lifecycle.responding();
         lifecycle.observe_output_tokens(new_tokens);
-        if let Some(total_tokens) = item
+        if let Some(data) = item.data.as_ref()
+            && data.index.unwrap_or(0) == 0
+            && !data.token_ids.is_empty()
+        {
+            lifecycle.observe_output_token_ids(&data.token_ids);
+        }
+        if let Some(usage) = item
             .data
             .as_ref()
             .and_then(|data| data.completion_usage.as_ref())
-            .map(|usage| usage.total_tokens as usize)
         {
-            lifecycle.observe_context_tokens(total_tokens);
+            lifecycle.observe_mm_usage(
+                usage.prompt_tokens as usize,
+                usage.completion_tokens as usize,
+            );
+            lifecycle.observe_context_tokens(usage.total_tokens as usize);
         }
     }
 
@@ -907,15 +916,13 @@ impl RequestGuard {
     }
 
     fn materialize_output_hashes(&mut self, item: &Annotated<LLMEngineOutput>) {
-        if self
-            .cleanup
-            .lifecycle()
-            .is_some_and(RequestAttemptLease::is_active)
-            && let (Some(data), Some(output_hashes), Some(lease)) = (
-                item.data.as_ref(),
-                self.output_hashes.as_mut(),
-                self.approximate_lru.as_ref(),
-            )
+        if let (Some(output_hashes), Some(lease)) =
+            (self.output_hashes.as_mut(), self.approximate_lru.as_ref())
+            && self
+                .cleanup
+                .lifecycle()
+                .is_some_and(RequestAttemptLease::is_active)
+            && let Some(data) = item.data.as_ref()
             && let Some(materialized) =
                 output_hashes.observe(data.index.unwrap_or(0), &data.token_ids)
             && let Err(error) = lease.materialize(

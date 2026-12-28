@@ -988,7 +988,7 @@ func TestRenderedRuntimeVersionSource(t *testing.T) {
 			_, err := generateBasePodSpecWithDefaultsAndOwnership(
 				component, BackendFrameworkNoop, nil, "graph", "ns", tc.role, nodes,
 				&configv1alpha1.OperatorConfiguration{}, commonconsts.MultinodeDeploymentTypeGrove,
-				"engine", nil, defaults, roleLaunchOwnedByPodTemplate, tc.nativeSidecar, staticContainerGPUCount(0), nil,
+				"engine", nil, defaults, roleLaunchOwnedByPodTemplate, tc.nativeSidecar, staticContainerGPUCount(0), nil, "",
 			)
 			require.NoError(t, err)
 			if tc.wantVersion == "" {

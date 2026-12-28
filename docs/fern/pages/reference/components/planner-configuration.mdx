@@ -126,6 +126,12 @@ When `optimization_target` is `throughput`, `latency`, or `load`, the Planner fo
   config, or a list of configs with one `worker_type` each (`prefill`, `decode`, or
   `aggregated`). Available since v1.8.
 
+  For offline deployments with a Hugging Face model ID, [prepare the AISim model cache](mocker-cli-reference.mdx#offline-model-preparation)
+  before starting the SLA Planner. Without the model configuration, the Planner
+  cannot initialize the performance model in `op_level` mode with
+  `fallback_policy: deny`. In `auto` mode, the Planner can fall back to regression
+  and may need varied traffic before it can estimate latency and capacity.
+
   ```yaml
   ais_perf_model:
     - worker_type: prefill
@@ -213,12 +219,18 @@ When `optimization_target` is `throughput`, `latency`, or `load`, the Planner fo
     `fpm_regression`. With an explicit mode and `fallback_policy: deny`, or when `fpm_regression` cannot serve the
     config, the perf model stays unavailable. To provide the data, pre-seed `AISIM_DATA_CACHE`, set
     `AISIM_OP_LATENCY_LOCAL` to a local copy of the dataset, or set `systems_paths` to existing directories.
-    An explicit `AISIM_DATASET` or `AISIM_DATA_LOCAL` pin remains authoritative for every estimator, including
-    `fpm_regression`. If that dataset is unavailable, populate it in `AISIM_DATA_CACHE` or provide its local copy
-    with `AISIM_DATA_LOCAL`; changing `fallback_policy` does not bypass the pin.
+    `AISIM_DATASET` and `AISIM_DATA_LOCAL` select a dataset before the estimator resolves `"default"`.
+    If the dataset supplies the operation tables, the built-in cache can be empty. If the dataset is
+    unavailable, even `fpm_regression` cannot bypass the pin. Populate `AISIM_DATA_CACHE` or set
+    `AISIM_DATA_LOCAL` to a local copy. A restored snapshot uses its own inputs.
+    `AISIM_OP_LATENCY_DATASET` and `AISIM_OP_LATENCY_LOCAL` pin the default op-latency root. When
+    `"default"` cannot load that data, the estimator cannot silently switch to another directory.
+    Fix or unset the pin, or omit `"default"` from `systems_paths` and specify a local directory.
+    The Planner can still fall back to `fpm_regression` when `estimation_mode` is `auto` or
+    `fallback_policy` is `allow` or `regression`.
   </ParamField>
   <ParamField path="systems_paths" type="list[string]" default="[]">
-    Key of a config. Ordered performance-data roots. The SDK resolves its packaged root when unset.
+    Key of a config. Ordered performance-data roots. The SDK resolves its default root when unset.
     `database_mode` and `transfer_policy` are also passed through unchanged.
   </ParamField>
   <ParamField path="estimator_config" type="object" default="{}">
@@ -1088,7 +1100,7 @@ The Planner runs the builtin plugin pipeline by default. `scheduling` controls p
       Window phase. Window `k` is `[phase_seconds + k × interval_seconds, phase_seconds + (k+1) × interval_seconds)` in epoch seconds, so a restarted Planner continues the same windows. Must be 0 or greater.
     </ParamField>
     <ParamField path="model" type="string" required={true}>
-      Hugging Face repository id the workers serve, written as each Request's `spec.model.name`. The Run Job has no Hugging Face credentials or model mount, so it must be a public repository that AISimulate can resolve.
+      Hugging Face repository ID the workers serve, written as each Request's `spec.model.name`. AISimulate must be able to resolve the repository. For gated repositories, set up the [Hugging Face Secret](../../kubernetes/auto-deployment/dgdr-v1beta2.md#authenticate-to-hugging-face) in the DGD namespace. The Run Job has no model mount.
     </ParamField>
     <ParamField path="sku" type="string" required={true}>
       GPU SKU, written as each Request's `spec.hardware.gpu.sku`.

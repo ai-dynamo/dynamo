@@ -797,6 +797,7 @@ impl DeltaAggregator {
                     super::unified_parser::UnifiedRequestPolicy {
                         reasoning_disabled: parsing_options.reasoning_disabled,
                         structured_response: parsing_options.structured_response,
+                        json_answer: parsing_options.json_answer,
                         ..Default::default()
                     },
                     choice.model_eos
@@ -1088,6 +1089,7 @@ impl From<DeltaChoice> for dynamo_protocols::types::ChatChoice {
         };
 
         dynamo_protocols::types::ChatChoice {
+            token_ids: None,
             message: dynamo_protocols::types::ChatCompletionResponseMessage {
                 role: delta
                     .role
@@ -1632,6 +1634,7 @@ mod tests {
             }
         });
         let choice = dynamo_protocols::types::ChatChoiceStream {
+            token_ids: None,
             index,
             delta,
             finish_reason,
@@ -1685,6 +1688,7 @@ mod tests {
             reasoning_content: Some(reasoning_content.to_string()),
         };
         let choice = dynamo_protocols::types::ChatChoiceStream {
+            token_ids: None,
             index,
             delta,
             finish_reason: Some(dynamo_protocols::types::FinishReason::Stop),
@@ -1810,6 +1814,7 @@ mod tests {
             reasoning_content: Some("thinking".to_string()),
         };
         let choice = dynamo_protocols::types::ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta,
             finish_reason: Some(dynamo_protocols::types::FinishReason::Stop),
@@ -1872,6 +1877,7 @@ mod tests {
             reasoning_content: None,
         };
         let choice = dynamo_protocols::types::ChatChoiceStream {
+            token_ids: None,
             index,
             delta,
             finish_reason,
@@ -2517,6 +2523,7 @@ mod tests {
                 system_fingerprint: None,
                 choices: vec![
                     dynamo_protocols::types::ChatChoiceStream {
+                        token_ids: None,
                         index: 0,
                         delta: dynamo_protocols::types::ChatCompletionStreamResponseDelta {
                             role: Some(dynamo_protocols::types::Role::Assistant),
@@ -2532,6 +2539,7 @@ mod tests {
                         logprobs: None,
                     },
                     dynamo_protocols::types::ChatChoiceStream {
+                        token_ids: None,
                         index: 1,
                         delta: dynamo_protocols::types::ChatCompletionStreamResponseDelta {
                             role: Some(dynamo_protocols::types::Role::Assistant),

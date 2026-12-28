@@ -22,7 +22,7 @@ use tracing::Instrument;
 use super::{CallHomeHandshake, ControlMessage, TcpStreamConnectionInfo};
 use crate::engine::AsyncEngineContext;
 use crate::pipeline::network::{
-    ConnectionInfo, ResponseStreamPrologue, StreamReceiver, StreamSender,
+    ConnectionInfo, StreamReceiver, StreamSender,
     codec::{TwoPartCodec, TwoPartMessage, TwoPartMessageType},
     tcp::StreamType,
 };
@@ -197,20 +197,7 @@ impl TcpClient {
                     .await;
         });
 
-        // set up the prologue for the stream
-        // this might have transport specific metadata in the future
-        let prologue = Some(ResponseStreamPrologue {
-            error: None,
-            typed_error: None,
-        });
-
-        // create the stream sender
-        let stream_sender = StreamSender {
-            tx: bytes_tx,
-            prologue,
-        };
-
-        Ok(stream_sender)
+        Ok(StreamSender::for_response(bytes_tx))
     }
 
     /// Symmetric to [`Self::create_response_stream`] for the request-stream half:

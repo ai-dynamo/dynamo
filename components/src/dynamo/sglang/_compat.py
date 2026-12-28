@@ -928,3 +928,29 @@ def keep_dynamo_root_logging() -> None:
         root.setLevel(level)
 
     engine.configure_logger = configure_logger
+
+
+try:
+    from sglang.srt.mem_cache.kv.memory.views import KVLayoutView
+except ImportError:
+    # SGLang 0.5.23 and the XPU 0.5.11 pin have no KV layout views, so there is
+    # nothing to patch. Remove when min supported version is 1.0.0+.
+    KVLayoutView = None
+
+
+def default_kv_view_follows_target_swa_ids() -> None:
+    """Give SGLang 1.0.0's KV layout views ``follows_target_swa_ids = False``.
+
+    With ``--enable-unified-memory``, a DFLASH draft runner's
+    ``token_to_kv_pool`` is a fused ``DraftMHAView`` or ``DraftMLAView``. These
+    views derive from ``KVLayoutView``, not ``KVCache``, so they lack the
+    ``KVCache`` default. ``dflash_worker_v2`` and ``hybrid_pool_assembler`` read
+    the attribute directly and crash on the first request. ``False`` is the
+    right value for a view: SGLang sets ``True`` only on a separately built
+    draft pool, never on a fused view. Must run in each scheduler process.
+    Remove once Dynamo pins an SGLang release whose views define the attribute.
+    """
+    if KVLayoutView is None:
+        return
+    if not hasattr(KVLayoutView, "follows_target_swa_ids"):
+        KVLayoutView.follows_target_swa_ids = False

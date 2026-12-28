@@ -93,6 +93,7 @@ allow = [
   # Internal NVIDIA EULAs covering CUDA, cuDNN, NCCL, Nsight, mlnx-dpdk, etc.
   # These are our own product and licensed for our distribution paths.
   "LicenseRef-NVIDIA-Proprietary",
+  "LicenseRef-NvidiaProprietary",
   "LicenseRef-NVIDIA-SOFTWARE-LICENSE",
   "LicenseRef-NVIDIA-Software-License-Agreement",
 
@@ -1401,6 +1402,12 @@ reason = "Mere aggregation; system component"
 [[exceptions]]
 type = "dpkg"
 name = "libc6-dev"
+allow = ["LGPL-2.1-only"]
+reason = "Mere aggregation; system component"
+
+[[exceptions]]
+type = "dpkg"
+name = "libc6-i386"
 allow = ["LGPL-2.1-only"]
 reason = "Mere aggregation; system component"
 
