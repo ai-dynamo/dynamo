@@ -169,12 +169,11 @@ def test_below_floor_accepts_scale_up_without_ceiling():
 
 
 def test_below_floor_scale_up_respects_ceiling():
-    # The config rejects min > max, but the Orchestrator itself does not.
-    orch = _decider(max_total_gpus=2, min_total_gpus=6)
+    orch = _decider(max_total_gpus=8, min_total_gpus=5)
     pools = _pools(ns__a=(1, 1, 1))
-    result = _mediate(orch, "ns/a", _targets(prefill=2), pools)
+    result = _mediate(orch, "ns/a", _targets(prefill=8), pools)  # 2 -> 9 GPUs
     assert not result.approved
-    assert "exceeds ceiling (2)" in result.reject_message
+    assert "exceeds ceiling (8)" in result.reject_message
 
 
 def test_floor_rejects_unpaired_scale_down():

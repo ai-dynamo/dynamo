@@ -577,11 +577,9 @@ class Orchestrator:
             # single deployment may be able to free enough GPUs at once.
             standalone_ok = True
         elif only_adds and total_standalone < self.min_total_gpus:
-            # Already below the floor: accept each step up in the same way, but
-            # never past the ceiling.
-            standalone_ok = (
-                self.max_total_gpus < 0 or total_standalone <= self.max_total_gpus
-            )
+            # Already below the floor: accept each step up in the same way. The
+            # config ensures that the floor is not above the ceiling.
+            standalone_ok = True
 
         # TODO(global-planner): Rework boundary and partner selection to compute
         # tolerance only from selected pools, and prefer an already-valid
