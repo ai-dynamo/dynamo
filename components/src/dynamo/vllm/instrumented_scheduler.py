@@ -128,6 +128,7 @@ from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, Schedul
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
     FullAttentionManager,
+    SlidingWindowManager,
 )
 from vllm.v1.engine.core import EngineCore
 
@@ -4478,8 +4479,8 @@ class InstrumentedScheduler(AsyncScheduler):
         """Predict the shared-pool block footprint of one request.
 
         When ``cached_tokens`` is set, count the blocks added beyond the hit.
-        Only whole cached blocks are shared. Keep the bound for windowed caches
-        and recurrent state.
+        Only whole cached blocks are shared. Keep the bound for non-cacheable
+        windows and recurrent state.
         Omitting the partial-block copy gives a lower bound for grid search.
 
         ``resident_chain``: a prefilled kvwarm chain that stays resident and keeps
@@ -4509,21 +4510,20 @@ class InstrumentedScheduler(AsyncScheduler):
             if admission_cap is None and self._kvwarm_circular_table_manager(manager):
                 # Newer vLLM's ring has no admission cap and holds one block.
                 admission_cap = self._kvwarm_ring_blocks(manager)
-            if (
-                apply_admission_cap
-                and isinstance(admission_cap, int)
-                and admission_cap > 0
+            capped = apply_admission_cap and admission_cap is not None
+            if cached_tokens and (
+                not capped or self._bench_window_reuses_prefix(manager)
             ):
-                # Sliding-window and chunked-local managers recycle old blocks
-                # and expose their peak per-request reservation through this
-                # same cap used by vLLM's full-sequence admission check.
-                blocks = min(blocks, admission_cap)
-            elif cached_tokens:
                 if count_partial_block_copy:
                     blocks -= cached_tokens // block_size
                 else:
                     blocks = math.ceil((num_tokens - cached_tokens) / block_size)
                 blocks = max(0, blocks)
+            if capped:
+                # Sliding-window and chunked-local managers recycle old blocks
+                # and expose their peak per-request reservation through this
+                # same cap used by vLLM's full-sequence admission check.
+                blocks = min(blocks, admission_cap)
 
             mamba_cache_mode = _kv_manager_mamba_cache_mode(manager)
             speculative_blocks = getattr(manager, "num_speculative_blocks", 0)
@@ -4555,6 +4555,15 @@ class InstrumentedScheduler(AsyncScheduler):
             0,
             math.ceil(num_tokens / self.block_size) - cached_tokens // self.block_size,
         )
+
+    @staticmethod
+    def _bench_window_reuses_prefix(manager: Any) -> bool:
+        if not isinstance(manager, SlidingWindowManager):
+            return False
+        config = getattr(manager, "manager_config", None)
+        if config is not None:
+            return manager.prefix_cacheable(config)
+        return getattr(manager.kv_cache_spec, "participates_in_prefix_caching", True)
 
     def _bench_available_blocks(self) -> int:
         kv_cache_manager = getattr(self, "kv_cache_manager", None)

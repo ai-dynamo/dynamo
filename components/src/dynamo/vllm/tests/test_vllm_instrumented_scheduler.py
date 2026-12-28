@@ -3825,6 +3825,39 @@ def test_prefill_hit_point_fits_cached_seeds_new_blocks_and_reserve():
     assert not InstrumentedScheduler._bench_prefill_point_feasible(stub, 16, 2, 104)
 
 
+@pytest.mark.parametrize("bounded_replay", [False, True])
+def test_prefill_cache_fit_accounts_for_sliding_window_hits(bounded_replay):
+    if bounded_replay and not _HAS_KV_CACHE_GROUPS:
+        pytest.skip("This vLLM version has no bounded replay")
+    stub = _prefill_grid_stub(block_size=16, num_gpu_blocks=881)
+    stub.max_model_len = 8192
+    window = object.__new__(SlidingWindowManager)
+    window.block_size = 16
+    window.max_admission_blocks_per_request = 272
+    if _HAS_KV_CACHE_GROUPS:
+        window.manager_config = ManagerConfig(
+            SlidingWindowManager,
+            SlidingWindowManager.Params(
+                sliding_window=4096, bounded_replay=bounded_replay
+            ),
+        )
+    else:
+        group = _make_sliding_window_group(["swa"], sliding_window=4096)
+        window.kv_cache_spec = group.kv_cache_spec
+    stub.kv_cache_manager.coordinator = SimpleNamespace(
+        single_type_managers=[SimpleNamespace(block_size=16), window]
+    )
+
+    # Each request adds one block in each cacheable group. A group that
+    # replays its window still needs the full admission estimate.
+    assert stub._bench_prefill_blocks_per_req(3088, 3072, count_new_blocks=True) == (
+        194 if bounded_replay else 2
+    )
+    assert stub._bench_prefill_point_feasible(
+        32, 2, 6144, rows=[[16, 3072], [16, 3072]]
+    ) is (not bounded_replay)
+
+
 def test_prefill_schedule_mismatch_retires_requests_and_waits_for_frees():
     stub = _prefill_grid_stub()
     point = BenchmarkPoint(point_type="prefill", total_prefill_tokens=8, batch_size=2)
