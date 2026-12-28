@@ -24,6 +24,7 @@ pub mod host;
 mod lane_key;
 mod profile;
 mod queue;
+pub mod ramp_meter;
 
 pub use classifier::{
     AbortCause, ClassificationError, ClassificationOverrides, ClassifyEvent, ClassifyRequest,
@@ -40,4 +41,8 @@ pub use queue::{
     BlockReason, DispatchCharge, LaneCheck, PolicyQueue, PolicyQueueEntry, PolicyQueueStats,
     QueueLane, QueueLimitKind, QueueMetadata, QueueRejection, QueueSnapshot, RecheckScope,
     SharedQueueStats,
+};
+pub use ramp_meter::{
+    ExpectedDemandEstimator, ExpectedDemandSnapshot, IdleBinSnapshot, RampMeterConfig,
+    RampMeterConfigError, RampMeterDecision, RampMeterGate, RampMeterGateCore,
 };
