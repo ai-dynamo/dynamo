@@ -2614,6 +2614,7 @@ def _decode_benchmark_factory(monkeypatch, tmp_path, register_fn):
         },
         cache_config=SimpleNamespace(num_gpu_blocks=1),
         model_config=SimpleNamespace(max_model_len=1024),
+        parallel_config=SimpleNamespace(data_parallel_backend="mp"),
         shutdown_timeout=5.0,
     )
     engine_setup: EngineSetupResult = (
