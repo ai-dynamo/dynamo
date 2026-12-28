@@ -973,7 +973,17 @@ async def test_vp9_with_software_decoder_passes_bytes_through(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "url",
+    [
+        pytest.param("https://example.com/page.mp4", id="http"),
+        pytest.param(
+            "data:video/mp4;base64,PGh0bWw+bm90IGEgdmlkZW88L2h0bWw+", id="data-uri"
+        ),
+    ],
+)
 async def test_non_video_bytes_without_software_decoder_are_unsupported_media(
+    url,
     monkeypatch,
 ):
     """Bytes with no codec and no container signature are the client's input
@@ -987,18 +997,24 @@ async def test_non_video_bytes_without_software_decoder_are_unsupported_media(
     async def fake_fetch(url, timeout, policy=None, max_bytes=None):
         return b"<html><body>not a real video</body></html>" * 10
 
+    async def fake_read_local(url, policy):
+        return b"<html>not a video</html>"
+
     monkeypatch.setattr(ewh, "validate_media_url", fake_validate)
     monkeypatch.setattr(ewh, "fetch_bytes", fake_fetch)
+    monkeypatch.setattr(ewh, "read_local_media_bytes", fake_read_local)
     monkeypatch.setattr(ewh, "probe_video_codec", lambda b: None)
     monkeypatch.setattr(ewh, "should_use_nvdec", lambda c: False)
     monkeypatch.setattr(ewh.importlib, "import_module", _selective_import(set()))
 
     handler = _bare_handler()
     with pytest.raises(HttpStatusError) as exc_info:
-        await handler._maybe_nvdec_decoder("https://example.com/page.mp4")
+        await handler._maybe_nvdec_decoder(url)
 
     assert exc_info.value.status == 415
     assert exc_info.value.message == "Unsupported video media"
+    assert exc_info.value.url == ewh.describe_media_source(url)
+    assert "base64," not in str(exc_info.value)
 
 
 @pytest.mark.asyncio

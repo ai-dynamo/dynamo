@@ -72,7 +72,7 @@ def unsupported_video_input(url: str, cause: BaseException) -> HttpStatusError:
     return HttpStatusError(415, "Unsupported video media", url)
 
 
-def _attributable_to_cv2(exc: BaseException, media_io: Any | None = None) -> bool:
+def attributable_to_cv2(exc: BaseException, media_io: Any | None = None) -> bool:
     """Identify OpenCV errors without relabeling failures from other video backends."""
     if getattr(exc, "name", None) == "cv2" or "cv2" in str(exc):
         return True
@@ -248,7 +248,7 @@ class VideoLoader:
         try:
             return await asyncio.to_thread(media_io.load_bytes, content)
         except ImportError as exc:
-            if not _attributable_to_cv2(exc):
+            if not attributable_to_cv2(exc):
                 raise
             if is_non_video(content, codec):
                 raise unsupported_video_input(source_url, exc) from exc
@@ -256,7 +256,7 @@ class VideoLoader:
                 "vllm", "opencv-python-headless", "cv2", codec, cause=str(exc)
             ) from exc
         except (OSError, SystemError, ValueError) as exc:
-            if not _attributable_to_cv2(exc, media_io):
+            if not attributable_to_cv2(exc, media_io):
                 raise
             # A failed open is "this is not a video" even when a backend exists.
             # A known container still gets install guidance below.

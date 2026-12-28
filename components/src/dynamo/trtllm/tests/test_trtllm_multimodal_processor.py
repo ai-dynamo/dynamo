@@ -1236,6 +1236,14 @@ _NOT_A_VIDEO = b"<html><body>not a real video</body></html>" * 10
             "Unsupported video media",
             id="data-uri",
         ),
+        pytest.param(
+            "http://169.254.169.254/not_video.mp4",
+            _NOT_A_VIDEO,
+            ImportError("libother.so could not be loaded", name="other"),
+            500,
+            "Failed to load video",
+            id="unrelated-import",
+        ),
         # A known container that fails to open is not reclassified.
         pytest.param(
             "http://169.254.169.254/video.mp4",

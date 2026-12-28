@@ -45,6 +45,7 @@ from dynamo.common.multimodal.image_loader import (
 )
 from dynamo.common.multimodal.media_descriptor import decoded_content_hash_key
 from dynamo.common.multimodal.media_source import (
+    describe_media_source,
     is_local_media_url,
     read_local_media_bytes,
 )
@@ -665,7 +666,9 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
                     # Non-video bytes are client input; install guidance would
                     # mislead.
                     if is_non_video(content, codec):
-                        raise unsupported_video_input(url, missing)
+                        raise unsupported_video_input(
+                            describe_media_source(url), missing
+                        )
                     raise missing
                 # A software decoder exists; the bytes are already here and
                 # were fetched under policy. Hand them over instead of the URL.

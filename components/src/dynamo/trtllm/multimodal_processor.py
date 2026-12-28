@@ -48,6 +48,7 @@ from dynamo.common.multimodal.media_source import decode_data_uri, describe_medi
 from dynamo.common.multimodal.nvdec_decoder import probe_video_codec, should_use_nvdec
 from dynamo.common.multimodal.video_loader import (
     VideoLoader,
+    attributable_to_cv2,
     is_non_video,
     unsupported_video_input,
 )
@@ -803,7 +804,9 @@ class MultimodalRequestProcessor:
                                 except ImportError as exc:
                                     # Non-video bytes are client input;
                                     # install guidance would mislead.
-                                    if is_non_video(content, codec):
+                                    if attributable_to_cv2(exc) and is_non_video(
+                                        content, codec
+                                    ):
                                         raise unsupported_video_input(
                                             source, exc
                                         ) from exc
