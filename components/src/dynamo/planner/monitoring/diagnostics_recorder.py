@@ -607,8 +607,10 @@ class DiagnosticsRecorder:
             "worker_count_mismatch": "red",
             "insufficient_data": "pink",
             "scale_cooldown": "teal",
+            "scale_reversal_cooldown": "cyan",
             "scale_down_pending_consecutive": "olive",
             "scale_down_refused_inflight_growing": "brown",
+            "scale_down_refused_low_kv_hit_rate": "coral",
             "scale_down_spacing": "tan",
             "throughput_scale_down": "navy",
         }

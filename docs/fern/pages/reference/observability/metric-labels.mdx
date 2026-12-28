@@ -301,8 +301,10 @@ The label of `dynamo_planner_load_scaling_decision`, set on every load tick. The
 | `scale_down_refused_inflight_growing` | A scale-down was blocked by the in-flight veto (`load_scale_down_min_completion_ratio`). |
 | `scale_down_spacing` | A scale-down was blocked by `load_scale_down_spacing_request_factor`. |
 | `throughput_scale_down` | With `throughput_mode: feedforward`, an idle deployment stepped down to the count that throughput sizing asks for. |
+| `scale_down_refused_low_kv_hit_rate` | A prefill scale-down was blocked because the observed KV hit rate is below `prefill_scale_down_min_kv_hit_rate`. |
+| `scale_reversal_cooldown` | An opposite-direction change was held by `load_scale_reversal_cooldown_seconds`. |
 
-The last five reasons appear only when the matching [Planner configuration](../components/planner-configuration.mdx) field is set.
+The last seven reasons appear only when the matching [Planner configuration](../components/planner-configuration.mdx) field is set.
 
 ### Planner throughput decision reasons
 

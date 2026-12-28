@@ -313,9 +313,13 @@ class BuiltinLoadPropose:
         # load tick so SLA load scaling can keep last-value KV hit rate and
         # speculative accept length fresh. Mixed mode consumes traffic in the
         # throughput/predict branch instead.
+        needs_kv_hit_rate = (
+            self._config.mode in ("disagg", "prefill")
+            and self._config.prefill_scale_down_min_kv_hit_rate is not None
+        )
         if (
-            self._config.optimization_target == "sla"
-            and not self._config.enable_throughput_scaling
+            not self._config.enable_throughput_scaling
+            and (self._config.optimization_target == "sla" or needs_kv_hit_rate)
             and obs is not None
             and obs.traffic is not None
         ):

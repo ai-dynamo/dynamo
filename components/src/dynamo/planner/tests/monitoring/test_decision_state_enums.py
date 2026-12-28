@@ -68,6 +68,8 @@ _LOAD_ADDITIONS = [
     "scale_down_refused_inflight_growing",
     "scale_down_spacing",
     "throughput_scale_down",
+    "scale_down_refused_low_kv_hit_rate",
+    "scale_reversal_cooldown",
 ]
 
 _PLUGIN_THROUGHPUT_ADDITIONS = [

@@ -177,6 +177,14 @@ class PlannerScalingState(BurstScalingMixin, LoadScalingMixin, ThroughputScaling
             "prefill": float("-inf"),
             "decode": float("-inf"),
         }
+        # Last committed load-scaling direction (+1 scale-up, -1 scale-down,
+        # 0 none) and planner time of that change, per pool, for reversal
+        # hysteresis.
+        self._load_last_direction: dict[str, int] = {"prefill": 0, "decode": 0}
+        self._load_last_direction_s: dict[str, float] = {
+            "prefill": float("-inf"),
+            "decode": float("-inf"),
+        }
         self._load_down_streak: dict[str, int] = {"prefill": 0, "decode": 0}
         # Pools the gates evaluated on the current load tick; the others
         # lose their scale-down streak (``_after_load_decision``).
@@ -283,6 +291,11 @@ class PlannerScalingState(BurstScalingMixin, LoadScalingMixin, ThroughputScaling
         scaling turns on at runtime: it describes the load ticks before it
         went off. The grace of the "no request flow" warning counts from here."""
         self._load_cooldown_until_s = {
+            "prefill": float("-inf"),
+            "decode": float("-inf"),
+        }
+        self._load_last_direction = {"prefill": 0, "decode": 0}
+        self._load_last_direction_s = {
             "prefill": float("-inf"),
             "decode": float("-inf"),
         }
@@ -404,6 +417,10 @@ class PlannerScalingState(BurstScalingMixin, LoadScalingMixin, ThroughputScaling
             # Still rolling out: the change was accepted.
             return
         self._load_cooldown_until_s = emitted_from.cooldown_until_s
+        if emitted_from.last_direction is not None:
+            self._load_last_direction = emitted_from.last_direction
+        if emitted_from.last_direction_s is not None:
+            self._load_last_direction_s = emitted_from.last_direction_s
         if emitted_from.down_streak is not None:
             self._load_down_streak = emitted_from.down_streak
         if emitted_from.last_scale_down_s is not None:

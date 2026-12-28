@@ -103,9 +103,11 @@ class SLAPlannerDefaults(BasePlannerDefaults):
     # Load-scaling gates (0 / None = off) and the aggregated ITL estimate.
     load_agg_itl_estimate: Literal["worst_case", "expected"] = "worst_case"
     load_scale_cooldown_seconds = 0.0
+    load_scale_reversal_cooldown_seconds = 0.0
     load_scale_down_min_completion_ratio = None
     load_scale_down_spacing_request_factor = 0.0
     load_scale_down_hold_share_ticks = 0.0
+    prefill_scale_down_min_kv_hit_rate = None
     # Throughput scaling: capacity used for sizing, and how the sized count
     # acts next to load scaling.
     throughput_require_eligible_capacity = False

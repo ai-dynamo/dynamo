@@ -558,7 +558,13 @@ class OrchestratorEngineAdapter:
         if cfg.enable_load_scaling:
             needs = ["observations.fpm", "observations.workers"]
             observation_window = 0.0
-            if cfg.optimization_target == "sla" and not cfg.enable_throughput_scaling:
+            needs_kv_hit_rate = (
+                cfg.mode in ("disagg", "prefill")
+                and cfg.prefill_scale_down_min_kv_hit_rate is not None
+            )
+            if not cfg.enable_throughput_scaling and (
+                cfg.optimization_target == "sla" or needs_kv_hit_rate
+            ):
                 needs.append("observations.traffic")
                 observation_window = load_interval
             registrations["load_propose"] = {
