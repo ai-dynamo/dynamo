@@ -85,6 +85,7 @@ def load_qwen_grid_params(
             max_pixels=max_pixels,
             vision_hidden_dim=vision_hidden_dim,
             decode_embedding_dim=decode_embedding_dim,
+            do_resize=getattr(processor, "do_resize", True),
             request_size_overrides_engine_pixels=config.model_type
             not in ("qwen2_vl", "qwen2_5_vl"),
         )

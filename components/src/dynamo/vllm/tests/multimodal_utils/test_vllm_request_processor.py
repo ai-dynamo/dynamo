@@ -2694,7 +2694,13 @@ def test_qwen_handoff_applies_per_request_pixel_overrides(monkeypatch):
     assert captured["params"].max_pixels == 4096
 
 
-def _qwen_handoff(monkeypatch, engine_kwargs, request_kwargs, model_type="qwen2_5_vl"):
+def _qwen_handoff(
+    monkeypatch,
+    engine_kwargs,
+    request_kwargs,
+    model_type="qwen2_5_vl",
+    checkpoint_do_resize=True,
+):
     monkeypatch.setattr(
         qwen_mod.AutoImageProcessor,
         "from_pretrained",
@@ -2702,6 +2708,7 @@ def _qwen_handoff(monkeypatch, engine_kwargs, request_kwargs, model_type="qwen2_
             patch_size=14,
             merge_size=2,
             size={"shortest_edge": 3136, "longest_edge": 12845056},
+            do_resize=checkpoint_do_resize,
         ),
     )
     monkeypatch.setattr(
@@ -2844,6 +2851,40 @@ def test_qwen_handoff_request_size_with_engine_pixel_limits(
     )
 
     assert handoff["image_grid_thw"] == expected_grid
+
+
+@pytest.mark.parametrize(
+    "request_kwargs, expected_grid, expected_tokens",
+    [
+        pytest.param(
+            None,
+            [[1, 80, 140], [1, 4, 4]],
+            2800 + 4,
+            id="checkpoint_do_resize_off_ignores_engine_min_pixels",
+        ),
+        pytest.param(
+            {"do_resize": True},
+            [[1, 80, 140], [1, 32, 32]],
+            2800 + 256,
+            id="request_reenables_resize_over_checkpoint",
+        ),
+    ],
+)
+def test_qwen_handoff_uses_checkpoint_do_resize(
+    monkeypatch, request_kwargs, expected_grid, expected_tokens
+):
+    """A checkpoint's do_resize=False holds unless a kwarg overrides it."""
+    handoff = _qwen_handoff(
+        monkeypatch,
+        {"min_pixels": 200704},
+        request_kwargs,
+        model_type="qwen3_vl",
+        checkpoint_do_resize=False,
+    )
+    assert handoff == {
+        "image_grid_thw": expected_grid,
+        "embeddings_shape": [expected_tokens, 2048],
+    }
 
 
 def test_qwen_prefill_handoff_fails_fast_without_grid_metadata(monkeypatch):
