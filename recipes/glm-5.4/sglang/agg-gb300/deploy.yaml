@@ -1,0 +1,180 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Build this recipe's container/Dockerfile and select a cluster-accessible image
+# in the cluster Kustomization. See the recipe README for deployment instructions.
+apiVersion: resource.nvidia.com/v1beta1
+kind: ComputeDomain
+metadata:
+  name: glm54-sglang-agg-domain
+spec:
+  numNodes: 0
+  channel:
+    allocationMode: Single
+    resourceClaimTemplate:
+      name: glm54-sglang-agg-channel
+---
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: glm54-sglang-agg
+spec:
+  backendFramework: sglang
+  components:
+    - name: Frontend
+      type: frontend
+      runtimeVersionOverride: "1.9.0"
+      replicas: 1
+      podTemplate:
+        spec:
+          containers:
+            - name: main
+              image: dynamo-glm54-sglang:20261223
+              imagePullPolicy: IfNotPresent
+              command: [python3]
+              args:
+                - -m
+                - dynamo.frontend
+                - --http-port
+                - "8000"
+                - --router-mode
+                - round-robin
+                - --dyn-chat-processor
+                - dynamo
+              env:
+                - name: HF_HUB_OFFLINE
+                  value: "1"
+                - name: TRANSFORMERS_OFFLINE
+                  value: "1"
+
+    - name: Worker
+      type: worker
+      runtimeVersionOverride: "1.9.0"
+      replicas: 1
+      sharedMemorySize: 64Gi
+      podTemplate:
+        spec:
+          resourceClaims:
+            - name: compute-domain-channel
+              resourceClaimTemplateName: glm54-sglang-agg-channel
+          containers:
+            - name: main
+              image: dynamo-glm54-sglang:20261223
+              imagePullPolicy: IfNotPresent
+              command: [python3]
+              args:
+                - -m
+                - dynamo.sglang
+                - --model-path
+                - $(MODEL_NAME)
+                - --served-model-name
+                - $(SERVED_MODEL_NAME)
+                - --trust-remote-code
+                - --host
+                - 0.0.0.0
+                - --tp-size
+                - "4"
+                - --context-length
+                - "32768"
+                - --max-running-requests
+                - "4"
+                - --chunked-prefill-size
+                - "32768"
+                - --mem-fraction-static
+                - "0.88"
+                - --detokenizer-worker-num
+                - "4"
+                - --reasoning-parser
+                - glm45
+                - --dyn-tool-call-parser
+                - glm47
+                - --dyn-reasoning-parser
+                - glm45
+              securityContext:
+                runAsUser: 0
+                runAsGroup: 0
+                capabilities:
+                  add: [IPC_LOCK, SYS_PTRACE, SYS_RESOURCE]
+              resources:
+                requests:
+                  cpu: "16"
+                  memory: 512Gi
+                  ephemeral-storage: 100Gi
+                  nvidia.com/gpu: "4"
+                limits:
+                  cpu: "64"
+                  memory: 800Gi
+                  ephemeral-storage: 200Gi
+                  nvidia.com/gpu: "4"
+                claims:
+                  - name: compute-domain-channel
+              volumeMounts:
+                - name: shared-model-cache
+                  mountPath: /shared-model-cache
+                  readOnly: true
+                - name: runtime-cache
+                  mountPath: /runtime-cache
+              env:
+                - name: MODEL_NAME
+                  value: /shared-model-cache/hub/models--zai-org--GLM-5.4/snapshots/e123c583d8cea643b7fec941d9b4b925a4ca4c2b
+                - name: SERVED_MODEL_NAME
+                  value: zai-org/GLM-5.4
+                - name: DYN_FORWARDPASS_METRIC_PORT
+                  value: ""  # Empty disables the forward-pass metric server.
+                - name: HF_HOME
+                  value: /shared-model-cache
+                - name: HF_HUB_CACHE
+                  value: /shared-model-cache/hub
+                - name: HF_MODULES_CACHE
+                  value: /runtime-cache/hf-modules
+                - name: HF_HUB_OFFLINE
+                  value: "1"
+                - name: TRANSFORMERS_OFFLINE
+                  value: "1"
+                - name: HF_HUB_DISABLE_TELEMETRY
+                  value: "1"
+                - name: PYTHONUNBUFFERED
+                  value: "1"
+                - name: XDG_CACHE_HOME
+                  value: /runtime-cache/xdg
+                - name: TORCH_HOME
+                  value: /runtime-cache/torch
+                - name: TORCH_EXTENSIONS_DIR
+                  value: /runtime-cache/torch-extensions
+                - name: TRITON_CACHE_DIR
+                  value: /runtime-cache/triton
+                - name: FLASHINFER_CACHE_DIR
+                  value: /runtime-cache/flashinfer
+                - name: SGLANG_CACHE_DIR
+                  value: /runtime-cache/sglang
+                - name: NCCL_P2P_LEVEL
+                  value: NVL
+                - name: NCCL_MNNVL_ENABLE
+                  value: "1"
+                - name: NCCL_CUMEM_ENABLE
+                  value: "1"
+                - name: NCCL_NVLS_ENABLE
+                  value: "1"
+                - name: NCCL_DEBUG
+                  value: WARN
+                - name: SGLANG_WARMUP_TIMEOUT
+                  value: "1800"
+          volumes:
+            - name: shared-model-cache
+              persistentVolumeClaim:
+                claimName: shared-model-cache
+            - name: runtime-cache
+              emptyDir:
+                sizeLimit: 128Gi

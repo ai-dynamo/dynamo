@@ -386,6 +386,9 @@ navigation:
             skip-slug: true
             collapsed: true
             contents:
+              - page: GLM-5.4
+                path: pages/recipes/model-recipes/glm-5-4.mdx
+                slug: glm-5-4
               - page: GLM-5.3-Flash
                 path: pages/recipes/model-recipes/glm-5-3-flash.mdx
                 slug: glm-5-3-flash
