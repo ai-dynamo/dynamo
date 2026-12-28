@@ -8,6 +8,9 @@ See the [Dynamo verification scores](../../docs/fern/pages/reference/general/too
 for recorded Custom and BFCL results by model and Dynamo backend, including
 sidecars. The tables are updated manually for each release and identify the
 Dynamo build under test separately from the verifier commit.
+The initial scorecard searches all recorded nightlies for each model, backend,
+and suite's latest valid result; source IDs preserve its actual date, build,
+and verifier revision.
 
 ## Prerequisites
 
