@@ -24,6 +24,10 @@ from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.v1.engine.exceptions import EngineDeadError
 
 import dynamo.vllm.handlers as mod
+from dynamo.common.constants import (
+    KV_HINT_TRANSFER_CAPABILITY_KEY,
+    KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY,
+)
 from dynamo.common.memory.multimodal_embedding_cache_manager import (
     MultimodalEmbeddingCacheManager,
 )
@@ -201,14 +205,28 @@ def _make_engine_response(request_id: str = "req-1", finished: bool = True):
         ("DECODE", mod.WorkerType.Decode),
     ],
 )
+@pytest.mark.parametrize("launch_size,current_size", [(1, 1), (4, 2)])
 def test_lora_discovery_publishes_engine_generate_capability(
-    disaggregation_mode, expected_worker_type
+    disaggregation_mode, expected_worker_type, launch_size, current_size
 ):
     config = _make_config(disaggregation_mode=disaggregation_mode)
     handler = _make_handler(config)
     handler.config = config
     handler.generate_endpoint = MagicMock()
-    handler.dp_range = (0, 1)
+    handler.dp_range = (0, current_size)
+    handler.launch_dp_range = (0, launch_size)
+    config.engine_args.kv_transfer_config = SimpleNamespace(
+        kv_connector_extra_config={
+            "secondary_tiers": [
+                {
+                    "type": "custom",
+                    "router_capabilities": [KV_HINT_TRANSFER_CAPABILITY_KEY],
+                    "control_advertise_host": "worker-a",
+                    "control_ports": [24000 + rank for rank in range(launch_size)],
+                }
+            ]
+        }
+    )
     handler.model_max_len = 4096
     handler.config.route_to_encoder = False
     handler.config.engine_args.max_loras = 2
@@ -225,7 +243,6 @@ def test_lora_discovery_publishes_engine_generate_capability(
     with (
         patch.object(mod, "ModelRuntimeConfig", return_value=runtime_config),
         patch.object(mod, "apply_data_parallel_runtime_config"),
-        patch.object(mod, "publish_kv_hint_capabilities"),
         patch.object(mod, "publish_vllm_token_budget"),
         patch.object(mod, "state_agent_settings", return_value=None),
         patch.object(mod, "get_configured_kv_event_block_size", return_value=16),
@@ -239,6 +256,15 @@ def test_lora_discovery_publishes_engine_generate_capability(
     ):
         asyncio.run(handler._register_lora_discovery("adapter-v1", 42))
 
+    runtime_config.set_engine_specific.assert_any_call(
+        KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY,
+        json.dumps(
+            {
+                str(rank): f"tcp://worker-a:{24000 + rank}"
+                for rank in range(current_size)
+            }
+        ),
+    )
     runtime_config.set_engine_specific.assert_any_call(
         "vllm_structured_output_backend", '"auto"'
     )

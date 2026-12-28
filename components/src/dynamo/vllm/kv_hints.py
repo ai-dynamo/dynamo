@@ -229,10 +229,21 @@ def _publish_kv_transfer_hint_capability(
     dp_range: tuple[int, int] = (0, 1),
     *,
     publish_source_endpoints: bool = True,
+    source_dp_range: tuple[int, int] | None = None,
 ) -> None:
     """Publish vLLM's TRANSFER capability and runtime metadata."""
-    sources = resolve_kv_transfer_hint_sources(engine_args, worker_type, dp_range)
+    sources = resolve_kv_transfer_hint_sources(
+        engine_args,
+        worker_type,
+        source_dp_range if source_dp_range is not None else dp_range,
+    )
     if sources is None:
+        return
+    start, size = dp_range
+    sources = {
+        rank: source for rank, source in sources.items() if start <= rank < start + size
+    }
+    if not sources:
         return
     transfer_hint_worker_type = next(iter(sources.values())).worker_type
 
@@ -265,6 +276,7 @@ def publish_kv_hint_capabilities(
     dp_range: tuple[int, int] = (0, 1),
     *,
     publish_source_endpoints: bool = True,
+    source_dp_range: tuple[int, int] | None = None,
 ) -> None:
     """Publish each versioned KV hint capability that vLLM supports."""
     _publish_kv_transfer_hint_capability(
@@ -273,4 +285,5 @@ def publish_kv_hint_capabilities(
         worker_type,
         dp_range,
         publish_source_endpoints=publish_source_endpoints,
+        source_dp_range=source_dp_range,
     )

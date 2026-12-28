@@ -246,3 +246,29 @@ async def test_deferred_logger_starts_with_fresh_metrics_state(monkeypatch):
         call(5, kv_used_blocks=100),
         call(5, kv_used_blocks=0),
     ]
+
+
+def test_scale_restores_dynamo_stat_callbacks_for_added_rank(monkeypatch):
+    gauges = Mock()
+    inner = Mock()
+    monkeypatch.setattr(publisher_mod, "WorkerMetricsPublisher", lambda: inner)
+    factory = StatLoggerFactory(endpoint=None, component_gauges=gauges)
+    factory.create_stat_logger(0)
+    factory.create_stat_logger(1)
+    factory.set_num_gpu_blocks_all(128)
+    default_logger = object()
+    manager = SimpleNamespace(engine_indexes=[0, 1, 2], stat_loggers=[default_logger])
+    engine = SimpleNamespace(
+        log_stats=True, logger_manager=manager, vllm_config=SimpleNamespace()
+    )
+
+    factory.restore_after_scale(engine)
+    manager.stat_loggers[-1].record(
+        SimpleNamespace(kv_cache_usage=0.5), None, engine_idx=2
+    )
+
+    assert manager.stat_loggers[0] is default_logger
+    assert factory.created_loggers[2].num_gpu_block == 128
+    gauges.set_total_blocks.assert_called_with("2", 128)
+    gauges.set_gpu_cache_usage.assert_called_with("2", 0.5)
+    inner.publish.assert_called_with(2, kv_used_blocks=64)

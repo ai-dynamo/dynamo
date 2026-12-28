@@ -1222,7 +1222,6 @@ impl DataParallelRange {
     }
 }
 
-/// Removes `key` from `runtime_config`, returning `default` when the card omits it.
 fn take_data_parallel_field(
     runtime_config: &mut serde_json::Map<String, serde_json::Value>,
     key: &str,
@@ -1517,11 +1516,6 @@ fn model_with_updated_data_parallel_range(
     range: DataParallelRange,
 ) -> Result<DiscoveryInstance> {
     range.validate()?;
-    let (_, _, existing_range) = model_card_without_mutable_fields(existing)?;
-    if range == existing_range {
-        return Ok(existing.clone());
-    }
-
     let mut candidate = existing.clone();
     let DiscoveryInstance::Model { card_json, .. } = &mut candidate else {
         anyhow::bail!("model data-parallel range update requires a model discovery instance")
@@ -1530,6 +1524,16 @@ fn model_with_updated_data_parallel_range(
         .get_mut("runtime_config")
         .and_then(serde_json::Value::as_object_mut)
         .context("model card is missing runtime_config")?;
+    let current_start = take_data_parallel_field(runtime_config, "data_parallel_start_rank", 0)?;
+    let current_size = take_data_parallel_field(runtime_config, "data_parallel_size", 1)?;
+    if range
+        == (DataParallelRange {
+            start_rank: current_start,
+            size: current_size,
+        })
+    {
+        return Ok(existing.clone());
+    }
     runtime_config.insert(
         "data_parallel_start_rank".to_string(),
         range.start_rank.into(),

@@ -588,7 +588,7 @@ impl Discovery for KubeDiscoveryClient {
                                         "data_parallel_size".into(),
                                         update.data_parallel_size.into(),
                                     );
-                                    Some(("model_taints_updated", id))
+                                    Some(("model_runtime_updated", id))
                                 } else {
                                     None
                                 }
@@ -1006,7 +1006,7 @@ mod tests {
         while !matches!(contract::next(&mut events).await, DiscoveryEvent::Resync(_)) {}
         let grown = DiscoveryEvent::ModelRuntimeUpdated(ModelRuntimeUpdate {
             id: id.clone(),
-            taints: vec!["new".to_string()],
+            taints: vec!["old".to_string()],
             data_parallel_start_rank: 0,
             data_parallel_size: 3,
         });

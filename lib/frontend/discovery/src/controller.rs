@@ -3096,10 +3096,22 @@ mod tests {
 
     #[tokio::test]
     async fn inventory_tracks_runtime_updates_without_rebuilding() {
-        let (host, _starts) = FakeHost::new();
+        let (host, mut starts) = FakeHost::new();
         let mut controller = ModelDiscoveryController::new(host.clone());
         let worker = instance(1, "first");
-        controller.apply_added(worker.clone());
+        controller.apply_event(
+            DiscoveryEvent::Added(discovery_instance(&worker)),
+            &NamespaceFilter::Global,
+        );
+        let worker = controller.desired[&worker.key].clone();
+        controller.start_queued_builds();
+        starts.recv().await.unwrap();
+        host.release.add_permits(1);
+        finish_build(&mut controller).await;
+        let mut adapter = worker.clone();
+        adapter.mcid.model_suffix = Some("adapter".to_string());
+        adapter.key = adapter.mcid.to_path();
+        controller.apply_added(adapter.clone());
         for (start, size) in [(0, 3), (1, 1)] {
             let update = ModelRuntimeUpdate {
                 id: worker.mcid.clone(),
@@ -3107,8 +3119,16 @@ mod tests {
                 data_parallel_start_rank: start,
                 data_parallel_size: size,
             };
-            assert!(controller.apply_runtime_update(update.clone()));
-            assert!(!controller.apply_runtime_update(update.clone()));
+            assert!(controller.apply_event(
+                DiscoveryEvent::ModelRuntimeUpdated(update.clone()),
+                &NamespaceFilter::Global
+            ));
+            assert!(!controller.apply_event(
+                DiscoveryEvent::ModelRuntimeUpdated(update.clone()),
+                &NamespaceFilter::Global
+            ));
+            controller.start_queued_builds();
+            assert!(starts.try_recv().is_err());
             let observation = host.inventory.snapshot().pop().unwrap().1;
             assert_eq!(
                 observation.workers[&1].data_parallel_rank_range(),
@@ -3118,13 +3138,21 @@ mod tests {
                 observation.workers[&1].taints,
                 HashSet::from(["draining".to_string()])
             );
-            assert_eq!(observation.state, WorkerGroupState::Pending);
+            assert_eq!(observation.state, WorkerGroupState::Ready);
             let mut ignored = update.clone();
             ignored.id.instance_id = 99;
             assert!(!controller.apply_runtime_update(ignored));
             let mut ignored = update;
             ignored.id.model_suffix = Some("adapter".to_string());
-            assert!(!controller.apply_runtime_update(ignored));
+            let original_adapter = controller.desired[&adapter.key].card.clone();
+            assert!(!controller.apply_event(
+                DiscoveryEvent::ModelRuntimeUpdated(ignored),
+                &NamespaceFilter::Global
+            ));
+            assert_eq!(
+                controller.desired[&adapter.key].card.runtime_config,
+                original_adapter.runtime_config
+            );
         }
 
         let mut current = worker.clone();
@@ -3133,9 +3161,11 @@ mod tests {
             DiscoveryEvent::Resync(vec![discovery_instance(&current)]),
             &NamespaceFilter::Global,
         );
+        controller.start_queued_builds();
+        assert!(starts.try_recv().is_err());
         let observation = host.inventory.snapshot().pop().unwrap().1;
         assert_eq!(observation.workers[&1].data_parallel_rank_range(), Ok(0..2));
-        assert_eq!(host.starts.load(Ordering::SeqCst), 0);
+        assert_eq!(host.starts.load(Ordering::SeqCst), 1);
         assert_eq!(host.removed_groups.load(Ordering::SeqCst), 0);
     }
 

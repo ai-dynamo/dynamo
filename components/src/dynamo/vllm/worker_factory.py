@@ -2632,6 +2632,7 @@ class WorkerFactory:
         )
         lifecycle.handler = handler
         handler.add_temp_dir(prometheus_temp_dir)
+        handler.restore_stat_loggers = factory.restore_after_scale
 
         # Set up KV event publisher for prefix caching if enabled
         kv_publishers = await self._setup_kv_routing(
@@ -2923,6 +2924,7 @@ class WorkerFactory:
         )
         lifecycle.handler = handler
         handler.add_temp_dir(prometheus_temp_dir)
+        handler.restore_stat_loggers = factory.restore_after_scale
 
         # Set up KV event publishers for prefix caching if enabled (one per dp_rank)
         kv_publishers = await self._setup_kv_routing(

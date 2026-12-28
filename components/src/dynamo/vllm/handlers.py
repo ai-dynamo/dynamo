@@ -1116,7 +1116,7 @@ def _is_post_scale_operational_error(error: Exception) -> bool:
     return type(error) is Exception or isinstance(error, (RuntimeError, OSError))
 
 
-def _reconcile_dp_rank_sources(handler, dp_range: tuple[int, int]) -> list[str]:
+async def _reconcile_dp_rank_sources(handler, dp_range: tuple[int, int]) -> list[str]:
     """Match the worker's per-rank KV event publishers and FPM relays to ``dp_range``.
 
     Startup builds both for the launch-time range. Routers and the FPM tracker
@@ -1138,9 +1138,22 @@ def _reconcile_dp_rank_sources(handler, dp_range: tuple[int, int]) -> list[str]:
         added = [rank for rank in ranks if rank not in publishers]
         if added:
             try:
-                publishers.update(
-                    handler.start_kv_publishers(vllm_config, dp_ranks=added) or {}
-                )
+                started = handler.start_kv_publishers(vllm_config, dp_ranks=added) or {}
+                for rank, publisher in started.items():
+                    try:
+                        await asyncio.wait_for(publisher.ready(), timeout=30)
+                    except Exception as err:
+                        publisher.shutdown()
+                        if not _is_post_scale_operational_error(err):
+                            logger.exception(
+                                "[ElasticEP] Unexpected KV publisher readiness error"
+                            )
+                            raise
+                        errors.append(
+                            f"failed to start KV event publisher for DP rank {rank}: {err}"
+                        )
+                    else:
+                        publishers[rank] = publisher
             except Exception as err:
                 if not _is_post_scale_operational_error(err):
                     logger.exception(
@@ -1233,13 +1246,13 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         self.runtime = runtime
         self.engine_client = engine
         self.default_sampling_params = default_sampling_params
-        # Keyed by DP rank.
         self.kv_publishers: dict[int, KvEventPublisher] | None = None
         self.fpm_relays: list | None = None
         # Set by the worker factory with the publishers and relays, so an
         # Elastic EP scale can start them for a new DP range.
         self.start_kv_publishers: Callable[..., dict | None] | None = None
         self.start_fpm_relays: Callable[..., list | None] | None = None
+        self.restore_stat_loggers: Callable[..., None] | None = None
         self.generate_endpoint = generate_endpoint
         self.config = config
         self.engine_monitor = VllmEngineMonitor(runtime, engine, shutdown_event)
@@ -1287,6 +1300,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         self.use_vllm_tokenizer = use_vllm_tokenizer
 
         self.dp_range = get_dp_range_for_worker(self.engine_client.vllm_config)
+        self.launch_dp_range = self.dp_range
         self._pause_controller = VllmEnginePauseController(self.engine_client)
         self._pause_lock = asyncio.Lock()
         self._multimodal_request_processor = VllmMultimodalRequestProcessor(
@@ -1682,7 +1696,20 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                 return response
             # The engine has already scaled, so a failure from here on is still
             # a success, reported as a warning.
-            warnings = _reconcile_dp_rank_sources(self, self.dp_range)
+            warnings = await _reconcile_dp_rank_sources(self, self.dp_range)
+            if (
+                self.dp_range[1] > old_dp_range[1]
+                and self.restore_stat_loggers is not None
+            ):
+                try:
+                    self.restore_stat_loggers(self.engine_client)
+                except Exception as err:
+                    if not _is_post_scale_operational_error(err):
+                        logger.exception(
+                            "[ElasticEP] Unexpected stat logger startup error"
+                        )
+                        raise
+                    warnings.append(f"failed to restore Dynamo stat loggers: {err}")
             if (
                 self.dp_range[1] > old_dp_range[1]
                 and state_agent_settings(self.config) is not None
@@ -2482,6 +2509,10 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         if dp_rank is None:
             return None
         if dp_rank < self.dp_range[0] or dp_rank >= self.dp_range[0] + self.dp_range[1]:
+            if self.dp_range != self.launch_dp_range:
+                raise InvalidArgument(
+                    f"DP rank {dp_rank} is outside the worker's current range {self.dp_range} after Elastic EP scaling"
+                )
             logger.warning(
                 f"Received DP rank {dp_rank} is out of range [{self.dp_range[0]} - {self.dp_range[0] + self.dp_range[1]}), fallback to vLLM internal DP selection"
             )
@@ -2708,6 +2739,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             self.config.engine_args,
             lora_worker_type,
             self.dp_range,
+            source_dp_range=self.launch_dp_range,
             publish_source_endpoints=state_agent_settings(self.config) is None,
         )
         runtime_config.context_length = self.model_max_len

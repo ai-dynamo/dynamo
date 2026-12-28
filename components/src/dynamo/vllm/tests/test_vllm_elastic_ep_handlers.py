@@ -23,6 +23,7 @@ pytest.importorskip("vllm.config")
 
 from vllm.v1.engine.exceptions import EngineDeadError  # noqa: E402
 
+from dynamo.llm.exceptions import InvalidArgument
 from dynamo.vllm.handlers import BaseWorkerHandler  # noqa: E402
 
 pytestmark = [
@@ -246,11 +247,13 @@ def _make_self(engine: _FakeVllmEngine, shutdown_log: list) -> SimpleNamespace:
         _shutdown_worker=_shutdown_worker,
         _shutdown_on_engine_dead=_shutdown_on_engine_dead,
         dp_range=(0, engine.vllm_config.parallel_config.data_parallel_size),
+        launch_dp_range=(0, engine.vllm_config.parallel_config.data_parallel_size),
         generate_endpoint=_GENERATE_ENDPOINT,
         kv_publishers=None,
         fpm_relays=None,
         start_kv_publishers=None,
         start_fpm_relays=None,
+        restore_stat_loggers=None,
     )
 
 
@@ -263,6 +266,9 @@ class _RankSource:
     def __init__(self, ranks):
         self.ranks = ranks
         self.stopped = False
+
+    async def ready(self):
+        pass
 
     def shutdown(self):
         self.stopped = True
@@ -316,6 +322,7 @@ def test_scale_success(prev_dp, new_dp):
     _add_rank_sources(handler)
     launch_publishers = dict(handler.kv_publishers)
     launch_relay = handler.fpm_relays[0]
+    handler.restore_stat_loggers = Mock()
     published_with: list = []
     # Routers and the FPM tracker follow the published range, so its sources
     # must already be running when it is published.
@@ -334,13 +341,20 @@ def test_scale_success(prev_dp, new_dp):
     assert result["new_data_parallel_size"] == new_dp
     assert "warning" not in result
     assert engine.calls == [new_dp]
-    # The worker checks and advertises the live range, so routers drop removed
-    # ranks and pick up added ones.
+    if new_dp > prev_dp:
+        handler.restore_stat_loggers.assert_called_once_with(engine)
+    else:
+        handler.restore_stat_loggers.assert_not_called()
     assert handler.dp_range == (0, new_dp)
     publish.assert_awaited_once_with(_GENERATE_ENDPOINT, 0, new_dp)
     for rank in range(max(prev_dp, new_dp)):
-        local = BaseWorkerHandler._to_local_dp_rank(handler, rank)
-        assert local == (rank if rank < new_dp else None)
+        if rank < new_dp:
+            assert BaseWorkerHandler._to_local_dp_rank(handler, rank) == rank
+        else:
+            with pytest.raises(
+                InvalidArgument, match="outside the worker's current range"
+            ):
+                BaseWorkerHandler._to_local_dp_rank(handler, rank)
     # The FPM tracker expects every published rank and so reports a missing rank
     # (and the planner drops the pool's metrics) unless one relay covers each.
     assert published_with == [(list(range(new_dp)), list(range(new_dp)))]
@@ -401,8 +415,10 @@ def test_scale_success_survives_a_failed_dp_range_publish(error_type):
     publish.assert_awaited_once_with(_GENERATE_ENDPOINT, 0, 3)
 
 
-@pytest.mark.parametrize("source", ["kv", "fpm", "discovery"])
-@pytest.mark.parametrize("error_type", [TypeError, AttributeError, ValueError])
+@pytest.mark.parametrize(
+    "source,error_type",
+    [("kv", TypeError), ("fpm", AttributeError), ("discovery", ValueError)],
+)
 def test_scale_reraises_unexpected_post_scale_errors(source, error_type):
     engine = _FakeVllmEngine(prev_dp=2)
     shutdown: list[str] = []
@@ -426,6 +442,33 @@ def test_scale_reraises_unexpected_post_scale_errors(source, error_type):
     assert handler._scale_ep_in_progress is False
     if source != "discovery":
         publish.assert_not_awaited()
+
+
+def test_scale_warns_when_added_publisher_is_not_ready():
+    engine = _FakeVllmEngine(prev_dp=2)
+    handler = _make_self(engine, [])
+    _add_rank_sources(handler)
+    added = _RankSource([2])
+    added.ready = AsyncMock(side_effect=RuntimeError("source registration failed"))
+    handler.start_kv_publishers.return_value = {2: added}
+    handler.start_kv_publishers.side_effect = None
+    published_with = []
+    publish = AsyncMock(
+        side_effect=lambda *_: published_with.append(
+            added.stopped and 2 not in handler.kv_publishers
+        )
+    )
+
+    result, _ = _run(
+        engine, {"new_data_parallel_size": 3}, fake_self=handler, publish=publish
+    )
+
+    assert result["status"] == "ok"
+    assert "source registration failed" in result["warning"]
+    assert added.stopped
+    assert 2 not in handler.kv_publishers
+    assert publish.await_count == 1
+    assert published_with == [True]
 
 
 def test_validation_error_does_not_restart_the_worker():

@@ -1406,6 +1406,10 @@ class KvEventPublisher:
 
     ...
 
+    async def ready(self) -> None:
+        """Wait for local publication and discovery initialization."""
+        ...
+
     def __init__(
         self,
         endpoint: Endpoint,

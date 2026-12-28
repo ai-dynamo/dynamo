@@ -6,8 +6,7 @@ use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
 use dynamo_model_card::local_model::{
     LocalModel, register_model_card,
     update_model_data_parallel_range as update_model_data_parallel_range_rs,
-    update_model_taints as update_model_taints_rs,
-    validate_data_parallel_range,
+    update_model_taints as update_model_taints_rs, validate_data_parallel_range,
 };
 use dynamo_runtime::discovery::EventTransportKind;
 use dynamo_runtime::distributed::{DiscoveryBackend, DistributedConfig, RequestPlaneMode};
