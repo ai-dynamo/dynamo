@@ -1059,12 +1059,19 @@ mod tests {
         let registry = prometheus::Registry::new();
         RoutingOverheadMetrics::register(&registry, 42).unwrap();
         let histogram = &RoutingOverheadMetrics::get().unwrap().shared_cache_match;
-        assert!(
-            registry
-                .gather()
+        let families = registry.gather();
+        let labels = |name| {
+            families
                 .iter()
-                .any(|f| f.name() == "dynamo_router_overhead_shared_cache_match_seconds")
-        );
+                .find(|f| f.name() == name)
+                .unwrap()
+                .get_metric()[0]
+                .get_label()
+        };
+        assert!(labels("dynamo_router_overhead_shared_cache_match_seconds").is_empty());
+        let query_labels = labels("dynamo_router_overhead_shared_cache_query_ms");
+        assert_eq!(query_labels.len(), 1);
+        assert_eq!(query_labels[0].name(), "router_id");
         let cache = HicacheSharedKvCache::new(runtime_watch_with_config(mooncake_config()));
         let before = histogram.get_sample_count();
         assert_eq!(hits(&cache).await, 0);

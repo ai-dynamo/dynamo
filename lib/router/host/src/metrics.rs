@@ -350,7 +350,7 @@ static ROUTING_OVERHEAD_METRICS: OnceLock<RoutingOverheadMetrics> = OnceLock::ne
 
 impl RoutingOverheadMetrics {
     /// Register routing overhead histograms with the given registry and store for later use.
-    /// Metric names: `dynamo_router_overhead_*` with const label `router_id=instance_id`.
+    /// The millisecond histograms carry `router_id`. The local match histogram has no labels.
     /// Called during frontend HTTP service setup (`service_v2.rs`), so these metrics
     /// are served on the frontend's own port (default 8000). Not available in the
     /// standalone router, which has no frontend HTTP server.
@@ -406,10 +406,16 @@ impl RoutingOverheadMetrics {
                 async_buckets,
             )
             .expect("overhead_shared_cache_query_ms");
-            let shared_cache_match = make(
-                routing_overhead::SHARED_CACHE_MATCH_SECONDS,
-                "Time in seconds matching page hashes against the local HiCache index",
-                prometheus::exponential_buckets(1e-6, 3.0, 10).unwrap(),
+            let shared_cache_match = prometheus::Histogram::with_opts(
+                HistogramOpts::new(
+                    format!(
+                        "{}_{}",
+                        name_prefix::ROUTER,
+                        routing_overhead::SHARED_CACHE_MATCH_SECONDS
+                    ),
+                    "Time in seconds matching page hashes against the local HiCache index",
+                )
+                .buckets(prometheus::exponential_buckets(1e-6, 3.0, 10).unwrap()),
             )
             .expect("overhead_shared_cache_match_seconds");
             let shared_cache_errors_total = {

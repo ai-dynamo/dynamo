@@ -184,6 +184,17 @@ mod tests {
             families.iter().map(|f| f.get_metric().len()).sum::<usize>(),
             9
         );
+        for family in &families {
+            let filtered = family.name() == "dynamo_router_shared_cache_events_filtered_total";
+            for sample in family.get_metric() {
+                let labels = sample.get_label();
+                assert_eq!(labels.len(), if filtered { 2 } else { 1 });
+                assert!(labels.iter().any(|label| label.name() == labels::ROUTER_ID));
+                if filtered {
+                    assert!(labels.iter().any(|label| label.name() == labels::REASON));
+                }
+            }
+        }
         let subscription = || Subscription {
             metrics: Some(&metrics),
             ..Default::default()
