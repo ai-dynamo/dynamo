@@ -27,9 +27,11 @@ from dynamo.planner.errors import (
     DuplicateSubComponentError,
     DynamoGraphDeploymentNotFoundError,
     PowerAnnotationMissingError,
+    ReplicaTargetChangedError,
     RolloutFailedError,
     SubComponentNotFoundError,
 )
+from dynamo.planner.tests.scaling_adapter_stubs import owned_scaling_adapter
 
 
 class _StatefulScalingAPI:
@@ -381,6 +383,26 @@ def test_update_dgd_replicas_directly(k8s_api, mock_custom_api):
         _return_http_data_only=True,
         collection_formats={},
     )
+
+
+def test_update_dgd_replicas_directly_checks_expected_replicas(
+    k8s_api, mock_custom_api
+):
+    mock_custom_api.get_namespaced_custom_object.return_value = {
+        "metadata": {"name": "test-deployment", "resourceVersion": "43"},
+        "spec": {"components": [{"name": "test-component", "replicas": 4}]},
+    }
+
+    with pytest.raises(ReplicaTargetChangedError, match="expected 8, found 4"):
+        k8s_api.update_dgd_replicas_directly(
+            "test-deployment", "test-component", 6, expected_replicas=8
+        )
+    mock_custom_api.api_client.call_api.assert_not_called()
+
+    k8s_api.update_dgd_replicas_directly(
+        "test-deployment", "test-component", 3, expected_replicas=4
+    )
+    mock_custom_api.api_client.call_api.assert_called_once()
 
 
 def test_update_dgd_replicas_directly_rejects_scaling_adapter_opt_in(
@@ -813,29 +835,6 @@ def _stable_worker_dgd(
     }
 
 
-def _owned_scaling_adapter(
-    component_name: str, *, replicas: int, dgd_name: str = "test-deployment"
-) -> Dict[str, Any]:
-    return {
-        "metadata": {
-            "name": f"{dgd_name}-{component_name.lower()}",
-            "ownerReferences": [
-                {
-                    "apiVersion": "nvidia.com/v1beta1",
-                    "kind": "DynamoGraphDeployment",
-                    "name": dgd_name,
-                    "uid": "dgd-uid",
-                    "controller": True,
-                }
-            ],
-        },
-        "spec": {
-            "replicas": replicas,
-            "dgdRef": {"name": dgd_name, "componentName": component_name},
-        },
-    }
-
-
 def _make_pod(
     name: str,
     *,
@@ -970,7 +969,7 @@ async def test_wait_exclude_planner_uses_adapter_target_after_cold_restart(k8s_a
             },
         },
     }
-    adapter = _owned_scaling_adapter("worker", replicas=0)
+    adapter = owned_scaling_adapter("worker", replicas=0)
     with (
         patch.object(k8s_api, "get_graph_deployment", return_value=deployment),
         patch.object(

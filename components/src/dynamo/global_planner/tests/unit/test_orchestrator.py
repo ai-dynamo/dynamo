@@ -10,6 +10,8 @@ Kubernetes, no runtime — which previews how offline replay plugs a non-K8s
 backend into the same orchestrator, including the ``use_lock`` toggle.
 """
 
+from unittest.mock import AsyncMock
+
 import pytest
 
 from dynamo.global_planner.capacity_manager import CapacityManager, PoolSpec
@@ -17,6 +19,7 @@ from dynamo.global_planner.orchestrator import Orchestrator
 from dynamo.global_planner.priority import PriorityConfig, PriorityResolver
 from dynamo.planner import SubComponentType, TargetReplica
 from dynamo.planner.connectors.protocol import ScaleStatus
+from dynamo.planner.errors import ReplicaTargetChangedError
 
 pytestmark = [
     pytest.mark.gpu_0,
@@ -174,6 +177,27 @@ def test_below_floor_scale_up_respects_ceiling():
     result = _mediate(orch, "ns/a", _targets(prefill=8), pools)  # 2 -> 9 GPUs
     assert not result.approved
     assert "exceeds ceiling (8)" in result.reject_message
+
+
+@pytest.mark.parametrize("desired, is_recovery", [(2, True), (3, False)])
+def test_below_floor_prefers_standalone_over_pairing_without_progress(
+    desired, is_recovery
+):
+    orch = _decider(max_total_gpus=18, min_total_gpus=15)
+    pools = {
+        "ns/a": {"prefill": PoolSpec("prefill", 1, 1)},
+        "ns/b": {"prefill": PoolSpec("prefill", 2, 2)},
+        "ns/c": {"prefill": PoolSpec("prefill", 2, 4)},
+    }
+    # Pending scale-downs. The 4-GPU pool widens the tolerance to 4, so without
+    # the check the 2-GPU pool is paired: 13 + 1 - 2 = 12 or 13 + 2 - 2 = 13 GPUs.
+    orch.update_intent_cache("ns/b", _targets(prefill=1), pools["ns/b"])
+    orch.update_intent_cache("ns/c", _targets(prefill=1), pools["ns/c"])
+
+    result = _mediate(orch, "ns/a", _targets(prefill=desired), pools)
+    assert result.approved
+    assert result.is_recovery is is_recovery
+    assert result.selected_partners == []
 
 
 def test_floor_rejects_unpaired_scale_down():
@@ -464,7 +488,7 @@ class FakeCapacityManager(CapacityManager):
             for key, pools in self.pools.items()
         }
 
-    async def scale(self, participant_id, targets, blocking):
+    async def scale(self, participant_id, targets, blocking, expected_replicas=None):
         for t in targets:
             st = t.sub_component_type.value
             if st in self.pools[participant_id]:
@@ -581,3 +605,65 @@ def test_is_authorized_explicit_and_implicit():
 
     implicit = _orch(FakeCapacityManager(), managed=None)
     assert implicit.is_authorized("anything")
+
+
+class ChangingCapacityManager(FakeCapacityManager):
+    """Before a write, another writer sets the prefill pool to the next target."""
+
+    def __init__(self, changes):
+        super().__init__()
+        self.changes = list(changes)
+        self.written = []
+
+    def observe(self, require_complete=False):
+        pools = super().observe(require_complete)
+        for participant_pools in pools.values():
+            for sub_type, spec in participant_pools.items():
+                spec.component_name = f"{sub_type}-svc"
+        return pools
+
+    async def scale(self, participant_id, targets, blocking, expected_replicas=None):
+        if self.changes:
+            self.pools[participant_id]["prefill"][0] = self.changes.pop(0)
+        current = self.pools[participant_id]["prefill"][0]
+        if expected_replicas and expected_replicas["prefill-svc"] != current:
+            raise ReplicaTargetChangedError(
+                "prefill-svc", expected_replicas["prefill-svc"], current
+            )
+        self.written.append([t.desired_replicas for t in targets])
+        await super().scale(participant_id, targets, blocking)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "changes, status, written",
+    [
+        # 8 -> 4: the request for 6 is now a scale-up, 12 -> 14 GPUs.
+        ([4], ScaleStatus.REJECTED, []),
+        # 8 -> 7: still a scale-down, so the second decision accepts it.
+        ([7], ScaleStatus.SUCCESS, [[6]]),
+        # Changes before each of the first two writes; the third attempt succeeds.
+        ([9, 7], ScaleStatus.SUCCESS, [[6]]),
+        ([10, 9, 8], ScaleStatus.REJECTED, []),
+    ],
+)
+async def test_recovery_step_decides_again_when_target_changes(
+    changes, status, written
+):
+    cm = ChangingCapacityManager(changes)
+    cm.add("default/a", prefill=8)
+    cm.add("default/b", prefill=8)
+    orch = _orch(cm, max_gpus=12)
+
+    out = await _submit(orch, "default/a", _targets(prefill=6))
+    assert out.status is status
+    assert cm.written == written
+
+
+@pytest.mark.asyncio
+async def test_only_recovery_steps_are_conditional():
+    cm = ChangingCapacityManager([])
+    cm.add("default/a", prefill=8)
+    cm.scale = AsyncMock()
+    await _submit(_orch(cm, max_gpus=12), "default/a", _targets(prefill=6))
+    assert cm.scale.await_args.kwargs["expected_replicas"] is None

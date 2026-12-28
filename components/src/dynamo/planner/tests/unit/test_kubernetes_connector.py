@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock, Mock, call, patch
 
 import pytest
 from kubernetes import client
+from kubernetes.client import ApiException
 
 from dynamo.planner.config.defaults import SubComponentType, TargetReplica
 from dynamo.planner.connectors.base import PlannerConnector
@@ -37,6 +38,7 @@ from dynamo.planner.errors import (
     ModelNameNotFoundError,
     PlannerError,
     PowerAnnotationMissingError,
+    ReplicaTargetChangedError,
     SubComponentNotFoundError,
 )
 from dynamo.planner.monitoring.dgd_services import (
@@ -3325,3 +3327,111 @@ def test_model_refresh_reads_registrations_and_pods_once(
     assert kubernetes_connector.get_model_name() == "registered-model"
     kubernetes_connector._list_worker_metadata_crs.assert_called_once()
     mock_kube_api.list_pods_for_graph.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_adapter", [True, False])
+async def test_set_component_replicas_checks_expected_replicas(
+    kubernetes_connector, mock_kube_api, with_adapter
+):
+    component = (
+        _adapter_component("worker", "decode", replicas=8)
+        if with_adapter
+        else _component("worker", "decode", replicas=4)
+    )
+    mock_kube_api.get_graph_deployment.return_value = _deployment(component)
+    mock_kube_api.is_deployment_ready.return_value = True
+    mock_kube_api.is_spec_generation_observed.return_value = True
+    mock_kube_api.get_service_scaling_adapter.return_value = _scaling_adapter(
+        "worker", replicas=4
+    )
+
+    async def scale(desired, expected):
+        await kubernetes_connector.set_component_replicas(
+            [
+                TargetReplica(
+                    sub_component_type=SubComponentType.DECODE,
+                    component_name="worker",
+                    desired_replicas=desired,
+                )
+            ],
+            blocking=False,
+            expected_replicas={"worker": expected},
+        )
+
+    # Decided at 8 replicas, but the target is 4 now: 6 would be a scale-up.
+    with pytest.raises(ReplicaTargetChangedError, match="expected 8, found 4"):
+        await scale(6, expected=8)
+    mock_kube_api.update_scaling_adapter_replicas.assert_not_called()
+    mock_kube_api.update_dgd_replicas_directly.assert_not_called()
+
+    await scale(3, expected=4)
+    if with_adapter:
+        mock_kube_api.update_scaling_adapter_replicas.assert_called_once_with(
+            "test-graph", "worker", 3, resource_version="101"
+        )
+    else:
+        mock_kube_api.update_dgd_replicas_directly.assert_called_once_with(
+            "test-graph", "worker", 3, expected_replicas=4
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [409, 422, 500])
+@pytest.mark.parametrize("with_adapter", [True, False])
+async def test_write_conflict_of_conditional_scale_reports_changed_target(
+    kubernetes_connector, mock_kube_api, with_adapter, status
+):
+    build = _adapter_component if with_adapter else _component
+    mock_kube_api.get_graph_deployment.return_value = _deployment(
+        build("worker", "decode", replicas=4)
+    )
+    mock_kube_api.is_deployment_ready.return_value = True
+    mock_kube_api.is_spec_generation_observed.return_value = True
+    mock_kube_api.get_service_scaling_adapter.return_value = _scaling_adapter(
+        "worker", replicas=4
+    )
+    error = ApiException(status=status)
+    mock_kube_api.update_scaling_adapter_replicas.side_effect = error
+    mock_kube_api.update_dgd_replicas_directly.side_effect = error
+    targets = [
+        TargetReplica(sub_component_type=SubComponentType.DECODE, desired_replicas=3)
+    ]
+
+    # A 422 from the adapter is a refused value, not a conflict.
+    is_conflict = status == 409 or (status == 422 and not with_adapter)
+    expected_error = ReplicaTargetChangedError if is_conflict else ApiException
+    with pytest.raises(expected_error):
+        await kubernetes_connector.set_component_replicas(
+            targets, blocking=False, expected_replicas={"worker": 4}
+        )
+    # Without a condition the error is unchanged.
+    with pytest.raises(ApiException):
+        await kubernetes_connector.set_component_replicas(targets, blocking=False)
+
+
+@pytest.mark.asyncio
+async def test_unready_recovery_checks_expected_replicas_after_refresh(
+    kubernetes_connector, mock_kube_api
+):
+    mock_kube_api.get_graph_deployment.return_value = _unready_recovery_deployment(
+        _adapter_component("worker", "decode", replicas=0)
+    )
+    mock_kube_api.is_deployment_ready.return_value = False
+    mock_kube_api.is_spec_generation_observed.return_value = True
+    mock_kube_api.get_service_scaling_adapter.side_effect = [
+        _scaling_adapter("worker", replicas=0),
+        _scaling_adapter("worker", replicas=1),
+    ]
+
+    with pytest.raises(ReplicaTargetChangedError, match="expected 0, found 1"):
+        await kubernetes_connector.set_component_replicas(
+            [
+                TargetReplica(
+                    sub_component_type=SubComponentType.DECODE, desired_replicas=1
+                )
+            ],
+            blocking=False,
+            expected_replicas={"worker": 0},
+        )
+    mock_kube_api.update_scaling_adapter_replicas.assert_not_called()

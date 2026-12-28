@@ -51,6 +51,7 @@ from dynamo.planner.errors import (
     GPUShapeUnavailableError,
     ModelNameNotFoundError,
     PlannerError,
+    ReplicaTargetChangedError,
     UserProvidedModelNameMismatchError,
 )
 from dynamo.planner.monitoring.dgd_services import (
@@ -1206,9 +1207,16 @@ class KubernetesConnector(PlannerConnector):
         return prefill_count, decode_count, all_stable
 
     async def set_component_replicas(
-        self, target_replicas: list[TargetReplica], blocking: bool = True
+        self,
+        target_replicas: list[TargetReplica],
+        blocking: bool = True,
+        expected_replicas: Optional[dict[str, int]] = None,
     ):
-        """Set the replicas for multiple components at once"""
+        """Set the replicas for multiple components at once
+
+        ``expected_replicas`` (component name -> replica target) makes the write
+        conditional: ``ReplicaTargetChangedError`` is raised if a target differs.
+        """
         if not target_replicas:
             raise EmptyTargetReplicasError()
 
@@ -1246,6 +1254,7 @@ class KubernetesConnector(PlannerConnector):
                     f"replica-target preflight failed: {type(exc).__name__}: {exc}"
                 )
             raise
+        self._check_expected_replicas(plans, expected_replicas)
 
         mutations = [
             plan
@@ -1398,6 +1407,7 @@ class KubernetesConnector(PlannerConnector):
                 )
             if rejection is not None:
                 return self._reject_not_ready_scaling(rejection)
+            self._check_expected_replicas(plans, expected_replicas)
             mutations = [
                 plan
                 for plan in plans
@@ -1416,11 +1426,24 @@ class KubernetesConnector(PlannerConnector):
                 plan.current_replicas,
                 plan.target.desired_replicas,
             )
-            self._write_preflighted_replica_target(
-                plan.service,
-                plan.target.desired_replicas,
-                plan.scaling_adapter,
-            )
+            try:
+                self._write_preflighted_replica_target(
+                    plan.service,
+                    plan.target.desired_replicas,
+                    plan.scaling_adapter,
+                    expected_replicas=(
+                        None if expected_replicas is None else plan.current_replicas
+                    ),
+                )
+            except ApiException as exc:
+                # 409: outdated resourceVersion. 422: failed JSON Patch test, which
+                # only the direct DGD write uses.
+                conflicts = (409, 422) if plan.scaling_adapter is None else (409,)
+                if expected_replicas is None or exc.status not in conflicts:
+                    raise
+                raise ReplicaTargetChangedError(
+                    plan.service.name, plan.current_replicas
+                ) from exc
             if startup_reduction:
                 with self._startup_scale_down_lock:
                     self._startup_scale_down_targets = {
@@ -1581,6 +1604,19 @@ class KubernetesConnector(PlannerConnector):
             )
         return plans
 
+    @staticmethod
+    def _check_expected_replicas(
+        plans: list[_ReplicaUpdatePlan], expected_replicas: Optional[dict[str, int]]
+    ) -> None:
+        if expected_replicas is None:
+            return
+        for plan in plans:
+            expected = expected_replicas.get(plan.service.name)
+            if plan.current_replicas != expected:
+                raise ReplicaTargetChangedError(
+                    plan.service.name, expected, plan.current_replicas
+                )
+
     def _authoritative_replica_state(
         self, deployment: dict, service: Service
     ) -> tuple[int, dict | None]:
@@ -1616,12 +1652,21 @@ class KubernetesConnector(PlannerConnector):
         return None
 
     def _write_preflighted_replica_target(
-        self, service: Service, replicas: int, scaling_adapter: dict | None
+        self,
+        service: Service,
+        replicas: int,
+        scaling_adapter: dict | None,
+        expected_replicas: int | None = None,
     ) -> None:
         """Write through the same replica authority selected during preflight."""
         if scaling_adapter is None:
+            condition = (
+                {}
+                if expected_replicas is None
+                else {"expected_replicas": expected_replicas}
+            )
             self.kube_api.update_dgd_replicas_directly(
-                self.graph_deployment_name, service.name, replicas
+                self.graph_deployment_name, service.name, replicas, **condition
             )
             return
         self.kube_api.update_scaling_adapter_replicas(

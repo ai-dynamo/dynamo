@@ -22,7 +22,11 @@ from typing import Optional
 from kubernetes import client, config
 from kubernetes.config.config_exception import ConfigException
 
-from dynamo.planner.errors import DynamoGraphDeploymentNotFoundError, RolloutFailedError
+from dynamo.planner.errors import (
+    DynamoGraphDeploymentNotFoundError,
+    ReplicaTargetChangedError,
+    RolloutFailedError,
+)
 from dynamo.planner.monitoring.dgd_services import (
     POWER_ANNOTATION_KEY,
     Service,
@@ -316,7 +320,12 @@ class KubernetesAPI:
         )
 
     def update_dgd_replicas_directly(
-        self, graph_deployment_name: str, service_name: str, replicas: int
+        self,
+        graph_deployment_name: str,
+        service_name: str,
+        replicas: int,
+        *,
+        expected_replicas: int | None = None,
     ) -> None:
         """Patch only the DGD replica field when the DGD still owns scaling.
 
@@ -325,6 +334,7 @@ class KubernetesAPI:
         DGDSA so preflight and execution use the same replica authority. A
         second DGD read closes the connector-to-client preflight window, while
         the JSON Patch tests fence changes between that read and the write.
+        With ``expected_replicas``, that read must still find this count.
         """
         deployment = self.get_graph_deployment(graph_deployment_name)
         metadata = deployment.get("metadata", {}) or {}
@@ -346,6 +356,9 @@ class KubernetesAPI:
                 status=409,
                 reason=(f"component {service_name!r} now declares a scalingAdapter"),
             )
+        current = Service(name=service_name, service=component).number_replicas()
+        if expected_replicas is not None and current != expected_replicas:
+            raise ReplicaTargetChangedError(service_name, expected_replicas, current)
 
         patch: list[dict[str, object]] = [
             {
@@ -691,6 +704,18 @@ class KubernetesAPI:
         if not adapter_components:
             return deployment
 
+        authoritative = copy.deepcopy(deployment)
+        authoritative_components = get_components_by_name(authoritative)
+        for component_name in adapter_components:
+            authoritative_components[component_name][
+                "replicas"
+            ] = self.fetch_scaling_adapter_target(deployment, component_name)
+        return authoritative
+
+    def fetch_scaling_adapter_target(
+        self, deployment: dict, component_name: str
+    ) -> int:
+        """Read one component's replica target from its live, owned DGDSA."""
         metadata = deployment.get("metadata", {}) or {}
         if not isinstance(metadata, Mapping):
             raise ValueError("DGD metadata is malformed")
@@ -700,20 +725,13 @@ class KubernetesAPI:
             raise ValueError("DGD metadata.name is unavailable")
         if not isinstance(dgd_uid, str) or not dgd_uid:
             raise ValueError("DGD metadata.uid is unavailable")
-
-        authoritative = copy.deepcopy(deployment)
-        authoritative_components = get_components_by_name(authoritative)
-        for component_name in adapter_components:
-            adapter = self.get_service_scaling_adapter(dgd_name, component_name)
-            rejection = self.scaling_adapter_identity_rejection(
-                deployment, component_name, adapter
-            )
-            if rejection is not None:
-                raise ValueError(rejection)
-            authoritative_components[component_name][
-                "replicas"
-            ] = self.get_scaling_adapter_desired_replicas(adapter)
-        return authoritative
+        adapter = self.get_service_scaling_adapter(dgd_name, component_name)
+        rejection = self.scaling_adapter_identity_rejection(
+            deployment, component_name, adapter
+        )
+        if rejection is not None:
+            raise ValueError(rejection)
+        return self.get_scaling_adapter_desired_replicas(adapter)
 
     def scaling_adapter_identity_rejection(
         self,

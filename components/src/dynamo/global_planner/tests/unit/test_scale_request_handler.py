@@ -411,15 +411,16 @@ def _worker_dgd_spec(
     return _with_operator_gpu_status([component])
 
 
-def _two_worker_dgd_spec(replicas=1, gpu=1):
-    """Build a DGD with two generic workers that can resolve to one role."""
-    deployment = _worker_dgd_spec(replicas=replicas, gpu=gpu, component_name="worker-a")
-    deployment["spec"]["components"].extend(
-        _worker_dgd_spec(replicas=replicas, gpu=gpu, component_name="worker-b")["spec"][
+def _two_decode_dgd_spec(replicas=1, gpu=1):
+    """Build a DGD with two components typed as decode."""
+    components = [
+        component
+        for name in ("worker-a", "worker-b")
+        for component in _worker_dgd_spec(replicas, gpu, name, "decode")["spec"][
             "components"
         ]
-    )
-    return _with_operator_gpu_status(deployment["spec"]["components"])
+    ]
+    return _with_operator_gpu_status(components)
 
 
 def _install_connector(handler, dgd_key, dgd_spec_dict, parent_dgd_name="my-dgd"):
@@ -1688,12 +1689,12 @@ async def test_cross_dgd_handoff_waits_for_donor_pod_exit(mock_runtime):
         events.append(f"poll:{len(pods)}")
         return pods
 
-    donor.set_component_replicas.side_effect = lambda targets, blocking: events.append(
+    donor.set_component_replicas.side_effect = lambda targets, **_: events.append(
         "donor"
     )
     donor.kube_api.list_pods_for_graph.side_effect = list_donor_pods
-    recipient.set_component_replicas.side_effect = (
-        lambda targets, blocking: events.append("recipient")
+    recipient.set_component_replicas.side_effect = lambda targets, **_: events.append(
+        "recipient"
     )
 
     req = _scale_req(dgd="pool-b", caller_ns="default-pool-b", prefill=2)
@@ -1873,7 +1874,7 @@ async def test_generic_worker_partner_keeps_component_name(mock_runtime):
         parent_dgd_name="dgd-b",
     )
     cm = handler.orchestrator.capacity_manager
-    cm._component_roles["default/dgd-b"] = {"worker-svc": "decode"}
+    cm._requested_roles["default/dgd-b"] = {SubComponentType.DECODE: "worker-svc"}
     handler.orchestrator._intent_cache["default/dgd-b/decode"] = PoolIntent(
         last_desired=4, last_seen_at=time.time()
     )
@@ -1898,11 +1899,7 @@ async def test_duplicate_resolved_pool_rejected_in_budget_snapshot(mock_runtime)
         k8s_namespace="default",
         max_total_gpus=4,
     )
-    connector = _install_connector(handler, "default/my-dgd", _two_worker_dgd_spec())
-    handler.orchestrator.capacity_manager._component_roles["default/my-dgd"] = {
-        "worker-a": "decode",
-        "worker-b": "decode",
-    }
+    connector = _install_connector(handler, "default/my-dgd", _two_decode_dgd_spec())
 
     results = await _run(
         handler,
@@ -1932,12 +1929,8 @@ async def test_duplicate_resolved_pool_rejected_during_readback(mock_runtime):
     # Clean read for the budget snapshot, duplicate roles for the read-back.
     connector.kube_api.get_graph_deployment.side_effect = [
         _worker_dgd_spec(replicas=1, component_name="worker-a"),
-        _two_worker_dgd_spec(),
+        _two_decode_dgd_spec(),
     ]
-    handler.orchestrator.capacity_manager._component_roles["default/my-dgd"] = {
-        "worker-a": "decode",
-        "worker-b": "decode",
-    }
 
     results = await _run(
         handler,

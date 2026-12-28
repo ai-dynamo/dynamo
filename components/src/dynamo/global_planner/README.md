@@ -122,7 +122,7 @@ Request fields:
 
 - `sub_component_type`: `prefill` or `decode`
 - `desired_replicas`: integer replica target
-- `component_name`: optional component override
+- `component_name`: component to scale when the DGD has no component typed as the role. For `decode`, a sole `type: worker` component is used before this name. The GPU budget counts the same component
 
 Response fields:
 
@@ -301,7 +301,7 @@ When the selected partners span multiple DGDs:
 
 This scope is needed for "multiple agg pools sharing a budget" deployments such as [`examples/global_planner/global-planner-gpu-budget.yaml`](../../../../examples/global_planner/global-planner-gpu-budget.yaml).
 
-**Tolerance for asymmetric pools.** When two paired pools have different `resources.limits.gpu` per replica, a single-worker step cannot always exactly cancel. Paired transfers may land up to `max(gpu_per_replica across the paired pools)` **below** `min` so the pair can still rebalance in whole-worker steps. `max` is a hard cluster-capacity bound and is never relaxed — pairs whose post-transfer total would exceed `max` are denied. Standalone (non-paired) requests must stay strictly within `[min, max]`, except that a request which only scales down is accepted even if the total after it is still above a positive `max`, and a request which only scales up is accepted even if the total after it is still below `min`, as long as it does not exceed `max`.
+**Tolerance for asymmetric pools.** When two paired pools have different `resources.limits.gpu` per replica, a single-worker step cannot always exactly cancel. Paired transfers may land up to `max(gpu_per_replica across the paired pools)` **below** `min` so the pair can still rebalance in whole-worker steps. `max` is a hard cluster-capacity bound and is never relaxed — pairs whose post-transfer total would exceed `max` are denied. Standalone (non-paired) requests must stay strictly within `[min, max]`, except that a request which only scales down is accepted even if the total after it is still above a positive `max`, and a request which only scales up is accepted even if the total after it is still below `min`, as long as it does not exceed `max`. Both exceptions hold only for the replica targets the decision was based on: if one of them changed before the write, nothing is written for that component and the Global Planner decides again, at most 3 times in total. If the total is below `min`, a scale-up that is acceptable on its own is applied without partners when pairing would not raise the total.
 
 **Intent cache.** Each scale request updates a per-pool cache with the pool's most recent desired replica count and a timestamp. Entries are eligible as pair partners when they are within `intent_cache_ttl_seconds` of the current time and the pool's cached `desired` still differs from its current replica target in Kubernetes (the scaling adapter's target when the component has one, otherwise the DGD replica count; i.e., the intent is *pending*, not yet satisfied). An entry whose desired equals current is considered satisfied and is skipped when looking for partners.
 

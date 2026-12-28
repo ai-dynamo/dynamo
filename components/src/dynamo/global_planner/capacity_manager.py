@@ -98,8 +98,15 @@ class CapacityManager:
         participant_id: str,
         targets: list[TargetReplica],
         blocking: bool,
+        expected_replicas: Optional[dict[str, int]] = None,
     ) -> None:
-        """Apply desired replica targets to one participant."""
+        """Apply desired replica targets to one participant.
+
+        ``expected_replicas`` maps ``PoolSpec.component_name`` to the replica
+        count the decision was based on. A backend whose replicas can change
+        outside the orchestrator raises ``ReplicaTargetChangedError`` instead of
+        writing when one of them differs.
+        """
         raise NotImplementedError
 
     async def wait_for_capacity_release(
