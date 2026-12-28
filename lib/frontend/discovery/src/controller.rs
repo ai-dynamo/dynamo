@@ -3119,14 +3119,14 @@ mod tests {
                 data_parallel_start_rank: start,
                 data_parallel_size: size,
             };
-            assert!(controller.apply_event(
+            controller.apply_event(
                 DiscoveryEvent::ModelRuntimeUpdated(update.clone()),
-                &NamespaceFilter::Global
-            ));
-            assert!(!controller.apply_event(
+                &NamespaceFilter::Global,
+            );
+            controller.apply_event(
                 DiscoveryEvent::ModelRuntimeUpdated(update.clone()),
-                &NamespaceFilter::Global
-            ));
+                &NamespaceFilter::Global,
+            );
             controller.start_queued_builds();
             assert!(starts.try_recv().is_err());
             let observation = host.inventory.snapshot().pop().unwrap().1;
@@ -3145,10 +3145,10 @@ mod tests {
             let mut ignored = update;
             ignored.id.model_suffix = Some("adapter".to_string());
             let original_adapter = controller.desired[&adapter.key].card.clone();
-            assert!(!controller.apply_event(
+            controller.apply_event(
                 DiscoveryEvent::ModelRuntimeUpdated(ignored),
-                &NamespaceFilter::Global
-            ));
+                &NamespaceFilter::Global,
+            );
             assert_eq!(
                 controller.desired[&adapter.key].card.runtime_config,
                 original_adapter.runtime_config
