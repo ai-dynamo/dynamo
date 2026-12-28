@@ -2148,6 +2148,7 @@ class KvRouterConfig:
         router_temperature: float = 0.0,
         use_kv_events: bool = True,
         *,
+        disk_kv_transfer_hints: bool = False,
         router_replica_sync: bool = False,
         router_track_active_blocks: bool = True,
         router_track_output_blocks: bool = False,
@@ -2191,6 +2192,7 @@ class KvRouterConfig:
             prefill_load_scale: Scale for adjusted prompt-side prefill load after cache-hit credits (default: 1.0)
             decode_active_request_weight: Experimental block-equivalent decode cost added for each active request on a candidate worker (default: 0.0)
             host_cache_hit_weight: Credit multiplier for host-pinned cache hits (default: 0.75)
+            disk_kv_transfer_hints: Permit compatible Disk sources for retained transfer hints (default: False).
             disk_cache_hit_weight: Credit multiplier for disk/external cache hits (default: 0.25)
             router_temperature: Temperature for normalized worker sampling via softmax (default: 0.0)
             use_kv_events: Whether to use KV events from workers (default: True)
@@ -2274,6 +2276,9 @@ class KvRouterConfig:
         `KvRouterConfig.from_json(config.to_json()).to_json() == config.to_json()`.
         """
         ...
+
+    @property
+    def disk_kv_transfer_hints(self) -> bool: ...
 
     def policy_parameters(self, worker_type: str) -> Dict[str, float]:
         """

@@ -8,7 +8,8 @@ from __future__ import annotations
 import ipaddress
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -16,6 +17,7 @@ if TYPE_CHECKING:
 
 from dynamo.common.constants import (
     KV_HINT_TRANSFER_CAPABILITY_KEY,
+    KV_HINT_TRANSFER_REMOTE_FETCH_CAPABILITIES_RUNTIME_KEY,
     KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY,
     KV_HINT_TRANSFER_WORKER_TYPE_RUNTIME_KEY,
 )
@@ -27,32 +29,70 @@ from dynamo.vllm.kv_connector_protocols import MULTI_CONNECTOR_WRAPPERS
 class KvTransferHintSource:
     source_control_endpoint: str
     worker_type: str
+    remote_fetch_capabilities: dict[str, list[str]] = field(default_factory=dict)
+    receiver_remote_fetch_capabilities: dict[str, list[str]] = field(
+        default_factory=dict
+    )
 
 
-def _secondary_tiers(
-    engine_args: AsyncEngineArgs,
-) -> list[tuple[Mapping[str, Any], Mapping[str, Any]]]:
-    """Return each mapping-shaped secondary-tier config with its connector's extra config."""
+@dataclass(frozen=True)
+class _SecondaryTier:
+    connector: str | None
+    role: str | None
+    spec: str | None
+    uses_builtin_connector: bool
+    config: Mapping[str, Any]
+    connector_config: Mapping[str, Any]
+
+
+def _secondary_tiers(engine_args: AsyncEngineArgs) -> list[_SecondaryTier]:
+    """Return mapping-shaped secondary-tier configs from KVTransferConfig."""
     kv_config = getattr(engine_args, "kv_transfer_config", None)
     extra_config = getattr(kv_config, "kv_connector_extra_config", None)
     if not isinstance(extra_config, Mapping):
         return []
 
-    extra_configs = [extra_config]
-    if getattr(kv_config, "kv_connector", None) in MULTI_CONNECTOR_WRAPPERS:
-        extra_configs = [
-            child.get("kv_connector_extra_config") or {}
+    connector = getattr(kv_config, "kv_connector", None)
+    uses_builtin_connector = (
+        getattr(kv_config, "kv_connector_module_path", None) is None
+    )
+    connectors = [
+        (
+            connector,
+            getattr(kv_config, "kv_role", None),
+            uses_builtin_connector,
+            extra_config,
+        )
+    ]
+    if connector in MULTI_CONNECTOR_WRAPPERS:
+        connectors = [
+            (
+                child.get("kv_connector"),
+                child.get("kv_role"),
+                uses_builtin_connector
+                and child.get("kv_connector_module_path") is None,
+                child.get("kv_connector_extra_config") or {},
+            )
             for child in extra_config.get("connectors") or []
         ]
 
-    tiers: list[tuple[Mapping[str, Any], Mapping[str, Any]]] = []
-    for config in extra_configs:
+    tiers: list[_SecondaryTier] = []
+    for connector, role, is_builtin, config in connectors:
         secondary_tiers = config.get("secondary_tiers")
         if not isinstance(secondary_tiers, list):
             continue
         for tier in secondary_tiers:
             if isinstance(tier, Mapping):
-                tiers.append((config, tier))
+                tiers.append(
+                    _SecondaryTier(
+                        connector,
+                        role,
+                        config.get("spec_name"),
+                        is_builtin,
+                        tier,
+                        config,
+                    )
+                )
     return tiers
 
 
@@ -66,7 +106,11 @@ def kvcr_host_capacity_blocks(
     ignores the slot count when ``kvcr_service_socket_path`` is set, so that setup
     reports nothing.
     """
-    kvcr = [(c, t) for c, t in _secondary_tiers(engine_args) if t.get("type") == "kvcr"]
+    kvcr = [
+        (t.connector_config, t.config)
+        for t in _secondary_tiers(engine_args)
+        if t.config.get("type") == "kvcr"
+    ]
     if len(kvcr) != 1 or kvcr[0][1].get("kvcr_service_socket_path") is not None:
         return None
     config, tier = kvcr[0]
@@ -87,7 +131,11 @@ def kvcr_inventory_is_process_local(engine_args: AsyncEngineArgs) -> bool:
     survives an engine restart. A worker without a ``kvcr`` tier owns no KVCR
     inventory.
     """
-    kvcr = [t for _, t in _secondary_tiers(engine_args) if t.get("type") == "kvcr"]
+    kvcr = [
+        t.config
+        for t in _secondary_tiers(engine_args)
+        if t.config.get("type") == "kvcr"
+    ]
     return bool(kvcr) and all(t.get("kvcr_service_socket_path") is None for t in kvcr)
 
 
@@ -99,13 +147,34 @@ def _supports_transfer_hint(tier: Mapping[str, Any]) -> bool:
     return KV_HINT_TRANSFER_CAPABILITY_KEY in capabilities
 
 
-def _transfer_hint_tiers(engine_args: AsyncEngineArgs) -> list[Mapping[str, Any]]:
-    """Return secondary tiers that opt in to TRANSFER hint support."""
-    transfer_hint_tiers: list[Mapping[str, Any]] = []
-    for _, tier in _secondary_tiers(engine_args):
-        if _supports_transfer_hint(tier):
-            transfer_hint_tiers.append(tier)
-    return transfer_hint_tiers
+def _kvcr_remote_fetch_capabilities(tier: _SecondaryTier) -> dict[str, list[str]]:
+    config = tier.config
+    pooling = config.get("ssd_pooling_g3")
+    if (
+        not tier.uses_builtin_connector
+        or tier.connector != "OffloadingConnector"
+        or tier.spec != "TieringOffloadingSpec"
+        or tier.role not in ("kv_producer", "kv_consumer", "kv_both")
+        or config.get("type") != "kvcr"
+        or pooling is None
+    ):
+        return {}
+    if config.get("g3") is not None:
+        raise ValueError("g3 and ssd_pooling_g3 are mutually exclusive")
+    if not isinstance(pooling, Mapping):
+        raise ValueError("ssd_pooling_g3 must be an object")
+
+    # KVCR is an optional vLLM tier.
+    try:
+        kvcr = import_module("kvcr")
+    except ModuleNotFoundError as error:
+        if error.name == "kvcr":
+            return {}
+        raise
+    backend_configs = import_module("kvcr.config").KVCRBackendConfigs
+    return kvcr.router_hint_remote_fetch_capabilities(
+        backend_configs(ssd_pooling_g3=kvcr.SsdPoolingG3Options(**pooling))
+    )
 
 
 def _transfer_hint_source_host(host: str | None) -> str | None:
@@ -196,10 +265,14 @@ def resolve_kv_transfer_hint_sources(
     if transfer_hint_worker_type is None:
         return None
 
-    transfer_hint_tiers = _transfer_hint_tiers(engine_args)
+    transfer_hint_tiers = [
+        tier
+        for tier in _secondary_tiers(engine_args)
+        if _supports_transfer_hint(tier.config)
+    ]
     if not transfer_hint_tiers:
         return None
-    # kv.fetch@1.0 describes one P2P source and cannot disambiguate tiers.
+    # kv.fetch@1.0 names one source endpoint; it cannot choose between multiple connectors.
     if len(transfer_hint_tiers) > 1:
         raise ValueError(
             "P2P KV transfer hint support requires exactly one capable "
@@ -207,17 +280,28 @@ def resolve_kv_transfer_hint_sources(
             f"{KV_HINT_TRANSFER_CAPABILITY_KEY}"
         )
 
-    endpoints = _transfer_hint_source_control_endpoints(
-        transfer_hint_tiers[0], dp_range
-    )
+    tier = transfer_hint_tiers[0]
+    endpoints = _transfer_hint_source_control_endpoints(tier.config, dp_range)
     if endpoints is None:
         raise ValueError(
             "P2P KV transfer hint support requires advertisable source control endpoints "
             "for all managed DP ranks"
         )
 
+    remote_fetch = _kvcr_remote_fetch_capabilities(tier)
+    source_capabilities = (
+        remote_fetch if tier.role in ("kv_producer", "kv_both") else {}
+    )
+    receiver_capabilities = (
+        remote_fetch if tier.role in ("kv_consumer", "kv_both") else {}
+    )
     return {
-        int(rank): KvTransferHintSource(endpoint, transfer_hint_worker_type)
+        int(rank): KvTransferHintSource(
+            endpoint,
+            transfer_hint_worker_type,
+            source_capabilities,
+            receiver_capabilities,
+        )
         for rank, endpoint in endpoints.items()
     }
 
@@ -248,6 +332,16 @@ def _publish_kv_transfer_hint_capability(
         runtime_config.set_engine_specific(
             KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY,
             json.dumps(endpoints),
+        )
+    receiver_capabilities = {
+        str(rank): source.receiver_remote_fetch_capabilities
+        for rank, source in sources.items()
+        if source.receiver_remote_fetch_capabilities
+    }
+    if receiver_capabilities:
+        runtime_config.set_engine_specific(
+            KV_HINT_TRANSFER_REMOTE_FETCH_CAPABILITIES_RUNTIME_KEY,
+            json.dumps(receiver_capabilities),
         )
     runtime_config.set_engine_specific(
         KV_HINT_TRANSFER_WORKER_TYPE_RUNTIME_KEY,

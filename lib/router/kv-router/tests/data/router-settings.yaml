@@ -4,6 +4,7 @@
 router:
   host_cache_hit_weight: 0.6
   disk_cache_hit_weight: 0.1
+  disk_kv_transfer_hints: true
   use_kv_events: true
   router_replica_sync: true
   router_track_active_blocks: true

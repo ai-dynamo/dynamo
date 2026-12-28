@@ -365,6 +365,7 @@ fn kv_transfer(c: &mut Criterion) {
                     block_hashes: (0..128u64).map(Into::into).collect(),
                     owner_prefix_blocks: sources,
                     source_intervals: Vec::new(),
+                    local_disk_prefix_blocks: Default::default(),
                     routing_snapshot: None,
                 });
             }

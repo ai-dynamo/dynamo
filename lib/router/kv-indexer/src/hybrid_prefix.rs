@@ -418,7 +418,8 @@ impl HybridPrefixEvaluator {
                 KvTransferCandidateSource::Worker(worker) => self
                     .is_hybrid(ResidencyOwner::worker(worker))
                     .then_some(Asker::Worker(worker)),
-                KvTransferCandidateSource::CacheOwner(key) => self
+                KvTransferCandidateSource::CacheOwner(key)
+                | KvTransferCandidateSource::DiskCacheOwner(key) => self
                     .view
                     .hybrid_cache_owner(key)
                     .map(|owner| self.cache_asker(owner)),
@@ -944,7 +945,8 @@ impl HybridPrefixEvaluator {
                     state.map(|state| state.checkpoint.position).unwrap_or(0),
                 )
             }
-            KvTransferCandidateSource::CacheOwner(key) => (
+            KvTransferCandidateSource::CacheOwner(key)
+            | KvTransferCandidateSource::DiskCacheOwner(key) => (
                 // The view answers only for a hybrid cache owner it tracks.
                 self.view
                     .hybrid_cache_owner(key)
@@ -1121,6 +1123,7 @@ mod tests {
                 block_hashes: (1..=8).map(ExternalSequenceBlockHash).collect(),
                 owner_prefix_blocks: vec![(target.into(), 8)],
                 source_intervals: Vec::new(),
+                local_disk_prefix_blocks: Default::default(),
                 routing_snapshot: None,
             });
             evaluator.prepare_device(&raw);
@@ -1305,6 +1308,7 @@ mod tests {
             block_hashes: (1..=3).map(ExternalSequenceBlockHash).collect(),
             owner_prefix_blocks: vec![(hybrid.into(), 3), (dense.into(), 3)],
             source_intervals: Vec::new(),
+            local_disk_prefix_blocks: Default::default(),
             routing_snapshot: None,
         });
         evaluator.finish(&mut merged, &mut HashMap::new(), &Default::default());

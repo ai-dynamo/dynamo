@@ -205,8 +205,9 @@ pub use radix_tree::RadixTree;
 pub use recording::ApproximateRequestLease;
 pub use registry::{IndexClaimError, IndexRegistry, IndexerEntry, LifecycleGuard};
 pub use residency::{
-    ResidencyOwnerKey, ResidencyOwnerKeyExt, ResidencyProjection, ResidencyProjectionError,
-    ResidencyRoutingSnapshot, ResolvedRouterHintSource, RouterHintSourceMetadata,
+    DiskHintSourceIdentity, RemoteFetchCapabilities, ResidencyOwnerKey, ResidencyOwnerKeyExt,
+    ResidencyProjection, ResidencyProjectionError, ResidencyRoutingSnapshot,
+    ResolvedDiskHintSource, ResolvedRouterHintSource, RouterHintSourceMetadata,
 };
 pub(crate) use resident_blocks::ResidentBlockTracker;
 pub use resident_blocks::{ResidentBlockCounts, ResidentBlockCountsHandle};

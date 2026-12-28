@@ -113,6 +113,7 @@ fn request(workers: &[(u64, usize, usize, usize)]) -> SchedulingRequest {
             .map(|&(id, prefix_blocks, ..)| (worker(id).into(), prefix_blocks))
             .collect(),
         source_intervals: Vec::new(),
+        local_disk_prefix_blocks: Default::default(),
         routing_snapshot: None,
     });
     request

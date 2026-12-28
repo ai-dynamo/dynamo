@@ -9,14 +9,17 @@ import pytest
 
 from dynamo.common.constants import (
     KV_HINT_TRANSFER_CAPABILITY_KEY,
+    KV_HINT_TRANSFER_REMOTE_FETCH_CAPABILITIES_RUNTIME_KEY,
     KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY,
     KV_HINT_TRANSFER_WORKER_TYPE_RUNTIME_KEY,
 )
-from dynamo.llm import WorkerType
+from dynamo.llm import ModelRuntimeConfig, WorkerType
+from dynamo.vllm import kv_hints
 from dynamo.vllm.kv_hints import (
     kvcr_host_capacity_blocks,
     kvcr_inventory_is_process_local,
     publish_kv_hint_capabilities,
+    resolve_kv_transfer_hint_sources,
 )
 
 pytestmark = [
@@ -163,6 +166,118 @@ def test_publish_kv_hint_capabilities_keeps_source_endpoint_off_state_agent_work
         KV_HINT_TRANSFER_CAPABILITY_KEY,
         KV_HINT_TRANSFER_WORKER_TYPE_RUNTIME_KEY,
     }
+
+
+@pytest.mark.parametrize(
+    (
+        "backend",
+        "connector",
+        "role",
+        "wrapper",
+        "module_override",
+        "serves_disk",
+        "receives_disk",
+    ),
+    [
+        ("pooling", "OffloadingConnector", "kv_both", False, None, True, True),
+        ("pooling", "OffloadingConnector", "kv_producer", False, None, True, False),
+        ("pooling", "OffloadingConnector", "kv_consumer", False, None, False, True),
+        ("native", "OffloadingConnector", "kv_both", False, None, False, False),
+        ("pooling", "CustomConnector", "kv_both", False, None, False, False),
+        ("pooling", "OffloadingConnector", "kv_both", False, "leaf", False, False),
+        ("pooling", "OffloadingConnector", "kv_both", True, "leaf", False, False),
+        ("pooling", "OffloadingConnector", "kv_both", True, "wrapper", False, False),
+        ("pooling", "OffloadingConnector", "kv_both", True, None, True, True),
+    ],
+)
+def test_publish_remote_disk_fetch_only_for_validated_kvcr_roles(
+    monkeypatch,
+    backend,
+    connector,
+    role,
+    wrapper,
+    module_override,
+    serves_disk,
+    receives_disk,
+):
+    capabilities = {"disk": ["storage.v1"]}
+    validate = MagicMock(return_value=capabilities)
+
+    def backend_configs(**kwargs):
+        assert set(kwargs) == {"ssd_pooling_g3"}
+        return SimpleNamespace(**kwargs)
+
+    modules = {
+        "kvcr": SimpleNamespace(
+            router_hint_remote_fetch_capabilities=validate,
+            SsdPoolingG3Options=SimpleNamespace,
+        ),
+        "kvcr.config": SimpleNamespace(KVCRBackendConfigs=backend_configs),
+    }
+    monkeypatch.setattr(kv_hints, "import_module", modules.__getitem__)
+    backend_config = (
+        {"ssd_pooling_g3": {"namespace": "cache.hex-v1"}}
+        if backend == "pooling"
+        else {"g3": {"paths": ["local.bin"]}}
+    )
+    transfer_config = {
+        "kv_connector": connector,
+        "kv_role": role,
+        "kv_connector_module_path": "custom.connector"
+        if module_override == "leaf"
+        else None,
+        "kv_connector_extra_config": {
+            "spec_name": "TieringOffloadingSpec",
+            "secondary_tiers": [
+                {
+                    "type": "kvcr",
+                    "router_capabilities": [KV_HINT_TRANSFER_CAPABILITY_KEY],
+                    "control_advertise_host": "cache-owner.example",
+                    "control_ports": [24000, 24001],
+                    **backend_config,
+                }
+            ],
+        },
+    }
+    if wrapper:
+        transfer_config = {
+            "kv_connector": "MultiConnector",
+            "kv_connector_module_path": "custom.wrapper"
+            if module_override == "wrapper"
+            else None,
+            "kv_connector_extra_config": {"connectors": [transfer_config]},
+        }
+    engine_args = SimpleNamespace(kv_transfer_config=SimpleNamespace(**transfer_config))
+    sources = resolve_kv_transfer_hint_sources(engine_args, WorkerType.Decode, (4, 2))
+    assert sources is not None
+    assert {
+        rank: source.remote_fetch_capabilities for rank, source in sources.items()
+    } == {rank: capabilities if serves_disk else {} for rank in (4, 5)}
+
+    runtime_config = ModelRuntimeConfig()
+    publish_kv_hint_capabilities(
+        runtime_config,
+        engine_args,
+        WorkerType.Decode,
+        (4, 2),
+        publish_source_endpoints=False,
+    )
+    published = {
+        key: json.loads(value) for key, value in runtime_config.runtime_data.items()
+    }
+    assert published[KV_HINT_TRANSFER_CAPABILITY_KEY] is True
+    assert KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY not in published
+    if receives_disk:
+        assert published[KV_HINT_TRANSFER_REMOTE_FETCH_CAPABILITIES_RUNTIME_KEY] == {
+            "4": capabilities,
+            "5": capabilities,
+        }
+    else:
+        assert KV_HINT_TRANSFER_REMOTE_FETCH_CAPABILITIES_RUNTIME_KEY not in published
+    if not (serves_disk or receives_disk):
+        validate.assert_not_called()
+    else:
+        assert validate.call_args.args[0].ssd_pooling_g3.namespace == "cache.hex-v1"
 
 
 # Skip cases: without both transfer-hint capability and a supported worker role,

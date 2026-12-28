@@ -85,6 +85,7 @@ pub fn test_router_config(
         selection: dynamo_worker_selection::SelectionConfig::default(),
         conditional_disagg: dynamo_worker_selection::ConditionalDisaggConfig::default(),
         use_kv_events,
+        disk_kv_transfer_hints: false,
         track_prefill_tokens: true,
         assume_kv_reuse: true,
         queue_recheck_interval: std::time::Duration::from_secs(60),

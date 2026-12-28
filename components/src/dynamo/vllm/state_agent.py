@@ -205,11 +205,20 @@ async def start_attachment_owner(
     descriptors = []
     for rank in sorted(expected_ranks):
         cache_owner_id = settings.cache_owner_ids[rank]
-        kv_transfer_hint_source = (
-            kv_transfer_hint_sources.get(rank)
-            if kv_transfer_hint_sources is not None
-            else None
-        )
+        kv_transfer_hint_source = (kv_transfer_hint_sources or {}).get(rank)
+        router_hint_source: dict[str, Any] | None = None
+        if kv_transfer_hint_source is not None:
+            router_hint_source = {
+                "source_control_endpoint": kv_transfer_hint_source.source_control_endpoint,
+                "worker_type": kv_transfer_hint_source.worker_type,
+                # KVCR runs in this worker's pod, so its cache owners share
+                # the worker's island.
+                "topology_domains": dict(topology_domains or {}),
+            }
+            if kv_transfer_hint_source.remote_fetch_capabilities:
+                router_hint_source[
+                    "remote_fetch_capabilities"
+                ] = kv_transfer_hint_source.remote_fetch_capabilities
         descriptors.append(
             {
                 "cache_owner_id": cache_owner_id,
@@ -224,17 +233,7 @@ async def start_attachment_owner(
                 "image_token_id": image_token_id,
                 "video_token_id": video_token_id,
                 "process_local_inventory": process_local_inventory,
-                "router_hint_source": (
-                    {
-                        "source_control_endpoint": kv_transfer_hint_source.source_control_endpoint,
-                        "worker_type": kv_transfer_hint_source.worker_type,
-                        # KVCR runs in this worker's pod, so its cache
-                        # owners share the worker's island.
-                        "topology_domains": dict(topology_domains or {}),
-                    }
-                    if kv_transfer_hint_source is not None
-                    else None
-                ),
+                "router_hint_source": router_hint_source,
             }
         )
     attachment_owner = KvStateAttachmentOwner(

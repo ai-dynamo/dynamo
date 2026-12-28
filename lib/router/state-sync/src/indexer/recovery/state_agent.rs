@@ -18,8 +18,9 @@ use dashmap::DashMap;
 use dynamo_kv_events::event::{KvCacheEvent, KvCacheEventData, RouterEvent};
 use dynamo_kv_events::residency::{ResetScope, ResidencyDomain, StorageTier};
 use dynamo_kv_indexer::host::{
-    KvStateAgentIdentity, KvStateAgentStatus, KvStateProtocolVersion, ResidencyProjection,
-    ResidencyRoutingSnapshot, RouterHintSourceMetadata, WorkerKvQueryResponse,
+    DiskHintSourceIdentity, KvStateAgentIdentity, KvStateAgentStatus, KvStateProtocolVersion,
+    ResidencyProjection, ResidencyRoutingSnapshot, ResolvedDiskHintSource,
+    RouterHintSourceMetadata, WorkerKvQueryResponse,
 };
 use dynamo_router_protocol::identity::CacheOwnerId;
 use dynamo_router_protocol::worker::WorkerWithDpRank;
@@ -76,6 +77,7 @@ struct OwnerRuntime {
     attached_worker: Option<WorkerWithDpRank>,
     router_hint_source: Option<RouterHintSourceMetadata>,
     hint_ready: bool,
+    disk_hint_source: Option<ResolvedDiskHintSource>,
     /// Fence revision this state was planned at; it is routable only while
     /// that revision is current.
     revision: OwnerRevision,
@@ -318,6 +320,7 @@ impl Affected {
 struct PublishedOwner {
     worker: Option<WorkerWithDpRank>,
     hint: Option<(RouterHintSourceMetadata, Option<WorkerWithDpRank>)>,
+    disk_hint: Option<ResolvedDiskHintSource>,
 }
 
 /// The CacheOwner routing projection and the per-owner discovery revisions that
@@ -390,8 +393,18 @@ impl ProjectionFence {
                             .map(|metadata| (metadata, state.attached_worker))
                     })
                     .flatten();
-                (worker.is_some() || hint.is_some())
-                    .then_some((*owner, PublishedOwner { worker, hint }))
+                let disk_hint = state
+                    .ready
+                    .then(|| state.disk_hint_source.clone())
+                    .flatten();
+                (worker.is_some() || hint.is_some() || disk_hint.is_some()).then_some((
+                    *owner,
+                    PublishedOwner {
+                        worker,
+                        hint,
+                        disk_hint,
+                    },
+                ))
             })
             .collect();
         self.published = published;
@@ -411,10 +424,14 @@ impl ProjectionFence {
                 .clone()
                 .map(|(metadata, worker)| (*owner, metadata, worker))
         });
-        indexer.set_residency_routing_snapshot(ResidencyRoutingSnapshot::new(
-            projection,
-            hint_sources,
-        ));
+        let disk_sources = self
+            .published
+            .values()
+            .filter_map(|published| published.disk_hint.clone());
+        indexer.set_residency_routing_snapshot(
+            ResidencyRoutingSnapshot::new(projection, hint_sources)
+                .with_disk_hint_sources(disk_sources),
+        );
     }
 }
 
@@ -1735,6 +1752,7 @@ async fn schedule_state_sources(
                     .filter(|worker| live_workers.contains(worker)),
                 router_hint_source: source.router_hint_source.metadata().cloned(),
                 hint_ready: false,
+                disk_hint_source: None,
                 revision,
             },
         );
@@ -2022,7 +2040,13 @@ async fn finish_owner_recovery(
             } else {
                 apply_recovery_tail(indexer, &plan, plan.previous_cursor, &ingest, true).await?
             };
-            finish_owner_readiness(&plan, status, recovered_cursor, membership, runtime);
+            finish_owner_readiness(
+                &plan,
+                status,
+                recovered_cursor,
+                &membership.borrow(),
+                runtime,
+            );
         }
         OwnerRecoveryResult::PostStatus {
             plan,
@@ -2039,7 +2063,13 @@ async fn finish_owner_recovery(
             };
             let recovered_cursor =
                 apply_recovery_tail(indexer, &plan, recovered_cursor, &ingest, true).await?;
-            finish_owner_readiness(&plan, status, recovered_cursor, membership, runtime);
+            finish_owner_readiness(
+                &plan,
+                status,
+                recovered_cursor,
+                &membership.borrow(),
+                runtime,
+            );
         }
     }
     fence.lock().await.commit(indexer, runtime);
@@ -2110,10 +2140,9 @@ fn finish_owner_readiness(
     plan: &OwnerRecoveryPlan,
     status: KvStateAgentStatus,
     recovered_cursor: u64,
-    membership: &KvSourceMembershipWatch,
+    membership: &KvSourceMembershipView,
     runtime: &mut HashMap<CacheOwnerId, OwnerRuntime>,
 ) {
-    let membership = membership.borrow();
     let live_workers = &membership.sources;
     let identity_matches = status.identity == plan.expected;
     let hint_ready = identity_matches
@@ -2152,6 +2181,22 @@ fn finish_owner_readiness(
         .filter(|worker| live_workers.contains_key(worker));
     state.router_hint_source = plan.source.router_hint_source.metadata().cloned();
     state.hint_ready = hint_ready;
+    state.disk_hint_source = plan
+        .attachment
+        .as_ref()
+        .filter(|_| ready)
+        .and_then(|attachment| {
+            ResolvedDiskHintSource::new(
+                DiskHintSourceIdentity {
+                    cache_owner_id: plan.owner,
+                    publisher_id: plan.source.publisher_id,
+                    attachment_generation: attachment.attachment_generation,
+                    readiness_epoch: plan.schedule_generation,
+                },
+                attachment.worker,
+                attachment.router_hint_source.clone()?,
+            )
+        });
 }
 
 async fn fail_owner_recovery(
@@ -2426,7 +2471,7 @@ mod tests {
         KvEventSource, KvSourceMembershipView, KvStateEndpointResolution,
         kv_state_agent::{
             KvStateIngressProtocol, KvStateProjectionResolution, KvStateUnknownReason,
-            resolve_kv_state_projection,
+            RouterHintAdvertisement, resolve_kv_state_projection,
         },
     };
 
@@ -2525,7 +2570,75 @@ mod tests {
             raw_zmq_endpoint: "tcp://worker:5557".to_string(),
             raw_topic: String::new(),
             ready_at_outbound_cursor: 9,
+            router_hint_source: None,
         }
+    }
+
+    #[test]
+    fn remote_fetch_advertisements_round_trip_nested_identities_and_legacy_metadata() {
+        let owner = owner(4);
+        let mut source = source_advertisement(owner);
+        let mut attachment = attachment_advertisement(owner, 7);
+        let metadata = serde_json::json!({
+            "source_control_endpoint": "tcp://owner:9000",
+            "worker_type": "decode",
+            "remote_fetch_capabilities": {"disk": ["storage.v1"]},
+        });
+        let hint_metadata: RouterHintSourceMetadata =
+            serde_json::from_value(metadata.clone()).unwrap();
+        source.router_hint_source =
+            RouterHintAdvertisement::new(Some(hint_metadata.clone()), false);
+        attachment.router_hint_source = Some(hint_metadata);
+
+        let mut source_json = serde_json::to_value(&source).unwrap();
+        let mut attachment_json = serde_json::to_value(&attachment).unwrap();
+        let domain_json = &source_json["cache_owner_id"]["pool"]["indexer_domain"];
+        assert_eq!(domain_json, &source_json["indexer_domain_id"]);
+        assert!(domain_json["cache_semantics"]["digest"].is_array());
+        assert!(domain_json["routing_scope"]["digest"].is_array());
+        assert!(source_json["cache_owner_id"]["slot"]["digest"].is_array());
+        assert_eq!(
+            source_json["cache_owner_id"],
+            attachment_json["cache_owner_id"]
+        );
+        assert_eq!(source_json["router_hint_source"], metadata);
+        assert_eq!(attachment_json["router_hint_source"], metadata);
+        assert_eq!(
+            serde_json::from_value::<KvStateSourceAdvertisement>(source_json.clone()).unwrap(),
+            source
+        );
+        assert_eq!(
+            serde_json::from_value::<KvStateAttachmentAdvertisement>(attachment_json.clone())
+                .unwrap(),
+            attachment
+        );
+
+        source_json["router_hint_source"]
+            .as_object_mut()
+            .unwrap()
+            .remove("remote_fetch_capabilities");
+        attachment_json
+            .as_object_mut()
+            .unwrap()
+            .remove("router_hint_source");
+        let legacy_source: KvStateSourceAdvertisement =
+            serde_json::from_value(source_json.clone()).unwrap();
+        let legacy_attachment: KvStateAttachmentAdvertisement =
+            serde_json::from_value(attachment_json.clone()).unwrap();
+        assert!(
+            legacy_source
+                .router_hint_source
+                .metadata()
+                .unwrap()
+                .remote_fetch_capabilities
+                .is_empty()
+        );
+        assert!(legacy_attachment.router_hint_source.is_none());
+        assert_eq!(serde_json::to_value(legacy_source).unwrap(), source_json);
+        assert_eq!(
+            serde_json::to_value(legacy_attachment).unwrap(),
+            attachment_json
+        );
     }
 
     fn bound_ingest(
@@ -2791,6 +2904,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remote_fetch_readiness_uses_live_attachment_and_changes_on_recovery() {
+        let owner = owner(4);
+        let owner_key = ResidencyOwner::cache_owner(owner).compact_key();
+        let worker = WorkerWithDpRank::new(17, 3);
+        let mut source = source_advertisement(owner);
+        let mut attachment = attachment_advertisement(owner, 7);
+        let source_metadata = |endpoint| {
+            serde_json::from_value(serde_json::json!({
+                "source_control_endpoint": endpoint,
+                "worker_type": "decode",
+                "remote_fetch_capabilities": {"disk": ["storage.v1"]},
+            }))
+            .unwrap()
+        };
+        source.router_hint_source = RouterHintAdvertisement::new(
+            Some(source_metadata("tcp://persistent-owner:9000")),
+            false,
+        );
+        attachment.router_hint_source = Some(source_metadata("tcp://current-producer:9001"));
+        let expected = KvStateAgentIdentity {
+            cache_owner_id: owner,
+            publisher_id: source.publisher_id,
+            protocol_version: source.protocol_version,
+        };
+        let mut plan = OwnerRecoveryPlan {
+            owner,
+            source,
+            attachment: Some(attachment),
+            expected: expected.clone(),
+            recognized_worker: Some(worker),
+            previous_publisher_id: None,
+            previous_cursor: 0,
+            recovery_required: true,
+            revision: OwnerRevision::default(),
+            schedule_generation: 1,
+        };
+        let status = KvStateAgentStatus {
+            identity: expected,
+            attachment: Some(KvStateAttachmentStatus {
+                generation: 7,
+                worker,
+                ready: true,
+                ready_at_outbound_cursor: 9,
+            }),
+            cache_owner_ready: true,
+            outbound_cursor: 10,
+        };
+        let membership = membership_view(&[worker]);
+        let mut runtime = HashMap::from([(owner, ready_runtime(worker))]);
+        let (_primary, indexer) = test_indexer();
+        let mut fence = ProjectionFence::default();
+
+        finish_owner_readiness(&plan, status.clone(), 8, &membership, &mut runtime);
+        fence.commit(&indexer, &runtime);
+        assert!(
+            indexer
+                .residency_routing_snapshot()
+                .unwrap()
+                .disk_hint_source(owner_key)
+                .is_none()
+        );
+
+        finish_owner_readiness(&plan, status.clone(), 9, &membership, &mut runtime);
+        fence.commit(&indexer, &runtime);
+        let original = indexer.residency_routing_snapshot().unwrap();
+        let first = original.disk_hint_source(owner_key).unwrap();
+        assert_eq!(first.identity.readiness_epoch, 1);
+        assert_eq!(
+            first.metadata.source_control_endpoint,
+            "tcp://current-producer:9001"
+        );
+        assert!(original.router_hint_source(owner_key).is_none());
+
+        runtime.get_mut(&owner).unwrap().ready = false;
+        fence.commit(&indexer, &runtime);
+        assert!(
+            indexer
+                .residency_routing_snapshot()
+                .unwrap()
+                .disk_hint_source(owner_key)
+                .is_none()
+        );
+        plan.schedule_generation = 2;
+        finish_owner_readiness(&plan, status.clone(), 10, &membership, &mut runtime);
+        fence.commit(&indexer, &runtime);
+        let recovered = indexer.residency_routing_snapshot().unwrap();
+        let second = recovered.disk_hint_source(owner_key).unwrap();
+        assert_eq!(
+            first.identity.attachment_generation,
+            second.identity.attachment_generation
+        );
+        assert_ne!(
+            first.identity.readiness_epoch,
+            second.identity.readiness_epoch
+        );
+
+        plan.attachment.as_mut().unwrap().router_hint_source = None;
+        plan.schedule_generation = 3;
+        finish_owner_readiness(&plan, status, 10, &membership, &mut runtime);
+        fence.commit(&indexer, &runtime);
+        let downgraded = indexer.residency_routing_snapshot().unwrap();
+        assert!(downgraded.disk_hint_source(owner_key).is_none());
+        assert!(downgraded.router_hint_source(owner_key).is_some());
+    }
+
+    #[tokio::test]
     async fn detached_owner_remains_hint_source_without_scheduling_projection() {
         let owner = owner(4);
         let owner_key = ResidencyOwner::cache_owner(owner).compact_key();
@@ -2850,8 +3069,10 @@ mod tests {
                     source_control_endpoint: "tcp://persistent-owner:23280".to_string(),
                     worker_type: "prefill".to_string(),
                     topology_domains: Default::default(),
+                    remote_fetch_capabilities: Default::default(),
                 }),
                 hint_ready: true,
+                disk_hint_source: None,
                 revision: OwnerRevision::default(),
             },
         )]);
@@ -2863,6 +3084,7 @@ mod tests {
                 &MatchDetails::default(),
                 LowerTierQueryOptions {
                     retain_kv_transfer_chain: true,
+                    retain_disk_kv_transfer_chain: false,
                 },
             )
         };
@@ -2999,6 +3221,7 @@ mod tests {
             attached_worker: Some(worker),
             router_hint_source: None,
             hint_ready: false,
+            disk_hint_source: None,
             revision: OwnerRevision::default(),
         }
     }

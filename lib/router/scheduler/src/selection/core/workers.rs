@@ -366,11 +366,14 @@ impl SelectionCore {
                 }
 
                 let overlap_refresh = indexer.supports_overlap_refresh().then(|| {
-                    Arc::new(TieredOverlapRefresher::new(
-                        indexer.clone(),
-                        CacheHitWeights::from(&self.config.selection),
-                        block_size,
-                    ))
+                    Arc::new(
+                        TieredOverlapRefresher::new(
+                            indexer.clone(),
+                            CacheHitWeights::from(&self.config.selection),
+                            block_size,
+                        )
+                        .with_disk_kv_transfer_hints(self.config.disk_kv_transfer_hints),
+                    )
                 });
                 let resident_blocks = track_resident_blocks(&key, inputs, &indexer);
                 let scheduler = LocalScheduler::new(

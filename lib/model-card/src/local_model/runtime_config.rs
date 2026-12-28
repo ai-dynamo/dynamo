@@ -13,9 +13,11 @@ use validator::{Validate, ValidationError};
 
 use dynamo_kv_hints::{
     KV_HINT_TRANSFER_CAPABILITY_KEY, KV_HINT_TRANSFER_NATIVE_BLOCK_IDS_V1,
+    KV_HINT_TRANSFER_REMOTE_FETCH_CAPABILITIES_RUNTIME_KEY,
     KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY,
     KV_HINT_TRANSFER_WORKER_TYPE_RUNTIME_KEY, KvHintTransferWorkerMetadata, KvTransferEnforcement,
 };
+use dynamo_kv_indexer::host::RemoteFetchCapabilities;
 use dynamo_runtime::{config::is_truthy, protocols::EndpointId};
 use dynamo_slot_tracker::host::MAX_DATA_PARALLEL_RANKS_PER_WORKER;
 
@@ -655,6 +657,23 @@ impl dynamo_scheduler::host::WorkerConfigLike for ModelRuntimeConfig {
 
     fn cache_owner_capacity_blocks(&self) -> Option<u64> {
         self.cache_owner_capacity_blocks
+    }
+
+    fn remote_fetch_capabilities_for_dp_rank(
+        &self,
+        dp_rank: u32,
+    ) -> Option<Cow<'_, RemoteFetchCapabilities>> {
+        if !self.supports_runtime_capability(KV_HINT_TRANSFER_CAPABILITY_KEY) {
+            return None;
+        }
+        let capabilities = self
+            .runtime_data
+            .get(KV_HINT_TRANSFER_REMOTE_FETCH_CAPABILITIES_RUNTIME_KEY)?
+            .get(dp_rank.to_string())?;
+        RemoteFetchCapabilities::deserialize(capabilities)
+            .ok()
+            .filter(|capabilities| !capabilities.is_empty())
+            .map(Cow::Owned)
     }
 
     fn taints(&self) -> &HashSet<String> {

@@ -25,3 +25,11 @@ def test_decode_active_request_weight_defaults_to_zero_and_validates() -> None:
     for invalid in [-1.0, float("nan"), float("inf")]:
         with pytest.raises(ValueError, match="decode_active_request_weight"):
             KvRouterConfig(decode_active_request_weight=invalid)
+
+
+def test_disk_kv_transfer_hints_constructor_and_legacy_json():
+    assert KvRouterConfig().disk_kv_transfer_hints is False
+    config = KvRouterConfig(disk_kv_transfer_hints=True)
+    assert config.disk_kv_transfer_hints is True
+    assert KvRouterConfig.from_json(config.to_json()).disk_kv_transfer_hints is True
+    assert KvRouterConfig.from_json("{}").disk_kv_transfer_hints is False

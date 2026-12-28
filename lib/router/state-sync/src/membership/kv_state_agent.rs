@@ -234,6 +234,9 @@ pub struct KvStateAttachmentAdvertisement {
     pub raw_zmq_endpoint: String,
     pub raw_topic: String,
     pub ready_at_outbound_cursor: u64,
+    /// The attached producer's fetch endpoint and capabilities for this generation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router_hint_source: Option<RouterHintSourceMetadata>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -423,6 +426,7 @@ mod tests {
             source_control_endpoint: "tcp://owner:5600".into(),
             worker_type: "decode".into(),
             topology_domains: Default::default(),
+            remote_fetch_capabilities: Default::default(),
         };
         for canonical in [false, true] {
             let ad = RouterHintAdvertisement::new(Some(endpoint.clone()), canonical);
@@ -508,6 +512,7 @@ mod tests {
             raw_zmq_endpoint: "tcp://framework".to_string(),
             raw_topic: "kv-events-v2".to_string(),
             ready_at_outbound_cursor: 9,
+            router_hint_source: None,
         };
         let status = KvStateAgentStatus {
             identity: identity.clone(),

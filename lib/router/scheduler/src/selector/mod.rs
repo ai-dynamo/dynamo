@@ -392,9 +392,10 @@ impl<'a, C: WorkerConfigLike> SelectionRowSource<'a, C> {
         let candidates = self.request.kv_transfer_candidates.as_ref()?;
         Some(self.kv_transfer_sources.get_or_init(|| {
             let scope = scope();
-            KvTransferSourceSummary::new(
+            KvTransferSourceSummary::with_snapshot(
                 resolve_transfer_sources(candidates, self.workers, &scope),
                 scope,
+                candidates.routing_snapshot.as_deref(),
             )
         }))
     }
@@ -411,6 +412,9 @@ impl<'a, C: WorkerConfigLike> SelectionRowSource<'a, C> {
                         target,
                         self.request.transfer_local_prefix_blocks_for(worker),
                     );
+                    scope.extend_disk_prefix(
+                        self.request.disk_transfer_local_prefix_blocks_for(worker),
+                    );
                 }
             });
         scope
@@ -419,13 +423,12 @@ impl<'a, C: WorkerConfigLike> SelectionRowSource<'a, C> {
     /// A row's fetch input; `None` when the request has no transfer candidates.
     fn kv_transfer_input(&self, worker: WorkerWithDpRank, config: &C) -> Option<WorkerCopyInput> {
         let sources = self.kv_transfer_sources(|| self.eligible_transfer_scope())?;
-        let source = config.kv_transfer_keys().target().and_then(|target| {
-            sources.source_for(
-                worker,
-                target,
-                self.request.transfer_local_prefix_blocks_for(worker),
-            )
-        });
+        let source = sources.source_for_keys(
+            worker,
+            &config.kv_transfer_keys(),
+            self.request.transfer_local_prefix_blocks_for(worker),
+            self.request.disk_transfer_local_prefix_blocks_for(worker),
+        );
         Some(worker_copy_input(source.map(source_prefix_blocks)))
     }
 
@@ -434,15 +437,21 @@ impl<'a, C: WorkerConfigLike> SelectionRowSource<'a, C> {
         worker: WorkerWithDpRank,
     ) -> Option<KvTransferSourceChoice> {
         self.request.kv_transfer_candidates.as_ref()?;
-        let target = self
-            .workers
-            .get(&worker.worker_id)?
-            .kv_transfer_keys()
-            .target()?;
+        let keys = self.workers.get(&worker.worker_id)?.kv_transfer_keys();
+        let target = keys.target()?;
         let local_prefix_blocks = self.request.transfer_local_prefix_blocks_for(worker);
-        let scope = || KvTransferScope::of([(target, local_prefix_blocks)]);
-        self.kv_transfer_sources(scope)?
-            .source_for(worker, target, local_prefix_blocks)
+        let local_disk_prefix_blocks = self.request.disk_transfer_local_prefix_blocks_for(worker);
+        let scope = || {
+            let mut scope = KvTransferScope::of([(target, local_prefix_blocks)]);
+            scope.extend_disk_prefix(local_disk_prefix_blocks);
+            scope
+        };
+        self.kv_transfer_sources(scope)?.source_for_keys(
+            worker,
+            &keys,
+            local_prefix_blocks,
+            local_disk_prefix_blocks,
+        )
     }
 
     /// Adopt the summary preparation built over the same rows, so the selected

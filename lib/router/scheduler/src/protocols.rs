@@ -9,6 +9,7 @@
 use crate::kv_hints::{KvTransferSourceChoice, WorkerKvTransferKeys, WorkerKvTransferKeysExt};
 use dynamo_kv_events::event::RouterEvent;
 use dynamo_kv_hints::{KvHintTransferWorkerMetadata, KvTransferEnforcement};
+use dynamo_kv_indexer::RemoteFetchCapabilities;
 use dynamo_router_protocol::worker::{DpRank, WorkerId, WorkerWithDpRank};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -40,6 +41,14 @@ pub trait WorkerConfigLike {
         &self,
         _dp_rank: DpRank,
     ) -> Option<KvHintTransferWorkerMetadata<'_>> {
+        None
+    }
+
+    /// Optional remote fetch receiver capabilities for one global DP rank.
+    fn remote_fetch_capabilities_for_dp_rank(
+        &self,
+        _dp_rank: DpRank,
+    ) -> Option<Cow<'_, RemoteFetchCapabilities>> {
         None
     }
 

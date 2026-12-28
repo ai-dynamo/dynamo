@@ -9,6 +9,7 @@
 //! below.
 
 mod config;
+mod disk_hint_diagnostics;
 mod filter;
 mod hint_policy;
 pub mod host;

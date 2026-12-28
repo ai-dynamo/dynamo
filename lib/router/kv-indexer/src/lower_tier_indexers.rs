@@ -308,16 +308,21 @@ pub struct TieredMatchDetails {
 
 impl TieredMatchDetails {
     pub fn kv_transfer_candidates(&self) -> Option<&KvTransferCandidates> {
-        self.lower_tier
-            .get(&StorageTier::HostPinned)
-            .and_then(|details| details.kv_transfer_candidates.as_ref())
+        [StorageTier::Disk, StorageTier::HostPinned]
+            .into_iter()
+            .find_map(|tier| self.lower_tier.get(&tier)?.kv_transfer_candidates.as_ref())
             .or(self.device.kv_transfer_candidates.as_ref())
     }
 
     pub fn into_kv_transfer_candidates(mut self) -> Option<KvTransferCandidates> {
-        self.lower_tier
-            .get_mut(&StorageTier::HostPinned)
-            .and_then(|details| details.kv_transfer_candidates.take())
+        [StorageTier::Disk, StorageTier::HostPinned]
+            .into_iter()
+            .find_map(|tier| {
+                self.lower_tier
+                    .get_mut(&tier)?
+                    .kv_transfer_candidates
+                    .take()
+            })
             .or(self.device.kv_transfer_candidates)
     }
 }
@@ -371,6 +376,8 @@ pub fn lower_tier_query_order() -> [StorageTier; 3] {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LowerTierQueryOptions {
     pub retain_kv_transfer_chain: bool,
+    /// Allow Disk-only or mixed-tier offers in addition to Device and HostPinned offers.
+    pub retain_disk_kv_transfer_chain: bool,
 }
 
 /// The most blocks an engine can reuse for a prompt of `prompt_tokens`: its
@@ -384,6 +391,11 @@ pub fn max_reusable_blocks(prompt_tokens: usize, block_size: u32) -> usize {
 
 #[async_trait]
 pub trait TieredMatchProvider: Send + Sync {
+    /// Current local residency for validating a retained Disk source.
+    fn residency_routing_snapshot(&self) -> Option<Arc<ResidencyRoutingSnapshot>> {
+        None
+    }
+
     async fn find_tiered_matches(
         &self,
         sequence: &[LocalBlockHash],
@@ -475,6 +487,7 @@ fn merge_kv_transfer_tier_candidates(
         block_hashes,
         owner_prefix_blocks,
         source_intervals,
+        local_disk_prefix_blocks: Default::default(),
         routing_snapshot: Some(routing_snapshot),
     })
 }
@@ -598,9 +611,14 @@ fn query_lower_tiers_inner<'a>(
     mut evaluator: Option<&mut super::hybrid_prefix::HybridPrefixEvaluator>,
 ) -> HashMap<StorageTier, LowerTierMatchDetails> {
     let projection = snapshot.projection();
-    let mut lower_tier_matches = HashMap::new();
+    let mut lower_tier_matches = HashMap::<_, LowerTierMatchDetails>::new();
+    let mut host = None;
 
     for (storage_tier, indexer) in tiers {
+        if storage_tier == StorageTier::HostPinned {
+            host = Some(indexer);
+        }
+
         if let Some(&first_hash) = sequence.first() {
             let root_workers: Vec<_> = indexer.root_workers(first_hash, projection);
             for worker in root_workers.iter() {
@@ -630,6 +648,65 @@ fn query_lower_tiers_inner<'a>(
                 &mut tier_matches,
                 snapshot.clone(),
             );
+        } else {
+            tier_matches.kv_transfer_candidates = if storage_tier == StorageTier::Disk
+                && options.retain_kv_transfer_chain
+                && options.retain_disk_kv_transfer_chain
+                && snapshot.has_disk_hint_sources()
+            {
+                let device = device_candidates;
+                let previous = lower_tier_matches
+                    .get(&StorageTier::HostPinned)
+                    .and_then(|details| details.kv_transfer_candidates.as_ref())
+                    .or(device);
+                indexer
+                    .query_disk_transfer_candidates(
+                        sequence,
+                        continuations
+                            .values()
+                            .chain(tier_matches.next_continuations.values())
+                            .copied(),
+                        host,
+                        device,
+                        previous,
+                        &snapshot,
+                    )
+                    .map(|(hashes, intervals)| {
+                        let mut candidates = previous.cloned().unwrap_or_default();
+                        candidates.block_hashes.extend(hashes);
+                        candidates.local_disk_prefix_blocks.extend(
+                            tier_matches
+                                .next_continuations
+                                .iter()
+                                .filter_map(|(worker, next)| {
+                                    let matched_disk =
+                                        tier_matches.hits.get(worker).copied().unwrap_or(0);
+                                    let chain_hash = next
+                                        .start_pos
+                                        .checked_sub(1)
+                                        .and_then(|pos| candidates.block_hashes.get(pos))
+                                        .copied();
+                                    (matched_disk > 0
+                                        && chain_hash.is_some()
+                                        && chain_hash == next.last_matched_hash)
+                                        .then_some((*worker, next.start_pos))
+                                }),
+                        );
+                        for interval in intervals {
+                            if interval.start == 0 {
+                                candidates
+                                    .owner_prefix_blocks
+                                    .push((interval.source, interval.end));
+                            } else {
+                                candidates.source_intervals.push(interval);
+                            }
+                        }
+                        candidates.routing_snapshot = Some(snapshot.clone());
+                        candidates
+                    })
+            } else {
+                None
+            };
         }
         let matched_workers = tier_matches.hits.values().filter(|&&hits| hits > 0).count();
         tracing::debug!(
@@ -725,6 +802,500 @@ mod tests {
                 ),
             }),
         )
+    }
+
+    fn disk_snapshot(
+        projection: &[(CacheOwnerId, WorkerWithDpRank)],
+        disk_owners: &[(CacheOwnerId, WorkerWithDpRank)],
+    ) -> Arc<ResidencyRoutingSnapshot> {
+        use crate::{DiskHintSourceIdentity, ResolvedDiskHintSource, RouterHintSourceMetadata};
+
+        let metadata = || RouterHintSourceMetadata {
+            source_control_endpoint: "tcp://source:9000".to_string(),
+            worker_type: "prefill".to_string(),
+            topology_domains: HashMap::new(),
+            remote_fetch_capabilities: Default::default(),
+        };
+        Arc::new(
+            ResidencyRoutingSnapshot::new(
+                ResidencyProjection::new(projection.iter().copied()).unwrap(),
+                projection
+                    .iter()
+                    .map(|&(owner, worker)| (owner, metadata(), Some(worker))),
+            )
+            .with_disk_hint_sources(disk_owners.iter().map(|&(owner, worker)| {
+                let mut metadata = metadata();
+                metadata
+                    .remote_fetch_capabilities
+                    .disk
+                    .insert("storage.v1".to_string());
+                ResolvedDiskHintSource::new(
+                    DiskHintSourceIdentity {
+                        cache_owner_id: owner,
+                        publisher_id: 41,
+                        attachment_generation: 7,
+                        readiness_epoch: 1,
+                    },
+                    worker,
+                    metadata,
+                )
+                .unwrap()
+            })),
+        )
+    }
+
+    async fn store_owner_blocks(
+        indexers: &LowerTierIndexers,
+        tier: StorageTier,
+        owner: CacheOwnerId,
+        parent: Option<u64>,
+        local: &[u64],
+        hashes: &[u64],
+    ) {
+        let event = store_event(9, 0, 1, parent, local, hashes);
+        indexers
+            .get_or_create(tier)
+            .apply_event_and_wait(RouterEvent::with_cache_owner(9, event.event, tier, owner))
+            .await
+            .unwrap();
+    }
+
+    fn device_matches(
+        device_workers: &[(WorkerWithDpRank, usize)],
+        hashes: &[u64],
+    ) -> MatchDetails {
+        let mut device = MatchDetails::default();
+        for &(worker, depth) in device_workers {
+            device.overlap_scores.scores.insert(worker, depth as u32);
+            device
+                .last_matched_hashes
+                .insert(worker, ExternalSequenceBlockHash(hashes[depth - 1]));
+        }
+        device.retain_kv_transfer_candidates(
+            hashes
+                .iter()
+                .copied()
+                .map(ExternalSequenceBlockHash)
+                .collect(),
+        );
+        device
+    }
+
+    fn owner_source(owner: CacheOwnerId, disk: bool) -> KvTransferCandidateSource {
+        use crate::prelude::{ResidencyOwner, ResidencyOwnerKeyExt};
+
+        let key = ResidencyOwner::cache_owner(owner).compact_key();
+        if disk {
+            KvTransferCandidateSource::DiskCacheOwner(key)
+        } else {
+            KvTransferCandidateSource::CacheOwner(key)
+        }
+    }
+
+    #[tokio::test]
+    async fn disk_only_root_retention_is_opt_in_and_uses_the_lookup_snapshot() {
+        let indexers = LowerTierIndexers::new(1, 4);
+        let ready = cache_owner_id(4);
+        let legacy = cache_owner_id(5);
+        let ready_worker = WorkerWithDpRank::new(7, 0);
+        let legacy_worker = WorkerWithDpRank::new(8, 0);
+        let projection = [(ready, ready_worker), (legacy, legacy_worker)];
+        let snapshot = disk_snapshot(&projection, &projection[..1]);
+        // The current snapshot may change before a particular lookup uses its pinned view.
+        indexers.set_residency_projection(snapshot.projection().clone());
+        for owner in [ready, legacy] {
+            store_owner_blocks(
+                &indexers,
+                StorageTier::Disk,
+                owner,
+                None,
+                &[11, 12],
+                &[101, 102],
+            )
+            .await;
+        }
+        store_owner_blocks(
+            &indexers,
+            StorageTier::External,
+            ready,
+            Some(102),
+            &[13],
+            &[103],
+        )
+        .await;
+
+        let query = |chain, disk| {
+            let device = MatchDetails::default();
+            let lower_tier = query_lower_tiers_with_options_and_snapshot(
+                &indexers,
+                &local_hashes(&[11, 12, 13]),
+                &device,
+                LowerTierQueryOptions {
+                    retain_kv_transfer_chain: chain,
+                    retain_disk_kv_transfer_chain: disk,
+                },
+                snapshot.clone(),
+            );
+            TieredMatchDetails { device, lower_tier }
+        };
+        let enabled = query(true, true);
+        for (chain, disk) in [(false, false), (false, true), (true, false)] {
+            let disabled = query(chain, disk);
+            assert!(disabled.kv_transfer_candidates().is_none());
+            assert!(
+                disabled.lower_tier[&StorageTier::Disk]
+                    .kv_transfer_extensions
+                    .is_none()
+            );
+            for tier in [StorageTier::Disk, StorageTier::External] {
+                assert_eq!(
+                    disabled.lower_tier[&tier].hits,
+                    enabled.lower_tier[&tier].hits
+                );
+            }
+        }
+
+        let candidates = enabled.kv_transfer_candidates().unwrap();
+        assert_eq!(
+            enabled.lower_tier[&StorageTier::Disk].hits[&legacy_worker],
+            2
+        );
+        assert_eq!(
+            enabled.lower_tier[&StorageTier::External].hits[&ready_worker],
+            1
+        );
+        assert_eq!(
+            candidates.block_hashes,
+            [
+                ExternalSequenceBlockHash(101),
+                ExternalSequenceBlockHash(102)
+            ]
+        );
+        assert_eq!(
+            candidates.owner_prefix_blocks,
+            [(owner_source(ready, true), 2)]
+        );
+        assert!(candidates.source_intervals.is_empty());
+        assert!(Arc::ptr_eq(
+            candidates.routing_snapshot.as_ref().unwrap(),
+            &snapshot
+        ));
+        assert_eq!(
+            enabled.clone().into_kv_transfer_candidates().as_ref(),
+            Some(candidates)
+        );
+    }
+
+    #[tokio::test]
+    async fn disk_merge_preserves_host_offers_and_requires_unique_device_attribution() {
+        let indexers = LowerTierIndexers::new(1, 4);
+        let ready = cache_owner_id(4);
+        let legacy = cache_owner_id(5);
+        let ready_worker = WorkerWithDpRank::new(7, 0);
+        let legacy_worker = WorkerWithDpRank::new(8, 0);
+        let target = WorkerWithDpRank::new(9, 0);
+        store_owner_blocks(
+            &indexers,
+            StorageTier::HostPinned,
+            ready,
+            Some(101),
+            &[12, 13],
+            &[102, 103],
+        )
+        .await;
+        store_owner_blocks(
+            &indexers,
+            StorageTier::HostPinned,
+            legacy,
+            None,
+            &[11, 12],
+            &[101, 102],
+        )
+        .await;
+        // The first Disk block replicates HostPinned. It contributes coverage once.
+        store_owner_blocks(
+            &indexers,
+            StorageTier::Disk,
+            ready,
+            Some(102),
+            &[13, 14],
+            &[103, 104],
+        )
+        .await;
+
+        let device = device_matches(&[(ready_worker, 1), (target, 1)], &[101]);
+        let query = |projection: &[_], disk| {
+            query_lower_tiers_with_options_and_snapshot(
+                &indexers,
+                &local_hashes(&[11, 12, 13, 14]),
+                &device,
+                LowerTierQueryOptions {
+                    retain_kv_transfer_chain: true,
+                    retain_disk_kv_transfer_chain: disk,
+                },
+                disk_snapshot(projection, &[(ready, ready_worker)]),
+            )
+        };
+        let projection = [(ready, ready_worker), (legacy, legacy_worker)];
+        let off = query(&projection, false);
+        let on = query(&projection, true);
+        let before = off[&StorageTier::HostPinned]
+            .kv_transfer_candidates
+            .as_ref()
+            .unwrap();
+        let merged = on[&StorageTier::Disk]
+            .kv_transfer_candidates
+            .as_ref()
+            .unwrap();
+        assert!(off[&StorageTier::Disk].kv_transfer_candidates.is_none());
+        assert!(
+            before
+                .owner_prefix_blocks
+                .contains(&(owner_source(legacy, false), 2))
+        );
+        assert!(
+            merged
+                .owner_prefix_blocks
+                .starts_with(&before.owner_prefix_blocks)
+        );
+        assert!(
+            before
+                .source_intervals
+                .contains(&crate::KvTransferSourceInterval {
+                    source: owner_source(ready, false),
+                    start: 1,
+                    end: 3,
+                })
+        );
+        assert!(
+            merged
+                .source_intervals
+                .starts_with(&before.source_intervals)
+        );
+        assert!(
+            merged
+                .owner_prefix_blocks
+                .contains(&(owner_source(ready, true), 4))
+        );
+        assert_eq!(
+            merged.block_hashes,
+            (101..=104)
+                .map(ExternalSequenceBlockHash)
+                .collect::<Vec<_>>()
+        );
+        for tier in [StorageTier::HostPinned, StorageTier::Disk] {
+            assert_eq!(off[&tier].hits, on[&tier].hits);
+        }
+
+        let ambiguous = query(&[(ready, ready_worker), (legacy, ready_worker)], true);
+        let candidates = ambiguous[&StorageTier::Disk]
+            .kv_transfer_candidates
+            .as_ref()
+            .unwrap();
+        assert!(
+            !candidates
+                .owner_prefix_blocks
+                .iter()
+                .any(|&(source, _)| source == owner_source(ready, true))
+        );
+        assert!(
+            candidates
+                .source_intervals
+                .contains(&crate::KvTransferSourceInterval {
+                    source: owner_source(ready, true),
+                    start: 1,
+                    end: 4,
+                })
+        );
+    }
+
+    #[tokio::test]
+    async fn disk_sources_can_start_at_new_local_frontiers_with_unchanged_owners() {
+        let indexers = LowerTierIndexers::new(1, 4);
+        let disk_only = cache_owner_id(4);
+        let host_then_disk = cache_owner_id(5);
+        let snapshot = disk_snapshot(
+            &[],
+            &[
+                (disk_only, WorkerWithDpRank::new(7, 0)),
+                (host_then_disk, WorkerWithDpRank::new(8, 0)),
+            ],
+        );
+        // Neither source covers the root. Block 3 can seed an otherwise
+        // unchanged Disk or HostPinned edge when the short Device hit ends.
+        store_owner_blocks(
+            &indexers,
+            StorageTier::Disk,
+            disk_only,
+            Some(101),
+            &[12, 13, 14],
+            &[102, 103, 104],
+        )
+        .await;
+        store_owner_blocks(
+            &indexers,
+            StorageTier::HostPinned,
+            host_then_disk,
+            Some(101),
+            &[12, 13],
+            &[102, 103],
+        )
+        .await;
+        store_owner_blocks(
+            &indexers,
+            StorageTier::Disk,
+            host_then_disk,
+            Some(103),
+            &[14],
+            &[104],
+        )
+        .await;
+
+        let short = WorkerWithDpRank::new(9, 0);
+        let full = WorkerWithDpRank::new(10, 0);
+        let device = device_matches(&[(short, 2), (full, 4)], &[101, 102, 103, 104]);
+        let matches = query_lower_tiers_with_options_and_snapshot(
+            &indexers,
+            &local_hashes(&[11, 12, 13, 14]),
+            &device,
+            LowerTierQueryOptions {
+                retain_kv_transfer_chain: true,
+                retain_disk_kv_transfer_chain: true,
+            },
+            snapshot,
+        );
+        let candidates = matches[&StorageTier::Disk]
+            .kv_transfer_candidates
+            .as_ref()
+            .unwrap();
+        for owner in [disk_only, host_then_disk] {
+            assert!(
+                candidates
+                    .source_intervals
+                    .contains(&crate::KvTransferSourceInterval {
+                        source: owner_source(owner, true),
+                        start: 2,
+                        end: 4,
+                    })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn disk_suffixes_do_not_bridge_owner_gaps_or_conflicting_hashes() {
+        let indexers = LowerTierIndexers::new(1, 4);
+        let ready = cache_owner_id(4);
+        let other = cache_owner_id(5);
+        let no_worker = WorkerWithDpRank::new(7, 0);
+        let other_worker = WorkerWithDpRank::new(8, 0);
+        store_owner_blocks(
+            &indexers,
+            StorageTier::HostPinned,
+            other,
+            None,
+            &[11, 12],
+            &[101, 102],
+        )
+        .await;
+        store_owner_blocks(
+            &indexers,
+            StorageTier::Disk,
+            ready,
+            Some(102),
+            &[13],
+            &[103],
+        )
+        .await;
+        store_owner_blocks(
+            &indexers,
+            StorageTier::Disk,
+            ready,
+            Some(104),
+            &[15],
+            &[105],
+        )
+        .await;
+        // Another owner has a valid first block and a conflicting second child.
+        store_owner_blocks(
+            &indexers,
+            StorageTier::Disk,
+            other,
+            None,
+            &[11, 12, 13],
+            &[101, 202, 203],
+        )
+        .await;
+
+        let snapshot = disk_snapshot(
+            &[(other, other_worker)],
+            &[(ready, no_worker), (other, other_worker)],
+        );
+        let query = |device, snapshot| {
+            query_lower_tiers_with_options_and_snapshot(
+                &indexers,
+                &local_hashes(&[11, 12, 13, 14, 15]),
+                device,
+                LowerTierQueryOptions {
+                    retain_kv_transfer_chain: true,
+                    retain_disk_kv_transfer_chain: true,
+                },
+                snapshot,
+            )
+        };
+        let empty = MatchDetails::default();
+        let result = query(&empty, snapshot.clone());
+        let candidates = result[&StorageTier::Disk]
+            .kv_transfer_candidates
+            .as_ref()
+            .unwrap();
+        assert!(
+            candidates
+                .owner_prefix_blocks
+                .contains(&(owner_source(other, true), 1))
+        );
+        assert!(
+            !candidates
+                .owner_prefix_blocks
+                .iter()
+                .any(|&(source, _)| source == owner_source(ready, true))
+        );
+        assert_eq!(
+            candidates.source_intervals,
+            [crate::KvTransferSourceInterval {
+                source: owner_source(ready, true),
+                start: 2,
+                end: 3,
+            }]
+        );
+
+        let target = WorkerWithDpRank::new(9, 0);
+        let device = device_matches(&[(target, 4)], &[101, 102, 103, 104]);
+        let result = query(&device, snapshot);
+        let candidates = result[&StorageTier::Disk]
+            .kv_transfer_candidates
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            candidates.block_hashes,
+            (101..=105)
+                .map(ExternalSequenceBlockHash)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            candidates.source_intervals,
+            [
+                crate::KvTransferSourceInterval {
+                    source: owner_source(ready, true),
+                    start: 2,
+                    end: 3
+                },
+                crate::KvTransferSourceInterval {
+                    source: owner_source(ready, true),
+                    start: 4,
+                    end: 5
+                },
+            ]
+        );
     }
 
     #[tokio::test]
@@ -880,6 +1451,7 @@ mod tests {
         let [plain, _chained] = [false, true].map(|retain_kv_transfer_chain| {
             let options = LowerTierQueryOptions {
                 retain_kv_transfer_chain,
+                ..Default::default()
             };
             let inline_matches = inline.query(sequence, device_matches, options);
             let threaded_matches =
@@ -929,6 +1501,7 @@ mod tests {
                 block_hashes: vec![ExternalSequenceBlockHash(101)],
                 owner_prefix_blocks: vec![(device_worker.into(), 1)],
                 source_intervals: Vec::new(),
+                local_disk_prefix_blocks: Default::default(),
                 routing_snapshot: None,
             }),
         };
@@ -965,6 +1538,7 @@ mod tests {
             &device_matches,
             LowerTierQueryOptions {
                 retain_kv_transfer_chain: true,
+                ..Default::default()
             },
         );
         assert!(
@@ -1095,6 +1669,7 @@ mod tests {
                 block_hashes: vec![ExternalSequenceBlockHash(101)],
                 owner_prefix_blocks: vec![(worker.into(), 1)],
                 source_intervals: Vec::new(),
+                local_disk_prefix_blocks: Default::default(),
                 routing_snapshot: None,
             }),
         };
@@ -1106,6 +1681,7 @@ mod tests {
             &device_matches,
             LowerTierQueryOptions {
                 retain_kv_transfer_chain: true,
+                ..Default::default()
             },
         );
         let candidates = result
@@ -1150,6 +1726,7 @@ mod tests {
                 block_hashes: vec![ExternalSequenceBlockHash(101)],
                 owner_prefix_blocks: vec![(worker_1.into(), 1), (worker_2.into(), 1)],
                 source_intervals: Vec::new(),
+                local_disk_prefix_blocks: Default::default(),
                 routing_snapshot: None,
             }),
         };
@@ -1161,6 +1738,7 @@ mod tests {
             &device_matches,
             LowerTierQueryOptions {
                 retain_kv_transfer_chain: true,
+                ..Default::default()
             },
         );
         let candidates = result
@@ -1197,6 +1775,7 @@ mod tests {
             &MatchDetails::default(),
             LowerTierQueryOptions {
                 retain_kv_transfer_chain: true,
+                ..Default::default()
             },
         );
         let candidates = result
@@ -1262,6 +1841,7 @@ mod tests {
                 &device,
                 LowerTierQueryOptions {
                     retain_kv_transfer_chain: true,
+                    ..Default::default()
                 },
             );
             let candidates = result[&StorageTier::HostPinned]
@@ -1314,6 +1894,7 @@ mod tests {
                             source_control_endpoint: "tcp://source:9000".to_string(),
                             worker_type: "prefill".to_string(),
                             topology_domains: HashMap::new(),
+                            remote_fetch_capabilities: Default::default(),
                         },
                         None,
                     )
@@ -1377,6 +1958,7 @@ mod tests {
                 &device,
                 LowerTierQueryOptions {
                     retain_kv_transfer_chain: true,
+                    ..Default::default()
                 },
                 snapshot,
             );
@@ -1454,6 +2036,7 @@ mod tests {
                         source_control_endpoint: "tcp://source:9000".to_string(),
                         worker_type: "prefill".to_string(),
                         topology_domains: HashMap::new(),
+                        remote_fetch_capabilities: Default::default(),
                     },
                     None,
                 )
@@ -1507,6 +2090,7 @@ mod tests {
                 &device,
                 LowerTierQueryOptions {
                     retain_kv_transfer_chain,
+                    ..Default::default()
                 },
                 snapshot.clone(),
             )

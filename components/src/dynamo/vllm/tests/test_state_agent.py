@@ -14,7 +14,7 @@ from vllm.config import KVTransferConfig  # noqa: E402
 
 from dynamo.common import kv_state_agent  # noqa: E402
 from dynamo.common.kv_state_agent import worker_raw_topic  # noqa: E402
-from dynamo.vllm import state_agent  # noqa: E402
+from dynamo.vllm import kv_hints, state_agent  # noqa: E402
 from dynamo.vllm.cache_info import DYNAMO_KV_EVENT_BLOCK_SIZE_KEY  # noqa: E402
 
 pytestmark = [
@@ -357,6 +357,66 @@ async def test_attachment_owner_publishes_the_worker_island(monkeypatch):
     # An in-process kvcr tier (no service socket) owns process-local inventory.
     assert [item["process_local_inventory"] for item in captured["descriptors"]] == [
         True
+    ]
+
+
+@pytest.mark.asyncio
+async def test_attachment_owner_publishes_validated_disk_source_capabilities(
+    monkeypatch,
+):
+    captured = {}
+
+    class FakeOwner:
+        def __init__(self, endpoint, worker_id, descriptors):
+            captured["descriptors"] = descriptors
+
+        async def start(self):
+            pass
+
+    capabilities = {"disk": ["storage.v1"]}
+    monkeypatch.setattr(state_agent, "KvStateAttachmentOwner", FakeOwner)
+    modules = {
+        "kvcr": SimpleNamespace(
+            router_hint_remote_fetch_capabilities=lambda _: capabilities,
+            SsdPoolingG3Options=SimpleNamespace,
+        ),
+        "kvcr.config": SimpleNamespace(KVCRBackendConfigs=SimpleNamespace),
+    }
+    monkeypatch.setattr(kv_hints, "import_module", modules.__getitem__)
+    config = _config({"4": _owner("a"), "5": _owner("b")})
+    transfer = config.engine_args.kv_transfer_config
+    transfer.kv_connector = "OffloadingConnector"
+    transfer.kv_role = "kv_both"
+    transfer.kv_connector_extra_config.update(
+        spec_name="TieringOffloadingSpec",
+        secondary_tiers=[
+            {
+                "type": "kvcr",
+                "router_capabilities": ["router_hint"],
+                "control_advertise_host": "cache-owner.example",
+                "control_ports": [23284, 23285],
+                "ssd_pooling_g3": {"namespace": "cache.hex-v1"},
+            },
+        ],
+    )
+    await state_agent.start_attachment_owner(
+        config,
+        SimpleNamespace(connection_id=lambda: 17),
+        _vllm_config(4, 2),
+        image_token_id=None,
+    )
+
+    assert [
+        (
+            item["cache_owner_id"],
+            item["global_dp_rank"],
+            item["router_hint_source"]["source_control_endpoint"],
+            item["router_hint_source"]["remote_fetch_capabilities"],
+        )
+        for item in captured["descriptors"]
+    ] == [
+        (_owner("a"), 4, "tcp://cache-owner.example:23284", capabilities),
+        (_owner("b"), 5, "tcp://cache-owner.example:23285", capabilities),
     ]
 
 

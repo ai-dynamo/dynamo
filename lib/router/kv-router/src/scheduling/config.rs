@@ -343,6 +343,9 @@ fn kv_router_config_from_lookup(
     if let Some(value) = parse_f64(&get_env, "DYN_ROUTER_DISK_CACHE_HIT_WEIGHT") {
         config.disk_cache_hit_weight = value;
     }
+    if let Some(value) = parse_bool(&get_env, "DYN_ROUTER_DISK_KV_TRANSFER_HINTS") {
+        config.disk_kv_transfer_hints = value;
+    }
     if let Some(value) = get_env("DYN_ROUTER_PREFILL_LOAD_MODEL") {
         config.router_prefill_load_model = value.parse()?;
     }
@@ -365,6 +368,7 @@ struct KvRouterConfigSerde {
     overlap_score_weight: Option<f64>,
     host_cache_hit_weight: f64,
     disk_cache_hit_weight: f64,
+    disk_kv_transfer_hints: bool,
     router_temperature: f64,
     use_kv_events: bool,
     router_replica_sync: bool,
@@ -412,6 +416,7 @@ impl Default for KvRouterConfigSerde {
             overlap_score_weight: None,
             host_cache_hit_weight: config.host_cache_hit_weight,
             disk_cache_hit_weight: config.disk_cache_hit_weight,
+            disk_kv_transfer_hints: config.disk_kv_transfer_hints,
             router_temperature: config.router_temperature,
             use_kv_events: config.use_kv_events,
             router_replica_sync: config.router_replica_sync,
@@ -479,6 +484,9 @@ pub struct KvRouterConfig {
 
     #[serde(default = "default_disk_cache_hit_weight")]
     pub disk_cache_hit_weight: f64,
+    /// Permit Disk-backed transfer hints when a policy retains chains.
+    #[serde(default)]
+    pub disk_kv_transfer_hints: bool,
 
     pub router_temperature: f64,
 
@@ -647,6 +655,7 @@ impl Default for KvRouterConfig {
             decode_active_request_weight: default_decode_active_request_weight(),
             host_cache_hit_weight: default_host_cache_hit_weight(),
             disk_cache_hit_weight: default_disk_cache_hit_weight(),
+            disk_kv_transfer_hints: false,
             router_temperature: 0.0,
             use_kv_events: true,
             router_replica_sync: false,
@@ -709,6 +718,7 @@ impl TryFrom<KvRouterConfigSerde> for KvRouterConfig {
             decode_active_request_weight: compat.decode_active_request_weight,
             host_cache_hit_weight: compat.host_cache_hit_weight,
             disk_cache_hit_weight: compat.disk_cache_hit_weight,
+            disk_kv_transfer_hints: compat.disk_kv_transfer_hints,
             router_temperature: compat.router_temperature,
             use_kv_events: compat.use_kv_events,
             router_replica_sync: compat.router_replica_sync,
@@ -1309,6 +1319,7 @@ impl From<&KvRouterConfig> for dynamo_scheduler::RouterConfig {
             selection: SelectionConfig::from(config),
             conditional_disagg: ConditionalDisaggConfig::from(config),
             use_kv_events: config.use_kv_events,
+            disk_kv_transfer_hints: config.disk_kv_transfer_hints,
             track_prefill_tokens: config.router_track_prefill_tokens,
             assume_kv_reuse: config.router_assume_kv_reuse,
             queue_recheck_interval: config.router_queue_recheck_interval(),
@@ -1324,6 +1335,28 @@ impl From<&KvRouterConfig> for dynamo_scheduler::RouterConfig {
 #[cfg(test)]
 mod tests {
     use crate::tracking_hash::tracking_hash_context;
+    #[test]
+    fn disk_transfer_hint_config_defaults_roundtrips_and_resolves() {
+        let legacy: KvRouterConfig = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.disk_kv_transfer_hints);
+        assert!(!dynamo_scheduler::RouterConfig::from(&legacy).disk_kv_transfer_hints);
+        let enabled = config_from_values(&[("DYN_ROUTER_DISK_KV_TRANSFER_HINTS", "true")]);
+        assert!(enabled.disk_kv_transfer_hints);
+        assert!(dynamo_scheduler::RouterConfig::from(&enabled).disk_kv_transfer_hints);
+        let decoded: KvRouterConfig =
+            serde_json::from_str(&serde_json::to_string(&enabled).unwrap()).unwrap();
+        assert!(decoded.disk_kv_transfer_hints);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "router:\n  disk_kv_transfer_hints: false\n").unwrap();
+        let resolved = kv_router_config_from_lookup(|key| match key {
+            "DYN_ROUTER_POLICY_CONFIG" => Some(file.path().display().to_string()),
+            "DYN_ROUTER_DISK_KV_TRANSFER_HINTS" => Some("true".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(!resolved.disk_kv_transfer_hints);
+    }
+
     #[test]
     fn router_settings_override_legacy_values_once_and_preserve_process_fields() {
         let policy_file = tempfile::NamedTempFile::new().unwrap();

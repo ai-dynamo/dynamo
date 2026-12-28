@@ -89,10 +89,13 @@ impl crate::hint_policy::HintPolicy for TestFetch {
             source_control_endpoint: locations.source_address().to_string(),
             block_hashes: locations.chain()[..locations.source_prefix_blocks()].to_vec(),
         };
+        let mut fields: std::collections::BTreeMap<String, serde_json::Value> =
+            serde_json::from_value(serde_json::to_value(payload).unwrap()).unwrap();
+        if let Some(tier) = locations.source_tier() {
+            fields.insert("source_tier".into(), serde_json::json!(tier));
+        }
         Ok(vec![dynamo_kv_hints::KvHintAction::unnumbered(
-            "kv.fetch",
-            "1.0",
-            serde_json::from_value(serde_json::to_value(payload).unwrap()).unwrap(),
+            "kv.fetch", "1.0", fields,
         )])
     }
 }
@@ -190,6 +193,7 @@ fn worker(worker_id: WorkerId) -> WorkerRequest {
         router_hint_worker_type: None,
         router_hint_native_ids_worker_type: None,
         router_hint_source_control_endpoints: HashMap::new(),
+        router_hint_remote_fetch_capabilities: HashMap::new(),
         kv_event_source_mode: None,
         engine_owned_mm_identity: None,
         mm_request_cache_scope: None,
@@ -896,6 +900,7 @@ async fn fetch_continuation_books_one_source_from_each_actual_local_frontier() {
                 source_control_endpoint: format!("tcp://source-{id}:9000"),
                 worker_type: "decode".to_string(),
                 topology_domains: HashMap::new(),
+                remote_fetch_capabilities: Default::default(),
             },
             None,
         ));
@@ -928,6 +933,31 @@ async fn fetch_continuation_books_one_source_from_each_actual_local_frontier() {
     let fully_cached = reserve_pinned(&core, "fully-cached", &tokens, 5).await;
     assert!(fully_cached.kv_hint.is_none());
     core.shutdown();
+}
+
+#[tokio::test]
+async fn disk_opt_in_cannot_retain_hints_with_an_approximate_primary() {
+    use dynamo_kv_indexer::RemoteFetchCapabilities;
+
+    let capture = crate::disk_hint_diagnostics::capture::Capture::default();
+    let _subscriber = tracing::subscriber::set_default(capture.clone());
+    let mut config = test_config(false);
+    config.disk_kv_transfer_hints = true;
+    let (core, entry, tokens) = hint_fixture_with(config, 12, |request| {
+        hint_capable(request);
+        request.router_hint_remote_fetch_capabilities.insert(
+            0,
+            RemoteFetchCapabilities {
+                disk: ["adapter.v1".to_string()].into_iter().collect(),
+            },
+        );
+    })
+    .await;
+    assert!(!entry.indexer.supports_kv_transfer_chain_retention());
+    let response = reserve_pinned(&core, "approximate-index", &tokens, 2).await;
+    assert!(response.kv_hint.is_none());
+    capture.assert_decision("lookup", "rejected", "unsupported_lookup");
+    capture.assert_request_id("lookup", "approximate-index");
 }
 
 /// The partition's hint-capability flag follows catalog membership: set by
@@ -4280,7 +4310,7 @@ fn fetch_payload(
     copy: KvCopySource,
     candidates: &KvTransferCandidates,
 ) -> Option<KvSourceLocationsPayload> {
-    let locations = kv_copy_locations(configs, candidates, &copy)?;
+    let locations = kv_copy_locations(configs, candidates, &copy, None)?;
     Some(KvSourceLocationsPayload {
         source_control_endpoint: locations.source_address().to_string(),
         block_hashes: locations.chain()[..locations.source_prefix_blocks()].to_vec(),
@@ -4308,6 +4338,7 @@ fn hint_config(worker_type: &str, endpoints: &[(u32, &str)]) -> SelectionWorkerC
             .iter()
             .map(|(rank, endpoint)| (*rank, endpoint.to_string()))
             .collect(),
+        router_hint_remote_fetch_capabilities: HashMap::new(),
         kv_event_source_mode: None,
         kv_transfer_keys: Default::default(),
     }
@@ -4324,6 +4355,7 @@ fn hint_candidates(
             .collect(),
         owner_prefix_blocks: owners,
         source_intervals: Vec::new(),
+        local_disk_prefix_blocks: Default::default(),
         routing_snapshot: None,
     }
 }
@@ -4420,6 +4452,7 @@ fn hint_resolves_a_persistent_cache_owner_over_a_state_agent_worker() {
                 source_control_endpoint: "tcp://persistent-owner:23280".to_string(),
                 worker_type: "prefill".to_string(),
                 topology_domains: Default::default(),
+                remote_fetch_capabilities: Default::default(),
             },
             None,
         )],
@@ -4592,6 +4625,7 @@ fn cache_owner_island_is_published_or_taken_from_its_attached_worker() {
             .map(|island| (ISLAND_DOMAIN.to_string(), island.to_string()))
             .into_iter()
             .collect(),
+        remote_fetch_capabilities: Default::default(),
     };
     let configs = HashMap::from([
         (7, island_config("tcp://target:23280", "a")),
@@ -5384,6 +5418,458 @@ mod hint_policies {
             .expect("the booking proceeds without the copy, as main proceeds without a fetch");
         assert_eq!(reserved.worker_id, 2);
         assert!(reserved.kv_hint.is_none());
+    }
+
+    #[rstest::rstest]
+    #[case::contiguous_local_ssd(false, false)]
+    #[case::gap_in_local_ssd(true, false)]
+    #[case::disk_owner_withdrawn_after_selection(false, true)]
+    #[tokio::test]
+    async fn disk_hint_extends_a_local_ssd_prefix(#[case] gap: bool, #[case] withdraw_owner: bool) {
+        use dynamo_kv_events::event::RouterEvent;
+        use dynamo_kv_hashing::routing::{
+            BlockHashOptions, compute_block_hash_for_seq, compute_seq_hash_for_block,
+        };
+        use dynamo_kv_indexer::{
+            DiskHintSourceIdentity, RemoteFetchCapabilities, ResidencyProjection,
+            ResidencyRoutingSnapshot, ResolvedDiskHintSource, RouterHintSourceMetadata,
+        };
+        use dynamo_router_protocol::identity::{
+            CacheOwnerId, CacheSemanticsId, ClusterId, IdentitySource, IndexerDomainId, PoolId,
+            RoutingScopeId, StableDpSlotId,
+        };
+
+        let a = WorkerWithDpRank::new(1, 0);
+        let b = WorkerWithDpRank::new(2, 0);
+        let pool = PoolId::new(
+            IndexerDomainId::new(
+                CacheSemanticsId::new([1; 16], IdentitySource::Explicit),
+                RoutingScopeId::new([2; 16], IdentitySource::Explicit),
+            ),
+            ClusterId::new(3),
+        );
+        let a_owner =
+            CacheOwnerId::new(pool, StableDpSlotId::new([4; 16], IdentitySource::Explicit));
+        let b_owner =
+            CacheOwnerId::new(pool, StableDpSlotId::new([5; 16], IdentitySource::Explicit));
+        let b_endpoint = "tcp://b:9000";
+        let disk_protocol = RemoteFetchCapabilities {
+            disk: ["adapter.v1".to_string()].into_iter().collect(),
+        };
+        let mut config = test_config(true);
+        config.disk_kv_transfer_hints = true;
+        let core = core_with(
+            config,
+            default_hints(),
+            copy_policy(),
+            WorkerType::Aggregated,
+            None,
+        );
+        let mut a_request = worker_with_kv_events(a.worker_id);
+        a_request.block_size = Some(16);
+        hint_capable(&mut a_request);
+        a_request
+            .router_hint_remote_fetch_capabilities
+            .insert(a.dp_rank, disk_protocol.clone());
+        core.upsert_worker(a_request).await.unwrap();
+        let mut b_request = worker_with_kv_events(b.worker_id);
+        b_request.block_size = Some(16);
+        core.upsert_worker(b_request).await.unwrap();
+
+        let entry = core.entry(&default_key()).unwrap();
+        let b_source = ResolvedDiskHintSource::new(
+            DiskHintSourceIdentity {
+                cache_owner_id: b_owner,
+                publisher_id: 10,
+                attachment_generation: 1,
+                readiness_epoch: 1,
+            },
+            b,
+            RouterHintSourceMetadata {
+                source_control_endpoint: b_endpoint.into(),
+                worker_type: "decode".into(),
+                topology_domains: HashMap::new(),
+                remote_fetch_capabilities: disk_protocol,
+            },
+        )
+        .unwrap();
+        let snapshot = |projection| {
+            ResidencyRoutingSnapshot::from_projection(projection)
+                .with_disk_hint_sources([b_source.clone()])
+        };
+        entry.indexer.set_residency_routing_snapshot(snapshot(
+            ResidencyProjection::new([(a_owner, a), (b_owner, b)]).unwrap(),
+        ));
+
+        let tokens: Vec<_> = (0..1024).collect();
+        let local_hashes = compute_block_hash_for_seq(&tokens, 16, BlockHashOptions::default());
+        let hashes: Vec<_> = local_hashes.iter().map(|hash| hash.0).collect();
+        entry
+            .indexer
+            .apply_event_routed(store_event(
+                a.worker_id,
+                a.dp_rank,
+                1,
+                &[],
+                &hashes[..20],
+                StorageTier::HostPinned,
+            ))
+            .await
+            .unwrap();
+
+        let tail_start = if gap { 31 } else { 30 };
+        let a_disk_ranges = [20..30, tail_start..40];
+        for (event_id, (worker, owner, range)) in a_disk_ranges
+            .into_iter()
+            .map(|range| (a, a_owner, range))
+            .chain([(b, b_owner, 40..56)])
+            .enumerate()
+        {
+            let event = store_event(
+                worker.worker_id,
+                worker.dp_rank,
+                event_id as u64 + 2,
+                &hashes[..range.start],
+                &hashes[range],
+                StorageTier::Disk,
+            );
+            entry
+                .indexer
+                .apply_event_routed(RouterEvent::with_cache_owner(
+                    worker.worker_id,
+                    event.event,
+                    StorageTier::Disk,
+                    owner,
+                ))
+                .await
+                .unwrap();
+        }
+        entry.indexer.dump_events().await.unwrap();
+
+        let select_id = "disk-after-local-disk";
+        let mut preview = select_request();
+        preview.selection_id = Some(select_id.into());
+        preview.prompt = prompt_of(&tokens);
+        preview.allowed_worker_ids = Some(HashSet::from([a.worker_id]));
+        let selected = core.select(preview).await.unwrap();
+        assert_eq!(selected.worker_id, a.worker_id);
+
+        let (pending, _) = core
+            .selection_cache
+            .peek(&default_key(), select_id, Instant::now())
+            .unwrap();
+        assert_eq!(
+            pending
+                .kv_copy
+                .as_ref()
+                .map(|copy| copy.copy.additional_blocks()),
+            (!gap).then_some(16)
+        );
+        if withdraw_owner {
+            entry.indexer.set_residency_routing_snapshot(snapshot(
+                ResidencyProjection::new([(b_owner, b)]).unwrap(),
+            ));
+        }
+        let reserved = core
+            .create_reservation(replay_reservation(select_id))
+            .await
+            .unwrap();
+        assert_eq!(reserved.worker_id, a.worker_id);
+        if gap || withdraw_owner {
+            assert!(reserved.kv_hint.is_none());
+        } else {
+            let hint = reserved
+                .kv_hint
+                .expect("B's SSD extends A's contiguous prefix");
+            assert_eq!(hint.actions.len(), 1);
+            let action = &hint.actions[0];
+            assert_eq!(action.action_type, "kv.fetch");
+            assert_eq!(action.action_version, "1.0");
+            assert_eq!(action.payload["source_tier"], "ssd");
+            let payload: KvSourceLocationsPayload =
+                serde_json::from_value(serde_json::to_value(&action.payload).unwrap()).unwrap();
+            assert_eq!(payload.source_control_endpoint, b_endpoint);
+            let expected: Vec<_> = compute_seq_hash_for_block(&local_hashes[..56])
+                .into_iter()
+                .map(dynamo_kv_hashing::ExternalSequenceBlockHash)
+                .collect();
+            assert_eq!(payload.block_hashes, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn disk_reservation_rechecks_attachment_publication_and_exact_receiver() {
+        use dynamo_kv_events::{event::RouterEvent, residency::ResidencyOwner};
+        use dynamo_kv_hashing::routing::{BlockHashOptions, compute_block_hash_for_seq};
+        use dynamo_kv_indexer::{
+            DiskHintSourceIdentity, RemoteFetchCapabilities, ResidencyProjection,
+            ResidencyRoutingSnapshot, ResolvedDiskHintSource, RouterHintSourceMetadata,
+        };
+        use dynamo_router_protocol::identity::{
+            CacheOwnerId, CacheSemanticsId, ClusterId, IdentitySource, IndexerDomainId, PoolId,
+            RoutingScopeId, StableDpSlotId,
+        };
+
+        let capture = crate::disk_hint_diagnostics::capture::Capture::default();
+        let _subscriber = tracing::subscriber::set_default(capture.clone());
+
+        let source = WorkerWithDpRank::new(1, 2);
+        let target = WorkerWithDpRank::new(2, 5);
+        let owner = CacheOwnerId::new(
+            PoolId::new(
+                IndexerDomainId::new(
+                    CacheSemanticsId::new([1; 16], IdentitySource::Explicit),
+                    RoutingScopeId::new([2; 16], IdentitySource::Explicit),
+                ),
+                ClusterId::new(3),
+            ),
+            StableDpSlotId::new([4; 16], IdentitySource::Explicit),
+        );
+        let protocols = RemoteFetchCapabilities {
+            disk: ["adapter.v1".to_string()].into_iter().collect(),
+        };
+        let scope_name = "zone";
+        let zone = "local";
+        let legacy_endpoint = "tcp://dram:9000";
+        let disk_endpoint = "tcp://disk:9001";
+        let metadata = |endpoint: &str, zone: &str, protocols| RouterHintSourceMetadata {
+            source_control_endpoint: endpoint.into(),
+            worker_type: "decode".into(),
+            topology_domains: HashMap::from([(scope_name.to_string(), zone.to_string())]),
+            remote_fetch_capabilities: protocols,
+        };
+        let snapshot = |generation, epoch, zone| {
+            ResidencyRoutingSnapshot::new(
+                ResidencyProjection::new([(owner, source)]).unwrap(),
+                [(
+                    owner,
+                    metadata(legacy_endpoint, zone, Default::default()),
+                    Some(source),
+                )],
+            )
+            .with_disk_hint_sources(ResolvedDiskHintSource::new(
+                DiskHintSourceIdentity {
+                    cache_owner_id: owner,
+                    publisher_id: 10,
+                    attachment_generation: generation,
+                    readiness_epoch: epoch,
+                },
+                source,
+                metadata(disk_endpoint, zone, protocols.clone()),
+            ))
+        };
+        let mut config = test_config(true);
+        config.disk_kv_transfer_hints = true;
+        let core = core_with(
+            config,
+            default_hints(),
+            copy_policy(),
+            WorkerType::Aggregated,
+            None,
+        );
+        let mut source_request = worker_with_kv_events(source.worker_id);
+        source_request.data_parallel_start_rank = Some(source.dp_rank);
+        core.upsert_worker(source_request).await.unwrap();
+        let receiver = |capabilities| {
+            let mut request = worker_with_kv_events(target.worker_id);
+            request.data_parallel_start_rank = Some(target.dp_rank - 1);
+            request.data_parallel_size = Some(2);
+            request.router_hint_worker_type = Some("decode".to_string());
+            request.topology_domains = HashMap::from([(scope_name.to_string(), zone.to_string())]);
+            request.kv_transfer_domain = Some(scope_name.to_string());
+            request.router_hint_remote_fetch_capabilities = capabilities;
+            request
+        };
+        core.upsert_worker(receiver(HashMap::from([(
+            target.dp_rank,
+            protocols.clone(),
+        )])))
+        .await
+        .unwrap();
+        let entry = core.entry(&default_key()).unwrap();
+        entry
+            .indexer
+            .set_residency_routing_snapshot(snapshot(1, 1, zone));
+        let tokens: Vec<_> = (0..12).collect();
+        let block_hashes = compute_block_hash_for_seq(&tokens, 4, BlockHashOptions::default());
+        let hashes: Vec<_> = block_hashes.iter().map(|hash| hash.0).collect();
+        for (tier, blocks) in [(StorageTier::HostPinned, 1), (StorageTier::Disk, 3)] {
+            let event = store_event(
+                source.worker_id,
+                source.dp_rank,
+                1,
+                &[],
+                &hashes[..blocks],
+                tier,
+            );
+            entry
+                .indexer
+                .apply_event_routed(RouterEvent::with_cache_owner(
+                    source.worker_id,
+                    event.event,
+                    tier,
+                    owner,
+                ))
+                .await
+                .unwrap();
+        }
+        entry.indexer.dump_events().await.unwrap();
+
+        let disk_choice = KvTransferCandidateSource::DiskCacheOwner(
+            ResidencyOwner::cache_owner(owner).compact_key(),
+        );
+        let preview = |id: &str| {
+            let mut request = select_request();
+            request.selection_id = Some(id.to_string());
+            request.prompt = prompt_of(&tokens);
+            request.allowed_worker_ids = Some(HashSet::from([target.worker_id]));
+            request
+        };
+        for id in [
+            "unreadable",
+            "same-generation",
+            "new-generation",
+            "wrong-island",
+            "downgrade",
+        ] {
+            let selected = core.select(preview(id)).await.unwrap();
+            // The scorer selected the only rank that can take the three-block offer.
+            assert_eq!(
+                WorkerWithDpRank::new(selected.worker_id, selected.dp_rank),
+                target
+            );
+        }
+        capture.assert_decision("lookup", "matched", "");
+        capture.assert_decision("lookup", "candidate_retained", "");
+        let (retained, _) = core
+            .selection_cache
+            .peek(&default_key(), "same-generation", Instant::now())
+            .unwrap();
+        let pending = retained.kv_copy.as_ref().unwrap();
+        assert_eq!(pending.copy.source(), disk_choice);
+        assert_eq!(pending.copy.target(), target);
+        let source_publication = pending
+            .candidates
+            .routing_snapshot
+            .as_ref()
+            .unwrap()
+            .disk_hint_source(ResidencyOwner::cache_owner(owner).compact_key())
+            .unwrap();
+        assert_eq!(source_publication.identity.cache_owner_id, owner);
+        assert_eq!(source_publication.worker, source);
+        assert_eq!(
+            source_publication.metadata.topology_domains[scope_name],
+            zone
+        );
+        assert_eq!(pending.copy.additional_blocks(), 3);
+
+        let input = prompt_of(&tokens);
+        let mut operation = lease_operation(input.view(), "cache-bypassed", true);
+        operation.pinned_worker = Some(target);
+        let SelectionOutcome::Selected(bypassed) = core
+            .run_selection_with_cache_credit(operation, false)
+            .await
+            .result
+            .unwrap()
+        else {
+            panic!("cache-bypassed request was rejected");
+        };
+        assert!(bypassed.kv_hint.is_none());
+        assert!(bypassed.response.kv_transfer_candidates.is_none());
+
+        // The incompatible sibling can use the owner's HostPinned coverage.
+        let mut fallback = reserve_request("legacy-fallback");
+        fallback.prompt = prompt_of(&tokens);
+        fallback.pinned_worker = Some(WorkerWithDpRank::new(target.worker_id, target.dp_rank - 1));
+        let fallback = core.select_and_reserve(fallback).await.unwrap();
+        let payload = &fallback.kv_hint.unwrap().actions[0].payload;
+        assert_eq!(payload["source_control_endpoint"], legacy_endpoint);
+        assert_eq!(payload["block_hashes"].as_array().unwrap().len(), 1);
+        capture.assert_decision("selection", "rejected", "unsupported_receiver");
+        capture.assert_request_id("selection", "legacy-fallback");
+
+        for (id, current) in [
+            ("unreadable", ResidencyRoutingSnapshot::default()),
+            ("same-generation", snapshot(1, 2, zone)),
+            ("new-generation", snapshot(2, 3, zone)),
+            ("wrong-island", snapshot(1, 1, "remote")),
+        ] {
+            capture.clear();
+            entry.indexer.set_residency_routing_snapshot(current);
+            let reserved = core
+                .create_reservation(replay_reservation(id))
+                .await
+                .unwrap();
+            assert_eq!(reserved.worker_id, target.worker_id);
+            assert!(reserved.kv_hint.is_none(), "{id}");
+            let reason = if id == "wrong-island" {
+                "incompatible_topology"
+            } else {
+                "stale_owner"
+            };
+            capture.assert_decision("booking", "rejected", reason);
+        }
+        capture.clear();
+        entry
+            .indexer
+            .set_residency_routing_snapshot(snapshot(1, 2, zone));
+        core.select(preview("fresh-lookup")).await.unwrap();
+        let fresh = core
+            .create_reservation(replay_reservation("fresh-lookup"))
+            .await
+            .unwrap();
+        assert_eq!(
+            fresh.kv_hint.unwrap().actions[0].payload["source_control_endpoint"],
+            disk_endpoint,
+        );
+        capture.assert_decision("booking", "emitted", "");
+        capture.assert_request_id("booking", "fresh-lookup");
+
+        entry
+            .indexer
+            .set_residency_routing_snapshot(snapshot(1, 1, zone));
+        core.upsert_worker(receiver(HashMap::from([(
+            target.dp_rank - 1,
+            protocols.clone(),
+        )])))
+        .await
+        .unwrap();
+        let reserved = core
+            .create_reservation(replay_reservation("downgrade"))
+            .await
+            .unwrap();
+        assert_eq!(reserved.worker_id, target.worker_id);
+        assert!(reserved.kv_hint.is_none());
+        capture.assert_decision("booking", "rejected", "unsupported_receiver");
+
+        capture.clear();
+        core.upsert_worker(receiver(HashMap::from([(
+            target.dp_rank,
+            RemoteFetchCapabilities {
+                disk: ["different.v1".to_string()].into_iter().collect(),
+            },
+        )])))
+        .await
+        .unwrap();
+        let mut incompatible = reserve_request("wrong-protocol");
+        incompatible.prompt = prompt_of(&tokens);
+        incompatible.pinned_worker = Some(target);
+        let reserved = core.select_and_reserve(incompatible).await.unwrap();
+        assert_eq!(
+            reserved.kv_hint.unwrap().actions[0].payload["source_control_endpoint"],
+            legacy_endpoint,
+        );
+        capture.assert_decision("selection", "rejected", "incompatible_protocol");
+
+        capture.clear();
+        entry
+            .indexer
+            .set_residency_routing_snapshot(snapshot(1, 1, zone).with_disk_hint_sources([]));
+        let mut unsupported = reserve_request("unsupported-source");
+        unsupported.prompt = prompt_of(&tokens);
+        unsupported.pinned_worker = Some(target);
+        core.select_and_reserve(unsupported).await.unwrap();
+        capture.assert_decision("lookup", "rejected", "unsupported_source");
     }
 
     #[tokio::test]
