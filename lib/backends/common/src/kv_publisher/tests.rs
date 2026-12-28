@@ -39,7 +39,7 @@ mod test_event_processing {
                 worker_id: 7,
                 tx,
                 next_event_id: Arc::new(AtomicU64::new(0)),
-                startup: Some(startup),
+                startup: tokio::sync::Mutex::new(Some(startup)),
                 processor_handle: parking_lot::Mutex::new(Some(processor_task)),
             };
             let result = tokio::time::timeout(Duration::from_secs(1), publisher.ready())
@@ -63,7 +63,7 @@ mod test_event_processing {
             worker_id: 7,
             tx,
             next_event_id: Arc::new(AtomicU64::new(0)),
-            startup: None,
+            startup: tokio::sync::Mutex::new(None),
             processor_handle: parking_lot::Mutex::new(None),
         };
         publisher
@@ -110,7 +110,7 @@ mod test_event_processing {
             worker_id: 7,
             tx,
             next_event_id: Arc::new(AtomicU64::new(0)),
-            startup: None,
+            startup: tokio::sync::Mutex::new(None),
             processor_handle: parking_lot::Mutex::new(None),
         };
 
@@ -152,7 +152,7 @@ mod test_event_processing {
             worker_id: 7,
             tx,
             next_event_id: Arc::new(AtomicU64::new(0)),
-            startup: None,
+            startup: tokio::sync::Mutex::new(None),
             processor_handle: parking_lot::Mutex::new(None),
         };
         drop(rx);
@@ -189,7 +189,7 @@ mod test_event_processing {
             worker_id: 7,
             tx,
             next_event_id: Arc::new(AtomicU64::new(0)),
-            startup: None,
+            startup: tokio::sync::Mutex::new(None),
             processor_handle: parking_lot::Mutex::new(None),
         };
 
