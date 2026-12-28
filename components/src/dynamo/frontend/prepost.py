@@ -26,6 +26,8 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
     ChatCompletionToolsParam,
 )
+from vllm.parser.engine.adapters import ParserEngineToolAdapter
+from vllm.parser.engine.parser_engine import ParserEngine
 from vllm.reasoning import ReasoningParser
 from vllm.reasoning.glm47_moe_reasoning_parser import Glm47MoeParserReasoningAdapter
 from vllm.renderers import ChatParams
@@ -56,6 +58,10 @@ from dynamo.common.utils.structural_tag import (
 )
 from dynamo.llm.exceptions import InvalidArgument
 
+from .prompt_token_ids import (
+    apply_kimi_k3_tool_result_indices,
+    truncate_prompt_token_ids,
+)
 from .responses_history import responses_history_template, responses_tools_request
 from .structural_tag_policy import (
     ToolChoiceKind,
@@ -67,7 +73,8 @@ from .thinking import (
     apply_default_thinking_mode_to_template_kwargs,
     glm_prompt_reasoning_open,
 )
-from .utils import legacy_guided_decoding
+from .token_id_prefix import TokenIdPrefix
+from .utils import PreprocessError, legacy_guided_decoding
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
@@ -1134,6 +1141,25 @@ async def preprocess_chat_request(
         and adjusted_structured_guidance != client_structured_guidance
         else None
     )
+    positional_history = (
+        request.get("positional_tool_history")
+        if isinstance(request, dict)
+        and getattr(tokenizer, "chat_template", None) is None
+        and chat_params.chat_template is None
+        else None
+    )
+    result_indices = (
+        request.get("positional_tool_result_indices")
+        if positional_history is not None
+        else None
+    )
+    if positional_history is not None:
+        messages = positional_history
+    if result_indices:
+        # Correct indices against the full history before shortening the prompt.
+        truncation = chat_params.chat_template_kwargs.get("truncation")
+        chat_params.chat_template_kwargs["truncation"] = False
+
     # Render first: whether generation starts inside a reasoning block depends
     # on the rendered prompt (e.g. a template that ends the generation prompt
     # with an open think tag), and the tool-call grammar must match it.
@@ -1148,6 +1174,22 @@ async def preprocess_chat_request(
             add_special_tokens=request_for_sampling.add_special_tokens,
         )
         tokens = list(encoded.input_ids)
+
+    if result_indices:
+        try:
+            tokens = apply_kimi_k3_tool_result_indices(
+                tokenizer,
+                tokens,
+                result_indices,
+                result_count=sum(message.get("role") == "tool" for message in messages),
+            )
+        except PreprocessError as exc:
+            raise InvalidArgument(str(exc)) from exc
+        tokens = truncate_prompt_token_ids(
+            tokenizer,
+            tokens,
+            {**chat_params.chat_template_kwargs, "truncation": truncation},
+        )
 
     tool_guided_decoding = build_tool_call_guided_decoding(
         request_for_sampling,
@@ -1334,6 +1376,116 @@ def _compile_marker_strip_re(strippable: tuple[str, ...]) -> "re.Pattern[str] | 
     return re.compile("|".join(re.escape(m) for m in ordered))
 
 
+class _StructuredJsonDocument:
+    """Finds the end of a structured response's leading JSON document.
+
+    A port of the Rust unified parser's `StructuredJsonDocument::scan`, with the
+    same root and boundary rules; offsets are `str` indices. Unlike Rust, a lone
+    leading `[` is not held: this path only strips, and a special token such as
+    Mistral's `[THINK]` arrives whole in one delta, where it is rejected.
+    """
+
+    __slots__ = ("opener", "started", "depth", "in_string", "escaped")
+
+    def __init__(self) -> None:
+        self.opener: str | None = None
+        self.started = False
+        self.depth = 0
+        self.in_string = False
+        self.escaped = False
+
+    def scan(self, text: str) -> tuple[int, bool]:
+        """Return how many leading characters of `text` belong to the document,
+        and whether the document has ended (closed, cut off by unquoted markup,
+        or never JSON)."""
+        for at, character in enumerate(text):
+            if not self.started:
+                if character in " \r\n\t":
+                    continue
+                if self.opener is None and character in "{[":
+                    self.opener = character
+                    continue
+                if self.opener is None and character == '"':
+                    pass
+                elif (self.opener == "{" and character in '"}') or (
+                    self.opener == "["
+                    and (character in ']{["-tfn' or "0" <= character <= "9")
+                ):
+                    self.depth = 1
+                else:
+                    # Not JSON (`42`, `[THINK]`, `{ <tool_call>`): own nothing.
+                    return 0, True
+                self.started = True
+            if self.in_string:
+                if self.escaped:
+                    self.escaped = False
+                elif character == "\\":
+                    self.escaped = True
+                elif character == '"':
+                    self.in_string = False
+            elif character == "<":
+                # Unquoted markup cannot be JSON; the rest is not the document's.
+                return at, True
+            elif character == '"':
+                self.in_string = True
+            elif character in "{[":
+                self.depth += 1
+            elif character in "}]":
+                self.depth -= 1
+            if self.depth == 0 and not self.in_string:
+                return at + 1, True
+        return len(text), False
+
+
+_GEMMA4_CHANNEL_OPEN = "<|channel>"
+_GEMMA4_CHANNEL_CLOSE = "<channel|>"
+_GEMMA4_THOUGHT_LABEL = "thought\n"
+# Same marker as GEMMA4_EMPTY_THOUGHT_CHANNEL in lib/llm/src/preprocessor.rs.
+_GEMMA4_EMPTY_THOUGHT_CHANNEL = (
+    f"{_GEMMA4_CHANNEL_OPEN}{_GEMMA4_THOUGHT_LABEL}{_GEMMA4_CHANNEL_CLOSE}"
+)
+
+
+def is_gemma4_parser_pair(
+    tool_parser_class: type[ToolParser] | None,
+    reasoning_parser_class: type[ReasoningParser] | None,
+) -> bool:
+    """Whether the deployment pairs vLLM's Gemma 4 tool and reasoning parsers.
+
+    Keyed on parser identity, not model name, like is_gemma4_tool_parser in
+    lib/llm/src/preprocessor.rs.
+    """
+    if tool_parser_class is None or reasoning_parser_class is None:
+        return False
+    try:
+        from vllm.parser.engine.registered_adapters import (
+            Gemma4ParserReasoningAdapter,
+            Gemma4ParserToolAdapter,
+        )
+    except ImportError:
+        return False
+    return issubclass(tool_parser_class, Gemma4ParserToolAdapter) and issubclass(
+        reasoning_parser_class, Gemma4ParserReasoningAdapter
+    )
+
+
+def _tool_parser_uses_only_delta(tool_parser: ToolParser | None) -> bool:
+    """Recognize the vLLM adapter and engine that only consume delta inputs."""
+    if not isinstance(tool_parser, ParserEngineToolAdapter):
+        return False
+
+    # The stock adapter forwards history to the engine, whose base method
+    # ignores it. An override at either layer may depend on the history.
+    engine = getattr(tool_parser, "_parser_engine", None)
+    engine_streaming = getattr(engine, "extract_tool_calls_streaming", None)
+    return (
+        getattr(tool_parser.extract_tool_calls_streaming, "__func__", None)
+        is ParserEngineToolAdapter.extract_tool_calls_streaming
+        and getattr(engine_streaming, "__func__", None)
+        is ParserEngine.extract_tool_calls_streaming
+    )
+
+
 class StreamingPostProcessor:
     def __init__(
         self,
@@ -1349,6 +1501,7 @@ class StreamingPostProcessor:
         response_reasoning_ended: bool | None = None,
         stream_response: bool = True,
         uses_dynamo_json_tool_call_fallback: bool = False,
+        gemma4_parser_pair: bool = False,
         backend_defers_grammar: bool = False,
         tool_catalog_names: frozenset[str] | None = None,
         request_id: str | None = None,
@@ -1358,6 +1511,7 @@ class StreamingPostProcessor:
         self.request_for_sampling = request_for_sampling
         self.sampling_params = sampling_params
         self.tool_parser = tool_parser
+        self._tool_parser_uses_only_delta = _tool_parser_uses_only_delta(tool_parser)
         self.stream_response = stream_response
         self.reasoning_is_done = bool(response_reasoning_ended)
         self._uses_dynamo_json_tool_call_fallback = uses_dynamo_json_tool_call_fallback
@@ -1404,6 +1558,26 @@ class StreamingPostProcessor:
         self._reasoning_parser_streaming_started = False
         self._tool_parser_streaming_started = False
 
+        # Gemma 4 with thinking off may write an empty thought channel itself; strip
+        # only that leading channel, like disabled_reasoning_start in preprocessor.rs.
+        self._empty_thought_pending = (
+            gemma4_parser_pair
+            and self._fast_plain_text
+            and chat_template_kwargs.get("enable_thinking") is False
+        )
+        self._empty_thought_text = ""
+        self._empty_thought_ids: list[int] = []
+        self._empty_thought_channel_ids: list[int] | None = None
+        if self._empty_thought_pending and {
+            _GEMMA4_CHANNEL_OPEN,
+            _GEMMA4_CHANNEL_CLOSE,
+        } <= set(getattr(tokenizer, "all_special_tokens", ())):
+            self._empty_thought_channel_ids = [
+                tokenizer.convert_tokens_to_ids(_GEMMA4_CHANNEL_OPEN),
+                *tokenizer.encode(_GEMMA4_THOUGHT_LABEL, add_special_tokens=False),
+                tokenizer.convert_tokens_to_ids(_GEMMA4_CHANNEL_CLOSE),
+            ]
+
         # Every ORIGINAL generated token id for this choice, in order (NVBug
         # 6678449b). The count is delegated to the pinned vLLM parser's own
         # `count_reasoning_tokens`, so it is never re-derived from parser output.
@@ -1441,9 +1615,22 @@ class StreamingPostProcessor:
             self._marker_strip_re = _compile_marker_strip_re(
                 tuple(m for m in self._control_markers if m not in owned)
             )
+        # A marker inside a string of a structured response's leading JSON document
+        # is literal data; the gate mirrors the Rust parser's `owns_structured_json`.
+        response_format = request_for_sampling.response_format
+        self._structured_json: _StructuredJsonDocument | None = (
+            _StructuredJsonDocument()
+            if self._marker_strip_re is not None
+            and response_format is not None
+            and response_format.type != "text"
+            and not _is_forced_tool_choice(request_for_sampling.tool_choice)
+            and (self.reasoning_parser is None or self.reasoning_is_done)
+            and not uses_dynamo_json_tool_call_fallback
+            else None
+        )
 
         self.previous_text = ""
-        self.previous_token_ids: list[int] = []
+        self._previous_token_ids: TokenIdPrefix = TokenIdPrefix()
         self.in_progress_tool_calls: dict[int, DeltaToolCall] = {}
         # The parser may not constrain the tool name, so enforce a named tool_choice
         # per parser index; only a call's first streaming delta carries its name.
@@ -1474,6 +1661,17 @@ class StreamingPostProcessor:
         self._buffered_content = ""
         # Set when that path falls back to the text split of the whole output.
         self._buffered_text_split = False
+
+    @property
+    def previous_token_ids(self) -> TokenIdPrefix:
+        return self._previous_token_ids
+
+    @previous_token_ids.setter
+    def previous_token_ids(self, value: Sequence[int]) -> None:
+        if isinstance(value, TokenIdPrefix):
+            self._previous_token_ids = value
+        else:
+            self._previous_token_ids = TokenIdPrefix(value)
 
     @property
     def reasoning_token_total(self) -> int:
@@ -1642,6 +1840,18 @@ class StreamingPostProcessor:
             and self.request_for_sampling.tool_choice != "none"
         )
 
+    def _needs_streaming_token_ids(self) -> bool:
+        """Whether any streaming parser can still consume previous_token_ids."""
+        if self._tool_text_buffer is not None:
+            return False
+        if not self.reasoning_is_done and self.reasoning_parser is not None:
+            return True
+        return (
+            not self._tool_parser_uses_only_delta
+            and self._should_parse_tools()
+            and not self._uses_dynamo_json_tool_call_fallback
+        )
+
     def _tool_parser_terminal_markers(self, names: tuple[str, ...]) -> tuple[str, ...]:
         parser_engine = getattr(self.tool_parser, "_parser_engine", None)
         parser_engine_config = getattr(parser_engine, "parser_engine_config", None)
@@ -1797,7 +2007,7 @@ class StreamingPostProcessor:
         current_text: str,
         delta_text: str,
         delta_token_ids: list[int],
-        current_token_ids: list[int],
+        current_token_ids: Sequence[int],
     ) -> DeltaMessage | None:
         if self.tool_parser is None:
             return None
@@ -1897,7 +2107,16 @@ class StreamingPostProcessor:
         # enforced once at the funnel rather than at each producer -- stripping at
         # the producers as well only re-scans text that is about to be scanned.
         if isinstance(delta.get("content"), str):
-            stripped = self._strip_control_markers(delta["content"])
+            content = delta["content"]
+            if self._structured_json is None or not content:
+                stripped = self._strip_control_markers(content)
+            else:
+                owned, ended = self._structured_json.scan(content)
+                if ended:
+                    self._structured_json = None
+                stripped = content[:owned] + (
+                    self._strip_control_markers(content[owned:]) or ""
+                )
             if stripped:
                 delta["content"] = stripped
             else:
@@ -1915,7 +2134,6 @@ class StreamingPostProcessor:
         delta_token_ids = list(output.token_ids or [])
         delta_text = output.text or ""
         current_text = self.previous_text + delta_text
-        current_token_ids = self.previous_token_ids + delta_token_ids
 
         # Split reasoning chunk by chunk, as the streaming path does. The
         # streaming parser ends reasoning on the end token's id; the text-only
@@ -1925,18 +2143,21 @@ class StreamingPostProcessor:
         # call (hunyuan_a13b asserts it). On a multi-token chunk (e.g. MTP),
         # split the whole output with extract_reasoning() at the end instead.
         if (
-            not self.reasoning_is_done
+            not self._buffered_text_split
+            and not self.reasoning_is_done
             and self.reasoning_parser
             and not self.reasoning_parser.engine_based_streaming
             and len(delta_token_ids) > 1
         ):
             self._buffered_text_split = True
+            self.previous_token_ids = self.previous_token_ids.cleared()
         split: DeltaMessage | None = DeltaMessage(content=delta_text)
         if (
             not self.reasoning_is_done
             and self.reasoning_parser
             and not self._buffered_text_split
         ):
+            current_token_ids = self.previous_token_ids.extend(delta_token_ids)
             split = self.reasoning_parser.extract_reasoning_streaming(
                 self.previous_text,
                 current_text,
@@ -1959,12 +2180,16 @@ class StreamingPostProcessor:
                 )
             if reasoning_ended:
                 self.reasoning_is_done = True
+            self.previous_token_ids = (
+                current_token_ids.cleared()
+                if reasoning_ended or output.finish_reason
+                else current_token_ids
+            )
         if split is not None:
             self._buffered_reasoning += split.reasoning or ""
             self._buffered_content += split.content or ""
 
         self.previous_text = current_text
-        self.previous_token_ids = current_token_ids
         if not output.finish_reason:
             return None
 
@@ -2000,6 +2225,65 @@ class StreamingPostProcessor:
         if len(delta) == 1:
             delta = {}
         return self._build_choice(output, delta)
+
+    def _strip_leading_empty_thought(self, output: Any, delta_text: str) -> str | None:
+        """Drop a leading empty Gemma 4 thought channel from the fast path.
+
+        Returns None while the buffered text could still become the channel,
+        otherwise the text to emit. Follows strip_leading_reasoning_start_from_stream
+        in lib/llm/src/preprocessor.rs: leading whitespace is ignored for
+        matching, a full match is removed, and a mismatch or the end of the
+        stream flushes the buffer unchanged.
+        """
+        self._empty_thought_text += delta_text
+        self._empty_thought_ids.extend(output.token_ids or [])
+        buffered = self._empty_thought_text
+        trimmed = buffered.lstrip()
+        # The ids decide the bare-label form; once markers were removed the text
+        # alone cannot tell an empty channel from an answer starting "thought\n".
+        channel_ids = self._empty_thought_channel_ids
+        ids = self._empty_thought_ids
+        if channel_ids is not None and ids and ids[0] != channel_ids[0]:
+            try:
+                channel_start = ids.index(channel_ids[0])
+            except ValueError:
+                channel_start = len(ids)
+            # Match lstrip() without treating ordinary text or hidden special
+            # tokens before the opener as whitespace.
+            prefix = self.tokenizer.decode(
+                ids[:channel_start], skip_special_tokens=False
+            )
+            if prefix.isspace():
+                ids = ids[channel_start:]
+        ids_complete = (
+            channel_ids is not None and ids[: len(channel_ids)] == channel_ids
+        )
+        ids_partial = (
+            channel_ids is not None
+            and len(ids) < len(channel_ids)
+            and ids == channel_ids[: len(ids)]
+        )
+
+        remainder: str | None = None
+        if trimmed.startswith(_GEMMA4_EMPTY_THOUGHT_CHANNEL):
+            remainder = trimmed[len(_GEMMA4_EMPTY_THOUGHT_CHANNEL) :]
+        elif ids_complete and trimmed.startswith(_GEMMA4_THOUGHT_LABEL):
+            remainder = trimmed[len(_GEMMA4_THOUGHT_LABEL) :]
+        elif not output.finish_reason and (
+            _GEMMA4_EMPTY_THOUGHT_CHANNEL.startswith(trimmed)
+            # Also hold after the ids are complete: a request `stop` makes
+            # vLLM's detokenizer hold text back, so text can lag the ids.
+            or (
+                (ids_partial or ids_complete)
+                and _GEMMA4_THOUGHT_LABEL.startswith(trimmed)
+            )
+        ):
+            return None
+
+        self._empty_thought_pending = False
+        self._empty_thought_text = ""
+        self._empty_thought_ids = []
+        return buffered if remainder is None else remainder
 
     def process_output(self, output: Any) -> dict[str, Any] | None:
         # BEFORE any branch below: every path must feed the ledger, including
@@ -2043,6 +2327,11 @@ class StreamingPostProcessor:
         delta_text = output.text or ""
         delta: dict[str, Any] = {}
         if self._fast_plain_text:
+            if self._empty_thought_pending:
+                held = self._strip_leading_empty_thought(output, delta_text)
+                if held is None:
+                    return None
+                delta_text = held
             if delta_text:
                 delta = {
                     "role": "assistant",
@@ -2060,6 +2349,7 @@ class StreamingPostProcessor:
             markers = self._tool_start_markers()
             if any(delta_text.startswith(marker) for marker in markers):
                 self._tool_text_buffer = ""
+                self.previous_token_ids = TokenIdPrefix()
             elif any(marker.startswith(delta_text) for marker in markers):
                 if not output.finish_reason:
                     self._pending_tool_opener = delta_text
@@ -2069,7 +2359,11 @@ class StreamingPostProcessor:
                 )
 
         current_text = self.previous_text + delta_text
-        current_token_ids = self.previous_token_ids + delta_token_ids
+        current_token_ids = (
+            self.previous_token_ids.extend(delta_token_ids)
+            if self._needs_streaming_token_ids()
+            else self.previous_token_ids
+        )
 
         delta_message: DeltaMessage | None = DeltaMessage(content=delta_text)
 
@@ -2092,7 +2386,6 @@ class StreamingPostProcessor:
             else:
                 # Still accumulating; emit nothing for this chunk.
                 self.previous_text = current_text
-                self.previous_token_ids = current_token_ids
                 return None
 
         elif not self.reasoning_is_done and self.reasoning_parser:
@@ -2132,9 +2425,9 @@ class StreamingPostProcessor:
                 post_content = (delta_message.content if delta_message else None) or ""
 
                 self.previous_text = ""
-                self.previous_token_ids = []
+                self.previous_token_ids = TokenIdPrefix()
                 current_text = ""
-                current_token_ids = []
+                current_token_ids = self.previous_token_ids
 
                 tool_start_markers = self._tool_start_markers()
                 if self._uses_dynamo_json_tool_call_fallback:
@@ -2152,16 +2445,20 @@ class StreamingPostProcessor:
                     # it with its token IDs. Emitting that text as content here
                     # leaked a partial opener and lost the tool call.
                     current_text = post_content
-                    current_token_ids = self.reasoning_parser.extract_content_ids(
-                        delta_token_ids
+                    post_content_token_ids = list(
+                        self.reasoning_parser.extract_content_ids(delta_token_ids)
                     )
+                    if not self._tool_parser_uses_only_delta:
+                        current_token_ids = self.previous_token_ids.extend(
+                            post_content_token_ids
+                        )
                     delta_message = self._merge_delta_messages(
                         self._compose_delta_message(saved_reasoning, None),
                         self._extract_tool_calls_streaming(
                             current_text=current_text,
                             delta_text=current_text,
                             current_token_ids=current_token_ids,
-                            delta_token_ids=current_token_ids,
+                            delta_token_ids=post_content_token_ids,
                         ),
                     )
                 elif post_content and any(
@@ -2254,7 +2551,11 @@ class StreamingPostProcessor:
 
         if self._uses_dynamo_json_tool_call_fallback:
             self.previous_text = current_text
-            self.previous_token_ids = current_token_ids
+            self.previous_token_ids = (
+                current_token_ids.cleared()
+                if output.finish_reason or not self._needs_streaming_token_ids()
+                else current_token_ids
+            )
             return self._process_dynamo_json_fallback_tool_calls(
                 output,
                 content=delta_message.content if delta_message else None,
@@ -2306,5 +2607,9 @@ class StreamingPostProcessor:
                 choice = self._build_choice(output, {})
 
         self.previous_text = current_text
-        self.previous_token_ids = current_token_ids
+        self.previous_token_ids = (
+            current_token_ids.cleared()
+            if output.finish_reason or not self._needs_streaming_token_ids()
+            else current_token_ids
+        )
         return choice

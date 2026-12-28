@@ -4,6 +4,10 @@
 title: Azure Kubernetes Service (AKS)
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 This guide covers setting up an AKS cluster with GPU nodes and deploying Dynamo.
 
 ## Prerequisites

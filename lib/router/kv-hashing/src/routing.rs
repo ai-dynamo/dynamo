@@ -217,9 +217,8 @@ pub fn compute_seq_hash_for_tokens_with_seeds(
     sequence_hashes
 }
 
-/// Extend a keyed sequence using the scoped chain seed.
 #[inline]
-pub fn compute_next_seq_hash_with_seed(
+fn compute_next_seq_hash_with_seed(
     parent: SequenceHash,
     block: LocalBlockHash,
     seed: u64,

@@ -53,6 +53,7 @@ from dynamo.vllm.errors import vllm_client_error_to_public_error
 from .prepost import (
     StreamingPostProcessor,
     _glm_prompt_reasoning_open,
+    is_gemma4_parser_pair,
     preprocess_chat_request,
 )
 from .structural_tag_policy import (
@@ -1064,10 +1065,17 @@ class VllmProcessor:
 
         # User request: copy fields supported by both request schema and
         # SamplingParams, excluding fields handled separately below.
+        # Only the worker has the watermark configuration to resolve the override.
         sampling_fields = (
             set(getattr(SamplingParams, "__annotations__", ()))
             & set(type(request_for_sampling).model_fields)
-        ) - {"max_tokens", "logprobs", "output_kind", "thinking_token_budget"}
+        ) - {
+            "max_tokens",
+            "logprobs",
+            "output_kind",
+            "thinking_token_budget",
+            "watermarking",
+        }
         for k in sorted(sampling_fields):
             v = getattr(request_for_sampling, k, None)
             if v is not None:
@@ -1168,6 +1176,8 @@ class VllmProcessor:
         }
         if guided_decoding is not None:
             dynamo_preproc["sampling_options"]["guided_decoding"] = guided_decoding
+        if (watermarking := request.get("watermarking")) is not None:
+            dynamo_preproc["sampling_options"]["watermarking"] = watermarking
         if reasoning_metadata.engine_reasoning_ended is not None:
             dynamo_preproc[
                 "reasoning_ended"
@@ -1254,6 +1264,9 @@ class VllmProcessor:
                     stream_response=bool(request.get("stream", False)),
                     uses_dynamo_json_tool_call_fallback=(
                         pre.uses_dynamo_json_tool_call_fallback
+                    ),
+                    gemma4_parser_pair=is_gemma4_parser_pair(
+                        self.tool_parser_class, self.reasoning_parser_class
                     ),
                     backend_defers_grammar=self.backend_defers_grammar,
                     tool_catalog_names=tool_catalog_names,

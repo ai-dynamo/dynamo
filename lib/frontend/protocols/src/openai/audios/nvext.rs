@@ -12,16 +12,6 @@ pub struct NvExt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub annotations: Option<Vec<String>>,
 
-    /// Internal frontend-to-worker compatibility signal.
-    ///
-    /// New frontends set this before forwarding `/v1/audio/speech`. When absent
-    /// or false, workers must return one aggregated response so older frontends
-    /// do not decode only the first chunk during rolling upgrades.
-    ///
-    /// TODO(v1.7): Remove after v1.4 leaves the N-2 compatibility window.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub frontend_accepts_audio_chunks: Option<bool>,
-
     /// Classifier-free guidance scale (Audex only, hence an extension rather
     /// than a top-level OpenAI field). Unset or 1.0 decodes unguided; higher
     /// values follow the prompt more closely. Declared here because serde drops

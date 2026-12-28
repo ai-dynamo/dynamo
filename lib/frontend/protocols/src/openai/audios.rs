@@ -343,17 +343,6 @@ mod tests {
     }
 
     #[test]
-    fn audio_request_chunking_capability_round_trips() {
-        let json = r#"{"input":"hi","nvext":{"frontend_accepts_audio_chunks":true}}"#;
-        let req: NvCreateAudioSpeechRequest = serde_json::from_str(json).unwrap();
-        assert_eq!(
-            req.nvext
-                .and_then(|nvext| nvext.frontend_accepts_audio_chunks),
-            Some(true)
-        );
-    }
-
-    #[test]
     fn audio_request_cfg_scale_reaches_the_worker() {
         // Unknown nvext keys are dropped silently, so a missing cfg_scale field
         // would disable guidance without any error surfacing to the client.

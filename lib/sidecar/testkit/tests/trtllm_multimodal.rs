@@ -4,6 +4,7 @@
 use tonic_v14 as tonic;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -27,13 +28,13 @@ use support::{FixtureConfig, ProcessFixture, SidecarFixture};
 fn image_request() -> PreprocessedRequest {
     let mut request = request("mocker-model", vec![11, 22, 33], 1);
     request.stop_conditions.max_tokens = None;
-    request.multi_modal_data = Some(HashMap::from([(
+    request.multi_modal_data = Some(Arc::new(HashMap::from([(
         "image_url".into(),
         vec![
             MultimodalData::RawUrl("https://example.com/first.png".into()),
             MultimodalData::RawUrl("data:image/png;base64,aW1hZ2U=".into()),
         ],
-    )]));
+    )])));
     request.multi_modal_uuids = Some(HashMap::from([(
         "image_url".into(),
         vec![Some("first".into()), None],
@@ -43,13 +44,13 @@ fn image_request() -> PreprocessedRequest {
 
 fn video_request() -> PreprocessedRequest {
     let mut req = image_request();
-    req.multi_modal_data = Some(HashMap::from([(
+    req.multi_modal_data = Some(Arc::new(HashMap::from([(
         "video_url".into(),
         vec![
             MultimodalData::RawUrl("https://example.com/first.mp4".into()),
             MultimodalData::RawUrl("data:video/mp4;base64,dmlkZW8=".into()),
         ],
-    )]));
+    )])));
     req.multi_modal_uuids = Some(HashMap::from([(
         "video_url".into(),
         vec![Some("first-video".into()), None],
@@ -595,10 +596,10 @@ async fn text_only_audio_preserves_whisper_task_prompt_with_empty_token_ids() {
     ] {
         let mut req = request("mocker-model", vec![], 16);
         req.extra_args = Some(serde_json::json!({"formatted_prompt": prompt}));
-        req.multi_modal_data = Some(HashMap::from([(
+        req.multi_modal_data = Some(Arc::new(HashMap::from([(
             "audio_url".into(),
             vec![MultimodalData::RawUrl(uri.into())],
-        )]));
+        )])));
         let ctx = mock_context();
         let handle = control.request(ctx.id(), RequestPlan::default());
         fixture.respond(ctx.id(), vec![finished()]);
@@ -731,7 +732,7 @@ async fn check_remote_url_policy(allow_remote: bool) {
     ] {
         let inline = matches!(&media, MultimodalData::RawUrl(url) if url.starts_with("data:"));
         let mut req = image_request();
-        req.multi_modal_data = Some(HashMap::from([(key.into(), vec![media])]));
+        req.multi_modal_data = Some(Arc::new(HashMap::from([(key.into(), vec![media])])));
         req.multi_modal_uuids = None;
         let ctx = mock_context();
         let handle = control.request(ctx.id(), RequestPlan::default());

@@ -331,6 +331,7 @@ impl LLMEngine for LpxEngine {
             }
         };
 
+        let max_message_size = self.transport.max_message_size_bytes.get();
         Ok(Box::pin(async_stream::stream! {
             loop {
                 tokio::select! {
@@ -371,6 +372,7 @@ impl LLMEngine for LpxEngine {
                             break;
                         }
                         Err(status) => {
+                            let status = dynamo_backend_common::transport::v14::response_status(status, max_message_size);
                             yield Err(stream_status(status));
                             break;
                         }
