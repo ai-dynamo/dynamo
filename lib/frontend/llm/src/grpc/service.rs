@@ -70,6 +70,13 @@ pub fn grpc_monitor_for_disconnects<T>(
                                     RequestFailure::from_error(error),
                                 );
                                 failed = true;
+                            } else if response.is_error() {
+                                let error = dynamo_error::DynamoError::msg("unknown error");
+                                inflight_guard.borrow_mut().mark_failure(
+                                    metric_error_type_for_class(error.class()),
+                                    RequestFailure::from_error(&error),
+                                );
+                                failed = true;
                             }
                             yield response;
                         }
@@ -308,44 +315,61 @@ mod monitor_tests {
             .with_writer(output.try_clone().unwrap())
             .finish();
         let _subscriber = tracing::subscriber::set_default(subscriber);
-        let (fixture, mut guard, handle) = setup(Endpoint::Tensor).await;
-        let error = dynamo_error::DynamoError::builder()
-            .class(dynamo_error::ErrorClass::WorkerUnavailable)
-            .build();
-        let stream = futures::stream::iter([Annotated::<()> {
-            data: None,
-            id: None,
-            event: Some("error".into()),
-            comment: None,
-            error: Some(error),
-        }]);
-        let items: Vec<_> =
-            grpc_monitor_for_disconnects(stream, fixture.context.clone(), &mut guard, handle)
-                .collect()
-                .await;
-        assert_eq!(items.len(), 1);
-        assert_eq!(guard.error_type(), &ErrorType::Unavailable);
-        drop(guard);
-        assert_eq!(
-            fixture.request_count(RequestStatus::Error, ErrorType::Unavailable),
-            1
-        );
-        assert_eq!(
-            fixture.request_count(RequestStatus::Success, ErrorType::None),
-            0
-        );
-        output.seek(SeekFrom::Start(0)).unwrap();
-        let mut logs = String::new();
-        output.read_to_string(&mut logs).unwrap();
-        let completed = logs
-            .lines()
-            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-            .find(|event| event["fields"]["message"] == "request completed")
-            .unwrap();
-        assert_eq!(completed["level"], "WARN");
-        assert_eq!(completed["fields"]["class"], "Unavailable");
-        assert_eq!(completed["fields"]["reason"], "backend.worker_unavailable");
-        assert_eq!(completed["fields"]["request_id"], "req");
+        for (error, error_type, level, class, reason) in [
+            (
+                Some(
+                    dynamo_error::DynamoError::builder()
+                        .class(dynamo_error::ErrorClass::WorkerUnavailable)
+                        .build(),
+                ),
+                ErrorType::Unavailable,
+                "WARN",
+                "Unavailable",
+                "backend.worker_unavailable",
+            ),
+            (
+                None,
+                ErrorType::Internal,
+                "ERROR",
+                "Internal",
+                "runtime.unclassified",
+            ),
+        ] {
+            output.set_len(0).unwrap();
+            output.seek(SeekFrom::Start(0)).unwrap();
+            let (fixture, mut guard, handle) = setup(Endpoint::Tensor).await;
+            let stream = futures::stream::iter([Annotated::<()> {
+                data: None,
+                id: None,
+                event: Some("error".into()),
+                comment: Some(vec!["legacy backend failure".into()]),
+                error,
+            }]);
+            let items: Vec<_> =
+                grpc_monitor_for_disconnects(stream, fixture.context.clone(), &mut guard, handle)
+                    .collect()
+                    .await;
+            assert_eq!(items.len(), 1);
+            assert_eq!(guard.error_type(), &error_type);
+            drop(guard);
+            assert_eq!(fixture.request_count(RequestStatus::Error, error_type), 1);
+            assert_eq!(
+                fixture.request_count(RequestStatus::Success, ErrorType::None),
+                0
+            );
+            output.seek(SeekFrom::Start(0)).unwrap();
+            let mut logs = String::new();
+            output.read_to_string(&mut logs).unwrap();
+            let completed = logs
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .find(|event| event["fields"]["message"] == "request completed")
+                .unwrap();
+            assert_eq!(completed["level"], level);
+            assert_eq!(completed["fields"]["class"], class);
+            assert_eq!(completed["fields"]["reason"], reason);
+            assert_eq!(completed["fields"]["request_id"], "req");
+        }
     }
 
     #[tokio::test]
