@@ -1270,14 +1270,15 @@ def test_a_key_may_go_to_https_or_to_loopback():
 # ---- feedback from the frontend's series ----------------------------------- #
 
 
-def frontend_series(until_s, *, ttft_s=0.05, itl_s=0.01):
+def frontend_series(until_s, *, ttft_s=0.05, itl_s=0.01, completed=10):
     """The frontend's series of a deployment that serves ten requests in
-    every 5 s scrape, well within the objectives."""
+    every 5 s scrape, well within the objectives. Of the ``completed``
+    requests of a scrape, those beyond the ten produce no output token."""
     series = LiveSignals(scrape_interval_s=5.0, lag_scrapes=1)
     for end_s in range(5, until_s + 1, 5):
         series.observe("ttft", end_s, ttft_s, 10)
         series.add_mean("ttft", end_s, 10, 10 * ttft_s)
-        series.add_ended(end_s, 10, 10)
+        series.add_ended(end_s, completed, completed)
         series.add_itl(end_s, end_s, itl_s, 10 * 99)
     return series
 
@@ -1354,6 +1355,21 @@ async def test_the_mpc_policy_decides_on_the_frontend_series(stub_perf_model):
     controller = engine._builtins["mpc_propose"]._policy()
     assert controller._observed_outcomes["completed_requests"] == 40
     assert controller._observed_outcomes["good_rate"] == 1.0
+
+
+async def test_the_mpc_policy_learns_no_good_request_from_one_without_a_token(
+    stub_perf_model,
+):
+    planner = config(ais_perf_model=PERF_MODEL, mpc_scaling={"enabled": True})
+    engine = OrchestratorEngineAdapter(planner, capabilities(), clock=VirtualClock())
+
+    # 40 requests complete in every scrape, 10 of them with an output token.
+    await frontend_ticks(engine, frontend_series(60, completed=40), 6)
+
+    controller = engine._builtins["mpc_propose"]._policy()
+    assert controller._observed_outcomes["good_rate"] == 0.25
+    # The share it expects at these latencies follows the measured one.
+    assert controller._good_fraction(50.0, 10.0) == pytest.approx(0.25, abs=0.1)
 
 
 async def inventory_ticks(engine, series, inventories):

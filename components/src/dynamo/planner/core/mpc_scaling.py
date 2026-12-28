@@ -1015,12 +1015,15 @@ class MPCAutoscaler:
         requests arrived.
         """
         self._learned_requests += interval.terminal
-        pairs = sample["completion_feedback"]["latency_samples"]
+        feedback = sample["completion_feedback"]
+        pairs = feedback["latency_samples"]
         if not pairs:
             return
         at = sample["sampled_at_ms"] / 1000
         count = len(pairs)
-        completed = interval.completed
+        # The pairs stand for the completions that produced a first token; a
+        # completion without one held no objective.
+        completed = min(interval.completed, feedback["latency_population"])
         mean_ttft = sum(ttft for ttft, _ in pairs) / count
         # Both kinds of request are recorded under the interval's mean TTFT,
         # each with its own share within the objective: the ITL rule of a
