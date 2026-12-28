@@ -537,8 +537,11 @@ async fn handler_anthropic_messages(
                 dynamo_telemetry::request_trace::payload::create_handle(
                     &snapshot,
                     &request_id,
-                    dynamo_telemetry::request_trace::payload::capture_http_headers(&headers)
-                        .map(Arc::new),
+                    dynamo_telemetry::request_trace::payload::capture_http_headers(
+                        &request_id,
+                        &headers,
+                    )
+                    .map(Arc::new),
                 )
             })
     });
