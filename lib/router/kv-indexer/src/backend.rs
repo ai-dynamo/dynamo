@@ -11,12 +11,13 @@ use tokio_util::sync::CancellationToken;
 use crate::ConcurrentRadixTreeCompressed;
 use crate::ThreadPoolIndexer;
 use crate::checkpoint_lanes::LaneBarrier;
-use crate::config::{ApproximateCachePolicyKind, IndexerConfig};
+use crate::config::{ApproximateCachePolicyKind, IndexerConfig, PredictedGateMode};
 use crate::prelude::{
     DpRank, ExternalSequenceBlockHash, KvCacheEventData, LocalBlockHash, OverlapScores,
     ResidencyProjection, ResidencyRoutingSnapshot, RouterEvent, WorkerId, WorkerWithDpRank,
 };
 use crate::pruning::PruneConfig;
+use crate::side_gate::SideGate;
 use crate::{
     ApproximateLruIncarnation, ApproximateLruStats, ApproximateRetentionConfig, KvIndexer,
     KvIndexerInterface, KvIndexerMetrics, KvRouterError, LowerTierIndexers, LowerTierQueryOptions,
@@ -32,6 +33,18 @@ use super::session_updates::{SessionMutation, SessionUpdateSender};
 /// which is almost every event, has none and stays off the checkpoint lanes.
 fn changes_checkpoints(event: &RouterEvent) -> bool {
     event.kv_cache_group.is_some() || matches!(event.event.data, KvCacheEventData::Cleared)
+}
+
+/// The rank an event comes from.
+fn event_rank(event: &RouterEvent) -> WorkerWithDpRank {
+    WorkerWithDpRank::new(event.worker_id, event.event.dp_rank)
+}
+
+/// The rank whose device cache `event` clears, if it is a clear that resets the device tier.
+fn clear_target(event: &RouterEvent) -> Option<WorkerWithDpRank> {
+    (matches!(event.event.data, KvCacheEventData::Cleared)
+        && event.targets_primary().unwrap_or(false))
+    .then(|| event_rank(event))
 }
 
 /// Wait until the checkpoint lanes have applied a queued change.
@@ -88,6 +101,8 @@ pub struct IndexerPolicy {
     /// TTL of the predict-on-route side indexer layered over an event-driven
     /// primary (`router_predicted_ttl_secs`). `None` disables it.
     pub side_ttl: Option<Duration>,
+    /// Event check on the side indexer's predictions (`router_predicted_gate`).
+    pub side_gate: Option<PredictedGateMode>,
 }
 
 impl Default for IndexerPolicy {
@@ -101,6 +116,7 @@ impl IndexerPolicy {
         Self {
             primary: PrimaryRetention::EventDriven,
             side_ttl: None,
+            side_gate: None,
         }
     }
 
@@ -123,10 +139,14 @@ impl IndexerPolicy {
                  do not combine a primary approximate indexer with a side approximate indexer"
             );
         }
+        if config.predicted_gate.is_some() && config.predicted_ttl_secs.is_none() {
+            anyhow::bail!("router_predicted_gate requires router_predicted_ttl_secs");
+        }
         if config.use_kv_events {
             return Ok(Self {
                 primary: PrimaryRetention::EventDriven,
                 side_ttl: config.predicted_ttl_secs.map(Duration::from_secs_f64),
+                side_gate: config.predicted_gate,
             });
         }
         if config.approximate_cache_policy == ApproximateCachePolicyKind::Lru {
@@ -137,6 +157,7 @@ impl IndexerPolicy {
         Ok(Self {
             primary: PrimaryRetention::ApproximateTtl(Duration::from_secs_f64(config.ttl_secs)),
             side_ttl: None,
+            side_gate: None,
         })
     }
 }
@@ -144,11 +165,26 @@ impl IndexerPolicy {
 /// Predict-on-route side indexer: a short-TTL approximate index that routing
 /// decisions populate so a worker gets cache credit for a prompt before the
 /// engine's first KV event for it arrives. Always local, never dumped or
-/// replayed, and never used to seed lower-tier lookups.
+/// replayed, and never used to seed lower-tier lookups. With a
+/// [`PredictedGateMode`] (`router_predicted_gate`) the KV events check its
+/// predictions in every lookup; see `side_gate.rs`.
 #[derive(Clone)]
-pub enum SideIndexer {
+pub struct SideIndexer {
+    index: SideIndex,
+    gate: Option<Arc<SideGate>>,
+}
+
+/// The index behind a [`SideIndexer`].
+#[derive(Clone)]
+pub enum SideIndex {
     KvIndexer(KvIndexer),
     Concurrent(Arc<ThreadPoolIndexer<ConcurrentRadixTreeCompressed>>),
+}
+
+impl From<SideIndex> for SideIndexer {
+    fn from(index: SideIndex) -> Self {
+        Self { index, gate: None }
+    }
 }
 
 impl SideIndexer {
@@ -162,27 +198,60 @@ impl SideIndexer {
     ) -> Self {
         let prune_config = Some(PruneConfig { ttl });
         if num_threads > 1 {
-            return Self::Concurrent(Arc::new(ThreadPoolIndexer::new_with_metrics_and_pruning(
-                ConcurrentRadixTreeCompressed::new(),
-                num_threads,
-                block_size,
-                Some(metrics),
-                prune_config,
-            )));
+            return SideIndex::Concurrent(Arc::new(
+                ThreadPoolIndexer::new_with_metrics_and_pruning(
+                    ConcurrentRadixTreeCompressed::new(),
+                    num_threads,
+                    block_size,
+                    Some(metrics),
+                    prune_config,
+                ),
+            ))
+            .into();
         }
-        Self::KvIndexer(KvIndexer::new_with_pruning(
+        SideIndex::KvIndexer(KvIndexer::new_with_pruning(
             cancel,
             block_size,
             metrics,
             prune_config,
         ))
+        .into()
+    }
+
+    /// Check this index's predictions against the KV events in every lookup; `None` merges
+    /// them unchecked, as before the gate existed.
+    pub fn with_predicted_gate(mut self, mode: Option<PredictedGateMode>) -> Self {
+        self.gate = mode.map(|mode| Arc::new(SideGate::new(mode)));
+        self
+    }
+
+    /// [`Self::with_predicted_gate`] with its event lag and health window.
+    #[cfg(test)]
+    pub(crate) fn with_predicted_gate_timing(
+        mut self,
+        mode: PredictedGateMode,
+        lag: Duration,
+        health: Duration,
+    ) -> Self {
+        self.gate = Some(Arc::new(SideGate::with_timing(mode, lag, health)));
+        self
+    }
+
+    /// The index behind this side indexer.
+    pub fn index(&self) -> &SideIndex {
+        &self.index
+    }
+
+    /// The event check on this index's predictions, if any.
+    pub(crate) fn gate(&self) -> Option<&SideGate> {
+        self.gate.as_deref()
     }
 
     /// How long a recorded routing decision stays in this index.
     pub fn ttl(&self) -> Option<Duration> {
-        match self {
-            Self::KvIndexer(indexer) => indexer.approximate_ttl(),
-            Self::Concurrent(indexer) => indexer.approximate_ttl(),
+        match &self.index {
+            SideIndex::KvIndexer(indexer) => indexer.approximate_ttl(),
+            SideIndex::Concurrent(indexer) => indexer.approximate_ttl(),
         }
     }
 
@@ -190,13 +259,13 @@ impl SideIndexer {
         &self,
         sequence: HashInput<'_>,
     ) -> Result<OverlapScores, KvRouterError> {
-        match self {
-            Self::KvIndexer(indexer) => {
+        match &self.index {
+            SideIndex::KvIndexer(indexer) => {
                 indexer
                     .find_matches(sequence.into_owned_at_boundary())
                     .await
             }
-            Self::Concurrent(indexer) => {
+            SideIndex::Concurrent(indexer) => {
                 Ok(indexer.backend().find_matches(sequence.as_slice(), false))
             }
         }
@@ -207,8 +276,11 @@ impl SideIndexer {
         worker: WorkerWithDpRank,
         hashes: RoutingDecisionHashes,
     ) -> Result<(), KvRouterError> {
-        match self {
-            Self::KvIndexer(indexer) => {
+        if let Some(gate) = &self.gate {
+            gate.note_route(worker, &hashes.local_hashes);
+        }
+        match &self.index {
+            SideIndex::KvIndexer(indexer) => {
                 indexer
                     .process_routing_decision_with_hashes(
                         worker,
@@ -217,7 +289,7 @@ impl SideIndexer {
                     )
                     .await
             }
-            Self::Concurrent(indexer) => {
+            SideIndex::Concurrent(indexer) => {
                 indexer
                     .process_routing_decision_hash_slices(
                         worker,
@@ -234,13 +306,13 @@ impl SideIndexer {
         worker_id: WorkerId,
         dp_rank: DpRank,
     ) -> Result<(), KvRouterError> {
-        match self {
-            Self::KvIndexer(indexer) => {
+        match &self.index {
+            SideIndex::KvIndexer(indexer) => {
                 indexer
                     .reset_worker_dp_rank_and_wait(worker_id, dp_rank)
                     .await
             }
-            Self::Concurrent(indexer) => {
+            SideIndex::Concurrent(indexer) => {
                 indexer
                     .reset_worker_dp_rank_and_wait(worker_id, dp_rank)
                     .await
@@ -250,18 +322,20 @@ impl SideIndexer {
 
     /// Remove every rank of a worker. The thread-pool index has applied the
     /// removal when this returns; the single-threaded one has with `wait`.
+    /// The gate forgets the worker once every index has dropped it
+    /// ([`Indexer::remove_worker`]).
     async fn remove_worker(&self, worker_id: WorkerId, wait: bool) {
-        match self {
-            Self::KvIndexer(indexer) => remove_queued_worker(indexer, worker_id, wait).await,
-            Self::Concurrent(indexer) => indexer.remove_worker(worker_id).await,
+        match &self.index {
+            SideIndex::KvIndexer(indexer) => remove_queued_worker(indexer, worker_id, wait).await,
+            SideIndex::Concurrent(indexer) => indexer.remove_worker(worker_id).await,
         }
     }
 
     /// [`Self::remove_worker`] for one rank of a worker.
     async fn remove_worker_dp_rank(&self, worker: WorkerWithDpRank, wait: bool) {
-        match self {
-            Self::KvIndexer(indexer) => remove_queued_rank(indexer, worker, wait).await,
-            Self::Concurrent(indexer) => {
+        match &self.index {
+            SideIndex::KvIndexer(indexer) => remove_queued_rank(indexer, worker, wait).await,
+            SideIndex::Concurrent(indexer) => {
                 indexer
                     .remove_worker_dp_rank(worker.worker_id, worker.dp_rank)
                     .await
@@ -521,6 +595,7 @@ impl Indexer {
     /// use [`Self::apply_event_routed`]. A group-tagged event still goes to
     /// the presence table, never to the attention tree.
     pub async fn apply_event(&self, mut event: RouterEvent) {
+        self.note_kv_event_arrival(&event);
         if changes_checkpoints(&event) {
             let (rest, checkpoints) = self.queue_checkpoint_change(event);
             // Waits as the other two paths do: for a clear, and for the
@@ -533,12 +608,39 @@ impl Indexer {
             };
             event = rest;
         }
+        let clear = clear_target(&event);
         match self {
             Indexer::Single { primary, .. } => primary.apply_event(event).await,
             Indexer::Concurrent { primary, .. } => primary.apply_event(event).await,
             Indexer::Remote { .. } | Indexer::None => {
                 tracing::trace!("Dropping KV event: no local primary indexer");
             }
+        }
+        if let Some(worker) = clear
+            && let Err(error) = self.clear_predictions(worker).await
+        {
+            tracing::warn!(%error, "Failed to clear a reset rank's predictions");
+        }
+    }
+
+    /// Note that a KV event of `event`'s worker arrived, for the predict-on-route gate's health
+    /// check. The indexer's event methods note every event they are given; a caller that applies
+    /// events to the indexes past them, as a benchmark does, notes them here.
+    pub fn note_kv_event_arrival(&self, event: &RouterEvent) {
+        if let Some(gate) = self.approx().and_then(SideIndexer::gate) {
+            gate.note_events(event_rank(event));
+        }
+    }
+
+    /// Drop the side indexer's predictions for a rank whose device cache was cleared: they name
+    /// blocks the rank no longer holds.
+    async fn clear_predictions(&self, worker: WorkerWithDpRank) -> Result<(), KvRouterError> {
+        match self.approx() {
+            Some(side) if !matches!(self, Self::Remote { .. }) => {
+                side.reset_worker_dp_rank_and_wait(worker.worker_id, worker.dp_rank)
+                    .await
+            }
+            _ => Ok(()),
         }
     }
 
@@ -548,6 +650,7 @@ impl Indexer {
     /// indexes according to the event's reset scope. Failures are logged and
     /// the first one is returned after every tier was attempted.
     pub async fn apply_event_routed(&self, mut event: RouterEvent) -> Result<(), KvRouterError> {
+        self.note_kv_event_arrival(&event);
         let targets_primary = match event.targets_primary() {
             Ok(targets_primary) => targets_primary,
             Err(_) => {
@@ -595,6 +698,12 @@ impl Indexer {
                             reset_error.get_or_insert(error);
                         }
                     }
+                    if targets_primary
+                        && let Err(error) = self.clear_predictions(event_rank(&event)).await
+                    {
+                        tracing::warn!(%error, "Failed to clear a reset rank's predictions");
+                        reset_error.get_or_insert(error);
+                    }
                     if let Some(error) = reset_error {
                         return Err(error);
                     }
@@ -624,6 +733,12 @@ impl Indexer {
                             tracing::warn!(%error, "Failed to reset lower-tier residency");
                             reset_error.get_or_insert(error);
                         }
+                    }
+                    if targets_primary
+                        && let Err(error) = self.clear_predictions(event_rank(&event)).await
+                    {
+                        tracing::warn!(%error, "Failed to clear a reset rank's predictions");
+                        reset_error.get_or_insert(error);
                     }
                     if let Some(error) = reset_error {
                         return Err(error);
@@ -744,6 +859,7 @@ impl Indexer {
     /// that lists its owner as hybrid completes once the owner is listed. Unlike
     /// [`Self::apply_event_routed`], the first failure stops the fan-out.
     pub async fn try_apply_event(&self, mut event: RouterEvent) -> Result<(), KvRouterError> {
+        self.note_kv_event_arrival(&event);
         // Checked before the checkpoint lanes take a tagged event, so that
         // one whose domain does not resolve is counted and not dropped there.
         let targets_primary = match event.targets_primary() {
@@ -797,6 +913,9 @@ impl Indexer {
                     for indexer in lower_tier.all() {
                         indexer.apply_event_and_wait(event.clone()).await?;
                     }
+                    if targets_primary {
+                        self.clear_predictions(event_rank(&event)).await?;
+                    }
                 } else if targets_primary {
                     primary
                         .event_sender()
@@ -820,6 +939,9 @@ impl Indexer {
                     }
                     for indexer in lower_tier.all() {
                         indexer.apply_event_and_wait(event.clone()).await?;
+                    }
+                    if targets_primary {
+                        self.clear_predictions(event_rank(&event)).await?;
                     }
                 } else if targets_primary {
                     primary.enqueue_event(event)?;
@@ -1129,6 +1251,10 @@ impl Indexer {
         {
             tracing::warn!(%error, worker_id, "failed to clear removed worker from session prefix index");
         }
+        // Last, so that a lookup made while the indexes drop the worker does not add it back.
+        if let Some(gate) = self.approx().and_then(SideIndexer::gate) {
+            gate.forget_worker(worker_id);
+        }
     }
 
     /// Wait for queued removals in the serial primary and prediction indexes
@@ -1138,7 +1264,7 @@ impl Indexer {
         if let Self::Single { primary, .. } = self {
             primary.flush_and_wait().await?;
         }
-        if let Some(SideIndexer::KvIndexer(side)) = self.approx() {
+        if let Some(SideIndex::KvIndexer(side)) = self.approx().map(SideIndexer::index) {
             side.flush_and_wait().await?;
         }
         Ok(())
@@ -1195,6 +1321,9 @@ impl Indexer {
             .await
         {
             tracing::warn!(%error, worker_id, dp_rank, "failed to clear removed worker rank from session prefix index");
+        }
+        if let Some(gate) = self.approx().and_then(SideIndexer::gate) {
+            gate.forget_rank(worker);
         }
     }
 
@@ -1455,7 +1584,7 @@ impl TieredMatchProvider for Indexer {
 /// Event builders shared with kv-router's service tests.
 #[cfg(any(test, feature = "testing"))]
 pub mod test_util {
-    use super::{Indexer, SideIndexer};
+    use super::{Indexer, SideIndex, SideIndexer};
     use crate::KvIndexerInterface;
     use crate::prelude::{
         ExternalSequenceBlockHash, KvCacheEvent, KvCacheEventData, KvCacheStoreData,
@@ -1517,11 +1646,11 @@ pub mod test_util {
 
     /// Waits for the side indexer, if any, to apply everything queued.
     pub async fn flush_side(approx: &Option<SideIndexer>) {
-        match approx {
-            Some(SideIndexer::KvIndexer(side)) => {
+        match approx.as_ref().map(SideIndexer::index) {
+            Some(SideIndex::KvIndexer(side)) => {
                 let _ = side.flush().await;
             }
-            Some(SideIndexer::Concurrent(side)) => {
+            Some(SideIndex::Concurrent(side)) => {
                 let _ = side.flush().await;
             }
             None => {}
@@ -1568,6 +1697,7 @@ mod tests {
     use crate::prelude::{
         KvCacheEvent, LocalBlockHash, ResidencyDomain, StorageTier, WorkerWithDpRank,
     };
+    use crate::side_gate::DEFAULT_LAG;
     #[cfg(feature = "export")]
     use crate::{METRIC_EVENT_CLEARED, METRIC_STATUS_OK};
 
@@ -2227,6 +2357,7 @@ mod tests {
                 IndexerPolicy {
                     primary: PrimaryRetention::ApproximateTtl(Duration::from_secs(60)),
                     side_ttl: None,
+                    side_gate: None,
                 },
             );
             assert!(indexer.records_routing_decisions());
@@ -2275,6 +2406,7 @@ mod tests {
                 IndexerPolicy {
                     primary: PrimaryRetention::EventDriven,
                     side_ttl: Some(Duration::from_secs(60)),
+                    side_gate: None,
                 },
             );
             assert!(indexer.records_routing_decisions());
@@ -2997,6 +3129,7 @@ mod tests {
             IndexerPolicy {
                 primary: PrimaryRetention::ApproximateTtl(Duration::from_secs(30)),
                 side_ttl: None,
+                side_gate: None,
             }
         );
 
@@ -3024,6 +3157,439 @@ mod tests {
             ..Default::default()
         };
         assert!(IndexerPolicy::from_config(&side_without_events).is_err());
+
+        let gated = IndexerConfig {
+            predicted_ttl_secs: Some(3600.0),
+            predicted_gate: Some(PredictedGateMode::Contested),
+            ..Default::default()
+        };
+        assert_eq!(
+            IndexerPolicy::from_config(&gated).unwrap().side_gate,
+            Some(PredictedGateMode::Contested)
+        );
+
+        let gate_without_side = IndexerConfig {
+            predicted_gate: Some(PredictedGateMode::Strict),
+            ..Default::default()
+        };
+        assert!(IndexerPolicy::from_config(&gate_without_side).is_err());
+    }
+
+    /// An event-driven indexer whose side indexer keeps predictions for an hour, checked by a
+    /// gate in `mode` with an event lag of `lag` and a health window of an hour.
+    fn gated_indexer(num_threads: usize, mode: PredictedGateMode, lag: Duration) -> Indexer {
+        let mut indexer = policy_indexer(
+            num_threads,
+            IndexerPolicy {
+                primary: PrimaryRetention::EventDriven,
+                side_ttl: Some(Duration::from_secs(3600)),
+                side_gate: None,
+            },
+        );
+        let (Indexer::Single { approx, .. } | Indexer::Concurrent { approx, .. }) = &mut indexer
+        else {
+            unreachable!("a policy indexer is local");
+        };
+        *approx = Some(gated_side(num_threads, mode, lag));
+        indexer
+    }
+
+    fn gated_side(num_threads: usize, mode: PredictedGateMode, lag: Duration) -> SideIndexer {
+        SideIndexer::new(
+            Duration::from_secs(3600),
+            4,
+            num_threads,
+            Arc::new(KvIndexerMetrics::new_unregistered()),
+            CancellationToken::new(),
+        )
+        .with_predicted_gate_timing(mode, lag, Duration::from_secs(3600))
+    }
+
+    fn blocks(hashes: impl IntoIterator<Item = u64>) -> Vec<LocalBlockHash> {
+        hashes.into_iter().map(LocalBlockHash).collect()
+    }
+
+    async fn store(
+        indexer: &Indexer,
+        worker_id: u64,
+        prefix: &[u64],
+        new: &[u64],
+        tier: StorageTier,
+    ) {
+        indexer
+            .apply_event_routed(store_event(worker_id, 0, 1, prefix, new, tier))
+            .await
+            .unwrap();
+    }
+
+    async fn route(indexer: &Indexer, worker_id: u64, prompt: Vec<LocalBlockHash>) {
+        indexer
+            .record_routing_decision_hashes(
+                WorkerWithDpRank::new(worker_id, 0),
+                RoutingDecisionHashes::from_local_hashes(prompt),
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Wait for every queued event and decision, the lower tiers' too.
+    async fn flush_all(indexer: &Indexer) {
+        flush(indexer).await;
+        if let Indexer::Single { lower_tier, .. } | Indexer::Concurrent { lower_tier, .. } = indexer
+        {
+            for inner in lower_tier.all() {
+                let _ = inner.dump_events().await.unwrap();
+            }
+        }
+    }
+
+    fn the_gate(indexer: &Indexer) -> &SideGate {
+        indexer.approx().and_then(SideIndexer::gate).unwrap()
+    }
+
+    async fn device_scores(
+        indexer: &Indexer,
+        request: Vec<LocalBlockHash>,
+    ) -> rustc_hash::FxHashMap<WorkerWithDpRank, u32> {
+        indexer
+            .find_tiered_matches(request)
+            .await
+            .unwrap()
+            .device
+            .overlap_scores
+            .scores
+    }
+
+    #[tokio::test]
+    async fn the_gate_checks_predictions_in_the_indexer_s_tiered_lookup() {
+        let (w1, w2) = (WorkerWithDpRank::new(1, 0), WorkerWithDpRank::new(2, 0));
+        for num_threads in [1, 2] {
+            for mode in [PredictedGateMode::Contested, PredictedGateMode::Strict] {
+                // No prediction is recent; both workers' events are arriving.
+                let indexer = gated_indexer(num_threads, mode, Duration::ZERO);
+                store(
+                    &indexer,
+                    2,
+                    &[],
+                    &[1, 2, 3, 4, 5, 6, 7, 8],
+                    StorageTier::Device,
+                )
+                .await;
+                store(&indexer, 1, &[], &[1, 2, 3, 4], StorageTier::Device).await;
+                route(&indexer, 1, blocks(1..=20)).await;
+                flush_all(&indexer).await;
+                // The events place more of the prefix on worker 2: worker 1 keeps its event match.
+                let scores = device_scores(&indexer, blocks(1..=20)).await;
+                assert_eq!(scores.get(&w1), Some(&4), "{num_threads} {mode:?}");
+                assert_eq!(scores.get(&w2), Some(&8), "{num_threads} {mode:?}");
+                // A borrowed request reads the same.
+                let borrowed = indexer
+                    .find_tiered_matches_ref_with_options(&blocks(1..=20), Default::default())
+                    .await
+                    .unwrap();
+                assert_eq!(borrowed.device.overlap_scores.scores.get(&w1), Some(&4));
+            }
+            // Without the gate the prediction merges unchecked.
+            let ungated = policy_indexer(
+                num_threads,
+                IndexerPolicy {
+                    primary: PrimaryRetention::EventDriven,
+                    side_ttl: Some(Duration::from_secs(3600)),
+                    side_gate: None,
+                },
+            );
+            store(
+                &ungated,
+                2,
+                &[],
+                &[1, 2, 3, 4, 5, 6, 7, 8],
+                StorageTier::Device,
+            )
+            .await;
+            route(&ungated, 1, blocks(1..=20)).await;
+            flush_all(&ungated).await;
+            assert_eq!(
+                device_scores(&ungated, blocks(1..=20)).await.get(&w1),
+                Some(&20)
+            );
+        }
+    }
+
+    /// The indexer the frontend builds from its policy, with the default timing.
+    #[tokio::test]
+    async fn a_policy_with_a_gate_checks_the_indexer_s_tiered_lookups() {
+        let w1 = WorkerWithDpRank::new(1, 0);
+        for num_threads in [1, 2] {
+            let indexer = policy_indexer(
+                num_threads,
+                IndexerPolicy {
+                    primary: PrimaryRetention::EventDriven,
+                    side_ttl: Some(Duration::from_secs(3600)),
+                    side_gate: Some(PredictedGateMode::Strict),
+                },
+            );
+            store(
+                &indexer,
+                2,
+                &[],
+                &[1, 2, 3, 4, 5, 6, 7, 8],
+                StorageTier::Device,
+            )
+            .await;
+            store(&indexer, 1, &[], &[1, 2, 3, 4], StorageTier::Device).await;
+            route(&indexer, 1, blocks(1..=20)).await;
+            flush_all(&indexer).await;
+            // The events place more of the prefix on worker 2, which strict mode would take, but
+            // worker 1 was routed the prompt a moment ago: its prediction stands as recent.
+            assert_eq!(
+                device_scores(&indexer, blocks(1..=20)).await.get(&w1),
+                Some(&20),
+                "{num_threads}"
+            );
+            assert_eq!(the_gate(&indexer).recent_verdicts(), 1, "{num_threads}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_sharing_the_head_of_a_prompt_routed_a_moment_ago_keeps_its_prediction() {
+        let w1 = WorkerWithDpRank::new(1, 0);
+        for num_threads in [1, 2] {
+            for mode in [PredictedGateMode::Contested, PredictedGateMode::Strict] {
+                let indexer = gated_indexer(num_threads, mode, DEFAULT_LAG);
+                // Worker 2 shows an 8-block head; worker 1 publishes events, but none yet of
+                // the 40-block prompt it was just routed.
+                store(
+                    &indexer,
+                    2,
+                    &[],
+                    &[1, 2, 3, 4, 5, 6, 7, 8],
+                    StorageTier::Device,
+                )
+                .await;
+                store(&indexer, 1, &[], &[500], StorageTier::Device).await;
+                route(&indexer, 1, blocks(1..=40)).await;
+                flush_all(&indexer).await;
+                // A request sharing the prompt's first 35 blocks only, as in a burst.
+                let request: Vec<_> = blocks((1..=35).chain(900..=905));
+                assert_eq!(
+                    device_scores(&indexer, request.clone()).await.get(&w1),
+                    Some(&35),
+                    "{num_threads} {mode:?}"
+                );
+                // So does a request whose owned hashes move into a single-thread side query.
+                assert_eq!(
+                    indexer
+                        .find_tiered_matches_with_options(request, Default::default())
+                        .await
+                        .unwrap()
+                        .device
+                        .overlap_scores
+                        .scores
+                        .get(&w1),
+                    Some(&35)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_raised_match_drops_the_host_hits_it_covers() {
+        let (w1, w3) = (WorkerWithDpRank::new(1, 0), WorkerWithDpRank::new(3, 0));
+        for num_threads in [1, 2] {
+            for gate in [None, Some(PredictedGateMode::Contested)] {
+                let indexer = match gate {
+                    Some(mode) => gated_indexer(num_threads, mode, DEFAULT_LAG),
+                    None => policy_indexer(
+                        num_threads,
+                        IndexerPolicy {
+                            primary: PrimaryRetention::EventDriven,
+                            side_ttl: Some(Duration::from_secs(3600)),
+                            side_gate: None,
+                        },
+                    ),
+                };
+                // Both workers hold 10 blocks on GPU; worker 1 the next 120 in host memory,
+                // worker 3 the next 20. Both were routed the first 100 blocks.
+                let device: Vec<u64> = (1..=10).collect();
+                store(&indexer, 1, &[], &device, StorageTier::Device).await;
+                store(
+                    &indexer,
+                    1,
+                    &device,
+                    &Vec::from_iter(11..=130),
+                    StorageTier::HostPinned,
+                )
+                .await;
+                store(&indexer, 3, &[], &device, StorageTier::Device).await;
+                store(
+                    &indexer,
+                    3,
+                    &device,
+                    &Vec::from_iter(11..=30),
+                    StorageTier::HostPinned,
+                )
+                .await;
+                route(&indexer, 1, blocks(1..=100)).await;
+                route(&indexer, 3, blocks(1..=100)).await;
+                flush_all(&indexer).await;
+                let tiered = indexer.find_tiered_matches(blocks(1..=130)).await.unwrap();
+                let scores = &tiered.device.overlap_scores.scores;
+                let host = &tiered.lower_tier[&StorageTier::HostPinned].hits;
+                let case = format!("{num_threads} thread(s), gate {gate:?}");
+                assert_eq!(scores.get(&w1), Some(&100), "{case}");
+                assert_eq!(scores.get(&w3), Some(&100), "{case}");
+                // The device match counts blocks 10..100 now: worker 1 keeps the host blocks
+                // 100..130, worker 3 none of its host blocks 10..30.
+                assert_eq!(host.get(&w1), Some(&30), "{case}");
+                assert_eq!(host.get(&w3), None, "{case}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn removing_a_worker_drops_what_the_gate_keeps_for_it() {
+        let w1 = WorkerWithDpRank::new(1, 0);
+        for num_threads in [1, 2] {
+            let indexer = gated_indexer(num_threads, PredictedGateMode::Strict, DEFAULT_LAG);
+            store(&indexer, 1, &[], &[1, 2], StorageTier::Device).await;
+            route(&indexer, 1, blocks(1..=20)).await;
+            flush_all(&indexer).await;
+            let gate = the_gate(&indexer);
+            assert!(gate.has_arrival(w1) && gate.has_routes(w1));
+            indexer.remove_worker(1).await;
+            assert!(!gate.has_arrival(w1) && !gate.has_routes(w1));
+            // A late event adds the worker back; the next table copy after the health window
+            // drops it (see side_gate's tests). A rank's removal drops it as well.
+            store(&indexer, 1, &[], &[3], StorageTier::Device).await;
+            assert!(gate.has_arrival(w1));
+            indexer.remove_worker_dp_rank(1, 0).await;
+            assert!(!gate.has_arrival(w1));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cleared_rank_loses_its_predictions() {
+        let w1 = WorkerWithDpRank::new(1, 0);
+        for num_threads in [1, 2] {
+            for routed in [false, true] {
+                let indexer = gated_indexer(num_threads, PredictedGateMode::Contested, DEFAULT_LAG);
+                route(&indexer, 1, blocks(1..=20)).await;
+                flush_all(&indexer).await;
+                assert_eq!(
+                    device_scores(&indexer, blocks(1..=20)).await.get(&w1),
+                    Some(&20)
+                );
+                let clear = RouterEvent::with_residency_domain(
+                    1,
+                    KvCacheEvent {
+                        event_id: 2,
+                        data: KvCacheEventData::Cleared,
+                        dp_rank: 0,
+                    },
+                    StorageTier::Device,
+                    ResidencyDomain::Worker,
+                );
+                if routed {
+                    indexer.apply_event_routed(clear).await.unwrap();
+                } else {
+                    indexer.try_apply_event(clear).await.unwrap();
+                }
+                flush_all(&indexer).await;
+                assert_eq!(
+                    device_scores(&indexer, blocks(1..=20)).await.get(&w1),
+                    None,
+                    "{num_threads} routed={routed}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_remote_primary_s_tiered_lookup_is_gated() {
+        struct Served(Indexer);
+
+        #[async_trait]
+        impl RemotePrimary for Served {
+            async fn find_matches_by_tier(
+                &self,
+                hashes: Vec<LocalBlockHash>,
+                _device_only: bool,
+            ) -> Result<TieredMatchDetails> {
+                Ok(self.0.find_tiered_matches(hashes).await?)
+            }
+
+            async fn record_routing_decision(
+                &self,
+                _worker: WorkerWithDpRank,
+                _hashes: RoutingDecisionHashes,
+            ) -> Result<()> {
+                anyhow::bail!("event-driven remote primary must not receive routing decisions")
+            }
+
+            fn use_kv_events(&self) -> bool {
+                true
+            }
+        }
+
+        let w1 = WorkerWithDpRank::new(1, 0);
+        for gate in [None, Some(PredictedGateMode::Strict)] {
+            let served = create_indexer(4, 1);
+            store(
+                &served,
+                2,
+                &[],
+                &[1, 2, 3, 4, 5, 6, 7, 8],
+                StorageTier::Device,
+            )
+            .await;
+            flush_all(&served).await;
+            let side = match gate {
+                Some(mode) => gated_side(1, mode, Duration::ZERO),
+                None => SideIndexer::new(
+                    Duration::from_secs(3600),
+                    4,
+                    1,
+                    Arc::new(KvIndexerMetrics::new_unregistered()),
+                    CancellationToken::new(),
+                ),
+            };
+            let indexer = Indexer::Remote {
+                recurrent_layouts: Arc::new(crate::KvCacheGroupResidency::new()),
+                primary: Arc::new(Served(served)),
+                approx: Some(side),
+                primary_records_routing_decisions: false,
+            };
+            route(&indexer, 1, blocks(1..=20)).await;
+            flush_all(&indexer).await;
+            // This process sees no event of worker 1, yet the remote's events refute it.
+            let expected = if gate.is_some() { None } else { Some(&20) };
+            assert_eq!(
+                device_scores(&indexer, blocks(1..=20)).await.get(&w1),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lookup_with_hybrid_workers_merges_predictions_unchecked_and_warns() {
+        let w1 = WorkerWithDpRank::new(1, 0);
+        let indexer = gated_indexer(2, PredictedGateMode::Strict, Duration::ZERO);
+        store(
+            &indexer,
+            2,
+            &[],
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            StorageTier::Device,
+        )
+        .await;
+        route(&indexer, 1, blocks(1..=20)).await;
+        indexer.declare_recurrent_layout(WorkerWithDpRank::new(9, 0));
+        flush_all(&indexer).await;
+        assert_eq!(
+            device_scores(&indexer, blocks(1..=20)).await.get(&w1),
+            Some(&20)
+        );
+        assert!(the_gate(&indexer).warned_hybrid());
     }
 
     #[cfg(feature = "export")]
@@ -3189,6 +3755,7 @@ pub fn create_indexer_with_policy(
             Arc::clone(&metrics),
             CancellationToken::new(),
         )
+        .with_predicted_gate(policy.side_gate)
     });
     let retention = match &policy.primary {
         PrimaryRetention::EventDriven => None,

@@ -199,6 +199,12 @@ struct Args {
     #[clap(long)]
     router_predicted_ttl_secs: Option<f64>,
 
+    /// Check the side indexer's predictions against the KV events in every lookup, as the
+    /// frontend's `--router-predicted-gate` does (`contested` or `strict`). Needs
+    /// `--router-predicted-ttl-secs`.
+    #[clap(long)]
+    router_predicted_gate: Option<dynamo_kv_indexer::PredictedGateMode>,
+
     /// Indexer backend to benchmark. Defaults to concurrent-radix-tree-compressed
     /// with `--num-event-workers` event threads.
     #[clap(subcommand)]
@@ -245,6 +251,9 @@ fn validate_args(args: &Args) -> anyhow::Result<()> {
         anyhow::bail!(
             "--router-predicted-ttl-secs must be a positive number of seconds; got {ttl_secs}"
         );
+    }
+    if args.router_predicted_gate.is_some() && args.router_predicted_ttl_secs.is_none() {
+        anyhow::bail!("--router-predicted-gate needs --router-predicted-ttl-secs");
     }
     if args.find_matches_concurrency != 0 {
         anyhow::bail!("corrected Mooncake replay does not support --find-matches-concurrency");
@@ -412,6 +421,7 @@ async fn run_open_loop_for_config(
                     Arc::new(KvIndexerMetrics::new_unregistered()),
                     CancellationToken::new(),
                 )
+                .with_predicted_gate(args.router_predicted_gate)
             });
             let records_decisions = side.is_some();
             let router = (args.router_lookup || hybrid || records_decisions).then(|| RouterRun {

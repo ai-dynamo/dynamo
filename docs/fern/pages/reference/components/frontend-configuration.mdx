@@ -399,6 +399,26 @@ Configure scoring through [default policy parameters](../../developer-guide/know
   Environment variable: `DYN_ROUTER_PREDICTED_TTL_SECS`
 </ParamField>
 
+<ParamField path="--router-predicted-gate" type="string" default="null">
+  **Experimental.** Check each predict-on-route match against the KV events before the router scores it.
+  With `contested`, a predicted match stands unless the events place strictly more of the request's
+  prefix on another worker. With `strict`, it stands only while the events show the predicted worker
+  holding strictly more of the prefix than any other worker. In both modes a match stands while the
+  worker was routed a prompt sharing that prefix less than 120 seconds ago (checked at the predicted
+  length rounded down to a multiple of 16 blocks), and on a worker none of whose KV events has arrived
+  in 300 seconds; with `--use-remote-indexer`, which receives no events, every worker counts as
+  publishing. The gate checks the tiered lookups that route requests, except while a hybrid
+  (recurrent-checkpoint) worker is registered: those lookups merge predictions unchecked, with a
+  warning logged once. Omit it to merge predictions unchecked. Requires
+  `--router-predicted-ttl-secs`; the gate lets that TTL be long, such as `3600`, because the events
+  drop predictions that no longer hold. Local to this router process: it is not written to the model
+  card.
+
+  <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>contested</Badge> <Badge intent="note" minimal>strict</Badge></span>
+
+  Environment variable: `DYN_ROUTER_PREDICTED_GATE`
+</ParamField>
+
 <ParamField path="--router-event-threads" type="integer" default="4">
   KV indexer worker threads. Values greater than `1` use the concurrent radix tree, including with
   `--no-router-kv-events`.
@@ -710,7 +730,7 @@ The `router` section's values override the matching flags and environment variab
 
 | Settings | Keys |
 |---|---|
-| Cache indexing | `use_kv_events`, `router_ttl_secs`, `router_approximate_cache_policy`, `router_event_threads`, `router_predicted_ttl_secs` |
+| Cache indexing | `use_kv_events`, `router_ttl_secs`, `router_approximate_cache_policy`, `router_event_threads`, `router_predicted_ttl_secs`, `router_predicted_gate` |
 | External and session caches | `use_remote_indexer`, `serve_indexer`, `enable_session_prefix_index`, `shared_cache_type` |
 | Load tracking | `router_track_active_blocks`, `router_track_output_blocks`, `router_assume_kv_reuse`, `router_track_prefill_tokens`, `router_prefill_load_model` |
 | Replica sync and identity | `router_replica_sync`, `router_tracking_hash`, `router_tracking_key_file`, `router_tracking_key_id` |
