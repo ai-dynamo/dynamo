@@ -39,6 +39,7 @@ from dynamo.trtllm.request_handlers.handler_base import (
     BYPASS_REMOTE_PREFILL_ANNOTATION,
     HandlerBase,
     _abort_unless_finished,
+    _DeferredAbort,
 )
 from dynamo.trtllm.utils.disagg_utils import TRTLLM_HAS_ORIG_ELAPSED_S
 
@@ -443,6 +444,28 @@ class TestDeferredAbortGuard:
         config.shutdown_event = None
         config.conversation_affinity = False
         return _ConcreteHandler(config)
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(5)
+    @pytest.mark.fault_tolerance
+    async def test_deferred_abort_has_a_deadline_for_a_silent_engine(self, caplog):
+        generation_result = MagicMock()
+        generation_result.finished = False
+        generation_result.__aiter__ = MagicMock(return_value=generation_result)
+        pending_token = asyncio.get_running_loop().create_future()
+        generation_result.__anext__ = MagicMock(return_value=pending_token)
+        aborted = asyncio.Event()
+        generation_result.abort.side_effect = aborted.set
+
+        guard = _DeferredAbort(generation_result, drain_timeout=0.01)
+        with caplog.at_level(logging.WARNING):
+            guard.abort()
+            generation_result.abort.assert_not_called()
+            await asyncio.wait_for(aborted.wait(), timeout=2)
+
+        generation_result.abort.assert_called_once()
+        assert pending_token.cancelled()
+        assert "forcing abort" in caplog.text
 
     @pytest.mark.asyncio
     async def test_deferred_abort_before_first_token(self):
