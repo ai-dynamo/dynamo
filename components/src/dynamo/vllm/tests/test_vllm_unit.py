@@ -952,10 +952,15 @@ def test_kv_event_publisher_receives_video_token_id(monkeypatch):
         SimpleNamespace(),
         SimpleNamespace(num_hash_lookahead_tokens=0),
         dp_ranks=[2, 3],
+        publisher_endpoints={2: "tcp://remote-2:7701", 3: "tcp://remote-3:8801"},
     )
 
     assert publishers is not None and list(publishers) == [2, 3]
     assert [call.kwargs["dp_rank"] for call in publisher.call_args_list[-2:]] == [2, 3]
+    assert [call.kwargs["zmq_endpoint"] for call in publisher.call_args_list[-2:]] == [
+        "tcp://remote-2:7701",
+        "tcp://remote-3:8801",
+    ]
 
 
 @pytest.mark.parametrize(

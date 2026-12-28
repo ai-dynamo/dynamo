@@ -220,15 +220,16 @@ class _FakeVllmEngine:
         self._fail_sizes = list(fail_sizes)
         self._dead_sizes = list(dead_sizes)
         self.calls: list[int] = []  # every requested size, in order
+
+        def source_addresses(method):
+            port = 5557 if method == "get_dynamo_kv_event_source" else 20380
+            return [
+                (rank, f"tcp://node-{rank}:{port + rank}")
+                for rank in range(self.vllm_config.parallel_config.data_parallel_size)
+            ]
+
         self.engine_core = SimpleNamespace(
-            call_utility_all_async=AsyncMock(
-                side_effect=lambda *_: [
-                    (rank, f"tcp://node-{rank}:{20380 + rank}")
-                    for rank in range(
-                        self.vllm_config.parallel_config.data_parallel_size
-                    )
-                ]
-            )
+            call_utility_all_async=AsyncMock(side_effect=source_addresses)
         )
 
     async def scale_elastic_ep(self, size: int) -> None:
@@ -290,7 +291,7 @@ def _add_rank_sources(handler: SimpleNamespace) -> None:
     ranks = range(handler.dp_range[0], sum(handler.dp_range))
     handler.kv_publishers = {rank: _RankSource([rank]) for rank in ranks}
     handler.start_kv_publishers = Mock(
-        side_effect=lambda _config, dp_ranks: {
+        side_effect=lambda _config, dp_ranks, publisher_endpoints: {
             rank: _RankSource([rank]) for rank in dp_ranks
         }
     )
@@ -369,8 +370,9 @@ def test_scale_success(prev_dp, new_dp):
     # The FPM tracker expects every published rank and so reports a missing rank
     # (and the planner drops the pool's metrics) unless one relay covers each.
     assert published_with == [(list(range(new_dp)), list(range(new_dp)))]
-    engine.engine_core.call_utility_all_async.assert_awaited_once_with(
-        "get_dynamo_fpm_source"
+    engine.engine_core.call_utility_all_async.assert_any_await("get_dynamo_fpm_source")
+    assert engine.engine_core.call_utility_all_async.await_count == (
+        2 if new_dp > prev_dp else 1
     )
     handler.start_fpm_relays.assert_called_once_with(
         engine.vllm_config,
@@ -385,7 +387,11 @@ def test_scale_success(prev_dp, new_dp):
     added = list(range(prev_dp, new_dp))
     if added:
         handler.start_kv_publishers.assert_called_once_with(
-            engine.vllm_config, dp_ranks=added
+            engine.vllm_config,
+            dp_ranks=added,
+            publisher_endpoints={
+                rank: f"tcp://node-{rank}:{5557 + rank}" for rank in added
+            },
         )
     else:
         handler.start_kv_publishers.assert_not_called()
@@ -512,6 +518,26 @@ def test_scale_preserves_fpm_relay_when_rank_sources_are_incomplete(source_ranks
     assert not launch_relays[0].stopped
     handler.start_fpm_relays.assert_not_called()
     publish.assert_awaited_once_with(_GENERATE_ENDPOINT, 0, 3)
+
+
+@pytest.mark.parametrize("source_ranks", [[0, 1], [0, 1, 1]])
+def test_scale_does_not_start_kv_publishers_with_incomplete_sources(source_ranks):
+    engine = _FakeVllmEngine(prev_dp=2)
+    handler = _make_self(engine, [])
+    _add_rank_sources(handler)
+    handler.fpm_relays = None
+    engine.engine_core.call_utility_all_async.side_effect = None
+    engine.engine_core.call_utility_all_async.return_value = [
+        (rank, f"tcp://node-{rank}:{5557 + rank}") for rank in source_ranks
+    ]
+
+    result, shutdown = _run(engine, {"new_data_parallel_size": 3}, fake_self=handler)
+
+    assert shutdown == []
+    assert result["status"] == "ok"
+    assert "KV publisher addresses do not cover" in result["warning"]
+    handler.start_kv_publishers.assert_not_called()
+    assert list(handler.kv_publishers) == [0, 1]
 
 
 def test_validation_error_does_not_restart_the_worker():

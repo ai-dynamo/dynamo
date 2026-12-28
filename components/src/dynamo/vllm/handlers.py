@@ -1139,7 +1139,29 @@ async def _reconcile_dp_rank_sources(handler, dp_range: tuple[int, int]) -> list
         added = [rank for rank in ranks if rank not in publishers]
         if added:
             try:
-                started = handler.start_kv_publishers(vllm_config, dp_ranks=added) or {}
+                sources = await asyncio.wait_for(
+                    handler.engine_client.engine_core.call_utility_all_async(
+                        "get_dynamo_kv_event_source"
+                    ),
+                    timeout=30,
+                )
+                publisher_endpoints = dict(sources)
+                if len(publisher_endpoints) != len(sources) or set(
+                    publisher_endpoints
+                ) != set(ranks):
+                    raise RuntimeError(
+                        "KV publisher addresses do not cover the current DP ranks"
+                    )
+                started = (
+                    handler.start_kv_publishers(
+                        vllm_config,
+                        dp_ranks=added,
+                        publisher_endpoints={
+                            rank: publisher_endpoints[rank] for rank in added
+                        },
+                    )
+                    or {}
+                )
                 for rank, publisher in started.items():
                     try:
                         await asyncio.wait_for(publisher.ready(), timeout=30)

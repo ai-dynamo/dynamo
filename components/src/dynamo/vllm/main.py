@@ -687,6 +687,7 @@ def setup_kv_event_publisher(
     generate_endpoint: Endpoint,
     vllm_config: VllmConfig,
     dp_ranks: Optional[Sequence[int]] = None,
+    publisher_endpoints: Optional[dict[int, str]] = None,
 ) -> Optional[dict[int, KvEventPublisher]]:
     """
     Set up KV event publishers for prefix caching if enabled.
@@ -697,6 +698,7 @@ def setup_kv_event_publisher(
         vllm_config: vLLM configuration
         dp_ranks: Ranks to publish for; defaults to every rank this worker serves.
             An Elastic EP scale passes the ranks it added.
+        publisher_endpoints: Bound engine endpoints, already offset for each rank.
 
     Returns:
         KvEventPublisher instances keyed by dp_rank if prefix caching is enabled, None otherwise.
@@ -728,11 +730,13 @@ def setup_kv_event_publisher(
     video_token_id = _resolve_video_token_id(vllm_config)
 
     for dp_rank in dp_ranks:
-        # Each dp_rank publishes to a different port
-        zmq_endpoint = ZmqEventPublisher.offset_endpoint_port(
-            config.engine_args.kv_events_config.endpoint,
-            data_parallel_rank=dp_rank,
-        ).replace("*", "127.0.0.1")
+        if publisher_endpoints is None:
+            zmq_endpoint = ZmqEventPublisher.offset_endpoint_port(
+                config.engine_args.kv_events_config.endpoint,
+                data_parallel_rank=dp_rank,
+            ).replace("*", "127.0.0.1")
+        else:
+            zmq_endpoint = publisher_endpoints[dp_rank]
         logger.info(
             f"KV event publisher for dp_rank={dp_rank} subscribing to vLLM at {zmq_endpoint}"
         )
