@@ -23,6 +23,8 @@ pytestmark = [
 @pytest.mark.parametrize(
     "attn_dp_size, engine_max_concurrency, granularity",
     [
+        (1, 16, 12),
+        (4, 67, 12),
         (1, 1200, 6),
         (2, 1200, 6),
         (4, 1209, 6),
@@ -43,12 +45,16 @@ def test_sweep_stays_within_kv_capacity(
     max_concurrency = min(engine_max_concurrency, DECODE_MAX_CONCURRENCY)
 
     assert result, "sweep must not be empty"
-    # upper bound lands within the KV-cache capacity (the regression)
-    assert result[-1] <= max_concurrency
+    # Reach the largest whole multiple that fits in the KV cache.
+    assert result[-1] == max_concurrency - max_concurrency % attn_dp_size
     # every probe is a whole multiple of attn_dp_size (round-robin dp invariant)
     assert all(n % attn_dp_size == 0 for n in result)
     # monotonically non-decreasing
     assert result == sorted(result)
+
+
+def test_single_sample_uses_highest_aligned_concurrency():
+    assert get_num_request_range(4, 67, 1) == [64]
 
 
 def test_dense_path_unchanged():
