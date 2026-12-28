@@ -3,7 +3,9 @@
 
 """Unit tests for vLLM backend components."""
 
+import ast
 import importlib
+import inspect
 import json
 import logging
 import os
@@ -78,6 +80,12 @@ def _load_vllm_main() -> ModuleType:
     in this module.
     """
     return importlib.import_module("dynamo.vllm.main")
+
+
+def _load_vllm_run_headless():
+    """Load vLLM's ``run_headless()``; its module imports uvloop at module
+    scope, like ``dynamo.vllm.main``."""
+    return importlib.import_module("vllm.entrypoints.cli.serve").run_headless
 
 
 @pytest.mark.parametrize(
@@ -608,8 +616,8 @@ def test_reject_dynamo_connector_accepts_other_connectors():
 
 
 def test_headless_namespace_has_required_fields(mock_vllm_cli):
-    """Test that build_headless_namespace produces a Namespace with fields
-    required by vLLM's run_headless(), including the api_server_count fallback."""
+    """Test that build_headless_namespace produces a Namespace with every
+    field the installed vLLM's run_headless() reads as ``args.<field>``."""
     mock_vllm_cli(
         "--model",
         "Qwen/Qwen3-0.6B",
@@ -620,12 +628,22 @@ def test_headless_namespace_has_required_fields(mock_vllm_cli):
 
     ns = build_headless_namespace(config)
 
-    # Required by run_headless()
-    assert hasattr(ns, "api_server_count")
+    # Read the field list from vLLM's source so a vLLM upgrade that adds a
+    # `vllm serve` command-line-only read fails here, not at multi-node launch.
+    tree = ast.parse(inspect.getsource(_load_vllm_run_headless()))
+    read = {
+        node.attr
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "args"
+    }
+    assert "api_server_count" in read, f"AST scan of run_headless() found {read}"
+    missing = sorted(field for field in read if not hasattr(ns, field))
+    assert not missing, f"Namespace lacks fields run_headless() reads: {missing}"
+
     assert ns.api_server_count == 0
-    # Core engine fields must survive the round-trip
-    assert hasattr(ns, "model")
-    assert hasattr(ns, "tensor_parallel_size")
+    assert ns.headless_client_handshake_address is None
 
 
 def test_rl_logprobs_force_converts_raw_mode():
