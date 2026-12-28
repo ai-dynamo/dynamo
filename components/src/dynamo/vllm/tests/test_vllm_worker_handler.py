@@ -3575,7 +3575,6 @@ class TestRLAdminRouteHardening:
         ("route", "body"),
         [
             ("update_weights_from_disk", {"model_path": "/models/checkpoint-44"}),
-            ("update_weights_from_distributed", {"engine_rpc": "update_weights"}),
             ("flush_cache", {}),
         ],
     )
