@@ -560,8 +560,6 @@ def _get_best_configs_under_constraint(
         return pd.DataFrame()
 
     if sla_exceeded:
-        # All configs exceed at least one SLA target -- sort by closest to targets,
-        # breaking ties by cluster throughput.
         sort_columns = ["_sla_violation", "tokens/s/gpu_cluster"]
         sort_ascending = [True, False]
     else:
@@ -768,8 +766,6 @@ def get_best_configs_for_target_load(
 
     # 5. Rank and deduplicate per group
     if sla_exceeded:
-        # Sort by closest to SLA target(s); break ties by capped cluster
-        # throughput when GPU-capped or by fewer GPUs / higher efficiency otherwise.
         if gpu_capped:
             sort_cols = ["_sla_violation", "tokens/s/gpu_cluster", "tokens/s/gpu"]
             sort_asc = [True, False, False]
