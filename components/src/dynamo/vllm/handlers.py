@@ -2513,7 +2513,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             if self.dp_range != self.launch_dp_range:
                 raise HttpError(
                     503,
-                    f"DP rank {dp_rank} is outside the worker's current range {self.dp_range} after Elastic EP scaling"
+                    f"DP rank {dp_rank} is outside the worker's current range {self.dp_range} after Elastic EP scaling",
                 )
             logger.warning(
                 f"Received DP rank {dp_rank} is out of range [{self.dp_range[0]} - {self.dp_range[0] + self.dp_range[1]}), fallback to vLLM internal DP selection"
