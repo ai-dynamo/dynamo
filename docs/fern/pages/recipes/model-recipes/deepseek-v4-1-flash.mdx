@@ -200,7 +200,14 @@ The worker memory and shared-memory requests match the tested configuration.
 
 ## Deploy
 
-Set the namespace and populate the shared cache using the [model-cache manifests](https://github.com/ai-dynamo/dynamo/tree/main/recipes/deepseek-v4.1-flash/model-cache).
+Set the namespace and create the `shared-model-cache` PVC if needed using the
+[model-cache manifests](https://github.com/ai-dynamo/dynamo/tree/main/recipes/deepseek-v4.1-flash/model-cache).
+Choose one download path for your target.
+
+- **Aggregated vLLM on GB300** — Skip the default download Job. Use the revision
+  override in the GB300 deployment steps below.
+- **All other targets** — Run the default download Job, which pins snapshot
+  `dba1be0a40aa45a94ad051997016db3960a90277`.
 
 ```bash
 export NAMESPACE=your-namespace
@@ -273,9 +280,10 @@ kustomize build recipes/deepseek-v4.1-flash/vllm/disagg-b200-agentic > "${CLUSTE
 <div data-recipe-framework="vllm" data-sku="gb300" data-variant="agg">
 
 To reproduce the measured configuration, stage model revision
-`314113f8a7dadb388215396ba5fbee2c610a04d6` on `shared-model-cache`. On an empty
-cache, use the download Job with the revision override. The Job expects
-`hf-token-secret` in the same namespace.
+`314113f8a7dadb388215396ba5fbee2c610a04d6` on `shared-model-cache`. If the cache
+already resolves this revision, skip the download. Otherwise, start with an empty
+cache in a namespace with `hf-token-secret` and no existing `model-download` Job.
+Run the following command to override the default revision.
 
 ```bash
 kubectl set env --local -f recipes/deepseek-v4.1-flash/model-cache/model-download.yaml \
