@@ -171,6 +171,24 @@ class TestARIMAPredictor:
                     forecast = predictor.predict_next()
                 assert forecast == pytest.approx(level, rel=0.05)
 
+    def test_uses_the_model_again_after_a_short_spike(self):
+        predictor = ARIMAPredictor(_make_config())
+        noisy = [120.0, 80.0] * 10
+        history = noisy + [500.0] * 3 + noisy * 2
+        forecasts = []
+        with patch(
+            "dynamo.planner.core.load.predictors.pmdarima.auto_arima",
+            side_effect=lambda y, **_: pmdarima.ARIMA(
+                order=(0, 0, 0), with_intercept=True, suppress_warnings=True
+            ).fit(y),
+        ):
+            for value in history:
+                predictor.add_data_point(value)
+                forecasts.append(predictor.predict_next())
+        assert forecasts[22] == 500.0
+        # The mean of the whole history: the model kept learning during the spike.
+        assert forecasts[-1] == pytest.approx(sum(history) / len(history), rel=0.05)
+
     @pytest.mark.parametrize("log1p", [False, True])
     @pytest.mark.parametrize("latest", [0.0, 26.3])
     def test_zero_mean_model_recovers_only_for_positive_observations(
