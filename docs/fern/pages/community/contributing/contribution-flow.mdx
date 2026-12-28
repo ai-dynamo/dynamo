@@ -9,10 +9,9 @@ This guide describes the normal contribution path after your local environment i
 have not prepared a fork or configured commit sign-off, begin with
 [Getting Started](getting-started.mdx).
 
-## Decide Whether to Open an Issue
+## Start From an Issue
 
-Small, focused changes can usually go directly to a pull request. Examples include typo fixes,
-documentation corrections, small bug fixes, and narrow configuration changes.
+Start from an existing issue that tracks the change. If none exists, open one, even for a small fix.
 
 Open a [Contribution Request](https://github.com/ai-dynamo/dynamo/issues/new?template=contribution_request.yml)
 before implementation when a change is large, introduces a feature, spans multiple components, or
@@ -21,7 +20,7 @@ substantial implementation.
 
 Changes that modify public APIs, communication-plane architecture, backend integration contracts,
 or multiple major components require a
-[Dynamo Enhancement Proposal (DEP)](https://github.com/ai-dynamo/enhancements).
+[Dynamo Enhancement Proposal (DEP)](https://github.com/ai-dynamo/dynamo/issues/new?template=dep.yml).
 
 ## Submit and Refine the Change
 
@@ -57,10 +56,14 @@ or multiple major components require a
     git push -u origin yourname/fix-router-timeout
     ```
 
-    [Open a pull request](https://github.com/ai-dynamo/dynamo/compare) against `main`. Link the
-    approved issue when one exists. Use a Conventional Commit title, such as
-    `fix(router): handle streaming timeout`, and fill in every section of the pull request
-    template.
+    [Open a pull request](https://github.com/ai-dynamo/dynamo/compare) against `main`. Use a
+    Conventional Commit title, such as `fix(router): handle streaming timeout`, and fill in the template.
+
+    The [PR Issue Link check](https://github.com/ai-dynamo/dynamo/blob/main/.github/workflows/pr-issue-link.yml)
+    requires a tracking issue. In the description, use `Closes #N` or `Fixes #N` if the PR finishes
+    the issue. If work remains, use `Part of #N`, `Refs #N`, or `Relates to #N` instead.
+    For example, if the PR completes issue 123 under DEP 456, write `Closes #123` and `Part of #456`.
+    Linking only the DEP does not satisfy the check.
   </Step>
 
   <Step title="Complete automated review and CI">
@@ -130,6 +133,14 @@ or multiple major components require a
     [DCO and Licensing](dco-and-licensing.md#verify-every-commit) for a branch-wide check.
   </Step>
 </Steps>
+
+## Cherry-Pick Requests
+
+After a fix merges to `main`, use the [Cherry-Pick Request form](https://github.com/ai-dynamo/dynamo/issues/new?template=cherry_pick_request.yml)
+to request a backport after code freeze. Link the merged PR, name the target release, select the
+type of change, and explain what breaks without it. List any PRs that must land first.
+The maintainer who merged your fix opens the release PR.
+Release branches are protected, so maintainers review every backport PR, including any changes needed only on the release branch.
 
 ## Issue and Review States
 

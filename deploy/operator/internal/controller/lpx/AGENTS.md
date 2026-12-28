@@ -224,6 +224,17 @@ SPDX-License-Identifier: Apache-2.0
 - A Pod keeps its position only while its rank is below the count and its
   replica index is congruent to its rank modulo the count. After a change of
   the count, each other Pod is surplus, and a new Pod takes the free numbers.
+- The partition layout annotation is in the hashed PodClique template. The
+  operator upgrade that added it rolls each placed workload one time, which was
+  accepted because no placed workload existed. A later change of its value
+  format rolls the placed workloads again, so it needs a documented migration.
+- A refused plan sets the stored `Ready` to false, so a failed periodic
+  download refresh is then not ignored, also for a workload that runs. After a
+  build change that corrects the plan, the refusal of the earlier build stays
+  in the report until the observed PodCliqueSet has the new build.
+- The Pod list of the cache can be older than the request cache. After a full
+  release and a new plan, two Pods of one rank can thus have one stage number
+  until a pass observes the Pod with the earlier shape and removes it.
 - Delete surplus Pods before a lower capacity, and write that capacity only in
   a pass that removes no Pod and finds the capacity of live Pods. If Grove
   observes the lower capacity first, it selects the Pods to remove by itself.

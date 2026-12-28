@@ -3,6 +3,7 @@
 
 use serde::Deserialize;
 use serde::Serialize;
+use serde::de::IgnoredAny;
 
 use dynamo_kv_hashing::multimodal::BlockExtraInfo;
 
@@ -63,6 +64,11 @@ pub enum KvTokenIds {
 /// and fails closed.
 pub const WIDE_TOKEN_SENTINEL: u32 = u32::MAX;
 
+/// One `[start, length, label]` entry of SGLang's `mm_routing_spans`: a run of
+/// multimodal positions inside one block, labeled with the caller's routing
+/// label (16 hex digits of Dynamo's per-item hash).
+pub(super) type MmRoutingSpanWire = (u32, u32, String);
+
 /// Per-event storage locality emitted by vLLM alongside `medium`. Absent on
 /// legacy events; vLLM never infers it. `Unknown` captures any future value so
 /// deserialization stays forward-compatible and unrecognized values fail closed
@@ -120,11 +126,16 @@ pub enum RawKvEvent {
             skip_serializing_if = "Option::is_none"
         )]
         cache_namespace: Option<String>,
+        /// Supplied request namespace on SGLang events. Some(None) explicitly
+        /// selects unsalted routing; None retains legacy namespace inference.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_cache_salt: Option<Option<String>>,
         /// Multimodal extra info for each block (length should match block_hashes)
         #[serde(default, skip_serializing_if = "Option::is_none")]
         block_mm_infos: Option<Vec<Option<BlockExtraInfo>>>,
+        /// Tokens after each block covered by its hash (`1` is the Eagle window).
         #[serde(skip_serializing_if = "Option::is_none")]
-        is_eagle: Option<bool>,
+        lookahead_tokens: Option<u32>,
         #[serde(skip_serializing_if = "Option::is_none")]
         group_idx: Option<u32>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -138,6 +149,11 @@ pub enum RawKvEvent {
         /// Session that triggered this store or reuse report.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
+        /// Per block, aligned with `block_hashes`: whether its `extra_keys` hold a key a
+        /// request cannot reproduce, which folds its hash. Derived while decoding, never
+        /// on the wire.
+        #[serde(skip)]
+        extra_key_folds: Option<Vec<bool>>,
     },
     BlockRemoved {
         block_hashes: Vec<BlockHashValue>,
@@ -252,6 +268,10 @@ pub enum ExtraKeyItem {
     Unsigned(u64),
     Float(f64),
     Bool(bool),
+    /// Any shape no other variant decodes: `nil`, a map, another list, or a
+    /// msgpack extension. It decodes so one such key does not drop the batch, and
+    /// its block folds.
+    Opaque(IgnoredAny),
 }
 
 fn deserialize_text<'de, D>(deserializer: D) -> Result<String, D::Error>

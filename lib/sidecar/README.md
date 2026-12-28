@@ -12,10 +12,6 @@ Rust sidecars connect Dynamo to vLLM, SGLang, and TensorRT-LLM engines over
 their native gRPC APIs. The engine runs in its own process; the sidecar
 registers it with Dynamo and serves its requests.
 
-> [!WARNING]
-> **Experimental.** The sidecars and their deployment examples are
-> experimental. Manifests, flags, and behavior may change without notice.
-
 Engine-specific guides: [vLLM](vllm/README.md), [SGLang](sglang/README.md),
 [TensorRT-LLM](trtllm/README.md).
 
@@ -38,8 +34,8 @@ The CPU-only `dynamo-sidecar` image contains all three sidecars and is
 published to NGC:
 
 ```bash
-docker pull nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<version>
-docker run --rm nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<version> vllm --help
+docker pull nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
+docker run --rm nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag> vllm --help
 ```
 
 To build it from the repository root instead:

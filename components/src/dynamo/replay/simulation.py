@@ -3,22 +3,25 @@
 
 """Dynamo-backed implementation of the Sweeper replay-runner contract.
 
-This is a compatibility composition over the current Dynamo replay API.  Sweeper
-passes only a serializable ``ReplaySpec``; this module resolves Dynamo runtime
-hooks and translates the neutral spec to the existing replay entry points.
+Sweeper passes only a serializable ``ReplaySpec``. This module resolves Dynamo
+runtime hooks and replays the workload AISim's traffic builder makes from
+the spec, the same workload AISim's engine stack replays.
 """
 
 from __future__ import annotations
 
 import json
-import math
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from numbers import Real
-from typing import Any
+from typing import Any, Literal, cast
 
-from aisim.runner import EngineReplayRunnerFactory, materialize_engine_launch_config
+from aisim.runner import (
+    EngineReplayRunnerFactory,
+    materialize_engine_launch_config,
+    materialize_runtime_traffic,
+)
 from aisim.sweeper.provider import JSONValue, RuntimeHookSpec
 from aisim.sweeper.replay import (
     HookCapability,
@@ -31,11 +34,7 @@ from aisim.sweeper.replay import (
 from dynamo.llm import KvRouterConfig
 from dynamo.mocker.config import normalize_mocker_config, performance_config
 from dynamo.planner.core.types import TrafficObservation
-from dynamo.replay.api import (
-    TelemetryOptions,
-    run_synthetic_trace_replay,
-    run_trace_replay,
-)
+from dynamo.replay.api import TelemetryOptions, _perf_model_inputs, run_traffic_replay
 
 _PLANNER_HOOK = HookCapability(
     provider="dynamo.planner",
@@ -136,7 +135,7 @@ class DynamoReplayRunnerFactory:
 
 @dataclass
 class DynamoReplayRunner:
-    """Translate neutral replay specifications to the current Dynamo replay API."""
+    """Replay neutral replay specifications on Dynamo's router and planner."""
 
     worker_id: int
     capabilities: RunnerCapabilities
@@ -172,46 +171,82 @@ class DynamoReplayRunner:
                     f"on the {role} engine; it has none"
                 )
         planner_warmup = self._planner_warmup(spec.runtime_hooks)
-        common: dict[str, Any] = {
-            "router_mode": router_mode,
-            "router_config": router_config,
-            "router_ais_perf_model": ais_perf_config,
-            "arrival_speedup_ratio": self._arrival_speedup_ratio(spec),
-            "replay_concurrency": self._effective_in_flight_cap(spec),
-            "planner_config": planner_config,
-            "performance_model_metadata": (
+        is_trace = self._is_trace(spec)
+        if planner_warmup is not None and not is_trace:
+            # A live retune sweep's candidate warms its load predictor with
+            # the recorded history before the window.
+            raise ValueError("planner warmup observations require a trace replay")
+        if conversation_affinity is not None and not is_trace:
+            raise ValueError("conversation_affinity requires an agentic trace")
+        names_source = spec.workload.get("source_type") is not None
+        if not names_source:
+            spec = _with_named_source_and_load(spec)
+        traffic = materialize_runtime_traffic(
+            spec, trace_block_size=self.trace_block_size
+        )
+        if not names_source and not is_trace:
+            # Turns of such a workload never carried the session's earlier turns.
+            traffic["accumulate_session_history"] = False
+        if execution_model is not None:
+            traffic["execution_model"] = execution_model
+        deployment = spec.backend_deployment
+        if deployment.deployment_mode == "agg":
+            engines: dict[str, Any] = {
+                "extra_engine_args": self._engine_args(deployment, "aggregated"),
+                "num_workers": deployment.num_workers,
+            }
+        else:
+            engines = {
+                "prefill_engine_args": self._engine_args(deployment, "prefill"),
+                "decode_engine_args": self._engine_args(deployment, "decode"),
+                "num_prefill_workers": deployment.num_prefill_workers,
+                "num_decode_workers": deployment.num_decode_workers,
+            }
+        # The router's perf config, resolved as run_trace_replay resolves its
+        # router_ais_perf_model keyword.
+        router_ais_perf_config, *_ = _perf_model_inputs(
+            ais_perf_config=None,
+            router_ais_perf_model=ais_perf_config,
+            ais_perf_model=None,
+            router_mode=router_mode,
+            router_config=router_config,
+            extra_engine_args=engines.get("extra_engine_args"),
+            prefill_engine_args=engines.get("prefill_engine_args"),
+            decode_engine_args=engines.get("decode_engine_args"),
+        )
+        sla = self._goodput_sla_kwargs(spec)
+        report = run_traffic_replay(
+            traffic,
+            **engines,
+            router_mode=router_mode,
+            router_config=router_config,
+            ais_perf_config=router_ais_perf_config,
+            conversation_affinity=conversation_affinity,
+            planner_config=planner_config,
+            planner_warmup_observations=planner_warmup,
+            performance_model_metadata=(
                 getattr(spec.backend_deployment, "performance_model_metadata", {})
             ),
-            "benchmark_granularity": self.benchmark_granularity,
+            benchmark_granularity=self.benchmark_granularity,
             # Sweeper uses the lightweight default. CLI and other callers can
             # explicitly request detailed output through the Runner contract.
-            "capture_per_request": output_requirements.capture_per_request,
-            "capture_planner_details": output_requirements.include_raw_report,
-            "telemetry_options": (
+            capture_per_request=output_requirements.capture_per_request,
+            capture_planner_details=output_requirements.include_raw_report,
+            telemetry_options=(
                 TelemetryOptions(
                     sample_interval_ms=output_requirements.telemetry_sample_interval_ms
                 )
                 if output_requirements.capture_telemetry
                 else None
             ),
-            **self._goodput_sla_kwargs(spec),
-        }
-
-        if planner_warmup is not None:
-            # A live retune sweep's candidate warms its load predictor with
-            # the recorded history before the window.
-            if not self._is_trace(spec):
-                raise ValueError("planner warmup observations require a trace replay")
-            common["_planner_warmup_observations"] = planner_warmup
-        if conversation_affinity is not None:
-            if not self._is_trace(spec):
-                raise ValueError("conversation_affinity requires an agentic trace")
-            common["conversation_affinity"] = conversation_affinity
-        if self._is_trace(spec):
-            report = self._run_trace(spec, common, execution_model=execution_model)
-        else:
-            common.update(self._synthetic_kwargs(spec))
-            report = self._run_synthetic(spec, common)
+            # Trace replays use ordinal request ids and the canonical router
+            # seed, so a candidate's score depends only on its configuration
+            # and the trace.
+            deterministic=is_trace,
+            sla_ttft_ms=sla.get("sla_ttft_ms"),
+            sla_itl_ms=sla.get("sla_itl_ms"),
+            sla_e2e_ms=sla.get("sla_e2e_ms"),
+        )
 
         metrics, metadata = self._normalize_report(report, output_requirements)
         trace_format = spec.workload.get("trace_format")
@@ -262,14 +297,14 @@ class DynamoReplayRunner:
         hooks: tuple[RuntimeHookSpec, ...],
     ) -> tuple[
         dict[str, JSONValue] | None,
-        str,
+        Literal["round_robin", "kv_router"],
         KvRouterConfig | None,
         dict[str, JSONValue] | None,
         dict[str, JSONValue] | None,
         bool,
     ]:
         planner_config: dict[str, JSONValue] | None = None
-        router_mode = "round_robin"
+        router_mode: Literal["round_robin", "kv_router"] = "round_robin"
         router_config: KvRouterConfig | None = None
         ais_perf_config: dict[str, JSONValue] | None = None
         conversation_affinity = None
@@ -298,7 +333,11 @@ class DynamoReplayRunner:
                     )
                 router_seen = True
                 conversation_affinity = hook.config.get("conversation_affinity")
-                router_mode = str(hook.config.get("router_mode", "kv_router"))
+                # The replay binding rejects any other mode.
+                router_mode = cast(
+                    Literal["round_robin", "kv_router"],
+                    str(hook.config.get("router_mode", "kv_router")),
+                )
                 raw_config = hook.config.get("router_config")
                 if not isinstance(raw_config, dict):
                     raise TypeError(
@@ -344,31 +383,6 @@ class DynamoReplayRunner:
             spec.workload.get("trace_path") is not None
             or spec.workload.get("trace_paths") is not None
         )
-
-    @staticmethod
-    def _arrival_speedup_ratio(spec: ReplaySpec) -> float:
-        if DynamoReplayRunner._is_trace(spec):
-            return _float_value(
-                spec.workload.get("arrival_speedup_ratio", 1.0),
-                "arrival_speedup_ratio",
-            )
-        return 1.0
-
-    @staticmethod
-    def _effective_in_flight_cap(spec: ReplaySpec) -> int | None:
-        if DynamoReplayRunner._is_trace(spec):
-            value = spec.workload.get("replay_concurrency")
-            return (
-                _int_value(value, "replay_concurrency") if value is not None else None
-            )
-        if spec.concurrency is not None:
-            return spec.concurrency
-        value = spec.workload.get("concurrency")
-        if value is not None:
-            return _int_value(value, "concurrency")
-        if spec.workload.get("kv_load_ratio") is not None:
-            return _kv_load_concurrency(spec)
-        return None
 
     @staticmethod
     def _goodput_sla_kwargs(spec: ReplaySpec) -> dict[str, float | None]:
@@ -442,185 +456,6 @@ class DynamoReplayRunner:
                 role,
             )
         )
-
-    def _run_trace(
-        self,
-        spec: ReplaySpec,
-        common: dict[str, Any],
-        *,
-        execution_model: str | None,
-    ):
-        deployment = spec.backend_deployment
-        raw_paths = spec.workload.get("trace_paths")
-        trace_files: str | list[str]
-        if raw_paths is not None:
-            if not isinstance(raw_paths, list) or not all(
-                isinstance(path, str) for path in raw_paths
-            ):
-                raise TypeError("trace workload trace_paths must be a string list")
-            trace_files = raw_paths
-        else:
-            trace_path = spec.workload["trace_path"]
-            if not isinstance(trace_path, str):
-                raise TypeError("trace workload requires a string trace_path")
-            trace_files = trace_path
-        trace_format = spec.workload.get("trace_format", "mooncake")
-        if not isinstance(trace_format, str):
-            raise TypeError("trace workload requires a string trace_format")
-        agentic_lanes = spec.workload.get("agentic_lanes")
-        workload_options = {
-            name: spec.workload[name]
-            for name in (
-                "agentic_snapshot",
-                "agentic_warmup",
-                "agentic_warmup_policy",
-                "agentic_profile",
-                "weka_client",
-                "weka_chat_template",
-            )
-            if name in spec.workload
-        }
-        trace_block_size = spec.workload.get("trace_block_size")
-        # Weka and Dynamo traces carry their source block size in the trace
-        # metadata. Leave it unset so AISimulate can validate and use that
-        # embedded value instead of imposing the synthetic-workload default.
-        if trace_format not in {"weka", "dynamo"} and trace_block_size is None:
-            trace_block_size = self.trace_block_size
-        # Trace replays use ordinal request ids and the canonical router seed,
-        # so a candidate's score depends only on its configuration and the
-        # trace.
-        if deployment.deployment_mode == "agg":
-            return run_trace_replay(
-                trace_files=trace_files,
-                trace_format=trace_format,
-                weka_nested_timestamp_basis=spec.workload.get(
-                    "weka_nested_timestamp_basis"
-                ),
-                trace_block_size=trace_block_size,
-                max_sim_time_ms=spec.workload.get("max_sim_time_ms"),
-                agentic_lanes=agentic_lanes,
-                **workload_options,
-                execution_model=execution_model,
-                extra_engine_args=self._engine_args(deployment, "aggregated"),
-                num_workers=deployment.num_workers,
-                _deterministic=True,
-                **common,
-            )
-        return run_trace_replay(
-            trace_files=trace_files,
-            trace_format=trace_format,
-            weka_nested_timestamp_basis=spec.workload.get(
-                "weka_nested_timestamp_basis"
-            ),
-            trace_block_size=trace_block_size,
-            max_sim_time_ms=spec.workload.get("max_sim_time_ms"),
-            agentic_lanes=agentic_lanes,
-            **workload_options,
-            execution_model=execution_model,
-            prefill_engine_args=self._engine_args(deployment, "prefill"),
-            decode_engine_args=self._engine_args(deployment, "decode"),
-            num_prefill_workers=deployment.num_prefill_workers,
-            num_decode_workers=deployment.num_decode_workers,
-            _deterministic=True,
-            **common,
-        )
-
-    def _run_synthetic(self, spec: ReplaySpec, common: dict[str, Any]):
-        deployment = spec.backend_deployment
-        if deployment.deployment_mode == "agg":
-            return run_synthetic_trace_replay(
-                extra_engine_args=self._engine_args(deployment, "aggregated"),
-                num_workers=deployment.num_workers,
-                **common,
-            )
-        return run_synthetic_trace_replay(
-            prefill_engine_args=self._engine_args(deployment, "prefill"),
-            decode_engine_args=self._engine_args(deployment, "decode"),
-            num_prefill_workers=deployment.num_prefill_workers,
-            num_decode_workers=deployment.num_decode_workers,
-            **common,
-        )
-
-    @staticmethod
-    def _synthetic_kwargs(spec: ReplaySpec) -> dict[str, JSONValue]:
-        workload = spec.workload
-        request_rate = workload.get("request_rate")
-        rate: float | None = None
-        raw_interval = workload.get("arrival_interval_ms")
-        arrival_interval_ms = (
-            _float_value(raw_interval, "arrival_interval_ms")
-            if raw_interval is not None
-            else None
-        )
-        if request_rate is not None:
-            rate = _float_value(request_rate, "request_rate")
-            if rate <= 0.0:
-                raise ValueError(
-                    f"synthetic replay requires a positive request_rate, got {rate}"
-                )
-        if rate is not None and arrival_interval_ms is not None:
-            raise ValueError("synthetic replay cannot set both rate and interval")
-        load: float
-        if spec.concurrency is not None:
-            load = float(spec.concurrency)
-        elif workload.get("concurrency") is not None:
-            load = _float_value(workload["concurrency"], "concurrency")
-        elif rate is not None:
-            load = rate
-        elif arrival_interval_ms is not None and arrival_interval_ms > 0:
-            load = 1000.0 / arrival_interval_ms
-        elif workload.get("kv_load_ratio") is not None:
-            load = float(_kv_load_concurrency(spec))
-        else:
-            raise ValueError(
-                "synthetic replay requires concrete concurrency or request_rate"
-            )
-        raw_count = workload.get("request_count")
-        request_count = (
-            _int_value(raw_count, "request_count")
-            if raw_count is not None
-            else max(
-                1,
-                round(
-                    _float_value(workload["num_request_ratio"], "num_request_ratio")
-                    * load
-                ),
-            )
-        )
-        load_type = str(workload.get("load_type", "constant_rate"))
-        return {
-            "input_tokens": _int_value(workload["isl"], "isl"),
-            "output_tokens": _int_value(workload["osl"], "osl"),
-            "request_count": request_count,
-            "request_rate": rate if load_type == "poisson" else None,
-            "arrival_interval_ms": (
-                arrival_interval_ms
-                if arrival_interval_ms is not None
-                else (1000.0 / rate if rate is not None else None)
-            )
-            if load_type != "poisson"
-            else None,
-            "arrival_seed": _int_value(
-                workload.get("arrival_seed", 42), "arrival_seed"
-            ),
-            "turns_per_session": _int_value(
-                workload.get("turns_per_session", 1), "turns_per_session"
-            ),
-            "shared_prefix_ratio": _float_value(
-                workload.get("shared_prefix_ratio", 0.0), "shared_prefix_ratio"
-            ),
-            "num_prefix_groups": _int_value(
-                workload.get("num_prefix_groups", 0), "num_prefix_groups"
-            ),
-            "inter_turn_delay_ms": _float_value(
-                workload.get("inter_turn_delay_ms", 0.0), "inter_turn_delay_ms"
-            ),
-            # Session sources author each turn's new input; replay prefixes it
-            # with the earlier turns, as AISimulate's engine stack does.
-            "accumulate_session_deltas": (
-                workload.get("source_type") == "synthetic-session"
-            ),
-        }
 
     @staticmethod
     def _normalize_report(
@@ -709,40 +544,39 @@ def _float_value(value: JSONValue, name: str) -> float:
     return float(_numeric_value(value, name))
 
 
-def _int_value(value: JSONValue, name: str) -> int:
-    return int(_numeric_value(value, name))
-
-
 def _optional_float(value: JSONValue, name: str) -> float | None:
     return _float_value(value, name) if value is not None else None
 
 
-def _kv_load_concurrency(spec: ReplaySpec) -> int:
-    """Resolve direct-predict KV-relative load from concrete engine capacity."""
+def _with_named_source_and_load(spec: ReplaySpec) -> ReplaySpec:
+    """Name the source and load of a workload written without ``source_type``.
 
-    ratio = _float_value(spec.workload["kv_load_ratio"], "kv_load_ratio")
-    if not math.isfinite(ratio) or ratio < 0.0:
-        raise ValueError(f"kv_load_ratio must be finite and non-negative, got {ratio}")
-    deployment = spec.backend_deployment
-    if deployment.deployment_mode == "disagg":
-        replicas = deployment.num_decode_workers
-        role = "decode"
-    else:
-        replicas = deployment.num_workers
-        role = "aggregated"
-    args = DynamoReplayRunner._engine_args(deployment, role)
-    capacity_tokens = (
-        args["engine"]["num_gpu_blocks"]
-        * args["engine"]["block_size"]
-        * max(args["dp_size"], 1)
-        * max(replicas, 1)
-    )
-    expected_tokens = _int_value(spec.workload["isl"], "isl") + (
-        _int_value(spec.workload["osl"], "osl") // 2
-    )
-    if expected_tokens <= 0 or capacity_tokens < expected_tokens:
-        raise ValueError(
-            f"{role} KV capacity {capacity_tokens} tokens cannot hold one "
-            f"request averaging {expected_tokens} tokens"
+    Such a workload has no ``load_type`` either. A request rate without one is
+    a constant arrival interval.
+    """
+    workload = dict(spec.workload)
+    if DynamoReplayRunner._is_trace(spec):
+        workload["source_type"] = "trace"
+        load_type = (
+            "trace_timestamps"
+            if workload.get("replay_concurrency") is None
+            else "concurrency"
         )
-    return max(1, int(ratio * (capacity_tokens // expected_tokens)))
+    else:
+        workload["source_type"] = "synthetic-session"
+        if workload.get("turns_per_session") is None:
+            workload["turns_per_session"] = 1
+        concurrency = spec.concurrency
+        if concurrency is None:
+            concurrency = workload.get("concurrency")
+        if concurrency is not None:
+            workload["concurrency"] = concurrency
+            load_type = "concurrency"
+        elif workload.get("kv_load_ratio") is not None:
+            load_type = "kv_capacity_fraction"
+        else:
+            load_type = "constant_rate"
+    # A dumped config holds the key with a null value.
+    if workload.get("load_type") is None:
+        workload["load_type"] = load_type
+    return replace(spec, workload=workload)

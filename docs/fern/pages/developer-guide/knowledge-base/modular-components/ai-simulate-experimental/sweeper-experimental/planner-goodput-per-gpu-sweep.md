@@ -5,15 +5,11 @@ title: Planner Goodput-per-GPU Sweep
 subtitle: Experimental Sweeper search over Planner policies for MiniMax-M2.5 on B200 GPUs
 ---
 
-> [!WARNING]
-> **Experimental.** These replay results characterize one software snapshot and workload. Do not
-> treat them as production capacity guidance or a performance commitment. Sweeper's search behavior
-> and output may change without a standard deprecation period.
-
 This experiment enabled the planner (SLA mode) on the same deployment as the
 [router experiment](router-end-to-end-latency-sweep.md), then used Sweeper's smart sweep to find the
 planner configuration that maximized goodput-per-GPU on the Mooncake toolagent trace and compared
 it against the static deployment and the default planner.
+The results come from replay on one software snapshot and workload; they are not capacity guidance.
 
 ## Setup
 

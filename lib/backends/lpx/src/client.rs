@@ -10,9 +10,7 @@ use std::time::Duration;
 use dynamo_backend_common::DynamoError;
 use dynamo_backend_common::error::connection_timeout;
 use dynamo_backend_common::transport::v14::GrpcChannelPool;
-use dynamo_backend_common::transport::{
-    DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcEndpoint, GrpcTransportConfig,
-};
+use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use tonic::transport::Channel;
 
@@ -74,8 +72,8 @@ impl OpenEngineClient {
 
     fn control(&self) -> ControlClient<Channel> {
         ControlClient::new(self.pool.next_channel())
-            .max_decoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE)
-            .max_encoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE)
+            .max_decoding_message_size(self.pool.max_message_size())
+            .max_encoding_message_size(self.pool.max_message_size())
     }
 
     /// Opens a `Generate` stream. The status comes back raw because its code
@@ -99,9 +97,13 @@ impl OpenEngineClient {
                 Err(_) => tracing::debug!(key, "dropping trace metadata that is not ASCII"),
             }
         }
-        dynamo_trtllm::generate_stream(self.pool.next_channel(), request)
-            .await
-            .map(tonic::Response::into_inner)
+        dynamo_trtllm::generate_stream(
+            self.pool.next_channel(),
+            request,
+            self.pool.max_message_size(),
+        )
+        .await
+        .map(tonic::Response::into_inner)
     }
 
     pub(crate) async fn server_info(

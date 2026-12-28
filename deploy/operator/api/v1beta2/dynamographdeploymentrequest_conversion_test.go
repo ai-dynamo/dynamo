@@ -108,7 +108,11 @@ func TestV1Beta2RoundTripUsesEnvelope(t *testing.T) {
 					SLA:     &ObjectiveSLASpec{TTFTMs: new(2000.0), ITLMs: new(30.0)},
 				},
 				AISim: &AISimSpec{
-					InputOverrides: &runtime.RawExtension{Raw: []byte(`{"search_method":"grid"}`)},
+					InputOverrides:   &runtime.RawExtension{Raw: []byte(`{"search_method":"grid"}`)},
+					HuggingFaceToken: &SecretKeyReference{Name: "hf-token-secret", Key: "HF_TOKEN"},
+					DataCache: &AISimDataCacheSpec{
+						PersistentVolumeClaim: AISimDataCachePVCSource{ClaimName: "aisim-cache", ReadOnly: true},
+					},
 				},
 				Recommendation: &RecommendationSpec{MaxCandidates: 3},
 				Rerun:          &RerunSpec{Reason: "repeat after catalog refresh"},

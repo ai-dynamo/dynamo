@@ -1,0 +1,81 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 520" class="dyo" role="img" aria-labelledby="dyo-title dyo-desc">
+<title id="dyo-title">Trace spans for a disaggregated request</title>
+<desc id="dyo-desc">The frontend creates the root http-request span. For each leg of a disaggregated request the frontend&#x27;s router creates a routing span, kv_router.route_request with --router-mode kv or router.route_request otherwise, one for the prefill leg and one for the decode leg. The trace context travels with the request, and the prefill worker and the decode worker each create a handle_payload span as a child of the routing span that reached them.</desc>
+<style>.dyo{--dyo-text:#202020;--dyo-muted:#717171;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#4E7A00;--dyo-gfill:#F7FAEF;--dyo-nfill:#FAFAFA;--dyo-nstroke:#202020;--dyo-sfill:#F7FAEF;--dyo-hover:#E8F2D2;--dyo-pick:#E3F0C4;--dyo-faint:#D9D9D9;}@media (prefers-color-scheme: dark){.dyo{--dyo-text:#E6E6E6;--dyo-muted:#A0A0A0;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#9FD62B;--dyo-gfill:#1F2A12;--dyo-nfill:#1A1A1A;--dyo-nstroke:#E6E6E6;--dyo-sfill:#1F2A12;--dyo-hover:#2C3B19;--dyo-pick:#34481A;--dyo-faint:#4A4A4A;}}
+.dyo{font-family:Inter,system-ui,sans-serif;}
+.dyo rect,.dyo polyline,.dyo path,.dyo polygon,.dyo line{fill:none;}
+.dyo .dyo-gbox{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-gbox-strong{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-pick{fill:var(--dyo-pick);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-nbox{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-shadow{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:1;}
+.dyo .dyo-nshadow{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1;}
+.dyo .dyo-container{fill:none;stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-group{fill:none;stroke:var(--dyo-faint);stroke-width:1.5;stroke-dasharray:2 5;stroke-linecap:round;}
+.dyo .dyo-pool{fill:none;stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-bar{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-chip{fill:none;stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-chip-core{fill:var(--dyo-green);}
+.dyo .dyo-icon{fill:none;stroke:var(--dyo-muted);stroke-width:2;}
+.dyo .dyo-lifeline{stroke:var(--dyo-faint);stroke-width:2;stroke-dasharray:4 6;}
+.dyo .dyo-activation{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-notebox{fill:var(--dyo-nfill);stroke:var(--dyo-faint);stroke-width:1.5;}
+.dyo .dyo-solid{stroke:var(--dyo-text);stroke-width:2;}
+.dyo .dyo-dash{stroke:var(--dyo-dash);stroke-width:2;stroke-dasharray:8 6;}
+.dyo .dyo-green{stroke:var(--dyo-green);stroke-width:2.5;}
+.dyo .dyo-plot{stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-plot-dash{stroke:var(--dyo-dash);stroke-width:3;stroke-dasharray:10 7;}
+.dyo .dyo-axis{stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-mk-text{fill:var(--dyo-text);}
+.dyo .dyo-mk-muted{fill:var(--dyo-dash);}
+.dyo .dyo-mk-green{fill:var(--dyo-green);}
+.dyo .dyo-step{fill:var(--dyo-green);stroke:none;}
+.dyo .dyo-diamond{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-terminal{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo text{fill:var(--dyo-text);}
+.dyo .t-title{font-size:20.0px;font-weight:700;}
+.dyo .t-gtitle{font-size:20.0px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-name{font-size:18.0px;font-weight:700;}
+.dyo .t-gname{font-size:18.0px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-body{font-size:17.0px;}
+.dyo .t-sub{font-size:16.0px;fill:var(--dyo-muted);}
+.dyo .t-label{font-size:16.0px;fill:var(--dyo-muted);}
+.dyo .t-label-strong{font-size:16.0px;}
+.dyo .t-italic{font-size:16.0px;font-style:italic;fill:var(--dyo-muted);}
+.dyo .t-mono{font-size:16.0px;font-family:"JetBrains Mono",ui-monospace,Menlo,monospace;}
+.dyo .t-section{font-size:16.0px;font-weight:700;letter-spacing:0.06em;fill:var(--dyo-gtext);}
+.dyo .t-small{font-size:16.0px;fill:var(--dyo-muted);}
+.dyo .t-step{font-size:16.0px;font-weight:700;fill:#FFFFFF;}
+</style>
+<defs>
+<marker id="ah-solid" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-text"/></marker>
+<marker id="ah-dash" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-muted"/></marker>
+<marker id="ah-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-green"/></marker>
+</defs>
+<rect x="20" y="20" width="800" height="290" rx="6" class="dyo-group"/>
+<text x="36" y="48" text-anchor="start" class="t-section">FRONTEND</text>
+<rect x="270" y="60" width="300" height="84" class="dyo-gbox"/>
+<text x="420" y="94.3" text-anchor="middle" class="t-name">http-request</text>
+<text x="420" y="122.3" text-anchor="middle" class="t-sub">Root span</text>
+<rect x="40" y="200" width="360" height="90" class="dyo-gbox"/>
+<text x="220" y="237.3" text-anchor="middle" class="t-name">kv_router.route_request</text>
+<text x="220" y="265.3" text-anchor="middle" class="t-sub">Prefill leg</text>
+<rect x="440" y="200" width="360" height="90" class="dyo-gbox"/>
+<text x="620" y="237.3" text-anchor="middle" class="t-name">kv_router.route_request</text>
+<text x="620" y="265.3" text-anchor="middle" class="t-sub">Decode leg</text>
+<polyline points="380,144 380,172 220,172 220,196" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<polyline points="460,144 460,172 620,172 620,196" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<rect x="40" y="370" width="360" height="84" class="dyo-pool"/>
+<text x="220" y="404.3" text-anchor="middle" class="t-name">handle_payload</text>
+<text x="220" y="432.3" text-anchor="middle" class="t-sub">Prefill worker</text>
+<rect x="440" y="370" width="360" height="84" class="dyo-pool"/>
+<text x="620" y="404.3" text-anchor="middle" class="t-name">handle_payload</text>
+<text x="620" y="432.3" text-anchor="middle" class="t-sub">Decode worker</text>
+<polyline points="220,290 220,366" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<polyline points="620,290 620,366" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="232" y="336" text-anchor="start" class="t-label">Trace context</text>
+<text x="632" y="336" text-anchor="start" class="t-label">Trace context</text>
+<text x="20" y="494" text-anchor="start" class="t-small">Arrows run from parent to child span. Without --router-mode kv: router.route_request.</text>
+</svg>

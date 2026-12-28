@@ -113,12 +113,12 @@ request_classifier:
 ```
 
 - Turn on engine priority scheduling as described in [Backend engine](#2-backend-engine). An engine that does not order by priority ignores the prediction.
-- The prediction replaces any `priority` the client sent. `strict_priority` and the router queue order are unchanged.
+- The prediction replaces any `priority` the client sent. `strict_priority` and the router queue order are unchanged. One exception applies to disaggregated serving: a retry that runs while the decode worker set has no prefill worker set to pair with, or while the prefill hop is not KV-routed, keeps the client's `priority`. No retry is classified again; a retry on a KV-routed prefill hop reuses the prediction.
 - Predictions use the [session ID](session-ids.mdx). A request without one is predicted from its prompt length and the replies of all sessions.
 - Each frontend learns on its own and starts from scratch when it restarts. The first requests use a fixed prior of 400 tokens.
 - Long replies wait longer. Bound that wait with the engine's own starvation control, if it has one.
 
-The classifier takes no parameters. It runs on aggregated and decode routing with the embedded KV router.
+The classifier takes no parameters. It runs with the embedded KV router, on aggregated routing and on the prefill hop of disaggregated serving.
 
 ## Check That It Works
 

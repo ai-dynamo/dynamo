@@ -20,7 +20,7 @@ use dynamo_protocols::types::{
 use dynamo_runtime::config::environment_names::llm as env_llm;
 use futures::StreamExt;
 
-#[path = "../../../runtime/src/test_utils.rs"]
+#[path = "../../../transports/src/test_utils.rs"]
 mod test_utils;
 
 fn get_text(content: &ChatCompletionMessageContent) -> &str {
@@ -167,6 +167,7 @@ fn make_stream_delta(
             id: "test-id".to_string(),
             choices: if let Some(text) = content {
                 vec![ChatChoiceStream {
+                    token_ids: None,
                     index: 0,
                     delta: ChatCompletionStreamResponseDelta {
                         content: Some(ChatCompletionMessageContent::Text(text.to_string())),
@@ -895,6 +896,7 @@ fn make_stream_delta_with_reasoning(
         inner: CreateChatCompletionStreamResponse {
             id: "test-id".to_string(),
             choices: vec![ChatChoiceStream {
+                token_ids: None,
                 index: 0,
                 delta: ChatCompletionStreamResponseDelta {
                     content: None,

@@ -56,6 +56,20 @@ class TestBuildMmRoutingInfoFromFeatures:
         expected = [0, 1, pad, pad, pad, pad, 6, 7, 8, 9]
         assert result["routing_token_ids"] == expected
 
+    def test_content_domain_tag_is_not_part_of_the_hash(self):
+        digest = "abcdef0123456789" + "0" * 48
+        token_ids = list(range(10))
+
+        tagged = build_mm_routing_info_from_features(
+            [self._make_feature("content:" + digest, 2, 4)], token_ids
+        )
+        untagged = build_mm_routing_info_from_features(
+            [self._make_feature(digest, 2, 4)], token_ids
+        )
+
+        assert tagged is not None
+        assert tagged == untagged
+
     def test_two_features_each_get_own_pad_value(self):
         h1 = int("1111111111111111", 16)
         h2 = int("2222222222222222", 16)

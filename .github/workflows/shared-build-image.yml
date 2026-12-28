@@ -177,10 +177,13 @@ on:
         required: false
         type: string
         default: ''
+      aisim_data_image:
+        description: 'Planner only. Also push <image>-aisim-data, the planner image plus the AISim op-latency tables, for the DGDR deploy tests. CI only, never published.'
+        required: false
+        type: boolean
+        default: false
     secrets:
       AWS_DEFAULT_REGION:
-        required: true
-      AWS_ACCOUNT_ID:
         required: true
       AZURE_ACR_HOSTNAME:
         required: true
@@ -215,8 +218,6 @@ jobs:
     # cuda_version empty -- name: cpu, linux/amd64
     name: Build multi-arch ${{ matrix.cuda_version == '' && 'cpu' || format('cuda{0}', matrix.cuda_version) }}
     timeout-minutes: ${{ inputs.build_timeout_minutes }}
-    env:
-      ECR_REGISTRY_EAST: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.us-east-1.amazonaws.com
     # contents: read for checkout; actions: read lets the compliance-extract
     # action download a PRIOR run's baseline compliance artifact (cross-run) to
     # diff this build's OSRB CSV against. Callers must also grant actions: read
@@ -240,7 +241,6 @@ jobs:
         with:
           aws_default_region: ${{ vars.AWS_DEFAULT_REGION }}
           ecr_registry: ${{ vars.ECR_REGISTRY }}
-          ecr_registry_east: ${{ inputs.push_image && env.ECR_REGISTRY_EAST || '' }}
           azure_acr_hostname: ${{ secrets.AZURE_ACR_HOSTNAME }}
           azure_acr_user: ${{ secrets.AZURE_ACR_USER }}
           azure_acr_password: ${{ secrets.AZURE_ACR_PASSWORD }}
@@ -329,19 +329,16 @@ jobs:
           ECR_REGISTRY: ${{ vars.ECR_REGISTRY }}
           ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
           EXTRA_TAGS: ${{ inputs.extra_tags }}
-          IMAGE_URI: ${{ steps.calculate-target-tag.outputs.image_uri }}
           MUTABLE_IMAGE_URI: ${{ steps.calculate-target-tag.outputs.mutable_image_uri }}
           EXPLICIT_CUDA_IMAGE_URI: ${{ steps.calculate-target-tag.outputs.explicit_cuda_image_uri }}
           EXPLICIT_CUDA_MUTABLE_IMAGE_URI: ${{ steps.calculate-target-tag.outputs.explicit_cuda_mutable_image_uri }}
         run: |
           set -euo pipefail
           RESULT=""
-          RESULT+="${IMAGE_URI/$ECR_REGISTRY/$ECR_REGISTRY_EAST}"$'\n'
           if [ -n "$EXTRA_TAGS" ]; then
             while IFS= read -r tag; do
               if [ -n "$tag" ]; then
                 RESULT+="${ECR_REGISTRY}/${ECR_REPOSITORY}:${tag}"$'\n'
-                RESULT+="${ECR_REGISTRY_EAST}/${ECR_REPOSITORY}:${tag}"$'\n'
               fi
             done <<< "$EXTRA_TAGS"
           fi
@@ -349,17 +346,14 @@ jobs:
           # (e.g. vllm-runtime-cuda12-nightly). Empty for non-nightly builds.
           if [ -n "${MUTABLE_IMAGE_URI}" ]; then
             RESULT+="${MUTABLE_IMAGE_URI}"$'\n'
-            RESULT+="${MUTABLE_IMAGE_URI/$ECR_REGISTRY/$ECR_REGISTRY_EAST}"$'\n'
           fi
           # Append explicit -cuda13 aliases for cuda13 builds. Empty for
           # cuda12 / cpu builds.
           if [ -n "${EXPLICIT_CUDA_IMAGE_URI}" ]; then
             RESULT+="${EXPLICIT_CUDA_IMAGE_URI}"$'\n'
-            RESULT+="${EXPLICIT_CUDA_IMAGE_URI/$ECR_REGISTRY/$ECR_REGISTRY_EAST}"$'\n'
           fi
           if [ -n "${EXPLICIT_CUDA_MUTABLE_IMAGE_URI}" ]; then
             RESULT+="${EXPLICIT_CUDA_MUTABLE_IMAGE_URI}"$'\n'
-            RESULT+="${EXPLICIT_CUDA_MUTABLE_IMAGE_URI/$ECR_REGISTRY/$ECR_REGISTRY_EAST}"$'\n'
           fi
           if [ -n "$RESULT" ]; then
             echo "tags<<EOF" >> $GITHUB_OUTPUT
@@ -678,15 +672,11 @@ jobs:
             PYPI_SECRET_ARGS+=(--secret "id=pypi-netrc,src=${NETRC}")
           fi
 
-          TEST_TAG_ARGS=(
-            -t "${TEST_IMAGE_URI}"
-            -t "${TEST_IMAGE_URI/$ECR_REGISTRY/$ECR_REGISTRY_EAST}"
-          )
+          TEST_TAG_ARGS=(-t "${TEST_IMAGE_URI}")
           if [ -n "$TEST_EXTRA_TAGS" ]; then
             while IFS= read -r tag; do
               if [ -n "$tag" ]; then
                 TEST_TAG_ARGS+=(-t "${ECR_REGISTRY}/${ECR_REPOSITORY}:${tag}")
-                TEST_TAG_ARGS+=(-t "${ECR_REGISTRY_EAST}/${ECR_REPOSITORY}:${tag}")
               fi
             done <<< "$TEST_EXTRA_TAGS"
           fi
@@ -701,6 +691,35 @@ jobs:
             -f container/Dockerfile.test \
             --build-arg BASE_IMAGE="${IMAGE_URI}" \
             "${TEST_TAG_ARGS[@]}" .
+      # CI only: the DGDR deploy tests run this image, so their pods do not
+      # download the AISim op-latency tables from Hugging Face. See the
+      # planner_aisim_data stage in container/Dockerfile.test. If this step
+      # fails, a rerun of this job builds it again, and the cache mount keeps
+      # the files that are already downloaded.
+      - name: Build and Push AISim Data Image
+        if: ${{ inputs.aisim_data_image && inputs.target == 'planner' && inputs.push_image && !inputs.compliance_only }}
+        # Keep a slow Hugging Face download within the job's own time limit.
+        timeout-minutes: 20
+        shell: bash
+        env:
+          IMAGE_URI: ${{ steps.calculate-target-tag.outputs.image_uri }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          SECRET_ARGS=()
+          if [ -n "${HF_TOKEN:+set}" ]; then
+            SECRET_ARGS+=(--secret id=hf-token,env=HF_TOKEN)
+          fi
+          docker buildx build \
+            --progress=plain \
+            --push \
+            "${SECRET_ARGS[@]}" \
+            --platform linux/amd64 \
+            --target planner_aisim_data \
+            -f container/Dockerfile.test \
+            --build-arg BASE_IMAGE="${IMAGE_URI}" \
+            -t "${IMAGE_URI}-aisim-data" . \
+            || { echo "::error::The AISim data image failed to build, so the DGDR deploy tests cannot copy it."; exit 1; }
       - name: Show summary
         shell: bash
         if: ${{ inputs.push_image == 'true' && inputs.show_summary == 'true' }}

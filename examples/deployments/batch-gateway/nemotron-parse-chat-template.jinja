@@ -1,0 +1,23 @@
+{#- SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+    SPDX-License-Identifier: Apache-2.0
+
+    Chat template for serving Nemotron Parse 3.5 with dynamo.vllm (--custom-jinja-template).
+    The Dynamo frontend tokenizes the rendered prompt itself, so the template must emit the
+    image placeholder that vLLM's own renderer adds: "<pad>\n" per image, then the text.
+    The chat_template.jinja shipped with the model only echoes text content. -#}
+{%- for message in messages -%}
+{%- if message['content'] is string -%}
+{{ message['content'] }}
+{%- else -%}
+{%- for part in message['content'] -%}
+{%- if part['type'] in ['image_url', 'image'] -%}
+{{ '<pad>\n' }}
+{%- endif -%}
+{%- endfor -%}
+{%- for part in message['content'] -%}
+{%- if part['type'] == 'text' -%}
+{{ part['text'] }}
+{%- endif -%}
+{%- endfor -%}
+{%- endif -%}
+{%- endfor -%}

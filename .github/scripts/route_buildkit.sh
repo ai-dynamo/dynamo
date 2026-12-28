@@ -12,7 +12,8 @@
 # 100% pod utilization across any number of BuildKit pods.
 #
 # CACHE GROUPS (3 groups, one cache domain per dynamo_base image tag):
-#   - Group 0 (vllm-sglang): vLLM & SGLang                    (cuda13.0 base)
+#   - Group 0 (vllm-sglang): vLLM                             (cuda13.2 base)
+#                            SGLang                           (cuda13.0 base)
 #   - Group 1 (general):     dynamo runtime, planner, frontend,
 #                            operator, snapshot, power-agent  (cuda13.0 base)
 #   - Group 2 (trtllm):      TRT-LLM runtime / dev / efa      (cuda13.4 base)
@@ -22,9 +23,9 @@
 # rendered Dockerfiles diverge, since manylinux_${ARCH}, wheel_builder_base and
 # runtime_wheel_builder are shared by every build kind. TRT-LLM and Triton use
 # one group, but their base tags differ (see the trtllm and triton blocks in
-# container/context.yaml). vLLM and SGLang share
-# one because their build filters differ, and a dedicated pool for either would
-# idle whenever only the other changed.
+# container/context.yaml). vLLM and SGLang also share one group with different
+# base tags, because their build filters differ, and a dedicated pool for either
+# would idle whenever only the other changed.
 #
 # ALGORITHM:
 # 1. SCORING: Each group key is hashed with every active pod index (SHA-256)
@@ -82,7 +83,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     *)
-      echo "❌ Error: Unknown argument '$1'. Use --arch <amd64|arm64|all> --flavor <vllm|trtllm|sglang|triton|general|all> [--cuda <13.0|13.4>]."
+      echo "❌ Error: Unknown argument '$1'. Use --arch <amd64|arm64|all> --flavor <vllm|trtllm|sglang|triton|general|all> [--cuda <13.0|13.2|13.4>]."
       exit 1
       ;;
   esac
@@ -108,7 +109,7 @@ fi
 #
 # # CUDA version is required for all flavors except "general"
 # if [ -z "$CUDA_VERSION" ] && [ "$FLAVOR_INPUT" != "general" ]; then
-#   echo "❌ Error: Must specify --cuda <13.0|13.4> for flavor '$FLAVOR_INPUT'."
+#   echo "❌ Error: Must specify --cuda <13.0|13.2|13.4> for flavor '$FLAVOR_INPUT'."
 #   exit 1
 # fi
 
@@ -135,9 +136,9 @@ esac
 # routing is reintroduced.
 # if [ -n "$CUDA_VERSION" ]; then
 #   case $CUDA_VERSION in
-#     13.0|13.4) ;;
+#     13.0|13.2|13.4) ;;
 #     *)
-#       echo "❌ Error: Invalid CUDA version '$CUDA_VERSION'. Must be 13.0 or 13.4."
+#       echo "❌ Error: Invalid CUDA version '$CUDA_VERSION'. Must be 13.0, 13.2 or 13.4."
 #       exit 1
 #       ;;
 #   esac

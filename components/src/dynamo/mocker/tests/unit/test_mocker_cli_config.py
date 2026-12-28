@@ -73,18 +73,21 @@ def test_runtime_overrides_do_not_change_shared_engine_input(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "legacy_flags",
+    "flags, error",
     [
-        ["--sglang-page-size", "32", "--sglang-schedule-policy", "fcfs"],
-        ["--sglang-page-size=32", "--sglang-schedule-policy=fcfs", "--block-size=32"],
+        (["--sglang-page-size", "32"], "unrecognized arguments"),
+        (["--sglang-schedule-policy", "fcfs"], "invalid choice: 'fcfs'"),
     ],
 )
-def test_legacy_sglang_cli_aliases_warn_and_match_canonical_config(legacy_flags):
-    with pytest.warns(FutureWarning) as warnings:
-        legacy = CONFIG.build_mocker_engine_args(
-            parse_args(["--engine-type", "sglang", *legacy_flags])
-        )
-    canonical = CONFIG.build_mocker_engine_args(
+def test_removed_sglang_cli_aliases_are_rejected(flags, error, capsys):
+    with pytest.raises(SystemExit, match="2"):
+        parse_args(["--engine-type", "sglang", *flags])
+    assert error in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("policy", ["fifo", "lpm"])
+def test_sglang_block_size_and_schedule_policy_reach_engine_config(policy):
+    engine = CONFIG.build_mocker_engine_args(
         parse_args(
             [
                 "--engine-type",
@@ -92,42 +95,12 @@ def test_legacy_sglang_cli_aliases_warn_and_match_canonical_config(legacy_flags)
                 "--block-size",
                 "32",
                 "--sglang-schedule-policy",
-                "fifo",
+                policy,
             ]
         )
-    )
-    assert legacy == canonical
-    assert len(warnings) == 2
-    for warning in warnings:
-        message = str(warning.message)
-        assert "deprecated" in message
-        assert "Dynamo 1.8.0 (two releases after 1.6.0)" in message
-    assert "use --sglang-schedule-policy fifo" in str(warnings[0].message)
-    assert "use --block-size" in str(warnings[1].message)
-
-
-@pytest.mark.parametrize("backend", ["vllm", "trtllm"])
-def test_legacy_sglang_page_size_does_not_change_other_backends(backend):
-    flags = ["--engine-type", backend, "--block-size", "64"]
-    with pytest.warns(FutureWarning, match="--sglang-page-size is deprecated"):
-        legacy = CONFIG.build_mocker_engine_args(
-            parse_args([*flags, "--sglang-page-size", "16"])
-        )
-    assert legacy == CONFIG.build_mocker_engine_args(parse_args(flags))
-
-
-@pytest.mark.parametrize(
-    "flags",
-    [
-        ["--sglang-page-size", "16", "--block-size", "32"],
-        ["--block-size", "32", "--sglang-page-size", "16"],
-    ],
-)
-def test_legacy_sglang_page_size_rejects_conflicting_block_size(flags, capsys):
-    with pytest.warns(FutureWarning, match="--sglang-page-size is deprecated"):
-        with pytest.raises(SystemExit, match="2"):
-            parse_args(["--engine-type", "sglang", *flags])
-    assert "--sglang-page-size and --block-size must match" in capsys.readouterr().err
+    )["engine"]
+    assert engine["block_size"] == 32
+    assert engine["sglang"]["schedule_policy"] == policy
 
 
 def test_profile_is_an_explicit_timing_provider(tmp_path):

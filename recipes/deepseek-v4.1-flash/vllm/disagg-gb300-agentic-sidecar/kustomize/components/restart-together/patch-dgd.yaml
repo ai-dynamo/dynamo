@@ -1,0 +1,73 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Restart every container of a worker Pod in place when either the vLLM engine
+# (`main`) or the Dynamo sidecar (`runtime`) exits with an error, so the two
+# always start together. Without it, Kubernetes restarts only the container
+# that exited. Needs Kubernetes 1.36 or later, or 1.35 with the
+# RestartAllContainersOnContainerExits feature gate on the API server and
+# kubelets; older API servers reject the Pod.
+#
+# PrefillWorker
+- op: test
+  path: /spec/components/1/name
+  value: PrefillWorker
+- op: test
+  path: /spec/components/1/podTemplate/spec/initContainers/0/name
+  value: runtime
+- op: add
+  path: /spec/components/1/podTemplate/spec/initContainers/0/restartPolicyRules
+  value: &restart-all
+  - action: RestartAllContainers
+    exitCodes: {operator: NotIn, values: [0]}
+- op: test
+  path: /spec/components/1/podTemplate/spec/containers/0/name
+  value: main
+# A container with restart rules must set its own restartPolicy.
+- op: add
+  path: /spec/components/1/podTemplate/spec/containers/0/restartPolicy
+  value: Always
+- op: add
+  path: /spec/components/1/podTemplate/spec/containers/0/restartPolicyRules
+  value: *restart-all
+# DecodeWorker leader
+- op: test
+  path: /spec/components/2/name
+  value: DecodeWorker
+- op: test
+  path: /spec/components/2/roles/0/name
+  value: leader
+- op: test
+  path: /spec/components/2/roles/0/podTemplate/spec/initContainers/0/name
+  value: runtime
+- op: add
+  path: /spec/components/2/roles/0/podTemplate/spec/initContainers/0/restartPolicyRules
+  value: *restart-all
+- op: test
+  path: /spec/components/2/roles/0/podTemplate/spec/containers/0/name
+  value: main
+- op: add
+  path: /spec/components/2/roles/0/podTemplate/spec/containers/0/restartPolicy
+  value: Always
+- op: add
+  path: /spec/components/2/roles/0/podTemplate/spec/containers/0/restartPolicyRules
+  value: *restart-all
+# DecodeWorker worker
+- op: test
+  path: /spec/components/2/roles/1/name
+  value: worker
+- op: test
+  path: /spec/components/2/roles/1/podTemplate/spec/initContainers/0/name
+  value: runtime
+- op: add
+  path: /spec/components/2/roles/1/podTemplate/spec/initContainers/0/restartPolicyRules
+  value: *restart-all
+- op: test
+  path: /spec/components/2/roles/1/podTemplate/spec/containers/0/name
+  value: main
+- op: add
+  path: /spec/components/2/roles/1/podTemplate/spec/containers/0/restartPolicy
+  value: Always
+- op: add
+  path: /spec/components/2/roles/1/podTemplate/spec/containers/0/restartPolicyRules
+  value: *restart-all

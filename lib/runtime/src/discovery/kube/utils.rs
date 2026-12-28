@@ -64,12 +64,6 @@ impl KubeDiscoveryTarget {
         self.cr_name().hash(&mut hasher);
         hasher.finish() & INSTANCE_ID_MASK
     }
-
-    pub fn pod_name(&self) -> &str {
-        match self {
-            Self::Pod(pod_name) | Self::Container(pod_name, _) => pod_name,
-        }
-    }
 }
 
 /// Hash a pod name to get a consistent instance ID (pod-level).
@@ -220,7 +214,6 @@ pub(super) struct PodInfo {
     pub pod_name: String,
     pub pod_namespace: String,
     pub pod_uid: String,
-    pub system_port: u16,
     /// Kube discovery mode for this process, read from DYN_KUBE_DISCOVERY_MODE.
     pub mode: KubeDiscoveryMode,
     /// Discovery target for this process, derived from mode + pod/container identity.
@@ -279,14 +272,10 @@ impl PodInfo {
             tracing::info!("Pod identity loaded from environment variables");
         }
 
-        let config = crate::config::RuntimeConfig::from_settings().unwrap_or_default();
-        let system_port = config.system_port as u16;
-
         Ok(Self {
             pod_name,
             pod_namespace,
             pod_uid,
-            system_port,
             mode,
             target,
         })

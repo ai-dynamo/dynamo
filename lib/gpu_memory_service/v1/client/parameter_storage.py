@@ -39,7 +39,7 @@ from __future__ import annotations
 import gc
 import math
 from bisect import bisect_right
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from typing import TYPE_CHECKING
 
 import torch
@@ -80,8 +80,13 @@ def _rebind(
 
 def _clone_storage_spans_and_rebind_tensors(
     tensors: Iterable[torch.Tensor],
+    copied: list[tuple[int, tuple[torch.Tensor, ...]]] | None = None,
 ) -> int:
-    """Copy overlapping storage spans while preserving TensorImpls and aliases."""
+    """Copy overlapping storage spans while preserving TensorImpls and aliases.
+
+    With ``copied``, appends ``(bytes, tensors)`` for every copy made
+    (zero-element tensors are rebound to an empty copy of 0 bytes).
+    """
     by_storage: dict[int, tuple[torch.UntypedStorage, dict[int, torch.Tensor]]] = {}
     for tensor in tensors:
         storage = tensor.untyped_storage()
@@ -99,6 +104,8 @@ def _clone_storage_spans_and_rebind_tensors(
                 device=storage.device,
             ).untyped_storage()
             _rebind(zero_elements, target, 0)
+            if copied is not None:
+                copied.append((0, tuple(zero_elements)))
 
         groups: list[tuple[int, int, list[torch.Tensor]]] = []
         spans = [
@@ -109,11 +116,8 @@ def _clone_storage_spans_and_rebind_tensors(
         for start, end, tensor in sorted(spans, key=lambda item: (item[0], item[1])):
             if groups and start < groups[-1][1]:
                 group_start, group_end, group_tensors = groups[-1]
-                groups[-1] = (
-                    group_start,
-                    max(group_end, end),
-                    [*group_tensors, tensor],
-                )
+                group_tensors.append(tensor)
+                groups[-1] = (group_start, max(group_end, end), group_tensors)
             else:
                 groups.append((start, end, [tensor]))
 
@@ -135,30 +139,77 @@ def _clone_storage_spans_and_rebind_tensors(
             target_storage = source.clone().untyped_storage()
             copied_bytes += int(target_storage.nbytes())
             _rebind(group_tensors, target_storage, source_start)
+            if copied is not None:
+                copied.append((int(target_storage.nbytes()), tuple(group_tensors)))
     return copied_bytes
 
 
-def _iter_live_tensors(models: Iterable[object]):
+def _tensor_types() -> dict[int, type]:
+    """Keep tensor classes alive so their IDs cannot be reused during the scan."""
+    types = {id(torch.Tensor): torch.Tensor}
+    pending = [torch.Tensor]
+    while pending:
+        for subclass in type.__subclasses__(pending.pop()):
+            if id(subclass) not in types:
+                types[id(subclass)] = subclass
+                pending.append(subclass)
+    return types
+
+
+def _iter_live_tensors(
+    models: Iterable[object], known_tensors: Iterable[torch.Tensor] = ()
+):
     for model in models:
         yield from model.parameters()
+    # Compare identities without hashing arbitrary (possibly unhashable) classes.
+    tensor_types = _tensor_types()
     for value in gc.get_objects():
-        if issubclass(type(value), torch.Tensor) and value.layout is torch.strided:
+        if id(type(value)) in tensor_types and value.layout is torch.strided:
+            yield value
+    # gc.get_objects() omits objects that gc.freeze() moved out of the heap.
+    for value in known_tensors:
+        if value.layout is torch.strided:
             yield value
 
 
-def _discover_live_tensors(models: Iterable[object]) -> list[tuple[torch.Tensor, bool]]:
+def _discover_live_tensors(
+    models: Iterable[object], known_tensors: Iterable[torch.Tensor] = ()
+) -> list[tuple[torch.Tensor, bool]]:
     objects: dict[int, tuple[torch.Tensor, bool]] = {}
-    for tensor in _iter_live_tensors(models):
-        tensor_id = int(tensor._cdata)
-        tensor_object = objects.get(tensor_id)
-        if tensor_object is None:
-            objects[tensor_id] = (
-                tensor,
-                isinstance(tensor, torch.nn.Parameter),
-            )
-        elif isinstance(tensor, torch.nn.Parameter):
-            objects[tensor_id] = (tensor_object[0], True)
+    # Reading layout or _cdata through a subclass such as ShardedTensor can
+    # dispatch to unsupported distributed operations on an unrelated tensor.
+    with torch._C.DisableTorchFunctionSubclass():
+        for tensor in _iter_live_tensors(models, known_tensors):
+            tensor_id = int(tensor._cdata)
+            tensor_object = objects.get(tensor_id)
+            if tensor_object is None:
+                objects[tensor_id] = (
+                    tensor,
+                    isinstance(tensor, torch.nn.Parameter),
+                )
+            elif isinstance(tensor, torch.nn.Parameter):
+                objects[tensor_id] = (tensor_object[0], True)
     return list(objects.values())
+
+
+def _storage_bounds(tensor: torch.Tensor) -> tuple[int, int] | None:
+    if torch.nn.parameter.is_lazy(tensor):
+        return None
+    try:
+        # An unrelated subclass can decline untyped_storage() just as it
+        # can decline layout or _cdata during discovery.
+        with torch._C.DisableTorchFunctionSubclass():
+            storage = tensor.untyped_storage()
+        if storage.device.type == "meta":
+            # Meta tensors, and FakeTensors left alive by torch.compile, have
+            # no device storage. Torch warns on a FakeTensor's data_ptr().
+            return None
+        start = int(storage.data_ptr())
+        return start, start + int(storage.nbytes())
+    except (RuntimeError, NotImplementedError):
+        # FakeTensors on Torch versions that raise, and wrapper subclasses
+        # without real storage (FunctionalTensor, functorch TensorWrapper).
+        return None
 
 
 def _containing_mapping(
@@ -166,13 +217,10 @@ def _containing_mapping(
     mappings: tuple[LocalMapping, ...],
     mapping_bases: tuple[int, ...],
 ) -> LocalMapping | None:
-    storage = tensor.untyped_storage()
-    try:
-        storage_start = int(storage.data_ptr())
-    except RuntimeError:
-        # FakeTensors left alive by torch.compile have no device storage.
+    bounds = _storage_bounds(tensor)
+    if bounds is None:
         return None
-    storage_end = storage_start + int(storage.nbytes())
+    storage_start, storage_end = bounds
     index = bisect_right(mapping_bases, storage_start) - 1
     if index < 0:
         return None
@@ -189,21 +237,61 @@ def _containing_mapping(
     return None
 
 
+def _reject_cross_storage_aliases(tensors: list[torch.Tensor]) -> None:
+    """A DLPack import can wrap the same bytes in a second StorageImpl."""
+    spans = []
+    for tensor in tensors:
+        if tensor.numel():
+            storage = tensor.untyped_storage()
+            base = storage.data_ptr()
+            start, end = tensor_storage_byte_bounds(tensor)
+            spans.append((base + start, base + end, storage._cdata))
+
+    previous_end = 0
+    previous_storage = None
+    for start, end, storage_id in sorted(spans):
+        if start < previous_end and storage_id != previous_storage:
+            raise RuntimeError(
+                "Overlapping tensors use distinct storages. Copying them "
+                "independently would break their alias"
+            )
+        previous_end = max(previous_end, end)
+        previous_storage = storage_id
+
+
 def copy_non_parameter_tensors_to_default_allocator(
     models: Iterable[object],
     mappings: tuple[LocalMapping, ...],
+    *,
+    collect_garbage: bool = True,
+    copied: list[tuple[int, tuple[torch.Tensor, ...]]] | None = None,
+    known_tensors: Iterable[torch.Tensor] = (),
+    read_only_tensor_ids: Collection[int] = (),
+    reject_cross_storage_aliases: bool = False,
 ) -> tuple[int, int]:
-    """Copy live non-Parameters out of GMS and return span/copy byte counts."""
-    gc.collect()
+    """Copy live non-Parameters out of GMS and return span/copy byte counts.
+
+    ``collect_garbage=False`` skips the full garbage collection for a caller
+    that has just run one. ``copied`` receives ``(bytes, tensors)`` per copy.
+    ``known_tensors`` are considered in addition to the heap scan, which
+    cannot see objects frozen by ``gc.freeze()``.
+    ``read_only_tensor_ids`` identifies exported TensorImpls by ``_cdata``.
+    Other tensors sharing their storage still move.
+    ``reject_cross_storage_aliases`` fails before rebinding if non-Parameter
+    byte ranges overlap across independently wrapped storages.
+    """
+    if collect_garbage:
+        gc.collect()
     mappings = tuple(sorted(mappings, key=lambda mapping: mapping.base))
     mapping_bases = tuple(mapping.base for mapping in mappings)
     retained_parameter_spans: list[tuple[int, int]] = []
     non_parameters: list[torch.Tensor] = []
-    for tensor, is_parameter in _discover_live_tensors(models):
+    for tensor, is_parameter in _discover_live_tensors(models, known_tensors):
         if _containing_mapping(tensor, mappings, mapping_bases) is None:
             continue
         if not is_parameter:
-            non_parameters.append(tensor)
+            if tensor._cdata not in read_only_tensor_ids:
+                non_parameters.append(tensor)
             continue
         if tensor.numel():
             storage_start = int(tensor.untyped_storage().data_ptr())
@@ -217,5 +305,31 @@ def copy_non_parameter_tensors_to_default_allocator(
     for start, end in sorted(retained_parameter_spans):
         parameter_span_bytes += max(end - max(start, retained_end), 0)
         retained_end = max(retained_end, end)
-    copied_out_bytes = _clone_storage_spans_and_rebind_tensors(non_parameters)
+    if reject_cross_storage_aliases:
+        _reject_cross_storage_aliases(non_parameters)
+    copied_out_bytes = _clone_storage_spans_and_rebind_tensors(non_parameters, copied)
     return parameter_span_bytes, copied_out_bytes
+
+
+def unused_live_blocks(
+    pool: torch.cuda.MemPool,
+    models: Iterable[object],
+) -> list[tuple[int, int]]:
+    """Return ``(address, size)`` of live pool blocks no live tensor uses.
+
+    Run after the copy-out: a block left without a tensor was allocated by
+    native code, which the copy-out cannot move.
+    """
+    gc.collect()
+    tensor_storages = {
+        bounds[0]
+        for tensor, _ in _discover_live_tensors(models)
+        if (bounds := _storage_bounds(tensor)) is not None
+    }
+    return [
+        (int(block["address"]), int(block["size"]))
+        for segment in pool.snapshot()
+        for block in segment["blocks"]
+        if block["state"] == "active_allocated"
+        and int(block["address"]) not in tensor_storages
+    ]

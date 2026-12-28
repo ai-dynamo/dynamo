@@ -151,7 +151,7 @@ impl DispatchGate for HoldsHeldSessions {
         if held {
             DispatchDecision::Hold { until: None }
         } else {
-            DispatchDecision::Go { target: None }
+            DispatchDecision::go(None)
         }
     }
 

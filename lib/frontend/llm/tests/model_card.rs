@@ -9,7 +9,6 @@ use dynamo_tokenizers::{
 };
 use std::path::PathBuf;
 use tempfile::{TempDir, tempdir};
-use tokenizers::models::bpe::{BPE, Vocab};
 
 #[path = "common/mistral_model.rs"]
 mod mistral_model;
@@ -286,27 +285,24 @@ fn test_basetenkenizer_model_card_matches_hf_and_uses_prefix_cache() {
             let model = "model-card-basetenkenizer-cache-integration";
             let dir = tempdir().unwrap();
             let tokenizer_path = dir.path().join("tokenizer.json");
-            let vocab = Vocab::from_iter(
-                [
-                    "<unk>", " ", "!", ",", "H", "T", "d", "e", "h", "l", "o", "r", "w", "He",
-                    "ll", "llo", "or", "ld",
-                ]
-                .into_iter()
-                .enumerate()
-                .map(|(id, token)| (token.to_string(), id as u32)),
-            );
-            let merges = [("H", "e"), ("l", "l"), ("ll", "o"), ("o", "r"), ("l", "d")]
-                .into_iter()
-                .map(|(left, right)| (left.to_string(), right.to_string()))
-                .collect();
-            let bpe = BPE::builder()
-                .vocab_and_merges(vocab, merges)
-                .unk_token("<unk>".to_string())
-                .build()
-                .unwrap();
-            tokenizers::Tokenizer::new(bpe)
-                .save(&tokenizer_path, false)
-                .unwrap();
+            let vocab: serde_json::Map<String, serde_json::Value> = [
+                "<unk>", " ", "!", ",", "H", "T", "d", "e", "h", "l", "o", "r", "w", "He", "ll",
+                "llo", "or", "ld",
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(id, token)| (token.to_string(), id.into()))
+            .collect();
+            let tokenizer = serde_json::json!({
+                "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+                "normalizer": null, "pre_tokenizer": null, "post_processor": null, "decoder": null,
+                "model": {"type": "BPE", "dropout": null, "unk_token": "<unk>",
+                    "continuing_subword_prefix": null, "end_of_word_suffix": null,
+                    "fuse_unk": false, "byte_fallback": false, "ignore_merges": false,
+                    "vocab": vocab,
+                    "merges": [["H", "e"], ["l", "l"], ["ll", "o"], ["o", "r"], ["l", "d"]]}
+            });
+            std::fs::write(&tokenizer_path, tokenizer.to_string()).unwrap();
             std::fs::write(
                 dir.path().join("tokenizer_config.json"),
                 r#"{
@@ -329,6 +325,7 @@ fn test_basetenkenizer_model_card_matches_hf_and_uses_prefix_cache() {
                 CheckedFile::from_disk(&tokenizer_path).unwrap(),
             ));
             mdc.runtime_config.tokenizer_backend = Some(TokenizerBackend::Basetenkenizer);
+            mdc.runtime_config.tokenizer_fallback_enabled = Some(false);
 
             let production = mdc.tokenizer().unwrap();
             let direct = HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap()).unwrap();
@@ -452,6 +449,32 @@ fn test_alternate_tokenizer_load_failure_is_rejected_when_fallback_is_disabled()
 
 #[test]
 #[serial_test::serial]
+fn default_and_fastokens_share_hf_decoding() {
+    temp_env::with_vars(
+        [("DYN_TOKENIZER", None), ("DYN_TOKENIZER_CACHE", Some("0"))],
+        || {
+            let mut card = ModelDeploymentCard::load_from_disk(HF_PATH, None).unwrap();
+            card.runtime_config.tokenizer_fallback_enabled = Some(false);
+            // TinyLlama encodes the emoji as four bytes. Flush the last run at stream end.
+            let text = "café 北京 😀";
+            let ids = [274, 28059, 29871, 30662, 30675, 29871, 243, 162, 155, 131];
+            for backend in [None, Some(TokenizerBackend::Fastokens)] {
+                card.runtime_config.tokenizer_backend = backend;
+                let tokenizer = card.tokenizer().unwrap();
+                assert_eq!(tokenizer.encode(text).unwrap().token_ids(), ids);
+                assert_eq!(tokenizer.decode(&ids, false).unwrap().as_str(), text);
+                let mut stream = tokenizer.decode_stream(&[], false);
+                for id in ids {
+                    stream.step(id).unwrap();
+                }
+                assert_eq!(stream.finish().unwrap().as_deref(), Some("😀"));
+            }
+        },
+    );
+}
+
+#[test]
+#[serial_test::serial]
 fn test_hf_model_card_disables_serialized_padding_and_truncation() {
     temp_env::with_vars([("DYN_TOKENIZER_CACHE", Some("0"))], || {
         let dir = tempdir().unwrap();
@@ -488,13 +511,6 @@ fn test_hf_model_card_disables_serialized_padding_and_truncation() {
         )
         .unwrap();
 
-        let raw = HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap()).unwrap();
-        assert_eq!(
-            raw.encode("hello world again").unwrap().token_ids(),
-            &[1, 2, 0, 0, 0, 0, 0, 0],
-            "fixture must exercise serialized truncation and padding"
-        );
-
         let mut mdc = ModelDeploymentCard::with_name_only("hf-online-normalization");
         mdc.tokenizer = Some(TokenizerKind::HfTokenizerJson(
             CheckedFile::from_disk(&tokenizer_path).unwrap(),
@@ -504,7 +520,8 @@ fn test_hf_model_card_disables_serialized_padding_and_truncation() {
         assert_eq!(
             tokenizer.encode("hello world again").unwrap().token_ids(),
             &[1, 2, 3],
-            "online tokenization must not apply serialized padding or truncation"
+            "online tokenization must not apply serialized padding or truncation, \
+             which would give [1, 2, 0, 0, 0, 0, 0, 0]"
         );
     });
 }

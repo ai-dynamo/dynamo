@@ -5,6 +5,7 @@
 //! queued while another task reads its scores again, and the drain waits for that to end.
 
 use super::*;
+use dynamo_kv_indexer::max_reusable_blocks;
 
 /// Where a queued request's overlap scores stand. Only the actor touches it.
 pub(super) enum HeadRefresh {
@@ -60,6 +61,8 @@ pub(super) struct HeadRefresher {
     after: Duration,
     /// The actor's wake channel, which a refresh that ends notifies.
     wake: Arc<CapacityUpdates>,
+    /// The engine's block size, for the reusable-block limit a refresh carries.
+    block_size: u32,
     /// Whether a refresh was started and the actor has not yet seen it end. One runs at a
     /// time, and the drain waits for it, as it did when the actor awaited the refresh: no
     /// queued request dispatches meanwhile. The pick is made again when the refresh ends,
@@ -82,11 +85,13 @@ impl HeadRefresher {
         refresher: Arc<dyn OverlapScoresRefresh>,
         after: Duration,
         wake: Arc<CapacityUpdates>,
+        block_size: u32,
     ) -> Self {
         Self {
             refresher,
             after,
             wake,
+            block_size,
             is_running: Cell::new(false),
         }
     }
@@ -161,6 +166,8 @@ impl HeadRefresher {
         let (outcome_tx, outcome_rx) = oneshot::channel();
         let refresher = Arc::clone(&self.refresher);
         let retain_kv_transfer_chain = request.retain_kv_transfer_chain;
+        // The limit caps hybrid workers, as it did when the request was first scored.
+        let reusable_limit = max_reusable_blocks(request.isl_tokens, self.block_size);
         // Copied only when the event below can fire.
         let request_id = tracing::enabled!(tracing::Level::DEBUG)
             .then(|| request.mode.request_id().map(str::to_owned))
@@ -178,7 +185,11 @@ impl HeadRefresher {
             let refreshed = tokio::select! {
                 refreshed = tokio::time::timeout_at(
                     deadline,
-                    refresher.refresh(&block_hashes, retain_kv_transfer_chain),
+                    refresher.refresh_with_limit(
+                        &block_hashes,
+                        retain_kv_transfer_chain,
+                        Some(reusable_limit),
+                    ),
                 ) => refreshed,
                 _ = outcome_tx.closed() => return,
             };

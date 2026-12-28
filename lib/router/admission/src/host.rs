@@ -17,7 +17,9 @@ use dynamo_worker_selection::RequestInfo;
 use dynamo_worker_selection::host::CallerHints;
 use tokio::time::Instant;
 
-use crate::classifier::{ClassificationOverrides, ClassifyRequest, DispatchHead};
+use crate::classifier::{
+    ClassificationOverrides, ClassifyRequest, DispatchHead, RequestClassifierContext,
+};
 
 pub use crate::classifier::{AbortCause, RequestProgress, RequestProgressUpdater};
 pub use crate::lane_key::LaneKey;
@@ -43,6 +45,17 @@ pub fn request_progress(
     initial_context_tokens: usize,
 ) -> (RequestProgress, RequestProgressUpdater) {
     RequestProgress::new(initial_context_tokens)
+}
+
+/// A classifier context whose block size the host changes by storing to `block_size`, as a
+/// host does that keeps one classifier while its worker pool is rebuilt with another size. A
+/// plugin builds a context only in its tests, with `RequestClassifierContext::new` or
+/// `dynamo_kv_router::plugins::testing::request_classifier_context`.
+pub fn request_classifier_context(
+    block_size: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    workers: impl Fn() -> Vec<dynamo_router_protocol::columns::WorkerInfo> + Send + Sync + 'static,
+) -> RequestClassifierContext {
+    RequestClassifierContext::with_shared_block_size(block_size, workers)
 }
 
 /// The view of one queue head a dispatch gate reads, over the facts of the queued request.
@@ -83,6 +96,9 @@ pub trait ClassifyRequestHostExt: sealed::Sealed + Sized {
 
     /// The lane the classifier chose for the request within its class, when it chose one.
     fn lane_key(&self) -> Option<LaneKey>;
+
+    /// The policy class the classifier set, and `None` when it left the request's own.
+    fn policy_class_override(&self) -> Option<&str>;
 
     /// What the classifier set on the request. Only these explicit overrides feed the queue:
     /// cache eligibility is recomputed from the current workers at enqueue, because worker

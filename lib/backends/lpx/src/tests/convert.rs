@@ -153,14 +153,14 @@ fn unsupported_requests_are_rejected_before_dispatch() {
         ),
         (
             |r| {
-                r.multi_modal_data = Some(
+                r.multi_modal_data = Some(std::sync::Arc::new(
                     [(
                         "image_url".to_string(),
                         vec![MultimodalData::RawUrl("data:,".to_string())],
                     )]
                     .into_iter()
                     .collect(),
-                )
+                ))
             },
             "multimodal",
         ),
@@ -180,6 +180,14 @@ fn unsupported_requests_are_rejected_before_dispatch() {
         (
             |r| r.sampling_options.use_beam_search = Some(true),
             "beam search",
+        ),
+        (
+            |r| r.sampling_options.watermarking = Some(false),
+            "watermarking",
+        ),
+        (
+            |r| r.sampling_options.watermarking = Some(true),
+            "watermarking",
         ),
         (
             |r| {

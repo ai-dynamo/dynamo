@@ -253,6 +253,8 @@ The **Upstream name** field shows where the vLLM or SGLang parser name differs f
 
         **Notes:** XTML tools and reasoning. Pair with `--dyn-reasoning-parser kimi_k3`. A named `tool_choice` forces `thinking=false` and `enable_thinking=false` before rendering, overriding an explicit request to enable thinking; `reasoning_effort` is retained. This override is specific to the K3 tool parser. See the [Kimi K3 recipe](../../recipes/model-recipes/kimi-k3.mdx).
 
+        For the streaming opt-in and its tradeoffs, see [frontend feature switches](../../reference/components/frontend-configuration.mdx#frontend-feature-switches).
+
         **Responses tool replay:** Replay each returned function-call item with its
         original `call_id` to preserve a model-emitted bare tool name inside a
         namespace. The function-call item's `id` is optional. Match each tool

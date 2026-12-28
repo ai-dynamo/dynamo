@@ -18,6 +18,10 @@ def normalize_finish_reason(finish_reason: str) -> str:
     if finish_reason and finish_reason.startswith("abort"):
         logging.debug(f"Normalizing finish reason: {finish_reason} to cancelled")
         return "cancelled"
+    # vLLM's repetition_detection ends a request this way, and the frontend's
+    # FinishReason has no variant for it.
+    if finish_reason == "repetition":
+        return "stop"
     return finish_reason
 
 

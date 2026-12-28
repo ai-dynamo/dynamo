@@ -14,13 +14,13 @@
 #
 # Pre-req: topology already up (start.sh). This only drives load + captures.
 set -uo pipefail
-cd "$(dirname "$0")"; source ./env.sh
+cd "$(dirname "$0")"; source ./env.sh || exit 1
 
 CONC=2048; LOAD_SECS=200; SETTLE=45; CAP_SECS=45; MIN_US=1000; PID=""; TAG="proc"
 while [[ $# -gt 0 ]]; do case $1 in
   --pid) PID="$2"; shift 2;;
   --frontend) PID="$(cat "$LOG_DIR/frontend.pid")"; TAG="frontend"; shift;;
-  --mocker) PID="$(pgrep -f 'python.*dynamo.mocker'|head -1)"; TAG="mocker"; shift;;
+  --mocker) PID="$(ps -eww -o pid=,args= | PAT="${DYN_PY} -m dynamo.mocker --model-path ${MODEL} --endpoint ${ENDPOINT}" SELF="$$" awk 'ENVIRON["PAT"] != "" && index($0, ENVIRON["PAT"]) > 0 && $1 != ENVIRON["SELF"] && !($0 ~ /(^|[[:space:]])(sudo|systemd-run)[[:space:]]/) { print $1; exit }')"; TAG="mocker"; shift;;
   --conc) CONC="$2"; shift 2;;
   --cap) CAP_SECS="$2"; shift 2;;
   *) echo "unknown arg $1"; exit 1;;
@@ -76,4 +76,3 @@ cleanup_load; trap - EXIT
 # Hand artifacts back to the invoking (non-root) user so analysis can read them.
 chown -R "$(stat -c %U "$RESULTS_DIR")":"$(stat -c %G "$RESULTS_DIR")" "$OUT" 2>/dev/null || true
 echo "[done] $OUT  (offcpu_bcc.folded / .svg ; sched.data for perf-DWARF)"
-echo "REMINDER: aiperf ran as ROOT; if orphans linger, 'sudo pkill -9 -f aiperf'."

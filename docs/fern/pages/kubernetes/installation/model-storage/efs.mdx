@@ -5,6 +5,10 @@ title: Amazon EFS Setup for EKS
 subtitle: Creates an Amazon EFS file system so Dynamo workers on EKS share model weights and compilation cache across nodes.
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 This guide walks through creating an Amazon EFS file system and connecting it to your EKS cluster. The EFS CSI Driver was already installed as an addon via `eksctl.yaml` during cluster creation. Now we need to create the actual file system and make it available to Kubernetes workloads.
 
 This filesystem will be used by Dynamo to store shared model weights and compilation cache across nodes.

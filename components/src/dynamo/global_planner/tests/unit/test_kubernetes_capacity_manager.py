@@ -6,10 +6,16 @@
 Pool state is read from the v1beta1 DGD component model (``spec.components[]``).
 """
 
+import threading
+import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from kubernetes.client import ApiException
+from urllib3.exceptions import HTTPError
 
+import dynamo.global_planner.kubernetes_capacity_manager as kcm_module
 from dynamo.global_planner.capacity_manager import PoolSpec
 from dynamo.global_planner.gpu_cost import GpuCostConfig, GpuCostResolver
 from dynamo.global_planner.kubernetes_capacity_manager import KubernetesCapacityManager
@@ -438,3 +444,139 @@ def test_current_replicas():
         cm, "default/my-dgd", _dgd_spec(prefill_replicas=2, decode_replicas=5)
     )
     assert cm.current_replicas("default/my-dgd") == {"prefill": 2, "decode": 5}
+
+
+# Capacity release (held GPUs vs the allowed total)
+
+
+def _pod(component="prefill-svc", phase="Running", terminating=False, capture=False):
+    labels = {"nvidia.com/dynamo-component": component}
+    owners = []
+    if capture:
+        labels["nvidia.com/snapshot-job-uid"] = "uid"
+        labels["nvidia.com/snapshot-job"] = "capture"
+        owners = [
+            SimpleNamespace(
+                controller=True, api_version="batch/v1", kind="Job", name="capture"
+            )
+        ]
+    return SimpleNamespace(
+        metadata=SimpleNamespace(
+            labels=labels,
+            owner_references=owners,
+            deletion_timestamp="2026-12-13T09:00:00Z" if terminating else None,
+        ),
+        status=SimpleNamespace(phase=phase),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "extra_prefill_pod, node_count, released",
+    [
+        (_pod(terminating=True), None, False),
+        (_pod(phase="Pending"), None, False),
+        (_pod(phase="Succeeded", terminating=True), None, True),
+        (_pod(phase="Failed"), None, True),
+        (_pod(capture=True), None, True),
+        (_pod(), 2, True),
+        (ApiException(status=403), None, True),
+    ],
+    ids=[
+        "terminating",
+        "pending",
+        "succeeded",
+        "failed",
+        "checkpoint-capture",
+        "multinode",
+        "pods-forbidden",
+    ],
+)
+async def test_wait_for_capacity_release_counts_live_pods(
+    extra_prefill_pod, node_count, released
+):
+    """With no headroom past the replica targets, a second present prefill Pod
+    holds capacity unless it is terminal, a capture Pod, or a multinode peer."""
+    cm = KubernetesCapacityManager("default")
+    connector = _install_connector(
+        cm,
+        "default/my-dgd",
+        _dgd_spec(prefill_replicas=1, decode_replicas=1, prefill_node_count=node_count),
+    )
+    if isinstance(extra_prefill_pod, Exception):
+        connector.kube_api.list_pods_for_graph.side_effect = extra_prefill_pod
+    else:
+        connector.kube_api.list_pods_for_graph.return_value = [
+            _pod(),
+            extra_prefill_pod,
+            _pod("decode-svc"),
+        ]
+
+    pools = cm.observe()
+    target_gpus = sum(
+        spec.current_replicas * spec.gpu_per_replica
+        for spec in pools["default/my-dgd"].values()
+    )
+    assert (
+        await cm.wait_for_capacity_release(pools, target_gpus, timeout_s=0)
+    ) is released
+
+
+def _released_capacity_manager():
+    cm = KubernetesCapacityManager("default", capacity_release_poll_interval_s=0)
+    connector = _install_connector(
+        cm, "default/my-dgd", _dgd_spec(prefill_replicas=1, decode_replicas=1)
+    )
+    connector.kube_api.list_pods_for_graph.return_value = [
+        _pod(),
+        _pod("decode-svc"),
+    ]
+    pools = cm.observe()
+    held = sum(
+        spec.current_replicas * spec.gpu_per_replica
+        for spec in pools["default/my-dgd"].values()
+    )
+    return cm, connector, pools, held
+
+
+@pytest.mark.asyncio
+async def test_wait_for_capacity_release_retries_read_failures():
+    """A failed read is retried, and each Pod list carries a request timeout."""
+    cm, connector, pools, held = _released_capacity_manager()
+    pods = connector.kube_api.list_pods_for_graph.return_value
+    connector.kube_api.list_pods_for_graph.side_effect = [
+        HTTPError("read timed out"),
+        pods,
+    ]
+
+    assert await cm.wait_for_capacity_release(pools, held, timeout_s=5) is True
+    assert connector.kube_api.list_pods_for_graph.call_count == 2
+    connector.kube_api.list_pods_for_graph.assert_called_with(
+        "my-dgd", request_timeout=(3, 10)
+    )
+
+
+@pytest.mark.asyncio
+async def test_wait_for_capacity_release_raises_unexpected_errors():
+    cm, connector, pools, held = _released_capacity_manager()
+    connector.kube_api.list_pods_for_graph.side_effect = AttributeError("bug")
+
+    with pytest.raises(AttributeError):
+        await cm.wait_for_capacity_release(pools, held, timeout_s=5)
+
+
+@pytest.mark.asyncio
+async def test_wait_for_capacity_release_bounds_a_stalled_read(monkeypatch):
+    """A read that does not return fails closed at the deadline."""
+    monkeypatch.setattr(kcm_module, "_MIN_READ_WAIT_S", 0.05)
+    cm, connector, pools, held = _released_capacity_manager()
+    unblock = threading.Event()
+    connector.kube_api.list_pods_for_graph.side_effect = (
+        lambda *_args, **_kwargs: unblock.wait(5)
+    )
+    try:
+        started = time.monotonic()
+        assert await cm.wait_for_capacity_release(pools, held, timeout_s=0) is False
+        assert time.monotonic() - started < 2
+    finally:
+        unblock.set()

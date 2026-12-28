@@ -13,10 +13,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     component::{DeviceType, Endpoint, Instance, TransportType},
     distributed::RequestPlaneMode,
-    pipeline::network::{
-        PushWorkHandler, RequestPlanePayloadCodec, ResponsePlaneMode,
-        ingress::push_endpoint::PushEndpoint,
-    },
+    pipeline::network::{PushWorkHandler, RequestPlanePayloadCodec, ResponsePlaneMode},
     protocols::EndpointId,
     traits::DistributedRuntimeProvider,
     transports::{nats, tcp},

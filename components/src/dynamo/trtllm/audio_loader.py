@@ -19,6 +19,7 @@ from dynamo.common.http.url_validator import (
     UrlValidationPolicy,
     validate_media_url,
 )
+from dynamo.common.multimodal.codec_errors import SOUNDFILE_HOST_ERROR_CODES
 from dynamo.common.multimodal.media_source import decode_data_uri, describe_media_source
 
 
@@ -84,6 +85,11 @@ class AudioLoader:
                 raise ValueError("Audio has no decodable samples")
             return waveform, sample_rate
         except (RuntimeError, ValueError) as exc:
+            if (
+                isinstance(exc, sf.LibsndfileError)
+                and exc.code in SOUNDFILE_HOST_ERROR_CODES
+            ):
+                raise
             raise HttpStatusError(400, "Invalid audio data", source) from exc
 
     def _read_bounded(self, content: bytes, source: str) -> tuple[Any, int]:

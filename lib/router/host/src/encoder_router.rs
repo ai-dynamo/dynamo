@@ -610,7 +610,7 @@ mod tests {
     fn opaque_json_skips_the_encoder_even_when_mixed_with_media() {
         let mut request = multimodal_request();
         assert!(EncoderRouter::disabled().should_encode(&request));
-        request.multi_modal_data.as_mut().unwrap().insert(
+        Arc::make_mut(request.multi_modal_data.as_mut().unwrap()).insert(
             "chemistry".into(),
             vec![MultimodalData::Json(serde_json::json!({"atoms":["C"]}))],
         );

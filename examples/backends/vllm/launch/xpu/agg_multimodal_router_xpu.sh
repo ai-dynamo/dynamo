@@ -36,7 +36,8 @@ source "${SCRIPT_DIR}/../../../../common/launch_utils.sh"
 MODEL="${MODEL:-Qwen/Qwen3-VL-2B-Instruct}"
 NAMESPACE="${NAMESPACE:-mm-router}"
 HTTP_PORT="${HTTP_PORT:-${DYN_HTTP_PORT:-8000}}"
-BLOCK_SIZE="${BLOCK_SIZE:-16}"
+# XPU FlashAttention needs a KV block size that is a multiple of 64.
+BLOCK_SIZE="${BLOCK_SIZE:-64}"
 GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.20}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-4096}"
 NUM_WORKERS="${NUM_WORKERS:-2}"
@@ -68,7 +69,7 @@ Env vars:
   NUM_WORKERS                 (default 2)
   GPU_MEMORY_UTILIZATION      (default 0.20 — sized for 2 workers on 1 GPU)
   HTTP_PORT                   (default 8000)
-  BLOCK_SIZE                  (default 16)
+  BLOCK_SIZE                  (default 64)
   MAX_MODEL_LEN               (default 4096)
   KV_EVENTS_PORT_BASE         (default 5557 — worker i uses port BASE + (i-1))
   DYN_LOG                     (default info + mm_routing + scheduling debug)

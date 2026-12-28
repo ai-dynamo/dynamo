@@ -2,7 +2,7 @@
   "swagger": "2.0",
   "info": {
     "title": "dynamo/mcs/v1/common.proto",
-    "description": "The Multi-Cluster Services (KEP-1645) registry API of the Dynamo Global\nRouter.\n\nThe API is additive only; a breaking change means a new v2 package. Every\nRPC is served over gRPC and mirrored as REST/JSON through the\ngoogle.api.http annotations. JSON follows the proto3 JSON mapping\n(lowerCamelCase field names, enums as strings, 64-bit integers as strings).\nServer streams are rendered as newline-delimited JSON objects of the form\n{\"result\": {...}}.\n\nErrors are google.rpc.Status values carrying a google.rpc.ErrorInfo with\ndomain \"mcs.dynamo.nvidia.com\" and one of these reasons:\n\n  STALE_GENERATION        FAILED_PRECONDITION. The write carried a\n                          generation that does not exceed the stored one.\n                          ErrorInfo.metadata[\"current_generation\"] holds the\n                          stored generation; a PreconditionFailure detail\n                          repeats it.\n  LEASE_EPOCH_MISMATCH    ABORTED. A heartbeat carried an epoch other than\n                          the current lease epoch. Register again.\n  CLUSTER_NOT_REGISTERED  FAILED_PRECONDITION or NOT_FOUND. The cluster has\n                          no registration in the clusterset.\n  TOO_MANY_ENDPOINTS      INVALID_ARGUMENT. An endpoint set exceeds 1000\n                          endpoints.\n  TOO_MANY_WATCHERS       RESOURCE_EXHAUSTED. The replica serves\n                          --max-watchers streams already.\n  STORE_UNAVAILABLE       UNAVAILABLE. The backing store did not answer.\n                          Retry with backoff.\n  SHUTTING_DOWN           UNAVAILABLE. The replica is draining. Reconnect;\n                          another replica serves the request.\n\nInvalid input is INVALID_ARGUMENT with a google.rpc.BadRequest detail.\n\nLimits: identifiers (clusterset, cluster, namespace, name) are DNS-1123\nlabels; 64 labels; 32 annotations totalling at most 16 KiB; 64 ports; 1000\nendpoints per export per cluster; 16 attributes per endpoint; 4 MiB per\nmessage.",
+    "description": "The Multi-Cluster Services (KEP-1645) registry API of the Dynamo Global\nRouter.\n\nThe API is additive only; a breaking change means a new v2 package. Every\nRPC is served over gRPC and mirrored as REST/JSON through the\ngoogle.api.http annotations. JSON follows the proto3 JSON mapping\n(lowerCamelCase field names, enums as strings, 64-bit integers as strings).\nServer streams are rendered as newline-delimited JSON objects of the form\n{\"result\": {...}}.\n\nErrors are google.rpc.Status values carrying a google.rpc.ErrorInfo with\ndomain \"mcs.dynamo.nvidia.com\" and one of these reasons:\n\n  STALE_GENERATION        FAILED_PRECONDITION. The write carried a\n                          generation that does not exceed the stored one.\n                          ErrorInfo.metadata[\"current_generation\"] holds the\n                          stored generation; a PreconditionFailure detail\n                          repeats it.\n  LEASE_EPOCH_MISMATCH    ABORTED. A heartbeat carried an epoch other than\n                          the current lease epoch. Register again.\n  CLUSTER_NOT_REGISTERED  FAILED_PRECONDITION or NOT_FOUND. The cluster has\n                          no registration in the clusterset.\n  CLUSTER_ID_IN_USE       ALREADY_EXISTS. Another cluster instance holds an\n                          active lease on the cluster id. Do not register\n                          again until it expires or is deleted.\n  TOO_MANY_ENDPOINTS      INVALID_ARGUMENT. An endpoint set exceeds 1000\n                          endpoints.\n  TOO_MANY_WATCHERS       RESOURCE_EXHAUSTED. The replica serves\n                          --max-watchers streams already.\n  STORE_UNAVAILABLE       UNAVAILABLE. The backing store did not answer.\n                          Retry with backoff.\n  SHUTTING_DOWN           UNAVAILABLE. The replica is draining. Reconnect;\n                          another replica serves the request.\n\nInvalid input is INVALID_ARGUMENT with a google.rpc.BadRequest detail.\n\nLimits: identifiers (clusterset, cluster, namespace, name) are DNS-1123\nlabels; 64 labels; 32 annotations totalling at most 16 KiB; 64 ports; 1000\nendpoints per export per cluster; 16 attributes per endpoint; 4 MiB per\nmessage.",
     "version": "version not set"
   },
   "tags": [
@@ -159,7 +159,7 @@
         ]
       },
       "put": {
-        "summary": "RegisterCluster creates or replaces the registration of a cluster and\nmints a new lease epoch. It is idempotent: a restarted controller\nregisters again and keeps its exports. lease_ttl is clamped to\n[10 s, 5 m] and defaults to 30 s.",
+        "summary": "RegisterCluster creates or replaces the registration of a cluster and\nmints a new lease epoch. It is idempotent: a restarted controller\nregisters again and keeps its exports. lease_ttl is clamped to\n[10 s, 5 m] and defaults to 30 s. While the lease is active, a\nregistration with another non-empty instance_id fails with\nALREADY_EXISTS and reason CLUSTER_ID_IN_USE: two clusters run with the\nsame cluster id.",
         "operationId": "ClusterService_RegisterCluster",
         "responses": {
           "200": {
@@ -727,6 +727,10 @@
         "leaseTtl": {
           "type": "string",
           "description": "Requested lease duration; clamped to [10 s, 5 m]; 30 s when unset."
+        },
+        "instanceId": {
+          "type": "string",
+          "description": "Identity of the cluster instance, for example the UID of its kube-system\nnamespace. While the lease is active, another instance_id is refused\nwith CLUSTER_ID_IN_USE. Empty skips the check."
         }
       }
     },
@@ -863,6 +867,10 @@
         "updatedAt": {
           "type": "string",
           "format": "date-time"
+        },
+        "instanceId": {
+          "type": "string",
+          "description": "Identity of the cluster instance that holds the registration, for\nexample the UID of its kube-system namespace."
         }
       },
       "description": "Cluster is the registration of a member cluster."

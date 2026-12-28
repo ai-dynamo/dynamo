@@ -24,6 +24,9 @@ use dynamo_frontend_protocols::openai::chat_completions::{
 use dynamo_frontend_protocols::worker::llm_backend::BackendOutput;
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 use dynamo_llm::http::service::service_v2::HttpService;
+use dynamo_model_card::local_model::runtime_config::{
+    SUPPORTED_INPUT_MODALITIES, TOKEN_BUDGET_RUNTIME_KEY, TokenBudget,
+};
 use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_preprocessor::OpenAIPreprocessor;
 use dynamo_runtime::CancellationToken;
@@ -156,6 +159,7 @@ impl TestService {
             .port(port)
             .host("127.0.0.1")
             .enable_chat_endpoints(true)
+            .enable_responses_endpoints(true)
             .build()
             .expect("failed to build HTTP service");
 
@@ -166,13 +170,26 @@ impl TestService {
             let mut mdc = ModelDeploymentCard::load_from_disk(MODEL_PATH, custom_template)
                 .expect("failed to load model deployment card");
             mdc.set_name(model);
+            if model == ACCEPTING_MODEL {
+                mdc.runtime_config
+                    .set_engine_specific(SUPPORTED_INPUT_MODALITIES, ["text"])
+                    .unwrap();
+                mdc.runtime_config
+                    .set_engine_specific(
+                        TOKEN_BUDGET_RUNTIME_KEY,
+                        TokenBudget {
+                            combined_limit: 128,
+                            reject_prompt_overflow: true,
+                            reject_total_overflow: true,
+                        },
+                    )
+                    .unwrap();
+            }
+            let checksum = mdc.mdcsum().to_string();
+            let engine = Arc::new(PreprocessingChatEngine::new(mdc.clone()));
             service
                 .model_manager()
-                .add_chat_completions_model(
-                    model,
-                    mdc.mdcsum(),
-                    Arc::new(PreprocessingChatEngine::new(mdc.clone())),
-                )
+                .add_chat_completions_model_with_card(model, &checksum, mdc, engine)
                 .expect("failed to register model");
         }
 
@@ -304,6 +321,56 @@ async fn assistant_only_history_succeeds_when_template_accepts_it() {
     assert_eq!(response.status(), StatusCode::OK);
     let body: serde_json::Value = response.json().await.expect("response body was not JSON");
     assert_eq!(body["choices"][0]["message"]["content"], "ok", "{body}");
+
+    service.shutdown().await;
+}
+
+#[tokio::test]
+async fn responses_auto_truncation_excludes_omitted_images() {
+    let service = TestService::start().await;
+    let url = format!("http://127.0.0.1:{}/v1/responses", service.port);
+
+    // The mock tokenizer counts template markers even when the message text
+    // has no vocabulary entries.
+    let mut input = [
+        serde_json::json!({"role": "user", "content": [{"type": "input_text", "text": "old"}]}),
+        serde_json::json!({"role": "assistant", "content": "answer"}),
+    ]
+    .into_iter()
+    .cycle()
+    .take(64)
+    .collect::<Vec<_>>();
+    input.push(serde_json::json!({"role": "user", "content": "latest"}));
+
+    for stream in [false, true] {
+        let mut body = serde_json::json!({
+            "model": ACCEPTING_MODEL,
+            "truncation": "auto",
+            "max_output_tokens": 16,
+            "stream": stream,
+            "input": input,
+        });
+
+        let text_only = service.client.post(&url).json(&body).send().await.unwrap();
+        assert_eq!(text_only.status(), StatusCode::OK, "stream={stream}");
+        text_only.text().await.unwrap();
+
+        body["input"][0]["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "type": "input_image",
+                "image_url": "https://example.com/image.png",
+            }));
+        let with_image = service.client.post(&url).json(&body).send().await.unwrap();
+        let status = with_image.status();
+        let error = with_image.text().await.unwrap();
+        assert_eq!(status, StatusCode::BAD_REQUEST, "stream={stream}: {error}");
+        assert!(
+            error.contains("maximum context length"),
+            "stream={stream}: {error}"
+        );
+    }
 
     service.shutdown().await;
 }

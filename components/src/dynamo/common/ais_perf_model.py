@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from aisim_core.ais_perf_model import AisPerfModelDocument
+    from aisim_core.sdk import ForwardPassPerfModelConfig
 
 AIS_PERF_MODEL_ENV = "DYN_AIS_PERF_MODEL"
 ROUTER_WORKER_TYPE_ENV = "DYN_ROUTER_PREFILL_LOAD_WORKER_TYPE"
@@ -50,6 +51,16 @@ def _loader() -> Any:
 def _sdk() -> Any:
     # Loaded on first use, as the loader is.
     return importlib.import_module("aisim_core.sdk")
+
+
+def _runtime_ais() -> Any:
+    # Operator schema validation imports Planner config without runtime bindings.
+    return importlib.import_module("dynamo._internal.ais")
+
+
+def config_to_dict(config: ForwardPassPerfModelConfig) -> dict[str, Any]:
+    """Serialize the config using the runtime's systems-path validation."""
+    return cast(dict[str, Any], _runtime_ais().config_to_dict(config))
 
 
 def _remove_dataset_workspace(pid: int, folder: str) -> None:
@@ -210,7 +221,7 @@ def normalized_config(resolved: Mapping[str, Any]) -> dict[str, Any]:
     except TypeError as error:
         # A key the class does not take is a wrong value in the user's config.
         raise ValueError(f"ais_perf_model: {error}") from error
-    return config.to_dict()
+    return config_to_dict(config)
 
 
 def save_tuned_state_snapshot(
@@ -228,7 +239,9 @@ def save_tuned_state_snapshot(
     A workload that has observations but no usable fit, and a model without
     any observation, are a ``ValueError``; nothing is saved then.
     """
-    model = _sdk().RustForwardPassPerfModel.best_available(dict(config))
+    model = _runtime_ais().create_perf_model(
+        config, best_available=_sdk().RustForwardPassPerfModel.best_available
+    )
     model.tune_with_fpms(iterations)
     stores = model.readiness_report()["stores"]
     unready = [

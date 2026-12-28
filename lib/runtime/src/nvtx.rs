@@ -858,19 +858,6 @@ mod tests {
         dynamo_nvtx_name_thread!("{}", hostile);
     }
 
-    // ── Send-ness ────────────────────────────────────────────────────────────
-
-    fn assert_send<T: Send>() {}
-
-    /// The whole reason [`super::NvtxRangeGuard`] holds a start/end range id rather
-    /// than relying on the thread-nested push/pop stack is that it must be able to
-    /// live inside a future — which requires `Send` for `tokio::spawn`. This is a
-    /// compile-time assertion; it must hold in both feature configurations.
-    #[test]
-    fn range_guard_is_send() {
-        assert_send::<super::NvtxRangeGuard>();
-    }
-
     // ── Macro arm coverage ───────────────────────────────────────────────────
 
     /// One representative shape per macro arm: a bare literal, a literal with

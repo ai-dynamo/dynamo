@@ -24,15 +24,22 @@ func TestTRTLLMTelemetryEnvironment(t *testing.T) {
 	}
 	cases := []struct {
 		name         string
+		origin       string
 		graphEnv     []corev1.EnvVar
 		workerEnv    []corev1.EnvVar
 		wantEnable   string
 		wantExporter string
 		wantFiles    bool
 	}{
-		{name: "disabled by default", wantEnable: "n", wantExporter: "prometheus"},
-		{name: "graph file sink", graphEnv: fileSink, wantEnable: "y", wantFiles: true},
-		{name: "worker file sink", workerEnv: fileSink, wantEnable: "y", wantFiles: true},
+		{name: "pre-upgrade worker", origin: "1.8.0", wantEnable: "n", wantExporter: "prometheus"},
+		{
+			name: "explicit opt out", origin: "1.9.0",
+			workerEnv:  []corev1.EnvVar{{Name: "NIXL_TELEMETRY_ENABLE", Value: "n"}},
+			wantEnable: "n",
+		},
+		{name: "missing origin", wantEnable: "n", wantExporter: "prometheus"},
+		{name: "graph file sink", origin: "1.9.0", graphEnv: fileSink, wantEnable: "y", wantFiles: true},
+		{name: "worker file sink", origin: "1.9.0", workerEnv: fileSink, wantEnable: "y", wantFiles: true},
 		{
 			name: "empty worker exporter overrides graph prometheus",
 			graphEnv: []corev1.EnvVar{
@@ -48,7 +55,8 @@ func TestTRTLLMTelemetryEnvironment(t *testing.T) {
 			t.Log("Build the graph and a four-GPU TRT-LLM worker with explicit telemetry settings")
 			dgd := &v1beta1.DynamoGraphDeployment{
 				Name: "telemetry", Namespace: "default",
-				Spec: v1beta1.DynamoGraphDeploymentSpec{Env: tc.graphEnv},
+				Annotations: map[string]string{commonconsts.KubeAnnotationDynamoOperatorOriginVersion: tc.origin},
+				Spec:        v1beta1.DynamoGraphDeploymentSpec{Env: tc.graphEnv},
 			}
 			component := &v1beta1.DynamoComponentDeploymentSharedSpec{
 				ComponentName: "prefill",
@@ -84,7 +92,11 @@ func TestTRTLLMTelemetryEnvironment(t *testing.T) {
 			require.Len(t, main.Env, len(env), "environment overrides must not leave duplicate entries")
 			require.Contains(t, env, "NIXL_TELEMETRY_ENABLE")
 			require.Equal(t, tc.wantEnable, env["NIXL_TELEMETRY_ENABLE"])
-			require.Contains(t, env, "NIXL_TELEMETRY_EXPORTER", "empty must not become absent")
+			if tc.wantExporter != "" || tc.wantFiles {
+				require.Contains(t, env, "NIXL_TELEMETRY_EXPORTER", "empty must not become absent")
+			} else {
+				require.NotContains(t, env, "NIXL_TELEMETRY_EXPORTER")
+			}
 			require.Equal(t, tc.wantExporter, env["NIXL_TELEMETRY_EXPORTER"])
 			if tc.wantFiles {
 				require.Equal(t, directory, env["NIXL_TELEMETRY_DIR"])

@@ -1,0 +1,2886 @@
+{
+  "schema_version": 1,
+  "source": "Static base configs",
+  "cases": {
+    "A-HT-S01": {
+      "source_config": {
+        "path": "configs/60traces/A-HT-S01.yaml",
+        "sha256": "e99ea4ab290002bb2e67f4fa81021d0db9c816eafe8c9baef97378ed362c6ccb"
+      },
+      "topology": "agg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "aggregate": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "aggregate": 2
+      },
+      "static_gpus": 16,
+      "slo": {
+        "ttft_ms": 2000,
+        "itl_ms": 50
+      }
+    },
+    "A-HT-S02": {
+      "source_config": {
+        "path": "configs/60traces/A-HT-S02.yaml",
+        "sha256": "730f2f1c56ad5dca015751a2ec5a3b035a5d058f5a43db4d13cff8c9690a84fd"
+      },
+      "topology": "agg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "aggregate": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "aggregate": 2
+      },
+      "static_gpus": 16,
+      "slo": {
+        "ttft_ms": 2000,
+        "itl_ms": 50
+      }
+    },
+    "A-HT-S03": {
+      "source_config": {
+        "path": "configs/60traces/A-HT-S03.yaml",
+        "sha256": "6f0f8e5c89b9ada467fff21086ee263f9c0fac98cd1bc99f1831de3c85a41f85"
+      },
+      "topology": "agg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "aggregate": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "aggregate": 2
+      },
+      "static_gpus": 16,
+      "slo": {
+        "ttft_ms": 2000,
+        "itl_ms": 50
+      }
+    },
+    "A-HT-S04": {
+      "source_config": {
+        "path": "configs/60traces/A-HT-S04.yaml",
+        "sha256": "4ff62194d7d2462bd1ff560831c05bba00799e8ab45b6116e279752ebe2c6e89"
+      },
+      "topology": "agg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "aggregate": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "aggregate": 2
+      },
+      "static_gpus": 16,
+      "slo": {
+        "ttft_ms": 2000,
+        "itl_ms": 50
+      }
+    },
+    "A-HT-S05": {
+      "source_config": {
+        "path": "configs/60traces/A-HT-S05.yaml",
+        "sha256": "ed5c578f12449d55f1def0cb32d15b384bdd32cc7f104ced9b43b6209803f910"
+      },
+      "topology": "agg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "aggregate": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "aggregate": 2
+      },
+      "static_gpus": 16,
+      "slo": {
+        "ttft_ms": 2000,
+        "itl_ms": 50
+      }
+    },
+    "A-HT-S06": {
+      "source_config": {
+        "path": "configs/60traces/A-HT-S06.yaml",
+        "sha256": "a5fd765f8b101bdb15b4b1196ff4cc8a6f424196daada14e5d2cc261b2e4d84e"
+      },
+      "topology": "agg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "aggregate": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "aggregate": 2
+      },
+      "static_gpus": 16,
+      "slo": {
+        "ttft_ms": 2000,
+        "itl_ms": 50
+      }
+    },
+    "A-HT-S07": {
+      "source_config": {
+        "path": "configs/60traces/A-HT-S07.yaml",
+        "sha256": "8547992742ddabb79ff0556ecf1b016c0b532df4a02cd97590a42d1df3c57f14"
+      },
+      "topology": "agg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "aggregate": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "aggregate": 2
+      },
+      "static_gpus": 16,
+      "slo": {
+        "ttft_ms": 2000,
+        "itl_ms": 50
+      }
+    },
+    "A-HT-S08": {
+      "source_config": {
+        "path": "configs/60traces/A-HT-S08.yaml",
+        "sha256": "89891862b76f44076d24c9ce599f04dba334d4f87b00bc375f8ad7b46a0f5c87"
+      },
+      "topology": "agg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "aggregate": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "aggregate": 2
+      },
+      "static_gpus": 16,
+      "slo": {
+        "ttft_ms": 5000,
+        "itl_ms": 50
+      }
+    },
+    "A-HT-S09": {
+      "source_config": {
+        "path": "configs/60traces/A-HT-S09.yaml",
+        "sha256": "3f4bad25ea2d4407e202839e10317063e6dc4f911136c428db35cc18e393405b"
+      },
+      "topology": "agg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "aggregate": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "aggregate": 2
+      },
+      "static_gpus": 16,
+      "slo": {
+        "ttft_ms": 5000,
+        "itl_ms": 50
+      }
+    },
+    "A-HT-S10": {
+      "source_config": {
+        "path": "configs/60traces/A-HT-S10.yaml",
+        "sha256": "72071fa2947651e0791dd0e4294e6e8fabb8cc9a06aff3f31fb0ea9dba80c860"
+      },
+      "topology": "agg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "aggregate": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "aggregate": 2
+      },
+      "static_gpus": 16,
+      "slo": {
+        "ttft_ms": 5000,
+        "itl_ms": 50
+      }
+    },
+    "A-HT-L01": {
+      "source_config": {
+        "path": "configs/60traces/A-HT-L01.yaml",
+        "sha256": "f4b55b7c20ef5809c1ad595932a80a5c59e1a492569b7584c0fa92f4652c4098"
+      },
+      "topology": "agg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "aggregate": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "aggregate": 16
+      },
+      "static_gpus": 128,
+      "slo": {
+        "ttft_ms": 2000,
+        "itl_ms": 50
+      }
+    },
+    "A-HT-L02": {
+      "source_config": {
+        "path": "configs/60traces/A-HT-L02.yaml",
+        "sha256": "2f67730684d9dbb3b4d383b5f21710e0da2a22e2c232d875ce394bd4f8167be0"
+      },
+      "topology": "agg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "aggregate": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "aggregate": 16
+      },
+      "static_gpus": 128,
+      "slo": {
+        "ttft_ms": 2000,
+        "itl_ms": 50
+      }
+    },
+    "A-HT-L03": {
+      "source_config": {
+        "path": "configs/60traces/A-HT-L03.yaml",
+        "sha256": "a1dbb62214ea3a7d93088e50b843dbf933118e9068e3bab0d4eb743147d330e2"
+      },
+      "topology": "agg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "aggregate": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "aggregate": 16
+      },
+      "static_gpus": 128,
+      "slo": {
+        "ttft_ms": 2000,
+        "itl_ms": 50
+      }
+    },
+    "A-HT-L04": {
+      "source_config": {
+        "path": "configs/60traces/A-HT-L04.yaml",
+        "sha256": "76615614bf0098d352ee4f58ed9bb6b28dccdc102f82697bbf93bc270af44891"
+      },
+      "topology": "agg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "aggregate": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "aggregate": 16
+      },
+      "static_gpus": 128,
+      "slo": {
+        "ttft_ms": 5000,
+        "itl_ms": 50
+      }
+    },
+    "A-HT-L05": {
+      "source_config": {
+        "path": "configs/60traces/A-HT-L05.yaml",
+        "sha256": "7e8b022651a228c7cb73e44e438b4aa1143a7252e900b4835ecd6be694f22f7f"
+      },
+      "topology": "agg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "aggregate": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "aggregate": 16
+      },
+      "static_gpus": 128,
+      "slo": {
+        "ttft_ms": 5000,
+        "itl_ms": 50
+      }
+    },
+    "A-LC-S01": {
+      "source_config": {
+        "path": "configs/60traces/A-LC-S01.yaml",
+        "sha256": "9d8025f0ea124033a329729a0f7a31eb91bff61a1d4176e1d94e1c1f82537163"
+      },
+      "topology": "agg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "aggregate": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 8,
+          "attention_dp_size": 1,
+          "moe_tp_size": 8,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "aggregate": 2
+      },
+      "static_gpus": 16,
+      "slo": {
+        "ttft_ms": 500,
+        "itl_ms": 15
+      }
+    },
+    "A-LC-S02": {
+      "source_config": {
+        "path": "configs/60traces/A-LC-S02.yaml",
+        "sha256": "761caccd13c6877c41fbeea9a6c6bdd477c9a966b72342139dfbe4b0429e7d5d"
+      },
+      "topology": "agg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "aggregate": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 8,
+          "attention_dp_size": 1,
+          "moe_tp_size": 8,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "aggregate": 2
+      },
+      "static_gpus": 16,
+      "slo": {
+        "ttft_ms": 500,
+        "itl_ms": 15
+      }
+    },
+    "A-LC-S03": {
+      "source_config": {
+        "path": "configs/60traces/A-LC-S03.yaml",
+        "sha256": "9473e99eb3016d44587971233af1e74bf2f76a4bbb5003a31d8b5c9395e0abf7"
+      },
+      "topology": "agg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "aggregate": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 8,
+          "attention_dp_size": 1,
+          "moe_tp_size": 8,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "aggregate": 2
+      },
+      "static_gpus": 16,
+      "slo": {
+        "ttft_ms": 500,
+        "itl_ms": 15
+      }
+    },
+    "A-LC-S04": {
+      "source_config": {
+        "path": "configs/60traces/A-LC-S04.yaml",
+        "sha256": "837b4313864a3685e236d07bcfffc3ff34aa3970e095cf1a18e7fd4039064909"
+      },
+      "topology": "agg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "aggregate": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 8,
+          "attention_dp_size": 1,
+          "moe_tp_size": 8,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "aggregate": 2
+      },
+      "static_gpus": 16,
+      "slo": {
+        "ttft_ms": 500,
+        "itl_ms": 15
+      }
+    },
+    "A-LC-S05": {
+      "source_config": {
+        "path": "configs/60traces/A-LC-S05.yaml",
+        "sha256": "0dde5dd78024fd264c3960f69011c6f85d50863504b364c72cadde047149fd4d"
+      },
+      "topology": "agg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "aggregate": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 8,
+          "attention_dp_size": 1,
+          "moe_tp_size": 8,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "aggregate": 2
+      },
+      "static_gpus": 16,
+      "slo": {
+        "ttft_ms": 500,
+        "itl_ms": 15
+      }
+    },
+    "A-LC-S06": {
+      "source_config": {
+        "path": "configs/60traces/A-LC-S06.yaml",
+        "sha256": "f3fac4d00e1e402f568f9d26518fac848945abf780222daa9519ef3dfebcd719"
+      },
+      "topology": "agg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "aggregate": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 8,
+          "attention_dp_size": 1,
+          "moe_tp_size": 8,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "aggregate": 2
+      },
+      "static_gpus": 16,
+      "slo": {
+        "ttft_ms": 500,
+        "itl_ms": 15
+      }
+    },
+    "A-LC-S07": {
+      "source_config": {
+        "path": "configs/60traces/A-LC-S07.yaml",
+        "sha256": "1282b9b7e8448e0e4e70cc3c3a45378e6929d36f84d48e1bc3d2b7eecc9b7a50"
+      },
+      "topology": "agg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "aggregate": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 8,
+          "attention_dp_size": 1,
+          "moe_tp_size": 8,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "aggregate": 2
+      },
+      "static_gpus": 16,
+      "slo": {
+        "ttft_ms": 500,
+        "itl_ms": 15
+      }
+    },
+    "A-LC-S08": {
+      "source_config": {
+        "path": "configs/60traces/A-LC-S08.yaml",
+        "sha256": "4366217c52155004a3d2f0ec9459af386fc4a77c46df55730194c02f06bc54ac"
+      },
+      "topology": "agg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "aggregate": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 8,
+          "attention_dp_size": 1,
+          "moe_tp_size": 8,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "aggregate": 2
+      },
+      "static_gpus": 16,
+      "slo": {
+        "ttft_ms": 1500,
+        "itl_ms": 15
+      }
+    },
+    "A-LC-S09": {
+      "source_config": {
+        "path": "configs/60traces/A-LC-S09.yaml",
+        "sha256": "24b4dcd5696469efbd4c29c96e5c5066f8b0edf7016193011bac4780590e4e4c"
+      },
+      "topology": "agg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "aggregate": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 8,
+          "attention_dp_size": 1,
+          "moe_tp_size": 8,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "aggregate": 2
+      },
+      "static_gpus": 16,
+      "slo": {
+        "ttft_ms": 1500,
+        "itl_ms": 15
+      }
+    },
+    "A-LC-S10": {
+      "source_config": {
+        "path": "configs/60traces/A-LC-S10.yaml",
+        "sha256": "d8f0189590a7175a0821898be9803ae0680c45a011cf31894e2bf506069644bb"
+      },
+      "topology": "agg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "aggregate": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 8,
+          "attention_dp_size": 1,
+          "moe_tp_size": 8,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "aggregate": 2
+      },
+      "static_gpus": 16,
+      "slo": {
+        "ttft_ms": 1500,
+        "itl_ms": 15
+      }
+    },
+    "A-LC-L01": {
+      "source_config": {
+        "path": "configs/60traces/A-LC-L01.yaml",
+        "sha256": "0ea6d431856c166d1d845eece5178905ce8f7c5a68212bf95c30dbb31c146770"
+      },
+      "topology": "agg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "aggregate": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 8,
+          "attention_dp_size": 1,
+          "moe_tp_size": 8,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "aggregate": 16
+      },
+      "static_gpus": 128,
+      "slo": {
+        "ttft_ms": 500,
+        "itl_ms": 15
+      }
+    },
+    "A-LC-L02": {
+      "source_config": {
+        "path": "configs/60traces/A-LC-L02.yaml",
+        "sha256": "88d250f2463da966b60a7037cb0e99302ab15aafd3fc07f6c470ea84207d2e7e"
+      },
+      "topology": "agg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "aggregate": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 8,
+          "attention_dp_size": 1,
+          "moe_tp_size": 8,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "aggregate": 16
+      },
+      "static_gpus": 128,
+      "slo": {
+        "ttft_ms": 500,
+        "itl_ms": 15
+      }
+    },
+    "A-LC-L03": {
+      "source_config": {
+        "path": "configs/60traces/A-LC-L03.yaml",
+        "sha256": "9568eef1a8241b42ad9c650d5876a1404715b0d56d281780ddd613bae0ee8e21"
+      },
+      "topology": "agg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "aggregate": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 8,
+          "attention_dp_size": 1,
+          "moe_tp_size": 8,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "aggregate": 16
+      },
+      "static_gpus": 128,
+      "slo": {
+        "ttft_ms": 500,
+        "itl_ms": 15
+      }
+    },
+    "A-LC-L04": {
+      "source_config": {
+        "path": "configs/60traces/A-LC-L04.yaml",
+        "sha256": "e656f6e9322378f30cb7405c045a65a99589ee30ddfddb231987a9ed0e2e920f"
+      },
+      "topology": "agg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "aggregate": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 8,
+          "attention_dp_size": 1,
+          "moe_tp_size": 8,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "aggregate": 16
+      },
+      "static_gpus": 128,
+      "slo": {
+        "ttft_ms": 1500,
+        "itl_ms": 15
+      }
+    },
+    "A-LC-L05": {
+      "source_config": {
+        "path": "configs/60traces/A-LC-L05.yaml",
+        "sha256": "e3bd736924fea1057ec7fee82541ada1c8d4f1cb7c72ffa2abbc543599333003"
+      },
+      "topology": "agg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "aggregate": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 8,
+          "attention_dp_size": 1,
+          "moe_tp_size": 8,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "aggregate": 16
+      },
+      "static_gpus": 128,
+      "slo": {
+        "ttft_ms": 1500,
+        "itl_ms": 15
+      }
+    },
+    "D-HT-S01": {
+      "source_config": {
+        "path": "configs/60traces/D-HT-S01.yaml",
+        "sha256": "47edcebc2db3be89044b0f7495ef54132000c2942b10d24809add7172d58fd75"
+      },
+      "topology": "disagg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "prefill": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        },
+        "decode": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "static_gpus": 16,
+      "slo": {
+        "ttft_ms": 2000,
+        "itl_ms": 50
+      }
+    },
+    "D-HT-S02": {
+      "source_config": {
+        "path": "configs/60traces/D-HT-S02.yaml",
+        "sha256": "d36486146f96beeb12dc3fccfaae682ea02aeae13e1deaa9b2d2c11109496a67"
+      },
+      "topology": "disagg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "prefill": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        },
+        "decode": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "static_gpus": 16,
+      "slo": {
+        "ttft_ms": 2000,
+        "itl_ms": 50
+      }
+    },
+    "D-HT-S03": {
+      "source_config": {
+        "path": "configs/60traces/D-HT-S03.yaml",
+        "sha256": "ddecacf4e7b0363bbbdaa50f53ac3d14e289178c2d9e094a6d8d5d5364b7e977"
+      },
+      "topology": "disagg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "prefill": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        },
+        "decode": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "static_gpus": 16,
+      "slo": {
+        "ttft_ms": 2000,
+        "itl_ms": 50
+      }
+    },
+    "D-HT-S04": {
+      "source_config": {
+        "path": "configs/60traces/D-HT-S04.yaml",
+        "sha256": "9cb4a5cbdb6a05e0d3ce0490c4c537afc40b7399bff778b4cc3c51616129eeac"
+      },
+      "topology": "disagg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "prefill": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        },
+        "decode": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "static_gpus": 16,
+      "slo": {
+        "ttft_ms": 2000,
+        "itl_ms": 50
+      }
+    },
+    "D-HT-S05": {
+      "source_config": {
+        "path": "configs/60traces/D-HT-S05.yaml",
+        "sha256": "407e33278484f808576bc66c4526a5a5cdf70926935fcda45871659576faad89"
+      },
+      "topology": "disagg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "prefill": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        },
+        "decode": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "static_gpus": 16,
+      "slo": {
+        "ttft_ms": 2000,
+        "itl_ms": 50
+      }
+    },
+    "D-HT-S06": {
+      "source_config": {
+        "path": "configs/60traces/D-HT-S06.yaml",
+        "sha256": "0b0983ad9878aa96268160f112f56c54850d58d07fa72fe9da64dda85bbb483a"
+      },
+      "topology": "disagg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "prefill": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        },
+        "decode": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "static_gpus": 16,
+      "slo": {
+        "ttft_ms": 2000,
+        "itl_ms": 50
+      }
+    },
+    "D-HT-S07": {
+      "source_config": {
+        "path": "configs/60traces/D-HT-S07.yaml",
+        "sha256": "fe149636ca5cda13006c47a7576b46bca7603052930f5495e2722b40b194fcb6"
+      },
+      "topology": "disagg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "prefill": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        },
+        "decode": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "static_gpus": 16,
+      "slo": {
+        "ttft_ms": 2000,
+        "itl_ms": 50
+      }
+    },
+    "D-HT-S08": {
+      "source_config": {
+        "path": "configs/60traces/D-HT-S08.yaml",
+        "sha256": "fb19646ad19c37cea0fb6d645fcc3fec0c19a6a36869bf2c5edbb934ad0797ed"
+      },
+      "topology": "disagg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "prefill": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        },
+        "decode": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "static_gpus": 16,
+      "slo": {
+        "ttft_ms": 5000,
+        "itl_ms": 50
+      }
+    },
+    "D-HT-S09": {
+      "source_config": {
+        "path": "configs/60traces/D-HT-S09.yaml",
+        "sha256": "324ccac4c8eab3335ca63f5ba62d709d840946b61efcf71182975f66ffcb086c"
+      },
+      "topology": "disagg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "prefill": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        },
+        "decode": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "static_gpus": 16,
+      "slo": {
+        "ttft_ms": 5000,
+        "itl_ms": 50
+      }
+    },
+    "D-HT-S10": {
+      "source_config": {
+        "path": "configs/60traces/D-HT-S10.yaml",
+        "sha256": "d9716cc60f600e98a76f9d7415ffb89a2d99bf7c474c5466b13fc16f8db25d01"
+      },
+      "topology": "disagg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "prefill": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        },
+        "decode": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "static_gpus": 16,
+      "slo": {
+        "ttft_ms": 5000,
+        "itl_ms": 50
+      }
+    },
+    "D-HT-L01": {
+      "source_config": {
+        "path": "configs/60traces/D-HT-L01.yaml",
+        "sha256": "03813b7ef10c900c077192968fe7ba3a871470d5ab2826206be06ab25eaef849"
+      },
+      "topology": "disagg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "prefill": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        },
+        "decode": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "prefill": 12,
+        "decode": 4
+      },
+      "static_gpus": 128,
+      "slo": {
+        "ttft_ms": 2000,
+        "itl_ms": 50
+      }
+    },
+    "D-HT-L02": {
+      "source_config": {
+        "path": "configs/60traces/D-HT-L02.yaml",
+        "sha256": "ef9353d362043b511467ae94b86413cb8f8eee0409453f4b8dad3f9ce020b1bf"
+      },
+      "topology": "disagg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "prefill": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        },
+        "decode": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "prefill": 12,
+        "decode": 4
+      },
+      "static_gpus": 128,
+      "slo": {
+        "ttft_ms": 2000,
+        "itl_ms": 50
+      }
+    },
+    "D-HT-L03": {
+      "source_config": {
+        "path": "configs/60traces/D-HT-L03.yaml",
+        "sha256": "6cf088f5f65f7b3f1f029ff7eee7bf3423dfe372f73fb9689bea1ce6229dc806"
+      },
+      "topology": "disagg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "prefill": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        },
+        "decode": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "prefill": 8,
+        "decode": 8
+      },
+      "static_gpus": 128,
+      "slo": {
+        "ttft_ms": 2000,
+        "itl_ms": 50
+      }
+    },
+    "D-HT-L04": {
+      "source_config": {
+        "path": "configs/60traces/D-HT-L04.yaml",
+        "sha256": "38e1e07c5aad9a2b937e4ed71c3e72b630c9ab92118c55f119fc75a5cf2af443"
+      },
+      "topology": "disagg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "prefill": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        },
+        "decode": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "prefill": 12,
+        "decode": 4
+      },
+      "static_gpus": 128,
+      "slo": {
+        "ttft_ms": 5000,
+        "itl_ms": 50
+      }
+    },
+    "D-HT-L05": {
+      "source_config": {
+        "path": "configs/60traces/D-HT-L05.yaml",
+        "sha256": "a4b0b810951af8f0f39a8a0953d444e275d675dc12365cd5fb1880e5d50817f8"
+      },
+      "topology": "disagg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "prefill": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        },
+        "decode": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 1,
+          "attention_dp_size": 8,
+          "moe_tp_size": 1,
+          "moe_ep_size": 8,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "prefill": 12,
+        "decode": 4
+      },
+      "static_gpus": 128,
+      "slo": {
+        "ttft_ms": 5000,
+        "itl_ms": 50
+      }
+    },
+    "D-LC-S01": {
+      "source_config": {
+        "path": "configs/60traces/D-LC-S01.yaml",
+        "sha256": "843d33c5053d1c6357c3af841fc6dce3c01f460d54ab015a0fd3188235877a7c"
+      },
+      "topology": "disagg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "prefill": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 4,
+          "attention_dp_size": 1,
+          "moe_tp_size": 4,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        },
+        "decode": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 8,
+          "attention_dp_size": 1,
+          "moe_tp_size": 8,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "static_gpus": 12,
+      "slo": {
+        "ttft_ms": 500,
+        "itl_ms": 15
+      }
+    },
+    "D-LC-S02": {
+      "source_config": {
+        "path": "configs/60traces/D-LC-S02.yaml",
+        "sha256": "35a6ca2f559e39dc6052e229e7039d2462cc6c95b646d08b20c090cf1f273908"
+      },
+      "topology": "disagg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "prefill": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 4,
+          "attention_dp_size": 1,
+          "moe_tp_size": 4,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        },
+        "decode": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 8,
+          "attention_dp_size": 1,
+          "moe_tp_size": 8,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "static_gpus": 12,
+      "slo": {
+        "ttft_ms": 500,
+        "itl_ms": 15
+      }
+    },
+    "D-LC-S03": {
+      "source_config": {
+        "path": "configs/60traces/D-LC-S03.yaml",
+        "sha256": "5b8d9e70dda2d53e0852309eebd12df1c61338386a04841f0882d7b4b75f1396"
+      },
+      "topology": "disagg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "prefill": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 4,
+          "attention_dp_size": 1,
+          "moe_tp_size": 4,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        },
+        "decode": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 8,
+          "attention_dp_size": 1,
+          "moe_tp_size": 8,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "static_gpus": 12,
+      "slo": {
+        "ttft_ms": 500,
+        "itl_ms": 15
+      }
+    },
+    "D-LC-S04": {
+      "source_config": {
+        "path": "configs/60traces/D-LC-S04.yaml",
+        "sha256": "a2121ddc4ec223001970b130bfdfa819b1e4a86085dd8cbc472559836ebf7a78"
+      },
+      "topology": "disagg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "prefill": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 4,
+          "attention_dp_size": 1,
+          "moe_tp_size": 4,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        },
+        "decode": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 8,
+          "attention_dp_size": 1,
+          "moe_tp_size": 8,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "static_gpus": 12,
+      "slo": {
+        "ttft_ms": 500,
+        "itl_ms": 15
+      }
+    },
+    "D-LC-S05": {
+      "source_config": {
+        "path": "configs/60traces/D-LC-S05.yaml",
+        "sha256": "1f1ef792cbdb24e3eb7571bfa48cb02de694fa63103ef1e3be2ff9474a95cc1d"
+      },
+      "topology": "disagg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "prefill": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 4,
+          "attention_dp_size": 1,
+          "moe_tp_size": 4,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        },
+        "decode": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 8,
+          "attention_dp_size": 1,
+          "moe_tp_size": 8,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "static_gpus": 12,
+      "slo": {
+        "ttft_ms": 500,
+        "itl_ms": 15
+      }
+    },
+    "D-LC-S06": {
+      "source_config": {
+        "path": "configs/60traces/D-LC-S06.yaml",
+        "sha256": "ba1242880905e1f6cb6f25c00cc7b6fb589f5d18d0359e177b9cd317324d2c90"
+      },
+      "topology": "disagg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "prefill": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 4,
+          "attention_dp_size": 1,
+          "moe_tp_size": 4,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        },
+        "decode": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 8,
+          "attention_dp_size": 1,
+          "moe_tp_size": 8,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "static_gpus": 12,
+      "slo": {
+        "ttft_ms": 500,
+        "itl_ms": 15
+      }
+    },
+    "D-LC-S07": {
+      "source_config": {
+        "path": "configs/60traces/D-LC-S07.yaml",
+        "sha256": "398185de4c18cec587eaac893cc69e7abdc9d19b570d1ef7be18246d478c797f"
+      },
+      "topology": "disagg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "prefill": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 4,
+          "attention_dp_size": 1,
+          "moe_tp_size": 4,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        },
+        "decode": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 8,
+          "attention_dp_size": 1,
+          "moe_tp_size": 8,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "static_gpus": 12,
+      "slo": {
+        "ttft_ms": 500,
+        "itl_ms": 15
+      }
+    },
+    "D-LC-S08": {
+      "source_config": {
+        "path": "configs/60traces/D-LC-S08.yaml",
+        "sha256": "3dcb5ba0e9680166728ccb24eecefbb3c436f5a71fef638f7145ee14c494ed61"
+      },
+      "topology": "disagg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "prefill": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 4,
+          "attention_dp_size": 1,
+          "moe_tp_size": 4,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        },
+        "decode": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 8,
+          "attention_dp_size": 1,
+          "moe_tp_size": 8,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "static_gpus": 12,
+      "slo": {
+        "ttft_ms": 1500,
+        "itl_ms": 15
+      }
+    },
+    "D-LC-S09": {
+      "source_config": {
+        "path": "configs/60traces/D-LC-S09.yaml",
+        "sha256": "63f60579fc171928507b255105164e6ffd3213f473bde540a97d13a341657731"
+      },
+      "topology": "disagg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "prefill": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 4,
+          "attention_dp_size": 1,
+          "moe_tp_size": 4,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        },
+        "decode": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 8,
+          "attention_dp_size": 1,
+          "moe_tp_size": 8,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "static_gpus": 12,
+      "slo": {
+        "ttft_ms": 1500,
+        "itl_ms": 15
+      }
+    },
+    "D-LC-S10": {
+      "source_config": {
+        "path": "configs/60traces/D-LC-S10.yaml",
+        "sha256": "629609d3ce08cb6e6e7bd6946b63cef46872b07c98eb2464d0693618aa3e2f23"
+      },
+      "topology": "disagg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "prefill": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 4,
+          "attention_dp_size": 1,
+          "moe_tp_size": 4,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        },
+        "decode": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 8,
+          "attention_dp_size": 1,
+          "moe_tp_size": 8,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "static_gpus": 12,
+      "slo": {
+        "ttft_ms": 1500,
+        "itl_ms": 15
+      }
+    },
+    "D-LC-L01": {
+      "source_config": {
+        "path": "configs/60traces/D-LC-L01.yaml",
+        "sha256": "7edbf8ae5b5de8dcba3cc2d437359c6af4896fea331368d02c6054b51d16f701"
+      },
+      "topology": "disagg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "prefill": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 4,
+          "attention_dp_size": 1,
+          "moe_tp_size": 4,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        },
+        "decode": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 8,
+          "attention_dp_size": 1,
+          "moe_tp_size": 8,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "prefill": 4,
+        "decode": 12
+      },
+      "static_gpus": 112,
+      "slo": {
+        "ttft_ms": 500,
+        "itl_ms": 15
+      }
+    },
+    "D-LC-L02": {
+      "source_config": {
+        "path": "configs/60traces/D-LC-L02.yaml",
+        "sha256": "fb7b265113278180588f4469d6dc6b113170ac871a34b6752841d6fcd1393014"
+      },
+      "topology": "disagg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "prefill": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 4,
+          "attention_dp_size": 1,
+          "moe_tp_size": 4,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        },
+        "decode": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 8,
+          "attention_dp_size": 1,
+          "moe_tp_size": 8,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "prefill": 12,
+        "decode": 4
+      },
+      "static_gpus": 80,
+      "slo": {
+        "ttft_ms": 500,
+        "itl_ms": 15
+      }
+    },
+    "D-LC-L03": {
+      "source_config": {
+        "path": "configs/60traces/D-LC-L03.yaml",
+        "sha256": "912838f8b6f3864c21c8e0a3226b5f8ca0f46502cbd115a207da071b8b3f3b70"
+      },
+      "topology": "disagg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "prefill": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 4,
+          "attention_dp_size": 1,
+          "moe_tp_size": 4,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        },
+        "decode": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 8,
+          "attention_dp_size": 1,
+          "moe_tp_size": 8,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "prefill": 4,
+        "decode": 12
+      },
+      "static_gpus": 112,
+      "slo": {
+        "ttft_ms": 500,
+        "itl_ms": 15
+      }
+    },
+    "D-LC-L04": {
+      "source_config": {
+        "path": "configs/60traces/D-LC-L04.yaml",
+        "sha256": "b60baadae59de3fcf6e048fd5c2b79630c032374b88a44b7a3e5f38e0f8cdcdb"
+      },
+      "topology": "disagg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "prefill": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 4,
+          "attention_dp_size": 1,
+          "moe_tp_size": 4,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        },
+        "decode": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 8,
+          "attention_dp_size": 1,
+          "moe_tp_size": 8,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "prefill": 12,
+        "decode": 4
+      },
+      "static_gpus": 80,
+      "slo": {
+        "ttft_ms": 1500,
+        "itl_ms": 15
+      }
+    },
+    "D-LC-L05": {
+      "source_config": {
+        "path": "configs/60traces/D-LC-L05.yaml",
+        "sha256": "694388e382f7185167276461d34f4cb0c4af380c585e419ef437deca0de16fd6"
+      },
+      "topology": "disagg",
+      "model": "deepseek-ai/DeepSeek-V4-Pro",
+      "router": "round_robin",
+      "engines": {
+        "prefill": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 4,
+          "attention_dp_size": 1,
+          "moe_tp_size": 4,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        },
+        "decode": {
+          "system": "b300_sxm",
+          "backend": "vllm",
+          "backend_version": "0.24.0",
+          "tp_size": 8,
+          "attention_dp_size": 1,
+          "moe_tp_size": 8,
+          "moe_ep_size": 1,
+          "extra_args": {
+            "max_num_seqs": 256,
+            "max_num_batched_tokens": 8192,
+            "enable_prefix_caching": true,
+            "enable_chunked_prefill": true,
+            "gpu_memory_utilization": 0.9
+          },
+          "runtime": {
+            "cold_start_delay_s": 0
+          }
+        }
+      },
+      "static_workers": {
+        "prefill": 12,
+        "decode": 4
+      },
+      "static_gpus": 80,
+      "slo": {
+        "ttft_ms": 1500,
+        "itl_ms": 15
+      }
+    }
+  }
+}

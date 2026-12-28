@@ -16,7 +16,6 @@
     "annotations": [
       "request_id"
     ],
-    "frontend_accepts_audio_chunks": true,
     "cfg_scale": 1.5
   }
 }

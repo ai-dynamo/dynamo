@@ -17,6 +17,8 @@ import (
 	"math/big"
 	"path"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
@@ -132,6 +134,22 @@ func (r *graphReconciler) renderPodCliqueSet(
 			if placed && clique.Name == workload.ConductorTemplate() {
 				clique.Labels[cyborgPlacementLabel] = cyborgPlacementPerFabricPod
 				clique.Spec.PodSpec.SchedulingGates = append(clique.Spec.PodSpec.SchedulingGates, corev1.PodSchedulingGate{Name: cyborgPlacementGate})
+				// The same holds for the pipeline shape: Grove copies an authored stage to
+				// each Pod, and the placement would read that Pod as one with a stage.
+				for _, annotation := range []string{cyborgPipelineStageAnnotation, cyborgPipelineStageCountAnnotation, cyborgPipelineStagesAnnotation} {
+					delete(clique.Annotations, annotation)
+				}
+				// A placed workload has one model, thus one plan and one layout.
+				cyborgPartitions := workload.ModelProjections()[0].CyborgPartitions()
+				layout := make([]string, 0, len(cyborgPartitions))
+				for _, partitions := range cyborgPartitions {
+					layout = append(layout, strconv.Itoa(partitions))
+				}
+				clique.Annotations[cyborgPartitionsAnnotation] = strings.Join(layout, ",")
+			} else {
+				// An authored layout on a PodClique without a placement is not a layout of
+				// this controller.
+				delete(clique.Annotations, cyborgPartitionsAnnotation)
 			}
 			delete(clique.Labels, dynamo.LPXServingLabel)
 			if serves && clique.Name == serving {

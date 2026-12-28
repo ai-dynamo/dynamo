@@ -1060,7 +1060,7 @@ def test_session_affinity_max_entries_cli_and_environment(
         return config
 
     monkeypatch.delenv("DYN_ROUTER_SESSION_AFFINITY_MAX_ENTRIES", raising=False)
-    assert parse([]).session_affinity_max_entries == 65_536
+    assert parse([]).session_affinity_max_entries == 131_072
 
     monkeypatch.setenv("DYN_ROUTER_SESSION_AFFINITY_MAX_ENTRIES", "1000000")
     assert parse([]).session_affinity_max_entries == 1_000_000

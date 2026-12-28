@@ -13,4 +13,4 @@ mod run;
 pub use args::{GrpcTransportArgs, SidecarArgs};
 pub use error::SidecarStartupError;
 
-pub use run::{EngineBootstrapResult, run, run_task, run_with_drt};
+pub use run::{EngineBootstrapResult, engine_bootstrap, run, run_engine, run_task};

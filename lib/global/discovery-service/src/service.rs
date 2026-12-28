@@ -239,6 +239,8 @@ mod tests {
     use dynamo_global_common::Lease;
     use dynamo_global_discovery_client::GlobalDiscoveryClient;
     use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpStream;
     use url::Url;
 
     use super::*;
@@ -254,9 +256,7 @@ mod tests {
                 "datacenter": null
             },
             "model": "Qwen/Qwen3-0.6B",
-            "capabilities": ["aggregated"],
-            "frontends": ["http://10.43.1.2:8000/"],
-            "capacity": [{"sku": "H100", "workers": 8}]
+            "frontends": ["http://10.43.1.2:8000/"]
         })
     }
 
@@ -329,9 +329,7 @@ mod tests {
                         "datacenter": null
                     },
                     "model": "Qwen/Qwen3-0.6B",
-                    "capabilities": ["aggregated"],
                     "frontends": ["http://10.43.1.2:8000/"],
-                    "capacity": [{"sku": "H100", "workers": 8}],
                     "relay_identities": []
                 }],
                 "complete": false
@@ -446,12 +444,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_registration_over_the_body_limit_is_refused() {
-        // A registration of exactly `size` bytes: a capability fills the rest.
+        // A registration of exactly `size` bytes: a field the service does not
+        // know fills the rest.
         let registration_of = |size: usize| {
             let mut body = registration();
-            body["capabilities"] = json!([""]);
+            body["padding"] = json!("");
             let padding = size - body.to_string().len();
-            body["capabilities"] = json!(["c".repeat(padding)]);
+            body["padding"] = json!("c".repeat(padding));
             body
         };
         let (base, shutdown) = start(registrations_backend()).await;
@@ -581,7 +580,7 @@ mod tests {
     #[tokio::test]
     async fn stops_when_shut_down() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let healthz = format!("http://{}/healthz", listener.local_addr().unwrap());
+        let address = listener.local_addr().unwrap();
         let shutdown = CancellationToken::new();
         let server = tokio::spawn(serve(
             listener,
@@ -589,11 +588,27 @@ mod tests {
             None,
             shutdown.clone(),
         ));
-        let response = reqwest::get(&healthz).await.unwrap();
-        assert_eq!(response.status(), reqwest::StatusCode::OK);
 
-        shutdown.cancel();
-        server.await.unwrap().unwrap();
-        assert!(reqwest::get(&healthz).await.is_err());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            stream
+                .write_all(format!("GET /healthz HTTP/1.1\r\nHost: {address}\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut status = String::new();
+            stream.read_line(&mut status).await.unwrap();
+            assert_eq!(status, "HTTP/1.1 200 OK\r\n");
+
+            shutdown.cancel();
+            server.await.unwrap().unwrap();
+
+            // Check the original connection, since the listening port can be reused.
+            tokio::io::copy(&mut stream, &mut tokio::io::sink())
+                .await
+                .unwrap();
+        })
+        .await
+        .expect("discovery service did not respond and shut down in time");
     }
 }

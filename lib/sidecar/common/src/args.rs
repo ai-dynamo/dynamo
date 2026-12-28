@@ -57,11 +57,22 @@ pub struct GrpcTransportArgs {
         value_parser = clap::value_parser!(u64).range(1..)
     )]
     pub grpc_startup_deadline_secs: u64,
+
+    /// Per-message byte limit in both directions, including Triton HTTP bodies.
+    /// Overrides DYN_MAX_REQUEST_SIZE_MB. The engine default is 64 MiB.
+    #[arg(
+        long = "grpc-max-message-size-bytes",
+        env = dynamo_runtime::config::environment_names::request_plane::DYN_SIDECAR_GRPC_MAX_MESSAGE_SIZE_BYTES,
+    )]
+    pub grpc_max_message_size_bytes: Option<NonZeroUsize>,
 }
 
 impl GrpcTransportArgs {
     pub fn config(&self) -> GrpcTransportConfig {
         GrpcTransportConfig {
+            max_message_size_bytes: self
+                .grpc_max_message_size_bytes
+                .unwrap_or_else(|| GrpcTransportConfig::default().max_message_size_bytes),
             connections: self.grpc_connections,
             connect_attempt_timeout: Duration::from_secs(self.grpc_connect_attempt_timeout_secs),
             retry_interval: Duration::from_secs(self.grpc_retry_interval_secs),
@@ -101,6 +112,44 @@ mod tests {
     struct TestArgs {
         #[command(flatten)]
         sidecar: SidecarArgs,
+    }
+
+    #[test]
+    fn message_size_precedence() {
+        use dynamo_runtime::config::environment_names::request_plane::{
+            DYN_MAX_REQUEST_SIZE_MB, DYN_SIDECAR_GRPC_MAX_MESSAGE_SIZE_BYTES,
+            DYN_TCP_MAX_MESSAGE_SIZE,
+        };
+        let parse = |extra: &[&str]| {
+            TestArgs::try_parse_from(
+                ["test", "--grpc-endpoint", "127.0.0.1:50051"]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+            )
+            .unwrap()
+            .sidecar
+            .grpc
+            .config()
+            .max_message_size_bytes
+            .get()
+        };
+        for (shared, grpc, expected) in [
+            (None, None, 64 * 1024 * 1024),
+            (Some("128"), None, 128 * 1024 * 1024),
+            (Some("128"), Some("4096"), 4096),
+        ] {
+            temp_env::with_vars(
+                [
+                    (DYN_MAX_REQUEST_SIZE_MB, shared),
+                    (DYN_TCP_MAX_MESSAGE_SIZE, Some("268435456")),
+                    (DYN_SIDECAR_GRPC_MAX_MESSAGE_SIZE_BYTES, grpc),
+                ],
+                || {
+                    assert_eq!(parse(&[]), expected);
+                    assert_eq!(parse(&["--grpc-max-message-size-bytes", "8192"]), 8192);
+                },
+            );
+        }
     }
 
     #[test]
@@ -150,6 +199,7 @@ mod tests {
             "--grpc-connect-attempt-timeout-secs",
             "--grpc-retry-interval-secs",
             "--grpc-startup-deadline-secs",
+            "--grpc-max-message-size-bytes",
         ] {
             assert!(
                 TestArgs::try_parse_from(

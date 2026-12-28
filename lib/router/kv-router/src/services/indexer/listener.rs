@@ -4,13 +4,11 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tokio::sync::watch;
+use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use dynamo_kv_events::cursor::{CursorObservation, CursorState};
-use dynamo_kv_events::event::KvCacheEventData;
-use dynamo_kv_events::placement::PlacementEvent;
 use dynamo_kv_events::zmq_wire::{
     EventDedupFilter, EventDedupPolicy, RawKvEvent, ZmqEventNormalizer, decode_event_batch,
 };
@@ -148,35 +146,25 @@ impl ReplayRecoveryProgress {
     }
 }
 
-/// vLLM reports each cached copy of a block, so one eviction must not unindex it.
-/// SGLang reports one removal per block, so its sources use `SetLike` and skip the
-/// counts. Returns `None` when a removal has no block left to report.
-fn apply_block_refcounts(
-    dedup: &mut EventDedupFilter,
-    policy: EventDedupPolicy,
-    mut placement_event: PlacementEvent,
-) -> Option<PlacementEvent> {
-    // The ZMQ normalizer builds only `Placement::local_worker` placements (the `Worker`
-    // domain), so the source's policy covers every event here. If it ever emits
-    // `CacheOwner` events, pick the policy per domain, as the dynamo-llm publisher's
-    // state agent does.
-    let tier = placement_event.placement.tier;
-    let domain = placement_event.placement.residency_domain;
-    let dp_rank = placement_event.event.dp_rank;
-    placement_event.event.data = match placement_event.event.data {
-        KvCacheEventData::Stored(data) => {
-            dedup.track_store_in_domain(dp_rank, tier, domain, policy, &data);
-            KvCacheEventData::Stored(data)
+#[derive(Clone)]
+pub(super) struct ListenerIngestState {
+    pub(super) normalizer: ZmqEventNormalizer,
+    pub(super) dedup: EventDedupFilter,
+}
+
+impl ListenerIngestState {
+    pub(super) fn new(
+        block_size: u32,
+        engine_owned_mm_identity: bool,
+        mm_request_cache_scope: bool,
+    ) -> Self {
+        Self {
+            normalizer: ZmqEventNormalizer::new(block_size)
+                .with_engine_owned_mm_identity(engine_owned_mm_identity)
+                .with_mm_request_cache_scope(mm_request_cache_scope),
+            dedup: EventDedupFilter::new(),
         }
-        KvCacheEventData::Removed(data) => KvCacheEventData::Removed(
-            dedup.filter_remove_in_domain(dp_rank, tier, domain, policy, data)?,
-        ),
-        KvCacheEventData::Cleared => {
-            dedup.clear_rank_domain(dp_rank, domain, policy);
-            KvCacheEventData::Cleared
-        }
-    };
-    Some(placement_event)
+    }
 }
 
 /// Test hook: parks one listener inside `apply_live_batch`, after the first event of batch
@@ -200,8 +188,9 @@ struct ListenerLoop {
     /// source for its whole life, while replays only happen at startup and on gaps.
     replay_endpoint: Option<String>,
     watermark: Arc<AtomicU64>,
-    normalizer: ZmqEventNormalizer,
-    dedup: EventDedupFilter,
+    ingest: Arc<Mutex<ListenerIngestState>>,
+    /// vLLM reports each cached copy of a block, so one eviction must not unindex it;
+    /// SGLang reports one removal per block (`SetLike`).
     dedup_policy: EventDedupPolicy,
     messages_processed: u64,
     #[cfg(test)]
@@ -213,8 +202,7 @@ impl ListenerLoop {
     fn new(
         worker_id: WorkerId,
         dp_rank: u32,
-        block_size: u32,
-        engine_owned_mm_identity: bool,
+        ingest: Arc<Mutex<ListenerIngestState>>,
         idempotent_stores: bool,
         indexer: Indexer,
         cancel: CancellationToken,
@@ -230,9 +218,7 @@ impl ListenerLoop {
             live_socket,
             replay_endpoint,
             watermark,
-            normalizer: ZmqEventNormalizer::new(block_size)
-                .with_engine_owned_mm_identity(engine_owned_mm_identity),
-            dedup: EventDedupFilter::new(),
+            ingest,
             dedup_policy: if idempotent_stores {
                 EventDedupPolicy::SetLike
             } else {
@@ -274,21 +260,22 @@ impl ListenerLoop {
     /// Returns whether an event reached the indexer.
     async fn apply_raw_event(
         &mut self,
+        ingest: &mut ListenerIngestState,
         raw_event: RawKvEvent,
         seq: u64,
         effective_dp_rank: u32,
         path: &str,
     ) -> Result<bool, String> {
-        let Some(placement_event) = self.normalizer.normalize(
+        let Some(placement_event) = ingest.normalizer.normalize(
             raw_event,
             seq,
             WorkerWithDpRank::new(self.worker_id, effective_dp_rank),
         ) else {
             return Ok(false);
         };
-        let Some(placement_event) =
-            apply_block_refcounts(&mut self.dedup, self.dedup_policy, placement_event)
-        else {
+        // The normalizer builds only `Worker`-domain placements, so the source's
+        // policy covers every event here.
+        let Some(placement_event) = ingest.dedup.admit(self.dedup_policy, placement_event) else {
             return Ok(false);
         };
         let router_event = placement_event
@@ -400,8 +387,12 @@ impl ListenerLoop {
             let effective_dp_rank = batch
                 .data_parallel_rank
                 .map_or(dp_rank, |rank| rank.cast_unsigned());
+            let mut ingest = self.ingest.clone().lock_owned().await;
+            if self.cancel.is_cancelled() {
+                break;
+            }
             for raw_event in batch.events {
-                self.apply_raw_event(raw_event, seq, effective_dp_rank, "replayed")
+                self.apply_raw_event(&mut ingest, raw_event, seq, effective_dp_rank, "replayed")
                     .await?;
             }
             self.watermark.store(seq, Ordering::Release);
@@ -460,11 +451,15 @@ impl ListenerLoop {
         let effective_dp_rank = batch
             .data_parallel_rank
             .map_or(self.dp_rank, |rank| rank.cast_unsigned());
+        let mut ingest = self.ingest.clone().lock_owned().await;
+        if self.cancel.is_cancelled() {
+            return Ok(());
+        }
         #[cfg(test)]
         let mut first_event = true;
         for raw_event in batch.events {
             if self
-                .apply_raw_event(raw_event, seq, effective_dp_rank, "live")
+                .apply_raw_event(&mut ingest, raw_event, seq, effective_dp_rank, "live")
                 .await?
             {
                 self.messages_processed += 1;
@@ -608,8 +603,7 @@ async fn run_listener(
 ) -> Result<(), String> {
     let endpoint = record.endpoint().to_string();
     let replay_endpoint = record.replay_endpoint().map(str::to_string);
-    let block_size = record.block_size();
-    let engine_owned_mm_identity = record.engine_owned_mm_identity();
+    let ingest = record.ingest();
     let idempotent_stores = record.idempotent_stores();
     let indexer = record.indexer();
     let watermark = record.watermark();
@@ -648,8 +642,7 @@ async fn run_listener(
     let listener = ListenerLoop::new(
         worker_id,
         dp_rank,
-        block_size,
-        engine_owned_mm_identity,
+        ingest,
         idempotent_stores,
         indexer,
         cancel,
@@ -661,6 +654,10 @@ async fn run_listener(
     let listener = listener.with_gate(record.take_batch_gate());
     listener.run().await
 }
+
+#[cfg(all(test, feature = "http", feature = "peer-recovery"))]
+#[path = "listener_recovery_tests.rs"]
+mod recovery_tests;
 
 #[cfg(test)]
 mod tests {
@@ -742,8 +739,7 @@ mod tests {
         let mut listener = ListenerLoop::new(
             1,
             0,
-            4,
-            false,
+            Arc::new(Mutex::new(ListenerIngestState::new(4, false, false))),
             false,
             indexer.clone(),
             cancel.clone(),
@@ -779,8 +775,7 @@ mod tests {
         let listener = ListenerLoop::new(
             1,
             0,
-            4,
-            false,
+            Arc::new(Mutex::new(ListenerIngestState::new(4, false, false))),
             idempotent_stores,
             indexer,
             CancellationToken::new(),

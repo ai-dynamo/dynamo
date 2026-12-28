@@ -70,6 +70,12 @@ impl WorkerCapacitySnapshot {
             .iter()
             .map(|(&worker, &capacity)| (worker, capacity))
     }
+
+    pub(crate) fn live_worker_count(&self) -> usize {
+        self.live_workers
+            .as_ref()
+            .map_or(self.capacities.len(), HashSet::len)
+    }
 }
 
 impl Default for WorkerCapacitySnapshot {

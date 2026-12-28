@@ -126,9 +126,9 @@ impl RoutingHost {
     where
         Fut: Future<Output = Result<(WorkerSelection, Option<Hold>), Error>>,
     {
-        // Decode/aggregated routing owns the logical request's classifier.
-        // A retry can run prefill again with the same MigrationState; that hop
-        // must leave the parked decode lifecycle for the decode host to resume.
+        // Decode/aggregated routing owns its classifier lifecycle here.
+        // In disagg, PrefillRouter owns the lifecycle above Prefill/Decode,
+        // so RequestPhase::Prefill leaves migration_state untouched.
         match phase {
             RequestPhase::Prefill => return select().await,
             RequestPhase::Decode | RequestPhase::Aggregated => {}
@@ -143,6 +143,9 @@ impl RoutingHost {
                 .begin_request_lifecycle(request.context().id())
                 .map_err(|error| classifier_failure_response(request.context().id(), &error))?
                 .map(Box::new);
+        }
+        if let Some(lifecycle) = lifecycle.as_mut() {
+            observe_request_inputs(lifecycle, request);
         }
 
         let (mut selection, affinity) = match select().await {
@@ -443,7 +446,7 @@ impl RoutingHost {
                         routing_parts.token_ids.to_vec(),
                         chooser.block_size(),
                     )
-                    .with_is_eagle(chooser.is_eagle());
+                    .with_lookahead_tokens(chooser.lookahead_tokens());
                     if let Some(infos) = routing_parts.block_mm_infos {
                         tokens_with_hashes = tokens_with_hashes.with_mm_infos(infos.to_vec());
                     }
@@ -682,7 +685,7 @@ impl RoutingHost {
     where
         F: FnOnce(&mut PreprocessedRequest, AffinityTarget) -> Result<M, Error>,
     {
-        let plan = self
+        let mut plan = self
             .plan_kv_route(
                 &request,
                 RequestPhase::Prefill,
@@ -690,6 +693,8 @@ impl RoutingHost {
                 CleanupBudget::default(),
             )
             .await?;
+        let backend_priority = plan.selection.backend_priority;
+        let policy_class = plan.selection.policy_class.take();
         let metadata = match prepare(&mut request, route_target(plan.worker())) {
             Ok(metadata) => metadata,
             Err(error) => {
@@ -703,6 +708,45 @@ impl RoutingHost {
             metadata,
             stream,
             booking,
+            backend_priority,
+            policy_class,
         })
+    }
+}
+
+/// Records an attempt's prompt, and its multimodal routing, on the classifier lifecycle. Call
+/// it on every attempt, a retry included: a retry reconciles the output it replays against
+/// the prompt. Both routing paths that own a lifecycle call it, so a classifier's opt-in
+/// request inputs read the same in aggregated and disaggregated serving.
+pub(crate) fn observe_request_inputs(
+    lifecycle: &mut dynamo_scheduler::host::RequestLifecycle,
+    request: &PreprocessedRequest,
+) {
+    lifecycle.observe_prompt_tokens(&request.token_ids);
+    if let Some(mm) = &request.mm_routing_info {
+        let prompt = mm
+            .routing_token_ids
+            .get(..mm.expanded_prompt_len)
+            .unwrap_or_default();
+        lifecycle.observe_mm_routing_info(
+            prompt,
+            mm.block_mm_infos.iter().map(|block| {
+                block
+                    .iter()
+                    .flat_map(|info| &info.mm_objects)
+                    .map(|obj| obj.mm_hash)
+                    .collect()
+            }),
+        );
+    } else if request
+        .multi_modal_data
+        .as_ref()
+        .is_some_and(|data| !data.is_empty())
+        || request
+            .multi_modal_uuids
+            .as_ref()
+            .is_some_and(|ids| !ids.is_empty())
+    {
+        lifecycle.observe_mm_routing_info(&[], std::iter::empty());
     }
 }

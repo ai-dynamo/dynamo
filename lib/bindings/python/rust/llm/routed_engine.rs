@@ -91,7 +91,9 @@ impl RoutedEngine {
     /// With the `context` of a chat request, the routed request inherits the parent request's
     /// session affinity, and every engine-agnostic field `preprocessed` leaves unset is filled
     /// from the client's request: the agent context, routing hints, sampling and stop values
-    /// and passthrough arguments. A value `preprocessed` sets is kept.
+    /// and passthrough arguments. A value `preprocessed` sets is kept. The request records
+    /// its worker and timing on the tracker the chat response is built from, and once it has
+    /// routed, its prompt.
     ///
     /// With or without `context`, the engine's token budget is checked against the request as
     /// it will be routed.
@@ -105,16 +107,16 @@ impl RoutedEngine {
         let preprocessed = preprocessed.bind(py);
         let mut request = fast_preprocessed_request(preprocessed)
             .map_or_else(|| depythonize(preprocessed).map_err(to_pyerr), Ok)?;
+        let scope = context.as_ref().and_then(|c| c.request_scope());
+        self.envelope
+            .prepare_for_routing(scope, &mut request)
+            .map_err(rejected_request_to_pyerr)?;
+        let routed_prompt = scope
+            .cloned()
+            .map(|scope| (scope, request.token_ids.clone()));
         if request.tracker.is_none() {
             request.tracker = Some(Arc::new(RequestTracker::new()));
         }
-        if let Some(scope) = context.as_ref().and_then(|c| c.request_scope()) {
-            scope.complete_request(&mut request);
-            scope.apply_upstream_elapsed(request.tracker.as_deref());
-        }
-        self.envelope
-            .validate_token_budget(&request)
-            .map_err(rejected_request_to_pyerr)?;
         let request_context = if let Some(parent_context) = context.as_ref() {
             let parent_metadata = parent_context.metadata_snapshot();
             let parent_controller = parent_context.inner();
@@ -151,6 +153,11 @@ impl RoutedEngine {
                     .generate(request_context)
                     .await
                     .map_err(routed_error_to_pyerr)?;
+                // Only a request that routed is the response's prompt: a processor may
+                // retry a failed attempt with another one.
+                if let Some((scope, token_ids)) = routed_prompt {
+                    scope.record_prompt(&token_ids);
+                }
                 let task_context = stream.context();
                 let (tx, rx) = tokio::sync::mpsc::channel::<RsAnnotated<crate::PendingPy>>(32);
 

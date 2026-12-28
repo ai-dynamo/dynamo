@@ -277,6 +277,11 @@ impl Drop for WorkerPruneManagerInner {
 }
 
 impl WorkerPruneManager {
+    /// How long an entry lives before it is pruned.
+    pub fn ttl(&self) -> Duration {
+        self.inner.config.ttl
+    }
+
     pub fn new(config: PruneConfig) -> Self {
         let (ready_tx, _) = watch::channel(0);
         let (schedule_tx, schedule_rx) = watch::channel(0);

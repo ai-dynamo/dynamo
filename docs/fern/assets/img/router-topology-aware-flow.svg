@@ -1,0 +1,110 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 647" class="dyo" role="img" aria-labelledby="dyo-title dyo-desc">
+<title id="dyo-title">Topology-aware prefill and decode routing</title>
+<desc id="dyo-desc">The frontend sends a request to the prefill router (step 1). The prefill router picks a prefill worker and derives a decode constraint from that worker&#x27;s transfer-domain topology label, for example zone us-east-1a (steps 2 and 3). It sends the prefill request (step 4) and receives transfer metadata (step 5). It then sends the decode request with the constraint to the decode router (step 6), which picks a decode worker in the same island, required or preferred depending on the policy, and dispatches it (step 7).</desc>
+<style>.dyo{--dyo-text:#202020;--dyo-muted:#717171;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#4E7A00;--dyo-gfill:#F7FAEF;--dyo-nfill:#FAFAFA;--dyo-nstroke:#202020;--dyo-sfill:#F7FAEF;--dyo-hover:#E8F2D2;--dyo-pick:#E3F0C4;--dyo-faint:#D9D9D9;}@media (prefers-color-scheme: dark){.dyo{--dyo-text:#E6E6E6;--dyo-muted:#A0A0A0;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#9FD62B;--dyo-gfill:#1F2A12;--dyo-nfill:#1A1A1A;--dyo-nstroke:#E6E6E6;--dyo-sfill:#1F2A12;--dyo-hover:#2C3B19;--dyo-pick:#34481A;--dyo-faint:#4A4A4A;}}
+.dyo{font-family:Inter,system-ui,sans-serif;}
+.dyo rect,.dyo polyline,.dyo path,.dyo polygon,.dyo line{fill:none;}
+.dyo .dyo-gbox{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-gbox-strong{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-pick{fill:var(--dyo-pick);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-nbox{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-shadow{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:1;}
+.dyo .dyo-nshadow{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1;}
+.dyo .dyo-container{fill:none;stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-group{fill:none;stroke:var(--dyo-faint);stroke-width:1.5;stroke-dasharray:2 5;stroke-linecap:round;}
+.dyo .dyo-pool{fill:none;stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-bar{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-chip{fill:none;stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-chip-core{fill:var(--dyo-green);}
+.dyo .dyo-icon{fill:none;stroke:var(--dyo-muted);stroke-width:2;}
+.dyo .dyo-lifeline{stroke:var(--dyo-faint);stroke-width:2;stroke-dasharray:4 6;}
+.dyo .dyo-activation{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-notebox{fill:var(--dyo-nfill);stroke:var(--dyo-faint);stroke-width:1.5;}
+.dyo .dyo-solid{stroke:var(--dyo-text);stroke-width:2;}
+.dyo .dyo-dash{stroke:var(--dyo-dash);stroke-width:2;stroke-dasharray:8 6;}
+.dyo .dyo-green{stroke:var(--dyo-green);stroke-width:2.5;}
+.dyo .dyo-plot{stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-plot-dash{stroke:var(--dyo-dash);stroke-width:3;stroke-dasharray:10 7;}
+.dyo .dyo-axis{stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-mk-text{fill:var(--dyo-text);}
+.dyo .dyo-mk-muted{fill:var(--dyo-dash);}
+.dyo .dyo-mk-green{fill:var(--dyo-green);}
+.dyo .dyo-step{fill:var(--dyo-green);stroke:none;}
+.dyo .dyo-diamond{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-terminal{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo text{fill:var(--dyo-text);}
+.dyo .t-title{font-size:23.8px;font-weight:700;}
+.dyo .t-gtitle{font-size:23.8px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-name{font-size:21.4px;font-weight:700;}
+.dyo .t-gname{font-size:21.4px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-body{font-size:20.2px;}
+.dyo .t-sub{font-size:19.0px;fill:var(--dyo-muted);}
+.dyo .t-label{font-size:19.0px;fill:var(--dyo-muted);}
+.dyo .t-label-strong{font-size:19.0px;}
+.dyo .t-italic{font-size:19.0px;font-style:italic;fill:var(--dyo-muted);}
+.dyo .t-mono{font-size:19.0px;font-family:"JetBrains Mono",ui-monospace,Menlo,monospace;}
+.dyo .t-section{font-size:19.0px;font-weight:700;letter-spacing:0.06em;fill:var(--dyo-gtext);}
+.dyo .t-small{font-size:19.0px;fill:var(--dyo-muted);}
+.dyo .t-step{font-size:19.0px;font-weight:700;fill:#FFFFFF;}
+</style>
+<defs>
+<marker id="ah-solid" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-text"/></marker>
+<marker id="ah-dash" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-muted"/></marker>
+<marker id="ah-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-green"/></marker>
+</defs>
+<g transform="scale(0.840000)">
+<rect x="36" y="30" width="166.4" height="86" class="dyo-gbox"/>
+<text x="119.2" y="80.5" text-anchor="middle" class="t-gname">FRONTEND</text>
+<polyline points="119.2,116 119.2,760" class="dyo-lifeline"/>
+<rect x="226.4" y="30" width="166.4" height="86" class="dyo-gbox"/>
+<text x="309.6" y="64.5" text-anchor="middle" class="t-gname">PREFILL</text>
+<text x="309.6" y="96.5" text-anchor="middle" class="t-sub">Router</text>
+<polyline points="309.6,116 309.6,760" class="dyo-lifeline"/>
+<rect x="416.8" y="30" width="166.4" height="86" class="dyo-gbox"/>
+<text x="500" y="64.5" text-anchor="middle" class="t-gname">PREFILL</text>
+<text x="500" y="96.5" text-anchor="middle" class="t-sub">Worker</text>
+<polyline points="500,116 500,760" class="dyo-lifeline"/>
+<rect x="607.2" y="30" width="166.4" height="86" class="dyo-gbox"/>
+<text x="690.4" y="64.5" text-anchor="middle" class="t-gname">DECODE</text>
+<text x="690.4" y="96.5" text-anchor="middle" class="t-sub">Router</text>
+<polyline points="690.4,116 690.4,760" class="dyo-lifeline"/>
+<rect x="797.6" y="30" width="166.4" height="86" class="dyo-gbox"/>
+<text x="880.8" y="64.5" text-anchor="middle" class="t-gname">DECODE</text>
+<text x="880.8" y="96.5" text-anchor="middle" class="t-sub">Worker</text>
+<polyline points="880.8,116 880.8,760" class="dyo-lifeline"/>
+<polyline points="123.2,190 303.6,190" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="157.067" cy="173" r="17.8571" class="dyo-step"/>
+<text x="157.067" y="180.143" text-anchor="middle" class="t-step">1</text>
+<text x="222.4" y="180" text-anchor="middle" class="t-label-strong">Request</text>
+<polyline points="313.6,226 361.6,226 361.6,262 317.6,262" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="389.6" cy="244" r="17.8571" class="dyo-step"/>
+<text x="389.6" y="251.143" text-anchor="middle" class="t-step">2</text>
+<text x="411.6" y="251" text-anchor="start" class="t-label-strong">Pick a prefill worker</text>
+<polyline points="313.6,310 361.6,310 361.6,346 317.6,346" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="389.6" cy="328" r="17.8571" class="dyo-step"/>
+<text x="389.6" y="335.143" text-anchor="middle" class="t-step">3</text>
+<text x="411.6" y="335" text-anchor="start" class="t-label-strong">Derive decode constraint</text>
+<text x="411.6" y="362" text-anchor="start" class="t-italic">e.g. zone=us-east-1a</text>
+<polyline points="313.6,444 494,444" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="347.467" cy="427" r="17.8571" class="dyo-step"/>
+<text x="347.467" y="434.143" text-anchor="middle" class="t-step">4</text>
+<text x="412.8" y="434" text-anchor="middle" class="t-label-strong">Prefill</text>
+<polyline points="496,506 315.6,506" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="296.99" cy="489" r="17.8571" class="dyo-step"/>
+<text x="296.99" y="496.143" text-anchor="middle" class="t-step">5</text>
+<text x="412.8" y="496" text-anchor="middle" class="t-label-strong">Transfer metadata</text>
+<polyline points="313.6,568 684.4,568" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="341.714" cy="551" r="17.8571" class="dyo-step"/>
+<text x="341.714" y="558.143" text-anchor="middle" class="t-step">6</text>
+<text x="508" y="558" text-anchor="middle" class="t-label-strong">Decode request + constraint</text>
+<polyline points="694.4,630 874.8,630" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="662.648" cy="613" r="17.8571" class="dyo-step"/>
+<text x="662.648" y="620.143" text-anchor="middle" class="t-step">7</text>
+<text x="793.6" y="620" text-anchor="middle" class="t-label-strong">Decode (same island)</text>
+<rect x="607.2" y="658" width="356.8" height="82" rx="4" class="dyo-notebox"/>
+<text x="785.6" y="692" text-anchor="middle" class="t-small">required: same island only</text>
+<text x="785.6" y="718" text-anchor="middle" class="t-small">preferred: same island first</text>
+</g>
+</svg>

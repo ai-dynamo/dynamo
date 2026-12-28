@@ -87,13 +87,41 @@ Input files are limited to 200 MiB in this profile; for larger workloads, split 
 
 File transfers also have a 600-second maximum lifetime (`DYN_BATCH_FILE_TRANSFER_TIMEOUT_SECS`). The frontend closes the connection when a transfer expires, even if the client stops consuming an HTTP/2 response. This also interrupts other HTTP/2 streams sharing that connection. Reconnect before retrying reads; for interrupted uploads or job creation, check whether the operation succeeded before resubmitting. Size the limit for your file sizes and network speed. Stalled socket writes have a separate 120-second limit (`DYN_HTTP_WRITE_IDLE_TIMEOUT_SECS`).
 
+## Recover an accepted job
+
+Keep the batch ID returned by `POST /v1/batches`. `run_example.py` prints it as soon as the service accepts the job. If the submission client disconnects or stops, use that ID with the same endpoint and tenant to collect its results:
+
+```bash
+python3 run_example.py --base-url http://localhost:8000 \
+  --tenant dynamo-batch-example \
+  --job-id batch-REPLACE-WITH-ACCEPTED-ID \
+  --output-dir ./recovered-job --wait --timeout-seconds 600
+```
+
+Use a new output directory for each collection attempt. Recovery sends only GET requests. It does not upload input, submit another job, cancel work, or retry failed inference. The service must still retain the job and its files. The example uses the development credentials described above.
+
+The collector saves the job status and any available output and error files. It streams result files in 1 MiB chunks to private temporary files and renames them after each download completes. It checks the advertised content length when present and rejects HTTP framing errors. Failed downloads leave no final result file, and the collector still attempts the other file within the remaining timeout. Downloads without a content length or chunked framing end at connection close, which cannot distinguish a complete result from an interrupted one.
+
+The directory is private to your user, and the files have owner-only permissions. Keep the directory private because model outputs and diagnostics can contain input data. Without `--wait`, collection takes one status snapshot. With `--wait`, it polls until the job reaches a terminal state or the timeout expires. HTTP timeouts bound socket waits, so a response that keeps sending data can take longer than the polling timeout. Inspect the saved status even when collection fails.
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | The job reached `completed` and collection succeeded. Individual requests can still have errors. |
+| `1` | Collection failed, including a timeout or file download failure. Inspect any saved diagnostics. |
+| `2` | The job reached `failed`, `expired`, or `cancelled`, and collection succeeded. |
+| `3` | The job is still pending and `--wait` was not set. |
+
+A completed job alone does not prove that every page parsed successfully. Reconcile each submitted `custom_id` with its output or error, inspect response status and `finish_reason`, and account for empty and failed pages. Some Gateway versions return `errors: null` for rejected input. This collector preserves what the service returns but cannot reconstruct missing diagnostics.
+
+Recovery retrieves raw Batch results. The Curator client owns PDF preparation, parsing model responses, and writing Parquet. This command does not regenerate Parquet or resume those client-side stages. It also does not establish worker or Processor restart guarantees, exactly-once execution, or inference speedups.
+
 ## Tune concurrency and result delivery
 
 This example already dispatches requests concurrently. The profile's `asyncConcurrency` setting defaults to `64` per Async replica. The two-request demo checks that submission and retrieval work; its one-second status polling doesn't make inference run one request at a time.
 
 ### Adjust inference concurrency
 
-Use `asyncConcurrency` to change how many requests each Async replica can dispatch. Include all replicas that share the same inference pool when choosing a limit. The model may run fewer requests because of its own limits, a dispatch gate or a lack of queued work.
+Use `asyncConcurrency` to change how many requests each Async replica can dispatch. Include all replicas that share the same inference pool when choosing a limit. The model may run fewer requests because of its own limits, a dispatch gate or a lack of queued work. Queued work can exceed this limit, and closing the readiness gate does not cancel requests already in flight.
 
 To compare `32` with the existing `64`, copy your storage-configured profile and render a new values file:
 
@@ -148,3 +176,56 @@ If `model` is a served alias, also set `readinessModel` to the primary served na
 For error and cancellation examples, run `run_example.py` without `--success-only`. Cancelling a job does not interrupt inference requests already accepted by Dynamo.
 
 Keep inference workers ready for this example. Async checks model readiness before dispatching requests, but this chart does not add backlog-driven Planner scaling or scale-from-zero.
+
+## Run Nemotron Parse 3.5
+
+> [!WARNING]
+> This section is a reference setup, not a validated deployment. It ran end to end only on single machines, with Dynamo 1.7.0 and Docker-hosted workers. It has not run on a Kubernetes cluster or an operator-managed DGD. It has not run on the vLLM version in this checkout, and the published Parse model plugin refuses to start on vLLM 0.33 or later unless you patch it as described below.
+
+`profile-parse.yaml` connects Batch to a Nemotron Parse 3.5 DGD that you deploy separately; this example doesn't include a Parse DGD. The setup below was tested with model revision `62cb1e4ba153d113ff64aaf2be6e068c377cf53c`, the `nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.0` image (vLLM 0.33.0) for the frontend and workers, and Docker-hosted workers. Runs of up to 769 pages used Batch Gateway v1.0.1 and Async v1.0.0; with the versions this chart pins, Parse was tested only on small runs.
+
+The model's vLLM plugin (the `nemotron-parse` package in the model repository) must be installed in the worker image. At the tested revision it checks for vLLM `>=0.25.0,<0.33`, transformers `>=5.14.1,<5.20` and huggingface-hub `>=1.24.0,<2`, and stops the worker if any version is outside its range. On vLLM 0.33.0 the plugin needs two changes: widen the vLLM bound, and make its `SpeculativeConfig.hf_config_override` wrapper accept and forward the extra arguments that vLLM 0.33 passes.
+
+Mount `nemotron-parse-chat-template.jinja` into the worker and start it with the model's reference settings plus the Dynamo-specific ones:
+
+```bash
+python3 -m dynamo.vllm \
+  --model nvidia/Nemotron-3.5-Parse \
+  --revision 62cb1e4ba153d113ff64aaf2be6e068c377cf53c \
+  --served-model-name nvidia/Nemotron-3.5-Parse \
+  --trust-remote-code \
+  --dtype bfloat16 \
+  --distributed-executor-backend uni \
+  --max-model-len 16384 \
+  --max-num-seqs 192 \
+  --max-num-batched-tokens 16384 \
+  --no-enable-prefix-caching \
+  --limit-mm-per-prompt '{"image":1}' \
+  --enable-multimodal \
+  --custom-jinja-template /path/to/nemotron-parse-chat-template.jinja
+```
+
+- `--served-model-name nvidia/Nemotron-3.5-Parse`: clients such as NeMo Retriever choose the Parse 3.5 request format from this name. The profile's `model` must match it.
+- `--enable-multimodal`: without it, requests with images fail with HTTP 400.
+- `--custom-jinja-template`: the frontend tokenizes the prompt itself, and the template shipped with the model only echoes text content, so vLLM fails the request with HTTP 500. The template in this directory emits `<pad>\n` for the image, then the text, which matches the prompt that `vllm serve` builds.
+- On H100 GPUs, the model's serving guide also adds `--attention-config '{"flash_attn_version":3}'`. Leave it out on GPUs without FlashAttention 3 support, such as L40S. Lower `--max-num-seqs` if the GPU has less memory.
+
+Add `--batch-gateway-url` to the frontend as described in [Use an Existing DGD](#use-an-existing-dgd). The profile targets a DGD named `nemotron-parse` in the `dynamo-batch-parse` namespace; change both to match your deployment, and install the release in the same namespace. Create the `dynamo-batch-storage` Secret in that namespace as described in [Set Up](#set-up), with a metadata database that other DGDs don't use. Set the bucket and access key ID in `profile-parse.yaml`, then render and install the release from this directory:
+
+```bash
+helm dependency build chart
+python3 render_values.py profile-parse.yaml --output-dir /tmp/dynamo-batch-parse-values
+helm upgrade --install parse-batch ./chart \
+  --namespace dynamo-batch-parse \
+  --values /tmp/dynamo-batch-parse-values/dynamo-batch-values.yaml --wait --timeout 5m
+```
+
+Build Batch input files with these limits in mind. The sizes below come from pages rendered at up to 1664x2048 pixels; clients that send smaller images produce smaller requests.
+
+- Send one page image per request. A page request is about 1 MB of JSONL; the largest tested page was 8.4 MB.
+- 64 pages per input file kept every tested file under the 200 MiB limit; the largest was 132 MB. Limit each file by bytes as well as by page count.
+- Check each result's `finish_reason`. In a 769-page public test set, 2–4% of pages, mostly dense scans, reached the token limit (`"length"`).
+
+The chart sets a 2 GiB Async memory limit for every profile, because Async holds request bodies while they are in flight. In testing with Async v1.0.0, the 512 MiB default stopped Async with out-of-memory errors at `asyncConcurrency` 64 on a set of scanned and image-heavy PDFs, and at 128 on the full test set. Peak use at 64 was 546 MiB. Raise the limit further if you raise concurrency.
+
+If the frontend becomes unreachable while a job runs, for example during a restart, Async does not retry the failed connections. The error file reports those requests with an empty `custom_id`, so they can't be matched to your input, and with Batch Gateway v1.0.1 the job still finishes as `completed`. Compare the output file's `custom_id` values with your input and resubmit the requests that have no successful result. With the pinned Batch Gateway 0.6.0, requests cancelled after dispatch also return an empty `custom_id`.

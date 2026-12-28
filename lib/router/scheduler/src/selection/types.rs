@@ -49,11 +49,13 @@ pub struct SelectionWorkerConfig {
     pub data_parallel_size: u32,
     pub max_num_batched_tokens: Option<u64>,
     pub total_kv_blocks: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_num_seqs: Option<u64>,
     /// Host-pinned capacity, in KV blocks, of each rank's attached cache owner (KVCR instance).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_owner_capacity_blocks: Option<u64>,
     pub stable_routing_id: Option<String>,
-    pub is_eagle: Option<bool>,
+    pub lookahead_tokens: Option<u32>,
     #[serde(default)]
     pub taints: HashSet<String>,
     #[serde(default)]
@@ -93,6 +95,10 @@ impl WorkerConfigLike for SelectionWorkerConfig {
 
     fn total_kv_blocks(&self) -> Option<u64> {
         self.total_kv_blocks
+    }
+
+    fn max_num_seqs(&self) -> Option<u64> {
+        self.max_num_seqs
     }
 
     fn cache_owner_capacity_blocks(&self) -> Option<u64> {
@@ -160,9 +166,11 @@ pub struct WorkerCatalogRecord {
     pub max_num_batched_tokens: Option<u64>,
     pub total_kv_blocks: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_num_seqs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_owner_capacity_blocks: Option<u64>,
     pub stable_routing_id: Option<String>,
-    pub is_eagle: Option<bool>,
+    pub lookahead_tokens: Option<u32>,
     #[serde(default)]
     pub taints: HashSet<String>,
     #[serde(default)]
@@ -172,6 +180,9 @@ pub struct WorkerCatalogRecord {
     pub kv_transfer_preferred_weight: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub router_hint_worker_type: Option<String>,
+    /// Role advertised only to selectors that resolve engine-native transfer IDs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router_hint_native_ids_worker_type: Option<String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub router_hint_source_control_endpoints: HashMap<u32, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -180,6 +191,8 @@ pub struct WorkerCatalogRecord {
     /// (SGLang after sgl-project/sglang#43043). Unset means a legacy source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_owned_mm_identity: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mm_request_cache_scope: Option<bool>,
     /// The KV event source sends one remove per block however many times it stored
     /// the block (SGLang). Unset means a remove per store (vLLM).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -204,18 +217,21 @@ impl WorkerCatalogRecord {
             data_parallel_size: req.data_parallel_size,
             max_num_batched_tokens: req.max_num_batched_tokens,
             total_kv_blocks: req.total_kv_blocks,
+            max_num_seqs: req.max_num_seqs,
             cache_owner_capacity_blocks: req.cache_owner_capacity_blocks,
             stable_routing_id: req.stable_routing_id,
-            is_eagle: req.is_eagle,
+            lookahead_tokens: req.lookahead_tokens,
             taints: req.taints,
             topology_domains: req.topology_domains,
             kv_transfer_domain: req.kv_transfer_domain,
             kv_transfer_enforcement: req.kv_transfer_enforcement,
             kv_transfer_preferred_weight: req.kv_transfer_preferred_weight,
             router_hint_worker_type: req.router_hint_worker_type,
+            router_hint_native_ids_worker_type: req.router_hint_native_ids_worker_type,
             router_hint_source_control_endpoints: req.router_hint_source_control_endpoints,
             kv_event_source_mode: req.kv_event_source_mode,
             engine_owned_mm_identity: req.engine_owned_mm_identity,
+            mm_request_cache_scope: req.mm_request_cache_scope,
             idempotent_stores: req.idempotent_stores,
             not_schedulable_reasons: Vec::new(),
         }
@@ -246,15 +262,20 @@ impl WorkerCatalogRecord {
             data_parallel_size: self.dp_size(),
             max_num_batched_tokens: self.max_num_batched_tokens,
             total_kv_blocks: self.total_kv_blocks,
+            max_num_seqs: self.max_num_seqs,
             cache_owner_capacity_blocks: self.cache_owner_capacity_blocks,
             stable_routing_id: self.stable_routing_id.clone(),
-            is_eagle: self.is_eagle,
+            lookahead_tokens: self.lookahead_tokens,
             taints: self.taints.clone(),
             topology_domains: self.topology_domains.clone(),
             kv_transfer_domain: self.kv_transfer_domain.clone(),
             kv_transfer_enforcement: self.kv_transfer_enforcement,
             kv_transfer_preferred_weight: self.kv_transfer_preferred_weight,
-            router_hint_worker_type: self.router_hint_worker_type.clone(),
+            router_hint_worker_type: self
+                .router_hint_native_ids_worker_type
+                .as_ref()
+                .or(self.router_hint_worker_type.as_ref())
+                .cloned(),
             router_hint_source_control_endpoints: self.router_hint_source_control_endpoints.clone(),
             kv_event_source_mode: self.kv_event_source_mode.clone(),
             kv_transfer_keys: Default::default(),
@@ -309,18 +330,21 @@ impl Default for WorkerRequest {
             data_parallel_size: None,
             max_num_batched_tokens: None,
             total_kv_blocks: None,
+            max_num_seqs: None,
             cache_owner_capacity_blocks: None,
             stable_routing_id: None,
-            is_eagle: None,
+            lookahead_tokens: None,
             taints: HashSet::new(),
             topology_domains: HashMap::new(),
             kv_transfer_domain: None,
             kv_transfer_enforcement: None,
             kv_transfer_preferred_weight: None,
             router_hint_worker_type: None,
+            router_hint_native_ids_worker_type: None,
             router_hint_source_control_endpoints: HashMap::new(),
             kv_event_source_mode: None,
             engine_owned_mm_identity: None,
+            mm_request_cache_scope: None,
             idempotent_stores: None,
         }
     }
@@ -343,11 +367,12 @@ pub struct WorkerRequest {
     pub data_parallel_size: Option<u32>,
     pub max_num_batched_tokens: Option<u64>,
     pub total_kv_blocks: Option<u64>,
+    pub max_num_seqs: Option<u64>,
     /// Host-pinned capacity, in KV blocks, of each rank's attached cache owner (KVCR instance).
     pub cache_owner_capacity_blocks: Option<u64>,
     pub stable_routing_id: Option<String>,
-    #[serde(default, deserialize_with = "strict_bool")]
-    pub is_eagle: Option<bool>,
+    #[serde(alias = "is_eagle")]
+    pub lookahead_tokens: Option<u32>,
     #[serde(default)]
     pub taints: HashSet<String>,
     #[serde(default)]
@@ -359,6 +384,9 @@ pub struct WorkerRequest {
     /// worker as able to consume router hints.
     #[serde(default)]
     pub router_hint_worker_type: Option<String>,
+    /// Role advertised only to selectors that resolve engine-native transfer IDs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router_hint_native_ids_worker_type: Option<String>,
     /// Per-global-DP-rank KV control endpoints this worker can serve hints from.
     #[serde(default)]
     pub router_hint_source_control_endpoints: HashMap<u32, String>,
@@ -368,6 +396,8 @@ pub struct WorkerRequest {
     /// (SGLang after sgl-project/sglang#43043). Unset means a legacy source.
     #[serde(default, deserialize_with = "strict_bool")]
     pub engine_owned_mm_identity: Option<bool>,
+    #[serde(default, deserialize_with = "strict_bool")]
+    pub mm_request_cache_scope: Option<bool>,
     /// The KV event source sends one remove per block however many times it stored
     /// the block (SGLang). Unset means a remove per store (vLLM).
     #[serde(default, deserialize_with = "strict_bool")]
@@ -385,9 +415,10 @@ pub struct WorkerPatchRequest {
     pub data_parallel_size: Option<u32>,
     pub max_num_batched_tokens: Option<u64>,
     pub total_kv_blocks: Option<u64>,
+    pub max_num_seqs: Option<u64>,
     pub stable_routing_id: Option<String>,
-    #[serde(default, deserialize_with = "strict_bool")]
-    pub is_eagle: Option<bool>,
+    #[serde(alias = "is_eagle")]
+    pub lookahead_tokens: Option<u32>,
     pub taints: Option<HashSet<String>>,
     pub topology_domains: Option<HashMap<String, String>>,
     pub kv_transfer_domain: Option<String>,
@@ -395,12 +426,17 @@ pub struct WorkerPatchRequest {
     pub kv_transfer_preferred_weight: Option<f32>,
     #[serde(default)]
     pub router_hint_worker_type: Option<String>,
+    /// Role advertised only to selectors that resolve engine-native transfer IDs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router_hint_native_ids_worker_type: Option<String>,
     #[serde(default)]
     pub router_hint_source_control_endpoints: Option<HashMap<u32, String>>,
     #[serde(default)]
     pub kv_event_source_mode: Option<String>,
     #[serde(default, deserialize_with = "strict_bool")]
     pub engine_owned_mm_identity: Option<bool>,
+    #[serde(default, deserialize_with = "strict_bool")]
+    pub mm_request_cache_scope: Option<bool>,
     #[serde(default, deserialize_with = "strict_bool")]
     pub idempotent_stores: Option<bool>,
 }
@@ -437,11 +473,14 @@ impl WorkerCatalogRecord {
         if patch.total_kv_blocks.is_some() {
             self.total_kv_blocks = patch.total_kv_blocks;
         }
+        if patch.max_num_seqs.is_some() {
+            self.max_num_seqs = patch.max_num_seqs;
+        }
         if patch.stable_routing_id.is_some() {
             self.stable_routing_id = patch.stable_routing_id;
         }
-        if patch.is_eagle.is_some() {
-            self.is_eagle = patch.is_eagle;
+        if patch.lookahead_tokens.is_some() {
+            self.lookahead_tokens = patch.lookahead_tokens;
         }
         if let Some(taints) = patch.taints {
             self.taints = taints;
@@ -458,8 +497,11 @@ impl WorkerCatalogRecord {
         if patch.kv_transfer_preferred_weight.is_some() {
             self.kv_transfer_preferred_weight = patch.kv_transfer_preferred_weight;
         }
-        if patch.router_hint_worker_type.is_some() {
+        if patch.router_hint_worker_type.is_some()
+            || patch.router_hint_native_ids_worker_type.is_some()
+        {
             self.router_hint_worker_type = patch.router_hint_worker_type;
+            self.router_hint_native_ids_worker_type = patch.router_hint_native_ids_worker_type;
         }
         if let Some(endpoints) = patch.router_hint_source_control_endpoints {
             self.router_hint_source_control_endpoints = endpoints;
@@ -469,6 +511,9 @@ impl WorkerCatalogRecord {
         }
         if patch.engine_owned_mm_identity.is_some() {
             self.engine_owned_mm_identity = patch.engine_owned_mm_identity;
+        }
+        if patch.mm_request_cache_scope.is_some() {
+            self.mm_request_cache_scope = patch.mm_request_cache_scope;
         }
         if patch.idempotent_stores.is_some() {
             self.idempotent_stores = patch.idempotent_stores;
@@ -497,8 +542,8 @@ macro_rules! inline_prompt_wire {
             lora_name: Option<String>,
             #[serde(default, rename = "cache_salt")]
             cache_namespace: Option<String>,
-            #[serde(default, deserialize_with = "strict_bool")]
-            is_eagle: Option<bool>,
+            #[serde(alias = "is_eagle")]
+            lookahead_tokens: Option<u32>,
         }
 
         impl From<$wire> for $target {
@@ -514,7 +559,7 @@ macro_rules! inline_prompt_wire {
                         isl_tokens: wire.isl_tokens,
                         lora_name: wire.lora_name,
                         cache_namespace: wire.cache_namespace,
-                        is_eagle: wire.is_eagle,
+                        lookahead_tokens: wire.lookahead_tokens,
                     },
                 }
             }
@@ -523,7 +568,7 @@ macro_rules! inline_prompt_wire {
 }
 
 /// A boolean or null, nothing else. A typed `bool` field would let pythonize coerce any
-/// truthy object, so `"is_eagle": "false"` would enable Eagle hashing.
+/// truthy object, so `"idempotent_stores": "false"` would read as true.
 fn strict_bool<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<bool>, D::Error> {
     struct StrictBool;
 
@@ -909,6 +954,51 @@ pub struct WorkerLoadInspection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn versioned_hint_role_survives_worker_registration_upgrade_and_rollback() {
+        let request: WorkerRequest = serde_json::from_value(serde_json::json!({
+            "worker_id": 42,
+            "endpoint": "http://worker:8000",
+            "router_hint_worker_type": "decode",
+            "router_hint_source_control_endpoints": {"0": "tcp://worker:5600"}
+        }))
+        .unwrap();
+        let mut record = WorkerCatalogRecord::new(request);
+        let assert_source = |record: &WorkerCatalogRecord| {
+            let config = record.scheduler_config().unwrap();
+            let source = config.kv_hint_transfer_metadata_for_dp_rank(0).unwrap();
+            assert_eq!(source.worker_type, "decode");
+            assert_eq!(source.source_control_endpoint, Some("tcp://worker:5600"));
+        };
+        assert_source(&record);
+
+        let apply = |record: &mut WorkerCatalogRecord, patch| {
+            record.apply_patch(serde_json::from_value(patch).unwrap());
+        };
+        // An old selector reads only router_hint_worker_type. An empty role
+        // explicitly withdraws the previously advertised transfer capability.
+        apply(
+            &mut record,
+            serde_json::json!({
+                "router_hint_worker_type": "",
+                "router_hint_native_ids_worker_type": "decode"
+            }),
+        );
+        assert_source(&record);
+        let wire = serde_json::to_value(&record).unwrap();
+        assert_eq!(wire["router_hint_worker_type"], "");
+        assert_eq!(wire["router_hint_native_ids_worker_type"], "decode");
+
+        apply(
+            &mut record,
+            serde_json::json!({"router_hint_worker_type": "decode"}),
+        );
+        assert_source(&record);
+        let wire = serde_json::to_value(&record).unwrap();
+        assert_eq!(wire["router_hint_worker_type"], "decode");
+        assert!(wire.get("router_hint_native_ids_worker_type").is_none());
+    }
 
     #[test]
     fn select_request_deserializes_structured_session_context() {

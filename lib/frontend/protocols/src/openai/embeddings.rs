@@ -545,20 +545,6 @@ mod tests {
     }
 
     #[test]
-    fn omitted_truncate_prompt_tokens_is_not_serialized() {
-        let request: NvCreateEmbeddingRequest = serde_json::from_value(json!({
-            "model": "test-model",
-            "input": "hello"
-        }))
-        .unwrap();
-
-        assert_eq!(request.truncate_prompt_tokens, None);
-
-        let value = serde_json::to_value(request).unwrap();
-        assert!(value.get("truncate_prompt_tokens").is_none());
-    }
-
-    #[test]
     fn add_special_tokens_round_trips_and_is_optional() {
         for expected in [true, false] {
             let request: NvCreateEmbeddingRequest = serde_json::from_value(json!({

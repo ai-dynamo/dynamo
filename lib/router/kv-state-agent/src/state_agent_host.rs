@@ -8,6 +8,7 @@ use std::{collections::HashMap, sync::Arc};
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
+#[cfg(test)]
 use dynamo_kv_indexer::host::RouterHintSourceMetadata;
 use dynamo_router_protocol::identity::CacheOwnerId;
 use dynamo_runtime::{
@@ -34,7 +35,7 @@ use dynamo_state_sync::direct_zmq_sub_pool::{DirectZmqSubPool, KV_ZMQ_RCVHWM};
 use dynamo_state_sync::membership::kv_state_agent::{
     KV_STATE_ATTACHMENT_INTENT_TOPIC_V2, KV_STATE_EVENT_TOPIC_V2, KV_STATE_HOST_TOPIC_V2,
     KvStateAttachmentIntent, KvStateHostAdvertisement, KvStateHostControlRequest,
-    KvStateHostStatus, KvStateIngressProtocol,
+    KvStateHostStatus, KvStateIngressProtocol, RouterHintAdvertisement,
 };
 
 use crate::state_agent::{
@@ -145,7 +146,7 @@ struct HostedSlot {
     ingress_protocol: KvStateIngressProtocol,
     process_local_inventory: bool,
     /// The transfer endpoint the slot's source advertises.
-    router_hint_source: Option<RouterHintSourceMetadata>,
+    router_hint_source: RouterHintAdvertisement,
 }
 
 impl HostedSlot {
@@ -164,6 +165,7 @@ impl HostedSlot {
         let process_local = intent.has_process_local_inventory();
         self.matches(intent)
             && (self.process_local_inventory != process_local
+                || self.router_hint_source.requires_native_ids() != intent.router_hint_source.requires_native_ids()
                 // An engine-local source names its own engine's transfer endpoint.
                 || (process_local && self.router_hint_source != intent.router_hint_source))
     }
@@ -756,6 +758,7 @@ async fn reconcile_owner(
                 image_token_id: intent.image_token_id,
                 video_token_id: intent.video_token_id,
                 engine_owned_mm_identity: intent.engine_owned_mm_identity,
+                mm_request_cache_scope: intent.mm_request_cache_scope,
                 ingress_protocol: intent.ingress_protocol,
             },
         })
@@ -910,7 +913,7 @@ mod tests {
                         kv_block_size: 64,
                         ingress_protocol: KvStateIngressProtocol::SglangHiCacheV1,
                         process_local_inventory: true,
-                        router_hint_source: None,
+                        router_hint_source: Default::default(),
                     },
                 );
             }
@@ -1128,8 +1131,9 @@ mod tests {
             image_token_id: None,
             video_token_id: None,
             engine_owned_mm_identity: false,
+            mm_request_cache_scope: false,
             process_local_inventory: false,
-            router_hint_source: None,
+            router_hint_source: Default::default(),
         }
     }
 
@@ -1159,17 +1163,27 @@ mod tests {
             router_hint_source: original.router_hint_source.clone(),
         };
         let mut upgraded = original.clone();
-        upgraded.router_hint_source = Some(RouterHintSourceMetadata {
-            source_control_endpoint: "tcp://persistent-owner:23280".to_string(),
-            worker_type: "prefill".to_string(),
-            topology_domains: Default::default(),
-        });
+        upgraded.router_hint_source = RouterHintAdvertisement::new(
+            Some(RouterHintSourceMetadata {
+                source_control_endpoint: "tcp://persistent-owner:23280".to_string(),
+                worker_type: "prefill".to_string(),
+                topology_domains: Default::default(),
+            }),
+            false,
+        );
 
         assert!(slot.matches(&original));
         assert!(slot.matches(&upgraded));
         // A durable slot keeps its agent, and so its inventory, across a hint change.
         assert!(!slot.is_superseded_by(&original));
         assert!(!slot.is_superseded_by(&upgraded));
+
+        // A durable source must also withdraw the old hint endpoint when its
+        // producer starts publishing canonical event IDs.
+        let mut canonical = upgraded.clone();
+        canonical.router_hint_source =
+            RouterHintAdvertisement::new(upgraded.router_hint_source.metadata().cloned(), true);
+        assert!(slot.is_superseded_by(&canonical));
 
         // A changed lifetime needs a new source, in either direction.
         let mut engine_local = original.clone();
@@ -1192,12 +1206,15 @@ mod tests {
 
     #[tokio::test]
     async fn superseded_slot_is_rebuilt_from_the_claiming_intent() {
-        let hint = |host: &str| {
-            Some(RouterHintSourceMetadata {
-                source_control_endpoint: format!("tcp://{host}:23280"),
-                worker_type: "aggregated".to_string(),
-                topology_domains: Default::default(),
-            })
+        let hint = |host: &str, canonical: bool| {
+            RouterHintAdvertisement::new(
+                Some(RouterHintSourceMetadata {
+                    source_control_endpoint: format!("tcp://{host}:23280"),
+                    worker_type: "aggregated".to_string(),
+                    topology_domains: Default::default(),
+                }),
+                canonical,
+            )
         };
         // A worker upgraded under a running host declares a new lifetime after
         // its old intent is gone; a replacement pod overlaps the pod it replaces.
@@ -1214,13 +1231,14 @@ mod tests {
             );
             first.raw_zmq_endpoint = raw.endpoint().to_string();
             first.process_local_inventory = overlap;
-            first.router_hint_source = hint("old-pod");
+            first.router_hint_source = hint("old-pod", false);
             let mut second = first.clone();
             second.producer_instance = instance("producer", 12);
             second.worker = WorkerWithDpRank::new(18, 4);
             second.intent_incarnation = 102;
             second.process_local_inventory = true;
-            second.router_hint_source = hint("new-pod");
+            second.mm_request_cache_scope = true;
+            second.router_hint_source = hint("new-pod", true);
             let owner = first.cache_owner_id;
             let claims = |intents: &[&KvStateAttachmentIntent]| {
                 let claims: HashMap<_, _> = intents
@@ -1296,6 +1314,12 @@ mod tests {
                 "the superseded source must be withdrawn"
             );
             assert_eq!(advertised[0].publisher_id, agent.identity().publisher_id);
+            let wire = serde_json::to_value(&advertised[0]).unwrap();
+            assert!(wire.get("router_hint_source").is_none());
+            assert_eq!(
+                wire["router_hint_native_ids_source"]["source_control_endpoint"],
+                "tcp://new-pod:23280"
+            );
             assert_eq!(advertised[0].router_hint_source, second.router_hint_source);
             agent.shutdown().await.unwrap();
         }

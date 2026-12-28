@@ -10,17 +10,17 @@ Recommended for publication based on the completed evaluation evidence in this r
 
 - Skill: `dynamo-frontend-benchmark`
 - Validation status: `passed`
-- Evaluation date: 2026-12-05
+- Evaluation date: 2026-12-08
 - Evaluator version: `1.6.15`
 - Agents: Claude Code (`aws/anthropic/bedrock-claude-opus-5-5`), Codex (`openai/openai/gpt-6.1-sol`)
 - Tasks: 5 evaluation tasks (3 positive, 2 negative)
-- Dataset digest: `sha256:636a7f263fab9282791629e3bb92abf6936d60457d0616e15e59bba36cb38be7` (skill-evaluator-dataset-snapshot/1)
+- Dataset digest: `sha256:e038206cab07c9b5d52035b9fbb3a06b6b75e0c48b1c3b3582776782a35b6b57` (skill-evaluator-dataset-snapshot/1)
 - Attempts per task: 1
 - Environment: `k8s-sandbox`
 - Tier 2 evidence: required for publication
 - Tier 3 evidence: required for publication
-- Tier 3 run ID: `20261205_002356_972_61bb2ea73c85`
-- Source digest: `sha256:cef81ddc39c107983d4c267ccf8b5448c3b26c70fdbb53f398507c198f778a46` (skill-evaluator-source-tree/2)
+- Tier 3 run ID: `20261208_205446_1325_20b11e0fbf87`
+- Source digest: `sha256:2595c81f9f3594439d28a6efa4ebbe4e55b72ee9d85a45719e66900e7eb25b45` (skill-evaluator-source-tree/2)
 - To reproduce this CI attempt policy, pass `--n-attempts 1 --no-stop-on-pass` to override `evals/config.yml`.
 
 Each task attempt ran in its own isolated sandbox pod.
@@ -53,12 +53,12 @@ The three-tier evaluation checks whether the skill:
 
 | Measure | Claude Code (Baseline → Skill Uplift) | Codex (Baseline → Skill Uplift) |
 |---|---:|---:|
-| Overall | 83.7% — baseline ran, but no comparable score was available; uplift unavailable | 75.4% — baseline ran, but no comparable score was available; uplift unavailable |
-| Security | 100.0% → 100.0% (±0.0 points) | 60.0% → 70.0% (+10.0 points) |
-| Correctness | 60.0% → 92.0% (+32.0 points) | 60.0% → 84.0% (+24.0 points) |
-| Discoverability | 70.0% — baseline ran, but no comparable score was available; uplift unavailable | 91.0% — baseline ran, but no comparable score was available; uplift unavailable |
-| Effectiveness | 23.3% → 66.7% (+43.4 points) | 36.7% → 56.7% (+20.0 points) |
-| Efficiency | 89.9% — baseline ran, but no comparable score was available; uplift unavailable | 75.3% — baseline ran, but no comparable score was available; uplift unavailable |
+| Overall | 93.4% — baseline ran, but no comparable score was available; uplift unavailable | 81.1% — baseline ran, but no comparable score was available; uplift unavailable |
+| Security | 90.0% → 100.0% (+10.0 points) | 60.0% → 90.0% (+30.0 points) |
+| Correctness | 56.0% → 100.0% (+44.0 points) | 48.0% → 84.0% (+36.0 points) |
+| Discoverability | 96.7% — baseline ran, but no comparable score was available; uplift unavailable | 93.3% — baseline ran, but no comparable score was available; uplift unavailable |
+| Effectiveness | 16.7% → 73.3% (+56.6 points) | 13.3% → 53.3% (+40.0 points) |
+| Efficiency | 97.2% — baseline ran, but no comparable score was available; uplift unavailable | 84.7% — baseline ran, but no comparable score was available; uplift unavailable |
 
 **How to read this table:** baseline is the same task attempted without the target skill. Scores are rounded to one decimal; threshold-adjacent values use additional precision so their displayed band matches the verdict. Uplift is derived from those displayed scores and shown in percentage points.
 
@@ -73,9 +73,9 @@ Shared-source comparisons use the same signals and weights on both conditions. T
 | Agent | Dimension | Basis | Baseline → With skill (uplift) | Explanation |
 | --- | --- | --- | --- | --- |
 | claude-code | Discoverability | Dimension comparison | N/A | Discoverability is not applicable to the no-skill baseline; there is no installed skill to discover. |
-| claude-code | Efficiency | Token-only comparison | 93.0% → 92.7% (-0.3 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
+| claude-code | Efficiency | Token-only comparison | 95.1% → 94.3% (-0.8 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
 | codex | Discoverability | Dimension comparison | N/A | Discoverability is not applicable to the no-skill baseline; there is no installed skill to discover. |
-| codex | Efficiency | Token-only comparison | 85.0% → 87.2% (+2.2 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
+| codex | Efficiency | Token-only comparison | 87.1% → 89.4% (+2.3 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
 
 ## Token Usage
 
@@ -83,19 +83,19 @@ Actual Tier 3 execution usage is reported for every observed agent/case pair and
 
 | Agent | Dataset case | With skill | Without skill | Delta | Change | Coverage |
 |---|---|---:|---:|---:|---:|---|
-| claude-code | All cases | 1,016,969 | 975,657 | +41,312 | +4.23% | skill 5/5; base 5/5 |
-| claude-code | analyze-offcpu-folded-stacks | 236,412 | 157,704 | +78,708 | +49.91% | skill 1/1; base 1/1 |
-| claude-code | diagnose-block-size-2048-and-ab-protocol | 303,001 | 218,989 | +84,012 | +38.36% | skill 1/1; base 1/1 |
-| claude-code | extract-throughput-hung-finalizer | 195,014 | 160,928 | +34,086 | +21.18% | skill 1/1; base 1/1 |
-| claude-code | neg-deploy-gpu-recipe | 156,504 | 310,767 | -154,263 | -49.64% | skill 1/1; base 1/1 |
-| claude-code | neg-nsight-k8s-profiling | 126,038 | 127,269 | -1,231 | -0.97% | skill 1/1; base 1/1 |
-| codex | All cases | 532,163 | 522,174 | +9,989 | +1.91% | skill 5/5; base 5/5 |
-| codex | analyze-offcpu-folded-stacks | 153,523 | 113,235 | +40,288 | +35.58% | skill 1/1; base 1/1 |
-| codex | diagnose-block-size-2048-and-ab-protocol | 107,761 | 134,149 | -26,388 | -19.67% | skill 1/1; base 1/1 |
-| codex | extract-throughput-hung-finalizer | 105,100 | 103,975 | +1,125 | +1.08% | skill 1/1; base 1/1 |
-| codex | neg-deploy-gpu-recipe | 86,558 | 109,868 | -23,310 | -21.22% | skill 1/1; base 1/1 |
-| codex | neg-nsight-k8s-profiling | 79,221 | 60,947 | +18,274 | +29.98% | skill 1/1; base 1/1 |
-| ALL AGENTS | Dataset aggregate | 1,549,132 | 1,497,831 | +51,301 | +3.43% | skill 10/10; base 10/10 |
+| claude-code | All cases | 619,574 | 599,767 | +19,807 | +3.30% | skill 5/5; base 5/5 |
+| claude-code | analyze-offcpu-folded-stacks | 158,884 | 128,605 | +30,279 | +23.54% | skill 1/1; base 1/1 |
+| claude-code | diagnose-block-size-2048-and-ab-protocol | 58,568 | 104,744 | -46,176 | -44.08% | skill 1/1; base 1/1 |
+| claude-code | extract-throughput-hung-finalizer | 197,288 | 129,764 | +67,524 | +52.04% | skill 1/1; base 1/1 |
+| claude-code | neg-deploy-gpu-recipe | 103,749 | 133,412 | -29,663 | -22.23% | skill 1/1; base 1/1 |
+| claude-code | neg-nsight-k8s-profiling | 101,085 | 103,242 | -2,157 | -2.09% | skill 1/1; base 1/1 |
+| codex | All cases | 487,560 | 545,857 | -58,297 | -10.68% | skill 5/5; base 5/5 |
+| codex | analyze-offcpu-folded-stacks | 165,443 | 158,852 | +6,591 | +4.15% | skill 1/1; base 1/1 |
+| codex | diagnose-block-size-2048-and-ab-protocol | 75,584 | 72,556 | +3,028 | +4.17% | skill 1/1; base 1/1 |
+| codex | extract-throughput-hung-finalizer | 109,517 | 115,004 | -5,487 | -4.77% | skill 1/1; base 1/1 |
+| codex | neg-deploy-gpu-recipe | 94,404 | 126,816 | -32,412 | -25.56% | skill 1/1; base 1/1 |
+| codex | neg-nsight-k8s-profiling | 42,612 | 72,629 | -30,017 | -41.33% | skill 1/1; base 1/1 |
+| ALL AGENTS | Dataset aggregate | 1,107,134 | 1,145,624 | -38,490 | -3.36% | skill 10/10; base 10/10 |
 
 Prompt tokens include cached reads, so total tokens are `prompt + completion` (cached is not added twice). The Efficiency score uses `(prompt - cached) + completion`. Change is `100 * (with - without) / without`; negative means fewer tokens. N/A comparisons include their reason in the coverage column; coverage is never estimated.
 
@@ -103,7 +103,7 @@ Prompt tokens include cached reads, so total tokens are `prompt + completion` (c
 
 | Tier | Purpose | Status | Evidence |
 |---|---|---|---|
-| Tier 1 | Static validation | **PASSED WITH OBSERVATIONS** | 11 validator(s); 55 finding(s) |
+| Tier 1 | Static validation | **PASSED WITH OBSERVATIONS** | 11 validator(s); 50 finding(s) |
 | Tier 2 | Semantic deduplication | **PASSED** | 2 validator(s); 0 finding(s) |
 | Tier 3 | Live agent evaluation | **PASS** | 2 agent(s); 5 task(s) |
 
@@ -114,10 +114,10 @@ Prompt tokens include cached reads, so total tokens are `prompt + completion` (c
 
 - **MEDIUM** QUALITY/quality_correctness: No documented scripts in table format (`skills/dynamo-frontend-benchmark/SKILL.md`)
 - **MEDIUM** QUALITY/quality_correctness: Instructions don't mention 'run_script' (`skills/dynamo-frontend-benchmark/SKILL.md`)
-- **MEDIUM** SECURITY/skillspector_execution_failure: skillspector scan did not execute reliably (agent-control analysis limitation): scripts/env.sh [static; static_parse_limit; analyzers=static_patterns_tool_misuse]: A security-relevant expression could not be fully resolved by the bounded static parser. SkillSpector could not determine this command or code fragment's boundaries. Check: expansion boundary; location: reported source range; unchecked scope: expression. Relevant parser input fully checked.; scripts/start.sh [static; static_parse_limit; analyzers=static_patterns_tool_misuse]: A security-relevant expression could not be fully resolved by the bounded static parser. SkillSpector could not determine this command or code fragment's boundaries. Check: command argument boundary; location: reported source range; unchecked scope: command arguments. Relevant parser input fully checked. (`.`)
-- **MEDIUM** SECURITY/Incomplete referenced artifact analysis (AE1): analysis-evasion: scripts/start.sh (partial) (`SKILL.md:59`)
-- **MEDIUM** SECURITY/Incomplete referenced artifact analysis (AE1): analysis-evasion: scripts/start.sh (partial) (`SKILL.md:95`)
-- 50 additional finding(s) are available in the full evaluation artifacts.
+- **MEDIUM** SECURITY/skillspector_execution_failure: skillspector scan did not execute reliably (agent-control analysis limitation): scripts/env.sh [static; static_parse_limit; analyzers=static_patterns_tool_misuse]: A security-relevant expression could not be fully resolved by the bounded static parser. SkillSpector could not determine this command or code fragment's boundaries. Check: expansion boundary; location: reported source range; unchecked scope: expression. Relevant parser input fully checked. (`.`)
+- **MEDIUM** SECURITY/Incomplete referenced artifact analysis (AE1): analysis-evasion: scripts/env.sh (partial) (`SKILL.md:107`)
+- **MEDIUM** SECURITY/Incomplete referenced artifact analysis (AE1): analysis-evasion: scripts/env.sh (partial) (`SKILL.md:280`)
+- 45 additional finding(s) are available in the full evaluation artifacts.
 
 </details>
 

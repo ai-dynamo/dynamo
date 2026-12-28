@@ -10,7 +10,11 @@
 # derives from it and is overridable from the calling shell.
 
 # --- Repo / venv -----------------------------------------------------------
-export DYN_REPO="${DYN_REPO:?set DYN_REPO to your dynamo checkout, e.g. export DYN_REPO=/path/to/dynamo}"
+if [[ -z "${DYN_REPO:-}" ]]; then
+    echo "ERROR: set DYN_REPO to your dynamo checkout, e.g. export DYN_REPO=/path/to/dynamo" >&2
+    return 1 2>/dev/null || exit 1
+fi
+export DYN_REPO
 export WORKTREE="$DYN_REPO"                       # alias used by some scripts
 export VENV="${VENV:-$DYN_REPO/.venv}"
 export DYN_PY="${DYN_PY:-$VENV/bin/python}"       # runs dynamo.frontend / dynamo.mocker
@@ -50,7 +54,7 @@ export OTHER_CORES="${OTHER_CORES:-4-23}"
 # --- Tokenizer flags (read by the frontend's model-card loader) ------------
 export DYN_TOKENIZER="${DYN_TOKENIZER:-fastokens}"          # or "default" (HF)
 export DYN_TOKENIZER_CACHE="${DYN_TOKENIZER_CACHE:-1}"
-export DYN_TOKENIZER_CACHE_BYTES="${DYN_TOKENIZER_CACHE_BYTES:-$((1024 * 1024 * 1024))}"  # 1 GiB
+export DYN_TOKENIZER_CACHE_BYTES="${DYN_TOKENIZER_CACHE_BYTES:-1073741824}"  # 1 GiB
 
 # --- Output dirs -----------------------------------------------------------
 export LOG_DIR="${LOG_DIR:-$DYN_REPO/bench/logs}"

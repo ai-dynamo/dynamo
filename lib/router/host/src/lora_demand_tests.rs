@@ -82,7 +82,7 @@ impl TestFrontend {
             Some(WorkerType::Decode),
             WORKER_TYPE_DECODE,
             Some("two-router-demand".into()),
-            false,
+            0,
             None,
             Some(filter.clone()),
         )

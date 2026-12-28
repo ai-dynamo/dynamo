@@ -5,6 +5,10 @@ title: Amazon Elastic Container Service (ECS)
 subtitle: Runs Dynamo on Amazon ECS with EC2 GPU clusters for vLLM workers and Fargate tasks for etcd and NATS.
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 <Steps toc={true}>
 <Step title="EC2 Cluster Setup (for vLLM workloads)" id="1-ec2-cluster-setup-for-vllm-workloads">
 1. Go to AWS ECS console, **Clusters** tab and click on **Create cluster** with name `dynamo-GPU`

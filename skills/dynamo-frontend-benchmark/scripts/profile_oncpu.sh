@@ -10,12 +10,12 @@
 #   DYN_REPO=/path bash profile_oncpu.sh --mocker
 #   DYN_REPO=/path bash profile_oncpu.sh --pid <PID> --cores 0-3
 set -uo pipefail
-cd "$(dirname "$0")"; source ./env.sh
+cd "$(dirname "$0")"; source ./env.sh || exit 1
 
 CONC=2048; LOAD_SECS=150; SETTLE=40; CAP_SECS=40; PID=""; CORES=""; TAG="proc"
 while [[ $# -gt 0 ]]; do case $1 in
   --frontend) PID="$(cat "$LOG_DIR/frontend.pid")"; CORES="$FRONTEND_CORES"; TAG="frontend"; shift;;
-  --mocker)   PID="$(pgrep -f 'python.*dynamo.mocker'|head -1)"; CORES="$OTHER_CORES"; TAG="mocker"; shift;;
+  --mocker)   PID="$(ps -eww -o pid=,args= | PAT="${DYN_PY} -m dynamo.mocker --model-path ${MODEL} --endpoint ${ENDPOINT}" SELF="$$" awk 'ENVIRON["PAT"] != "" && index($0, ENVIRON["PAT"]) > 0 && $1 != ENVIRON["SELF"] && !($0 ~ /(^|[[:space:]])(sudo|systemd-run)[[:space:]]/) { print $1; exit }')"; CORES="$OTHER_CORES"; TAG="mocker"; shift;;
   --pid)      PID="$2"; shift 2;;
   --cores)    CORES="$2"; shift 2;;
   --conc)     CONC="$2"; shift 2;;
@@ -57,7 +57,12 @@ taskset -c "$OTHER_CORES" "$AIPERF" profile --model "$MODEL" --tokenizer "$MODEL
   --extra-inputs "ignore_eos:true" --artifact-dir "$OUT/load_artifacts" \
   > "$OUT/load_aiperf.log" 2>&1 &
 LOAD_PID=$!
-trap 'kill "$LOAD_PID" 2>/dev/null; pkill -f "aiperf profile" 2>/dev/null' EXIT
+cleanup_load() {
+  kill "$LOAD_PID" 2>/dev/null || true
+  ps -eww -o pid=,args= | PAT="--artifact-dir $OUT/load_artifacts" SELF="$$" awk 'ENVIRON["PAT"] != "" && index($0, ENVIRON["PAT"]) > 0 && $1 != ENVIRON["SELF"] && !($0 ~ /(^|[[:space:]])(sudo|systemd-run)[[:space:]]/) { print $1 }' |
+    while read -r pid; do kill "$pid" 2>/dev/null || true; done
+}
+trap cleanup_load EXIT
 echo "[load] settling ${SETTLE}s ..."; sleep "$SETTLE"
 
 # per-core utilization of the target's cores + per-process CPU
@@ -77,7 +82,7 @@ echo "[fold] flamegraph ..."
 perf script -i "$OUT/oncpu.data" 2>/dev/null | "$FLAMEGRAPH_DIR/stackcollapse-perf.pl" > "$OUT/oncpu.folded" 2>/dev/null
 "$FLAMEGRAPH_DIR/flamegraph.pl" --title "on-CPU $TAG (c=$CONC)" "$OUT/oncpu.folded" > "$OUT/oncpu.svg" 2>/dev/null
 
-kill "$LOAD_PID" 2>/dev/null; pkill -f "aiperf profile" 2>/dev/null; trap - EXIT
+cleanup_load; trap - EXIT
 echo "[done] $OUT"
 echo "--- target cores busy (mpstat) ---"
 [[ -f "$OUT/mpstat.txt" ]] && awk '$NF ~ /^[0-9.]+$/ && $3 ~ /^[0-9]+$/ {b=100-$NF; s+=b; n++} END{if(n)printf "mean %.1f%%/core\n",s/n}' "$OUT/mpstat.txt"

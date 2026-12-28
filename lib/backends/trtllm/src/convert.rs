@@ -326,7 +326,7 @@ fn media(
     reject_media_override("media_io_kwargs", request.media_io_kwargs.as_ref())?;
 
     // mm_routing_info stays router-side; multi_modal_data is engine input.
-    let media_map = request.multi_modal_data.take();
+    let media_map = request.multi_modal_data.take().map(Arc::unwrap_or_clone);
     if let Some(media_map) = media_map.as_ref() {
         for (modality, items) in media_map {
             if media_kind(modality).is_none() && !items.is_empty() {
@@ -863,6 +863,11 @@ fn validate_request(
         ));
     }
     let sampling = &request.sampling_options;
+    if sampling.watermarking.is_some() {
+        return Err(client::invalid_argument(
+            "watermarking is not supported by the TensorRT-LLM sidecar",
+        ));
+    }
     if sampling.include_stop_str_in_output == Some(true) {
         // Would map to `include_stop_in_output`; not yet tested end to end.
         return Err(client::invalid_argument(

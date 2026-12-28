@@ -4,17 +4,21 @@
 package lpx
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"net/url"
 	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
+	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	v1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
 	lpxv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx/scheduler/v1alpha1"
@@ -96,13 +100,18 @@ func TestLPXCyborgFabricPodPlacement(t *testing.T) {
 		pod.Spec.NodeName = "gpu-" + pod.Labels[cyborgFabricPodLabel]
 		require.NoError(t, r.Update(ctx, pod))
 	}
-	placeTestPipelineRequests(t, ctx, r, pcs, workloads[0].ScalingGroup(), lpxv1alpha1.RequestPhaseBound, "b")
+	placeTestPipelineRequests(t, ctx, r, pcs, workloads[0].ScalingGroup(), lpxv1alpha1.RequestPhaseBound, "b", "b")
 	_, err = r.Reconcile(ctx, key)
 	require.NoError(t, err)
 	pods = listTestCyborgPods(t, ctx, r.Client, clique)
 	require.Equal(t, []string{"b"}, testCyborgFabricPods(pods))
 	require.NoError(t, r.Get(ctx, cliqueKey, clique))
 	require.Equal(t, int32(3), clique.Spec.Replicas)
+
+	t.Log("The same pass gives the Pod that stays its pipeline shape: one stage with the one Cyborg partition of the build")
+	shape := map[string]string{cyborgPipelineStageAnnotation: "0", cyborgPipelineStageCountAnnotation: "1", cyborgPipelineStagesAnnotation: "1"}
+	require.Equal(t, "2", clique.Annotations[cyborgPartitionsAnnotation], "the render records that the one Cyborg partition has the two partitions of the request")
+	require.Subset(t, pods[0].Annotations, shape)
 
 	t.Log("The capacity stays while Grove has not created a Pod for each removed one: Grove must not observe the lower capacity before the removals")
 	_, err = r.Reconcile(ctx, key)
@@ -145,6 +154,18 @@ func TestLPXCyborgFabricPodPlacement(t *testing.T) {
 	pods = listTestCyborgPods(t, ctx, r.Client, clique)
 	require.Equal(t, []string{"b", "b"}, testCyborgFabricPods(pods))
 	require.Equal(t, []string{"0/0", "1/1"}, testCyborgRanks(pods), "each replica index is congruent to its rank modulo the new count")
+	for _, pod := range pods {
+		for _, key := range []string{cyborgPipelineStageAnnotation, cyborgPipelineStageCountAnnotation, cyborgPipelineStagesAnnotation} {
+			require.NotContains(t, pod.Annotations, key, "the pin of %s is one write of the position; the pass that the pin starts writes the pipeline shape", pod.Name)
+		}
+	}
+
+	t.Log("The pass that the pins start gives each new Pod its pipeline shape")
+	_, err = r.Reconcile(ctx, key)
+	require.NoError(t, err)
+	for _, pod := range listTestCyborgPods(t, ctx, r.Client, clique) {
+		require.Subset(t, pod.Annotations, shape, "the pipeline shape of %s", pod.Name)
+	}
 
 	t.Log("Provision again when the scheduler releases the plan, and keep the Pods that are in place")
 	requests, err = r.getPipelineRequests(ctx, pcs)
@@ -164,6 +185,46 @@ func TestLPXCyborgFabricPodPlacement(t *testing.T) {
 	pods = listTestCyborgPods(t, ctx, r.Client, clique)
 	require.Equal(t, []string{"b", "b", "a", "a", "c", "c"}, testCyborgFabricPods(pods))
 	require.Equal(t, []string{"0/0", "1/1", "0/2", "1/3", "0/4", "1/5"}, testCyborgRanks(pods), "each fabric pod has the ranks 0 and 1, and no replica index occurs two times")
+}
+
+func TestLPXCyborgPlacementReportsRefusedPlanOneTime(t *testing.T) {
+	ctx := t.Context()
+
+	t.Log("Run one hybrid workload with per-fabric-pod placement in a cluster with two fabric pods")
+	child, dgd, registry := newLPXTestDGD(t, lpx.PipelineHybrid)
+	conductor := dgd.Spec.Components[0].ComponentRole(v1beta1.ComponentRoleLPXConductor)
+	conductor.PodTemplate.Annotations = map[string]string{cyborgPlacementAnnotation: cyborgPlacementPerFabricPod}
+	r := newLPXTestReconciler(t, registry, child, dgd, newTestFabricPodNode("gpu-a", "a"), newTestFabricPodNode("gpu-b", "b"))
+	workloads, err := r.resolveWorkloads(ctx, child, dgd)
+	require.NoError(t, err)
+	pcs, _, err := r.renderPodCliqueSet(ctx, child, dgd, workloads, nil)
+	require.NoError(t, err)
+	createLPXTestObjects(t, ctx, r.Client, materializeLPXTestPCS(t, child, pcs, map[string]int32{workloads[0].ScalingGroup(): 2})...)
+	key := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)}
+	for range 3 {
+		_, err = r.Reconcile(ctx, key)
+		require.NoError(t, err)
+	}
+
+	t.Log("The scheduler commits a plan with the one Cyborg partition of the build in two fabric pods")
+	placeTestPipelineRequests(t, ctx, r, pcs, workloads[0].ScalingGroup(), lpxv1alpha1.RequestPhaseBound, "a", "b")
+	result, err := r.Reconcile(ctx, key)
+	require.NoError(t, err, "a retry cannot change the plan, so the refusal is not an error")
+	require.NoError(t, r.Get(ctx, key.NamespacedName, child))
+	ready := meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition)
+	require.NotNil(t, ready)
+	require.Equal(t, metav1.ConditionFalse, ready.Status, "the parent reads a failure only from a false Ready")
+	require.Equal(t, v1alpha1.LPXReadyReasonFailed, ready.Reason)
+	require.Contains(t, ready.Message, `gets no pipeline stages: Cyborg partition 0 is in fabric pods "a" and "b"`)
+	require.Equal(t, child.Generation, child.Status.ObservedGeneration, "the refusal is the result for this generation")
+	require.Zero(t, result, "no retry for the refusal")
+
+	t.Log("The next pass with the same plan writes no status: the report occurs one time")
+	reported := child.ResourceVersion
+	_, err = r.Reconcile(ctx, key)
+	require.NoError(t, err)
+	require.NoError(t, r.Get(ctx, key.NamespacedName, child))
+	require.Equal(t, reported, child.ResourceVersion)
 }
 
 func TestLPXCyborgPlacementDoesNotWaitForDesiredState(t *testing.T) {
@@ -368,6 +429,46 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 	request := func(phase lpxv1alpha1.RequestPhase, fabricPods ...string) *lpxv1alpha1.LPUPipelineRequest {
 		return newTestPlacedPipelineRequest("default", "pcs-0-lpx", 0, phase, fabricPods...)
 	}
+	// The request of workload replica 0, with a committed plan of one partition in each of fabricPods, in that order.
+	planned := func(fabricPods ...string) *lpxv1alpha1.LPUPipelineRequest {
+		request := request(bound)
+		selections := make([]lpxv1alpha1.NodeLocalPartitionSelection, len(fabricPods))
+		for position, fabricPod := range fabricPods {
+			selections[position] = lpxv1alpha1.NodeLocalPartitionSelection{
+				ModelPartitionID: int64(position),
+				SelectedRows:     []lpxv1alpha1.NodeLocalSelectedRow{{Endpoint: lpxv1alpha1.NodeLocalEndpoint{FabricID: fabricPod}}},
+			}
+		}
+		request.Status.Committed.Plan.Placement.NodeLocal.PartitionSelections = selections
+		return request
+	}
+	// A request of a build that is not the build of the PodClique.
+	earlierBuild := func(request *lpxv1alpha1.LPUPipelineRequest) *lpxv1alpha1.LPUPipelineRequest {
+		request.Annotations = map[string]string{lpx.WorkloadDigestAnnotation: "earlier"}
+		return request
+	}
+	// A placed Pod with the pipeline shape that its containers read at their start.
+	staged := func(pod *corev1.Pod, stage, count, stages string) *corev1.Pod {
+		pod.Annotations[cyborgPipelineStageAnnotation], pod.Annotations[cyborgPipelineStageCountAnnotation] = stage, count
+		pod.Annotations[cyborgPipelineStagesAnnotation] = stages
+		return pod
+	}
+	// A Pod that the API server keeps after its removal: its containers run until it is gone.
+	leaving := func(pod *corev1.Pod) *corev1.Pod {
+		now := metav1.Now()
+		pod.DeletionTimestamp, pod.Finalizers = &now, []string{"test/keep"}
+		return pod
+	}
+	// A Pod whose containers do not start again.
+	failed := func(pod *corev1.Pod) *corev1.Pod {
+		pod.Status.Phase = corev1.PodFailed
+		return pod
+	}
+	// A Pod of an earlier PodClique object with the same name, which the garbage collector removes.
+	earlierClique := func(pod *corev1.Pod) *corev1.Pod {
+		pod.OwnerReferences[0].UID = "earlier"
+		return pod
+	}
 	changed := request(bound, "b")
 	changed.Generation++
 	releasing := request(degraded, "b")
@@ -394,8 +495,20 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 		changed []int
 		// wantErr is a part of the error of the pass, when not empty.
 		wantErr string
+		// wantRefused is a part of the refusal of a final plan, when not empty.
+		wantRefused string
+		// wantNotRefused is a text that the refusal must not have, when not empty.
+		wantNotRefused string
+		// templateDigest is the workload digest of the template in the observed
+		// PodCliqueSet, when it is not that of the PodClique.
+		templateDigest string
 		// wantErrPods are the Pods, as positions in pods, that the error names.
 		wantErrPods []int
+		// layout is the partition layout annotation of the PodClique, when not empty.
+		layout string
+		// wantStages is "<stage>/<stage count> <stages>" for each Pod that stays, in
+		// Grove index order, and "-" for a Pod without a pipeline shape. Nil is no shape on each Pod.
+		wantStages []string
 	}{
 		{
 			name:     "in a provision, a Pod takes the fabric pod, the rank and the replica index of its Grove index, also before the Pods with lower indexes exist",
@@ -482,6 +595,21 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 			want:     []string{"0 a 0/0", "1 b 0/1", "2 c 0/2"}, wantCapacity: 3,
 		},
 		{
+			name:     "a final plan with a selected row that has no fabric pod is refused, and keeps the provision: it names no position for a Pod, and a Pod with the stage of an earlier plan has none",
+			replicas: 1, capacity: 3, nodes: nodes("a", "b", "c"), layout: "1",
+			requests: []*lpxv1alpha1.LPUPipelineRequest{request(bound, "b", "")},
+			pods:     []*corev1.Pod{staged(placed(0, "a", 0), "0", "1", "1"), placed(1, "b", 0), placed(2, "c", 0)},
+			want:     []string{"1 b 0/1", "2 c 0/2"}, wantCapacity: 3,
+			wantRefused: "a row of the final plan has no fabric pod",
+		},
+		{
+			name:     "a refused plan of a PodClique that does not have the build of the observed PodCliqueSet gives no report: Grove replaces that PodClique in the roll",
+			replicas: 1, capacity: 2, nodes: nodes("a", "b"), layout: "1,1,1", templateDigest: "later",
+			requests: []*lpxv1alpha1.LPUPipelineRequest{planned("a", "b", "a")},
+			pods:     []*corev1.Pod{staged(placed(0, "a", 0), "0", "2", "2,1"), placed(1, "b", 0)},
+			want:     []string{"1 b 0/1"}, wantCapacity: 2,
+		},
+		{
 			name:     "the capacity follows when Grove has created a Pod for each removed one",
 			replicas: 1, capacity: 3, nodes: nodes("a", "b", "c"),
 			requests: []*lpxv1alpha1.LPUPipelineRequest{request(bound, "b")},
@@ -544,6 +672,183 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 			want: []string{"0 a 0/0"}, wantCapacity: 2,
 		},
 		{
+			name:     "a final plan gives each Pod that waits the stage of its fabric pod: the position of the fabric pod in the plan, not the order of its name",
+			replicas: 1, capacity: 3, nodes: nodes("a", "b", "c"), layout: "0,1,1,0,0",
+			requests: []*lpxv1alpha1.LPUPipelineRequest{planned("b", "a")},
+			pods:     []*corev1.Pod{placed(0, "a", 0), placed(1, "b", 0), placed(2, "c", 0)},
+			want:     []string{"0 a 0/0", "1 b 0/1"}, wantStages: []string{"1/2 2,3", "0/2 2,3"}, wantCapacity: 3,
+		},
+		{
+			name:     "a replacement Pod gets its pin without the pipeline shape: the pass that the pin starts writes the shape",
+			replicas: 2, capacity: 4, nodes: nodes("a", "b"), layout: "1,1,0,0",
+			requests:   []*lpxv1alpha1.LPUPipelineRequest{planned("a", "b")},
+			pods:       []*corev1.Pod{staged(placed(0, "a", 0), "0", "2", "1,3"), staged(placed(1, "a", 1), "0", "2", "1,3"), staged(placed(2, "b", 0), "1", "2", "1,3"), gated(3, placement)},
+			want:       []string{"0 a 0/0", "1 a 1/1", "2 b 0/2", "3 b 1/3"},
+			wantStages: []string{"0/2 1,3", "0/2 1,3", "1/2 1,3", "-"}, wantCapacity: 4,
+		},
+		{
+			name:     "a plan in one fabric pod gives one stage with each Cyborg partition",
+			replicas: 1, capacity: 1, nodes: nodes("a"), layout: "0,1,1,0",
+			requests: []*lpxv1alpha1.LPUPipelineRequest{planned("a", "a")},
+			pods:     []*corev1.Pod{placed(0, "a", 0)},
+			want:     []string{"0 a 0/0"}, wantStages: []string{"0/1 4"}, wantCapacity: 1,
+		},
+		{
+			name:     "a Pod with the shape of an earlier plan has no position: its containers read the shape only when they start",
+			replicas: 1, capacity: 2, nodes: nodes("a", "b"), layout: "1,1,1,0",
+			requests: []*lpxv1alpha1.LPUPipelineRequest{planned("a", "b", "b")},
+			pods:     []*corev1.Pod{staged(placed(0, "a", 0), "0", "2", "2,1"), staged(placed(1, "b", 0), "1", "2", "1,3")},
+			want:     []string{"1 b 0/1"}, wantStages: []string{"1/2 1,3"}, wantCapacity: 2,
+		},
+		{
+			name:     "a plan that returns to a fabric pod keeps its Pods and gives them no stages: the refusal is not an error, because a retry cannot change the plan",
+			replicas: 1, capacity: 2, nodes: nodes("a", "b"), layout: "1,1,1",
+			requests: []*lpxv1alpha1.LPUPipelineRequest{planned("a", "b", "a")},
+			pods:     []*corev1.Pod{placed(0, "a", 0), placed(1, "b", 0), gated(2, placement)},
+			want:     []string{"0 a 0/0", "1 b 0/1", "2 -"}, wantCapacity: 2,
+			wantRefused: "returns to fabric pod \"a\"",
+		},
+		{
+			name:     "a Pod with the shape of an earlier plan has no position in a refused plan: its Cyborg would run that shape with the LPUs of the new plan",
+			replicas: 1, capacity: 2, nodes: nodes("a", "b"), layout: "1,1,1",
+			requests: []*lpxv1alpha1.LPUPipelineRequest{planned("a", "b", "a")},
+			pods:     []*corev1.Pod{staged(placed(0, "a", 0), "0", "2", "2,1"), placed(1, "b", 0)},
+			want:     []string{"1 b 0/1"}, wantCapacity: 2,
+			wantRefused: "returns to fabric pod \"a\"",
+		},
+		{
+			name:     "a last stage of two Cyborg partitions gets its stages: a build with one terminal partition can run it",
+			replicas: 1, capacity: 2, nodes: nodes("a", "b"), layout: "0,1,0,1,0",
+			requests: []*lpxv1alpha1.LPUPipelineRequest{planned("a", "b")},
+			pods:     []*corev1.Pod{placed(0, "a", 0), placed(1, "b", 0)},
+			want:     []string{"0 a 0/0", "1 b 0/1"}, wantCapacity: 2,
+			wantStages: []string{"0/2 3,2", "1/2 3,2"},
+		},
+		{
+			name:     "a Pod gets no pipeline shape while a Pod with a stage and its rank has a deletion mark: the Service still has that Pod, and two Pods must not answer as one stage",
+			replicas: 1, capacity: 2, nodes: nodes("a", "b"), layout: "1,1,0,0",
+			requests: []*lpxv1alpha1.LPUPipelineRequest{planned("a", "b")},
+			pods:     []*corev1.Pod{placed(0, "a", 0), placed(1, "b", 0), leaving(staged(placed(2, "a", 0), "0", "2", "1,3"))},
+			want:     []string{"0 a 0/0", "1 b 0/1"}, wantCapacity: 2,
+		},
+		{
+			name:     "the hold is for one rank: the Pods of each other rank get their pipeline shape",
+			replicas: 2, capacity: 4, nodes: nodes("a", "b"), layout: "1,1,0,0",
+			requests: []*lpxv1alpha1.LPUPipelineRequest{planned("a", "b")},
+			pods: []*corev1.Pod{placed(0, "a", 0), placed(1, "a", 1), placed(2, "b", 0), placed(3, "b", 1),
+				leaving(staged(placed(5, "a", 0), "0", "2", "1,3"))},
+			want:       []string{"0 a 0/0", "1 a 1/1", "2 b 0/2", "3 b 1/3"},
+			wantStages: []string{"-", "0/2 1,3", "-", "1/2 1,3"}, wantCapacity: 4,
+		},
+		{
+			name:     "the hold stops no pin: a new Pod takes the position of the Pod with a deletion mark and waits for its pipeline shape",
+			replicas: 1, capacity: 2, nodes: nodes("a", "b"), layout: "1,1,0,0",
+			requests: []*lpxv1alpha1.LPUPipelineRequest{planned("a", "b")},
+			pods:     []*corev1.Pod{staged(placed(0, "b", 0), "1", "2", "1,3"), gated(1, placement), leaving(staged(placed(2, "a", 0), "0", "2", "1,3"))},
+			want:     []string{"0 b 0/0", "1 a 0/1"}, wantStages: []string{"1/2 1,3", "-"}, wantCapacity: 2,
+		},
+		{
+			name:     "a plan with one stage has no hold: a standalone Cyborg looks for no peer and answers none",
+			replicas: 1, capacity: 1, nodes: nodes("a"), layout: "0,1,1,0",
+			requests: []*lpxv1alpha1.LPUPipelineRequest{planned("a", "a")},
+			pods:     []*corev1.Pod{placed(0, "a", 0), leaving(staged(placed(1, "a", 0), "0", "1", "4"))},
+			want:     []string{"0 a 0/0"}, wantStages: []string{"0/1 4"}, wantCapacity: 1,
+		},
+		{
+			name:     "a Pod with a stage and a deletion mark in a terminal phase holds no rank: its Cyborg does not run",
+			replicas: 1, capacity: 2, nodes: nodes("a", "b"), layout: "1,1,0,0",
+			requests: []*lpxv1alpha1.LPUPipelineRequest{planned("a", "b")},
+			pods:     []*corev1.Pod{placed(0, "a", 0), placed(1, "b", 0), leaving(failed(staged(placed(2, "a", 0), "0", "2", "1,3")))},
+			want:     []string{"0 a 0/0", "1 b 0/1"}, wantStages: []string{"0/2 1,3", "1/2 1,3"}, wantCapacity: 2,
+		},
+		{
+			name:     "a Pod with a stage of an earlier PodClique with the same name holds its rank: its Cyborg runs until the Pod is gone",
+			replicas: 1, capacity: 2, nodes: nodes("a", "b"), layout: "1,1,0,0",
+			requests: []*lpxv1alpha1.LPUPipelineRequest{planned("a", "b")},
+			pods:     []*corev1.Pod{placed(0, "a", 0), placed(1, "b", 0), earlierClique(staged(placed(2, "a", 0), "0", "2", "1,3"))},
+			want:     []string{"0 a 0/0", "1 b 0/1", "2 a 0/2"}, wantStages: []string{"-", "-", "0/2 1,3"}, wantCapacity: 2,
+		},
+		{
+			name:     "a layout that this version cannot read is no decision about the plan: each Pod keeps its pipeline shape, and no Pod gets one",
+			replicas: 1, capacity: 2, nodes: nodes("a", "b"), layout: "1,1,0,0;v2",
+			requests: []*lpxv1alpha1.LPUPipelineRequest{planned("a", "b")},
+			pods:     []*corev1.Pod{staged(placed(0, "a", 0), "0", "2", "1,3"), placed(1, "b", 0)},
+			want:     []string{"0 a 0/0", "1 b 0/1"}, wantStages: []string{"0/2 1,3", "-"}, wantCapacity: 2,
+			wantRefused: "the layout is not a list of partition counts",
+		},
+		{
+			name:     "a layout that this version cannot read is the report also for a plan with a row that has no fabric pod: the layout is read first",
+			replicas: 1, capacity: 2, nodes: nodes("a", "b"), layout: "1,1,0,0;v2",
+			requests: []*lpxv1alpha1.LPUPipelineRequest{planned("a", "")},
+			pods:     []*corev1.Pod{staged(placed(0, "a", 0), "0", "2", "1,3"), placed(1, "b", 0)},
+			want:     []string{"0 a 0/0", "1 b 0/1"}, wantStages: []string{"0/2 1,3", "-"}, wantCapacity: 2,
+			wantRefused: "the layout is not a list of partition counts", wantNotRefused: "a row of the final plan",
+		},
+		{
+			name:     "a Pod with a deletion mark and no stage stops no write: its Cyborg did not start",
+			replicas: 1, capacity: 2, nodes: nodes("a", "b"), layout: "1,1,0,0",
+			requests: []*lpxv1alpha1.LPUPipelineRequest{planned("a", "b")},
+			pods:     []*corev1.Pod{placed(0, "a", 0), placed(1, "b", 0), leaving(placed(2, "a", 0))},
+			want:     []string{"0 a 0/0", "1 b 0/1"}, wantStages: []string{"0/2 1,3", "1/2 1,3"}, wantCapacity: 2,
+		},
+		{
+			name:     "the pass that removes a Pod with a stage writes no pipeline shape for its rank: the Pod runs with that stage until it is gone",
+			replicas: 1, capacity: 2, nodes: nodes("a", "b"), layout: "1,1,0,0",
+			requests: []*lpxv1alpha1.LPUPipelineRequest{planned("b", "a")},
+			pods:     []*corev1.Pod{staged(placed(0, "a", 0), "0", "2", "1,3"), placed(1, "b", 0)},
+			want:     []string{"1 b 0/1"}, wantCapacity: 2,
+		},
+		{
+			name:     "a Pod in a terminal phase has no position: its containers do not start again, and a new Pod takes its numbers",
+			replicas: 1, capacity: 2, nodes: nodes("a", "b"), layout: "1,1,0,0",
+			requests: []*lpxv1alpha1.LPUPipelineRequest{planned("a", "b")},
+			pods:     []*corev1.Pod{failed(placed(0, "a", 0)), placed(1, "b", 0), gated(2, placement)},
+			want:     []string{"1 b 0/1", "2 a 0/2"}, wantStages: []string{"1/2 1,3", "-"}, wantCapacity: 2,
+		},
+		{
+			name:     "the plan of an earlier build gives no pipeline shape and no refusal: its partitions are not those of this layout",
+			replicas: 1, capacity: 2, nodes: nodes("a", "b"), layout: "1,1,0,0",
+			requests: []*lpxv1alpha1.LPUPipelineRequest{earlierBuild(planned("a", "a", "b"))},
+			pods:     []*corev1.Pod{placed(0, "a", 0), placed(1, "b", 0)},
+			want:     []string{"0 a 0/0", "1 b 0/1"}, wantCapacity: 2,
+		},
+		{
+			name:     "a pass with a removal that failed writes no pipeline shape: the pass does not know the numbers of the Pod that stays",
+			replicas: 1, capacity: 3, nodes: nodes("a", "b", "c"), layout: "1,1,0,0",
+			requests: []*lpxv1alpha1.LPUPipelineRequest{planned("a", "b")},
+			pods:     []*corev1.Pod{placed(0, "a", 0), placed(1, "b", 0), placed(2, "c", 0)}, changed: []int{2},
+			want: []string{"0 a 0/0", "1 b 0/1", "2 c 0/2"}, wantCapacity: 3,
+		},
+		{
+			name:     "before a plan is final, no Pod gets a pipeline shape and a Pod keeps the shape that it has",
+			replicas: 1, capacity: 2, nodes: nodes("a", "b"), layout: "1,1",
+			requests: []*lpxv1alpha1.LPUPipelineRequest{releasing},
+			pods:     []*corev1.Pod{staged(placed(0, "a", 0), "0", "2", "1,1"), gated(1, placement)},
+			want:     []string{"0 a 0/0", "1 b 0/1"}, wantStages: []string{"0/2 1,1", "-"}, wantCapacity: 2,
+		},
+		{
+			name:     "a PodClique without the partition layout gets no pipeline shape",
+			replicas: 1, capacity: 2, nodes: nodes("a", "b"),
+			requests: []*lpxv1alpha1.LPUPipelineRequest{planned("a", "b")},
+			pods:     []*corev1.Pod{placed(0, "a", 0), placed(1, "b", 0)},
+			want:     []string{"0 a 0/0", "1 b 0/1"}, wantCapacity: 2,
+		},
+		{
+			name:     "a refused write of the pipeline shape is an error and does not stop the write for the next Pod",
+			replicas: 1, capacity: 2, nodes: nodes("a", "b"), layout: "1,1,0,0",
+			requests: []*lpxv1alpha1.LPUPipelineRequest{planned("a", "b")},
+			pods:     []*corev1.Pod{placed(0, "a", 0), placed(1, "b", 0)}, denied: []int{0},
+			want: []string{"0 a 0/0", "1 b 0/1"}, wantStages: []string{"-", "1/2 1,3"}, wantCapacity: 2,
+			wantErr: "record the pipeline stage of Cyborg Pod", wantErrPods: []int{0},
+		},
+		{
+			name:     "a version conflict of the pipeline shape write is not an error and stops the next writes: the next Pod version starts a new pass",
+			replicas: 1, capacity: 2, nodes: nodes("a", "b"), layout: "1,1,0,0",
+			requests: []*lpxv1alpha1.LPUPipelineRequest{planned("a", "b")},
+			pods:     []*corev1.Pod{placed(0, "a", 0), placed(1, "b", 0)}, changed: []int{0},
+			want: []string{"0 a 0/0", "1 b 0/1"}, wantStages: []string{"-", "-"}, wantCapacity: 2,
+		},
+		{
 			name:     "the plan of an earlier generation of a request selects no fabric pods",
 			replicas: 1, capacity: 2, nodes: nodes("a", "b"),
 			requests: []*lpxv1alpha1.LPUPipelineRequest{changed},
@@ -557,11 +862,15 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 			t.Log("Given the observed PodCliqueSet, PodClique, Nodes, requests and Cyborg Pods of one workload replica")
 			pcs := &grovev1alpha1.PodCliqueSet{Name: "pcs", Namespace: "default", Generation: 1}
 			pcs.Spec.Template.Cliques = []*grovev1alpha1.PodCliqueTemplateSpec{{Name: "cond", Spec: grovev1alpha1.PodCliqueSpec{Replicas: tc.replicas}}}
+			pcs.Spec.Template.Cliques[0].Annotations = map[string]string{lpx.WorkloadDigestAnnotation: cmp.Or(tc.templateDigest, clique.Annotations[lpx.WorkloadDigestAnnotation])}
 			pcs.Spec.Template.PodCliqueScalingGroupConfigs = []grovev1alpha1.PodCliqueScalingGroupConfig{{Name: "lpx", CliqueNames: []string{"cond"}}}
 			pcsg := &grovev1alpha1.PodCliqueScalingGroup{Name: "pcs-0-lpx", Namespace: "default"}
 			pcsg.Spec.Replicas = 1
 			observed := clique.DeepCopy()
 			observed.Spec.Replicas, observed.Spec.PodSpec.NodeSelector = tc.capacity, tc.nodeSelector
+			if tc.layout != "" {
+				observed.Annotations[cyborgPartitionsAnnotation] = tc.layout
+			}
 			objects := []client.Object{observed}
 			for _, node := range tc.nodes {
 				objects = append(objects, node)
@@ -598,8 +907,17 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 			})}
 
 			t.Log("When the controller reconciles the placement")
-			err := r.reconcileCyborgPlacement(ctx,
+			refused, err := r.reconcileCyborgPlacement(ctx,
 				pcs, map[string]*grovev1alpha1.PodCliqueScalingGroup{pcsg.Name: pcsg}, map[string]*grovev1alpha1.PodClique{observed.Name: observed}, requests)
+			if tc.wantRefused == "" {
+				require.NoError(t, refused)
+			} else {
+				require.ErrorContains(t, refused, tc.wantRefused)
+				require.Equal(t, 1, strings.Count(refused.Error(), tc.wantRefused), "one report: %v", refused)
+			}
+			if tc.wantNotRefused != "" {
+				require.NotContains(t, refused.Error(), tc.wantNotRefused)
+			}
 			if tc.wantErr == "" {
 				require.NoError(t, err)
 			} else {
@@ -621,8 +939,110 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 			if tc.wantGates != nil {
 				require.Equal(t, tc.wantGates, pods[0].Spec.SchedulingGates)
 			}
+			wantStages := tc.wantStages
+			if wantStages == nil {
+				wantStages = slices.Repeat([]string{"-"}, len(pods))
+			}
+			stages := make([]string, 0, len(pods))
+			for _, pod := range pods {
+				stage := "-"
+				if pod.Annotations[cyborgPipelineStageAnnotation] != "" {
+					stage = pod.Annotations[cyborgPipelineStageAnnotation] + "/" + pod.Annotations[cyborgPipelineStageCountAnnotation] + " " + pod.Annotations[cyborgPipelineStagesAnnotation]
+				} else {
+					for _, key := range []string{cyborgPipelineStageAnnotation, cyborgPipelineStageCountAnnotation, cyborgPipelineStagesAnnotation} {
+						require.NotContains(t, pod.Annotations, key, "a Pod without a pipeline shape has no part of one")
+					}
+				}
+				stages = append(stages, stage)
+			}
+			require.Equal(t, wantStages, stages, "the sidecar and Cyborg of each Pod read this pipeline shape when they start")
 			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(observed), observed))
 			require.Equal(t, tc.wantCapacity, observed.Spec.Replicas)
+		})
+	}
+}
+
+func TestLPXCyborgPipelineStages(t *testing.T) {
+	// A plan with one partition in each of fabricPods, in that order. A fabric pod
+	// "x+y" is a partition with rows in x and in y.
+	plan := func(fabricPods ...string) []lpxv1alpha1.NodeLocalPartitionSelection {
+		selections := make([]lpxv1alpha1.NodeLocalPartitionSelection, len(fabricPods))
+		for position, fabricPod := range fabricPods {
+			selections[position].ModelPartitionID = int64(position)
+			for row := range strings.SplitSeq(fabricPod, "+") {
+				selections[position].SelectedRows = append(selections[position].SelectedRows, lpxv1alpha1.NodeLocalSelectedRow{Endpoint: lpxv1alpha1.NodeLocalEndpoint{FabricID: row}})
+			}
+		}
+		return selections
+	}
+	for _, tc := range []struct {
+		name string
+		// layout has the number of plan partitions of each Cyborg partition: 0 is a local partition.
+		layout string
+		plans  [][]lpxv1alpha1.NodeLocalPartitionSelection
+		// want is "<fabric pod>=<stage>" for each fabric pod in stage order, then the stages value.
+		want    string
+		wantErr string
+		// wantUnreadable is set when the error is for a layout that this version cannot read.
+		wantUnreadable bool
+	}{
+		{name: "the fabric pod of the first partition is stage 0", layout: "1,1,1,1,1", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{plan("x", "x", "y", "y", "y")}, want: "x=0 y=1 2,3"},
+		{name: "the stage order is the order of the plan, not the order of the fabric pod names", layout: "1,1,1,1,1", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{plan("y", "y", "x", "x", "x")}, want: "y=0 x=1 2,3"},
+		{name: "a plan that returns to a fabric pod has no stages", layout: "1,1,1", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{plan("x", "y", "x")}, wantErr: `returns to fabric pod "x" at Cyborg partition 2`},
+		{name: "a plan in one fabric pod is one stage", layout: "1,1,1", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{plan("x", "x", "x")}, want: "x=0 3"},
+		{name: "the local partitions before the first LPU partition are in stage 0, and each other one is in the stage of the LPU partition before it", layout: "0,1,1,0,0", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{plan("x", "y")}, want: "x=0 y=1 2,3"},
+		{name: "the border between two stages is directly before an LPU partition", layout: "1,0,0,1,0,0", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{plan("x", "y")}, want: "x=0 y=1 3,3"},
+		{name: "local partitions do not hide a return to a fabric pod", layout: "1,0,1,0,1", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{plan("x", "y", "x")}, wantErr: `returns to fabric pod "x" at Cyborg partition 4`},
+		{name: "three fabric pods are three stages", layout: "0,1,1,1,0,0", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{plan("b", "c", "a")}, want: "b=0 c=1 a=2 2,1,3"},
+		{name: "a Cyborg partition with two plan partitions is one entry of its stage", layout: "2,1,0,0", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{plan("x", "x", "y")}, want: "x=0 y=1 1,3"},
+		{name: "a last stage of one Cyborg partition has no stages: Cyborg needs a layer partition and each terminal partition there", layout: "0,1,0,1", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{plan("x", "y")}, wantErr: `the last stage, in fabric pod "y", has 1 Cyborg partitions`},
+		{name: "a last stage of two Cyborg partitions is valid: the operator cannot read the count of terminal partitions, and a build with one can run it", layout: "1,0,1,0", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{plan("x", "y")}, want: "x=0 y=1 2,2"},
+		{name: "a last stage of three Cyborg partitions is valid", layout: "1,1,0,0", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{plan("x", "y")}, want: "x=0 y=1 1,3"},
+		{name: "a last Cyborg partition with two plan partitions is one entry of a last stage of two", layout: "1,1,2", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{plan("x", "y", "y", "y")}, want: "x=0 y=1 1,2"},
+		{name: "a last stage of only that partition has no stages: it has no layer partition", layout: "1,2", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{plan("x", "y", "y")}, wantErr: `the last stage, in fabric pod "y", has 1 Cyborg partitions, and it needs 2`},
+		{name: "a last stage of two Cyborg partitions with one plan partition each is valid", layout: "1,1,1", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{plan("x", "y", "y")}, want: "x=0 y=1 1,2"},
+		{name: "a plan that does not keep the order of the request has no stages", layout: "1,1,0,0", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{{plan("x", "y")[1], plan("x", "y")[0]}}, wantErr: "plan partition 0 has model partition ID 1"},
+		{name: "one stage has no limit for its size (the value 1 is a fixture value: a real build has two Cyborg partitions or more)", layout: "1", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{plan("x")}, want: "x=0 1"},
+		{name: "one stage of two Cyborg partitions is valid: the limit is for the last stage of a pipeline", layout: "1,0", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{plan("x")}, want: "x=0 2"},
+		{name: "a layout entry above the range of the plan is refused", layout: "1,9223372036854775807", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{plan("x", "y")}, wantErr: "does not agree with a plan of 2 partitions"},
+		{name: "a Cyborg partition in two fabric pods has no stage", layout: "2,1", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{plan("x", "y", "y")}, wantErr: `Cyborg partition 0 is in fabric pods "x" and "y"`},
+		{name: "a plan partition with rows in two fabric pods has no stage", layout: "1,1", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{plan("x", "x+y")}, wantErr: `Cyborg partition 1 is in fabric pods "x" and "y"`},
+		{name: "a layout with fewer plan partitions than the plan is refused", layout: "1,0", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{plan("x", "y")}, wantErr: "does not agree with a plan of 2 partitions"},
+		{name: "a layout with more plan partitions than the plan is refused", layout: "1,1,1", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{plan("x", "y")}, wantErr: "does not agree with a plan of 2 partitions"},
+		{name: "a layout entry that is not a number is not a layout of this version", layout: "1,x", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{plan("x", "y")}, wantErr: "the layout is not a list of partition counts", wantUnreadable: true},
+		{name: "a negative layout entry is not a layout of this version", layout: "1,-1,1,0,0", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{plan("x", "y")}, wantErr: "the layout is not a list of partition counts", wantUnreadable: true},
+		{name: "a layout with a suffix is not a layout of this version", layout: "1,1,0,0;v2", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{plan("x", "y")}, wantErr: "the layout is not a list of partition counts", wantUnreadable: true},
+		{name: "an unreadable entry after a count above the range of the plan is still an unreadable layout", layout: "1,1,1,0;v2", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{plan("x", "y")}, wantErr: "the layout is not a list of partition counts", wantUnreadable: true},
+		{name: "an unreadable entry after a first count above the range of the plan is still an unreadable layout", layout: "3,1;v2", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{plan("x", "y")}, wantErr: "the layout is not a list of partition counts", wantUnreadable: true},
+		{name: "a plan partition without rows has no stage: the stage would have no name", layout: "1,1,0,0", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{{{}, {}}}, wantErr: "Cyborg partition 0 has no fabric pod in the plan"},
+		{name: "a workload replica with two plans has no stages: the stages are those of one plan", layout: "1", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{plan("x"), plan("x")}, wantErr: "2 committed plans"},
+		{name: "an unreadable layout with two plans is still an unreadable layout", layout: "1;v2", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{plan("x"), plan("x")}, wantErr: "the layout is not a list of partition counts", wantUnreadable: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Log("When the stages come from the layout and the plans")
+			pipeline, err := pipelineStages(tc.layout, tc.plans)
+
+			t.Log("Then a refused input gives no stages, and only an unreadable layout gives that error kind")
+			require.Equal(t, tc.wantUnreadable, errors.Is(err, errUnreadableLayout))
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.Nil(t, pipeline)
+				return
+			}
+			require.NoError(t, err)
+
+			t.Log("And each fabric pod of an accepted plan has its stage, the stage count and the split")
+			stages := make([]string, len(pipeline.stages))
+			split := tc.want[strings.LastIndex(tc.want, " ")+1:]
+			for fabricPod, planned := range pipeline.stages {
+				annotations := planned.annotations()
+				stage, err := strconv.Atoi(annotations[cyborgPipelineStageAnnotation])
+				require.NoError(t, err)
+				require.Equal(t, strconv.Itoa(len(pipeline.stages)), annotations[cyborgPipelineStageCountAnnotation], "the stage count is the number of fabric pods of the plan")
+				require.Equal(t, split, annotations[cyborgPipelineStagesAnnotation], "each fabric pod has the same stages value")
+				stages[stage] = fabricPod + "=" + annotations[cyborgPipelineStageAnnotation]
+			}
+			require.Equal(t, tc.want, strings.Join(append(stages, split), " "))
 		})
 	}
 }
@@ -637,7 +1057,11 @@ func TestLPXCyborgPlacementContinuesPastOnePodClique(t *testing.T) {
 	pcsg := &grovev1alpha1.PodCliqueScalingGroup{Name: "pcs-0-lpx", Namespace: "default"}
 	pcsg.Spec.Replicas = 2
 	placed, role := map[string]string{cyborgPlacementLabel: cyborgPlacementPerFabricPod}, map[string]string{lpxv1alpha1.PodRoleAnnotation: lpxv1alpha1.PodRoleCyborgWorker}
-	unselectable := &grovev1alpha1.PodClique{Name: "pcs-0-lpx-0-cond", Namespace: "default", UID: "clique-0", ResourceVersion: "1", Labels: placed, Annotations: role}
+	unselectable := &grovev1alpha1.PodClique{Name: "pcs-0-lpx-0-cond", Namespace: "default", UID: "clique-0", ResourceVersion: "1", Labels: placed, Annotations: maps.Clone(role)}
+	// The first PodClique also has a final plan with a row that has no fabric pod.
+	unselectable.Annotations[cyborgPartitionsAnnotation] = "1"
+	unnamed := map[string]*lpxv1alpha1.LPUPipelineRequest{"unnamed": newTestPlacedPipelineRequest("default", pcsg.Name, 0, lpxv1alpha1.RequestPhaseBound, "")}
+	const rowRefusal = "a row of the final plan has no fabric pod"
 	unselectable.Spec.Replicas, unselectable.Spec.PodSpec.NodeSelector = 1, map[string]string{"pool": "wrong"}
 	selectable := &grovev1alpha1.PodClique{Name: "pcs-0-lpx-1-cond", Namespace: "default", UID: "clique-1", ResourceVersion: "1", Labels: placed, Annotations: role}
 	selectable.Spec.Replicas = 1
@@ -646,12 +1070,31 @@ func TestLPXCyborgPlacementContinuesPastOnePodClique(t *testing.T) {
 		config: &configv1alpha1.OperatorConfiguration{},
 	}
 
-	t.Log("Name the PodClique without a Node, and still pin the Pod of the other PodClique")
-	err := r.reconcileCyborgPlacement(ctx, pcs,
+	t.Log("Name the PodClique without a Node, report its refused plan, and still pin the Pod of the other PodClique")
+	refused, err := r.reconcileCyborgPlacement(ctx, pcs,
 		map[string]*grovev1alpha1.PodCliqueScalingGroup{pcsg.Name: pcsg},
-		map[string]*grovev1alpha1.PodClique{unselectable.Name: unselectable, selectable.Name: selectable}, nil)
+		map[string]*grovev1alpha1.PodClique{unselectable.Name: unselectable, selectable.Name: selectable}, unnamed)
 	require.ErrorContains(t, err, unselectable.Name)
+	require.Equal(t, 1, strings.Count(refused.Error(), rowRefusal), "a Node error does not hide the refusal: %v", refused)
 	require.Equal(t, []string{"0 a 0/0"}, describeTestCyborgPods(listTestCyborgPods(t, ctx, r.Client, selectable)))
+
+	t.Log("A Node list that fails is tried one time in a pass, and gives one error for the two PodCliques")
+	lists := 0
+	r.Client = interceptor.NewClient(newLPXTestClient(t, unselectable, selectable), interceptor.Funcs{
+		List: func(ctx context.Context, delegated client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, nodes := list.(*metav1.PartialObjectMetadataList); nodes {
+				lists++
+				return fmt.Errorf("no Node access")
+			}
+			return delegated.List(ctx, list, opts...)
+		},
+	})
+	refused, err = r.reconcileCyborgPlacement(ctx, pcs,
+		map[string]*grovev1alpha1.PodCliqueScalingGroup{pcsg.Name: pcsg},
+		map[string]*grovev1alpha1.PodClique{unselectable.Name: unselectable, selectable.Name: selectable}, unnamed)
+	require.Equal(t, 1, strings.Count(refused.Error(), rowRefusal), "a failed Node list does not hide the refusal: %v", refused)
+	require.Equal(t, 1, lists)
+	require.Equal(t, 1, strings.Count(err.Error(), "no Node access"), "%v", err)
 }
 
 func TestLPXCyborgPlacementSelectsOnlyCyborgPodCliques(t *testing.T) {
@@ -680,8 +1123,10 @@ func TestLPXCyborgPlacementSelectsOnlyCyborgPodCliques(t *testing.T) {
 	}
 
 	t.Log("The placement changes no Pod and no capacity of these PodCliques")
-	require.NoError(t, r.reconcileCyborgPlacement(ctx, pcs,
-		map[string]*grovev1alpha1.PodCliqueScalingGroup{pcsg.Name: pcsg}, map[string]*grovev1alpha1.PodClique{agent.Name: agent, otherMode.Name: otherMode}, nil))
+	refused, err := r.reconcileCyborgPlacement(ctx, pcs,
+		map[string]*grovev1alpha1.PodCliqueScalingGroup{pcsg.Name: pcsg}, map[string]*grovev1alpha1.PodClique{agent.Name: agent, otherMode.Name: otherMode}, nil)
+	require.NoError(t, refused)
+	require.NoError(t, err)
 	for _, clique := range []*grovev1alpha1.PodClique{agent, otherMode} {
 		require.Equal(t, []string{"0 -"}, describeTestCyborgPods(listTestCyborgPods(t, ctx, r.Client, clique)), clique.Name)
 		require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(clique), clique))
@@ -715,7 +1160,7 @@ func TestLPXCyborgPlacementDoesNotScaleFromAnOldObservation(t *testing.T) {
 	require.NoError(t, r.Update(ctx, current))
 
 	t.Log("The placement does not scale the PodClique that it no longer owns, and the conflict starts a new pass")
-	err := r.reconcileCyborgPlacement(ctx, pcs,
+	_, err := r.reconcileCyborgPlacement(ctx, pcs,
 		map[string]*grovev1alpha1.PodCliqueScalingGroup{pcsg.Name: pcsg}, map[string]*grovev1alpha1.PodClique{observed.Name: observed}, nil)
 	require.True(t, apierrors.IsConflict(err), "%v", err)
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(current), current))
@@ -855,6 +1300,17 @@ func placeTestPipelineRequests(
 	require.NoError(t, err)
 	for _, request := range requests {
 		request.Status = newTestPlacedPipelineRequest(request.Name, scalingGroup, 0, phase, fabricPods...).Status
+		// The plan has one partition for each partition of the request, in its order,
+		// and each partition has its own row: one fabric pod for each partition.
+		placement := request.Status.Committed.Plan.Placement.NodeLocal
+		selection := placement.PartitionSelections[0]
+		rows := selection.SelectedRows
+		require.Len(t, rows, len(request.Spec.Partitions), "one fabric pod for each partition of the request")
+		placement.PartitionSelections = nil
+		for position := range request.Spec.Partitions {
+			selection.ModelPartitionID, selection.SelectedRows = int64(position), rows[position:position+1]
+			placement.PartitionSelections = append(placement.PartitionSelections, selection)
+		}
 		require.NoError(t, r.Update(ctx, request))
 	}
 }

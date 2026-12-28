@@ -20,7 +20,7 @@ use dynamo_model_card::media_config::VideoDecoder;
 const FRAME_TIME_BUFFER_SECS: f64 = 0.001;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct VideoMetadata {
+pub(crate) struct VideoMetadata {
     pub(crate) source_fps: f64,
     pub(crate) source_duration: f64,
     pub(crate) sampled_timestamps: Vec<f64>,

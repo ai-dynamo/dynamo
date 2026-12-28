@@ -5,6 +5,10 @@ title: Operator TLS
 subtitle: Configure TLS once at the platform level and auto-inject it into every deployment
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 The Dynamo operator can inject TLS configuration into every
 `DynamoGraphDeployment` (DGD) pod automatically, so you don't have to set the
 `DYN_TCP_TLS_*` and `NATS_TLS_*` environment variables on each component. TLS

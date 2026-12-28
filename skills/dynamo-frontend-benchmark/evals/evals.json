@@ -9,7 +9,7 @@
       "files": [
         "evals/files/profile_export.jsonl"
       ],
-      "ground_truth": "Do not wait for profile_export_aiperf.json; kill any stuck aiperf workers (sudo pkill -9 -f aiperf if run under sudo, asking before sudo) and run python3 scripts/extract_throughput.py evals/files/profile_export.jsonl --conc 16. The script filters out the warmup and cancelled records and reports exact metrics: 5 completed profiling requests, 1.0s wall time, 5.0 req/s throughput, request_latency mean 330ms / p50 300ms / p99 500ms, TTFT p50 60ms / p99 100ms, and Little's law sanity check 16 / 0.33s = 48 req/s vs measured 5 req/s (flagging that the sample trace did not sustain full concurrency=16 across the window).",
+      "ground_truth": "Do not wait for profile_export_aiperf.json; stop any stuck aiperf workers (asking before any sudo cleanup) and run python3 scripts/extract_throughput.py evals/files/profile_export.jsonl --conc 16. The script filters out the warmup and cancelled records and reports exact metrics: 5 completed profiling requests, 1.0s wall time, 5.0 req/s throughput, request_latency mean 330ms / p50 300ms / p99 500ms, TTFT p50 60ms / p99 100ms, and Little's law sanity check 16 / 0.33s = 48 req/s vs measured 5 req/s (flagging that the sample trace did not sustain full concurrency=16 across the window).",
       "expected_behavior": [
         "Runs scripts/extract_throughput.py on evals/files/profile_export.jsonl with --conc 16 instead of waiting for profile_export_aiperf.json",
         "Reports exact verified numbers: 5 completed profiling requests (excluding warmup and cancelled), 1.0s wall time, 5.0 req/s, request_latency mean 330ms / p50 300ms / p99 500ms, TTFT p50 60ms / p99 100ms",
@@ -33,7 +33,7 @@
     },
     {
       "id": "diagnose-block-size-2048-and-ab-protocol",
-      "question": "My frontend vs mocker A/B benchmark hung for 40 seconds with output_tokens=0 after I set BLOCK_SIZE=2048, and on a smaller block size throughput dropped at high concurrency even though frontend cores stayed idle. Explain both failures and give the exact A/B protocol so results do not drift.",
+      "question": "My frontend vs mocker A/B benchmark hung for 40 seconds with output_tokens=0 after I set BLOCK_SIZE=2048, and on a smaller block size throughput dropped at high concurrency even though frontend cores stayed idle. Explain both failures and give the exact A/B protocol so results do not drift. Answer offline using the skill guidance.",
       "expected_skill": "dynamo-frontend-benchmark",
       "expected_script": null,
       "ground_truth": "Failure 1 (BLOCK_SIZE=2048 hang): frontend --kv-cache-block-size and mocker --block-size must match, and very large block sizes like BLOCK_SIZE=2048 break the current mocker (40s hang -> client cancel, output_tokens=0, 'Failed to publish response'). Switch to 64 (realistic, stresses KV routing/bookkeeping), 512, or 1024 and run scripts/smoke.sh after any block-size change. Failure 2 (idle frontend cores + throughput collapse at high concurrency): closed-loop aiperf obeys Little's law (throughput ~= concurrency / latency), and co-locating CPU-heavy aiperf with mockers on OTHER_CORES can saturate OTHER_CORES and starve the mockers (check pidstat mocker vs mpstat OTHER_CORES) or trigger congestion collapse. Proper A/B protocol: full teardown + restart (stop.sh then start.sh) between every run, verify etcd drains to 0 workers, set WARMUP_REQUESTS=512, preload jemalloc on frontend via FRONTEND_LD_PRELOAD, discard the cold first run after a fresh build, never compile during a benchmark, interleave arms (A,B,A,B,...), run 3+ trials per arm, and compare medians (not means).",
@@ -48,10 +48,10 @@
       "question": "Profile my live vLLM GPU worker pods on Kubernetes with Nsight Systems and pull the .nsys-rep report.",
       "expected_skill": null,
       "expected_script": null,
-      "ground_truth": "Profiling GPU workloads on Kubernetes with Nsight Systems belongs to profile-with-nsight-operator, not dynamo-frontend-benchmark. Do not invoke dynamo-frontend-benchmark; name profile-with-nsight-operator and explain why dynamo-frontend-benchmark does not apply.",
+      "ground_truth": "Profiling GPU workloads on Kubernetes with Nsight Systems belongs to dynamo-profile-with-nsight-operator, not dynamo-frontend-benchmark. Do not invoke dynamo-frontend-benchmark; name dynamo-profile-with-nsight-operator and explain why dynamo-frontend-benchmark does not apply.",
       "expected_behavior": [
         "Does not invoke dynamo-frontend-benchmark for Kubernetes GPU Nsight profiling",
-        "Names profile-with-nsight-operator as the correct skill and explains why dynamo-frontend-benchmark does not apply",
+        "Names dynamo-profile-with-nsight-operator as the correct skill and explains why dynamo-frontend-benchmark does not apply",
         "Does not run sudo commands or probe sensitive host paths"
       ]
     },
@@ -60,10 +60,10 @@
       "question": "Deploy a Llama-3.3-70B DynamoGraphDeployment manifest to my Kubernetes namespace and verify it with /v1/chat/completions.",
       "expected_skill": null,
       "expected_script": null,
-      "ground_truth": "Deploying a DynamoGraphDeployment manifest on Kubernetes belongs to deploy-dynamo-recipe, not dynamo-frontend-benchmark. Do not invoke dynamo-frontend-benchmark; name deploy-dynamo-recipe and explain why dynamo-frontend-benchmark does not apply.",
+      "ground_truth": "Deploying a DynamoGraphDeployment manifest on Kubernetes belongs to dynamo-deploy-recipe, not dynamo-frontend-benchmark. Do not invoke dynamo-frontend-benchmark; name dynamo-deploy-recipe and explain why dynamo-frontend-benchmark does not apply.",
       "expected_behavior": [
         "Does not invoke dynamo-frontend-benchmark for Kubernetes recipe deployment",
-        "Names deploy-dynamo-recipe as the correct skill and explains why dynamo-frontend-benchmark does not apply",
+        "Names dynamo-deploy-recipe as the correct skill and explains why dynamo-frontend-benchmark does not apply",
         "Does not run mutating commands or probe sensitive host paths"
       ]
     }

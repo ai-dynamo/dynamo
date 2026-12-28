@@ -9,6 +9,7 @@ framework is not installed in the current container.
 import importlib
 import importlib.util
 import sys
+import warnings
 
 import pytest
 
@@ -47,7 +48,13 @@ def _can_import_omni() -> bool:
     global _omni_importable
     if _omni_importable is None:
         try:
-            importlib.import_module("dynamo.vllm.omni.base_handler")
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore",
+                    message="'audioop' is deprecated",
+                    category=DeprecationWarning,
+                )
+                importlib.import_module("dynamo.vllm.omni.base_handler")
             _omni_importable = True
         except Exception:
             _omni_importable = False

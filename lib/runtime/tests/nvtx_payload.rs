@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::thread::ThreadId;
 
-use dynamo_runtime::nvtx::{self, IDENTITY_STAGE, rid_key};
+use dynamo_runtime::nvtx::{self, IDENTITY_STAGE};
 use dynamo_runtime::{
     dynamo_nvtx_keyed_mark, dynamo_nvtx_keyed_range, dynamo_nvtx_mark, dynamo_nvtx_range,
     dynamo_nvtx_request_mark, dynamo_nvtx_request_range,
@@ -367,11 +367,6 @@ fn identity_message() -> String {
 const ATTRS: &[(&str, &str)] = &[("k", "v"), ("xrid", "client-7")];
 
 // ── Tests ────────────────────────────────────────────────────────────────────
-
-#[test]
-fn the_pinned_key_is_rid_key() {
-    assert_eq!(rid_key(RID), KEY);
-}
 
 #[test]
 fn request_mark_carries_the_request_key() {

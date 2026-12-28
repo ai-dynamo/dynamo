@@ -13,6 +13,9 @@ use dynamo_kv_hashing::ExternalSequenceBlockHash;
 /// The selected worker can consume a `TRANSFER` hint with the v1 payload.
 // TODO: Rename these constants and wire values with the matching KVCC names.
 pub const KV_HINT_TRANSFER_CAPABILITY_KEY: &str = "router_hint";
+/// Value of `router_hint` for workers whose routing blocks require native-ID resolution.
+/// Older consumers accept only true, so they keep routing without producing fetch hints.
+pub const KV_HINT_TRANSFER_NATIVE_BLOCK_IDS_V1: &str = "native_block_ids_v1";
 
 /// Worker runtime-data key: the hint worker type; a target fetches only from a source of the
 /// same type.

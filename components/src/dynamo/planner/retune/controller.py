@@ -1248,8 +1248,7 @@ def startup_router_domain(
         for worker_type, parameters in router_maps({}).items()
         if worker_type != "decode" and parameters[OVERLAP_SCORE_CREDIT] == 0
     }
-    # The schema keeps prefill_load_model.type at its startup value; the
-    # serde form of the AIS load model is "aic".
+    # The schema keeps prefill_load_model.type at its startup value.
     startup_load_model = json.loads(
         KvRouterConfig.from_json(json.dumps(dict(startup_router_json))).to_json()
     )["router_prefill_load_model"]

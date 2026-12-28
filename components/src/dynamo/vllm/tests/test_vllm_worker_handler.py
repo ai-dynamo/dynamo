@@ -21,6 +21,7 @@ import pytest
 import torch
 from vllm.logprobs import Logprob
 from vllm.outputs import CompletionOutput, RequestOutput
+from vllm.v1.engine.exceptions import EngineDeadError
 
 import dynamo.vllm.handlers as mod
 from dynamo.common.memory.multimodal_embedding_cache_manager import (
@@ -146,6 +147,7 @@ def _make_handler(
         use_unified_vision_chunk=False,
     )
     handler._weight_version = mod._WEIGHT_VERSION_UNDECLARED
+    handler.shutdown_event = None
     return handler
 
 
@@ -872,6 +874,7 @@ def _make_decode_handler(
     # Real BaseWorkerHandler.__init__ (patched out above) sets this; the
     # aggregated branch in _generate_token_mode reads it, so mirror the default.
     handler._custom_encoder = None
+    handler.shutdown_event = None
     return handler
 
 
@@ -946,6 +949,59 @@ async def test_engine_data_uses_effective_engine_prompt(
         assert metadata["completion_logprobs"] == pytest.approx([-0.1, -0.2])
     else:
         assert "engine_data" not in chunks[-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "shutting_down", [True, False], ids=["planned-shutdown", "engine-crash"]
+)
+async def test_engine_dead_exits_worker_only_outside_planned_shutdown(
+    monkeypatch, shutting_down
+):
+    # A health-check canary can reach a dead engine while a SIGTERM shutdown is
+    # tearing it down; that must not exit the worker with code 1 (DYN-6108).
+    handler = _make_decode_handler(disaggregation_mode="AGGREGATED")
+    handler.runtime = MagicMock()
+    handler.shutdown_event = asyncio.Event()
+    if shutting_down:
+        handler.shutdown_event.set()
+    request = {
+        "token_ids": [1, 2],
+        "sampling_options": {},
+        "stop_conditions": {"max_tokens": 2},
+    }
+    handler._multimodal_request_processor.prepare_input = AsyncMock(
+        return_value=PreparedMultimodalInput(
+            request=request, multi_modal_data=None, mm_processor_kwargs=None
+        )
+    )
+    handler._build_prompt_from_request = MagicMock(
+        return_value=PatchedTokensPrompt(prompt_token_ids=[1, 2])
+    )
+    handler._resolve_lora_request = MagicMock(return_value=None)
+    handler._abort_monitor = MagicMock(return_value=nullcontext())
+
+    async def dead_generate(*args, **kwargs):
+        raise EngineDeadError("engine dead")
+        yield
+
+    handler.engine_client = SimpleNamespace(generate=dead_generate, tokenizer=None)
+    exit_mock = MagicMock(side_effect=SystemExit(1))
+    monkeypatch.setattr(mod.os, "_exit", exit_mock)
+
+    expected = mod.EngineShutdown if shutting_down else SystemExit
+    with pytest.raises(expected):
+        async for _ in handler._generate_token_mode(
+            request, MagicMock(), "req-engine-dead"
+        ):
+            pass
+
+    if shutting_down:
+        handler.runtime.shutdown.assert_not_called()
+        exit_mock.assert_not_called()
+    else:
+        handler.runtime.shutdown.assert_called_once_with()
+        exit_mock.assert_called_once_with(1)
 
 
 @pytest.mark.asyncio
@@ -2291,6 +2347,46 @@ async def test_prefill_emits_attempt_cache_reuse(monkeypatch, cached_tokens, n):
             "prompt_tokens": 3,
             "reused_tokens": cached_tokens,
         }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "shutting_down", [True, False], ids=["planned-shutdown", "engine-crash"]
+)
+async def test_prefill_engine_dead_during_iteration_exits_only_outside_shutdown(
+    monkeypatch, shutting_down, prefill_probe_handler
+):
+    # The engine call starts when the prefill generator is first iterated, so
+    # the error must be caught around the loop, not only around its creation.
+    handler = prefill_probe_handler
+    request = {"token_ids": [1, 2, 3]}
+
+    async def dead_responses(*args, **kwargs):
+        raise EngineDeadError("engine dead")
+        yield
+
+    handler.engine_client.generate.side_effect = dead_responses
+    handler.runtime = MagicMock()
+    handler.shutdown_event = asyncio.Event()
+    if shutting_down:
+        handler.shutdown_event.set()
+    monkeypatch.setattr(mod, "make_kv_connector_protocol", lambda _: MagicMock())
+    exit_mock = MagicMock(side_effect=SystemExit(1))
+    monkeypatch.setattr(mod.os, "_exit", exit_mock)
+
+    expected = mod.EngineShutdown if shutting_down else SystemExit
+    with pytest.raises(expected):
+        async for _ in handler._generate_token_mode(
+            request, MagicMock(), "prefill-engine-dead"
+        ):
+            pass
+
+    if shutting_down:
+        handler.runtime.shutdown.assert_not_called()
+        exit_mock.assert_not_called()
+    else:
+        handler.runtime.shutdown.assert_called_once_with()
+        exit_mock.assert_called_once_with(1)
 
 
 @pytest.mark.asyncio

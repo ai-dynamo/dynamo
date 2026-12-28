@@ -9,8 +9,8 @@ use std::fmt;
 use dynamo_router_protocol::worker::WorkerId;
 
 use crate::{
-    ScoredWorkerCandidate, SelectionFailure, WorkerInputView, WorkerInputs, WorkerPicker,
-    WorkerSelectionPolicyError, WorkerSelectionRequest,
+    ScoredWorkerCandidate, SelectionFailure, WorkerDevice, WorkerInputView, WorkerInputs,
+    WorkerPicker, WorkerSelectionPolicyError, WorkerSelectionRequest,
     host::{CallerHints, WorkerSelectionRequestHostExt, request_info},
 };
 
@@ -90,7 +90,26 @@ impl HostedWorkerPicker {
         active_requests: Option<&dyn Fn(WorkerId) -> u64>,
         request: &HostedSelectionRequest,
     ) -> Result<WorkerId, SelectionFailure> {
-        self.select_with_rows(ids, active_requests, request, &OnceCell::new())
+        self.select_with_rows(ids, active_requests, None, request, &OnceCell::new())
+    }
+
+    /// [`Self::select`], with `devices` returning the device each worker registered with,
+    /// which the picker reads through [`WorkerInputView::device`]. The picker calls it only
+    /// for the rows it reads.
+    pub fn select_with_devices(
+        &self,
+        ids: &[WorkerId],
+        active_requests: Option<&dyn Fn(WorkerId) -> u64>,
+        devices: &dyn Fn(WorkerId) -> Option<WorkerDevice>,
+        request: &HostedSelectionRequest,
+    ) -> Result<WorkerId, SelectionFailure> {
+        self.select_with_rows(
+            ids,
+            active_requests,
+            Some(devices),
+            request,
+            &OnceCell::new(),
+        )
     }
 
     /// [`Self::select`], building any rows the picker asks for into `rows`.
@@ -98,6 +117,7 @@ impl HostedWorkerPicker {
         &self,
         ids: &[WorkerId],
         active_requests: Option<&dyn Fn(WorkerId) -> u64>,
+        devices: Option<&dyn Fn(WorkerId) -> Option<WorkerDevice>>,
         request: &HostedSelectionRequest,
         rows: &OnceCell<Vec<ScoredWorkerCandidate>>,
     ) -> Result<WorkerId, SelectionFailure> {
@@ -115,7 +135,7 @@ impl HostedWorkerPicker {
         };
         let row = self.picker.pick(
             &request.selection_request(),
-            WorkerInputView::hosted(ids, rows, active_requests),
+            WorkerInputView::hosted(ids, rows, active_requests, devices),
         )?;
         let Some(&worker_id) = ids.get(row) else {
             return Err(WorkerSelectionPolicyError::InvalidPickerRow {
@@ -357,7 +377,7 @@ mod tests {
 
         let rows = OnceCell::new();
         let selected = hosted(LastRowPicker)
-            .select_with_rows(&[3, 5, 9], None, &request(), &rows)
+            .select_with_rows(&[3, 5, 9], None, None, &request(), &rows)
             .unwrap();
         assert_eq!(selected, 9);
         assert!(rows.get().is_none());
@@ -383,7 +403,7 @@ mod tests {
 
         let rows = OnceCell::new();
         let selected = hosted(CandidatesPicker)
-            .select_with_rows(&[3, 5, 9], None, &request(), &rows)
+            .select_with_rows(&[3, 5, 9], None, None, &request(), &rows)
             .unwrap();
         assert_eq!(selected, 5);
         assert_eq!(rows.get().map(Vec::len), Some(3));

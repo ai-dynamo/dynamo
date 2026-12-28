@@ -91,10 +91,10 @@ impl RecoveryTarget for IndexerRecoveryTarget {
             RecoveryResetReason::Lifecycle,
         )
         .await?;
-        for event in events {
-            self.admit_event(publisher_id, event).await?;
-        }
-        Ok(())
+        // The replay returns once the dump's recurrent checkpoints are
+        // applied. A checkpoint lane that fails is reported here, before
+        // the caller takes the dump's cursor.
+        self.indexer.replay_dump(events).await.map_err(Into::into)
     }
 
     async fn reset_rank(

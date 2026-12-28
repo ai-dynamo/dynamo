@@ -46,8 +46,11 @@ type Cluster struct {
 	// Incremented by the server on every registration.
 	Generation uint64 `protobuf:"varint,10,opt,name=generation,proto3" json:"generation,omitempty"`
 	// Time of the first registration; kept across re-registrations.
-	RegisteredAt  *timestamppb.Timestamp `protobuf:"bytes,11,opt,name=registered_at,json=registeredAt,proto3" json:"registered_at,omitempty"`
-	UpdatedAt     *timestamppb.Timestamp `protobuf:"bytes,12,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
+	RegisteredAt *timestamppb.Timestamp `protobuf:"bytes,11,opt,name=registered_at,json=registeredAt,proto3" json:"registered_at,omitempty"`
+	UpdatedAt    *timestamppb.Timestamp `protobuf:"bytes,12,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
+	// Identity of the cluster instance that holds the registration, for
+	// example the UID of its kube-system namespace.
+	InstanceId    string `protobuf:"bytes,13,opt,name=instance_id,json=instanceId,proto3" json:"instance_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -166,6 +169,13 @@ func (x *Cluster) GetUpdatedAt() *timestamppb.Timestamp {
 	return nil
 }
 
+func (x *Cluster) GetInstanceId() string {
+	if x != nil {
+		return x.InstanceId
+	}
+	return ""
+}
+
 // ClusterSetSummary describes one clusterset.
 type ClusterSetSummary struct {
 	state        protoimpl.MessageState `protogen:"open.v1"`
@@ -247,7 +257,11 @@ type RegisterClusterRequest struct {
 	AgentId      string                 `protobuf:"bytes,7,opt,name=agent_id,json=agentId,proto3" json:"agent_id,omitempty"`
 	AgentVersion string                 `protobuf:"bytes,8,opt,name=agent_version,json=agentVersion,proto3" json:"agent_version,omitempty"`
 	// Requested lease duration; clamped to [10 s, 5 m]; 30 s when unset.
-	LeaseTtl      *durationpb.Duration `protobuf:"bytes,9,opt,name=lease_ttl,json=leaseTtl,proto3" json:"lease_ttl,omitempty"`
+	LeaseTtl *durationpb.Duration `protobuf:"bytes,9,opt,name=lease_ttl,json=leaseTtl,proto3" json:"lease_ttl,omitempty"`
+	// Identity of the cluster instance, for example the UID of its kube-system
+	// namespace. While the lease is active, another instance_id is refused
+	// with CLUSTER_ID_IN_USE. Empty skips the check.
+	InstanceId    string `protobuf:"bytes,10,opt,name=instance_id,json=instanceId,proto3" json:"instance_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -343,6 +357,13 @@ func (x *RegisterClusterRequest) GetLeaseTtl() *durationpb.Duration {
 		return x.LeaseTtl
 	}
 	return nil
+}
+
+func (x *RegisterClusterRequest) GetInstanceId() string {
+	if x != nil {
+		return x.InstanceId
+	}
+	return ""
 }
 
 type RegisterClusterResponse struct {
@@ -1009,7 +1030,7 @@ var File_dynamo_mcs_v1_cluster_proto protoreflect.FileDescriptor
 
 const file_dynamo_mcs_v1_cluster_proto_rawDesc = "" +
 	"\n" +
-	"\x1bdynamo/mcs/v1/cluster.proto\x12\rdynamo.mcs.v1\x1a\x1cgoogle/api/annotations.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x1adynamo/mcs/v1/common.proto\"\x8c\x04\n" +
+	"\x1bdynamo/mcs/v1/cluster.proto\x12\rdynamo.mcs.v1\x1a\x1cgoogle/api/annotations.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x1adynamo/mcs/v1/common.proto\"\xad\x04\n" +
 	"\aCluster\x12\x1e\n" +
 	"\n" +
 	"clusterset\x18\x01 \x01(\tR\n" +
@@ -1028,7 +1049,9 @@ const file_dynamo_mcs_v1_cluster_proto_rawDesc = "" +
 	"generation\x12?\n" +
 	"\rregistered_at\x18\v \x01(\v2\x1a.google.protobuf.TimestampR\fregisteredAt\x129\n" +
 	"\n" +
-	"updated_at\x18\f \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x1a9\n" +
+	"updated_at\x18\f \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x12\x1f\n" +
+	"\vinstance_id\x18\r \x01(\tR\n" +
+	"instanceId\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xad\x01\n" +
@@ -1038,7 +1061,7 @@ const file_dynamo_mcs_v1_cluster_proto_rawDesc = "" +
 	"clusterset\x12#\n" +
 	"\rcluster_count\x18\x02 \x01(\x05R\fclusterCount\x120\n" +
 	"\x14active_cluster_count\x18\x03 \x01(\x05R\x12activeClusterCount\x12!\n" +
-	"\fexport_count\x18\x04 \x01(\x05R\vexportCount\"\x9a\x03\n" +
+	"\fexport_count\x18\x04 \x01(\x05R\vexportCount\"\xbb\x03\n" +
 	"\x16RegisterClusterRequest\x12\x1e\n" +
 	"\n" +
 	"clusterset\x18\x01 \x01(\tR\n" +
@@ -1050,7 +1073,10 @@ const file_dynamo_mcs_v1_cluster_proto_rawDesc = "" +
 	"\x06labels\x18\x06 \x03(\v21.dynamo.mcs.v1.RegisterClusterRequest.LabelsEntryR\x06labels\x12\x19\n" +
 	"\bagent_id\x18\a \x01(\tR\aagentId\x12#\n" +
 	"\ragent_version\x18\b \x01(\tR\fagentVersion\x126\n" +
-	"\tlease_ttl\x18\t \x01(\v2\x19.google.protobuf.DurationR\bleaseTtl\x1a9\n" +
+	"\tlease_ttl\x18\t \x01(\v2\x19.google.protobuf.DurationR\bleaseTtl\x12\x1f\n" +
+	"\vinstance_id\x18\n" +
+	" \x01(\tR\n" +
+	"instanceId\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x88\x01\n" +

@@ -78,28 +78,8 @@ impl KvStateAgentStatusCell {
     }
 }
 
-/// Worker-side endpoint registration for Router -> LocalKvIndexer query service
-// Compatibility with v1.2 Worker-only publishers during v1.4 rolling upgrades.
-// TODO(v1.5): Remove after v1.2 leaves N-2 and every caller supplies an
-// explicit state-agent status surface.
-pub async fn start_worker_kv_query_endpoint(
-    component: Component,
-    publisher_id: u64,
-    worker_id: u64,
-    dp_rank: DpRank,
-    local_indexer: Arc<LocalKvIndexer>,
-) -> anyhow::Result<StartedEndpoint> {
-    start_worker_kv_query_endpoint_with_status(
-        component,
-        publisher_id,
-        worker_id,
-        dp_rank,
-        local_indexer,
-        None,
-    )
-    .await
-}
-
+/// Worker-side endpoint registration for Router -> LocalKvIndexer query service.
+/// `status` is `None` for a worker without a KV state agent.
 pub async fn start_worker_kv_query_endpoint_with_status(
     component: Component,
     publisher_id: u64,
@@ -491,13 +471,7 @@ fn filter_state_agent_events(
             reset_scope: _,
         } => {
             events.retain(retain);
-            let reset_scope = if worker_only {
-                // Compatibility with v1.2 Worker-only routers during v1.4 rolling
-                // upgrades. Such consumers have no CacheOwner state and accept
-                // only an all-rank replacement.
-                // TODO(v1.5): Remove when v1.2 leaves the N-2 compatibility window.
-                dynamo_kv_events::residency::ResetScope::All
-            } else if !include_worker {
+            let reset_scope = if !include_worker {
                 dynamo_kv_events::residency::ResetScope::Domain(
                     dynamo_kv_events::residency::ResidencyDomain::CacheOwner,
                 )

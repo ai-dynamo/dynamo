@@ -16,6 +16,7 @@ from dynamo.common.ais_perf_model import (
     AIS_PERF_MODEL_ENV,
     ROUTER_WORKER_TYPE_ENV,
     ROUTER_WORKER_TYPES,
+    config_to_dict,
     env_value,
     router_perf_config,
 )
@@ -43,6 +44,10 @@ def parse_ais_perf_config(value):
     if isinstance(value, dict):
         return dict(value)
     if hasattr(value, "to_dict"):
+        from aisim_core.sdk import ForwardPassPerfModelConfig
+
+        if isinstance(value, ForwardPassPerfModelConfig):
+            return config_to_dict(value)
         return value.to_dict()
     if not isinstance(value, str):
         raise ValueError(
@@ -242,7 +247,7 @@ class AisPerfConfigBase(ConfigBase):
         from aisim_core.sdk import ForwardPassPerfModelConfig
 
         self._check_nextn_accept_rates(config)
-        return {"config": ForwardPassPerfModelConfig(**config).to_dict()}
+        return {"config": config_to_dict(ForwardPassPerfModelConfig(**config))}
 
 
 class AisPerfArgGroup(ArgGroup):

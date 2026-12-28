@@ -11,6 +11,7 @@ import (
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features/compatibility"
 	runtimefeatures "github.com/ai-dynamo/dynamo/deploy/operator/internal/features/runtime"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -33,18 +34,19 @@ func (w *WorkerDefaults) GetBaseContainer(context ComponentContext) (corev1.Cont
 		livenessFailureThreshold = 3
 	}
 
-	// Add system port
-	container.Ports = []corev1.ContainerPort{
-		{
-			Protocol:      corev1.ProtocolTCP,
-			Name:          commonconsts.DynamoSystemPortName,
-			ContainerPort: int32(commonconsts.DynamoSystemPort),
-		},
-		{
+	// Preserve the original port order for existing workloads.
+	legacyNIXL := !compatibility.EngineNIXLTelemetry.Enabled(context.Annotations)
+	container.Ports = []corev1.ContainerPort{{
+		Protocol:      corev1.ProtocolTCP,
+		Name:          commonconsts.DynamoSystemPortName,
+		ContainerPort: int32(commonconsts.DynamoSystemPort),
+	}}
+	if legacyNIXL {
+		container.Ports = append(container.Ports, corev1.ContainerPort{
 			Protocol:      corev1.ProtocolTCP,
 			Name:          commonconsts.DynamoNixlPortName,
 			ContainerPort: int32(commonconsts.DynamoNixlPort),
-		},
+		})
 	}
 
 	// Restart legacy workers after one failed liveness check and newer workers after three.
@@ -98,23 +100,21 @@ func (w *WorkerDefaults) GetBaseContainer(context ComponentContext) (corev1.Cont
 			Name:  "DYN_HEALTH_CHECK_ENABLED",
 			Value: strconv.FormatBool(canaryHealthChecksEnabled),
 		},
-		{
-			Name:  "NIXL_TELEMETRY_ENABLE",
-			Value: "n",
-		},
-		{
-			Name:  "NIXL_TELEMETRY_EXPORTER",
-			Value: "prometheus",
-		},
-		{
-			Name:  "NIXL_TELEMETRY_PROMETHEUS_PORT",
-			Value: fmt.Sprintf("%d", commonconsts.DynamoNixlPort),
-		},
-		{
-			Name:  "DYN_FORWARDPASS_METRIC_PORT",
-			Value: fmt.Sprintf("%d", commonconsts.DynamoFPMBasePort),
-		},
 	}...)
+
+	// Keep the legacy telemetry defaults together so upgrades preserve the pod template.
+	if legacyNIXL {
+		container.Env = append(container.Env,
+			corev1.EnvVar{Name: "NIXL_TELEMETRY_ENABLE", Value: "n"},
+			corev1.EnvVar{Name: "NIXL_TELEMETRY_EXPORTER", Value: "prometheus"},
+			corev1.EnvVar{Name: "NIXL_TELEMETRY_PROMETHEUS_PORT", Value: fmt.Sprintf("%d", commonconsts.DynamoNixlPort)},
+		)
+	}
+
+	container.Env = append(container.Env, corev1.EnvVar{
+		Name:  "DYN_FORWARDPASS_METRIC_PORT",
+		Value: fmt.Sprintf("%d", commonconsts.DynamoFPMBasePort),
+	})
 
 	if context.WorkerHashSuffix != "" {
 		container.Env = append(container.Env, []corev1.EnvVar{

@@ -53,18 +53,20 @@ type dgdAdmissionTestCase struct {
 	deployment         runtime.Object
 	oldDeployment      runtime.Object
 	oldBeforeUpdate    runtime.Object
-	mutateRequest      func(*testing.T, map[string]any) // mutates the source-version request map
-	groveDisabled      bool                             // disables the configured Grove pathway
-	lpxDisabled        bool                             // disables the LPX integration
-	checkpointOff      bool                             // disables checkpoint creation and restore
-	seedWithoutWebhook bool                             // seeds oldDeployment without validating it
-	terminating        bool                             // deletes the seeded object so the update runs while it terminates
-	username           string                           // supplies the admission request identity
+	mutateRequest      func(*testing.T, map[string]any)             // mutates the source-version request map
+	mutateUpdate       func(*testing.T, *unstructured.Unstructured) // mutates the update after the stored UID is available
+	groveDisabled      bool                                         // disables the configured Grove pathway
+	lpxDisabled        bool                                         // disables the LPX integration
+	checkpointOff      bool                                         // disables checkpoint creation and restore
+	seedWithoutWebhook bool                                         // seeds oldDeployment without validating it
+	terminating        bool                                         // deletes the seeded object so the update runs while it terminates
+	username           string                                       // supplies the admission request identity
 
 	wantSchemaErr          string
 	wantCELErr             string
 	wantAdmissionErrs      []string
 	wantWebhookErrs        []string
+	wantFieldErrors        field.ErrorList
 	wantWarnings           []string
 	notWantErr             string
 	wantPodAnnotations     map[string]string
@@ -86,6 +88,33 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 	longDGDName := "test-graph-" + strings.Repeat("x", 50)
 	boundaryComponentName := "w" + strings.Repeat("x", 36)
 	tooLongComponentName := boundaryComponentName + "x"
+
+	t.Log("Build source-version fixtures for runtime power admission")
+	power := func(watts int32) *nvidiacomv1beta1.ExperimentalSpec {
+		return &nvidiacomv1beta1.ExperimentalSpec{Power: &nvidiacomv1beta1.PowerSpec{LimitWattsPerGPU: watts}}
+	}
+	powered := func(watts int32) *nvidiacomv1beta1.DynamoGraphDeployment {
+		dgd := betaDGDForAdmission(nil)
+		betaWorkerComponent(dgd).Experimental = power(watts)
+		return dgd
+	}
+	alphaPower := alphaDGDForAdmission(nil)
+	if err := alphaPower.ConvertFrom(powered(-1)); err != nil {
+		t.Fatal(err)
+	}
+	alphaPower.TypeMeta = metav1.TypeMeta{APIVersion: nvidiacomv1alpha1.GroupVersion.String(), Kind: "DynamoGraphDeployment"}
+	alphaLegacy := alphaDGDForAdmission(nil)
+	alphaLegacy.Spec.Services["worker"].Annotations = map[string]string{consts.KubeAnnotationGPUPowerLimit: "300"}
+	preservedLegacy := betaDGDForAdmission(nil)
+	if err := alphaLegacy.ConvertTo(preservedLegacy); err != nil {
+		t.Fatal(err)
+	}
+	preservedLegacy.TypeMeta = metav1.TypeMeta{APIVersion: nvidiacomv1beta1.GroupVersion.String(), Kind: "DynamoGraphDeployment"}
+	preservedConflict := preservedLegacy.DeepCopy()
+	preservedConflict.Spec.Components[0].Experimental = power(350)
+	const powerPath = "spec.components[1].experimental.power"
+	const invalidZeroWatts = powerPath + ".limitWattsPerGPU: Invalid value: 0: " + powerPath + ".limitWattsPerGPU in body should be greater than or equal to 1"
+	const outsidePowerScope = powerPath + ": Forbidden: runtime power limits are outside the validated scope for the selected workload provider and component topology"
 
 	t.Log("Prepare role mutations with a private value in complete Pod templates")
 	roleMutationOld := betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
@@ -139,6 +168,62 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 	betaWorkerComponent(repairedBetaEPP).EPPConfig.Config = nil
 
 	tests := []dgdAdmissionTestCase{
+		// Runtime power uses the same schema and webhook chain as other component fields.
+		{name: "runtime power is added", oldDeployment: betaDGDForAdmission(nil), deployment: powered(300)},
+		{name: "runtime power is changed", oldDeployment: powered(300), deployment: powered(350)},
+		{name: "runtime power is removed", oldDeployment: powered(350), deployment: betaDGDForAdmission(nil)},
+		{name: "runtime power zero is rejected by the hub schema", deployment: powered(0),
+			wantSchemaErr: invalidZeroWatts},
+		{name: "runtime power requires watts", deployment: powered(300),
+			mutateRequest: func(t *testing.T, request map[string]any) {
+				spec := request["spec"].(map[string]any)
+				components := spec["components"].([]any)
+				unstructured.RemoveNestedField(components[1].(map[string]any), "experimental", "power", "limitWattsPerGPU")
+			},
+			// Mutating admission decodes the missing scalar as zero before schema validation.
+			wantSchemaErr: invalidZeroWatts},
+		{name: "runtime power restored from alpha is checked by the webhook", deployment: alphaPower,
+			wantWebhookErrs: []string{powerPath + ".limitWattsPerGPU: Invalid value: -1: must be greater than zero"}},
+		{name: "runtime power conflicts with the legacy pod-template cap", deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+			worker := betaWorkerComponent(dgd)
+			worker.Experimental = power(350)
+			worker.PodTemplate.Annotations = map[string]string{consts.KubeAnnotationGPUPowerLimit: "300"}
+		}), wantWebhookErrs: []string{powerPath + ": Forbidden: conflicts with spec.components[1].podTemplate.metadata.annotations[dynamo.nvidia.com/gpu-power-limit]"}},
+		{name: "runtime power conflicts with the legacy graph cap", deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+			betaWorkerComponent(dgd).Experimental = power(350)
+			dgd.Spec.Annotations = map[string]string{consts.KubeAnnotationGPUPowerLimit: "300"}
+		}), wantWebhookErrs: []string{powerPath + ": Forbidden: conflicts with spec.annotations[dynamo.nvidia.com/gpu-power-limit]"}},
+		{name: "beta runtime power conflicts with a preserved alpha service cap", oldDeployment: preservedLegacy, deployment: preservedConflict,
+			wantWebhookErrs: []string{"spec.components[0].experimental.power: Forbidden: conflicts with preserved v1alpha1 spec.services[worker].annotations[dynamo.nvidia.com/gpu-power-limit]"}},
+		{name: "runtime power does not conflict with another worker's legacy cap", deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+			worker := betaWorkerComponent(dgd)
+			other := worker.DeepCopy()
+			other.ComponentName = "other-worker"
+			other.PodTemplate.Annotations = map[string]string{consts.KubeAnnotationGPUPowerLimit: "300"}
+			worker.Experimental = power(350)
+			dgd.Spec.Components = append(dgd.Spec.Components, *other)
+		})},
+		{name: "runtime power requires worker type", deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+			dgd.Spec.Components[0].Experimental = power(350)
+		}), wantWebhookErrs: []string{"spec.components[0].experimental.power: Forbidden: runtime power limits require a worker, prefill, or decode component; LPX is outside this scope"}},
+		{name: "runtime power is rejected with Planner", deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+			dgd.Spec.Components[0].ComponentType = nvidiacomv1beta1.ComponentTypePlanner
+			betaWorkerComponent(dgd).Experimental = power(350)
+		}), wantWebhookErrs: []string{powerPath + ": Forbidden: runtime power limits are unsupported with Planner, which reads power limits at startup"}},
+		{name: "runtime power is outside the validated component multinode scope", deployment: betaComponentDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+			worker := betaWorkerComponent(dgd)
+			worker.Multinode = &nvidiacomv1beta1.MultinodeSpec{NodeCount: 2}
+			worker.Experimental = power(350)
+		}), wantWebhookErrs: []string{outsidePowerScope}},
+		{name: "runtime power is outside the validated DisaggregatedSet scope", deployment: betaComponentDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+			dgd.Annotations[consts.KubeAnnotationEnableDisaggregatedSet] = consts.KubeLabelValueTrue
+			worker := betaWorkerComponent(dgd)
+			worker.ComponentType = nvidiacomv1beta1.ComponentTypePrefill
+			worker.Experimental = power(350)
+			decode := worker.DeepCopy()
+			decode.ComponentName, decode.ComponentType, decode.Experimental = "decode", nvidiacomv1beta1.ComponentTypeDecode, nil
+			dgd.Spec.Components = append(dgd.Spec.Components, *decode)
+		}), wantWebhookErrs: []string{outsidePowerScope}},
 		{name: "vLLM multi-GPU snapshot failover is admitted", deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 			enableBetaContainerDiscovery(dgd)
 			enableBetaSnapshotFailover(dgd.GetComponentByName("worker"), "vllm")
@@ -4912,6 +4997,9 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 	t.Log("Validate explicit Retune ownership and type-selected frontend wiring in both APIs")
 	tests = append(tests, retuneDGDAdmissionCases(t)...)
 
+	t.Log("Check MPI SSH key provisioning metadata through both served APIs")
+	tests = append(tests, mpiSSHKeyDGDAdmissionCases(t)...)
+
 	t.Log("Own one topology fixture for all DGD admission scenarios")
 	createTestClusterTopology(t, admissionEnv.ForTest(t))
 
@@ -4924,6 +5012,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 				oldObject:          tt.oldDeployment,
 				oldBeforeUpdate:    tt.oldBeforeUpdate,
 				mutateObject:       tt.mutateRequest,
+				mutateUpdateObject: tt.mutateUpdate,
 				gates:              gates,
 				seedWithoutWebhook: tt.seedWithoutWebhook,
 				terminating:        tt.terminating,
@@ -4932,6 +5021,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 				wantCELError:       tt.wantCELErr,
 				wantAdmissionErrs:  tt.wantAdmissionErrs,
 				wantWebhookErrors:  tt.wantWebhookErrs,
+				wantFieldErrors:    tt.wantFieldErrors,
 				wantWarnings:       tt.wantWarnings,
 				notWantError:       tt.notWantErr,
 			}
@@ -4951,6 +5041,126 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			assertDGDAdmissionDefaults(t, actual, tt)
 		})
 	}
+}
+
+// mpiSSHKeyDGDAdmissionCases adds provisioning transitions to the shared admission table.
+func mpiSSHKeyDGDAdmissionCases(t *testing.T) []dgdAdmissionTestCase {
+	t.Helper()
+	markerPath := field.NewPath("metadata", "annotations").Key(consts.KubeAnnotationMPISSHKeyCreated)
+	var tests []dgdAdmissionTestCase
+	for _, alpha := range []bool{false, true} {
+		// Creation must not carry a provisioning record, even from the operator.
+		for _, username := range []string{"system:serviceaccount:default:regular-user", admissionOperatorPrincipal} {
+			for _, value := range []string{"", "previous-uid"} {
+				created := betaDGDForAdmission(nil)
+				created.Annotations = map[string]string{consts.KubeAnnotationMPISSHKeyCreated: value}
+				entry := dgdAdmissionTestCase{
+					name:            fmt.Sprintf("MPI key create alpha=%t caller=%s value=%q", alpha, username, value),
+					deployment:      created,
+					username:        username,
+					wantFieldErrors: field.ErrorList{field.Forbidden(markerPath, "may only be set by the Dynamo operator after creation")},
+				}
+				if alpha {
+					converted := alphaDGDForAdmission(nil)
+					if err := converted.ConvertFrom(created); err != nil {
+						t.Fatal(err)
+					}
+					entry.deployment = converted
+				}
+				tests = append(tests, entry)
+			}
+		}
+
+		// Metadata ownership remains enforced while finalizers hold a DGD terminating.
+		for _, terminating := range []bool{false, true} {
+			for _, username := range []string{"system:serviceaccount:default:regular-user", admissionOperatorPrincipal, ""} {
+				for _, transition := range []string{"set current UID", "set other UID", "set empty UID", "unchanged", "replace", "remove"} {
+					old := betaDGDForAdmission(nil)
+					if terminating {
+						old = betaTerminatingDGDForAdmission(nil)
+					}
+					if old.Annotations == nil {
+						old.Annotations = map[string]string{}
+					}
+					old.Annotations["example.com/owner"] = "test"
+					if transition == "unchanged" || transition == "replace" || transition == "remove" {
+						old.Annotations[consts.KubeAnnotationMPISSHKeyCreated] = "recorded-uid"
+					}
+					updated := old.DeepCopy()
+					updated.Labels = map[string]string{"example.com/unrelated": "edit"}
+					entry := dgdAdmissionTestCase{
+						name:               fmt.Sprintf("MPI key update alpha=%t terminating=%t caller=%s %s", alpha, terminating, username, transition),
+						deployment:         updated,
+						oldDeployment:      old,
+						seedWithoutWebhook: true,
+						terminating:        terminating,
+						username:           username,
+					}
+
+					// An initial record must come from the operator and name the live UID.
+					switch transition {
+					case "set current UID", "set other UID", "set empty UID":
+						if username != admissionOperatorPrincipal {
+							entry.wantFieldErrors = append(entry.wantFieldErrors, field.Forbidden(markerPath, "may only be set by the Dynamo operator"))
+						}
+						if transition == "set current UID" {
+							entry.mutateUpdate = func(t *testing.T, current *unstructured.Unstructured) {
+								t.Helper()
+								annotations := current.GetAnnotations()
+								if annotations == nil {
+									annotations = map[string]string{}
+								}
+								annotations[consts.KubeAnnotationMPISSHKeyCreated] = string(current.GetUID())
+								current.SetAnnotations(annotations)
+							}
+						} else {
+							value := "other-uid"
+							if transition == "set empty UID" {
+								value = ""
+							}
+							entry.mutateUpdate = func(t *testing.T, current *unstructured.Unstructured) {
+								t.Helper()
+								annotations := current.GetAnnotations()
+								annotations[consts.KubeAnnotationMPISSHKeyCreated] = value
+								current.SetAnnotations(annotations)
+							}
+							entry.wantFieldErrors = append(entry.wantFieldErrors, field.Invalid(markerPath, value, "must match the DGD UID"))
+						}
+					case "replace":
+						entry.mutateUpdate = func(t *testing.T, current *unstructured.Unstructured) {
+							t.Helper()
+							annotations := current.GetAnnotations()
+							annotations[consts.KubeAnnotationMPISSHKeyCreated] = "other-uid"
+							current.SetAnnotations(annotations)
+						}
+						entry.wantFieldErrors = field.ErrorList{field.Invalid(markerPath, "other-uid", apivalidation.FieldImmutableErrorMsg)}
+					case "remove":
+						entry.mutateUpdate = func(t *testing.T, current *unstructured.Unstructured) {
+							t.Helper()
+							annotations := current.GetAnnotations()
+							delete(annotations, consts.KubeAnnotationMPISSHKeyCreated)
+							current.SetAnnotations(annotations)
+						}
+						entry.wantFieldErrors = field.ErrorList{field.Invalid(markerPath, nil, apivalidation.FieldImmutableErrorMsg)}
+					}
+
+					// Conversion preserves metadata, so both versions reach the same rules.
+					if alpha {
+						previous, converted := alphaDGDForAdmission(nil), alphaDGDForAdmission(nil)
+						if err := previous.ConvertFrom(old); err != nil {
+							t.Fatal(err)
+						}
+						if err := converted.ConvertFrom(updated); err != nil {
+							t.Fatal(err)
+						}
+						entry.oldDeployment, entry.deployment = previous, converted
+					}
+					tests = append(tests, entry)
+				}
+			}
+		}
+	}
+	return tests
 }
 
 // probeDGDAdmissionCases builds probe rows for the shared DGD admission table.

@@ -15,7 +15,7 @@ Two rules apply, and a type can be under both.
 |--------|-------|-------------|
 | `openai`, `anthropic`, `tensor`, `nvext`, `codec` | Client requests and responses with their validation, strict schema, tool handling, stream parsing and aggregation; `nvext` is Dynamo's extension field and the header policy that fills it | Clients, and the workers that receive the request types |
 | `worker` | The frontend-to-worker contract: `PreprocessedRequest`, `LLMEngineOutput`, `BackendOutput`, sampling, stop and output options, routing hints, `AgentContext`, `RoutingData`, `TimingInfo`, metadata upload, decoded media; and what builds or checks it (the option provider traits, guided-decoding validation) | Dynamo workers and standalone routers at other versions |
-| `experimental` | APIs with no compatibility guarantee. `actions`: `ActionFrame` and `ActionResponse`, the frames of a robot action-policy session, relayed opaque | Engines and workers at the frontend's own version |
+| `experimental` | APIs with no compatibility guarantee. `frames`: opaque messages for bidirectional sessions | Engines and workers at the frontend's own version |
 | `request_state` | `RequestTracker`, `RequestPhase`, `MigrationState` | None. Messages carry these in `#[serde(skip)]` fields |
 | `annotations` | `LLMMetricAnnotation`, exchanged between the frontend's own stages on the response stream | None |
 | `agents`, `types`, `unified`, `systemone`, `response_merge` | Agent header capture and input-trigger classification, each API's request and response types (their engine aliases are in `dynamo_discovery::types`), the unified request view, SystemOne messages | As the messages they describe |

@@ -1282,7 +1282,9 @@ func TestLPXCyborgPlacementLabelAndGate(t *testing.T) {
 		wantGates   []corev1.PodSchedulingGate
 		wantErr     string
 	}{
-		{name: "a workload that does not select the placement has no label and no gate"},
+		{
+			name: "a workload that does not select the placement has no label, no gate and no partition layout",
+		},
 		{
 			name:        "a Cyborg that runs every partition on its GPU has no LPU fabric pod to follow",
 			annotations: map[string]string{cyborgPlacementAnnotation: cyborgPlacementPerFabricPod},
@@ -1300,15 +1302,19 @@ func TestLPXCyborgPlacementLabelAndGate(t *testing.T) {
 			wantGates:   []corev1.PodSchedulingGate{placementGate},
 		},
 		{
-			name:        "a placed workload loses the authored labels that only this controller sets, and gets the gate one time",
-			annotations: map[string]string{cyborgPlacementAnnotation: cyborgPlacementPerFabricPod},
-			labels:      map[string]string{cyborgFabricPodLabel: "a", cyborgFabricPodRankLabel: "0", cyborgReplicaIndexLabel: "0", "authored": "kept"},
-			gates:       []corev1.PodSchedulingGate{placementGate, quotaGate},
-			want:        cyborgPlacementPerFabricPod,
-			wantGates:   []corev1.PodSchedulingGate{quotaGate, placementGate},
+			name: "a placed workload loses the authored labels and annotations that only this controller sets, and gets the gate one time",
+			annotations: map[string]string{
+				cyborgPlacementAnnotation: cyborgPlacementPerFabricPod, cyborgPartitionsAnnotation: "authored", cyborgPipelineStageAnnotation: "0",
+				cyborgPipelineStageCountAnnotation: "1", cyborgPipelineStagesAnnotation: "1",
+			},
+			labels:    map[string]string{cyborgFabricPodLabel: "a", cyborgFabricPodRankLabel: "0", cyborgReplicaIndexLabel: "0", "authored": "kept"},
+			gates:     []corev1.PodSchedulingGate{placementGate, quotaGate},
+			want:      cyborgPlacementPerFabricPod,
+			wantGates: []corev1.PodSchedulingGate{quotaGate, placementGate},
 		},
 		{
-			name: "an authored label or gate does not mark or hold Pods that this controller does not place",
+			name:        "an authored label, gate or layout does not mark or hold Pods that this controller does not place",
+			annotations: map[string]string{cyborgPartitionsAnnotation: "authored"},
 			labels: map[string]string{
 				cyborgPlacementLabel: cyborgPlacementPerFabricPod, cyborgFabricPodLabel: "a",
 				cyborgFabricPodRankLabel: "0", cyborgReplicaIndexLabel: "0", "authored": "kept",
@@ -1355,8 +1361,16 @@ func TestLPXCyborgPlacementLabelAndGate(t *testing.T) {
 				}
 				require.Equal(t, want, clique.Labels[cyborgPlacementLabel], clique.Name)
 				require.NotContains(t, clique.Labels, cyborgFabricPodLabel, "an authored fabric pod would make a new Pod look placed")
-				require.NotContains(t, clique.Labels, cyborgFabricPodRankLabel, "an authored rank would give each Pod of a fabric pod the same pipeline stage")
+				require.NotContains(t, clique.Labels, cyborgFabricPodRankLabel, "an authored rank would put each Pod of a fabric pod in the same Cyborg pipeline")
 				require.NotContains(t, clique.Labels, cyborgReplicaIndexLabel, "an authored replica index would give each Pod the same route and slots")
+				if want != "" {
+					for _, annotation := range []string{cyborgPipelineStageAnnotation, cyborgPipelineStageCountAnnotation, cyborgPipelineStagesAnnotation} {
+						require.NotContains(t, clique.Annotations, annotation, "Grove copies an authored pipeline shape to each Pod, and the placement would read that Pod as one with a stage")
+					}
+					require.Equal(t, "2", clique.Annotations[cyborgPartitionsAnnotation], "the one Cyborg partition of the build has the two partitions of the request")
+				} else {
+					require.NotContains(t, clique.Annotations, cyborgPartitionsAnnotation, "only a placed Cyborg PodClique has the partition layout that the placement reads")
+				}
 			}
 			require.Equal(t, authored, conductor.PodTemplate, "rendering must not change the authored template")
 		})

@@ -105,3 +105,7 @@ The cost is flexibility. Instances come in fixed profiles, so each model's share
 4. **Set up the method on Kubernetes,** and give each Dynamo worker its share. See [Set Up GPU Sharing on Kubernetes](set-up-gpu-sharing.mdx).
 5. **Benchmark against dedicated GPUs** with every model loaded at once, and adjust the shares. See [Benchmark GPU Fractions](benchmark-gpu-fractions.mdx).
 6. **Plan for faults** before you go to production, so a crash in one model can't take down the ones that matter most. See [Fault Isolation](fault-isolation.mdx).
+
+## One Frontend for Many Models
+
+[Set Up GPU Sharing on Kubernetes](set-up-gpu-sharing.mdx) deploys one `DynamoGraphDeployment` and one frontend per model, so each model has its own endpoint. The same workers can also run in a single deployment behind one frontend, which lists every model and routes each request to the worker serving the model it names. [Serve Many Models Behind One Frontend](https://github.com/ai-dynamo/dynamo/blob/main/examples/gpu-sharing/docs/deploy-one-frontend-many-models.md) walks through it and includes a script that verifies the routing; its [What Was Tested](https://github.com/ai-dynamo/dynamo/blob/main/examples/gpu-sharing/docs/deploy-one-frontend-many-models.md#what-was-tested) section lists the Dynamo versions it was run with.

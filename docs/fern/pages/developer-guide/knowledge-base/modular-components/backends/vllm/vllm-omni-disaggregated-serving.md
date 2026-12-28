@@ -12,18 +12,7 @@ Disaggregated serving is an advanced deployment mode of the vLLM-Omni backend (`
 
 A lightweight router coordinates the stages, acting as a **pure message broker** — it never inspects or transforms inter-stage data.
 
-```mermaid
-flowchart LR
-  client(Client) --> frontend(Frontend)
-  frontend --> router(Router)
-  router -->|request| s0(Stage 0)
-  s0 -->|ref| router
-  router -->|ref| s1(Stage 1)
-  s1 -->|result| router
-  router --> frontend --> client
-  s0 <-->|bulk data| conn[(Connector)]
-  conn <--> s1
-```
+![A client sends a request to the frontend, which passes it to the vLLM-Omni stage router. The stage router sends the request to stage 0 (step 1). Stage 0 writes its output to the connector, shared memory or NIXL, and returns a connector reference (step 2). The router forwards the references, unchanged, to stage 1 (step 3), which fetches the bulk data from the connector, runs its processor and engine, and returns the result (step 4). The router formats the response and returns it through the frontend to the client. Each stage runs on its own GPU and can have several replicas, which the router load-balances.](../../../../../../assets/img/vllm-omni-stages.svg)
 
 **How it works:**
 

@@ -242,6 +242,7 @@ impl<T: OpenAISamplingOptionsProvider + CommonExtProvider> SamplingOptionsProvid
             logit_bias,
             guided_decoding,
             include_stop_str_in_output,
+            watermarking: self.common_ext().and_then(|ext| ext.watermarking),
         })
     }
 }
@@ -466,6 +467,11 @@ pub struct ParsingOptions {
     #[serde(default)]
     pub structured_response: bool,
 
+    /// The request constrains the answer to one JSON document: a JSON
+    /// `response_format` or a top-level `guided_json`.
+    #[serde(default)]
+    pub json_answer: bool,
+
     #[serde(default)]
     pub default_thinking_mode: Option<String>,
 
@@ -548,6 +554,7 @@ impl ParsingOptions {
             responses_emit_raw_reasoning: false,
             reasoning_disabled: false,
             structured_response: false,
+            json_answer: false,
             default_thinking_mode: None,
             tool_choice: None,
             suppress_tool_calls: false,

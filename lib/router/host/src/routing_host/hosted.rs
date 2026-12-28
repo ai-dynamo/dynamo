@@ -3,6 +3,8 @@
 
 use dynamo_worker_selection::host::HostedSelectionRequest;
 
+use crate::plugins::worker_device;
+
 /// The request metadata a hosted picker reads. The routing host tracks no KV block size, so
 /// [`request_blocks`](dynamo_kv_router::plugins::worker_selection::WorkerSelectionRequest::request_blocks) reads 0.
 pub(crate) fn hosted_request(request: &PreprocessedRequest) -> HostedSelectionRequest {
@@ -38,7 +40,6 @@ impl RoutingHost {
                     occupancy_reservation: None,
                     candidate_count: 1,
                     selected_occupancy: None,
-                    device_aware_telemetry: None,
                 })
             }
             RoutingPolicy::Hosted(picker) => {
@@ -59,10 +60,9 @@ impl RoutingHost {
                     Ok(HostedSelection {
                         initial_worker: selection.worker_id,
                         target_constraint,
-                        occupancy_reservation: Some(selection.reservation),
+                        occupancy_reservation: selection.reservation,
                         candidate_count: selection.candidate_count,
                         selected_occupancy: Some(selection.occupancy),
-                        device_aware_telemetry: None,
                     })
                 } else {
                     let worker_id = match target_constraint {
@@ -74,8 +74,15 @@ impl RoutingHost {
                             if let Some(worker_id) = preferred_worker {
                                 Ok(worker_id)
                             } else {
+                                let device_type = self.inner.device_type_lookup();
+                                let devices = |worker_id| device_type(worker_id).map(worker_device);
                                 picker
-                                    .select(ids, None, &hosted_request(request.content()))
+                                    .select_with_devices(
+                                        ids,
+                                        None,
+                                        &devices,
+                                        &hosted_request(request.content()),
+                                    )
                                     .map_err(KvSchedulerError::from)
                             }
                         })??,
@@ -86,34 +93,8 @@ impl RoutingHost {
                         occupancy_reservation: None,
                         candidate_count: 0,
                         selected_occupancy: None,
-                        device_aware_telemetry: None,
                     })
                 }
-            }
-            RoutingPolicy::DeviceAwareWeighted => {
-                let preferred_worker = preferred_worker()?;
-                let selection = self.inner.select_device_aware_and_reserve(
-                    request.content(),
-                    target_constraint
-                        .map(|target| target.worker_id)
-                        .or(preferred_worker),
-                )?;
-                let initial_worker = selection.worker_id();
-                let candidate_count = selection.candidate_count();
-                let selected_occupancy = Some(selection.load());
-                let device_aware_telemetry = Some(DeviceAwareTelemetry {
-                    is_cpu: selection.is_cpu(),
-                    embedding_cache_hit: selection.embedding_cache_hit(),
-                    request_cache_keys: selection.request_cache_keys(),
-                });
-                Ok(HostedSelection {
-                    initial_worker,
-                    target_constraint,
-                    occupancy_reservation: selection.into_reservation(),
-                    candidate_count,
-                    selected_occupancy,
-                    device_aware_telemetry,
-                })
             }
         }
     }
@@ -180,7 +161,6 @@ impl RoutingHost {
                     occupancy_reservation: None,
                     candidate_count: 0,
                     selected_occupancy: None,
-                    device_aware_telemetry: None,
                 },
                 None,
             )
@@ -206,7 +186,6 @@ impl RoutingHost {
             occupancy_reservation,
             candidate_count,
             selected_occupancy,
-            device_aware_telemetry,
         } = selection;
         let soft_affinity_target = if self.session_affinity_mode == SessionAffinityMode::Soft {
             operation.as_ref().and_then(Hold::target).map(from_table)
@@ -361,22 +340,7 @@ impl RoutingHost {
             }
         };
         guard.retarget_worker(target.worker_id);
-        if let Some(telemetry) = device_aware_telemetry {
-            let selection_survived_transport = target.worker_id == initial_worker;
-            tracing::info!(
-                router_mode = "device-aware-weighted",
-                worker_id = target.worker_id,
-                candidate_count,
-                occupancy = ?final_occupancy,
-                endpoint = %self.inner.client.endpoint.id(),
-                is_cpu = ?selection_survived_transport.then_some(telemetry.is_cpu),
-                embedding_cache_hit = ?selection_survived_transport
-                    .then_some(telemetry.embedding_cache_hit),
-                request_cache_keys = telemetry.request_cache_keys,
-                transport_fallback = !selection_survived_transport,
-                "Selected worker"
-            );
-        } else if uses_occupancy {
+        if uses_occupancy {
             tracing::info!(
                 router_mode = self.inner.router_mode().telemetry_label(),
                 worker_id = target.worker_id,
@@ -514,7 +478,6 @@ mod tests {
         for mode in [
             RouterMode::KV,
             RouterMode::Direct,
-            RouterMode::DeviceAwareWeighted,
             RouterMode::PowerOfTwoChoices,
         ] {
             assert!(hosted_picker(mode).is_err());

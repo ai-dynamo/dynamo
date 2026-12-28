@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use dynamo_runtime::{
+    engine::AsyncEngineContext,
     pipeline::{AsyncEngineContextProvider, Context},
     protocols::annotated::AnnotationsProvider,
 };
@@ -22,8 +23,8 @@ use validator::Validate;
 
 // [gluo NOTE] These are common utilities that should be shared between frontends
 use crate::http::service::metrics::process_response_and_observe_metrics;
-use dynamo_http_server::disconnect::create_connection_monitor;
-use dynamo_metrics::request::{CancellationLabels, Endpoint};
+use dynamo_http_server::disconnect::{ConnectionHandle, create_connection_monitor};
+use dynamo_metrics::request::{CancellationLabels, Endpoint, ErrorType, InflightGuard};
 
 use dynamo_frontend_protocols::tensor;
 use dynamo_frontend_protocols::tensor::{
@@ -62,6 +63,65 @@ pub async fn tensor_response_stream(
     streaming: bool,
     metadata: &MetadataMap,
 ) -> Result<impl Stream<Item = Annotated<NvCreateTensorResponse>>, Status> {
+    let (stream, ctx, inflight_guard, stream_handle) =
+        tensor_response_parts(state, request, streaming, metadata).await?;
+    Ok(grpc_monitor_for_disconnects(
+        stream,
+        ctx,
+        inflight_guard,
+        stream_handle,
+    ))
+}
+
+pub(super) async fn tensor_unary_response(
+    state: Arc<kserve::State>,
+    request: NvCreateTensorRequest,
+    set_raw_output_contents: bool,
+    metadata: &MetadataMap,
+) -> Result<inference::ModelInferResponse, Status> {
+    let (stream, ctx, mut inflight_guard, stream_handle) =
+        tensor_response_parts(state, request, false, metadata).await?;
+    // Keep the guard alive until the KServe conversion has also finished.
+    let tensor_response = NvCreateTensorResponse::from_annotated_stream(
+        grpc_monitor_for_disconnects(stream, ctx, &mut inflight_guard, stream_handle),
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!(error = ?e, "Failed to fold completions stream");
+        dispatch_error_status(e.as_ref(), "Failed to fold completions stream")
+    });
+    let response = match tensor_response {
+        Ok(response) => inference::ModelInferResponse::try_from(ExtendedNvCreateTensorResponse {
+            response,
+            set_raw_output_contents,
+        })
+        .map_err(|e| Status::internal(format!("Failed to parse response: {}", e))),
+        Err(status) => Err(status),
+    };
+    if let Err(status) = &response {
+        inflight_guard.mark_error(if status.code() == tonic::Code::InvalidArgument {
+            ErrorType::Validation
+        } else {
+            ErrorType::Internal
+        });
+    }
+    response
+}
+
+async fn tensor_response_parts(
+    state: Arc<kserve::State>,
+    request: NvCreateTensorRequest,
+    streaming: bool,
+    metadata: &MetadataMap,
+) -> Result<
+    (
+        impl Stream<Item = Annotated<NvCreateTensorResponse>>,
+        Arc<dyn AsyncEngineContext>,
+        InflightGuard,
+        ConnectionHandle,
+    ),
+    Status,
+> {
     // Client ids remain in the payload; only a server-minted id may key in-flight state.
     let request_id = uuid::Uuid::new_v4().to_string();
     let model_name = request.model.clone();
@@ -166,13 +226,11 @@ pub async fn tensor_response_stream(
         );
     });
 
-    let stream = grpc_monitor_for_disconnects(stream, ctx, inflight_guard, stream_handle);
-
     // if we got here, then we will return a response and the potentially long running task has completed successfully
     // without need to be cancelled.
     connection_handle.disarm();
 
-    Ok(stream)
+    Ok((stream, ctx, inflight_guard, stream_handle))
 }
 
 /// Convert KServe InferParameter to Dynamo ParameterValue
@@ -580,6 +638,14 @@ impl TryFrom<ExtendedNvCreateTensorResponse> for inference::ModelInferResponse {
         if let Err(e) = response.validate() {
             return Err(anyhow::anyhow!("Invalid NvCreateTensorResponse: {}", e));
         }
+        // KServe has no typed half-precision field, and raw encoding applies to all outputs.
+        let set_raw_output_contents = extended_response.set_raw_output_contents
+            || response.tensors.iter().any(|tensor| {
+                matches!(
+                    tensor.data,
+                    tensor::FlattenTensor::Float16(_) | tensor::FlattenTensor::BFloat16(_)
+                )
+            });
 
         // Convert response-level parameters
         let parameters = convert_dynamo_to_kserve_params(&response.parameters);
@@ -605,7 +671,7 @@ impl TryFrom<ExtendedNvCreateTensorResponse> for inference::ModelInferResponse {
                     parameters: tensor_parameters,
                     ..Default::default()
                 });
-            if extended_response.set_raw_output_contents {
+            if set_raw_output_contents {
                 infer_response.add_raw_output_contents(tensor)?;
             } else {
                 infer_response.fill_last_tensor_contents(tensor)?;
@@ -1058,6 +1124,54 @@ mod tests {
             "error must point users at `raw_output_contents`, got: {}",
             err
         );
+    }
+
+    #[test]
+    fn half_precision_output_selects_raw_encoding_for_every_tensor() {
+        for half_output in [
+            tensor::FlattenTensor::Float16(vec![f16::from_f32(1.0)]),
+            tensor::FlattenTensor::BFloat16(vec![bf16::from_f32(1.0)]),
+        ] {
+            let expected_half_bytes = match &half_output {
+                tensor::FlattenTensor::Float16(values) => values[0].to_le_bytes(),
+                tensor::FlattenTensor::BFloat16(values) => values[0].to_le_bytes(),
+                _ => unreachable!(),
+            };
+            let tensors = [tensor::FlattenTensor::Float32(vec![1.0]), half_output]
+                .into_iter()
+                .enumerate()
+                .map(|(index, data)| tensor::Tensor {
+                    metadata: tensor_model::TensorMetadata {
+                        name: format!("output_{index}"),
+                        data_type: data.data_type(),
+                        shape: vec![1],
+                        parameters: Default::default(),
+                    },
+                    data,
+                })
+                .collect();
+            let response =
+                inference::ModelInferResponse::try_from(ExtendedNvCreateTensorResponse {
+                    response: NvCreateTensorResponse {
+                        id: None,
+                        model: "mixed-output".to_string(),
+                        tensors,
+                        parameters: Default::default(),
+                    },
+                    set_raw_output_contents: false,
+                })
+                .expect("mixed half-precision output");
+            assert!(
+                response
+                    .outputs
+                    .iter()
+                    .all(|output| output.contents.is_none())
+            );
+            assert_eq!(
+                response.raw_output_contents,
+                vec![1.0_f32.to_le_bytes().to_vec(), expected_half_bytes.to_vec()]
+            );
+        }
     }
 
     #[test]

@@ -9,9 +9,10 @@
 //! wrong worker on dispatch.
 //!
 //! [`SchedulerQueue`](super::queue::SchedulerQueue) holds an optional refresher. When set,
-//! the queue calls [`OverlapScoresRefresh::refresh`] for a request that is about to dispatch
-//! on scores older than the configured threshold, replacing the per-tier and
-//! effective-overlap fields on the request with a fresh read from the indexer.
+//! the queue calls [`OverlapScoresRefresh::refresh_with_limit`] for a request that is about
+//! to dispatch on scores older than the configured threshold, replacing the per-tier and
+//! effective-overlap fields on the request with a fresh read from the indexer. The limit is
+//! the most blocks the request's engine can reuse, and it caps hybrid workers only.
 //!
 //! The scope of refresh is intentionally narrow: it updates dispatch-time worker
 //! selection/load inputs after an entry reaches the front of the queue, but it does not
@@ -64,6 +65,19 @@ pub trait OverlapScoresRefresh: Send + Sync {
         block_hashes: &[LocalBlockHash],
         retain_kv_transfer_chain: bool,
     ) -> Option<RefreshedOverlap>;
+
+    /// What the queue calls. The default ignores the limit and calls
+    /// [`Self::refresh`]: an implementation that scores hybrid workers
+    /// overrides this method, so that a refresh credits none of them past
+    /// `max_reusable_blocks`.
+    async fn refresh_with_limit(
+        &self,
+        block_hashes: &[LocalBlockHash],
+        retain_kv_transfer_chain: bool,
+        _max_reusable_blocks: Option<usize>,
+    ) -> Option<RefreshedOverlap> {
+        self.refresh(block_hashes, retain_kv_transfer_chain).await
+    }
 }
 
 pub struct TieredOverlapRefresher<P> {
@@ -89,16 +103,27 @@ impl<P: TieredMatchProvider> OverlapScoresRefresh for TieredOverlapRefresher<P> 
         block_hashes: &[LocalBlockHash],
         retain_kv_transfer_chain: bool,
     ) -> Option<RefreshedOverlap> {
+        self.refresh_with_limit(block_hashes, retain_kv_transfer_chain, None)
+            .await
+    }
+
+    async fn refresh_with_limit(
+        &self,
+        block_hashes: &[LocalBlockHash],
+        retain_kv_transfer_chain: bool,
+        max_reusable_blocks: Option<usize>,
+    ) -> Option<RefreshedOverlap> {
         if block_hashes.is_empty() {
             return None;
         }
         let tiered = match self
             .provider
-            .find_tiered_matches_with_options(
+            .find_tiered_matches_with_limit(
                 block_hashes,
                 LowerTierQueryOptions {
                     retain_kv_transfer_chain,
                 },
+                max_reusable_blocks,
             )
             .await
         {

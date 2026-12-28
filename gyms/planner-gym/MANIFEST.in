@@ -5,6 +5,6 @@ include LICENSE
 include README.md
 include pyproject.toml
 recursive-include configs *.json *.yaml
-recursive-include docs *.md
+recursive-include docs *.md *.html *.csv
 recursive-include scripts *.py *.sh
 recursive-include tests *.py

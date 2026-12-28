@@ -224,8 +224,10 @@ pub struct SchedulingResponse {
 pub struct AdmittedSchedulingResponse {
     pub response: SchedulingResponse,
     pub attempt: AdmissionAttempt,
-    /// Set by the request classifier for the engine's own admission order.
+    /// Priority for the engine, including any override from the dispatch gate.
     pub backend_priority: Option<i32>,
+    /// Policy class resolved by the request classifier, when overridden.
+    pub policy_class: Option<String>,
 }
 
 /// Whether an admitted scheduling response owns tracked request state.
@@ -303,6 +305,10 @@ pub enum ScheduleMode {
     QueryOnly {
         request_id: Option<String>,
     },
+    /// Probe a worker without routing on the result or updating picker state.
+    Preview {
+        request_id: Option<String>,
+    },
     /// Tracks worker state; the caller releases it with `free`.
     Tracked {
         request_id: String,
@@ -315,7 +321,7 @@ pub enum ScheduleMode {
 impl ScheduleMode {
     pub fn request_id(&self) -> Option<&str> {
         match self {
-            Self::QueryOnly { request_id } => request_id.as_deref(),
+            Self::QueryOnly { request_id } | Self::Preview { request_id } => request_id.as_deref(),
             Self::Tracked { request_id } | Self::TrackedWithLifecycle { request_id } => {
                 Some(request_id)
             }
@@ -332,13 +338,13 @@ impl ScheduleMode {
     pub(crate) fn lifecycle_request_id(&self) -> Option<&str> {
         match self {
             Self::TrackedWithLifecycle { request_id } => Some(request_id),
-            Self::QueryOnly { .. } | Self::Tracked { .. } => None,
+            Self::QueryOnly { .. } | Self::Preview { .. } | Self::Tracked { .. } => None,
         }
     }
 
     pub fn tracked_request_id(&self) -> Option<&str> {
         match self {
-            Self::QueryOnly { .. } => None,
+            Self::QueryOnly { .. } | Self::Preview { .. } => None,
             Self::Tracked { request_id } | Self::TrackedWithLifecycle { request_id } => {
                 Some(request_id)
             }
@@ -411,7 +417,8 @@ pub struct SchedulingRequest {
 
     /// Sender half of the admission ownership handoff. For tracked requests,
     /// the actor must book before sending and undo the booking if delivery fails.
-    pub resp_tx: Option<tokio::sync::oneshot::Sender<Result<SchedulingResponse, KvSchedulerError>>>,
+    pub resp_tx:
+        Option<tokio::sync::oneshot::Sender<Result<AdmittedSchedulingResponse, KvSchedulerError>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -575,7 +582,10 @@ impl SchedulingRequest {
         self.resp_tx.as_ref().is_none_or(|tx| tx.is_closed())
     }
 
-    pub fn respond(&mut self, result: Result<SchedulingResponse, KvSchedulerError>) -> bool {
+    pub fn respond(
+        &mut self,
+        result: Result<AdmittedSchedulingResponse, KvSchedulerError>,
+    ) -> bool {
         let Some(tx) = self.resp_tx.take() else {
             tracing::error!("respond called multiple times on same request");
             return false;

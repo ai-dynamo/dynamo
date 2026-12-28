@@ -100,8 +100,9 @@ func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 		return ctrl.Result{}, nil
 	}
 
-	// A step whose error must not stop the pass.
-	var stepErr error
+	// A step whose error must not stop the pass, and a final plan that the Cyborg
+	// placement refuses.
+	var stepErr, refused error
 
 	// Persist the combined outcome before converting errors into bounded retries.
 	defer func(previous *v1alpha1.LPXGraphDeploymentStatus) {
@@ -113,9 +114,19 @@ func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 			}
 		}
 
-		if err != nil {
-			setReadyCondition(deployment, v1beta1.DGDStateFailed, err.Error())
-		} else {
+		switch {
+		// An error does not hide a refused plan of the same pass. The refusal is
+		// first: the condition message has a size limit, and a long error must not
+		// cut the refusal.
+		case err != nil:
+			setReadyCondition(deployment, v1beta1.DGDStateFailed, errors.Join(refused, err).Error())
+		// A retry cannot change a refused plan. Report it and stop: the status write
+		// occurs one time, and the report stays until the user changes the workload,
+		// because the scheduler does not plan a committed request again.
+		case refused != nil:
+			setReadyCondition(deployment, v1beta1.DGDStateFailed, refused.Error())
+			deployment.Status.ObservedGeneration = deployment.Generation
+		default:
 			deployment.Status.ObservedGeneration = deployment.Generation
 		}
 
@@ -204,12 +215,12 @@ func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 		if err != nil {
 			return ctrl.Result{}, err
 		}
-	}
 
-	// A replacement Cyborg Pod of a serving replica must not wait behind its placement
-	// gate for a download. A placement error must not stop the PodCliqueSet write that
-	// corrects it.
-	stepErr = r.reconcileCyborgPlacement(ctx, pcs, pcsgs, pclqs, requests)
+		// A replacement Cyborg Pod of a serving replica must not wait behind its placement
+		// gate for a download. A placement error must not stop the PodCliqueSet write that
+		// corrects it.
+		refused, stepErr = r.reconcileCyborgPlacement(ctx, pcs, pcsgs, pclqs, requests)
+	}
 
 	// Cleanup follows DGD handoff and owned Grove observations, but precedes downloads
 	// and desired workload resolution. Before PCS synchronization, Grove may recreate

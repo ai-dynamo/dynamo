@@ -76,6 +76,9 @@ EXEMPT: frozenset[str] = frozenset(
         "CompatibilityHero",
         "PinnedEnvironment",
         "TagLookup",
+        # The Kubernetes/Local path toggle on Getting Started pages: navigation
+        # only, it renders no data.
+        "DeploymentPathSwitch",
     }
 )
 

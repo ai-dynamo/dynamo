@@ -900,6 +900,25 @@ class NativePlannerBase:
     async def _collect_traffic(self) -> Optional[TrafficObservation]:
         return await self.environment.collect_traffic()
 
+    async def _refresh_live_signals(self, engine: EngineProtocol) -> None:
+        """Bring the frontend series of the ``burst_scaling`` options up to
+        date and hand them to the engine. Nothing to do while every option
+        that reads them is off. A failure leaves the series as they were:
+        they turn stale and the options stand down."""
+        attach = getattr(engine, "attach_live_signals", None)
+        refresh = getattr(self.environment, "refresh_live_signals", None)
+        if attach is None or refresh is None:
+            return
+        if not self.config.burst_scaling.enabled:
+            attach(None)
+            return
+        try:
+            attach(await refresh())
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Burst-scaling signal refresh failed")
+
     async def _collect_kv_hit_rate_observation(
         self, duration_s: float
     ) -> Optional[TrafficObservation]:
@@ -1378,6 +1397,7 @@ class NativePlannerBase:
     ) -> ScheduledTick:
         """Execute one complete environment-to-scaling planner tick."""
         await self._refresh_and_update_capabilities()
+        await self._refresh_live_signals(engine)
         tick_input = await self._observe_tick(engine, tick)
         self._publish_observation_metrics(tick_input)
         self._publish_inventory_and_gpu_hours(tick_input)

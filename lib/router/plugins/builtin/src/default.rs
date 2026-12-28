@@ -5,13 +5,13 @@
 
 mod kvcr;
 mod parameters;
-mod picker;
 mod scorer;
 
 pub use parameters::KVCR_POLICY_TYPE;
 use parameters::PolicyParameters;
 pub(super) use parameters::register;
 
+use dynamo_kv_router::plugins::host::SoftmaxPickerHostExt;
 use dynamo_kv_router::plugins::worker_selection::*;
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -101,10 +101,7 @@ fn policy_with_rng(
     worker_label: &'static str,
     rng: Option<Arc<Mutex<fastrand::Rng>>>,
 ) -> WorkerSelectionPolicy {
-    let picker = Box::new(picker::DefaultPicker::new(
-        parameters.router_temperature,
-        rng,
-    ));
+    let picker = Box::new(SoftmaxPicker::with_rng(parameters.router_temperature, rng));
     let scorer = match preset {
         Preset::Default => scorer::build(&parameters, worker_label),
         Preset::Kvcr => kvcr::build(&parameters, worker_label),

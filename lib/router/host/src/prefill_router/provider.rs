@@ -45,7 +45,7 @@ pub struct PrefillKvRouterArgs {
     pub worker_role: Option<WorkerType>,
     pub metric_worker_type: &'static str,
     pub model_name: Option<String>,
-    pub is_eagle: bool,
+    pub lookahead_tokens: u32,
     pub scheduler_load: SchedulerLoadSender,
     pub cancellation_token: CancellationToken,
 }
@@ -148,7 +148,7 @@ impl PrefillEndpointProvider for TestEndpointProvider {
             worker_role,
             metric_worker_type,
             model_name,
-            is_eagle,
+            lookahead_tokens,
             scheduler_load,
             cancellation_token,
         } = args;
@@ -174,7 +174,7 @@ impl PrefillEndpointProvider for TestEndpointProvider {
             worker_role,
             metric_worker_type,
             model_name,
-            is_eagle,
+            lookahead_tokens,
             None,
             None,
             scheduler_load,

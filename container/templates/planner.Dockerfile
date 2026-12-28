@@ -65,7 +65,11 @@ RUN --mount=type=bind,source=./container/deps/requirements.planner.txt,target=/t
         --requirement /tmp/requirements.benchmark.txt \
         /opt/dynamo/wheelhouse/ai_dynamo_runtime*.whl \
         /opt/dynamo/wheelhouse/ai_dynamo*any.whl \
-        /opt/dynamo/wheelhouse/aisim-*.whl
+        /opt/dynamo/wheelhouse/aisim-*.whl && \
+    # aiperf pulls in soundfile, which bundles libsndfile (LGPL-2.1) and its
+    # codecs. Nothing in this image uses it, so it does not ship.
+    uv pip uninstall soundfile && \
+    ! uv pip show soundfile >/dev/null 2>&1
 
 # Copy only the subset of the repository needed for planner/profiler service
 # startup and the component-local planner-family test suites. AI Simulate
@@ -77,6 +81,7 @@ COPY --chmod=775 --chown=dynamo:0 components/src/dynamo/planner /workspace/compo
 COPY --chmod=775 --chown=dynamo:0 components/src/dynamo/profiler /workspace/components/src/dynamo/profiler
 COPY --chmod=775 --chown=dynamo:0 components/src/dynamo/global_planner /workspace/components/src/dynamo/global_planner
 COPY --chmod=775 --chown=dynamo:0 components/src/dynamo/replay/tests/test_simulation.py /workspace/components/src/dynamo/replay/tests/test_simulation.py
+COPY --chmod=775 --chown=dynamo:0 components/src/dynamo/replay/tests/test_cross_stack_traffic.py /workspace/components/src/dynamo/replay/tests/test_cross_stack_traffic.py
 COPY --chmod=775 --chown=dynamo:0 components/src/dynamo/replay/tests/test_simulation_integration.py /workspace/components/src/dynamo/replay/tests/test_simulation_integration.py
 COPY --chmod=775 --chown=dynamo:0 components/src/dynamo/replay/tests/data /workspace/components/src/dynamo/replay/tests/data
 COPY --chmod=775 --chown=dynamo:0 components/src/dynamo/replay/tests/e2e /workspace/components/src/dynamo/replay/tests/e2e

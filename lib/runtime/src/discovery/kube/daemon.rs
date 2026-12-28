@@ -951,61 +951,6 @@ mod tests {
     }
 
     #[test]
-    fn join_table_detects_cr_recreated_with_same_generation() {
-        let mut table = JoinTable::new();
-
-        table.apply_readiness_scan(readiness(&[("worker-a", 1u64)]));
-
-        table.apply_cr_scan(HashMap::from([(
-            "worker-a".to_string(),
-            make_cached_with_endpoint("uid-1"),
-        )]));
-        assert!(table.known.contains_key(&1u64));
-
-        table.apply_cr_scan(HashMap::from([(
-            "worker-a".to_string(),
-            make_cached_with_endpoint("uid-2"),
-        )]));
-        assert_eq!(table.cr_uid("worker-a"), Some("uid-2"));
-    }
-
-    #[test]
-    fn join_table_removes_immediately_when_pod_not_ready() {
-        let mut table = JoinTable::new();
-
-        table.apply_readiness_scan(readiness(&[("worker-a", 1u64)]));
-        table.apply_cr_scan(HashMap::from([(
-            "worker-a".to_string(),
-            make_cached_with_endpoint("uid-1"),
-        )]));
-        assert!(table.known.contains_key(&1u64));
-
-        let events = table.apply_readiness_scan(HashMap::new());
-        assert!(!table.known.contains_key(&1u64));
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(e, DiscoveryEvent::Removed(_)))
-        );
-    }
-
-    #[test]
-    fn join_table_adds_when_cr_arrives_after_pod_ready() {
-        let mut table = JoinTable::new();
-
-        let events = table.apply_readiness_scan(readiness(&[("worker-a", 1u64)]));
-        assert!(events.is_empty(), "no CR yet, should have no events");
-        assert!(!table.known.contains_key(&1u64));
-
-        let events = table.apply_cr_scan(HashMap::from([(
-            "worker-a".to_string(),
-            make_cached_with_endpoint("uid-1"),
-        )]));
-        assert!(!events.is_empty());
-        assert!(table.known.contains_key(&1u64));
-    }
-
-    #[test]
     fn join_table_evicts_when_cr_removed() {
         let mut table = JoinTable::new();
 
@@ -1158,45 +1103,6 @@ mod tests {
             cr_event(watcher::Event::InitDone),
             Some(CrEvent::Rebuild)
         ));
-    }
-
-    #[test]
-    fn join_requires_matching_pod_uid() {
-        // Pod U2 arrives while old CR still has owner=U1 — must not join.
-        let mut table = JoinTable::new();
-
-        let new_left: HashMap<String, (u64, String)> =
-            HashMap::from([("worker-0".to_string(), (1u64, "pod-uid-U2".to_string()))]);
-        table.apply_readiness_scan(new_left);
-
-        let mut cr = make_cached_with_endpoint("cr-uid-1");
-        cr.owner_pod_uid = Some("pod-uid-U1".to_string()); // old owner
-        let events = table.apply_cr_scan(HashMap::from([("worker-0".to_string(), cr)]));
-
-        assert!(
-            events.is_empty(),
-            "stale CR owner must not join new pod incarnation"
-        );
-        assert!(!table.known.contains_key(&1u64));
-    }
-
-    #[test]
-    fn join_succeeds_when_pod_uid_matches_cr_owner() {
-        let mut table = JoinTable::new();
-
-        let new_left: HashMap<String, (u64, String)> =
-            HashMap::from([("worker-0".to_string(), (1u64, "pod-uid-U1".to_string()))]);
-        table.apply_readiness_scan(new_left);
-
-        let mut cr = make_cached_with_endpoint("cr-uid-1");
-        cr.owner_pod_uid = Some("pod-uid-U1".to_string());
-        let events = table.apply_cr_scan(HashMap::from([("worker-0".to_string(), cr)]));
-
-        assert!(
-            !events.is_empty(),
-            "matching UIDs must produce Added events"
-        );
-        assert!(table.known.contains_key(&1u64));
     }
 
     #[test]

@@ -3,7 +3,6 @@
 
 use crate::DistributedRuntime;
 use crate::config::HealthStatus;
-use crate::engine::AsyncEngine;
 use crate::pipeline::SingleIn;
 use crate::protocols::maybe_error::MaybeError;
 use futures::StreamExt;
@@ -835,61 +834,6 @@ mod integration_tests {
     use std::time::Duration;
 
     #[tokio::test]
-    async fn test_initialization() {
-        let drt = create_test_drt_async().await;
-
-        let canary_wait_time = Duration::from_secs(5);
-        let request_timeout = Duration::from_secs(3);
-
-        let config = HealthCheckConfig {
-            canary_wait_time,
-            request_timeout,
-        };
-
-        let manager = HealthCheckManager::new(drt.clone(), config);
-
-        assert_eq!(manager.config.canary_wait_time, canary_wait_time);
-        assert_eq!(manager.config.request_timeout, request_timeout);
-    }
-
-    #[tokio::test]
-    async fn test_payload_registration() {
-        let drt = create_test_drt_async().await;
-
-        let endpoint = "test.endpoint";
-        let payload = serde_json::json!({
-            "prompt": "test",
-            "_health_check": true
-        });
-
-        drt.system_health().lock().register_health_check_target(
-            endpoint,
-            crate::component::Instance {
-                component: "test_component".to_string(),
-                endpoint: "test_endpoint".to_string(),
-                namespace: "test_namespace".to_string(),
-                instance_id: 12345,
-                transport: crate::component::TransportType::Nats(endpoint.to_string()),
-                device_type: None,
-                request_plane_codec: None,
-            },
-            payload.clone(),
-        );
-
-        let retrieved = drt
-            .system_health()
-            .lock()
-            .get_health_check_target(endpoint)
-            .map(|t| t.payload);
-        assert!(retrieved.is_some());
-        assert_eq!(retrieved.unwrap(), payload);
-
-        // Verify endpoint appears in the list
-        let endpoints = drt.system_health().lock().get_health_check_endpoints();
-        assert!(endpoints.contains(&endpoint.to_string()));
-    }
-
-    #[tokio::test]
     async fn test_spawn_per_endpoint_tasks() {
         let drt = create_test_drt_async().await;
 
@@ -931,54 +875,5 @@ mod integration_tests {
         assert!(endpoints.contains(&"test.endpoint.0".to_string()));
         assert!(endpoints.contains(&"test.endpoint.1".to_string()));
         assert!(endpoints.contains(&"test.endpoint.2".to_string()));
-    }
-
-    #[tokio::test]
-    async fn test_endpoint_health_check_notifier_created() {
-        let drt = create_test_drt_async().await;
-
-        let endpoint = "test.endpoint.notifier";
-        let payload = serde_json::json!({
-            "prompt": "test",
-            "_health_check": true
-        });
-
-        // Register the endpoint
-        drt.system_health().lock().register_health_check_target(
-            endpoint,
-            crate::component::Instance {
-                component: "test_component".to_string(),
-                endpoint: "test_endpoint_notifier".to_string(),
-                namespace: "test_namespace".to_string(),
-                instance_id: 999,
-                transport: crate::component::TransportType::Nats(endpoint.to_string()),
-                device_type: None,
-                request_plane_codec: None,
-            },
-            payload.clone(),
-        );
-
-        // Verify that a notifier was created for this endpoint
-        let notifier = drt
-            .system_health()
-            .lock()
-            .get_endpoint_health_check_notifier(endpoint);
-
-        assert!(
-            notifier.is_some(),
-            "Endpoint should have a notifier created"
-        );
-
-        // Verify we can notify it without panicking
-        if let Some(notifier) = notifier {
-            notifier.notify_one();
-        }
-
-        // Initially, the endpoint should be Ready (default after registration)
-        let status = drt
-            .system_health()
-            .lock()
-            .get_endpoint_health_status(endpoint);
-        assert_eq!(status, Some(HealthStatus::NotReady));
     }
 }

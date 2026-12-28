@@ -15,7 +15,7 @@ use dynamo_metrics::request::Metrics;
 use anyhow::Result;
 use derive_builder::Builder;
 use dynamo_discovery::ModelManager;
-use dynamo_frontend_protocols::tensor::{NvCreateTensorRequest, NvCreateTensorResponse};
+use dynamo_frontend_protocols::tensor::NvCreateTensorRequest;
 use dynamo_model_card::request_template::{RequestTemplate, resolve_request_model};
 use dynamo_model_card::tensor_model::TensorModelConfig;
 use dynamo_runtime::config::environment_names::llm::metrics as env_metrics;
@@ -71,7 +71,7 @@ use crate::grpc::service::dispatch_error_status;
 use crate::grpc::service::openai::completion_response_stream;
 use crate::grpc::service::tensor::{
     ExtendedNvCreateTensorResponse, data_type_to_kserve, kserve_metadata_shape,
-    tensor_response_stream,
+    tensor_response_stream, tensor_unary_response,
 };
 use std::convert::{TryFrom, TryInto};
 use tonic::{Request, Response, Status, transport::Server};
@@ -308,8 +308,16 @@ impl KserveTransport {
             builder = builder.initial_stream_window_size(size);
         }
 
+        use dynamo_runtime::config::env_config::{DEFAULT_MAX_MESSAGE_SIZE, max_request_size};
+        let mut service = GrpcInferenceServiceServer::new(self.clone())
+            .max_decoding_message_size(DEFAULT_MAX_MESSAGE_SIZE);
+        if let Some(limit) = max_request_size() {
+            service = service
+                .max_decoding_message_size(limit.get())
+                .max_encoding_message_size(limit.get());
+        }
         builder
-            .add_service(GrpcInferenceServiceServer::new(self.clone()))
+            .add_service(service)
             .serve_with_shutdown(address.parse()?, observer.cancelled_owned())
             .await
             .inspect_err(|_| stop_token.cancel())?;
@@ -584,21 +592,7 @@ impl InferRequest {
             InferRequest::Tensor {
                 request,
                 set_raw_output_contents,
-            } => {
-                let stream = tensor_response_stream(state, request, false, metadata).await?;
-                let tensor_response = ExtendedNvCreateTensorResponse {
-                    response: NvCreateTensorResponse::from_annotated_stream(stream)
-                        .await
-                        .map_err(|e| {
-                            tracing::error!("Failed to fold completions stream: {:?}", e);
-                            dispatch_error_status(e.as_ref(), "Failed to fold completions stream")
-                        })?,
-                    set_raw_output_contents,
-                };
-                tensor_response.try_into().map_err(|e| {
-                    Status::invalid_argument(format!("Failed to parse response: {}", e))
-                })?
-            }
+            } => tensor_unary_response(state, request, set_raw_output_contents, metadata).await?,
             InferRequest::Completions(completion_request) => {
                 if completion_request.inner.stream.unwrap_or(false) {
                     return Err(Status::invalid_argument(
@@ -811,19 +805,9 @@ impl GrpcInferenceService for KserveTransport {
                 let Some(request) = request else {
                     break;
                 };
-                let request = match request {
-                    Err(e) => {
-                        tracing::error!("Unexpected gRPC failed to read request: {}", e);
-                        yield ModelStreamInferResponse {
-                            error_message: e.to_string(),
-                            infer_response: None
-                        };
-                        continue;
-                    }
-                    Ok(request) => {
-                        request
-                    }
-                };
+                // A decode error can leave the rejected body unread. Polling again
+                // would interpret those bytes as the next gRPC frame header.
+                let request = request?;
 
                 // Each message is a new inference. A draining frontend takes none:
                 // the stream holds an in-flight permit, so serving on would keep
@@ -1365,11 +1349,188 @@ mod readiness_gate_tests {
 }
 
 #[cfg(test)]
+mod unary_tensor_metrics_tests {
+    use super::{KserveService, inference};
+    use dynamo_frontend_protocols::{
+        Annotated,
+        tensor::{FlattenTensor, NvCreateTensorRequest, NvCreateTensorResponse, Tensor},
+    };
+    use dynamo_metrics::request::{Endpoint, ErrorType, RequestType, Status as RequestStatus};
+    use dynamo_model_card::tensor_model::TensorMetadata;
+    use dynamo_runtime::{
+        engine::AsyncEngine,
+        pipeline::{AsyncEngineContextProvider, ManyOut, ResponseStream, SingleIn},
+    };
+    use inference::grpc_inference_service_server::GrpcInferenceService;
+    use std::{sync::Arc, time::Duration};
+
+    struct TensorEngine(FlattenTensor, Vec<i64>);
+
+    #[async_trait::async_trait]
+    impl
+        AsyncEngine<
+            SingleIn<NvCreateTensorRequest>,
+            ManyOut<Annotated<NvCreateTensorResponse>>,
+            anyhow::Error,
+        > for TensorEngine
+    {
+        async fn generate(
+            &self,
+            request: SingleIn<NvCreateTensorRequest>,
+        ) -> anyhow::Result<ManyOut<Annotated<NvCreateTensorResponse>>> {
+            let (request, context) = request.transfer(());
+            let response = NvCreateTensorResponse {
+                id: request.id,
+                model: request.model,
+                tensors: vec![Tensor {
+                    metadata: TensorMetadata {
+                        name: "output".to_string(),
+                        data_type: self.0.data_type(),
+                        shape: self.1.clone(),
+                        parameters: Default::default(),
+                    },
+                    data: self.0.clone(),
+                }],
+                parameters: Default::default(),
+            };
+            Ok(ResponseStream::new(
+                Box::pin(futures::stream::iter([Annotated::from_data(response)])),
+                context.context(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn unary_tensor_metrics_include_response_conversion() {
+        const MODEL: &str = "unary-tensor-metrics";
+        for (output, datatype, bytes, shape) in [
+            (
+                FlattenTensor::Float16(vec![half::f16::from_f32(1.0)]),
+                "FP16",
+                vec![0, 0x3c],
+                vec![1],
+            ),
+            (
+                FlattenTensor::BFloat16(vec![half::bf16::from_f32(1.0)]),
+                "BF16",
+                vec![0x80, 0x3f],
+                vec![1],
+            ),
+            (
+                FlattenTensor::Float32(vec![1.0]),
+                "FP32",
+                1.0_f32.to_le_bytes().to_vec(),
+                vec![1],
+            ),
+            (FlattenTensor::Float32(vec![1.0]), "FP32", vec![], vec![2]),
+        ] {
+            for is_raw in [false, true] {
+                let svc = KserveService::builder().build().expect("build service");
+                svc.state()
+                    .manager()
+                    .add_tensor_model(
+                        MODEL,
+                        "test",
+                        Arc::new(TensorEngine(output.clone(), shape.clone())),
+                    )
+                    .expect("register tensor engine");
+                let request = inference::ModelInferRequest {
+                    model_name: MODEL.to_string(),
+                    inputs: vec![inference::model_infer_request::InferInputTensor {
+                        name: "input".to_string(),
+                        datatype: "FP32".to_string(),
+                        shape: vec![1],
+                        contents: if is_raw {
+                            None
+                        } else {
+                            Some(inference::InferTensorContents {
+                                fp32_contents: vec![1.0],
+                                ..Default::default()
+                            })
+                        },
+                        ..Default::default()
+                    }],
+                    raw_input_contents: if is_raw {
+                        vec![1.0_f32.to_le_bytes().to_vec()]
+                    } else {
+                        vec![]
+                    },
+                    ..Default::default()
+                };
+                let result = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    svc.model_infer(tonic::Request::new(request)),
+                )
+                .await
+                .expect("unary request timed out");
+                let is_success = shape == [1];
+                if is_success {
+                    let response = result.expect("valid output").into_inner();
+                    assert_eq!(response.outputs[0].datatype, datatype);
+                    if is_raw || datatype != "FP32" {
+                        assert!(response.outputs[0].contents.is_none());
+                        assert_eq!(response.raw_output_contents, vec![bytes.clone()]);
+                    } else {
+                        assert_eq!(
+                            response.outputs[0]
+                                .contents
+                                .as_ref()
+                                .expect("typed contents")
+                                .fp32_contents,
+                            [1.0]
+                        );
+                    }
+                } else {
+                    let error = result.expect_err("malformed worker output must be rejected");
+                    assert_eq!(error.code(), tonic::Code::Internal);
+                    assert!(error.message().contains("Invalid NvCreateTensorResponse"));
+                }
+                let metrics = svc.state().metrics_clone();
+                assert_eq!(metrics.get_inflight_count(MODEL), 0);
+                assert_eq!(
+                    metrics.get_request_counter(
+                        MODEL,
+                        &Endpoint::Tensor,
+                        &RequestType::Unary,
+                        &RequestStatus::Success,
+                        &ErrorType::None
+                    ),
+                    u64::from(is_success)
+                );
+                assert_eq!(
+                    metrics.get_request_counter(
+                        MODEL,
+                        &Endpoint::Tensor,
+                        &RequestType::Unary,
+                        &RequestStatus::Error,
+                        &ErrorType::Internal
+                    ),
+                    u64::from(!is_success)
+                );
+                assert_eq!(
+                    metrics.get_request_counter(
+                        MODEL,
+                        &Endpoint::Tensor,
+                        &RequestType::Unary,
+                        &RequestStatus::Error,
+                        &ErrorType::Validation
+                    ),
+                    0
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod drain_tests {
     use super::inference::grpc_inference_service_client::GrpcInferenceServiceClient;
     use super::inference::model_infer_request::InferInputTensor;
     use super::*;
     use crate::frontend_input::FrontendCore;
+    use dynamo_frontend_protocols::tensor::{
+        FlattenTensor, NvCreateTensorRequest, NvCreateTensorResponse,
+    };
     use dynamo_runtime::pipeline::{
         AsyncEngine, AsyncEngineContextProvider, Error, ManyOut, ResponseStream, SingleIn,
     };
@@ -1520,6 +1681,126 @@ mod drain_tests {
             .expect("the request must reach the engine")
             .unwrap()
             .forget();
+    }
+
+    // Exercise TCP frame validation after KServe has decoded the raw tensor.
+    struct TcpTensorEngine;
+
+    #[async_trait::async_trait]
+    impl
+        AsyncEngine<
+            SingleIn<NvCreateTensorRequest>,
+            ManyOut<Annotated<NvCreateTensorResponse>>,
+            Error,
+        > for TcpTensorEngine
+    {
+        async fn generate(
+            &self,
+            request: SingleIn<NvCreateTensorRequest>,
+        ) -> Result<ManyOut<Annotated<NvCreateTensorResponse>>, Error> {
+            use dynamo_runtime::pipeline::network::egress::{
+                tcp_client::TcpRequestClient, unified_client::RequestPlaneClient,
+            };
+            let (mut request, _) = request.transfer(());
+            let FlattenTensor::Uint8(data) = request.tensors.remove(0).data else {
+                panic!("expected UINT8");
+            };
+            TcpRequestClient::new()?
+                .send_request(
+                    "127.0.0.1:0/generate".into(),
+                    data.into(),
+                    Default::default(),
+                )
+                .await?;
+            unreachable!("oversized frame should fail before connecting")
+        }
+    }
+
+    #[tokio::test]
+    async fn kserve_accepts_large_requests_unless_configured_lower() {
+        use dynamo_runtime::config::environment_names::request_plane::{
+            DYN_MAX_REQUEST_SIZE_MB, DYN_TCP_MAX_MESSAGE_SIZE,
+        };
+        // Isolate process-wide configuration from concurrent tests.
+        if std::env::var_os("TEST_KSERVE_LIMIT").is_none() {
+            for limit in [None, Some("1"), Some("8")] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child.env_remove(DYN_MAX_REQUEST_SIZE_MB);
+                child.env(DYN_TCP_MAX_MESSAGE_SIZE, "1024");
+                if let Some(mb) = limit {
+                    child.env(DYN_MAX_REQUEST_SIZE_MB, mb);
+                }
+                assert!(
+                    child
+                        .env("TEST_KSERVE_LIMIT", "1")
+                        .args(["--exact", std::thread::current().name().unwrap()])
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+            return;
+        }
+        let (core, engine) = core_with_gated_model();
+        engine.release.add_permits(1);
+        core.catalog()
+            .add_tensor_model("tcp", "test", Arc::new(TcpTensorEngine))
+            .unwrap();
+        let (mut client, server) = serve(&core).await;
+        let tensor = ModelInferRequest {
+            model_name: "tcp".into(),
+            inputs: vec![InferInputTensor {
+                name: "input".into(),
+                datatype: "UINT8".into(),
+                shape: vec![2048],
+                ..Default::default()
+            }],
+            raw_input_contents: vec![vec![0; 2048]],
+            ..Default::default()
+        };
+        let status = tokio::time::timeout(Duration::from_secs(5), client.model_infer(tensor))
+            .await
+            .expect("TCP rejection timed out")
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::OutOfRange, "{status}");
+        let mut request = infer_request();
+        request.inputs[0].contents.as_mut().unwrap().bytes_contents[0] =
+            vec![b'a'; 5 * 1024 * 1024];
+        let result = tokio::time::timeout(Duration::from_secs(5), client.model_infer(request))
+            .await
+            .expect("KServe request timed out");
+        if std::env::var(DYN_MAX_REQUEST_SIZE_MB).as_deref() != Ok("1") {
+            result.expect("large request should reach the engine");
+        } else {
+            assert_eq!(result.unwrap_err().code(), tonic::Code::OutOfRange);
+        }
+        if std::env::var(DYN_MAX_REQUEST_SIZE_MB).as_deref() == Ok("1") {
+            let mut oversized = infer_request();
+            oversized.inputs[0]
+                .contents
+                .as_mut()
+                .unwrap()
+                .bytes_contents[0] = vec![b'a'; 2 * 1024 * 1024];
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let mut replies = client
+                    .model_stream_infer(tokio_stream::iter([oversized, infer_request()]))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                let status = replies.message().await.unwrap_err();
+                assert_eq!(status.code(), tonic::Code::OutOfRange);
+                assert!(replies.message().await.unwrap().is_none());
+                assert_eq!(engine.started.available_permits(), 0);
+            })
+            .await
+            .expect("oversized stream must terminate after one rejection");
+        }
+        core.handle().lifecycle().shutdown_token().cancel();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]

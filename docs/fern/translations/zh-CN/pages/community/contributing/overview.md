@@ -29,7 +29,7 @@ Dynamo 拥有 200 多位外部贡献者、220 多个已合并的社区 PR，并�
 3. 创建分支：`git checkout -b yourname/fix-router-timeout`
 4. 修改代码，运行 `pre-commit run`
 5. 使用 DCO sign-off 提交：`git commit -s -m "fix: description"`；对于符合自动受信任 CI 批准条件的 fork PR，每个提交还必须包含 GitHub 显示为 `Verified` 的加密签名。DCO sign-off 不会添加加密签名，签名本身也不会使 PR 获得自动批准资格
-6. 打开一个面向 `main` 的 PR
+6. 打开一个面向 `main` 的 PR，并关联跟踪这项变更的 issue
 
 ---
 
@@ -51,7 +51,7 @@ Dynamo 拥有 200 多位外部贡献者、220 多个已合并的社区 PR，并�
 - 添加示例或教程
 - 改进 API 文档
 
-较小的文档修复可以不创建 issue，直接作为 PR 提交。
+提交到 `main` 的文档 PR 也必须关联跟踪该变更的 issue，修正错别字也不例外。如果没有对应的 issue，请先创建一个。
 
 ### 提议功能
 
@@ -194,18 +194,18 @@ pre-commit install
 
 ## 贡献流程
 
-贡献流程取决于变更的大小和范围。即使不是必需，创建 issue 也是一个很好的开端，可以在投入时间编写 PR 前先与 Dynamo 维护者交流。
+所有面向 `main` 的 PR 都必须关联跟踪该变更的 issue。是否还需提前与维护者讨论方案，取决于变更的大小和范围。
 
 | 大小 | 变更行数 | 示例 | 你需要做什么 |
 |------|----------|------|--------------|
-| **XS** | 1–10 | 修正错别字、调整配置 | 直接提交 PR |
-| **S** | 10–100 | 小型 bug 修复、文档改进、聚焦的重构 | 直接提交 PR |
+| **XS** | 1–10 | 修正错别字、调整配置 | 在 PR 中关联跟踪该变更的 issue |
+| **S** | 10–100 | 小型 bug 修复、文档改进、聚焦的重构 | 在 PR 中关联跟踪该变更的 issue |
 | **M** | 100–200 | 添加功能、中等规模重构 | 先[创建 issue](https://github.com/ai-dynamo/dynamo/issues/new?template=contribution_request.yml) |
 | **L** | 200–500 | 多文件功能、新组件 | 先[创建 issue](https://github.com/ai-dynamo/dynamo/issues/new?template=contribution_request.yml) |
 | **XL** | 500–1000 | 重要功能、跨组件变更 | 先[创建 issue](https://github.com/ai-dynamo/dynamo/issues/new?template=contribution_request.yml) |
 | **XXL** | 1000+ | 架构变更 | 需要一个 [DEP](https://github.com/ai-dynamo/dynamo/issues/new?template=dep.yml) |
 
-**小型变更（少于 100 行）：** 直接提交 PR -- 不需要 issue。这包括错别字、简单 bug 修复和格式调整。如果你的 PR 处理的是已有且已批准的 issue，请使用 "Fixes #123" 链接它。
+**小型变更（少于 100 行）：** 修正错别字、修复简单 bug 或调整格式时，如果还没有对应的 issue，请先创建一个。在 PR 描述中，如果已完成该 issue 的全部工作，请使用 `Fixes #123`。如果只完成了一部分，请使用 `Part of #123`。
 
 **较大变更（≥100 行）：** 请先[创建 Contribution Request](https://github.com/ai-dynamo/dynamo/issues/new?template=contribution_request.yml) issue，并等待 `approved-for-pr` 标签后再提交 PR。
 
@@ -213,9 +213,9 @@ pre-commit install
 
 ### 提交 Pull Request
 
-1. **创建 GitHub Issue**（如果需要）— [创建 Contribution Request](https://github.com/ai-dynamo/dynamo/issues/new?template=contribution_request.yml)，说明你要解决的问题、建议方案、预计 PR 大小以及受影响文件。
+1. **选择跟踪该变更的 issue**。如果没有对应的 issue，请先创建一个。对于较大变更，请[创建 Contribution Request](https://github.com/ai-dynamo/dynamo/issues/new?template=contribution_request.yml)，说明你要解决的问题、建议方案、预计 PR 大小以及受影响文件。
 
-2. **获得批准** — 等待维护者审阅并添加 `approved-for-pr` 标签。
+2. **获得批准**。如果提交了 Contribution Request，请等待维护者审阅并添加 `approved-for-pr` 标签。
 
 3. **提交 Pull Request** — [创建 PR](https://github.com/ai-dynamo/dynamo/compare)，并使用 GitHub 关键字引用该 issue（例如 "Fixes #123"）。
 

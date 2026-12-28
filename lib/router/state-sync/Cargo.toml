@@ -21,6 +21,7 @@ testing = []
 
 [dependencies]
 # repo
+dynamo-env-names = { workspace = true }
 dynamo-frontend-protocols = { workspace = true }
 dynamo-kv-events = { workspace = true }
 dynamo-kv-hashing = { workspace = true }
@@ -32,6 +33,7 @@ dynamo-router-protocol = { workspace = true }
 dynamo-runtime = { workspace = true }
 dynamo-scheduler = { workspace = true }
 dynamo-slot-tracker = { workspace = true }
+dynamo-state-sync-core = { workspace = true }
 dynamo-tokens = { workspace = true }
 
 # workspace
@@ -39,6 +41,7 @@ anyhow = { workspace = true }
 arc-swap = "1.9.1"
 async-trait = { workspace = true }
 blake3 = { workspace = true }
+bytes = { workspace = true }
 dashmap = { workspace = true }
 futures = { workspace = true }
 parking_lot = { workspace = true }

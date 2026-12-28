@@ -9,7 +9,9 @@ use dynamo_kv_router::plugins::RouterPluginRegistry;
 use dynamo_kv_router::plugins::host::RouterPluginRegistryHostExt;
 use dynamo_kv_router::plugins::host::RouterPlugins;
 use dynamo_kv_router::plugins::worker_selection::{WorkerInputs, WorkerSelectionPolicyFactory};
+use dynamo_runtime::component::DeviceType;
 use dynamo_runtime::pipeline::{InstanceSelector, ModeSelectors, PushRouterOptions};
+use dynamo_worker_selection::WorkerDevice;
 use dynamo_worker_selection::host::{HostedSelectionRequest, HostedWorkerPicker};
 
 use super::{KvRouter, SelectionPolicySource};
@@ -70,11 +72,23 @@ impl InstanceSelector for HostedInstanceSelector {
         &self,
         instance_ids: &[u64],
         active_requests: &dyn Fn(u64) -> u64,
+        device_type: &dyn Fn(u64) -> Option<DeviceType>,
         preview: bool,
     ) -> Option<u64> {
         let request = HostedSelectionRequest::new(0).with_preview(preview);
         let active_requests = self.reads_active_requests().then_some(active_requests);
-        self.0.select(instance_ids, active_requests, &request).ok()
+        let devices = |instance_id| device_type(instance_id).map(worker_device);
+        self.0
+            .select_with_devices(instance_ids, active_requests, &devices, &request)
+            .ok()
+    }
+}
+
+/// A registered device in the plugin API's terms.
+pub(crate) fn worker_device(device: DeviceType) -> WorkerDevice {
+    match device {
+        DeviceType::Cpu => WorkerDevice::Cpu,
+        DeviceType::Cuda => WorkerDevice::Accelerator,
     }
 }
 
@@ -87,14 +101,38 @@ pub fn push_router_options<T, U>() -> PushRouterOptions<T, U> {
 }
 
 /// Carries configured plugins through the host's shared router construction.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct RouterPluginBuilder {
     plugins: RouterPlugins,
+    install_request_classifier: bool,
+}
+
+impl Default for RouterPluginBuilder {
+    fn default() -> Self {
+        Self {
+            plugins: RouterPlugins::default(),
+            install_request_classifier: true,
+        }
+    }
 }
 
 impl RouterPluginBuilder {
     pub fn new(plugins: RouterPlugins) -> Self {
-        Self { plugins }
+        Self {
+            plugins,
+            install_request_classifier: true,
+        }
+    }
+
+    pub fn has_request_classifier(&self) -> bool {
+        self.install_request_classifier && self.plugins.request_classifier().is_some()
+    }
+
+    pub fn without_request_classifier(&self) -> Self {
+        Self {
+            plugins: self.plugins.clone(),
+            install_request_classifier: false,
+        }
     }
 
     pub fn validate_config(
@@ -106,6 +144,11 @@ impl RouterPluginBuilder {
         {
             anyhow::bail!(
                 "request_classifier is configured but not installed; supply a resolved RouterPlugins bundle"
+            );
+        }
+        if config.conditional_disagg_enabled && self.plugins.request_classifier().is_some() {
+            anyhow::bail!(
+                "conditional_disagg_enabled cannot be combined with a request_classifier"
             );
         }
         Ok(())
@@ -122,8 +165,23 @@ impl RouterPluginBuilder {
         )
     }
 
+    pub(crate) fn build_request_classifier_runtime(
+        &self,
+        context: dynamo_kv_router::plugins::request_classifier::RequestClassifierContext,
+        shutdown: tokio_util::sync::CancellationToken,
+    ) -> Option<Arc<dynamo_admission::RequestClassifierRuntime>> {
+        self.install_request_classifier
+            .then(|| self.plugins.request_classifier())
+            .flatten()
+            .map(|factory| {
+                dynamo_admission::RequestClassifierRuntime::new(factory(context), shutdown)
+            })
+    }
+
     pub fn install(&self, router: &KvRouter) -> anyhow::Result<()> {
-        if let Some(factory) = self.plugins.request_classifier() {
+        if self.install_request_classifier
+            && let Some(factory) = self.plugins.request_classifier()
+        {
             router.install_request_classifier(factory(router.request_classifier_context()))?;
         }
         Ok(())

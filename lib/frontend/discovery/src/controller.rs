@@ -630,7 +630,7 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                 endpoint: representative.endpoint_id.clone(),
                 model_type: card.model_type,
                 worker_type: dynamo_state_sync::load::RouterLoadSource::from_worker_type(
-                    ModelDeploymentCard::resolve_worker_type(card.worker_type, card.model_type),
+                    card.effective_worker_type(),
                 )
                 .metric_label(),
                 workers: members

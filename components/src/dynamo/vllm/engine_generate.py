@@ -87,7 +87,7 @@ def response_mm_placeholders(prompt: Any) -> dict[str, list[dict]] | None:
     if placeholders is None:
         return None
     return {
-        modality: [r.model_dump() for r in ranges]
+        modality: [r.model_dump(exclude_none=True) for r in ranges]
         for modality, ranges in placeholders.items()
     }
 

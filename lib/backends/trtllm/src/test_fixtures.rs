@@ -4,6 +4,7 @@
 use prost_types_v14 as prost_types;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::client::{ModelLimits, SupportedMedia};
 use crate::proto as pb;
@@ -112,13 +113,13 @@ pub(crate) fn add_images(
     request: &mut PreprocessedRequest,
     images: impl IntoIterator<Item = &'static str>,
 ) {
-    request.multi_modal_data = Some(HashMap::from([(
+    request.multi_modal_data = Some(Arc::new(HashMap::from([(
         "image_url".to_string(),
         images
             .into_iter()
             .map(|image| MultimodalData::RawUrl(image.to_string()))
             .collect(),
-    )]));
+    )])));
 }
 
 /// The handoff a context worker returns, shaped like TensorRT-LLM's: the

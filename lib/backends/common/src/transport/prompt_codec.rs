@@ -12,7 +12,7 @@ use tonic::codegen::http::uri::PathAndQuery;
 use tonic::transport::Channel;
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::transport::packed_ids::{PackedId, put_packed_ids};
+use crate::transport::packed_ids::{PackedId, PackedIds};
 
 /// Where an engine's generate request keeps the prompt's token ids.
 ///
@@ -29,15 +29,27 @@ pub trait PromptField: 'static {
     fn take_ids(request: &mut Self::Request) -> Option<Vec<Self::Id>>;
 }
 
-/// Write `request` as prost does, except that the prompt's ids go through `put_packed_ids`.
-///
-/// The prompt is written last. A protobuf parser accepts fields in any order, so the message is
-/// the same; only the position of the prompt in the bytes differs from prost's.
-fn write_request<F: PromptField>(mut request: F::Request, dst: &mut impl BufMut) {
-    let ids = F::take_ids(&mut request);
-    request.encode_raw(dst);
-    if let Some(ids) = ids {
-        put_packed_ids(F::PATH, &ids, dst);
+/// Separate the packed prompt before sizing so prost never rescans the token vector.
+struct PreparedRequest<F: PromptField> {
+    request: F::Request,
+    ids: Option<PackedIds<F::Id>>,
+}
+
+impl<F: PromptField> PreparedRequest<F> {
+    fn new(mut request: F::Request) -> Self {
+        let ids = F::take_ids(&mut request).map(PackedIds::new);
+        Self { request, ids }
+    }
+
+    fn encoded_len(&self) -> usize {
+        self.request.encoded_len() + self.ids.as_ref().map_or(0, |ids| ids.encoded_len(F::PATH))
+    }
+
+    fn write(self, dst: &mut impl BufMut) {
+        self.request.encode_raw(dst);
+        if let Some(ids) = self.ids {
+            ids.write(F::PATH, dst);
+        }
     }
 }
 
@@ -46,11 +58,14 @@ fn write_request<F: PromptField>(mut request: F::Request, dst: &mut impl BufMut)
 #[doc(hidden)]
 pub fn encode_prompt_request<F: PromptField>(request: F::Request) -> Vec<u8> {
     let mut bytes = Vec::new();
-    write_request::<F>(request, &mut bytes);
+    let request = PreparedRequest::<F>::new(request);
+    let expected = request.encoded_len();
+    request.write(&mut bytes);
+    assert_eq!(expected, bytes.len());
     bytes
 }
 
-/// tonic codec for a generate call, and its own encoder and decoder: `write_request` out,
+/// tonic codec for a generate call, and its own encoder and decoder: `PreparedRequest` out,
 /// prost's decode in.
 struct PromptCodec<F, Resp>(PhantomData<fn(F) -> Resp>);
 
@@ -59,7 +74,7 @@ where
     F: PromptField,
     Resp: Message + Default + 'static,
 {
-    type Encode = F::Request;
+    type Encode = PreparedRequest<F>;
     type Decode = Resp;
     type Encoder = Self;
     type Decoder = Self;
@@ -74,11 +89,11 @@ where
 }
 
 impl<F: PromptField, Resp> Encoder for PromptCodec<F, Resp> {
-    type Item = F::Request;
+    type Item = PreparedRequest<F>;
     type Error = Status;
 
-    fn encode(&mut self, item: F::Request, dst: &mut EncodeBuf<'_>) -> Result<(), Status> {
-        write_request::<F>(item, dst);
+    fn encode(&mut self, item: Self::Item, dst: &mut EncodeBuf<'_>) -> Result<(), Status> {
+        item.write(dst);
         Ok(())
     }
 }
@@ -101,14 +116,18 @@ pub async fn generate_stream<F, Resp>(
     channel: Channel,
     request: Request<F::Request>,
     path: &'static str,
+    max_message_size: usize,
 ) -> Result<Response<Streaming<Resp>>, Status>
 where
     F: PromptField,
     Resp: Message + Default + 'static,
 {
+    let request = request.map(PreparedRequest::<F>::new);
+    crate::transport::check_encoded_size(request.get_ref().encoded_len(), max_message_size)
+        .map_err(Status::invalid_argument)?;
     let mut client = tonic::client::Grpc::new(channel)
-        .max_decoding_message_size(crate::transport::DEFAULT_MAX_GRPC_MESSAGE_SIZE)
-        .max_encoding_message_size(crate::transport::DEFAULT_MAX_GRPC_MESSAGE_SIZE);
+        .max_decoding_message_size(max_message_size)
+        .max_encoding_message_size(max_message_size);
     client
         .ready()
         .await

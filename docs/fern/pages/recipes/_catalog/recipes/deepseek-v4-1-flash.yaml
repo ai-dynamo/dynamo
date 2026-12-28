@@ -208,6 +208,44 @@ targets:
   expected_performance:
     available: true
     summary: 'Concurrency 64, 359.41 output tok/s/GPU, output per user p50 50.63 tok/s, TTFT p50/p90/p99 177.59/35043.23/82772.24 ms, per-request mean ITL p50/p99 19.75/34.31 ms.'
+- id: vllm-disagg-gb300-sidecar
+  recommended: false
+  badge: functional
+  hardware:
+    gpu: GB300
+    count: 30
+  runtime:
+    framework: vllm
+    image: vllm/vllm-openai:cu134-nightly-aarch64-01fba62-1111d@sha256:9aa51d63c0f9e408a6a38df5aaeac2794da5de766d7398035a380bdf3d41389a
+    sidecar_image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:1.8.0
+    frontend_image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.8.0
+  topology: disaggregated
+  techniques:
+  - dynamo-sidecar
+  - disaggregated-prefill-decode
+  - 7p1d
+  - pd-kv-transfer
+  - mnnvl
+  - kv-aware-routing
+  - session-affinity
+  - dspark-speculative-decoding
+  - expert-parallel
+  - eplb
+  - dp-attention
+  - host-kv-cache
+  - prefix-caching
+  - fp8-kv-cache
+  - mxfp4-indexer-kv
+  - sparse-indexer-logits
+  - 1m-context
+  workload:
+    type: trace-replay
+    traffic: 'AgentX multi-turn coding-agent trace (semianalysis_cc_traces_weka_062126), 3600 s window; 7 DEP2 prefill + 1 DEP16 decode over MNNVL'
+  deploy:
+    asset: recipes/deepseek-v4.1-flash/vllm/disagg-gb300-agentic-sidecar/kustomization.yaml
+  expected_performance:
+    available: true
+    summary: 'Concurrency 6600, 8,558 output tok/s/GPU (1,187,362 total tok/s/GPU), output per user p50 149.08 tok/s, TTFT p50/p90 2,329/8,519 ms (InferenceX AgentX harness, synthetic DSpark acceptance 3.51).'
 - id: sglang-agg-gb200
   recommended: false
   hardware:
@@ -258,6 +296,41 @@ targets:
     asset: recipes/deepseek-v4.1-flash/sglang/disagg-gb200/deploy-generic.yaml
   expected_performance:
     available: false
+- id: sglang-disagg-gb300-sidecar
+  recommended: false
+  badge: functional
+  hardware:
+    gpu: GB300
+    count: 30
+  runtime:
+    framework: sglang
+    image: lmsysorg/sglang:nightly-dev-cu13-20261128-96367507@sha256:59f1dd900b4dcad7152790d5e921058736cd578ef95a466816ab86960ab55b3b
+    sidecar_image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:1.8.0
+    frontend_image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.8.0
+  topology: disaggregated
+  techniques:
+  - dynamo-sidecar
+  - disaggregated-prefill-decode
+  - 7p1d
+  - pd-kv-transfer
+  - mnnvl
+  - kv-aware-routing
+  - session-affinity
+  - dspark-speculative-decoding
+  - expert-parallel
+  - eplb
+  - dp-attention
+  - host-kv-cache
+  - prefix-caching
+  - 1m-context
+  workload:
+    type: trace-replay
+    traffic: 'AgentX multi-turn coding-agent trace (semianalysis_cc_traces_weka_062126), 3600 s window; 7 DEP2 prefill + 1 DEP16 decode over MNNVL'
+  deploy:
+    asset: recipes/deepseek-v4.1-flash/sglang/disagg-gb300-agentic-sidecar/kustomization.yaml
+  expected_performance:
+    available: true
+    summary: 'Concurrency 6600, 8,247 output tok/s/GPU (1,130,861 total tok/s/GPU), output per user p50 153.07 tok/s, TTFT p50/p90 4,796/11,796 ms (InferenceX AgentX harness, synthetic DSpark acceptance 3.51, Engram rows in GPU memory).'
 related_benchmarks: []
 maintainer: null
 gaps:

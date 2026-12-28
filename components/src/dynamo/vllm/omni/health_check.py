@@ -34,7 +34,7 @@ def build_omni_health_check_payload(output_modalities: list[str]) -> dict[str, A
                 payload, output_modalities_for_request(payload, output_modalities)
             )
             if request_type == RequestType.CHAT_COMPLETION:
-                messages = ChatCompletionRequest.model_validate(payload).messages
+                messages = ChatCompletionRequest.model_validate(dict(payload)).messages
                 content = next(
                     (
                         message.get("content")

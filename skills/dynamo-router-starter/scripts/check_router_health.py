@@ -4,14 +4,18 @@
 
 """Companion read-only HTTP endpoint smoke-check helper for the dynamo-router-starter skill.
 
-Checks /v1/models and one /v1/chat/completions request against a Dynamo
-OpenAI-compatible frontend.
+Solely performs read-only HTTP GET /v1/models and POST /v1/chat/completions
+smoke checks against a running Dynamo OpenAI-compatible frontend. The prompt
+supplied via --prompt is sent over HTTP(S) to --base-url (do not include
+secrets or sensitive data). Loopback hosts (localhost, 127.0.0.1, ::1) are
+allowed by default; targeting a non-loopback host requires --allow-remote.
 """
 
 from __future__ import annotations
 
 import argparse
 import http.client
+import ipaddress
 import json
 import sys
 import time
@@ -27,11 +31,28 @@ DEFAULT_RETRY_SLEEP_SEC = 2.0
 DEFAULT_HTTP_TIMEOUT_SEC = 20.0
 HTTP_OK = 200
 
-# Process exit codes used to distinguish smoke-test outcomes.
 EXIT_OK = 0
-EXIT_MODELS_UNAVAILABLE = 2
-EXIT_NO_MODEL_DISCOVERED = 3
-EXIT_CHAT_FAILED = 4
+EXIT_CHECK_FAILED = 1
+EXIT_POLICY_ERROR = 2
+
+
+def is_loopback_url(url: str) -> tuple[bool, str | None]:
+    try:
+        parsed = urllib.parse.urlparse(url)
+        scheme = parsed.scheme
+        hostname = parsed.hostname
+        _ = parsed.port
+    except ValueError:
+        return False, f"unsupported or incomplete URL: {url!r}"
+    if scheme not in ("http", "https") or not hostname:
+        return False, f"unsupported or incomplete URL: {url!r}"
+    host = hostname.lower()
+    if host == "localhost":
+        return True, None
+    try:
+        return ipaddress.ip_address(host).is_loopback, None
+    except ValueError:
+        return False, None
 
 
 def request_json(
@@ -87,19 +108,62 @@ def choose_model(models_body: Any) -> str | None:
     return None
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
-    parser.add_argument("--model")
-    parser.add_argument("--prompt", default=DEFAULT_PROMPT)
+    parser.add_argument(
+        "--base-url",
+        default=DEFAULT_BASE_URL,
+        help=(
+            "Target Dynamo frontend HTTP(S) base URL (default: %(default)s). "
+            "Non-loopback hosts require --allow-remote."
+        ),
+    )
+    parser.add_argument(
+        "--allow-remote",
+        action="store_true",
+        default=False,
+        help="Explicitly allow sending HTTP smoke requests to a non-loopback --base-url.",
+    )
+    parser.add_argument(
+        "--model", help="Explicit model ID; defaults to first /v1/models entry."
+    )
+    parser.add_argument(
+        "--prompt",
+        default=DEFAULT_PROMPT,
+        help="Non-sensitive smoke prompt sent over HTTP(S) to /v1/chat/completions.",
+    )
     parser.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
     parser.add_argument("--skip-chat", action="store_true")
     parser.add_argument("--retries", type=int, default=DEFAULT_RETRIES)
     parser.add_argument("--retry-sleep", type=float, default=DEFAULT_RETRY_SLEEP_SEC)
     parser.add_argument("--timeout", type=float, default=DEFAULT_HTTP_TIMEOUT_SEC)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     base_url = args.base_url.rstrip("/")
+    is_loopback, url_error = is_loopback_url(base_url)
+    if url_error is not None:
+        print(
+            json.dumps(
+                {"base_url": base_url, "ok": False, "error": url_error}, indent=2
+            )
+        )
+        return EXIT_POLICY_ERROR
+    if not is_loopback and not args.allow_remote:
+        print(
+            json.dumps(
+                {
+                    "base_url": base_url,
+                    "ok": False,
+                    "error": (
+                        "Refusing to send HTTP smoke requests to a non-loopback host "
+                        "without --allow-remote."
+                    ),
+                },
+                indent=2,
+            )
+        )
+        return EXIT_POLICY_ERROR
+
     result: dict[str, Any] = {"base_url": base_url, "ok": False, "checks": []}
 
     models_status = None
@@ -120,7 +184,7 @@ def main() -> int:
 
     if models_status != HTTP_OK:
         print(json.dumps(result, indent=2))
-        return EXIT_MODELS_UNAVAILABLE
+        return EXIT_CHECK_FAILED
 
     if args.skip_chat:
         result["ok"] = True
@@ -132,7 +196,7 @@ def main() -> int:
             {"name": "chat", "status": "skipped", "reason": "No model discovered"}
         )
         print(json.dumps(result, indent=2))
-        return EXIT_NO_MODEL_DISCOVERED
+        return EXIT_CHECK_FAILED
 
     payload = {
         "model": model,
@@ -145,7 +209,7 @@ def main() -> int:
     result["checks"].append({"name": "chat", "status": chat_status, "body": chat_body})
     result["ok"] = chat_status == HTTP_OK
     print(json.dumps(result, indent=2))
-    return EXIT_OK if result["ok"] else EXIT_CHAT_FAILED
+    return EXIT_OK if result["ok"] else EXIT_CHECK_FAILED
 
 
 if __name__ == "__main__":

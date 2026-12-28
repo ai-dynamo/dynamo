@@ -5,6 +5,10 @@ title: Dynamo Profiler
 subtitle: How the profiler turns a DynamoGraphDeploymentRequest into a sized deployment — the pipeline, the two search modes, and what it optimizes for.
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 The profiler is the engine behind [Auto Deploy with DGDR](auto-deploy-with-dgdr.md). When you submit a [DynamoGraphDeploymentRequest (DGDR)](../../reference/kubernetes-api/dynamo-graph-deployment-request.mdx), the profiler analyzes your model, hardware, and SLA targets, chooses a parallelization strategy for the prefill and decode engines, and generates the [DynamoGraphDeployment (DGD)](../../reference/kubernetes-api/dynamo-graph-deployment.mdx) that serves traffic.
 
 The [DGDR walkthrough](auto-deploy-with-dgdr.md) is enough to deploy a model. This page is for the next level: understanding what the profiler does with your request, choosing between the two search modes deliberately, and reading what the profiler decided. It assumes you have already authored a DGDR — it does not re-cover spec fields, `autoApply`, model caching, or monitoring, which the walkthrough and the [DGDR Reference](../../reference/kubernetes-api/dynamo-graph-deployment-request.mdx) already document.

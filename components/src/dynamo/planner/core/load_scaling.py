@@ -123,6 +123,21 @@ class LoadScalingMixin:
     _throughput_down_pools: set[str]
     _load_fpm_observations: FpmObservations
 
+    # ------------------------------------------------------------------
+    # Decision hooks. ``BurstScalingMixin`` overrides them for the
+    # ``burst_scaling.load`` options; these are the decisions without them.
+    # ------------------------------------------------------------------
+
+    def _scale_up_triggered(
+        self, estimates: list[float], sla: float, label: str
+    ) -> bool:
+        """Every engine estimates a latency above the SLA."""
+        return bool(estimates) and all(t > sla for t in estimates)
+
+    def _scale_down_allowed(self, num_workers: int, pool: str) -> bool:
+        """A scale-down the latency checks allow may go ahead."""
+        return True
+
     def _idle_sla_target(
         self,
         fpm_stats: dict[tuple[str, int], ForwardPassMetrics],
@@ -132,6 +147,10 @@ class LoadScalingMixin:
         if self._config.optimization_target != "sla" or not fpm_stats:
             return None
         if not all(fpm.is_idle() for fpm in fpm_stats.values()):
+            return None
+        # Idle now is not idle enough when the recent arrival peak needs
+        # the replica (burst_scaling.load.scale_down_floor).
+        if not self._scale_down_allowed(num_workers, component):
             return None
         # This FPM-driven path cannot wake a pool after its last publisher exits.
         return max(1, resolve_min_endpoint(self._config, component), num_workers - 1)
@@ -968,6 +987,11 @@ class LoadScalingMixin:
         max_tokens: int,
     ) -> Optional[int]:
         if not self._agg_regression.has_live_prefill:
+            # Without an FPM-based estimate the TTFT the frontend observed
+            # is the only TTFT evidence there is
+            # (burst_scaling.load.observed_latency).
+            if self._scale_up_triggered([], self._config.ttft_ms, "agg TTFT"):
+                return num_workers + 1
             # Hold the pool while TTFT is unknown; a missing sub-decision
             # would allow decode alone to authorize shrinking the shared pool.
             self._diag_load_reason = "scale_down_refused_consolidation"
@@ -1458,6 +1482,16 @@ class LoadScalingMixin:
         the survivor immediately violates SLA.
         """
         if not estimates:
+            # Without an engine estimate the latency the frontend observed
+            # is the only evidence there is
+            # (burst_scaling.load.observed_latency).
+            if self._scale_up_triggered([], sla, label):
+                logger.info(
+                    "Load-based %s: observed latency above SLA, scaling up to %s",
+                    label,
+                    num_workers + 1,
+                )
+                return num_workers + 1
             self._diag_load_reason = "insufficient_data"
             return None
 
@@ -1466,13 +1500,19 @@ class LoadScalingMixin:
             f"estimates={[f'{t:.1f}' for t in estimates]}"
         )
 
-        if all(t > sla for t in estimates):
+        if self._scale_up_triggered(estimates, sla, label):
+            scope = "ALL" if all(t > sla for t in estimates) else "observed latency"
             logger.info(
-                f"Load-based {label}: ALL above SLA, scaling up to {num_workers + 1}"
+                "Load-based %s: %s above SLA, scaling up to %s",
+                label,
+                scope,
+                num_workers + 1,
             )
             return num_workers + 1
 
-        if can_scale_down:
+        if can_scale_down and self._scale_down_allowed(
+            num_workers, "prefill" if label.startswith("prefill") else "decode"
+        ):
             desired = max(num_workers - 1, min_endpoint)
             logger.info(
                 f"Load-based {label}: post-consolidation prediction within "
@@ -1809,6 +1849,10 @@ class LoadScalingMixin:
             self._throughput_floor(pool),
             num_workers - self._config.max_throughput_scaling_replicas,
         )
+        # No further down than the recent arrival peak allows
+        # (burst_scaling.load.scale_down_floor).
+        while goal < num_workers and not self._scale_down_allowed(goal + 1, pool):
+            goal += 1
         if goal >= num_workers or self._throughput_scale_down_block(pool):
             return None
         self._throughput_down_pools.add(pool)

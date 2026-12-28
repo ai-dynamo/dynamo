@@ -120,6 +120,9 @@ pub struct BranchShardedIndexer<S: AsyncShardHandle> {
     /// Sole source of truth for installed anchors for each worker.
     worker_anchor_index:
         DashMap<WorkerWithDpRank, DashSet<(usize, u64), FxBuildHasher>, FxBuildHasher>,
+    // Keep aliases above the split: routing-prefix blocks never reach a shard,
+    // and alias-only removals have no canonical block to dispatch by.
+    native_block_ids: crate::native_block_ids::NativeBlockIds,
     #[cfg(feature = "bench")]
     metrics: ShardedIndexerMetrics,
 }
@@ -143,6 +146,7 @@ impl<S: AsyncShardHandle> BranchShardedIndexer<S> {
             root: Arc::new(RoutingNode::root()),
             worker_block_index: DashMap::with_hasher(FxBuildHasher),
             worker_anchor_index: DashMap::with_hasher(FxBuildHasher),
+            native_block_ids: Default::default(),
             #[cfg(feature = "bench")]
             metrics: ShardedIndexerMetrics::new(),
         }
@@ -653,6 +657,8 @@ impl<S: AsyncShardHandle> BranchShardedIndexer<S> {
                 worker_id: event.worker_id,
                 state_source: event.state_source,
                 session_id: event.session_id.clone(),
+                block_id_mapping: None,
+                kv_cache_group: event.kv_cache_group,
                 storage_tier: event.storage_tier,
                 residency_domain: event.residency_domain.clone(),
                 event: KvCacheEvent {
@@ -675,6 +681,8 @@ impl<S: AsyncShardHandle> BranchShardedIndexer<S> {
                     worker_id: event.worker_id,
                     state_source: event.state_source,
                     session_id: event.session_id.clone(),
+                    block_id_mapping: None,
+                    kv_cache_group: event.kv_cache_group,
                     storage_tier: event.storage_tier,
                     residency_domain: event.residency_domain.clone(),
                     event: KvCacheEvent {
@@ -780,7 +788,7 @@ impl<S: AsyncShardHandle> KvIndexerInterface for BranchShardedIndexer<S> {
         tokens: &[u32],
         lora_name: Option<&str>,
         cache_namespace: Option<&str>,
-        is_eagle: Option<bool>,
+        lookahead_tokens: Option<u32>,
     ) -> Result<OverlapScores, KvRouterError> {
         let sequence = compute_block_hash_for_seq(
             tokens,
@@ -788,14 +796,18 @@ impl<S: AsyncShardHandle> KvIndexerInterface for BranchShardedIndexer<S> {
             BlockHashOptions {
                 lora_name,
                 cache_namespace,
-                is_eagle,
+                lookahead_tokens,
                 block_mm_infos: None,
             },
         );
         self.find_matches(sequence).await
     }
 
-    async fn apply_event(&self, event: RouterEvent) {
+    async fn apply_event(&self, mut event: RouterEvent) {
+        self.native_block_ids.observe(&event);
+        // The wrapper owns the complete mapping; shard suffixes must not retain
+        // duplicate, partial copies that miss wrapper-only updates.
+        event.block_id_mapping = None;
         match &event.event.data {
             KvCacheEventData::Stored(_) => self.apply_stored(event).await,
             KvCacheEventData::Removed(_) => self.apply_removed(event).await,
@@ -812,6 +824,7 @@ impl<S: AsyncShardHandle> KvIndexerInterface for BranchShardedIndexer<S> {
     }
 
     async fn remove_worker(&self, worker_id: WorkerId) {
+        self.native_block_ids.remove_worker(worker_id);
         for worker in self.tracked_workers_for_worker_id(worker_id) {
             self.remove_worker_entries(worker);
         }
@@ -821,6 +834,8 @@ impl<S: AsyncShardHandle> KvIndexerInterface for BranchShardedIndexer<S> {
     }
 
     async fn remove_worker_dp_rank(&self, worker_id: WorkerId, dp_rank: DpRank) {
+        self.native_block_ids
+            .remove_rank(WorkerWithDpRank::new(worker_id, dp_rank));
         self.remove_worker_entries(WorkerWithDpRank::new(worker_id, dp_rank));
         for shard in &self.shards {
             shard
@@ -848,6 +863,7 @@ impl<S: AsyncShardHandle> KvIndexerInterface for BranchShardedIndexer<S> {
         for (idx, event) in all_events.iter_mut().enumerate() {
             event.event.event_id = idx as u64;
         }
+        self.native_block_ids.attach_to_dump(&mut all_events);
         Ok(all_events)
     }
 

@@ -217,7 +217,7 @@ fn unsigned(item: &HashMap<String, AttributeValue>, name: &str) -> anyhow::Resul
 
 #[cfg(test)]
 mod tests {
-    use dynamo_global_common::{Capacity, PoolKey, PoolLocation};
+    use dynamo_global_common::{PoolKey, PoolLocation};
     use url::Url;
 
     use super::*;
@@ -232,12 +232,7 @@ mod tests {
                 datacenter: None,
             },
             model: "Qwen/Qwen3-0.6B".to_owned(),
-            capabilities: vec!["decode".to_owned(), "prefill".to_owned()],
             frontends: vec![Url::parse("http://10.43.1.2:8000/").unwrap()],
-            capacity: vec![Capacity {
-                sku: "H100".to_owned(),
-                workers: 8,
-            }],
         }
     }
 

@@ -78,7 +78,8 @@ def test_uuid_embedding_cache_payload_checks_hit_after_gpu_eviction() -> None:
     assert reuse["image_url"] is None
     assert payload.expected_log == [
         "Dynamo multimodal embedding cache hit: "
-        r"identifier='dynamo\-mm\-cache\-image\-1'"
+        r"identifier=(?:'dynamo\-mm\-cache\-image\-1'"
+        r"|'uuid:dynamo\-mm\-cache\-image\-1')"
     ]
     payload.final_validation()
 

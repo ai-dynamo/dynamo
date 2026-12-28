@@ -18,6 +18,7 @@ mod engine;
 pub mod generate_format;
 mod lora;
 mod model;
+pub mod plugin;
 
 /// vLLM's gRPC types from the `vllm-proto` crate, re-exported for the Mocker
 /// server.

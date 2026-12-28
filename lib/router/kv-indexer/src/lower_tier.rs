@@ -28,15 +28,15 @@ use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use super::WorkerObservationState;
 use super::concurrent_radix_tree_compressed::mix_worker;
 use super::{
-    EventKind, KvIndexerMetrics, KvRouterError, SyncIndexer, WireLowerTierMatchDetails,
-    WorkerLookupStats, WorkerTask,
+    EventKind, KvIndexerMetrics, KvRouterError, MatchObserver, SyncIndexer,
+    WireLowerTierMatchDetails, WorkerLookupStats, WorkerTask,
 };
 use crate::kv_hints::{KvTransferCandidateSource, KvTransferCandidates, KvTransferSourceInterval};
 use crate::prelude::{
     ExternalSequenceBlockHash, KvCacheEvent, KvCacheEventData, KvCacheEventError, KvCacheStoreData,
     KvCacheStoredBlockData, LocalBlockHash, OverlapScores, ResetScope, ResidencyDomain,
     ResidencyOwner, ResidencyOwnerKey, ResidencyProjection, ResidencyRoutingSnapshot, RouterEvent,
-    WorkerWithDpRank,
+    WorkerId, WorkerWithDpRank,
 };
 
 type WorkerSet = FxHashSet<WorkerWithDpRank>;
@@ -121,6 +121,7 @@ impl FetchSources {
         local_frontier: bool,
         covered_by_root: impl Fn(KvTransferCandidateSource) -> bool,
         extensions: &mut KvTransferExtensions,
+        observer: &mut Option<&mut dyn MatchObserver>,
         view: OwnerView<'_>,
         snapshot: &ResidencyRoutingSnapshot,
     ) {
@@ -160,7 +161,19 @@ impl FetchSources {
                 // The original root walk already credits these sources and
                 // carries the hash chain as far as they can serve.
                 if !covered_by_root(source) {
-                    self.active.entry(source).or_insert(pos);
+                    self.active.entry(source).or_insert_with(|| {
+                        if let Some(observer) = observer.as_mut() {
+                            match source {
+                                KvTransferCandidateSource::Worker(worker) => {
+                                    observer.observe_worker(worker)
+                                }
+                                KvTransferCandidateSource::CacheOwner(key) => {
+                                    observer.observe_cache_owner(key)
+                                }
+                            }
+                        }
+                        pos
+                    });
                 }
             });
         }
@@ -860,6 +873,7 @@ impl From<WireLowerTierMatchDetails> for LowerTierMatchDetails {
 
 /// Standalone lower-tier continuation index.
 pub struct LowerTierIndexer {
+    pub(crate) native_block_ids: crate::native_block_ids::NativeBlockIds,
     edges: DashMap<TransitionKey, EdgeOwnersEntry, FxBuildHasher>,
     owners: OwnerTable,
 }
@@ -868,6 +882,7 @@ impl LowerTierIndexer {
     pub fn new() -> Self {
         Self {
             edges: DashMap::with_hasher(FxBuildHasher),
+            native_block_ids: crate::native_block_ids::NativeBlockIds::default(),
             owners: OwnerTable::default(),
         }
     }
@@ -877,6 +892,7 @@ impl LowerTierIndexer {
         worker_blocks: &mut WorkerBlockIndex,
         event: RouterEvent,
     ) -> Result<(), KvCacheEventError> {
+        self.native_block_ids.observe(&event);
         let worker = WorkerWithDpRank::new(event.worker_id, event.event.dp_rank);
 
         if matches!(&event.event.data, KvCacheEventData::Cleared) {
@@ -1081,6 +1097,7 @@ impl LowerTierIndexer {
     }
 
     fn remove_worker(&self, worker_blocks: &mut WorkerBlockIndex, worker_id: u64) {
+        self.native_block_ids.remove_worker(worker_id);
         self.clear_worker_impl(worker_blocks, worker_id);
     }
 
@@ -1090,6 +1107,8 @@ impl LowerTierIndexer {
         worker_id: u64,
         dp_rank: u32,
     ) {
+        self.native_block_ids
+            .remove_rank(WorkerWithDpRank::new(worker_id, dp_rank));
         self.remove_worker_dp_rank_impl(worker_blocks, WorkerWithDpRank::new(worker_id, dp_rank));
     }
 
@@ -1271,6 +1290,31 @@ impl LowerTierIndexer {
     where
         S: BuildHasher,
     {
+        self.query_match_details_observed(
+            local_hashes,
+            continuations,
+            retain_kv_transfer_extensions,
+            snapshot,
+            None,
+        )
+    }
+
+    pub(crate) fn query_match_details_observed<S>(
+        &self,
+        local_hashes: &[LocalBlockHash],
+        continuations: &std::collections::HashMap<WorkerWithDpRank, LowerTierContinuation, S>,
+        retain_kv_transfer_extensions: bool,
+        snapshot: &ResidencyRoutingSnapshot,
+        mut observer: Option<&mut dyn MatchObserver>,
+    ) -> LowerTierMatchDetails
+    where
+        S: BuildHasher,
+    {
+        if let Some(observer) = observer.as_mut() {
+            for worker in continuations.keys() {
+                observer.observe_worker(*worker);
+            }
+        }
         let owners = self.owners.snapshot.load();
         let view = OwnerView::new(&owners, snapshot.projection());
         let mut kv_transfer_extensions =
@@ -1304,6 +1348,11 @@ impl LowerTierIndexer {
 
             if retain_kv_transfer_extensions && let Some(&first_hash) = local_hashes.first() {
                 let sources = self.root_router_hint_sources(first_hash, snapshot);
+                if let Some(observer) = observer.as_mut() {
+                    for source in &sources {
+                        observer.observe_cache_owner(*source);
+                    }
+                }
                 if !sources.is_empty() {
                     let idx = match pos_index.get(&0) {
                         Some(&idx) => idx,
@@ -1353,6 +1402,7 @@ impl LowerTierIndexer {
                     &mut overflow,
                     &mut final_states,
                     kv_transfer_extensions.as_mut(),
+                    &mut observer,
                     view,
                     snapshot,
                 );
@@ -1410,6 +1460,34 @@ impl LowerTierIndexer {
 impl Default for LowerTierIndexer {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// A [`LowerTierIndexer`] whose events are applied on the caller's thread.
+///
+/// [`ThreadPoolIndexer`](super::ThreadPoolIndexer) keeps a lower tier's per-owner block index on
+/// its worker thread, so a caller queues each event and waits for the acknowledgement. This
+/// holds that index itself, for a single-threaded caller such as an offline replay: an event or
+/// a worker removal is applied by the time the call returns.
+#[derive(Default)]
+pub(crate) struct InlineLowerTierIndexer {
+    index: LowerTierIndexer,
+    worker_blocks: WorkerBlockIndex,
+}
+
+impl InlineLowerTierIndexer {
+    pub fn backend(&self) -> &LowerTierIndexer {
+        &self.index
+    }
+
+    pub fn apply_event(&mut self, event: RouterEvent) -> Result<(), KvCacheEventError> {
+        self.index.apply_event(&mut self.worker_blocks, event)
+    }
+
+    /// Drops the residency `worker_id` owns. A cache owner's residency goes with a `Cleared`
+    /// event for that owner, as on the threaded index.
+    pub fn remove_worker(&mut self, worker_id: WorkerId) {
+        self.index.remove_worker(&mut self.worker_blocks, worker_id);
     }
 }
 
@@ -1491,7 +1569,9 @@ impl SyncIndexer for LowerTierIndexer {
                     self.remove_worker_dp_rank(&mut worker_blocks, worker_id, dp_rank);
                 }
                 WorkerTask::DumpEvents(sender) => {
-                    let _ = sender.send(Ok(Self::dump_events(&worker_blocks)));
+                    let mut events = Self::dump_events(&worker_blocks);
+                    self.native_block_ids.attach_to_dump(&mut events);
+                    let _ = sender.send(Ok(events));
                 }
                 WorkerTask::Stats(sender) => {
                     let stats = WorkerLookupStats::from_worker_block_counts(
@@ -1563,6 +1643,7 @@ fn advance_state_to_breakpoint(
     overflow: &mut FrontierBuckets,
     final_states: &mut FinalStates,
     mut kv_transfer_extensions: Option<&mut KvTransferExtensions>,
+    observer: &mut Option<&mut dyn MatchObserver>,
     view: OwnerView<'_>,
     snapshot: &ResidencyRoutingSnapshot,
 ) {
@@ -1599,6 +1680,7 @@ fn advance_state_to_breakpoint(
                 overflow,
                 final_states,
                 kv_transfer_extensions,
+                observer,
                 view,
                 snapshot,
             );
@@ -1693,6 +1775,7 @@ fn advance_state_to_breakpoint(
                     }
                 },
                 extensions,
+                observer,
                 view,
                 snapshot,
             );
@@ -1705,6 +1788,9 @@ fn advance_state_to_breakpoint(
         }
 
         let child_hash = edge.child_hash();
+        if let Some(observer) = observer.as_mut() {
+            observer.observe_block(cur_pos + 1, child_hash);
+        }
         if let Some(extensions) = kv_transfer_extensions.as_deref_mut()
             && !extensions.record_block(cur_pos, child_hash)
         {
@@ -1755,6 +1841,7 @@ fn advance_scalar(
     overflow: &mut FrontierBuckets,
     final_states: &mut FinalStates,
     mut kv_transfer_extensions: Option<&mut KvTransferExtensions>,
+    observer: &mut Option<&mut dyn MatchObserver>,
     view: OwnerView<'_>,
     snapshot: &ResidencyRoutingSnapshot,
 ) {
@@ -1797,6 +1884,7 @@ fn advance_scalar(
                     KvTransferCandidateSource::CacheOwner(owner) => hint_source == Some(owner),
                 },
                 extensions,
+                observer,
                 view,
                 snapshot,
             );
@@ -1806,6 +1894,9 @@ fn advance_scalar(
         }
 
         let child_hash = owners.child_hash();
+        if let Some(observer) = observer.as_mut() {
+            observer.observe_block(cur_pos + 1, child_hash);
+        }
         if let Some(extensions) = kv_transfer_extensions.as_deref_mut()
             && !extensions.record_block(cur_pos, child_hash)
         {
@@ -1845,7 +1936,7 @@ fn finalize_workers(
 
 #[cfg(test)]
 mod tests {
-    use super::{LowerTierContinuation, LowerTierIndexer, WorkerBlockIndex};
+    use super::{InlineLowerTierIndexer, LowerTierContinuation, LowerTierIndexer};
     use crate::prelude::ResidencyOwnerKeyExt;
     use rustc_hash::FxHashMap;
 
@@ -1943,32 +2034,35 @@ mod tests {
         }
     }
 
+    /// The inline index, queried through one fixed cache-owner projection.
     struct TestLowerTierIndex {
-        index: LowerTierIndexer,
-        worker_blocks: WorkerBlockIndex,
+        inline: InlineLowerTierIndexer,
     }
 
     impl TestLowerTierIndex {
         fn new() -> Self {
             Self {
-                index: LowerTierIndexer::new(),
-                worker_blocks: WorkerBlockIndex::default(),
+                inline: InlineLowerTierIndexer::default(),
             }
+        }
+
+        fn index(&self) -> &LowerTierIndexer {
+            self.inline.backend()
         }
 
         fn apply_event(
             &mut self,
             event: crate::prelude::RouterEvent,
         ) -> Result<(), crate::prelude::KvCacheEventError> {
-            self.index.apply_event(&mut self.worker_blocks, event)
+            self.inline.apply_event(event)
         }
 
         fn remove_worker(&mut self, worker_id: u64) {
-            self.index.remove_worker(&mut self.worker_blocks, worker_id);
+            self.inline.remove_worker(worker_id);
         }
 
         fn root_workers(&self, local_hash: LocalBlockHash) -> Vec<WorkerWithDpRank> {
-            self.index
+            self.index()
                 .root_workers(local_hash, &projection(WorkerWithDpRank::new(7, 0)))
         }
 
@@ -1980,7 +2074,7 @@ mod tests {
         where
             S: std::hash::BuildHasher,
         {
-            self.index
+            self.index()
                 .query_match_details_with_options_and_projection(
                     local_hashes,
                     continuations,
@@ -1998,16 +2092,17 @@ mod tests {
         where
             S: std::hash::BuildHasher,
         {
-            self.index.query_match_details_with_options_and_projection(
-                local_hashes,
-                continuations,
-                false,
-                &projection(WorkerWithDpRank::new(7, 0)),
-            )
+            self.index()
+                .query_match_details_with_options_and_projection(
+                    local_hashes,
+                    continuations,
+                    false,
+                    &projection(WorkerWithDpRank::new(7, 0)),
+                )
         }
 
         fn dump_events(&self) -> Vec<crate::prelude::RouterEvent> {
-            LowerTierIndexer::dump_events(&self.worker_blocks)
+            LowerTierIndexer::dump_events(&self.inline.worker_blocks)
         }
     }
 
@@ -2134,6 +2229,8 @@ mod tests {
                 worker_id: 7,
                 state_source: None,
                 session_id: None,
+                block_id_mapping: None,
+                kv_cache_group: None,
                 storage_tier: StorageTier::Device,
                 residency_domain: WireResidencyDomain::default(),
                 event: crate::prelude::KvCacheEvent {
@@ -2163,7 +2260,7 @@ mod tests {
             RouterEvent::with_cache_owner(7, event.event, StorageTier::HostPinned, cache_owner_id())
         };
         let mut index = TestLowerTierIndex::new();
-        let counts = index.index.cache_owner_block_counts(routing());
+        let counts = index.index().cache_owner_block_counts(routing());
         assert_eq!(counts.get(attached), Some(0));
         assert_eq!(counts.get(WorkerWithDpRank::new(8, 0)), None);
 
@@ -2178,7 +2275,7 @@ mod tests {
             index.apply_event(stored).unwrap();
         }
         // The owner was interned after `counts` was taken; a later view finds it.
-        let counts = index.index.cache_owner_block_counts(routing());
+        let counts = index.index().cache_owner_block_counts(routing());
         assert_eq!(counts.get(attached), Some(3));
 
         let removed = remove_event(7, 4, 0, vec![ExternalSequenceBlockHash(103)]);
@@ -2412,7 +2509,7 @@ mod tests {
             )],
         );
 
-        let details = index.index.query_match_details_with_options_and_snapshot(
+        let details = index.index().query_match_details_with_options_and_snapshot(
             &local_hashes(&[11, 12, 13]),
             &continuations,
             true,
@@ -2480,7 +2577,7 @@ mod tests {
         );
 
         // Source b drops at the second edge; source a reaches the end.
-        let details = index.index.query_match_details_with_options_and_snapshot(
+        let details = index.index().query_match_details_with_options_and_snapshot(
             &local_hashes(&[11, 12, 13]),
             &FxHashMap::<WorkerWithDpRank, LowerTierContinuation>::default(),
             true,
@@ -2535,7 +2632,7 @@ mod tests {
         let continuations = FxHashMap::from_iter([(worker, LowerTierContinuation::from_root(0))]);
 
         // The source leaves at the worker-only third edge; the worker continues.
-        let details = index.index.query_match_details_with_options_and_snapshot(
+        let details = index.index().query_match_details_with_options_and_snapshot(
             &local_hashes(&[11, 12, 13, 14]),
             &continuations,
             true,

@@ -5,14 +5,20 @@ mod support;
 
 use std::collections::HashSet;
 
-use dynamo_kv_router::plugins::host::{RouterPluginRegistryHostExt, WorkerSelectionPolicyHostExt};
+use dynamo_kv_router::config::KvRouterConfig;
+use dynamo_kv_router::plugins::host::{
+    PluginConfigError, RoleHintPolicies, RouterPluginRegistryHostExt, WorkerSelectionPolicyHostExt,
+    check_role,
+};
 use dynamo_kv_router::plugins::worker_selection::*;
-use dynamo_router_policies::router_modes::{LEAST_LOADED, RANDOM, ROUND_ROBIN};
+use dynamo_router_policies::router_modes::{
+    DEVICE_AWARE_WEIGHTED, LEAST_LOADED, RANDOM, ROUND_ROBIN,
+};
 use dynamo_router_policies::{default_registry, register, with_defaults};
 use dynamo_scheduler::host::WorkerSelector;
 use support::*;
 
-const MODES: [&str; 3] = [RANDOM, ROUND_ROBIN, LEAST_LOADED];
+const MODES: [&str; 4] = [RANDOM, ROUND_ROBIN, LEAST_LOADED, DEVICE_AWARE_WEIGHTED];
 
 fn policy(policy_type: &str) -> WorkerSelectionPolicy {
     let factory = default_registry().resolve_type(policy_type).unwrap();
@@ -58,12 +64,28 @@ fn every_installed_catalog_resolves_the_routing_modes() {
 }
 
 /// A policy file can name a routing mode on the KV path too. It then selects over the
-/// scheduler's candidate rows, so every pick must still be an eligible worker.
+/// scheduler's candidate rows, so every pick must still be an eligible worker. The KV path
+/// supplies no worker devices, so its role check rejects device-aware-weighted.
 #[test]
 fn routing_modes_select_eligible_workers_on_the_kv_path() {
     let (workers, request) = fixture(4, 64);
-    for policy_type in MODES {
+    let config = KvRouterConfig::default();
+    let check = |policy: &WorkerSelectionPolicy| {
+        check_role(
+            WorkerType::Decode,
+            policy,
+            RoleHintPolicies::none(),
+            &config,
+        )
+    };
+    let error = check(&policy(DEVICE_AWARE_WEIGHTED)).unwrap_err();
+    assert!(
+        matches!(error, PluginConfigError::DevicesUnavailable { .. }),
+        "{error}"
+    );
+    for policy_type in [RANDOM, ROUND_ROBIN, LEAST_LOADED] {
         let policy = policy(policy_type);
+        check(&policy).unwrap_or_else(|error| panic!("{policy_type}: {error}"));
         let mut seen = HashSet::new();
         for _ in 0..64 {
             let selected = policy

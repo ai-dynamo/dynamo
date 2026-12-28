@@ -1733,7 +1733,7 @@ async fn schedule_state_sources(
                 attached_worker: attachment
                     .map(|value| value.worker)
                     .filter(|worker| live_workers.contains(worker)),
-                router_hint_source: source.router_hint_source.clone(),
+                router_hint_source: source.router_hint_source.metadata().cloned(),
                 hint_ready: false,
                 revision,
             },
@@ -2119,7 +2119,7 @@ fn finish_owner_readiness(
     let hint_ready = identity_matches
         && status.cache_owner_ready
         && recovered_cursor >= status.outbound_cursor
-        && plan.source.router_hint_source.is_some();
+        && plan.source.router_hint_source.metadata().is_some();
     let ready = plan.attachment.as_ref().is_some_and(|attachment| {
         live_workers.contains_key(&attachment.worker)
             && status.cache_owner_ready
@@ -2150,7 +2150,7 @@ fn finish_owner_readiness(
         .as_ref()
         .map(|attachment| attachment.worker)
         .filter(|worker| live_workers.contains_key(worker));
-    state.router_hint_source = plan.source.router_hint_source.clone();
+    state.router_hint_source = plan.source.router_hint_source.metadata().cloned();
     state.hint_ready = hint_ready;
 }
 
@@ -2248,9 +2248,9 @@ async fn apply_recovery_response(
                     }
                 }
             }
-            for event in events {
-                indexer.try_apply_event(event).await?;
-            }
+            // As a rank replacement does: the snapshot's recurrent
+            // checkpoints are applied before the cursor is taken.
+            indexer.replay_dump(events).await?;
             Ok(receipt.recovered_through_cursor.max(last_event_id))
         }
         WorkerKvQueryResponse::Events {
@@ -2485,7 +2485,7 @@ mod tests {
             protocol_version: KvStateProtocolVersion::V2,
             event_topic: KV_STATE_EVENT_TOPIC_V2.to_string(),
             recovery_control_target: instance(17),
-            router_hint_source: None,
+            router_hint_source: Default::default(),
         }
     }
 

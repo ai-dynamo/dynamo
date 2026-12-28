@@ -47,6 +47,8 @@ pub(super) struct WorkerSelection {
     pub(super) request_lifecycle: Option<Box<RequestLifecycle>>,
     /// Set by the request classifier; replaces the request's `priority` on dispatch.
     pub(super) backend_priority: Option<i32>,
+    /// Policy class resolved by the request classifier, when overridden.
+    pub(super) policy_class: Option<String>,
 }
 
 // Transient return value; `Routed` is moved into `WorkerSelection` right away.
@@ -198,6 +200,7 @@ impl RoutingHost {
                 kv_hint,
                 request_lifecycle: None,
                 backend_priority: admitted.backend_priority,
+                policy_class: admitted.policy_class,
             })),
             FindBestMatchOutcome::QueueRejected { rejection } => {
                 Ok(SelectionOutcome::QueueRejected(rejection))
