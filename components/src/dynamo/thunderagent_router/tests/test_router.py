@@ -547,7 +547,7 @@ async def test_scheduler_tick_resumes_before_pausing_new_overload():
 @pytest.mark.asyncio
 async def test_weighted_greedy_resume_uses_booked_charge():
     for weight, b_tokens, expected_active, expected_usage in [
-        (2.0, 100, False, 200),
+        (1.25, 100, False, 200),
         (1.0, 100, True, 800),
         (0.5, 400, False, 500),
         (0.5, 100, True, 550),
@@ -700,6 +700,44 @@ async def test_weighted_greedy_resume_selects_smallest_weighted_charge_in_group(
         assert decision.was_paused is True
         assert decision.assigned_replica_hint == (1, 0)
     assert router._stat_forced_resumes == 0
+
+
+@pytest.mark.asyncio
+async def test_weighted_greedy_resume_fills_remaining_room_with_deferred_candidates():
+    cfg = ThunderAgentConfig(
+        pause_threshold=1.0,
+        resume_hysteresis=0.0,
+        acting_token_weight=1.2,
+        buffer_per_program=100,
+        scheduler_interval_seconds=10.0,
+    )
+    router, capacity = make_router(config=cfg)
+    for pid in ("p1", "p2", "p3"):
+        await router.before_request(pid)
+        place(router, pid, (1, 0))
+        await router.after_request(pid, prompt_tokens=250, completion_tokens=0)
+        assert await router._pause_acting(pid)
+        assert router._table.programs[pid].step_count == 1
+
+    await router.before_request("small")
+    place(router, "small", (1, 0))
+    await router.after_request("small", prompt_tokens=40, completion_tokens=0)
+    await router.before_request("small")
+    await router.after_request("small", prompt_tokens=40, completion_tokens=0)
+    assert await router._pause_acting("small")
+    assert router._table.programs["small"].step_count == 2
+
+    capacity.workers = {(1, 0): 650, (2, 0): 650}
+    tick_usage = usage(router)
+    router._greedy_resume_locked(tick_usage)
+
+    assert router._table.programs["p1"].lifecycle == ProgramLifecycle.ACTIVE
+    assert router._table.programs["p2"].lifecycle == ProgramLifecycle.ACTIVE
+    assert router._table.programs["p3"].lifecycle == ProgramLifecycle.PAUSED
+    assert router._table.programs["small"].lifecycle == ProgramLifecycle.ACTIVE
+    assert sorted(entry.used for entry in tick_usage.values()) == [400, 548]
+    for replica, entry in tick_usage.items():
+        assert entry.used == usage(router)[replica].used
 
 
 @pytest.mark.fault_tolerance

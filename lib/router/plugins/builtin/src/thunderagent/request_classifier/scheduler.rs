@@ -1008,16 +1008,19 @@ impl<M> State<M> {
             .map(|(_, available)| *available)
             .fold(0usize, usize::saturating_add);
         let mut cumulative = 0usize;
-        let mut selected = paused
-            .into_iter()
-            .filter_map(|(session_id, required)| {
-                (required <= largest_room && cumulative.saturating_add(required) <= total_capacity)
-                    .then(|| {
-                        cumulative = cumulative.saturating_add(required);
-                        (session_id, required)
-                    })
-            })
-            .collect::<Vec<_>>();
+        let mut selected = Vec::new();
+        let mut deferred = Vec::new();
+        for (session_id, required) in paused {
+            if required > largest_room {
+                continue;
+            }
+            if cumulative.saturating_add(required) <= total_capacity {
+                cumulative = cumulative.saturating_add(required);
+                selected.push((session_id, required));
+            } else {
+                deferred.push((session_id, required));
+            }
+        }
 
         selected.sort_unstable_by(|(left, left_required), (right, right_required)| {
             right_required
@@ -1025,29 +1028,35 @@ impl<M> State<M> {
                 .then_with(|| left.cmp(right))
         });
         let mut packed_capacity = remaining;
-        let mut assignments = HashMap::with_capacity(selected.len());
-        for (session_id, required) in &selected {
-            let Some(position) = packed_capacity
-                .iter()
-                .position(|(_, available)| *required <= *available)
-            else {
-                continue;
-            };
-            let worker = packed_capacity[position].0;
-            assignments.insert(session_id.clone(), worker);
-            reserve_capacity(
+        let mut assignments = Vec::with_capacity(selected.len());
+        let buffer = self.config.buffer_per_program;
+        let selected_count = selected.len();
+        for (session_id, required) in selected {
+            pack_candidate(
                 &mut packed_capacity,
-                position,
-                *required,
-                self.config.buffer_per_program,
+                &mut assignments,
+                session_id,
+                required,
+                buffer,
             );
+        }
+        if assignments.len() < selected_count && !packed_capacity.is_empty() {
+            for (session_id, required) in deferred {
+                if packed_capacity.is_empty() {
+                    break;
+                }
+                pack_candidate(
+                    &mut packed_capacity,
+                    &mut assignments,
+                    session_id,
+                    required,
+                    buffer,
+                );
+            }
         }
 
         let mut changed = false;
-        for (session_id, _) in selected {
-            let Some(&worker) = assignments.get(&session_id) else {
-                continue;
-            };
+        for (session_id, worker) in assignments {
             if self.resume_program(&session_id, Some(worker)) {
                 let booked = self.programs[&session_id]
                     .booked_charge
@@ -1341,6 +1350,24 @@ fn current_token_total(program: &Program) -> usize {
 fn sort_capacities(capacities: &mut [(WorkerWithDpRank, usize)]) {
     capacities
         .sort_unstable_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+}
+
+fn pack_candidate(
+    capacities: &mut Vec<(WorkerWithDpRank, usize)>,
+    assignments: &mut Vec<(String, WorkerWithDpRank)>,
+    session_id: String,
+    required: usize,
+    buffer: usize,
+) {
+    let Some(position) = capacities
+        .iter()
+        .position(|(_, available)| required <= *available)
+    else {
+        return;
+    };
+    let worker = capacities[position].0;
+    assignments.push((session_id, worker));
+    reserve_capacity(capacities, position, required, buffer);
 }
 
 fn reserve_capacity(
@@ -1809,7 +1836,7 @@ mod tests {
     #[test]
     fn weighted_greedy_resume_uses_booked_charge() {
         for (acting_token_weight, b_tokens, expected_resume, expected_usage) in [
-            (2.0, 100, false, 200),
+            (1.25, 100, false, 200),
             (1.0, 100, true, 800),
             (0.5, 400, false, 500),
             (0.5, 100, true, 550),
@@ -1883,6 +1910,121 @@ mod tests {
             assert_eq!(state.normal_usage[&worker(1)], expected_b_usage);
             assert!(!state.normal_usage.contains_key(&worker(2)));
         }
+    }
+
+    #[test]
+    fn weighted_greedy_resume_packs_largest_weighted_charge_first() {
+        let mut state = state(ThunderAgentConfig {
+            acting_token_weight: 2.0,
+            pause_threshold: 1.0,
+            resume_hysteresis: 0.0,
+            ..config()
+        });
+        let setup_caps = capacities(&[(1, 10_000)]);
+        let caps = capacities(&[(1, 1_000), (2, 700)]);
+        let now = Instant::now();
+
+        register(&mut state, "a1", "acting", 400, now);
+        state.dispatched("a1", Some(worker(1)), &setup_caps, now);
+        complete(&mut state, "a1", worker(1), 400, &setup_caps, now);
+        assert!(state.pause_acting("acting"));
+
+        let mut reasoning = Program::new(500);
+        reasoning.lifecycle = ProgramLifecycle::Paused;
+        reasoning.step_count = 2;
+        state.insert_program("reasoning".into(), reasoning);
+
+        let mut usage = state.normal_usage.clone();
+        assert!(state.greedy_resume(&caps, &mut usage));
+        assert_eq!(usage, state.normal_usage);
+        assert_eq!(state.programs["acting"].lifecycle, ProgramLifecycle::Active);
+        assert_eq!(state.programs["acting"].assigned_worker, Some(worker(1)));
+        assert_eq!(
+            state.programs["reasoning"].lifecycle,
+            ProgramLifecycle::Active
+        );
+        assert_eq!(state.programs["reasoning"].assigned_worker, Some(worker(2)));
+        assert_eq!(state.normal_usage[&worker(1)], 900);
+        assert_eq!(state.normal_usage[&worker(2)], 600);
+    }
+
+    #[test]
+    fn weighted_greedy_resume_selects_smallest_weighted_charge_in_group() {
+        let mut state = state(ThunderAgentConfig {
+            acting_token_weight: 2.0,
+            pause_threshold: 1.0,
+            resume_hysteresis: 0.0,
+            ..config()
+        });
+        let setup_caps = capacities(&[(1, 10_000)]);
+        let caps = capacities(&[(1, 1_200)]);
+        let now = Instant::now();
+
+        register(&mut state, "a1", "acting", 450, now);
+        state.dispatched("a1", Some(worker(1)), &setup_caps, now);
+        complete(&mut state, "a1", worker(1), 450, &setup_caps, now);
+        assert!(state.pause_acting("acting"));
+
+        for session_id in ["r1", "r2"] {
+            let mut reasoning = Program::new(500);
+            reasoning.lifecycle = ProgramLifecycle::Paused;
+            reasoning.step_count = 1;
+            state.insert_program(session_id.into(), reasoning);
+        }
+
+        let mut usage = state.normal_usage.clone();
+        assert!(state.greedy_resume(&caps, &mut usage));
+        assert_eq!(usage, state.normal_usage);
+        assert_eq!(state.programs["acting"].lifecycle, ProgramLifecycle::Paused);
+        assert_eq!(state.programs["r1"].lifecycle, ProgramLifecycle::Active);
+        assert_eq!(state.programs["r2"].lifecycle, ProgramLifecycle::Active);
+        assert_eq!(state.programs["r1"].assigned_worker, Some(worker(1)));
+        assert_eq!(state.programs["r2"].assigned_worker, Some(worker(1)));
+        assert_eq!(state.normal_usage[&worker(1)], 1_200);
+    }
+
+    #[test]
+    fn weighted_greedy_resume_fills_remaining_room_with_deferred_candidates() {
+        let mut state = state(ThunderAgentConfig {
+            acting_token_weight: 1.2,
+            pause_threshold: 1.0,
+            resume_hysteresis: 0.0,
+            ..config()
+        });
+        let setup_caps = capacities(&[(1, 10_000)]);
+        let caps = capacities(&[(1, 650), (2, 650)]);
+        let now = Instant::now();
+
+        for (req_id, session_id) in [("p1-1", "p1"), ("p2-1", "p2"), ("p3-1", "p3")] {
+            register(&mut state, req_id, session_id, 250, now);
+            state.dispatched(req_id, Some(worker(1)), &setup_caps, now);
+            complete(&mut state, req_id, worker(1), 250, &setup_caps, now);
+        }
+
+        register(&mut state, "s1", "small", 40, now);
+        state.dispatched("s1", Some(worker(1)), &setup_caps, now);
+        complete(&mut state, "s1", worker(1), 40, &setup_caps, now);
+        register(&mut state, "s2", "small", 40, now);
+        state.dispatched("s2", Some(worker(1)), &setup_caps, now);
+        complete(&mut state, "s2", worker(1), 40, &setup_caps, now);
+
+        for session_id in ["p1", "p2", "p3"] {
+            assert!(state.pause_acting(session_id));
+            assert_eq!(state.programs[session_id].step_count, 1);
+        }
+        assert!(state.pause_acting("small"));
+        assert_eq!(state.programs["small"].step_count, 2);
+
+        let mut usage = state.normal_usage.clone();
+        assert!(state.greedy_resume(&caps, &mut usage));
+        assert_eq!(usage, state.normal_usage);
+        assert_eq!(state.programs["p1"].lifecycle, ProgramLifecycle::Active);
+        assert_eq!(state.programs["p2"].lifecycle, ProgramLifecycle::Active);
+        assert_eq!(state.programs["p3"].lifecycle, ProgramLifecycle::Paused);
+        assert_eq!(state.programs["small"].lifecycle, ProgramLifecycle::Active);
+        assert_eq!(state.programs["small"].assigned_worker, Some(worker(1)));
+        assert_eq!(state.normal_usage[&worker(1)], 548);
+        assert_eq!(state.normal_usage[&worker(2)], 400);
     }
 
     #[test]

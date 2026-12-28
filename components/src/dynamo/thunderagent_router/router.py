@@ -698,12 +698,17 @@ class ThunderAgentScheduler:
         largest_room = backend_caps[0][1]
         total_capacity = sum(r for _, r in backend_caps)
         resumable_programs: list[tuple[Program, int]] = []
+        deferred_programs: list[tuple[Program, int]] = []
         cumulative = 0
         for program in paused_programs:
             required = self._resume_required_tokens(program)
-            if required <= largest_room and cumulative + required <= total_capacity:
+            if required > largest_room:
+                continue
+            if cumulative + required <= total_capacity:
                 resumable_programs.append((program, required))
                 cumulative += required
+            else:
+                deferred_programs.append((program, required))
 
         if not resumable_programs:
             return
@@ -711,26 +716,37 @@ class ThunderAgentScheduler:
         resumable_programs.sort(key=lambda item: -item[1])
         min_required = min(required for _, required in resumable_programs)
 
-        resumed_this_tick = 0
-        for program, required in resumable_programs:
+        def try_place(program: Program, required: int) -> bool:
             if not backend_caps:
-                break
+                return False
             replica, remaining = backend_caps[0]
-            if min_required > remaining:
-                break
             if required > remaining:
-                continue
+                return False
             booked_charge = self._resume_program(program, replica)
             entry = usage[replica]
             entry.programs.append(program)
             entry.used += booked_charge
-            resumed_this_tick += 1
             updated_remaining = remaining - required
             if updated_remaining > buffer:
                 backend_caps[0] = (replica, updated_remaining)
                 backend_caps.sort(key=lambda x: -x[1])
             else:
                 backend_caps.pop(0)
+            return True
+
+        resumed_this_tick = 0
+        for program, required in resumable_programs:
+            if not backend_caps or min_required > backend_caps[0][1]:
+                break
+            if try_place(program, required):
+                resumed_this_tick += 1
+
+        if resumed_this_tick < len(resumable_programs) and backend_caps:
+            for program, required in deferred_programs:
+                if not backend_caps:
+                    break
+                if try_place(program, required):
+                    resumed_this_tick += 1
 
         if resumed_this_tick:
             logger.info(
