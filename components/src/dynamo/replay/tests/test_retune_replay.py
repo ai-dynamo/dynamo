@@ -815,6 +815,8 @@ _IGNORED = {  # no effect on a candidate's engine or score
     "trace_shared_prefix_ratio",  # other trace formats only
     "trace_num_prefix_groups",
     "weka_nested_timestamp_basis",
+    "weka_client",  # Weka only; retune requires trace_format='dynamo'
+    "weka_chat_template",
     "agentic_warmup_policy",  # only with agentic_warmup, which retune rejects
 }
 # The outer replay resolves these into the pinned engine fields.
@@ -936,6 +938,12 @@ def planner_adapter_calls(monkeypatch) -> list[dict]:
 
     monkeypatch.setattr(api, "_planner_replay_adapter", lambda: adapter)
     return calls
+
+
+@pytest.mark.unit
+def test_run_traffic_replay_rejects_a_trace_without_a_path(planner_adapter_calls):
+    with pytest.raises(Exception, match="requires at least one path"):
+        api.run_traffic_replay({"source_type": "trace"}, planner_config={"mode": "agg"})
 
 
 @pytest.mark.unit

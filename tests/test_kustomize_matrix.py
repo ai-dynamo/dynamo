@@ -29,6 +29,42 @@ LEGACY_VLLM_COMPONENT_NAME = re.compile(
 pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
 
 
+def worker_containers(value):
+    if isinstance(value, dict):
+        command = value.get("command", [])
+        args = value.get("args", [])
+        if (
+            command
+            and Path(command[0]).name in {"sh", "bash"}
+            and any(
+                re.search(r"\bpython3? -m dynamo\.(vllm|sglang)\b", arg) for arg in args
+            )
+        ):
+            yield value
+        for child in value.values():
+            yield from worker_containers(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from worker_containers(child)
+
+
+@pytest.mark.parametrize(
+    "manifest, expected_workers",
+    [
+        ("examples/backends/vllm/deploy/gaie/agg.yaml", 1),
+        ("examples/backends/vllm/deploy/gaie/disagg.yaml", 2),
+        ("examples/backends/sglang/deploy/gaie/agg.yaml", 1),
+        ("recipes/qwen3-0.6b/vllm/agg/gaie/deploy.yaml", 1),
+    ],
+)
+def test_gaie_worker_command_uses_exec(manifest, expected_workers):
+    resource = yaml.safe_load((REPO_ROOT / manifest).read_text(encoding="utf-8"))
+    containers = list(worker_containers(resource))
+    assert len(containers) == expected_workers
+    for container in containers:
+        assert container["args"][0].lstrip().startswith("exec "), manifest
+
+
 def test_user_facing_manifests_use_short_vllm_component_names():
     violations = []
     for root in USER_FACING_MANIFEST_ROOTS:

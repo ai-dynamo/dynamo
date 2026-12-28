@@ -23,12 +23,15 @@ pub use reference::DefaultWorkerSelector;
 
 #[cfg(any(test, feature = "testing", feature = "bench"))]
 use dynamo_worker_selection::DefaultWorkerPicker;
-use dynamo_worker_selection::{WorkerInputs, WorkerLoadInput, WorkerSelectionContext};
+use dynamo_worker_selection::{RequestInfo, WorkerInputs, WorkerLoadInput, WorkerSelectionRequest};
 #[cfg(any(test, feature = "testing", feature = "bench"))]
 use reference::{DefaultWorkerScorer, pick_default_worker};
 
 use crate::kv_hints::{
     KvTransferScope, KvTransferSourceChoice, KvTransferSourceSummary, resolve_transfer_sources,
+};
+use dynamo_worker_selection::host::{
+    WorkerSelectionPolicyHostExt, WorkerSelectionRequestHostExt, request_info, worker_copy_input,
 };
 use dynamo_worker_selection::{
     CacheSnapshot, CandidateData, ResidentBlockSource, WorkerCacheData, WorkerCapacity,
@@ -133,7 +136,10 @@ pub enum WorkerSelectionInput<'a, C: WorkerConfigLike> {
         /// declared [`WorkerInputs::RESIDENT_BLOCKS`]; `None` otherwise.
         resident_blocks: Option<&'a ResidentBlockCounts>,
         /// Live lookup for this selection; never retained in prepared rows.
-        decode_progress: Option<&'a dynamo_worker_selection::host::DecodeProgressSource<'a>>,
+        decode_progress: Option<&'a dyn dynamo_worker_selection::host::DecodeProgressSource>,
+        /// Whether the selection only previews a worker, as a selection without admission
+        /// does, so a stateful policy leaves its state alone.
+        preview: bool,
     },
 }
 
@@ -158,7 +164,20 @@ impl<'a, C: WorkerConfigLike> WorkerSelectionInput<'a, C> {
             block_size,
             resident_blocks: None,
             decode_progress: None,
+            preview: false,
         }
+    }
+
+    /// Mark this selection as a preview: the host routes nothing on its result.
+    pub fn with_preview(mut self, is_preview: bool) -> Self {
+        let Self::Configured { preview, .. } = &mut self;
+        *preview = is_preview;
+        self
+    }
+
+    pub fn preview(&self) -> bool {
+        let Self::Configured { preview, .. } = self;
+        *preview
     }
 
     /// Lend the partition's live resident block counts to this selection. The host passes them
@@ -175,7 +194,7 @@ impl<'a, C: WorkerConfigLike> WorkerSelectionInput<'a, C> {
     /// Lend the owning scheduler's on-demand progress lookup to this selection.
     pub fn with_decode_progress(
         mut self,
-        source: Option<&'a dynamo_worker_selection::host::DecodeProgressSource<'a>>,
+        source: Option<&'a dyn dynamo_worker_selection::host::DecodeProgressSource>,
     ) -> Self {
         let Self::Configured {
             decode_progress, ..
@@ -186,7 +205,7 @@ impl<'a, C: WorkerConfigLike> WorkerSelectionInput<'a, C> {
 
     pub fn decode_progress(
         &self,
-    ) -> Option<&'a dynamo_worker_selection::host::DecodeProgressSource<'a>> {
+    ) -> Option<&'a dyn dynamo_worker_selection::host::DecodeProgressSource> {
         let Self::Configured {
             decode_progress, ..
         } = self;
@@ -285,12 +304,13 @@ pub(super) struct SelectionRowSource<'a, C: WorkerConfigLike> {
     pub(super) block_size: u32,
     /// The partition's live resident block counts, when the host lent them for this selection.
     resident_blocks: Option<&'a ResidentBlockCounts>,
-    decode_progress: Option<&'a dynamo_worker_selection::host::DecodeProgressSource<'a>>,
+    decode_progress: Option<&'a dyn dynamo_worker_selection::host::DecodeProgressSource>,
     /// The cache-owner block counts, pinned from `resident_blocks` on the first read: a
     /// selection that reads none pins nothing.
     cache_owner_counts: OnceCell<Option<CacheOwnerBlockCounts>>,
     /// Only tracked requests report cache reuse, so only their rows carry raw cached tokens.
     tracked: bool,
+    preview: bool,
     pub(super) kv_transfer_sources: OnceCell<KvTransferSourceSummary>,
     /// The reference selector counts the rows it scores here; a policy counts its own.
     #[cfg(any(test, feature = "testing", feature = "bench"))]
@@ -313,6 +333,7 @@ impl<'a, C: WorkerConfigLike> SelectionRowSource<'a, C> {
             decode_progress: None,
             cache_owner_counts: OnceCell::new(),
             tracked: request.mode.is_tracked(),
+            preview: false,
             kv_transfer_sources: OnceCell::new(),
             #[cfg(any(test, feature = "testing", feature = "bench"))]
             max_raw_cached_tokens: Cell::new(request.mode.is_tracked().then_some(0)),
@@ -323,6 +344,7 @@ impl<'a, C: WorkerConfigLike> SelectionRowSource<'a, C> {
     fn from_input(input: WorkerSelectionInput<'a, C>) -> Result<Self, KvSchedulerError> {
         let resident_blocks = input.resident_blocks();
         let decode_progress = input.decode_progress();
+        let preview = input.preview();
         let (workers, request, eligibility, block_size) = input.into_configured();
         eligibility.validate_pinned_worker_allowed()?;
         if let Some(worker) = eligibility.pinned_worker() {
@@ -339,20 +361,26 @@ impl<'a, C: WorkerConfigLike> SelectionRowSource<'a, C> {
         let mut source = Self::new(request, workers, eligibility, block_size);
         source.resident_blocks = resident_blocks;
         source.decode_progress = decode_progress;
+        source.preview = preview;
         Ok(source)
     }
 
-    /// The policy's view of the request, pinned to what eligibility imposes. It borrows this
-    /// source for the resident block counts the host lent, so it lives no longer than the source.
-    pub(super) fn context(&self) -> WorkerSelectionContext<'_> {
-        selection_context(self.request, self.block_size)
-            .with_pinned_worker(self.eligibility.pinned_worker())
-            .with_decode_progress(self.decode_progress)
-            .with_resident_blocks(
-                self.resident_blocks
-                    .is_some()
-                    .then_some(self as &dyn ResidentBlockSource),
-            )
+    /// The policy's view of the request, with eligibility's pinned worker. An exclusive
+    /// affinity target narrows the rows and is not a pin. It borrows this source for the
+    /// resident block counts the host lent, so it lives no longer than the source.
+    pub(super) fn selection_request(&self) -> WorkerSelectionRequest<'_> {
+        worker_selection_request(
+            self.request,
+            self.block_size,
+            self.eligibility.pinned_worker(),
+        )
+        .with_decode_progress(self.decode_progress)
+        .with_preview(self.preview)
+        .with_resident_blocks(
+            self.resident_blocks
+                .is_some()
+                .then_some(self as &dyn ResidentBlockSource),
+        )
     }
 
     /// The request's fetch sources for the targets in `scope`, built on the
@@ -398,9 +426,7 @@ impl<'a, C: WorkerConfigLike> SelectionRowSource<'a, C> {
                 self.request.transfer_local_prefix_blocks_for(worker),
             )
         });
-        Some(WorkerCopyInput {
-            source_prefix_blocks: source.map(source_prefix_blocks),
-        })
+        Some(worker_copy_input(source.map(source_prefix_blocks)))
     }
 
     fn selected_kv_transfer_source(
@@ -578,22 +604,37 @@ impl<C: WorkerConfigLike> ResidentBlockSource for SelectionRowSource<'_, C> {
     }
 }
 
-/// The fields of `request` a policy may read, as [`WorkerSelectionContext`] exposes them.
-fn selection_context(request: &SchedulingRequest, block_size: u32) -> WorkerSelectionContext<'_> {
-    WorkerSelectionContext::new(request.isl_tokens, block_size)
-        .with_request_id(request.mode.request_id())
+/// The facts about `request` that every stage reads, with `pinned_worker` as its pin. The
+/// selection request and a queue head's dispatch view are both built from it.
+pub(crate) fn request_info_of(
+    request: &SchedulingRequest,
+    pinned_worker: Option<WorkerWithDpRank>,
+) -> RequestInfo<'_> {
+    request_info(
+        request.mode.request_id(),
+        request.isl_tokens,
+        request.session_context.as_ref(),
+        pinned_worker,
+        &request.caller_hints,
+    )
+}
+
+/// The fields of `request` a policy may read, as [`WorkerSelectionRequest`] exposes them,
+/// with `pinned_worker` as its pin.
+fn worker_selection_request(
+    request: &SchedulingRequest,
+    block_size: u32,
+    pinned_worker: Option<WorkerWithDpRank>,
+) -> WorkerSelectionRequest<'_> {
+    WorkerSelectionRequest::new(request_info_of(request, pinned_worker), block_size)
         .with_prefill_tracking(request.track_prefill_tokens)
-        .with_pinned_worker(request.pinned_worker)
         .with_router_temperature_override(
             request
                 .router_config_override
                 .as_ref()
                 .and_then(|config| config.router_temperature),
         )
-        .with_session_context(request.session_context.as_ref())
         .with_affinity_target(request.affinity_target)
-        .with_expected_output_tokens(request.expected_output_tokens)
-        .with_priority(request.priority_jump, request.strict_priority)
         .with_shared_cache_hits(request.shared_cache_hits.as_ref())
         .with_tier_matches(request.has_tier_matches())
 }
@@ -677,8 +718,9 @@ fn worker_input_row(
     }
 }
 
-/// Build owned input rows for every worker rank that `eligibility` admits.
-pub(crate) fn worker_input_rows<C: WorkerConfigLike>(
+/// Build owned input rows for every worker rank that `eligibility` admits: the rows a request
+/// classifier reads, with the input groups it declared.
+pub fn worker_input_rows<C: WorkerConfigLike>(
     workers: &HashMap<WorkerId, C>,
     request: &SchedulingRequest,
     eligibility: RoutingEligibility<'_>,
@@ -796,14 +838,14 @@ pub(crate) fn log_selection(request_id: Option<&str>, response: &SchedulingRespo
 
 impl<C: WorkerConfigLike> WorkerSelector<C> for WorkerSelectionPolicy {
     fn runtime_config(&self) -> Result<RuntimePolicyConfig, RuntimePolicyError> {
-        self.runtime_config()
+        WorkerSelectionPolicy::runtime_config(self)
     }
 
     fn update_runtime_config(
         &mut self,
         update: RuntimePolicyUpdate,
     ) -> Result<RuntimePolicyConfig, RuntimePolicyError> {
-        self.update_runtime_config(update)
+        WorkerSelectionPolicy::update_runtime_config(self, update)
     }
 
     fn uses_exclusive_affinity_target(&self) -> bool {
@@ -836,7 +878,7 @@ impl<C: WorkerConfigLike> WorkerSelector<C> for WorkerSelectionPolicy {
     }
 
     fn candidate_preparer(&self) -> Option<CandidatePreparer> {
-        WorkerSelectionPolicy::candidate_preparer(self)
+        WorkerSelectionPolicyHostExt::candidate_preparer(self)
     }
 
     fn select_worker_prepared(
@@ -853,7 +895,7 @@ impl<C: WorkerConfigLike> WorkerSelector<C> for WorkerSelectionPolicy {
 /// the raw cache-reuse maximum for tracked requests.
 type Picked = Option<(WorkerWithDpRank, f64, Option<SelectionTrace>, Option<usize>)>;
 
-/// Drive `policy` from the host's inputs: build the context and the row source, select,
+/// Drive `policy` from the host's inputs: build the request view and the row source, select,
 /// and map the pick to the host's result. Eligibility outcomes and result construction stay
 /// here, shared with the reference selector.
 fn select_with_policy<C: WorkerConfigLike>(
@@ -867,7 +909,7 @@ fn select_with_policy<C: WorkerConfigLike>(
         return select_reference(policy.worker_label(), config, picker, input);
     }
     let source = SelectionRowSource::from_input(input)?;
-    let context = source.context();
+    let selection_request = source.selection_request();
     let prepared = prepared.and_then(|prepared| {
         let PreparedCandidates {
             rows,
@@ -891,7 +933,7 @@ fn select_with_policy<C: WorkerConfigLike>(
         }
         rows
     });
-    let picked: Picked = match policy.select_rows(&context, &source, prepared, trace) {
+    let picked: Picked = match policy.select_rows(&selection_request, &source, prepared, trace) {
         Ok(RowPick {
             worker,
             cost,
@@ -925,12 +967,12 @@ fn select_reference<C: WorkerConfigLike>(
     input: WorkerSelectionInput<'_, C>,
 ) -> Result<(WorkerSelectionResult, Option<SelectionTrace>), KvSchedulerError> {
     let source = SelectionRowSource::from_input(input)?;
-    let context = source.context();
+    let selection_request = source.selection_request();
     let scorer = DefaultWorkerScorer {
         kv_router_config,
         worker_type,
     };
-    let picked: Picked = pick_default_worker(&scorer, picker, &context, &source)
+    let picked: Picked = pick_default_worker(&scorer, picker, &selection_request, &source)
         .map(|(worker, cost)| (worker, cost, None, source.max_raw_cached_tokens()));
     finish_selection(&source, worker_type, picked)
 }
@@ -1011,7 +1053,6 @@ mod test_support {
 
     pub(super) fn base_request(isl_tokens: usize) -> SchedulingRequest {
         SchedulingRequest {
-            accounting_attribution: Default::default(),
             mode: ScheduleMode::QueryOnly {
                 request_id: Some("test".into()),
             },
@@ -1027,12 +1068,9 @@ mod test_support {
             worker_loads: FxHashMap::default(),
             track_prefill_tokens: true,
             router_config_override: None,
-            lora_name: None,
-            priority_jump: 0.0,
-            strict_priority: 0,
+            caller_hints: Default::default(),
             policy_class: None,
             session_context: None,
-            expected_output_tokens: None,
             affinity_target: None,
             pinned_worker: None,
             allowed_worker_ids: None,
@@ -1161,35 +1199,5 @@ mod cache_reuse_tests {
         assert_eq!(request.raw_cached_tokens_for(other_rank, 16), 112);
         let result = selection_result(&request, selected, 16, Some(112), None);
         assert_eq!(result.selected_raw_cached_tokens, Some(64));
-    }
-
-    #[test]
-    fn cache_reuse_tracking_excludes_out_of_range_dp_rank() {
-        let workers = HashMap::from([(1, SimpleWorkerConfig::default())]);
-        let mut request = base_request(128);
-        request.mode = crate::ScheduleMode::Tracked {
-            request_id: "test".into(),
-        };
-        let invalid_rank = WorkerWithDpRank::new(1, 1);
-        request
-            .overlap
-            .tier_overlap_blocks
-            .device
-            .insert(invalid_rank, 6);
-        let eligibility = request.eligibility();
-        let source = SelectionRowSource::new(&request, &workers, eligibility, 16);
-
-        source
-            .eligibility
-            .for_each_eligible_worker_rank(source.workers, |worker, config| {
-                source.track_kept(&source.row_for(worker, config, WorkerInputs::NONE));
-            });
-
-        assert!(
-            eligibility
-                .validate_worker_rank(&workers, invalid_rank)
-                .is_err()
-        );
-        assert_eq!(source.max_raw_cached_tokens(), Some(0));
     }
 }

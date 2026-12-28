@@ -8,13 +8,12 @@ package lpx
 import (
 	"fmt"
 	"maps"
-	"slices"
-	"strings"
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/common"
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	lpxv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx/scheduler/v1alpha1"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/semanticenv"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/utils/ptr"
@@ -24,18 +23,27 @@ import (
 // admission metadata and transport overhead.
 const MaxRenderedPodCliqueSetBytes = 1 << 20
 
+// PodTemplate retains a fresh role template together with its environment sources.
+// A nil Environment explicitly retains legacy rendering.
+type PodTemplate struct {
+	Template    corev1.PodTemplateSpec
+	Environment *semanticenv.ContainerLayers
+}
+
+// CliqueTemplate retains an independently rendered GPU clique and its environment sources.
+type CliqueTemplate struct {
+	Template    *grovev1alpha1.PodCliqueTemplateSpec
+	Environment *semanticenv.ContainerLayers
+}
+
 // RenderInput contains the fresh stage templates and runtime settings consumed by rendering.
 type RenderInput struct {
 	// MinAvailable is the minimum number of complete workload replicas in the gang.
 	MinAvailable *int32
 	// Stages contains an independently merged LPU template for every projected stage.
-	Stages map[string]corev1.PodTemplateSpec
-	// Conductor supplies a fresh, independently merged template for the shared LPU
-	// conductor when plan.ConductorTemplate is nonempty. Otherwise it is nil;
-	// hybrid pipelines supply their independently rendered Cyborg clique below.
-	Conductor *corev1.PodTemplateSpec
+	Stages map[string]PodTemplate
 	// Cyborg supplies the GPU clique for hybrid pipelines; nil for LPU-only workloads.
-	Cyborg *grovev1alpha1.PodCliqueTemplateSpec
+	Cyborg *CliqueTemplate
 }
 
 // WorkloadTemplates contains the clique templates and scaling group contributed by one workload.
@@ -45,144 +53,101 @@ type WorkloadTemplates struct {
 }
 
 // RenderNodeLocal renders a workload without constructing a PCS. workload
-// and plan must be non-nil and are read without mutation. The function may mutate
-// the reference-backed templates in input; callers must pass fresh owned values.
+// must be non-nil and is read without mutation. input must have a stage template for
+// every component of the workload, and a Cyborg template for a hybrid workload. The function
+// may mutate the reference-backed templates in input; callers must pass fresh owned values.
 //
 //nolint:gocyclo // Rendering is one transactional validation-and-materialization pass.
 func RenderNodeLocal(
 	workload *Workload,
-	plan *MaterializationPlan,
 	input RenderInput,
 ) (*WorkloadTemplates, error) {
 	projections := workload.modelProjections
 
 	// Keep the hybrid GPU clique before the workload's LPU roles.
-	hybrid := projections[0].pipeline == PipelineHybrid
+	hybrid := workload.Pipeline() == PipelineHybrid
 	rendered := &WorkloadTemplates{}
-	cyborg := input.Cyborg
+	var cyborg *grovev1alpha1.PodCliqueTemplateSpec
 	if hybrid {
+		cyborg = input.Cyborg.Template
 		rendered.Cliques = append(rendered.Cliques, cyborg)
 	}
 
 	workloadDigest := workload.Digest().String()
-	agentTemplateNames := make([]string, 0, len(plan.Agents))
-	for _, agent := range plan.Agents {
-		if agent.Replicas > 0 {
-			agentTemplateNames = append(agentTemplateNames, agent.TemplateName)
+	agentTemplateNames := make([]string, 0, len(projections))
+	for index, projection := range projections {
+		if projection.agentReplicas > 0 {
+			agentTemplateNames = append(agentTemplateNames, workload.agentTemplate(index))
 		}
 	}
-	conductorTemplateName := plan.ConductorTemplate
-	allocation := strings.Join(agentTemplateNames, ":")
 
-	// The serving component owns conductor metadata and storage independently of model
-	// order. Without a conductor, the serving Agent template owns storage.
-	conductorStage := workload.ServingComponentName()
-	conductorTemplate := input.Conductor
-	storageTemplate := input.Stages[conductorStage]
-	if plan.ConductorTemplate != "" {
-		if conductorTemplate == nil {
-			return nil, fmt.Errorf("LPX rendering requires an explicit conductor template")
-		}
-		storageTemplate = *conductorTemplate
-	}
-	modelStoragePath, err := lpuModelStoragePath(storageTemplate.Spec)
+	// The serving component's Agent template owns storage independently of model order.
+	modelStoragePath, err := lpuModelStoragePath(input.Stages[workload.ServingComponentName()].Template.Spec)
 	if err != nil {
 		return nil, err
 	}
 
-	// Publish model paths to every container before role-specific bindings are prepended.
-	containerLists := make([][]corev1.Container, 0, 2*(len(input.Stages)+2))
-	if conductorTemplate != nil {
-		containerLists = append(containerLists, conductorTemplate.Spec.Containers, conductorTemplate.Spec.InitContainers)
-	}
-	if hybrid {
-		containerLists = append(containerLists, cyborg.Spec.PodSpec.Containers, cyborg.Spec.PodSpec.InitContainers)
-	}
-	for _, template := range input.Stages {
-		containerLists = append(containerLists, template.Spec.Containers, template.Spec.InitContainers)
-	}
-	if err := applyModelPaths(containerLists, projections, modelStoragePath); err != nil {
+	// Resolve every model path before changing a role's authored environment.
+	paths, err := modelPaths(projections, modelStoragePath)
+	if err != nil {
 		return nil, err
 	}
-
-	// Consume the independently rendered conductor without copying Agent startup or placement.
-	var conductor *grovev1alpha1.PodCliqueTemplateSpec
-	if conductorTemplateName != "" {
-		annotations := roleAnnotations(conductorTemplate.Annotations, lpxv1alpha1.PodRoleConductor, workloadDigest)
-		conductor = &grovev1alpha1.PodCliqueTemplateSpec{
-			Name:        conductorTemplateName,
-			Labels:      conductorTemplate.Labels,
-			Annotations: annotations,
-			Spec: grovev1alpha1.PodCliqueSpec{
-				RoleName:     conductorTemplateName,
-				PodSpec:      conductorTemplate.Spec,
-				Replicas:     1,
-				MinAvailable: new(int32(1)),
-				StartsAfter:  agentTemplateNames,
-			},
-		}
-		rendered.Cliques = append(rendered.Cliques, conductor)
+	if hybrid {
+		input.Cyborg.Environment.PrependPod(&cyborg.Spec.PodSpec, "operator.lpx.modelPaths", paths)
+	}
+	for _, stage := range input.Stages {
+		stage.Environment.PrependPod(&stage.Template.Spec, "operator.lpx.modelPaths", paths)
 	}
 
 	// Canonical projections keep each component together; consume its last Agent instance.
-	var template corev1.PodTemplateSpec
+	var template PodTemplate
 	for index, projection := range projections {
 		stage := projection.stage
-		agent := plan.Agents[index]
 		if index == 0 || stage != projections[index-1].stage {
 			template = input.Stages[stage]
-			var conductorSpec *corev1.PodSpec
-			if stage == conductorStage && conductor != nil {
-				conductorSpec = &conductor.Spec.PodSpec
-			}
 
 			// A component's projections share one partition selection. When it
-			// leaves no partition on LPUs, shape only the conductor; the unused
-			// Agent template needs no placement or storage validation.
-			if agent.Replicas == 0 {
-				if conductorSpec != nil {
-					configureNodeLocalConductorRuntime(conductorSpec, allocation)
-				}
+			// leaves no partition on LPUs, the unused Agent template needs no
+			// placement or storage validation.
+			if projection.agentReplicas == 0 {
 				continue
 			}
 
-			// Agent and conductor storage must agree on the published model paths.
-			if !hybrid {
-				storagePath, err := lpuModelStoragePath(template.Spec)
-				if err != nil {
-					return nil, fmt.Errorf("stage %s: %w", stage, err)
-				}
-				if storagePath != modelStoragePath {
-					return nil, fmt.Errorf("stage %s must use the serving model-storage mount path %q", stage, modelStoragePath)
-				}
+			// Every stage's storage must agree with the serving stage on the published model paths.
+			storagePath, err := lpuModelStoragePath(template.Template.Spec)
+			if err != nil {
+				return nil, fmt.Errorf("stage %s: %w", stage, err)
+			}
+			if storagePath != modelStoragePath {
+				return nil, fmt.Errorf("stage %s must use the serving model-storage mount path %q", stage, modelStoragePath)
 			}
 
-			// Bind the LPX configuration and scheduling to the Agent and any conductor.
-			applyLocalPartitionIDs(common.FindContainerByName(template.Spec.Containers, commonconsts.MainContainerName), projection)
-			configureAgentScheduling(&template.Spec, projection.configuredBuild.architecture, projection.configuredBuild.devicesPerNode)
-			if conductorSpec != nil {
-				configureNodeLocalConductorRuntime(conductorSpec, allocation)
-			}
+			// Bind the LPX configuration and scheduling to the Agent.
+			applyLocalPartitionIDs(common.FindContainerByName(template.Template.Spec.Containers, commonconsts.MainContainerName), projection, template.Environment)
+			configureAgentScheduling(&template.Template.Spec, projection.configuredBuild.architecture, projection.configuredBuild.devicesPerNode)
 		}
-		if agent.Replicas == 0 {
+		if projection.agentReplicas == 0 {
 			continue
 		}
-		podSpec := template.Spec
+		podSpec := template.Template.Spec
 		if index+1 < len(projections) && stage == projections[index+1].stage {
 			podSpec = *podSpec.DeepCopy()
 		}
 
-		annotations := roleAnnotations(maps.Clone(template.Annotations), lpxv1alpha1.PodRoleAgent, projection.Digest().String())
+		annotations := roleAnnotations(maps.Clone(template.Template.Annotations), lpxv1alpha1.PodRoleAgent, projection.Digest().String())
 		annotations[lpxv1alpha1.PodModelAnnotation] = projection.model
 		annotations[lpxv1alpha1.CompilerSnapshotDigestAnnotation] = projection.CompilerSnapshotDigest()
 		annotations[WorkloadModeAnnotation] = string(projection.schedulerWorkloadMode())
-		replicas := int32(agent.Replicas)
+		replicas := int32(projection.agentReplicas)
+		if err := template.Environment.Apply(&podSpec); err != nil {
+			return nil, fmt.Errorf("LPX role %s: %w", workload.agentTemplate(index), err)
+		}
 		rendered.Cliques = append(rendered.Cliques, &grovev1alpha1.PodCliqueTemplateSpec{
-			Name:        agent.TemplateName,
-			Labels:      maps.Clone(template.Labels),
+			Name:        workload.agentTemplate(index),
+			Labels:      maps.Clone(template.Template.Labels),
 			Annotations: annotations,
 			Spec: grovev1alpha1.PodCliqueSpec{
-				RoleName:     agent.TemplateName,
+				RoleName:     workload.agentTemplate(index),
 				PodSpec:      podSpec,
 				Replicas:     replicas,
 				MinAvailable: new(replicas),
@@ -190,37 +155,31 @@ func RenderNodeLocal(
 		})
 	}
 
-	selectedTemplateNames := agentTemplateNames
-	if conductorTemplateName != "" {
-		selectedTemplateNames = append([]string{conductorTemplateName}, selectedTemplateNames...)
-	}
-
 	if hybrid {
-		// Bound GPU hostnames using the rendered width of the last workload replica.
-		if err := plan.validatePodHostname("Cyborg", plan.CyborgTemplate, int(cyborg.Spec.Replicas)-1); err != nil {
-			return nil, err
-		}
-
 		if err := configureHybridCyborg(
 			cyborg,
 			projections[0],
 			workloadDigest,
 			modelStoragePath,
 			agentTemplateNames,
+			input.Cyborg.Environment,
 		); err != nil {
 			return nil, fmt.Errorf("stage %s conductor: %w", projections[0].stage, err)
 		}
 
 		cyborg.Spec.MinAvailable = new(int32(1))
+		if err := input.Cyborg.Environment.Apply(&cyborg.Spec.PodSpec); err != nil {
+			return nil, fmt.Errorf("LPX role %s: %w", cyborg.Name, err)
+		}
 	}
 
 	// Each workload contributes its own scaling group to the shared PCS.
-	members := selectedTemplateNames
+	members := agentTemplateNames
 	if hybrid {
-		members = append(members, plan.CyborgTemplate)
+		members = append(members, workload.ConductorTemplate())
 	}
 	rendered.ScalingGroup = grovev1alpha1.PodCliqueScalingGroupConfig{
-		Name:         plan.ScalingGroupTemplate,
+		Name:         workload.scalingGroupTemplate,
 		CliqueNames:  members,
 		Annotations:  map[string]string{WorkloadDigestAnnotation: workloadDigest},
 		Replicas:     new(ptr.Deref(input.MinAvailable, 1)),
@@ -255,14 +214,4 @@ func roleAnnotations(base map[string]string, role string, workloadDigest string)
 	annotations[WorkloadDigestAnnotation] = workloadDigest
 	annotations[lpxv1alpha1.PodRoleAnnotation] = role
 	return annotations
-}
-
-// prependEnv puts operator-owned variables first and removes authored entries
-// with the same names. Kubernetes expands references in order, so authored
-// variables can refer to them.
-func prependEnv(container *corev1.Container, vars ...corev1.EnvVar) {
-	authored := slices.DeleteFunc(slices.Clone(container.Env), func(variable corev1.EnvVar) bool {
-		return slices.ContainsFunc(vars, func(owned corev1.EnvVar) bool { return owned.Name == variable.Name })
-	})
-	container.Env = slices.Concat(vars, authored)
 }

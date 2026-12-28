@@ -16,9 +16,9 @@ use std::ops::Range;
 pub struct SharedCacheHits {
     /// Ranges of block positions that exist in the shared cache.
     /// Half-open ranges [start, end), sorted and non-overlapping.
-    pub ranges: Vec<Range<u32>>,
+    ranges: Vec<Range<u32>>,
     /// Total number of hits (sum of range lengths).
-    pub total_hits: u32,
+    total_hits: u32,
     /// Shortest run, in blocks, the engine loads from the shared cache; it skips
     /// shorter runs. Zero sets no minimum.
     min_load_blocks: u32,
@@ -33,6 +33,19 @@ impl SharedCacheHits {
             total_hits,
             min_load_blocks: 0,
         }
+    }
+
+    /// The block positions the shared cache holds, as sorted, non-overlapping half-open
+    /// ranges.
+    #[inline]
+    pub fn ranges(&self) -> &[Range<u32>] {
+        &self.ranges
+    }
+
+    /// The number of block positions the shared cache holds: the sum of the range lengths.
+    #[inline]
+    pub fn total_hits(&self) -> u32 {
+        self.total_hits
     }
 
     /// Set the shortest run, in blocks, the engine loads from the shared cache.
@@ -123,25 +136,6 @@ mod tests {
         let hits = SharedCacheHits::from_hits(&[]);
         assert!(hits.ranges.is_empty());
         assert_eq!(hits.total_hits, 0);
-    }
-
-    #[test]
-    fn test_shared_cache_hits_beyond() {
-        // Shared has [A, B, C, D] => range 0..4
-        #[allow(clippy::single_range_in_vec_init)]
-        let hits = SharedCacheHits::from_ranges(vec![0..4]);
-
-        // Device has overlap=2 (positions 0,1 on device) => shared_beyond should count positions 2,3
-        assert_eq!(hits.hits_beyond(2), 2);
-
-        // Device has overlap=0 => all 4 shared hits count
-        assert_eq!(hits.hits_beyond(0), 4);
-
-        // Device has overlap=4 => nothing beyond
-        assert_eq!(hits.hits_beyond(4), 0);
-
-        // Device overlap exceeds range
-        assert_eq!(hits.hits_beyond(10), 0);
     }
 
     #[test]

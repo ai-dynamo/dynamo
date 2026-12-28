@@ -1,9 +1,13 @@
 ---
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-title: Installation Guide
+title: Install Dynamo on Kubernetes
 subtitle: Install accelerator support and the Dynamo Platform on Kubernetes.
 ---
+
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
 
 This guide walks you through installing everything needed to deploy models with Dynamo on Kubernetes. Follow the steps in order — each builds on the previous one.
 
@@ -151,20 +155,20 @@ helm install dynamo-platform dynamo-platform-$RELEASE_VERSION.tgz \
 > [!TIP]
 > All `helm install` commands can be customized with your own values file: `helm install ... -f your-values.yaml`
 
-> [!WARNING]
-> **Experimental. Development clusters only.** The unfinished DGDR v1beta2 schemas are disabled by
-> default. The `1.2.1` chart shown above does not support this feature gate. To test the API before
-> a supporting release is available, use a development chart built from the current `main` branch
-> and add
-> `--set "dynamo-operator.dgdrV1Beta2.enabled=true"` to the Helm command.
-> The flag adds the v1beta2 `DynamoGraphDeploymentRequest` schema and installs the
-> `DynamoGraphDeploymentRun` and `DynamoGraphDeploymentCandidate` Custom Resource Definitions
-> (CRDs). It does not enable v1beta2 reconciliation, so the operator does not process resources
-> created with these schemas.
+> [!NOTE]
+> Starting with platform chart v1.8.0, the operator installs and serves the DGDR v1beta2 Request,
+> Run, and Candidate APIs and reconciles Requests into Runs without a feature gate. These APIs
+> are available but not feature complete. Older chart versions, including the `1.2.1` example
+> above, do not provide this default availability.
 >
-> Kubernetes persists Run and Candidate objects in etcd. Because the schemas are not finalized,
-> later schema changes can make stored objects unreadable or prevent a CRD upgrade. Do not enable
-> this API on production or shared clusters.
+> Custom operator and CRD-installer commands must remove `--dgdr-v1beta2-enabled`.
+> Remove the obsolete `dynamo-operator.dgdrV1Beta2.enabled` and
+> `dynamo-operator.dgdrV1Beta2.plannerLiveRetune` values from Helm overrides. The chart grants
+> every Planner ServiceAccount the [live retune permissions](../auto-deployment/planner-live-retune.md#rbac)
+> in its namespace. Live retune requires explicit Planner configuration.
+>
+> Installations with `dynamo-operator.upgradeCRD=false`, including namespace-restricted
+> installations, require an administrator to install the matching CRDs before upgrading the operator.
 
 > [!TIP]
 > **Shared/Multi-Tenant Clusters**: If a cluster-wide Dynamo operator is already running, do **not** install another one. Check with:
@@ -195,7 +199,14 @@ kubectl get pods -n $NAMESPACE
 
 <Step title="Install Optional Components">
 
-The Dynamo install command above includes commented flags for each optional component. Install the component first, then uncomment the corresponding flag before running `helm install` in Step 2 (or run `helm upgrade --reuse-values` with the flag if you've already installed Dynamo).
+The Dynamo install command above includes commented flags for each optional component.
+Install the component first, then uncomment its flag for `helm install` in Step 2.
+To enable a component on an existing release, use `helm upgrade --reuse-values`
+with that flag and the same chart version.
+
+If you are also upgrading from Snapshot 0.2.0, follow the
+[Snapshot upgrade procedure](../model-deployment/model-loading/snapshot.mdx#upgrade-from-snapshot-020)
+before upgrading the platform.
 
 ### Multinode:
 
@@ -225,6 +236,16 @@ For the `enabled=true` path, install Grove and KAI Scheduler separately first. S
 > | 1.4.x           | >= v0.13.4    | >= v0.1.0-alpha.10 |
 > | 1.5.x           | >= v0.17.0    | >= v0.1.0-alpha.13 |
 > | 1.6.x           | >= v0.17.0    | >= v0.1.0-alpha.14 |
+>
+> Dynamo 1.7.x and 1.8.x bundle these subchart versions:
+>
+> | dynamo-platform | Bundled KAI Scheduler | Bundled Grove |
+> |---|---|---|
+> | 1.7.x | v0.17.0 | v0.2.0-beta1 |
+> | 1.8.x | 0.19.1 | v0.2.1-beta1 |
+>
+> Dynamo 1.8.x requires Kubernetes 1.30 or later. If you install Grove externally,
+> the 1.8.x preflight requires Grove v0.2.1-beta1 or later.
 >
 > Upgrade Grove in lockstep with Dynamo while the Grove APIs remain unstable. Dynamo 1.3.x expects
 > Grove's earlier `ClusterTopology` API and is incompatible with the newer

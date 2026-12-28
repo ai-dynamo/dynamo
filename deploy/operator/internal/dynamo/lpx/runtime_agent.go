@@ -17,8 +17,6 @@ import (
 const (
 	v2LPUResourceName corev1.ResourceName = "lpu.nvidia.com/lpu"
 	v3LPUResourceName corev1.ResourceName = "nvidia.com/lpu"
-
-	allocationEnvVar = "LPX_ALLOCATION"
 )
 
 // configureAgentScheduling consumes a fresh, nonnil Agent PodSpec containing main.
@@ -42,14 +40,8 @@ func configureAgentScheduling(agent *corev1.PodSpec, architecture lpuArchitectur
 	container.Resources.Requests[name], container.Resources.Limits[name] = amount, amount
 }
 
-// configureNodeLocalConductorRuntime consumes a fresh conductor PodSpec with a validated main container.
-func configureNodeLocalConductorRuntime(conductorPodSpec *corev1.PodSpec, allocation string) {
-	// Bind placement data without interpreting the template's executable or arguments.
-	prependEnv(common.FindContainerByName(conductorPodSpec.Containers, commonconsts.MainContainerName), corev1.EnvVar{Name: allocationEnvVar, Value: allocation})
-}
-
-// applyModelPaths resolves nonempty canonical projections and rewrites each container's Env in place.
-func applyModelPaths(containerLists [][]corev1.Container, projections []*ModelProjection, modelStoragePath string) error {
+// modelPaths resolves every binding for nonempty canonical projections before any Pod is changed.
+func modelPaths(projections []*ModelProjection, modelStoragePath string) ([]corev1.EnvVar, error) {
 	// Single-model workloads publish one path; speculative workloads publish the first draft and final target.
 	type modelPathBinding struct {
 		name       string
@@ -67,17 +59,10 @@ func applyModelPaths(containerLists [][]corev1.Container, projections []*ModelPr
 		projection := binding.projection
 		path, err := projection.buildRuntimePath(modelStoragePath)
 		if err != nil {
-			return fmt.Errorf("resolve %s: %w", binding.name, err)
+			return nil, fmt.Errorf("resolve %s: %w", binding.name, err)
 		}
 		paths = append(paths, corev1.EnvVar{Name: binding.name, Value: path})
 	}
 
-	// Regular and init containers receive authoritative paths ahead of authored references.
-	for _, containers := range containerLists {
-		for i := range containers {
-			prependEnv(&containers[i], paths...)
-		}
-	}
-
-	return nil
+	return paths, nil
 }

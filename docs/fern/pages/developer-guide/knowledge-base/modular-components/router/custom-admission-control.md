@@ -8,40 +8,26 @@ subtitle: Queue, hold, or reject requests with a Rust request classifier
 > [!WARNING]
 > **Experimental.** The request-classifier API and its inputs can change.
 
-Implement `RequestClassifier` to control how NVIDIA Dynamo queues a request in the KV router: assign its policy class, deadline, cost, or preferred worker, reject it, or, through a dispatch gate, hold it in the queue until capacity or a session is ready.
+Implement `RequestClassifier` to control how NVIDIA Dynamo queues a request in the KV router: set its policy class, deadline, cost, preferred worker or backend priority, reject it, or hold it in the queue with a dispatch gate until capacity or a session is ready.
 
-The built-in [ThunderAgent plugin](../../../../use-cases/agents/thunderagent-program-scheduler.md#native-frontend-plugin) uses this API to hold turns of paused or busy sessions, and the built-in [output-length prediction plugin](../../../../use-cases/agents/priority-scheduling.mdx#prioritize-short-replies-automatically) uses it to set each request's backend priority. Select one through router-policy YAML if it fits your workload. Write a custom classifier when you need a different admission rule.
+Two built-in classifiers use this API: [ThunderAgent](../../../../use-cases/agents/thunderagent-program-scheduler.md#native-frontend-plugin) holds turns of paused or busy sessions, and [output-length prediction](../../../../use-cases/agents/priority-scheduling.mdx#prioritize-short-replies-automatically) sets each request's backend priority. Select one in the router policy file if it fits. Write your own when you need a different admission rule.
 
 ## How It Works
 
-Dynamo calls `classify` before queueing a request. It runs synchronously: return `Ok(request)` to queue it, with its policy class, queue deadline, scheduling cost, preferred worker set, or backend priority, or return an error to reject it. A classifier that must wait for something returns a dispatch gate, which Dynamo asks about each queue head before it dispatches.
+Dynamo calls `classify` before it queues a request. It runs synchronously and returns the request, with any decisions it set, or an error that rejects it. A classifier that must wait for something returns a dispatch gate, which Dynamo asks about each queue head before dispatch.
 
-```mermaid
-flowchart TD
-    Request["Incoming request"] --> Classify
-    subgraph Plugin["RequestClassifier"]
-        Classify["classify(request)"]
-        Classify -->|Queue| Settings["Set policy class, deadline,<br/>cost, worker preference"]
-        Classify -->|Reject| Error["Return an error"]
-    end
-    Settings -->|"Ok(request)"| Queue["Dynamo scheduling queue"]
-    Queue -->|"Each head, each dispatch"| Gate["DispatchGate (optional)"]
-    Gate -->|Go| Select["Worker selection and dispatch"]
-    Gate -->|Hold| Queue
-    Error --> Client["Error response to client"]
-```
+![An incoming request goes to your RequestClassifier plugin. Its classify function either rejects the request, which returns an error to the client, or queues it with any policy class, queue deadline, scheduling cost, preferred workers, or backend priority it sets. Dynamo puts the request in its scheduling queue. Before dispatching each queue head, Dynamo asks the optional dispatch gate. Go sends the request to worker selection and dispatch. Hold keeps it queued until the gate calls notify, the worker set changes, or the hold deadline passes.](../../../../../assets/img/router-admission-control-flow.svg)
 
-A classifier can work with either built-in or [custom worker selection](custom-worker-selection.mdx). Dynamo enforces worker eligibility, hard pins, and reservations.
-
-This guide uses the embedded KV router in `dynamo.frontend`. Classification runs on aggregated or decode routing; in disaggregated serving, remote prefill can start before this admission decision. Standalone selection, including standalone EPP, does not support a configured classifier.
+- A classifier works with built-in or [custom worker selection](custom-worker-selection.mdx). Dynamo still enforces eligibility, hard pins and reservations.
+- It runs in the embedded KV router of `dynamo.frontend`, on aggregated routing and, in disaggregated serving, on the prefill hop. There Dynamo classifies, queues and gates a request before remote prefill starts, and the decode hop does not queue it again.
+- In disaggregated serving the prefill hop must use KV routing. When the decode worker set has no prefill worker set to pair with, or the prefill hop uses another router mode, Dynamo serves disaggregated requests without classifying or queueing them and logs a warning. While a paired prefill worker set is still activating, requests fail with a retryable error.
+- Standalone selection, including the standalone EPP, does not support a configured classifier.
 
 ## Build the Classifier
 
-This example limits router queue waiting to a configured budget measured from request ingress. It rejects requests whose budget has already expired and admits the rest with that deadline.
+This example limits how long a request may wait in the router queue, measured from ingress. It rejects requests whose budget has already run out and admits the rest with that deadline.
 
 ### Create the Classifier and Catalog Crates
-
-Set the checkout and plugin project paths, then create a classifier crate and a catalog crate for registration:
 
 ```bash
 export DYNAMO_DIR=/work/dynamo
@@ -51,16 +37,12 @@ cargo init --lib --name acme-admission "$PLUGIN_DIR/classifier"
 cargo init --lib --name acme-admission-catalog "$PLUGIN_DIR/catalog"
 ```
 
-Add the classifier's API, error, configuration, and time dependencies:
-
 ```bash
 cargo add --manifest-path "$PLUGIN_DIR/classifier/Cargo.toml" --path "$DYNAMO_DIR/lib/router/kv-router" dynamo-kv-router
 cargo add --manifest-path "$PLUGIN_DIR/classifier/Cargo.toml" --path "$DYNAMO_DIR/lib/runtime" dynamo-runtime
 cargo add --manifest-path "$PLUGIN_DIR/classifier/Cargo.toml" serde --features derive
 cargo add --manifest-path "$PLUGIN_DIR/classifier/Cargo.toml" tokio --features time
 ```
-
-Add the classifier and registry API to the catalog:
 
 ```bash
 cargo add --manifest-path "$PLUGIN_DIR/catalog/Cargo.toml" --path "$PLUGIN_DIR/classifier" acme-admission
@@ -69,13 +51,13 @@ cargo add --manifest-path "$PLUGIN_DIR/catalog/Cargo.toml" --path "$DYNAMO_DIR/l
 
 ### Classify Requests
 
-Put the classifier in `classifier/src/lib.rs`. `set_due_at` tells Dynamo when to stop queueing the request. It takes precedence over the class's `slo_ttft_ms`, whether earlier or later, and an `edf` class orders the request by it:
+Put the classifier in `classifier/src/lib.rs`. `set_due_at` tells Dynamo when to stop queueing the request; it replaces the class's `slo_ttft_ms`, and an `edf` class orders by it:
 
 ```rust
 use std::time::Duration;
 
 use dynamo_kv_router::plugins::request_classifier::{
-    ClassifierError, ClassifyRequest, RequestClassifier, WorkerView,
+    ClassifyRequest, RequestClassifier, RequestClassifierError, WorkerCandidates,
 };
 use dynamo_runtime::error::{DynamoError, ErrorClass};
 use tokio::time::Instant;
@@ -88,8 +70,8 @@ impl RequestClassifier for QueueBudget {
     fn classify(
         &mut self,
         mut request: ClassifyRequest,
-        _workers: &dyn WorkerView,
-    ) -> Result<ClassifyRequest, Box<ClassifierError>> {
+        _workers: WorkerCandidates<'_>,
+    ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
         let deadline = request.ingress_at() + self.budget;
         if Instant::now() >= deadline {
             return Err(Box::new(
@@ -98,7 +80,7 @@ impl RequestClassifier for QueueBudget {
                     .diagnostic("admission wait budget exhausted")
                     .public_message("Admission wait budget exhausted; retry later")
                     .build(),
-            ) as Box<ClassifierError>);
+            ) as Box<RequestClassifierError>);
         }
         request.set_due_at(deadline);
         Ok(request)
@@ -106,11 +88,11 @@ impl RequestClassifier for QueueBudget {
 }
 ```
 
-For intentional rejection, return a typed `DynamoError`. `ErrorClass::CapacityExhausted` produces HTTP 529 by default; set `DYN_HTTP_OVERLOAD_STATUS_CODE=429` to return 429. Use `ErrorClass::RateLimited` for caller-specific limits, which return 429.
+`ErrorClass::CapacityExhausted` returns HTTP 529 by default, or 429 with `DYN_HTTP_OVERLOAD_STATUS_CODE=429`. Use `ErrorClass::RateLimited` for caller-specific limits.
 
 ### Parse Parameters and Create the Factory
 
-Add the provider below the classifier in `classifier/src/lib.rs`. Dynamo calls it at startup to validate the YAML parameters, then uses the returned factory to create a classifier for each model's router:
+Dynamo calls the provider at startup to validate the YAML parameters, then uses the factory to create one classifier per model router. Each classifier owns its state, so separate frontend replicas have separate budgets unless the plugin shares them.
 
 ```rust
 use std::sync::Arc;
@@ -139,11 +121,9 @@ fn provider(
 }
 ```
 
-Each factory-created classifier owns its state. Separate frontend replicas have separate admission budgets unless the plugin explicitly shares them.
-
 ### Register the Classifier
 
-Expose a registration function from `classifier/src/lib.rs`:
+Expose a registration function from `classifier/src/lib.rs` and call it from `catalog/src/lib.rs`. One catalog can register worker-selection policies and classifiers together.
 
 ```rust
 use dynamo_kv_router::plugins::RouterPluginRegistry;
@@ -156,8 +136,6 @@ pub fn register(
 }
 ```
 
-Call it from `catalog/src/lib.rs`:
-
 ```rust
 use dynamo_kv_router::plugins::RouterPluginRegistry;
 use dynamo_kv_router::plugins::request_classifier::RequestClassifierRegistryError;
@@ -168,8 +146,6 @@ pub fn register(
     acme_admission::register(registry)
 }
 ```
-
-If you already have a worker-selection catalog, add the classifier to that catalog instead. One catalog can register both kinds of plugin.
 
 ### Configure the Classifier
 
@@ -188,54 +164,17 @@ policy_classes:
     prefill_busy_threshold_frac: 1.0
 ```
 
-The `type` selects the registered provider; `parameters` supplies its configuration. Unknown types, duplicate registrations, and invalid parameters stop startup. Omit `request_classifier` to use Dynamo's pass-through behavior.
+`type` selects the registered provider and `parameters` configures it; omit `request_classifier` for pass-through behavior. The class queues requests while every eligible worker's active prefill tokens exceed its `max_num_batched_tokens`, so requests wait until a worker frees up or the two-second budget runs out. Without a busy threshold, requests go straight to workers and the deadline cannot limit their wait. See [Policy-Class Queues](configuration-and-tuning.md#policy-class-queues).
 
-The policy class enables queueing when every eligible worker's active prefill tokens exceed its `max_num_batched_tokens`. Requests wait in the router until a worker is available or the two-second budget expires. Without a busy threshold, requests proceed to workers, where the classifier's deadline cannot limit their wait. See [Policy-Class Queues](configuration-and-tuning.md#policy-class-queues) to tune queueing for your workload.
+### Read Worker Load
 
-## Available Inputs and Decisions
-
-### Request Inputs
-
-`classify` receives a `ClassifyRequest` with these accessors:
-
-| Accessor | Meaning |
-|---|---|
-| `request_id()` | Optional request ID, also used in lifecycle events |
-| `session_context()` | Optional session identity, final marker, input trigger, and captured [agent headers](../../../../use-cases/agents/session-ids.mdx#agent-headers) |
-| `isl_tokens()` | Input sequence length in tokens, the size the scheduler uses |
-| `scheduling_cost_tokens()` | Estimated uncached input tokens, or the classifier's override |
-| `policy_class()` | Requested policy class, or the classifier's override |
-| `reject_thresholds()` | Router-wide busy thresholds, read when classification started. Selection skips a worker past them and rejects the request when none remains |
-| `ingress_at()` | Original router ingress time |
-| `due_at()` | Queue deadline set by the classifier, if any |
-| `progress().context_tokens()` | Live context high-water mark from input and generated tokens; this measures logical context, not physical KV occupancy |
-
-### Router Context
-
-The factory receives a `RequestClassifierContext` with router-wide information:
-
-| Accessor | Meaning |
-|---|---|
-| `block_size()` | Tokens per KV block |
-| `workers()` | Registered worker ranks from cached discovery information, updated as worker registrations change |
-
-Each entry returned by `workers()` is the same `WorkerInfo` that [worker-selection plugins](custom-worker-selection.mdx) read:
-
-| Accessor | Meaning |
-|---|---|
-| `worker()` | Worker ID and data-parallel rank, returned as `WorkerWithDpRank` |
-| `max_num_batched_tokens()` | Advertised prefill tokens per engine step for this rank, or `None` when unavailable |
-| `total_kv_blocks()` | Advertised total KV-block capacity for this rank, or `None` when unavailable; this is not the number of free blocks |
-
-### Worker Inputs
-
-A classifier can read the per-worker cache and load data that [worker-selection plugins](custom-worker-selection.mdx) receive. Declare the groups in `required_worker_inputs`; `classify` receives them as `workers`:
+A classifier reads the same worker rows as a worker-selection policy. Declare the input groups it needs in `required_worker_inputs`:
 
 ```rust
 use dynamo_kv_router::plugins::request_classifier::{
-    ClassifierError, ClassifyRequest, RequestClassifier, WorkerView,
+    ClassifyRequest, RequestClassifier, RequestClassifierError, WorkerCandidates,
 };
-use dynamo_kv_router::plugins::worker_selection::WorkerInputs;
+use dynamo_kv_router::plugins::WorkerInputs;
 
 struct LoadAwareClass {
     max_active_requests: usize,
@@ -249,15 +188,16 @@ impl RequestClassifier for LoadAwareClass {
     fn classify(
         &mut self,
         mut request: ClassifyRequest,
-        workers: &dyn WorkerView,
-    ) -> Result<ClassifyRequest, Box<ClassifierError>> {
+        workers: WorkerCandidates<'_>,
+    ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
         // Count only observed loads, and require at least one.
-        let mut loads = (0..workers.len())
-            .filter_map(|row| workers.load(row))
-            .filter(|load| load.available)
+        let mut loads = workers
+            .iter()
+            .filter_map(|worker| worker.load())
+            .filter(|load| load.is_available())
             .peekable();
         let saturated = loads.peek().is_some()
-            && loads.all(|load| load.active_requests >= self.max_active_requests);
+            && loads.all(|load| load.active_requests() >= self.max_active_requests);
         if saturated {
             request.set_policy_class("batch");
         }
@@ -266,40 +206,29 @@ impl RequestClassifier for LoadAwareClass {
 }
 ```
 
-Dynamo builds these rows with the same code that worker selection uses, so `CACHE`, `LOAD`, and `PREFERRED_TAINT` have the same meaning in both plugins. Dynamo reads `required_worker_inputs` once, when it installs the classifier. With the default `WorkerInputs::NONE`, Dynamo builds no rows and `workers` is empty.
+The rows are a snapshot for this call only; worker selection takes its own later. To state a preferred worker, use `set_worker_selection_target`.
 
-- Rows cover each worker rank that is eligible for the request, including overloaded workers. Row order is unspecified.
-- `workers` is a snapshot taken for this `classify` call and is lent only for its duration. Dynamo frees the rows when `classify` returns. Do not treat a copy as current load when the request dispatches later.
-- Worker selection takes its own snapshot when it picks a worker, so it can pick a different worker than the classifier expected. Use `set_worker_selection_target` to state a preference.
+<a id="request-inputs"></a>
 
-Every row also returns its `WorkerInfo` from `info()` without a declaration. To ask whether a rank has room, declare `WorkerInputs::LOAD` and call `has_room` on the thresholds with the row's `load()` and `info().capacity()`. This is a rank-level check on one row, the same one the router runs: `reject_thresholds().has_room(...)` says whether this rank is within the reject thresholds (selection skips a worker only when all of its ranks are past them).
+Every request input, worker input and decision setter is in [Request Classifier](custom-routing-api-reference.md#request-classifier) and [Request](custom-routing-api-reference.md#request) in the API reference.
 
-### Admission Decisions
+### Test the Classifier
 
-| Setter | Effect |
-|---|---|
-| `set_policy_class(name)` | Select a configured policy class by name |
-| `set_due_at(instant)` | Set a deadline for router queue waiting; it replaces the class `slo_ttft_ms` as the request's due time |
-| `set_scheduling_cost_tokens(tokens)` | Override the cost used by queue scheduling |
-| `set_worker_selection_target(worker)` | Set a soft worker/rank preference, subject to hard pins and eligibility |
-| `clear_worker_selection_target()` | Clear the soft preference |
-| `set_backend_priority(priority)` | Replace the soft `priority` forwarded to the backend engine, where a higher value is served first. Router queue order does not change |
+Use `dynamo_kv_router::plugins::testing` from the classifier crate's test module:
 
-Use a class name from the [router policy configuration](configuration-and-tuning.md) with `set_policy_class`. A name that matches no configured class fails the request; it does not fall back to the default class. Dynamo refreshes cache estimates when the admitted request enters the queue and applies the classifier's explicit overrides.
+1. **With worker rows:** describe a `SelectionCase` and call `SelectionCase::classify`, which builds the request and rows from one case so the request ID, session, pin and cached tokens agree.
+2. **Without workers:** build a request with `classify_request` and run `classify`.
+3. **A [dispatch gate](#hold-queued-requests-with-a-dispatch-gate):** call `SelectionCase::dispatch_head` to build the queue head the gate sees.
+4. **Registration:** `registered_classifier` builds the registered classifier from YAML parameters, so you can check that good values load and bad ones fail.
 
-## Hold Requests and Track Their Lifecycle
+## Hold Queued Requests With a Dispatch Gate
 
-`classify` cannot wait: it runs under the router-wide classifier lock and returns at once. A request that may become admissible later, such as when another request finishes or a paused session resumes, is held in the router queue by a dispatch gate. The queue keeps the request's order, class budget, expiry, and wakeups; the gate only answers whether the head of a lane may go now.
+`classify` cannot wait: it runs under the router-wide classifier lock. To hold a request until another finishes or a paused session resumes, return a dispatch gate. The queue keeps the request's order, class budget, expiry and wakeups; the gate can rank lane heads and decide which may dispatch. The gate API (`DispatchGate`, `DispatchDecision`, `DispatchHead`, `DispatchRecheck`, and `LaneKey`) is experimental, in `plugins::experimental::dispatch_gate`.
 
-### Hold Queued Requests With a Dispatch Gate
-
-> [!NOTE]
-> The dispatch gate is experimental. `DispatchGate`, `DispatchDecision`, and `DispatchHead` may change in a minor release while ThunderAgent is their only in-tree user. Classifying requests without a gate is stable.
-
-Implement `DispatchGate` and return it from `dispatch_gate`. In `classify`, give every request the gate may hold a lane key, so a hold blocks only that lane. Dynamo queues every request at once and asks the gate about each queue head before it dispatches:
+Give every request the gate may hold a lane key, so a hold blocks only that lane:
 
 ```rust
-use dynamo_kv_router::plugins::request_classifier::{
+use dynamo_kv_router::plugins::experimental::dispatch_gate::{
     DispatchDecision, DispatchGate, DispatchHead, DispatchRecheck,
 };
 use tokio::time::Instant;
@@ -308,10 +237,10 @@ impl RequestClassifier for SessionClassifier {
     fn classify(
         &mut self,
         mut request: ClassifyRequest,
-        _workers: &dyn WorkerView,
-    ) -> Result<ClassifyRequest, Box<ClassifierError>> {
+        _workers: WorkerCandidates<'_>,
+    ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
         // One lane per session: a held turn waits behind its own session only.
-        if let Some(session) = request.session_context().map(|s| s.session_id().to_owned()) {
+        if let Some(session) = request.info().session_context().map(|s| s.session_id().to_owned()) {
             request.set_lane_key(&session);
         }
         Ok(request)
@@ -324,18 +253,19 @@ impl RequestClassifier for SessionClassifier {
 
 impl DispatchGate for SessionGate {
     fn check(&self, head: &DispatchHead<'_>) -> DispatchDecision {
-        match self.room_for(head.session_context(), head.isl_tokens()) {
-            Some(worker) => DispatchDecision::Go { target: Some(worker) },
+        let info = head.info();
+        match self.room_for(info.session_context(), info.isl_tokens()) {
+            Some(worker) => DispatchDecision::go(Some(worker)),
             // Held long enough: let it go and leave placement to the selector.
             None if Instant::now() >= head.queued_at() + self.max_hold => {
-                DispatchDecision::Go { target: None }
+                DispatchDecision::go(None)
             }
             None => DispatchDecision::Hold { until: Some(head.queued_at() + self.max_hold) },
         }
     }
 
     fn dispatched(&self, head: &DispatchHead<'_>, target: Option<WorkerWithDpRank>) {
-        self.reserve(head.request_id(), target);
+        self.reserve(head.info().request_id(), target);
     }
 
     fn attach(&self, recheck: DispatchRecheck) {
@@ -344,26 +274,18 @@ impl DispatchGate for SessionGate {
 }
 ```
 
-- `check` runs inside the router's dispatch loop and may be asked more than once about the same head: keep it a read, with no waiting.
-- `Hold` keeps the request queued. Dynamo asks again when the gate calls `notify` on the handle it received in `attach`, when the worker set changes, and no later than `until`. A worker freeing capacity does not re-ask a held request, so call `notify` when what the gate waits for changes. An `until` that has already passed sets no timer, so return `Go` once a hold should end rather than a past `until`. A held request still spends its policy class's waiting budget.
-- `Go` lets the request through Dynamo's own capacity checks; `target` becomes its soft worker preference unless it carries a hard pin. `dispatched` runs once when Dynamo takes the request out of the queue, before selection. Admission can still fail, and the request's lifecycle then ends with `Aborted`.
-- Lanes are the classifier's to assign: call `set_lane_key` in `classify`, with the session id, say, and requests that share a key wait in one lane of their own. Key every request the gate may hold: a held request without a lane key sits at the front of its class's shared queue and blocks the requests behind it. Without a key, a request waits in its pinned worker's lane or the shared queue, exactly as it does with no classifier installed.
-- A class with a zero queue limit never queues, so Dynamo admits its requests without asking the gate. The classifier learns of them from `Sent`. Do not give gated traffic such a class if every request must pass the gate.
+- If the gate ranks requests across lanes, implement the optional `prepare` method. Call `can_dispatch(lane_key, request_id, target)` in preference order, using a `LaneKey` derived from the same value passed to `set_lane_key`. The callback returns true when the request heads that lane and passes the router's capacity check for the proposed target. Stop at the first match. The router can call `prepare` to check readiness and wakes the selected lane only when draining the queue. Record reservations in `dispatched`.
+- The router orders each lane, so only its head can dispatch, even when a later request in the lane would fit. Call `is_lane_head(lane_key, request_id)` before a queued request affects a decision, such as holding room for it. Ask again on each call to `prepare`, because a new arrival can take the head.
+- Keep `check` a read with no waiting; Dynamo may ask it more than once about one head.
+- Use `DispatchDecision::Go { target, backend_priority: Some(priority) }` to override the backend priority set during classification; `DispatchDecision::go(target)` preserves that priority.
+- Call `notify` on the handle from `attach` when what the gate waits for changes. Freed worker capacity alone does not re-ask a held request.
+- Release state from `on_event` on `Completed` and `Aborted`, including when a client cancels.
 
-Implement `on_event` when the classifier tracks active requests or session capacity. For example, use completion or abort events to release capacity and wake waiting requests:
-
-| Event | Use |
-|---|---|
-| `Sent` | Record the worker/rank used for dispatch |
-| `Responding` | Observe that the worker has started responding |
-| `Completed` | Release request state and read final context-token usage when available |
-| `Aborted` | Release request state after rejection, cancellation, or failure |
-
-Dynamo delivers events in lifecycle order. Keep callbacks short so they do not delay new admission decisions, and release waiting-request state when a client cancels. For a working stateful implementation, see the [ThunderAgent classifier](https://github.com/ai-dynamo/dynamo/blob/main/lib/router-plugins/builtin/src/thunderagent/request_classifier/mod.rs).
+The full gate and event contract is in [Dispatch Gate](custom-routing-api-reference.md#dispatch-gate). For a stateful example, see the [ThunderAgent classifier](https://github.com/ai-dynamo/dynamo/blob/main/lib/router/plugins/builtin/src/thunderagent/request_classifier/mod.rs).
 
 ## Link the Classifier Into Dynamo
 
-Add the catalog to the Python binding manifest. Keep the dependency alias `dynamo-worker-selection-policy-catalog`, which supports both worker-selection policies and request classifiers:
+Add the catalog to the Python binding manifest. Keep the dependency alias `dynamo-worker-selection-policy-catalog`, which serves both kinds of plugin. Custom plugins are linked at build time and added alongside the built-ins; YAML selects one at startup.
 
 ```bash
 cargo add \
@@ -374,9 +296,7 @@ cargo add \
   acme-admission-catalog
 ```
 
-The catalog adds custom plugins alongside Dynamo's built-ins. Custom plugins are linked at build time; YAML selects the registered type at startup.
-
-In a [source-build environment](../../../advanced-customizations/building-from-source.md), activate the checkout's virtual environment and build the extension with the catalog:
+In a [source-build environment](../../../advanced-customizations/building-from-source.md), build the extension with the catalog:
 
 ```bash
 cd "$DYNAMO_DIR"
