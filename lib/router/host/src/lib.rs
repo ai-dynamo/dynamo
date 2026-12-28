@@ -831,6 +831,74 @@ pub struct KvRouter {
     session_prefix_index: Option<Arc<SessionPrefixIndexer>>,
 }
 
+const PRESENT_WORKER_CONFIG_CATCHUP_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(30);
+
+async fn wait_for_present_worker_configs(
+    client: &Client,
+    workers_with_configs: &RuntimeConfigWatch,
+    cancellation_token: &CancellationToken,
+) -> Result<()> {
+    wait_for_present_worker_configs_with_timeout(
+        client.instance_avail_watcher(),
+        workers_with_configs.clone(),
+        cancellation_token,
+        PRESENT_WORKER_CONFIG_CATCHUP_TIMEOUT,
+    )
+    .await
+}
+
+async fn wait_for_present_worker_configs_with_timeout(
+    mut avail_watch: tokio::sync::watch::Receiver<Vec<u64>>,
+    mut config_watch: RuntimeConfigWatch,
+    cancellation_token: &CancellationToken,
+    timeout: std::time::Duration,
+) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let (all_present, present_count, config_count) = {
+            let present = avail_watch.borrow_and_update();
+            let configs = config_watch.borrow_and_update();
+            (
+                present.iter().all(|id| configs.contains_key(id)),
+                present.len(),
+                configs.len(),
+            )
+        };
+        if all_present {
+            return Ok(());
+        }
+        tokio::select! {
+            biased;
+            _ = cancellation_token.cancelled() => {
+                anyhow::bail!("cancelled while waiting for present worker runtime configs");
+            }
+            changed = avail_watch.changed() => {
+                if changed.is_err() {
+                    anyhow::bail!(
+                        "instance watcher closed before present worker runtime configs appeared"
+                    );
+                }
+            }
+            changed = config_watch.changed() => {
+                changed.map_err(|_| {
+                    anyhow::anyhow!(
+                        "runtime config watch closed before present worker runtime configs appeared"
+                    )
+                })?;
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                tracing::warn!(
+                    present = present_count,
+                    configs = config_count,
+                    "Timed out waiting for runtime configs of present workers; continuing startup recovery"
+                );
+                return Ok(());
+            }
+        }
+    }
+}
+
 fn resolve_tracking_model_name(
     algorithm: TrackingHashAlgorithm,
     model_name: Option<&str>,
@@ -952,6 +1020,50 @@ impl KvRouter {
         parent_token: CancellationToken,
         has_direct_kv_events: bool,
     ) -> Result<Self> {
+        Self::new_with_worker_role_and_scheduler_load_and_initial_workers(
+            endpoint,
+            client,
+            workers_with_configs,
+            kv_source_membership,
+            block_size,
+            policy,
+            kv_router_config,
+            prefill_load_estimator,
+            worker_role,
+            metric_worker_type,
+            model_name,
+            lookahead_tokens,
+            shared_cache,
+            admission_policy,
+            scheduler_load,
+            parent_token,
+            has_direct_kv_events,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new_with_worker_role_and_scheduler_load_and_initial_workers(
+        endpoint: Endpoint,
+        client: Client,
+        workers_with_configs: RuntimeConfigWatch,
+        kv_source_membership: Option<KvSourceMembershipWatch>,
+        block_size: u32,
+        policy: SelectionPolicySource,
+        kv_router_config: Option<KvRouterConfig>,
+        prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
+        worker_role: Option<WorkerType>,
+        metric_worker_type: &'static str,
+        model_name: Option<String>,
+        lookahead_tokens: u32,
+        shared_cache: Option<Arc<dyn SharedKvCache>>,
+        admission_policy: Option<Arc<crate::lora_routing::LoraKvPolicy>>,
+        scheduler_load: SchedulerLoadSender,
+        parent_token: CancellationToken,
+        has_direct_kv_events: bool,
+        min_initial_workers_satisfied: bool,
+    ) -> Result<Self> {
         let mut kv_router_config = kv_router_config.unwrap_or_default();
         kv_router_config
             .apply_policy_config()
@@ -987,6 +1099,41 @@ impl KvRouter {
         let cancellation_token = parent_token.child_token();
         let cancellation_guard = cancellation_token.clone().drop_guard();
         let min_initial_workers = min_initial_workers_from_env()?;
+        let recovery_waits_for_admitted_configs = !has_direct_kv_events
+            && index_inputs.reads_kv_index()
+            && kv_event_source_requirement.should_subscribe()
+            && kv_router_config.wait_for_recovery;
+        let wait_for_initial_workers = || async {
+            if min_initial_workers > 0 && !kv_router_config.skip_initial_worker_wait {
+                if min_initial_workers_satisfied {
+                    // When local KV recovery runs, StartupRecovery tracks admitted workers
+                    // with missing runtime configs inside its single 570-second recovery budget.
+                    if !recovery_waits_for_admitted_configs {
+                        wait_for_present_worker_configs(
+                            &client,
+                            &workers_with_configs,
+                            &cancellation_token,
+                        )
+                        .await?;
+                    }
+                } else {
+                    let mut startup_watch = workers_with_configs.clone();
+                    let _ = startup_watch
+                        .wait_for(|m| m.len() >= min_initial_workers)
+                        .await
+                        .map_err(|_| {
+                            anyhow::anyhow!(
+                                "runtime config watch closed before {} workers appeared",
+                                min_initial_workers
+                            )
+                        })?;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        if kv_router_config.wait_for_recovery {
+            wait_for_initial_workers().await?;
+        }
         let session_prefix_index = kv_router_config
             .enable_session_prefix_index
             .then(|| Arc::new(SessionPrefixIndexer::new()));
@@ -1036,6 +1183,8 @@ impl KvRouter {
                 worker_inputs: index_inputs,
                 kv_event_source_requirement,
                 kv_source_membership,
+                runtime_configs: Some(workers_with_configs.clone()),
+                admitted_workers: Some(client.instance_avail_watcher()),
                 cancellation_token: cancellation_token.clone(),
                 session_prefix_index: session_prefix_index.clone(),
                 remote_indexer_selectors: plugins::mode_selectors(),
@@ -1065,17 +1214,8 @@ impl KvRouter {
         };
         approximate_lru_metrics.set_policies(&configured_policy, effective_policy);
 
-        if min_initial_workers > 0 && !kv_router_config.skip_initial_worker_wait {
-            let mut startup_watch = workers_with_configs.clone();
-            let _ = startup_watch
-                .wait_for(|m| m.len() >= min_initial_workers)
-                .await
-                .map_err(|_| {
-                    anyhow::anyhow!(
-                        "runtime config watch closed before {} workers appeared",
-                        min_initial_workers
-                    )
-                })?;
+        if !kv_router_config.wait_for_recovery {
+            wait_for_initial_workers().await?;
         }
 
         let approximate_lru_ranks = Arc::new(parking_lot::Mutex::new(
@@ -4554,5 +4694,193 @@ mod tests {
         prefill.override_discovered_instances(vec![PREFILL_WORKER, PREFILL_PEER]);
         let available = prefill.available_instance_ids().unwrap();
         assert!(validate(available.as_ref(), PREFILL_WORKER).is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_present_worker_configs_handles_empty_configs_and_departures() {
+        let cancel = CancellationToken::new();
+
+        // Scenario (b): two live admitted workers while runtime_configs is still empty.
+        // Must wait until both configs arrive rather than settling early on an empty map.
+        let (_avail_tx, avail_rx) = tokio::sync::watch::channel(vec![1_u64, 2_u64]);
+        let (cfg_tx, cfg_rx) = tokio::sync::watch::channel(HashMap::new());
+        let wait = wait_for_present_worker_configs_with_timeout(
+            avail_rx,
+            cfg_rx,
+            &cancel,
+            std::time::Duration::from_secs(30),
+        );
+        tokio::pin!(wait);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut wait)
+                .await
+                .is_err(),
+            "must not complete on empty runtime configs while workers 1 and 2 are live"
+        );
+
+        cfg_tx.send_replace(HashMap::from([(1_u64, ModelRuntimeConfig::default())]));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut wait)
+                .await
+                .is_err(),
+            "must keep waiting while worker 2 is still live without a runtime config"
+        );
+
+        cfg_tx.send_replace(HashMap::from([
+            (1_u64, ModelRuntimeConfig::default()),
+            (2_u64, ModelRuntimeConfig::default()),
+        ]));
+        tokio::time::timeout(std::time::Duration::from_millis(50), wait)
+            .await
+            .expect("must complete once all live workers have runtime configs")
+            .unwrap();
+
+        // Scenario (a): worker 2 departs while waiting; only survivor 1 ever gets a config.
+        let (avail_tx, avail_rx) = tokio::sync::watch::channel(vec![1_u64, 2_u64]);
+        let (cfg_tx, cfg_rx) = tokio::sync::watch::channel(HashMap::new());
+        let wait = wait_for_present_worker_configs_with_timeout(
+            avail_rx,
+            cfg_rx,
+            &cancel,
+            std::time::Duration::from_secs(30),
+        );
+        tokio::pin!(wait);
+        cfg_tx.send_replace(HashMap::from([(1_u64, ModelRuntimeConfig::default())]));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut wait)
+                .await
+                .is_err(),
+            "must still wait while worker 2 is present"
+        );
+        avail_tx.send_replace(vec![1_u64]);
+        tokio::time::timeout(std::time::Duration::from_millis(50), wait)
+            .await
+            .expect("must complete immediately once worker 2 departs and survivor 1 has a config")
+            .unwrap();
+
+        // Bounded catch-up: a permanently missing config times out instead of hanging forever.
+        let (_avail_tx, avail_rx) = tokio::sync::watch::channel(vec![1_u64]);
+        let (_cfg_tx, cfg_rx) = tokio::sync::watch::channel(HashMap::new());
+        let wait = wait_for_present_worker_configs_with_timeout(
+            avail_rx,
+            cfg_rx,
+            &cancel,
+            std::time::Duration::from_secs(5),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(6), wait)
+            .await
+            .expect("catch-up wait must be bounded")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn kv_router_carried_min_initial_workers_catches_up_on_present_survivor() {
+        const TEST: &str = concat!(
+            module_path!(),
+            "::kv_router_carried_min_initial_workers_catches_up_on_present_survivor"
+        );
+        let test_name = TEST.split_once("::").unwrap().1;
+        if std::env::var("DYNAMO_KV_ROUTER_CARRIED_MIN_WORKERS_TEST").as_deref() != Ok(test_name) {
+            let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", test_name, "--nocapture"])
+                .env("DYNAMO_KV_ROUTER_CARRIED_MIN_WORKERS_TEST", test_name)
+                .env("DYN_ROUTER_MIN_INITIAL_WORKERS", "2")
+                .kill_on_drop(true);
+            let output = tokio::time::timeout(std::time::Duration::from_secs(30), child.output())
+                .await
+                .expect("carried min_initial_workers router test must finish within its deadline")
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let component = make_test_component("carried-min-workers-router").await;
+        let endpoint = component.endpoint("generate");
+        let client = endpoint.client().await.unwrap();
+        let parent_token = component.drt().child_token();
+        // Let the client's initial discovery reconciliation settle before overriding availability.
+        tokio::task::yield_now().await;
+
+        // Two workers were admitted earlier, then worker 2 left before runtime_configs caught up.
+        client.override_instance_avail(vec![1]);
+        let (cfg_tx, cfg_rx) = tokio::sync::watch::channel(HashMap::new());
+        let config = KvRouterConfig {
+            skip_initial_worker_wait: false,
+            use_kv_events: false,
+            wait_for_recovery: true,
+            ..Default::default()
+        };
+
+        let construct = KvRouter::new_with_worker_role_and_scheduler_load_and_initial_workers(
+            endpoint.clone(),
+            client.clone(),
+            cfg_rx.clone(),
+            None,
+            16,
+            SelectionPolicySource::default(),
+            Some(config.clone()),
+            None,
+            None,
+            "decode",
+            Some("test-model".to_string()),
+            0,
+            None,
+            None,
+            SchedulerLoadSender::disabled(parent_token.child_token()),
+            parent_token.child_token(),
+            false,
+            true,
+        );
+        tokio::pin!(construct);
+
+        // Must not settle while runtime_configs is still empty and survivor 1 is live.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(80), &mut construct)
+                .await
+                .is_err(),
+            "chooser must wait for present survivor's runtime config before continuing"
+        );
+
+        // Once survivor 1's config arrives (count = 1 < min_initial_workers = 2),
+        // chooser construction proceeds instead of hanging indefinitely waiting for 2.
+        cfg_tx.send_replace(HashMap::from([(1_u64, ModelRuntimeConfig::default())]));
+        let _router = tokio::time::timeout(std::time::Duration::from_secs(5), construct)
+            .await
+            .expect("chooser with carried minimum must proceed once survivor config arrives")
+            .unwrap();
+
+        // Without the carried minimum, chooser construction still waits for 2 workers.
+        let uncarried = KvRouter::new_with_worker_role_and_scheduler_load_and_initial_workers(
+            endpoint,
+            client,
+            cfg_rx,
+            None,
+            16,
+            SelectionPolicySource::default(),
+            Some(config),
+            None,
+            None,
+            "decode",
+            Some("test-model".to_string()),
+            0,
+            None,
+            None,
+            SchedulerLoadSender::disabled(parent_token.child_token()),
+            parent_token.child_token(),
+            false,
+            false,
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), uncarried)
+                .await
+                .is_err(),
+            "without carried minimum, chooser must still enforce min_initial_workers = 2"
+        );
     }
 }

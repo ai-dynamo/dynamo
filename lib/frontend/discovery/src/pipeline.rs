@@ -80,7 +80,7 @@ async fn wait_for_min_initial_workers(
     }
 
     if min_initial_workers == 1 {
-        client.wait_for_instances().await?;
+        client.wait_for_routable_instances().await?;
         return Ok(());
     }
 
@@ -153,6 +153,25 @@ fn router_client(
     }
 }
 
+pub(super) async fn wait_for_initial_workers_for_routing(
+    client: &Client,
+    model_manager: &super::ModelManager,
+    router_mode: RouterMode,
+    session_affinity_ttl_secs: Option<u64>,
+) -> anyhow::Result<()> {
+    // Fail fast on an unsupported LoRA + router-mode combination BEFORE waiting for the initial
+    // worker set, so a misconfiguration surfaces immediately at startup rather than after the
+    // (possibly long) DYN_ROUTER_MIN_INITIAL_WORKERS wait.
+    validate_router_mode_for_lora(
+        router_mode,
+        model_manager.lora_enabled(),
+        session_affinity_ttl_secs.is_some(),
+    )?;
+    let _ = dynamo_lora::runtime::RuntimeLoraConfig::from_env()?;
+    let min_initial_workers = min_initial_workers_from_env()?;
+    wait_for_min_initial_workers(client, min_initial_workers).await
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn build_preprocessed_routing(
     client: &Client,
@@ -176,6 +195,7 @@ pub async fn build_preprocessed_routing(
         enable_multimodal_cache_indexer,
         session_affinity_ttl_secs,
         SessionAffinityMode::Hard,
+        false,
     )
     .await
 }
@@ -192,6 +212,7 @@ pub(super) async fn build_preprocessed_routing_with_session_affinity_mode(
     enable_multimodal_cache_indexer: bool,
     session_affinity_ttl_secs: Option<u64>,
     session_affinity_mode: SessionAffinityMode,
+    min_initial_workers_satisfied: bool,
 ) -> anyhow::Result<PreprocessedRouting> {
     // Fail fast on an unsupported LoRA + router-mode combination BEFORE waiting for the initial
     // worker set, so a misconfiguration surfaces immediately at startup rather than after the
@@ -202,10 +223,12 @@ pub(super) async fn build_preprocessed_routing_with_session_affinity_mode(
         session_affinity_ttl_secs.is_some(),
     )?;
     let runtime_lora_enabled = dynamo_lora::runtime::RuntimeLoraConfig::from_env()?.enabled;
-    let min_initial_workers = min_initial_workers_from_env()?;
     let router_client = router_client(client, router_mode, chooser.as_ref())?;
 
-    wait_for_min_initial_workers(&router_client, min_initial_workers).await?;
+    if !min_initial_workers_satisfied {
+        let min_initial_workers = min_initial_workers_from_env()?;
+        wait_for_min_initial_workers(&router_client, min_initial_workers).await?;
+    }
     let endpoint_id = router_client.endpoint.id();
     let runtime_configs = if runtime_lora_enabled && !router_mode.is_kv_routing() {
         Some(
@@ -506,5 +529,213 @@ mod tests {
         let err = validate_router_mode_for_lora(Random, true, true)
             .expect_err("must reject session affinity with LoRA-aware non-KV routing");
         assert!(err.to_string().contains("session affinity"));
+    }
+
+    #[tokio::test]
+    async fn carried_min_initial_workers_satisfaction_survives_departure_during_recovery() {
+        const TEST: &str = concat!(
+            module_path!(),
+            "::carried_min_initial_workers_satisfaction_survives_departure_during_recovery"
+        );
+        let test_name = TEST.split_once("::").unwrap().1;
+        if std::env::var("DYNAMO_CARRIED_MIN_INITIAL_WORKERS_TEST").as_deref() != Ok(test_name) {
+            let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", test_name, "--nocapture"])
+                .env("DYNAMO_CARRIED_MIN_INITIAL_WORKERS_TEST", test_name)
+                .env("DYN_ROUTER_MIN_INITIAL_WORKERS", "2")
+                .kill_on_drop(true);
+            let output = tokio::time::timeout(Duration::from_secs(30), child.output())
+                .await
+                .expect("carried min_initial_workers subprocess must finish within its deadline")
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let runtime = dynamo_runtime::Runtime::from_current().unwrap();
+        let distributed = DistributedRuntime::new(
+            runtime.clone(),
+            dynamo_runtime::distributed::DistributedConfig::process_local(),
+        )
+        .await
+        .unwrap();
+        let endpoint = distributed
+            .namespace("carried-min-workers".to_string())
+            .unwrap()
+            .component("workers")
+            .unwrap()
+            .endpoint("generate");
+        let discovery = distributed.discovery();
+        let survivor_id = discovery.instance_id();
+        let departed_id = survivor_id + 1;
+        discovery
+            .register(dynamo_runtime::discovery::DiscoverySpec::Endpoint {
+                namespace: endpoint.id().namespace,
+                component: endpoint.id().component,
+                endpoint: endpoint.id().name,
+                transport: dynamo_runtime::component::TransportType::Tcp("127.0.0.1:1".to_string()),
+                device_type: None,
+                request_plane_codec: None,
+            })
+            .await
+            .unwrap();
+        discovery
+            .register(dynamo_runtime::discovery::DiscoverySpec::Model {
+                namespace: endpoint.id().namespace,
+                component: endpoint.id().component,
+                endpoint: endpoint.id().name,
+                card_json: serde_json::to_value(ModelDeploymentCard::with_name_only("test-model"))
+                    .unwrap(),
+                model_suffix: None,
+            })
+            .await
+            .unwrap();
+        let client = endpoint.client().await.unwrap();
+        // Let initial discovery reconciliation publish the registered survivor before
+        // overriding availability for the 2-worker admission check below.
+        client.wait_for_routable_instances().await.unwrap();
+        let load_context = RoutingLoadContext::start(
+            client.clone(),
+            dynamo_state_sync::load::RouterLoadSource::Aggregated,
+            dynamo_state_sync::load::LoadThresholdHandle::new(Default::default()),
+            &distributed.child_token(),
+            None,
+        )
+        .await
+        .unwrap();
+        let model_manager = Arc::new(ModelManager::new());
+
+        // Only 1 admitted worker is available: pre-recovery check must still wait for 2.
+        client.override_instance_avail(vec![survivor_id]);
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                wait_for_initial_workers_for_routing(&client, &model_manager, RouterMode::KV, None),
+            )
+            .await
+            .is_err(),
+            "must wait until the admitted-worker minimum is met"
+        );
+
+        // Once both workers are admitted, the pre-recovery check succeeds.
+        client.override_instance_avail(vec![survivor_id, departed_id]);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_for_initial_workers_for_routing(&client, &model_manager, RouterMode::KV, None),
+        )
+        .await
+        .expect("pre-recovery worker wait must complete once 2 workers are admitted")
+        .unwrap();
+
+        // Simulate one worker departing right before chooser construction so the runtime-config
+        // watch only ever sees the survivor (count = 1 < min_initial_workers = 2).
+        client.override_instance_avail(vec![survivor_id]);
+
+        let chooser_config = dynamo_kv_router::config::KvRouterConfig {
+            skip_initial_worker_wait: false,
+            use_kv_events: false,
+            wait_for_recovery: true,
+            ..Default::default()
+        };
+
+        // Without carrying the satisfied minimum, chooser construction blocks waiting for 2.
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                model_manager.kv_chooser_for_with_plugins_and_client(
+                    load_context.client().clone(),
+                    16,
+                    &dynamo_router_host::plugins::RouterPluginBuilder::default(),
+                    Some(chooser_config.clone()),
+                    None,
+                    None,
+                    "decode",
+                    Some("test-model".to_string()),
+                    0,
+                    load_context.scheduler_load_sender(),
+                    load_context.cancellation_token(),
+                ),
+            )
+            .await
+            .is_err(),
+            "uncarried chooser construction must still wait for 2 workers"
+        );
+
+        // Carrying the satisfied minimum lets chooser construction catch up against the survivor
+        // without bypassing `skip_initial_worker_wait` or stalling for 2.
+        let kv_chooser = tokio::time::timeout(
+            Duration::from_secs(5),
+            model_manager.kv_chooser_for_with_plugins_and_client_with_initial_workers_satisfied(
+                load_context.client().clone(),
+                16,
+                &dynamo_router_host::plugins::RouterPluginBuilder::default(),
+                Some(chooser_config),
+                None,
+                None,
+                "decode",
+                Some("test-model".to_string()),
+                0,
+                load_context.scheduler_load_sender(),
+                load_context.cancellation_token(),
+                true,
+            ),
+        )
+        .await
+        .expect("carried worker-minimum result must let chooser catch up on the survivor")
+        .unwrap();
+
+        // Carrying `min_initial_workers_satisfied = true` builds the pipeline immediately
+        // without re-waiting or discarding the warmed KV router.
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            build_preprocessed_routing_with_session_affinity_mode(
+                &client,
+                model_manager.clone(),
+                RouterMode::KV,
+                load_context.clone(),
+                Some(kv_chooser.clone()),
+                None,
+                None,
+                false,
+                None,
+                SessionAffinityMode::Hard,
+                true,
+            ),
+        )
+        .await
+        .expect("carried worker-minimum result must not re-wait after a departure")
+        .unwrap();
+
+        // When `min_initial_workers_satisfied = false` (non-wait_for_recovery path),
+        // pipeline construction still enforces the admitted-worker minimum.
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                build_preprocessed_routing_with_session_affinity_mode(
+                    &client,
+                    model_manager,
+                    RouterMode::KV,
+                    load_context,
+                    Some(kv_chooser),
+                    None,
+                    None,
+                    false,
+                    None,
+                    SessionAffinityMode::Hard,
+                    false,
+                ),
+            )
+            .await
+            .is_err(),
+            "non-wait_for_recovery path must still enforce min_initial_workers"
+        );
+
+        runtime.shutdown();
     }
 }

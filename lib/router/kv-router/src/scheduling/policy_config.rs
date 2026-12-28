@@ -111,6 +111,7 @@ impl RouterSettings {
             disk_cache_hit_weight,
             use_kv_events,
             router_replica_sync,
+            wait_for_recovery,
             router_track_active_blocks,
             router_track_output_blocks,
             router_assume_kv_reuse,

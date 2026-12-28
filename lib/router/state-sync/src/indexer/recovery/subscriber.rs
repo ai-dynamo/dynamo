@@ -12,10 +12,11 @@ use dynamo_runtime::{
     traits::DistributedRuntimeProvider,
     transports::event_plane::{EventSubscriber, TypedEventSubscriber, uses_direct_zmq},
 };
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{Semaphore, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use super::startup::StartupRecovery;
 use super::{
     IndexerRecoveryTarget, RecoveryTarget, broker_zmq::run_broker_zmq_supervisor,
     direct_zmq::run_direct_zmq_supervisor, source_health, start_state_agent_router, wait_for_retry,
@@ -26,8 +27,10 @@ use crate::{
     membership::{KvSourceMembershipView, KvSourceMembershipWatch, KvSourceStatus},
     metrics::RouterWorkerStatusMetrics,
 };
+use dynamo_router_protocol::worker::WorkerId;
 use dynamo_router_protocol::worker_type::WorkerType;
 
+const STARTUP_FLUSH_TIMEOUT: Duration = Duration::from_secs(30);
 const SUBSCRIPTION_INITIAL_BACKOFF: Duration = Duration::from_millis(100);
 const SUBSCRIPTION_MAX_BACKOFF: Duration = Duration::from_secs(5);
 
@@ -394,51 +397,48 @@ impl Drop for KvEventSubscriptionHandle {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn start_subscriber(
+pub(crate) async fn start_subscriber(
     endpoint: Endpoint,
-    indexer: Indexer,
+    indexer: &Indexer,
     membership_watch: KvSourceMembershipWatch,
+    runtime_configs: Option<crate::runtime_configs::RuntimeConfigWatch>,
+    admitted_workers: Option<watch::Receiver<Vec<WorkerId>>>,
     block_size: u32,
     model: String,
     worker_role: Option<WorkerType>,
     source_requirement: KvEventSourceRequirement,
     worker_type: &'static str,
     cancellation_token: CancellationToken,
+    wait_for_recovery: bool,
 ) -> Result<KvEventSubscriptionHandle> {
     let runtime = endpoint.component().drt().runtime().secondary();
     let transport_kind = endpoint.component().drt().default_event_transport_kind();
     let direct_zmq = uses_direct_zmq(transport_kind);
     let cancel = cancellation_token.child_token();
     let cancellation_guard = cancel.clone().drop_guard();
-    let state_router = start_state_agent_router(
+    let startup_recovery = wait_for_recovery.then(|| {
+        StartupRecovery::with_admitted(
+            admitted_workers
+                .as_ref()
+                .map(|rx| rx.borrow().iter().copied().collect()),
+        )
+    });
+    let (membership_watch, state_completion) = start_state_agent_router(
         endpoint.component().clone(),
         indexer.clone(),
         membership_watch.clone(),
         block_size,
         cancel.child_token(),
+        startup_recovery.clone(),
     )
-    .await;
-    let (membership_watch, state_completion) = match state_router {
-        Ok(state_router) => state_router.into_parts(),
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                "State-agent source watcher failed to start; continuing with legacy KV events"
-            );
-            let (completion_tx, completion_rx) = oneshot::channel();
-            let task_cancel = cancel.child_token();
-            runtime.spawn(async move {
-                task_cancel.cancelled().await;
-                let _ = completion_tx.send(());
-            });
-            (membership_watch, completion_rx)
-        }
-    };
+    .await
+    .into_parts();
     let client = WorkerQueryClient::spawn(
         endpoint.component().clone(),
-        IndexerRecoveryTarget::new(indexer),
+        IndexerRecoveryTarget::new(indexer.clone()),
         membership_watch.fork_receiver(),
         cancel.child_token(),
+        startup_recovery.clone(),
     )
     .await?;
     let health_completion = source_health::spawn(
@@ -449,6 +449,22 @@ pub async fn start_subscriber(
         endpoint.id(),
         cancel.child_token(),
     );
+    let warmup = startup_recovery.map(|gate| (gate, watch::Receiver::clone(&membership_watch)));
+    let wait_for_warmup = async {
+        if let Some((gate, membership)) = warmup {
+            gate.wait_with_runtime_configs(membership, runtime_configs, admitted_workers, &cancel)
+                .await?;
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => anyhow::bail!("cancelled while applying initial recovery"),
+                result = tokio::time::timeout(STARTUP_FLUSH_TIMEOUT, indexer.flush_recovery_events()) => match result {
+                    Ok(result) => result?,
+                    Err(_) => tracing::warn!("Initial KV recovery index flush timed out"),
+                },
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    };
     let metric_scope = MismatchMetricScope::Router(source_requirement);
 
     if transport_kind == EventTransportKind::Zmq && !direct_zmq {
@@ -474,6 +490,7 @@ pub async fn start_subscriber(
         startup_rx.await.map_err(|_| {
             anyhow::anyhow!("Brokered-ZMQ ingress supervisor exited before reporting readiness")
         })?;
+        wait_for_warmup.await?;
         let cancel = cancellation_guard.disarm();
         return Ok(KvEventSubscriptionHandle {
             cancel,
@@ -510,6 +527,7 @@ pub async fn start_subscriber(
         startup_rx.await.map_err(|_| {
             anyhow::anyhow!("KV event subscription supervisor exited before reporting readiness")
         })?;
+        wait_for_warmup.await?;
         let cancel = cancellation_guard.disarm();
         return Ok(KvEventSubscriptionHandle {
             cancel,
@@ -545,6 +563,7 @@ pub async fn start_subscriber(
             anyhow::anyhow!("Direct-ZMQ ingress supervisor exited before reporting readiness")
         })?
         .map_err(anyhow::Error::msg)?;
+    wait_for_warmup.await?;
     let cancel = cancellation_guard.disarm();
     Ok(KvEventSubscriptionHandle {
         cancel,
@@ -599,6 +618,7 @@ pub async fn start_target_subscriber<T: RecoveryTarget>(
         recovery_semaphore,
         recovery_attempt_timeout,
         cancel.child_token(),
+        None,
     )
     .await?;
     let (startup_tx, startup_rx) = oneshot::channel();

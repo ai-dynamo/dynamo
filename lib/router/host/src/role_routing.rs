@@ -21,9 +21,8 @@ use dynamo_router_protocol::worker_type::WorkerType;
 /// Resolve the routing settings of a serving worker set (aggregated or decode).
 ///
 /// A set that advertises a `router_config` replaces the frontend's configuration whole; it
-/// does not merge with it. Two settings stay the frontend's: its worker-selection policy
-/// overrides, which are process-local and never travel on a card, and the session-affinity
-/// mode.
+/// does not merge with it. The frontend keeps its worker-selection policy overrides,
+/// recovery wait and session-affinity mode.
 pub fn serving_set_routing<'a>(
     advertised: Option<&'a RouterConfig>,
     frontend: &'a RouterConfig,
@@ -33,10 +32,16 @@ pub fn serving_set_routing<'a>(
     };
 
     let mut routing = advertised.clone();
+    // Apply any advertised policy file's `router` section now (and drop it from the
+    // parsed cache) so overriding the frontend-local `wait_for_recovery` setting below
+    // survives subsequent `apply_policy_config()` calls when the KV chooser builds.
+    // Unreadable or invalid paths stay unfinalized so the chooser still reports the error.
+    let _ = routing.kv_router_config.finalize_policy_config();
     routing.kv_router_config.router_prefill_policy =
         frontend.kv_router_config.router_prefill_policy.clone();
     routing.kv_router_config.router_decode_policy =
         frontend.kv_router_config.router_decode_policy.clone();
+    routing.kv_router_config.wait_for_recovery = frontend.kv_router_config.wait_for_recovery;
     routing.session_affinity_mode = frontend.session_affinity_mode;
     Cow::Owned(routing)
 }
@@ -98,6 +103,10 @@ pub(crate) fn prefill_routing(
         });
     };
 
+    let mut wait_for_recovery = decode
+        .kv_router_config
+        .as_ref()
+        .is_some_and(|kv| kv.wait_for_recovery);
     let mut advertised_kv = advertised.kv_router_config;
     if advertised_kv.router_policy_config.is_none()
         && let Some(mut decode_kv) = decode.kv_router_config
@@ -106,14 +115,17 @@ pub(crate) fn prefill_routing(
         // Finalizing applies the file's `router` section to the decode set's copy and drops
         // it from the parsed file, so it is not applied over the advertised settings below.
         decode_kv.finalize_policy_config()?;
+        wait_for_recovery = decode_kv.wait_for_recovery;
         advertised_kv.router_policy_config = decode_kv.router_policy_config;
         if let Some(cached) = decode_kv.policy_config_cache.into_inner() {
             let _ = advertised_kv.policy_config_cache.set(cached);
         }
     }
+    let mut config = without_block_tracking(advertised_kv)?;
+    config.wait_for_recovery = wait_for_recovery;
     Ok(PrefillRouting {
         router_mode: advertised.router_mode,
-        kv_router_config: Some(without_block_tracking(advertised_kv)?),
+        kv_router_config: Some(config),
         session_affinity_ttl: advertised
             .session_affinity_ttl_secs
             .map(Duration::from_secs),
@@ -221,6 +233,7 @@ policy_classes:
             session_affinity_mode: SessionAffinityMode::Soft,
             ..Default::default()
         };
+        frontend.kv_router_config.wait_for_recovery = true;
         frontend.kv_router_config.router_prefill_policy = Some("frontend-prefill".to_string());
         frontend.kv_router_config.router_decode_policy = Some("frontend-decode".to_string());
 
@@ -229,6 +242,7 @@ policy_classes:
         worker.kv_router_config.router_policy_config = Some("worker-policy.yaml".to_string());
 
         let effective = serving_set_routing(Some(&worker), &frontend);
+        assert!(effective.kv_router_config.wait_for_recovery);
         assert_eq!(effective.kv_router_config.router_temperature, 0.75);
         assert_eq!(
             effective.kv_router_config.router_policy_config.as_deref(),
@@ -245,6 +259,46 @@ policy_classes:
         assert_eq!(effective.session_affinity_mode, SessionAffinityMode::Soft);
         assert!(worker.kv_router_config.router_prefill_policy.is_none());
         assert!(worker.kv_router_config.router_decode_policy.is_none());
+    }
+
+    #[test]
+    fn advertised_policy_file_does_not_override_frontend_recovery_wait() {
+        for (frontend_wait, yaml_wait) in [(false, true), (true, false)] {
+            let policy_file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(
+                policy_file.path(),
+                format!(
+                    "router:\n  host_cache_hit_weight: 0.9\n  wait_for_recovery: {yaml_wait}\n"
+                ),
+            )
+            .unwrap();
+
+            let mut frontend = RouterConfig::default();
+            frontend.kv_router_config.wait_for_recovery = frontend_wait;
+
+            let mut worker = RouterConfig::new(RouterMode::KV, KvRouterConfig::default());
+            worker.kv_router_config.router_policy_config =
+                Some(policy_file.path().display().to_string());
+
+            let mut effective = serving_set_routing(Some(&worker), &frontend).into_owned();
+            // Simulate kv_chooser_for_with_policy_and_client() / KvRouter::new() reapplying.
+            effective.kv_router_config.apply_policy_config().unwrap();
+            assert_eq!(effective.kv_router_config.wait_for_recovery, frontend_wait);
+            assert_eq!(effective.kv_router_config.host_cache_hit_weight, 0.9);
+        }
+    }
+
+    #[test]
+    fn prefill_inherits_frontend_recovery_wait_with_or_without_a_card() {
+        for advertised in [None, Some(RouterConfig::default())] {
+            let mut decode = decode(RouterMode::KV, None);
+            decode.kv_router_config = Some(KvRouterConfig {
+                wait_for_recovery: true,
+                ..Default::default()
+            });
+            let routing = prefill_routing(advertised, decode).unwrap();
+            assert!(routing.kv_router_config.unwrap().wait_for_recovery);
+        }
     }
 
     #[test]

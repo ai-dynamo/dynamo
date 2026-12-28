@@ -459,6 +459,36 @@ impl WorkerSet {
         }
     }
 
+    /// Whether this set's required prefill binding (for disaggregated Decode sets)
+    /// has finished activating.
+    ///
+    /// While a target is `Pending` (for example during initial KV recovery), requests
+    /// through `PrefillRouter::binding_for_request()` fail with 503, so serving readiness
+    /// and pipeline selection must wait for activation.
+    pub(crate) fn is_prefill_binding_ready(&self) -> bool {
+        if self.card().effective_worker_type()
+            != dynamo_router_protocol::worker_type::WorkerType::Decode
+        {
+            return true;
+        }
+        self.prefill_router.as_ref().is_none_or(|router| {
+            router.inspect_target(&|state| !matches!(state, RouterTargetState::Pending))
+        })
+    }
+
+    /// Whether this set can answer a decode-only `query_instance_id` lookup.
+    ///
+    /// `PrefillRouter::generate()` forwards KV-routed `query_instance_id` requests
+    /// directly to decode before checking prefill activation, so those lookups remain
+    /// eligible while prefill is still pending.
+    pub(crate) fn is_prefill_binding_ready_for_query_only(&self) -> bool {
+        self.is_prefill_binding_ready()
+            || self
+                .prefill_router
+                .as_ref()
+                .is_some_and(|router| router.allows_query_only_while_pending())
+    }
+
     /// Whether this set has any engine capable of producing output for an
     /// inference request. Single source of truth for the "is something attached
     /// that can serve a request?" question — keep the engine-kind list here so

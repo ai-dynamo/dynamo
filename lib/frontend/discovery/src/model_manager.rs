@@ -1573,17 +1573,27 @@ impl ModelManager {
         &self,
         model: &str,
     ) -> Result<(String, ChatEngineSelection), ModelManagerError> {
+        self.get_chat_completions_selection_for_request(model, false)
+    }
+
+    pub fn get_chat_completions_selection_for_request(
+        &self,
+        model: &str,
+        query_only: bool,
+    ) -> Result<(String, ChatEngineSelection), ModelManagerError> {
         let catalog = self.catalog.load();
         let canonical = catalog
             .aliases
             .get(model)
             .map(String::as_str)
             .unwrap_or(model);
-        let selection = catalog
+        let model_entry = catalog
             .models
             .get(canonical)
-            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_chat_engine_with_image_policy()?;
+            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?;
+        let selection = model_entry
+            .get_chat_engine_with_image_policy_for_request(None, query_only)?
+            .ok_or_else(|| model_entry.engine_error(model_entry.has_chat_engine()))?;
         Ok((canonical.to_owned(), selection))
     }
 
@@ -1591,6 +1601,15 @@ impl ModelManager {
         &self,
         model: &str,
         capability: &str,
+    ) -> Result<Option<(String, ChatEngineSelection)>, ModelManagerError> {
+        self.get_chat_completions_selection_for_capability_for_request(model, capability, false)
+    }
+
+    pub fn get_chat_completions_selection_for_capability_for_request(
+        &self,
+        model: &str,
+        capability: &str,
+        query_only: bool,
     ) -> Result<Option<(String, ChatEngineSelection)>, ModelManagerError> {
         let catalog = self.catalog.load();
         let canonical = catalog
@@ -1602,7 +1621,7 @@ impl ModelManager {
             .models
             .get(canonical)
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_chat_engine_with_image_policy_for_capability(Some(capability))?;
+            .get_chat_engine_with_image_policy_for_request(Some(capability), query_only)?;
         Ok(selection.map(|selection| (canonical.to_owned(), selection)))
     }
 
@@ -1616,12 +1635,26 @@ impl ModelManager {
         ),
         ModelManagerError,
     > {
+        self.get_completions_engine_with_parsing_for_request(model, false)
+    }
+
+    pub fn get_completions_engine_with_parsing_for_request(
+        &self,
+        model: &str,
+        query_only: bool,
+    ) -> Result<
+        (
+            OpenAICompletionsStreamingEngine,
+            dynamo_frontend_protocols::openai::ParsingOptions,
+        ),
+        ModelManagerError,
+    > {
         self.catalog
             .load()
             .models
             .get(model)
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_completions_engine_with_parsing()
+            .get_completions_engine_with_parsing_for_request(query_only)
     }
 
     pub fn get_generate_engine_with_parsing(
@@ -2355,11 +2388,44 @@ impl ModelManager {
         scheduler_load: dynamo_state_sync::load::SchedulerLoadSender,
         cancellation_token: CancellationToken,
     ) -> anyhow::Result<Arc<KvRouter>> {
+        self.kv_chooser_for_with_plugins_and_client_with_initial_workers_satisfied(
+            client,
+            kv_cache_block_size,
+            plugins,
+            kv_router_config,
+            prefill_load_estimator,
+            worker_role,
+            metric_worker_type,
+            model_name,
+            lookahead_tokens,
+            scheduler_load,
+            cancellation_token,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn kv_chooser_for_with_plugins_and_client_with_initial_workers_satisfied(
+        &self,
+        client: Client,
+        kv_cache_block_size: u32,
+        plugins: &dynamo_router_host::plugins::RouterPluginBuilder,
+        kv_router_config: Option<KvRouterConfig>,
+        prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
+        worker_role: Option<WorkerType>,
+        metric_worker_type: &'static str,
+        model_name: Option<String>,
+        lookahead_tokens: u32,
+        scheduler_load: dynamo_state_sync::load::SchedulerLoadSender,
+        cancellation_token: CancellationToken,
+        min_initial_workers_satisfied: bool,
+    ) -> anyhow::Result<Arc<KvRouter>> {
         if let Some(config) = &kv_router_config {
             plugins.validate_config(config)?;
         }
         let chooser = self
-            .kv_chooser_for_with_policy_and_client(
+            .kv_chooser_for_with_policy_and_client_inner(
                 client,
                 kv_cache_block_size,
                 plugins.selection_policy(),
@@ -2371,6 +2437,7 @@ impl ModelManager {
                 lookahead_tokens,
                 scheduler_load,
                 cancellation_token,
+                min_initial_workers_satisfied,
             )
             .await?;
         plugins.install(&chooser)?;
@@ -2383,6 +2450,38 @@ impl ModelManager {
         client: Client,
         kv_cache_block_size: u32,
         policy: SelectionPolicySource,
+        kv_router_config: Option<KvRouterConfig>,
+        prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
+        worker_role: Option<WorkerType>,
+        metric_worker_type: &'static str,
+        model_name: Option<String>,
+        lookahead_tokens: u32,
+        scheduler_load: dynamo_state_sync::load::SchedulerLoadSender,
+        cancellation_token: CancellationToken,
+    ) -> anyhow::Result<Arc<KvRouter>> {
+        self.kv_chooser_for_with_policy_and_client_inner(
+            client,
+            kv_cache_block_size,
+            policy,
+            kv_router_config,
+            prefill_load_estimator,
+            worker_role,
+            metric_worker_type,
+            model_name,
+            lookahead_tokens,
+            scheduler_load,
+            cancellation_token,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn kv_chooser_for_with_policy_and_client_inner(
+        &self,
+        client: Client,
+        kv_cache_block_size: u32,
+        policy: SelectionPolicySource,
         mut kv_router_config: Option<KvRouterConfig>,
         prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
         worker_role: Option<WorkerType>,
@@ -2391,6 +2490,7 @@ impl ModelManager {
         lookahead_tokens: u32,
         scheduler_load: dynamo_state_sync::load::SchedulerLoadSender,
         cancellation_token: CancellationToken,
+        min_initial_workers_satisfied: bool,
     ) -> anyhow::Result<Arc<KvRouter>> {
         if let Some(config) = &mut kv_router_config {
             config.apply_policy_config().map_err(anyhow::Error::msg)?;
@@ -2470,7 +2570,7 @@ impl ModelManager {
             };
 
         let runtime_model_name = model_name.clone();
-        let chooser = KvRouter::new_with_worker_role_and_scheduler_load(
+        let chooser = KvRouter::new_with_worker_role_and_scheduler_load_and_initial_workers(
             endpoint.clone(),
             client,
             workers_with_configs,
@@ -2493,6 +2593,7 @@ impl ModelManager {
             scheduler_load,
             cancellation_token,
             has_direct_kv_events,
+            min_initial_workers_satisfied,
         )
         .await?;
 

@@ -86,9 +86,13 @@ pub async fn completion_response_stream(
     let model = &request.inner.model;
 
     // todo - error handling should be more robust
+    let query_only = request
+        .nvext
+        .as_ref()
+        .is_some_and(dynamo_frontend_protocols::nvext::NvExt::has_query_instance_id_annotation);
     let (engine, parsing_options) = state
         .manager()
-        .get_completions_engine_with_parsing(model)
+        .get_completions_engine_with_parsing_for_request(model, query_only)
         .map_err(|e| match e {
             dynamo_discovery::ModelManagerError::ModelUnavailable(_) => {
                 Status::unavailable("model temporarily unavailable")

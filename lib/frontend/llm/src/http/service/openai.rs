@@ -1767,6 +1767,10 @@ async fn completions_single(
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
 
     // todo - error handling should be more robust
+    let query_only = request
+        .nvext
+        .as_ref()
+        .is_some_and(CommonNvExt::has_query_instance_id_annotation);
     let nvtx_lookup = dynamo_nvtx_keyed_range!("frontend.http.completions.engine_lookup", nvtx_key);
     let (engine, parsing_options) = if let Some(catalog) = runtime_catalog
         .as_deref()
@@ -1774,7 +1778,9 @@ async fn completions_single(
     {
         catalog::completions_selection(catalog, &model)
     } else {
-        state.manager().get_completions_engine_with_parsing(&model)
+        state
+            .manager()
+            .get_completions_engine_with_parsing_for_request(&model, query_only)
     }
     .map_err(|e| {
         let err_response = model_engine_error_response(&e, runtime_lora.is_some());
@@ -2091,6 +2097,10 @@ async fn completions_batch(
     // Create http_queue_guard early - tracks time waiting to be processed
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
 
+    let query_only = request
+        .nvext
+        .as_ref()
+        .is_some_and(CommonNvExt::has_query_instance_id_annotation);
     let nvtx_lookup = dynamo_nvtx_keyed_range!("frontend.http.completions.engine_lookup", nvtx_key);
     let (engine, parsing_options) = if let Some(catalog) = runtime_catalog
         .as_deref()
@@ -2098,7 +2108,9 @@ async fn completions_batch(
     {
         catalog::completions_selection(catalog, &model)
     } else {
-        state.manager().get_completions_engine_with_parsing(&model)
+        state
+            .manager()
+            .get_completions_engine_with_parsing_for_request(&model, query_only)
     }
     .map_err(|e| {
         let err_response = model_engine_error_response(&e, runtime_lora.is_some());
@@ -4811,6 +4823,10 @@ async fn chat_completions(
     // same selection.
     let capability = dynamo_preprocessor::has_custom_content(request.content())
         .then_some(dynamo_model_card::local_model::runtime_config::JSON_MULTIMODAL_CAPABILITY);
+    let query_only = request
+        .nvext
+        .as_ref()
+        .is_some_and(CommonNvExt::has_query_instance_id_annotation);
     let (model, engine_selection) = if let Some(catalog) = runtime_catalog
         .as_deref()
         .filter(|_| runtime_lora.is_some())
@@ -4819,11 +4835,13 @@ async fn chat_completions(
     } else if let Some(capability) = capability {
         state
             .manager()
-            .get_chat_completions_selection_for_capability(&model, capability)
+            .get_chat_completions_selection_for_capability_for_request(
+                &model, capability, query_only,
+            )
     } else {
         state
             .manager()
-            .get_chat_completions_selection(&model)
+            .get_chat_completions_selection_for_request(&model, query_only)
             .map(Some)
     }
     .map_err(|e| model_engine_error_response(&e, runtime_lora.is_some()))
@@ -5659,7 +5677,13 @@ async fn responses(
     }
     // Image omission and conversion can turn multimodal input into text.
     let auto_truncate = auto_truncation_requested && media_content_type.is_none();
-    let engine_selection = state.manager().get_chat_completions_selection(&model);
+    let query_only = request
+        .nvext
+        .as_ref()
+        .is_some_and(CommonNvExt::has_query_instance_id_annotation);
+    let engine_selection = state
+        .manager()
+        .get_chat_completions_selection_for_request(&model, query_only);
     if let Ok((canonical, _)) = &engine_selection {
         request.inner.model = Some(canonical.clone());
     }
