@@ -680,20 +680,18 @@ def get_best_configs_for_target_load(
             )
             # Cap replicas to what fits in the GPU budget and keep going.
             # Switch to maximizing throughput since all configs exceed budget.
-            # Save uncapped replicas to compute load_served_pct.
-            uncapped_replicas = candidates["replicas_needed"].copy()
-            candidates["replicas_needed"] = (
-                (max_total_gpus // candidates["num_total_gpus"])
-                .clip(lower=1)
-                .astype(int)
-            )
+            available_replicas = max_total_gpus // candidates["num_total_gpus"]
+            candidates["replicas_needed"] = available_replicas.clip(lower=1).astype(int)
             candidates["total_gpus_needed"] = (
                 candidates["replicas_needed"] * candidates["num_total_gpus"]
             )
-            # Percentage of target load that the capped deployment can serve
-            candidates["load_served_pct"] = (
-                (candidates["replicas_needed"] / uncapped_replicas) * 100
-            ).round(1)
+            # Use capacity before the one-replica floor for layouts over budget.
+            target_load = target_request_rate if has_rate else target_concurrency
+            if target_load is not None and target_load > 0:
+                served = available_replicas * candidates[load_col]
+                candidates["load_served_pct"] = (100.0 * served / target_load).round(1)
+            else:
+                candidates["load_served_pct"] = 100.0
             # Recompute cluster throughput with capped replicas
             candidates["tokens/s/gpu_cluster"] = (
                 candidates["tokens/s/gpu"]
