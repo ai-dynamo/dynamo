@@ -122,6 +122,7 @@ import vllm.envs as vllm_envs
 import zmq
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import get_hash_fn_by_name
+from vllm.utils.network_utils import get_ip, get_tcp_uri, split_zmq_path
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, SchedulerOutput
@@ -9114,3 +9115,30 @@ def _install_fpm_worker_id_utility() -> None:
 
 
 _install_fpm_worker_id_utility()
+
+
+def _install_fpm_source_utility() -> None:
+    if hasattr(EngineCore, "get_dynamo_fpm_source"):
+        return
+
+    def get_dynamo_fpm_source(self) -> tuple[int, str]:
+        scheduler = self.scheduler
+        if not isinstance(scheduler, InstrumentedScheduler):
+            raise RuntimeError(
+                f"scheduler is {type(scheduler).__name__}, not InstrumentedScheduler"
+            )
+        endpoint = scheduler._publisher.endpoint
+        scheme, host, port = split_zmq_path(endpoint)
+        if scheme != "tcp":
+            raise RuntimeError(f"FPM publisher needs a TCP endpoint, got {endpoint}")
+        if host in ("*", "0.0.0.0", "::"):
+            host = get_ip()
+            if host in ("", "*", "0.0.0.0", "::"):
+                raise RuntimeError("FPM publisher needs a reachable node IP")
+            endpoint = get_tcp_uri(host, int(port))
+        return scheduler._fpm_dp_rank, endpoint
+
+    EngineCore.get_dynamo_fpm_source = get_dynamo_fpm_source
+
+
+_install_fpm_source_utility()

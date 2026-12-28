@@ -10,7 +10,7 @@ import os
 import sys
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Optional
 
 if TYPE_CHECKING:
@@ -804,6 +804,8 @@ def setup_fpm_relay(
     config: Config,
     generate_endpoint: Endpoint,
     vllm_config: VllmConfig,
+    *,
+    publisher_endpoints: Mapping[int, str] | None = None,
 ) -> Optional[list]:
     """
     Set up forward pass metrics relays for the event plane.
@@ -829,7 +831,11 @@ def setup_fpm_relay(
     dp_start, dp_size = get_dp_range_for_worker(vllm_config)
     base_port = envs.DYN_FORWARDPASS_METRIC_PORT
     sockets = [
-        f"tcp://127.0.0.1:{base_port + rank}"
+        (
+            publisher_endpoints[rank]
+            if publisher_endpoints is not None
+            else f"tcp://127.0.0.1:{base_port + rank}"
+        )
         for rank in range(dp_start, dp_start + dp_size)
     ]
     if not sockets:

@@ -1169,7 +1169,22 @@ async def _reconcile_dp_rank_sources(handler, dp_range: tuple[int, int]) -> list
         # One relay samples a numbered pass across all of a worker's ranks, so
         # replace it with one for the new range instead of adding a second.
         try:
-            relays = handler.start_fpm_relays(vllm_config)
+            sources = await asyncio.wait_for(
+                handler.engine_client.engine_core.call_utility_all_async(
+                    "get_dynamo_fpm_source"
+                ),
+                timeout=30,
+            )
+            publisher_endpoints = dict(sources)
+            if len(publisher_endpoints) != len(sources) or set(
+                publisher_endpoints
+            ) != set(ranks):
+                raise RuntimeError(
+                    "FPM publisher addresses do not cover the current DP ranks"
+                )
+            relays = handler.start_fpm_relays(
+                vllm_config, publisher_endpoints=publisher_endpoints
+            )
         except Exception as err:
             if not _is_post_scale_operational_error(err):
                 logger.exception("[ElasticEP] Unexpected FPM relay startup error")
