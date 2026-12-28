@@ -9,6 +9,15 @@ from typing import Any
 
 from dynamo.common.native_offloading import native_offloading_capacity
 
+# SGLang is optional during marker-only test collection.
+try:
+    from sglang.srt.configs.model_config import is_deepseek_v4
+
+    from dynamo.sglang._compat import get_sglang_model_config
+except ImportError:
+    is_deepseek_v4 = None
+    get_sglang_model_config = None
+
 
 @dataclass(frozen=True)
 class RuntimeCapacity:
@@ -250,12 +259,8 @@ def get_hicache_native_offloading_capacity(
             or (getattr(server_args, "dcp_size", 1) or 1) > 1
         ):
             return None
-        # Deferred to function body so pre-commit test collection can import
-        # `capacity` without sglang installed.
-        from sglang.srt.configs.model_config import is_deepseek_v4
-
-        from dynamo.sglang._compat import get_sglang_model_config
-
+        if is_deepseek_v4 is None or get_sglang_model_config is None:
+            return None
         # DeepSeek V4 sizes its host pool with a different page rule, so the
         # estimate below would overstate it. Omit capacity we cannot prove.
         if is_deepseek_v4(get_sglang_model_config(server_args).hf_config):
