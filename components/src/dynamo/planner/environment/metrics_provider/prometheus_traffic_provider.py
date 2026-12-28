@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from dataclasses import dataclass
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 from dynamo.planner.config.planner_config import PlannerConfig
+from dynamo.planner.core.live_signals import LiveSignals
 from dynamo.planner.core.types import TrafficObservation
 from dynamo.planner.environment.interface import (
     DeploymentStateSource,
@@ -16,6 +18,7 @@ from dynamo.planner.environment.interface import (
 )
 from dynamo.planner.environment.metrics_provider.interface import TrafficMetricsProvider
 from dynamo.planner.environment.state import DeploymentState
+from dynamo.planner.monitoring.burst_signals import PrometheusSignalFeeder
 from dynamo.planner.monitoring.traffic_metrics import Metrics, PrometheusAPIClient
 
 logger = logging.getLogger(__name__)
@@ -40,7 +43,10 @@ class PrometheusTrafficProvider(TrafficMetricsProvider):
         namespace_source: Optional[RuntimeNamespaceSource] = None,
     ) -> None:
         self._collection_lock = asyncio.Lock()
-        self._collection_task: Optional[asyncio.Task[Metrics]] = None
+        self._collection_task: Optional[asyncio.Task[Any]] = None
+        # Feeder of the frontend series the burst_scaling options read;
+        # built on first use.
+        self._signal_feeder: Optional[PrometheusSignalFeeder] = None
         self.config = config
         self.state_source = state_source
         self.metrics_state = metrics_state
@@ -138,9 +144,34 @@ class PrometheusTrafficProvider(TrafficMetricsProvider):
             return await asyncio.shield(task)
 
     @staticmethod
-    def _collection_done(task: asyncio.Task[Metrics]) -> None:
+    def _collection_done(task: asyncio.Task[Any]) -> None:
         if not task.cancelled():
             task.exception()
+
+    async def refresh_live_signals(self) -> Optional[LiveSignals]:
+        """Read the frontend series the ``burst_scaling`` options use up to
+        now. None when no option needs them. A failed query leaves the
+        series as they were; they turn stale and the options stand down."""
+        if not self.config.burst_scaling.enabled:
+            self._signal_feeder = None
+            return None
+        async with self._collection_lock:
+            # As _collect_metrics: never share the session with a query that
+            # is still running in a thread.
+            if self._collection_task is not None:
+                await asyncio.wait({self._collection_task})
+            if self._signal_feeder is None:
+                self._signal_feeder = PrometheusSignalFeeder(
+                    self.config, self.prometheus_traffic_client.prom
+                )
+            feeder = self._signal_feeder
+            model_name = self._model_name(self.state_source.deployment_state())
+            task = asyncio.create_task(
+                asyncio.to_thread(feeder.refresh, time.time(), model_name)
+            )
+            self._collection_task = task
+            task.add_done_callback(self._collection_done)
+            return await asyncio.shield(task)
 
     def _query_context(self) -> Optional[_QueryContext]:
         state = self.state_source.deployment_state()

@@ -41,7 +41,6 @@ use pythonize::{depythonize, pythonize};
 
 use crate::ModelInput;
 use crate::context::Context as PyContext;
-use crate::errors::{http_like_error_to_dynamo, py_exception_to_backend_error};
 use crate::llm::kv::KvEventPublisher as PyKvEventPublisher;
 use crate::llm::preprocessor::{MediaDecoder, MediaFetcher};
 use crate::to_pyerr;
@@ -131,7 +130,7 @@ fn _run_vllm_sidecar(py: Python<'_>, argv: Option<Vec<String>>) -> PyResult<()> 
     let bootstrap =
         dynamo_vllm_sidecar::try_from_args_async(cli_argv).map_err(sidecar_startup_to_pyerr)?;
 
-    py.detach(move || dynamo_sidecar_common::run(bootstrap))
+    py.detach(move || dynamo_sidecar_common::run_engine(bootstrap))
         .map_err(sidecar_run_to_pyerr)
 }
 
@@ -1703,50 +1702,5 @@ where
 /// subclasses go through the shared mapping table; built-in Python
 /// exceptions fall back to the closest category.
 fn py_err_to_dynamo(err: PyErr) -> DynamoError {
-    Python::attach(|py| {
-        if let Some((backend, message)) = py_exception_to_backend_error(py, &err) {
-            let mut builder = DynamoError::builder()
-                .error_type(ErrorType::Backend(backend))
-                .message(message.clone());
-            if backend == BackendError::InvalidArgument {
-                builder = builder.public_message(message);
-            }
-            return builder.build();
-        }
-
-        if let Some(error) = http_like_error_to_dynamo(py, &err) {
-            return error;
-        }
-
-        if err.is_instance_of::<pyo3::exceptions::PyGeneratorExit>(py) {
-            return DynamoError::builder()
-                .error_type(ErrorType::Backend(BackendError::EngineShutdown))
-                .message("engine shutting down")
-                .build();
-        }
-
-        let backend = if err.is_instance_of::<pyo3::exceptions::PyValueError>(py)
-            || err.is_instance_of::<pyo3::exceptions::PyTypeError>(py)
-        {
-            BackendError::InvalidArgument
-        } else if err.is_instance_of::<pyo3::exceptions::PyTimeoutError>(py) {
-            BackendError::ConnectionTimeout
-        } else if err.is_instance_of::<pyo3::exceptions::PyConnectionRefusedError>(py) {
-            BackendError::CannotConnect
-        } else if err.is_instance_of::<pyo3::exceptions::PyConnectionResetError>(py)
-            || err.is_instance_of::<pyo3::exceptions::PyBrokenPipeError>(py)
-            || err.is_instance_of::<pyo3::exceptions::PyConnectionError>(py)
-        {
-            BackendError::Disconnected
-        } else if err.is_instance_of::<pyo3::exceptions::asyncio::CancelledError>(py) {
-            BackendError::Cancelled
-        } else {
-            BackendError::Unknown
-        };
-
-        DynamoError::builder()
-            .error_type(ErrorType::Backend(backend))
-            .message(err.to_string())
-            .build()
-    })
+    Python::attach(|py| crate::engine::python_exception_to_dynamo(py, &err))
 }

@@ -41,9 +41,7 @@ impl RoutingPoolRegistration {
             key,
             location,
             model: String::new(),
-            capabilities: Vec::new(),
             frontends,
-            capacity: Vec::new(),
         };
         let follow = tokio::spawn(follow_topology(
             template,
@@ -177,7 +175,6 @@ mod tests {
             missing_roles: Vec::new(),
             members: Vec::new(),
             duplicate_role_endpoints: Vec::new(),
-            legacy_fallback_active: false,
             adapters: Vec::new(),
         }
     }
@@ -198,9 +195,7 @@ mod tests {
                 datacenter: None,
             },
             model: String::new(),
-            capabilities: Vec::new(),
             frontends: vec![Url::parse("http://blue-frontend:8000/").unwrap()],
-            capacity: Vec::new(),
         }
     }
 

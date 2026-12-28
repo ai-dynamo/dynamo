@@ -6,21 +6,12 @@ use serde::Deserializer;
 use serde::Serialize;
 use serde::de::IgnoredAny;
 
-use dynamo_kv_hashing::multimodal::BlockExtraInfo;
-
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 pub(super) enum KvCacheEventTrailingField {
     Unsigned(u32),
     Text(String),
     Ignored(IgnoredAny),
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-pub(super) enum BlockStoredTrailingField {
-    BlockMmInfos(Vec<Option<BlockExtraInfo>>),
-    Common(KvCacheEventTrailingField),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,22 +97,4 @@ pub(crate) struct KvCacheEventMetadata {
     pub(crate) group_idx: Option<u32>,
     pub(crate) kv_cache_spec_kind: Option<KvCacheSpecKind>,
     pub(crate) kv_cache_spec_sliding_window: Option<u32>,
-}
-
-impl KvCacheEventMetadata {
-    pub(super) fn record_legacy_trailing(&mut self, trailing: KvCacheEventTrailingField) {
-        match trailing {
-            KvCacheEventTrailingField::Unsigned(value) => {
-                if self.group_idx.is_none() {
-                    self.group_idx = Some(value);
-                } else if self.kv_cache_spec_sliding_window.is_none() {
-                    self.kv_cache_spec_sliding_window = Some(value);
-                }
-            }
-            KvCacheEventTrailingField::Text(kind) => {
-                self.kv_cache_spec_kind = Some(KvCacheSpecKind::from_wire(&kind));
-            }
-            KvCacheEventTrailingField::Ignored(_) => {}
-        }
-    }
 }

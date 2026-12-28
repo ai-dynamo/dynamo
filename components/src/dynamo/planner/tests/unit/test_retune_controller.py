@@ -1030,14 +1030,13 @@ def test_router_domain_engine_requirements(retune, engine_kwargs, match):
 
 @pytest.mark.parametrize("written", [None, "ais", {"choices": ["ais"]}])
 def test_startup_ais_load_model_matches_a_written_ais(written):
-    # The startup KvRouterConfig serializes the AIS load model as "aic".
     engine = _engine(router_prefill_load_model="ais")
     assert engine.router_config["router_prefill_load_model"] == "ais"
     assert (
         json.loads(
             KvRouterConfig.from_json(json.dumps(engine.router_config)).to_json()
         )["router_prefill_load_model"]
-        == "aic"
+        == "ais"
     )
     router = dict(ROUTER)
     if written is not None:

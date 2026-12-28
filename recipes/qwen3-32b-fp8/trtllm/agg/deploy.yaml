@@ -90,7 +90,7 @@ spec:
               --extra-engine-args "${ENGINE_ARGS}" \
               --tensor-parallel-size 2 \
               --max-batch-size 96 \
-              --free-gpu-memory-fraction 0.9
+              --free-gpu-memory-fraction 0.7
           command:
           - /bin/sh
           - -c
