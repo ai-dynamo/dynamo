@@ -12,8 +12,8 @@ pub mod lora;
 mod model;
 pub use model::Model;
 pub use model::{
-    ChatEngineSelection, DecisionEngine, GenerateEngineSelection, SystemOneExecutionSelection,
-    SystemOneSelectionError,
+    ChatEngineSelection, DecisionEngine, GenerateEngineSelection, GenerateOutputParsing,
+    SystemOneExecutionSelection, SystemOneSelectionError,
 };
 
 mod model_manager;

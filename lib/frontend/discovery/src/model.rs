@@ -89,6 +89,24 @@ pub struct GenerateEngineSelection {
     pub image_routing: Option<Arc<GenerateImageRouting>>,
     /// What the worker set advertises to its `/generate` format.
     pub engine_info: serde_json::Value,
+    pub output_parsing: Option<Arc<GenerateOutputParsing>>,
+}
+
+/// The tokenizer and configured parser names from the selected worker set.
+pub struct GenerateOutputParsing {
+    pub tokenizer: dynamo_tokenizers::Tokenizer,
+    pub reasoning_parser: Option<String>,
+    pub tool_call_parser: Option<String>,
+}
+
+impl GenerateOutputParsing {
+    pub(super) fn new(tokenizer: dynamo_tokenizers::Tokenizer, card: &ModelDeploymentCard) -> Self {
+        Self {
+            tokenizer,
+            reasoning_parser: card.runtime_config.reasoning_parser.clone(),
+            tool_call_parser: card.runtime_config.tool_call_parser.clone(),
+        }
+    }
 }
 
 /// A chat engine and the policies advertised by the same WorkerSet.
@@ -877,6 +895,7 @@ impl Model {
                         .get(dynamo_model_card::local_model::runtime_config::GENERATE_ENGINE_INFO_RUNTIME_KEY)
                         .cloned()
                         .unwrap_or_default(),
+                    output_parsing: ws.generate_output_parsing.clone(),
                 })
         })
         .ok_or_else(|| self.engine_error(self.has_generate_engine_for_capability(capability)))
