@@ -103,6 +103,41 @@ def test_ceiling_rejects_breach():
     assert "ceiling" in (res.reject_message or "").lower()
 
 
+def test_above_ceiling_accepts_only_requests_that_free_gpus():
+    orch = _decider(max_total_gpus=12)
+    pools = _pools(default__a=(4, 4, 1), default__b=(4, 4, 1))
+
+    # 16 -> 13 GPUs: still above the ceiling, but closer to it.
+    assert _mediate(orch, "default/a", _targets(prefill=1), pools).approved
+    assert _mediate(orch, "default/a", _targets(prefill=1, decode=4), pools).approved
+
+    for targets in (
+        _targets(prefill=5),
+        _targets(prefill=4, decode=4),
+        _targets(prefill=1, decode=5),  # frees 2 GPUs, but starts a new Pod
+    ):
+        result = _mediate(orch, "default/b", targets, pools)
+        assert not result.approved
+        assert "exceeds ceiling (12)" in result.reject_message
+
+    # A pool that is not in the snapshot could be a scale-up.
+    prefill_only = _pools(default__a=(4, None, 1), default__b=(12, None, 1))
+    targets = _targets(prefill=2, decode=1)
+    assert not _mediate(orch, "default/a", targets, prefill_only).approved
+
+
+def test_zero_ceiling_forbids_scale_down():
+    orch = _decider(max_total_gpus=0)
+    pools = _pools(ns__a=(4, 4, 1))
+    assert not _mediate(orch, "ns/a", _targets(prefill=3), pools).approved
+
+
+def test_floor_holds_without_ceiling():
+    orch = _decider(min_total_gpus=6)
+    pools = _pools(ns__a=(3, 3, 1))
+    assert not _mediate(orch, "ns/a", _targets(prefill=2), pools).approved
+
+
 def test_floor_rejects_unpaired_scale_down():
     orch = _decider(max_total_gpus=6, min_total_gpus=6)
     pools = _pools(ns__a=(3, 3, 1))  # total 6

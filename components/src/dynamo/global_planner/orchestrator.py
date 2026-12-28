@@ -106,6 +106,7 @@ class Orchestrator:
     Budget enforcement:
     - ``max_total_gpus`` is a ceiling; scale-ups that would exceed it are
       rejected unless a cached opposite-direction intent can be paired.
+      While the total is above it, requests that only scale down are accepted.
     - ``min_total_gpus`` is a floor; scale-downs that would drop below it are
       denied unless a cached opposite-direction intent from another participant
       can be paired with them (intra- or cross-participant).
@@ -556,11 +557,20 @@ class Orchestrator:
         standalone_ok, standalone_reason = self._bounds_for_total(
             total_standalone, internally_paired, standalone_tolerance
         )
+        only_frees = net_delta < 0 and all(
+            (pool := pools.get(t.sub_component_type.value)) is not None
+            and t.desired_replicas <= pool.current_replicas
+            for t in targets
+        )
+        if only_frees and 0 < self.max_total_gpus < total_standalone:
+            # Already above the ceiling: accept each step down, because no
+            # single deployment may be able to free enough GPUs at once.
+            # A ceiling of 0 forbids all scaling, so it stays strict.
+            standalone_ok = True
 
         # TODO(global-planner): Rework boundary and partner selection to allow
-        # monotonic recovery from an already-out-of-bounds state, compute
-        # tolerance only from selected pools, and prefer an already-valid
-        # standalone request.
+        # monotonic recovery from below the floor, compute tolerance only from
+        # selected pools, and prefer an already-valid standalone request.
         # Multi-partner packing: pack as many opposite-direction cached intents
         # as fit within the band, partially consuming one over-sized candidate if
         # needed.
