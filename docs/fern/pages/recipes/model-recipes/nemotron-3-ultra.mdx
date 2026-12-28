@@ -157,14 +157,13 @@ kubectl get pods -n ${NAMESPACE} -w
 
 ## Smoke test
 
-Forward the selected deployment's frontend service. For aggregated GB300, use
-`ultra-agg-gb300-256k-kv-router-frontend`.
-The following example uses H200 at 256K.
+For aggregated 256K serving, forward the frontend service for the GPU selected above.
+For other profiles, replace the service name with the frontend service for your deployment.
 
 ```bash
 kubectl port-forward \
-  svc/ultra-agg-h200-256k-kv-router-frontend 8000:8000 \
-  -n ${NAMESPACE}
+  "svc/ultra-agg-${GPU}-256k-kv-router-frontend" 8000:8000 \
+  -n "${NAMESPACE}"
 ```
 
 Verify model discovery and chat completions:
