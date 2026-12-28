@@ -429,114 +429,175 @@ def get_pareto_front(
     return pareto_front.sort_values(by=x_col).reset_index(drop=True)
 
 
+def _filter_by_sla_constraints(
+    pareto_df: pd.DataFrame,
+    constraints: list[tuple[str, float | None]],
+    top_n: int,
+) -> tuple[pd.DataFrame, bool] | None:
+    """Filter *pareto_df* by active ``(column, max_target)`` SLA constraints.
+
+    Returns ``(candidates_df, sla_exceeded)`` with a ``_sla_violation`` column
+    populated, or ``None`` if a required constraint column is missing or all
+    rows have non-finite values in active constraint columns.
+    """
+    active_constraints: list[tuple[str, float]] = [
+        (col, float(val)) for col, val in constraints if val is not None
+    ]
+    missing_cols = [
+        col for col, _ in active_constraints if col not in pareto_df.columns
+    ]
+    if missing_cols:
+        logger.warning(
+            "Pareto DataFrame is missing constraint column(s): %s.",
+            ", ".join(missing_cols),
+        )
+        return None
+
+    working_df = pareto_df.copy()
+    if active_constraints:
+        constraint_cols = [col for col, _ in active_constraints]
+        working_df[constraint_cols] = working_df[constraint_cols].replace(
+            [np.inf, -np.inf], np.nan
+        )
+        invalid_mask = working_df[constraint_cols].isna().any(axis=1)
+        if invalid_mask.any():
+            logger.info(
+                "Dropping %d Pareto configs with non-finite %s values.",
+                int(invalid_mask.sum()),
+                ", ".join(constraint_cols),
+            )
+            working_df = working_df.loc[~invalid_mask].copy()
+        if working_df.empty:
+            return pd.DataFrame(), False
+
+    if not active_constraints:
+        working_df["_sla_violation"] = 0.0
+        return working_df, False
+
+    feasible_mask = pd.Series(True, index=working_df.index)
+    for col, target in active_constraints:
+        feasible_mask &= working_df[col] <= target
+
+    candidates = working_df.loc[feasible_mask].copy()
+    if not candidates.empty:
+        candidates["_sla_violation"] = 0.0
+        return candidates, False
+
+    constraint_desc = " and ".join(
+        f"{col} <= {target}" for col, target in active_constraints
+    )
+    logger.info(
+        "No config found with %s. Returning top-%d closest configs.",
+        constraint_desc,
+        top_n,
+    )
+    candidates = working_df
+    violation = pd.Series(0.0, index=candidates.index, dtype=float)
+    for col, target in active_constraints:
+        denom = abs(target) if target != 0 else 1.0
+        violation = violation + ((candidates[col] - target) / denom).clip(lower=0.0)
+    candidates["_sla_violation"] = violation
+    return candidates, True
+
+
 def _get_best_configs_under_constraint(
     total_gpus: int,
     pareto_df: pd.DataFrame,
-    target_value: float,
+    target_value: float | None,
     constraint_col: str,
     top_n: int = 1,
     group_by: str | None = None,
     *,
     secondary_sort_col: str | None = None,
     secondary_sort_ascending: bool = False,
+    extra_constraints: list[tuple[str, float | None]] | None = None,
 ) -> pd.DataFrame:
-    """Generic helper to rank configs under a scalar constraint."""
+    """Generic helper to rank configs under one or more scalar SLA constraints."""
     if pareto_df is None or pareto_df.empty:
         return pd.DataFrame()
 
-    if target_value is None:
-        logger.info(
-            "No target value provided for constraint column '%s'.", constraint_col
-        )
-        return pd.DataFrame()
-
-    if (
-        constraint_col not in pareto_df.columns
-        or "tokens/s/gpu" not in pareto_df.columns
-    ):
+    if "tokens/s/gpu" not in pareto_df.columns:
         logger.warning(
-            "Pareto DataFrame for constraint evaluation is missing '%s' or 'tokens/s/gpu' columns.",
-            constraint_col,
+            "Pareto DataFrame for constraint evaluation is missing 'tokens/s/gpu' column."
         )
         return pd.DataFrame()
-
-    candidate_configs = pareto_df[pareto_df[constraint_col] <= target_value].copy()
 
     if top_n < 1:
         logger.error("top_n is less than 1")
         return pd.DataFrame()
 
+    constraints: list[tuple[str, float | None]] = [
+        *(extra_constraints or []),
+        (constraint_col, target_value),
+    ]
+    filtered = _filter_by_sla_constraints(pareto_df, constraints, top_n)
+    if filtered is None:
+        return pd.DataFrame()
+    candidate_configs, sla_exceeded = filtered
     if candidate_configs.empty:
-        # No config meets the constraint strictly -- fall back to closest matches.
-        logger.info(
-            "No config found with %s <= %s. Returning top-%d closest configs.",
-            constraint_col,
-            target_value,
-            top_n,
-        )
-        candidate_configs = pareto_df.copy()
-        candidate_configs["_sla_exceeded"] = True
-    else:
-        candidate_configs["_sla_exceeded"] = False
+        return pd.DataFrame()
 
-    candidate_configs["tokens/s/gpu_cluster"] = (
-        candidate_configs["tokens/s/gpu"]
-        * (total_gpus // candidate_configs["num_total_gpus"])
-        * candidate_configs["num_total_gpus"]
-        / total_gpus
-    )
+    if total_gpus and total_gpus > 0:
+        candidate_configs["tokens/s/gpu_cluster"] = (
+            candidate_configs["tokens/s/gpu"]
+            * (total_gpus // candidate_configs["num_total_gpus"])
+            * candidate_configs["num_total_gpus"]
+            / total_gpus
+        )
+    else:
+        candidate_configs["tokens/s/gpu_cluster"] = candidate_configs["tokens/s/gpu"]
+
     candidate_configs.replace([np.inf, -np.inf], np.nan, inplace=True)
-    finite_value_cols = [constraint_col, "tokens/s/gpu_cluster"]
-    invalid_value_mask = candidate_configs[finite_value_cols].isna().any(axis=1)
+    invalid_value_mask = candidate_configs["tokens/s/gpu_cluster"].isna()
     if invalid_value_mask.any():
         logger.info(
-            "Dropping %d Pareto configs with non-finite %s or tokens/s/gpu_cluster values.",
+            "Dropping %d Pareto configs with non-finite tokens/s/gpu_cluster values.",
             int(invalid_value_mask.sum()),
-            constraint_col,
         )
         candidate_configs = candidate_configs.loc[~invalid_value_mask].copy()
 
     if candidate_configs.empty:
         return pd.DataFrame()
 
-    if group_by is not None and group_by in candidate_configs.columns:
-        top_indexes = (
-            candidate_configs.groupby(group_by)["tokens/s/gpu_cluster"]
-            .idxmax()
-            .dropna()
-        )
-        if top_indexes.empty:
-            return pd.DataFrame()
-        candidate_configs = candidate_configs.loc[top_indexes]
-
-    if candidate_configs["_sla_exceeded"].all():
-        # All configs exceed the SLA -- sort by closest to target
-        sort_columns = [constraint_col]
-        sort_ascending = [True]
+    if sla_exceeded:
+        # All configs exceed at least one SLA target -- sort by closest to targets,
+        # breaking ties by cluster throughput.
+        sort_columns = ["_sla_violation", "tokens/s/gpu_cluster"]
+        sort_ascending = [True, False]
     else:
         sort_columns = ["tokens/s/gpu_cluster"]
         sort_ascending = [False]
         if secondary_sort_col and secondary_sort_col in candidate_configs.columns:
             sort_columns.append(secondary_sort_col)
             sort_ascending.append(secondary_sort_ascending)
+        if "tokens/s/gpu" not in sort_columns:
+            sort_columns.append("tokens/s/gpu")
+            sort_ascending.append(False)
+        if "ttft" in candidate_configs.columns and "ttft" not in sort_columns:
+            sort_columns.append("ttft")
+            sort_ascending.append(True)
 
-    candidate_configs = (
-        candidate_configs.sort_values(by=sort_columns, ascending=sort_ascending)
-        .head(top_n)
-        .reset_index(drop=True)
+    candidate_configs = candidate_configs.sort_values(
+        by=sort_columns, ascending=sort_ascending, kind="mergesort"
     )
-    candidate_configs = candidate_configs.drop(columns=["_sla_exceeded"])
+    if group_by is not None and group_by in candidate_configs.columns:
+        candidate_configs = candidate_configs.drop_duplicates(
+            subset=[group_by], keep="first"
+        )
+    candidate_configs = candidate_configs.head(top_n).reset_index(drop=True)
+    candidate_configs = candidate_configs.drop(columns=["_sla_violation"])
     return candidate_configs
 
 
 def get_best_configs_under_tpot_constraint(
     total_gpus: int,
     pareto_df: pd.DataFrame,
-    target_tpot: float,
+    target_tpot: float | None,
     top_n: int = 1,
     group_by: str | None = None,
+    target_ttft: float | None = None,
 ) -> pd.DataFrame:
-    """TPOT specific convenience wrapper."""
+    """TPOT (and optional TTFT) convenience wrapper."""
     return _get_best_configs_under_constraint(
         total_gpus=total_gpus,
         pareto_df=pareto_df,
@@ -546,13 +607,14 @@ def get_best_configs_under_tpot_constraint(
         group_by=group_by,
         secondary_sort_col="tokens/s/user",
         secondary_sort_ascending=False,
+        extra_constraints=[("ttft", target_ttft)] if target_ttft is not None else None,
     )
 
 
 def get_best_configs_under_request_latency_constraint(
     total_gpus: int,
     pareto_df: pd.DataFrame,
-    target_request_latency: float,
+    target_request_latency: float | None,
     top_n: int = 1,
     group_by: str | None = None,
 ) -> pd.DataFrame:
@@ -572,12 +634,13 @@ def get_best_configs_under_request_latency_constraint(
 def get_best_configs_for_target_load(
     pareto_df: pd.DataFrame,
     constraint_col: str,
-    constraint_value: float,
+    constraint_value: float | None,
     target_request_rate: float | None = None,
     target_concurrency: float | None = None,
     top_n: int = 5,
     max_total_gpus: int | None = None,
     group_by: str | None = None,
+    extra_constraints: list[tuple[str, float | None]] | None = None,
 ) -> pd.DataFrame:
     """Find configs that serve a target load with minimum GPUs under SLA.
 
@@ -589,9 +652,10 @@ def get_best_configs_for_target_load(
 
     Args:
         pareto_df: DataFrame from the sweep (agg or disagg).
-        constraint_col: SLA column to filter on (``"tpot"`` or
+        constraint_col: Primary SLA column to filter on (``"tpot"`` or
             ``"request_latency"``).
-        constraint_value: Maximum allowed value for *constraint_col*.
+        constraint_value: Maximum allowed value for *constraint_col*, or
+            ``None`` when unconstrained on *constraint_col*.
         target_request_rate: Target system request rate in req/s.
         target_concurrency: Target number of concurrent requests.
         top_n: Number of top configurations to return.
@@ -599,6 +663,9 @@ def get_best_configs_for_target_load(
         group_by: Optional column to group-by before ranking (takes best
             per group, same semantics as
             :func:`_get_best_configs_under_constraint`).
+        extra_constraints: Additional ``(column, max_target)`` SLA pairs
+            (such as ``[("ttft", target_ttft)]``) enforced alongside
+            *constraint_col*.
 
     Returns:
         DataFrame of top-N configs with added columns
@@ -615,25 +682,17 @@ def get_best_configs_for_target_load(
             "Exactly one of target_request_rate or target_concurrency must be provided."
         )
 
-    if constraint_col not in pareto_df.columns:
-        logger.warning(
-            "Pareto DataFrame is missing constraint column '%s'.", constraint_col
-        )
+    # 1. Filter by SLA constraints (fall back to closest if none meet all targets)
+    constraints: list[tuple[str, float | None]] = [
+        *(extra_constraints or []),
+        (constraint_col, constraint_value),
+    ]
+    filtered = _filter_by_sla_constraints(pareto_df, constraints, top_n)
+    if filtered is None:
         return pd.DataFrame()
-
-    # 1. Filter by SLA constraint (fall back to closest if none meet it)
-    candidates = pareto_df[pareto_df[constraint_col] <= constraint_value].copy()
+    candidates, sla_exceeded = filtered
     if candidates.empty:
-        logger.info(
-            "No config found with %s <= %s for load-match. Returning top-%d closest configs.",
-            constraint_col,
-            constraint_value,
-            top_n,
-        )
-        candidates = pareto_df.copy()
-        candidates["_sla_exceeded"] = True
-    else:
-        candidates["_sla_exceeded"] = False
+        return pd.DataFrame()
 
     # 2. Compute replicas needed per-row
     if has_rate:
@@ -668,7 +727,7 @@ def get_best_configs_for_target_load(
 
     # 4. GPU ceiling: prefer configs that fit; if none do, warn and cap to max_total_gpus
     gpu_capped = False
-    if max_total_gpus is not None and not candidates["_sla_exceeded"].all():
+    if max_total_gpus is not None and not sla_exceeded:
         fits = candidates[candidates["total_gpus_needed"] <= max_total_gpus]
         if fits.empty:
             logger.warning(
@@ -705,34 +764,31 @@ def get_best_configs_for_target_load(
         else:
             candidates = fits
 
-    # 5. Group-by (take best per group)
-    if group_by is not None and group_by in candidates.columns:
-        if candidates["_sla_exceeded"].all():
-            top_indexes = candidates.groupby(group_by)[constraint_col].idxmin()
-        elif gpu_capped:
-            top_indexes = candidates.groupby(group_by)["tokens/s/gpu_cluster"].idxmax()
-        else:
-            top_indexes = candidates.groupby(group_by)["total_gpus_needed"].idxmin()
-        candidates = candidates.loc[top_indexes]
-
-    # 6. Rank
-    if candidates["_sla_exceeded"].all():
-        # Sort by closest to SLA target
-        sort_cols = [constraint_col]
-        sort_asc = [True]
+    # 5. Rank and deduplicate per group
+    if sla_exceeded:
+        # Sort by closest to SLA target(s), breaking ties by fewer GPUs / higher efficiency
+        sort_cols = ["_sla_violation", "total_gpus_needed", "tokens/s/gpu"]
+        sort_asc = [True, True, False]
     elif gpu_capped:
         # GPU budget exceeded: maximize throughput with available GPUs
-        sort_cols = ["tokens/s/gpu_cluster"]
-        sort_asc = [False]
+        sort_cols = ["tokens/s/gpu_cluster", "tokens/s/gpu"]
+        sort_asc = [False, False]
+        if "ttft" in candidates.columns:
+            sort_cols.append("ttft")
+            sort_asc.append(True)
     else:
         # Normal load-match: fewest GPUs first, tiebreak by higher tokens/s/gpu
         sort_cols = ["total_gpus_needed", "tokens/s/gpu"]
         sort_asc = [True, False]
+        if "ttft" in candidates.columns:
+            sort_cols.append("ttft")
+            sort_asc.append(True)
 
-    candidates = (
-        candidates.sort_values(by=sort_cols, ascending=sort_asc)
-        .head(top_n)
-        .reset_index(drop=True)
+    candidates = candidates.sort_values(
+        by=sort_cols, ascending=sort_asc, kind="mergesort"
     )
-    candidates = candidates.drop(columns=["_sla_exceeded"], errors="ignore")
+    if group_by is not None and group_by in candidates.columns:
+        candidates = candidates.drop_duplicates(subset=[group_by], keep="first")
+    candidates = candidates.head(top_n).reset_index(drop=True)
+    candidates = candidates.drop(columns=["_sla_violation"], errors="ignore")
     return candidates

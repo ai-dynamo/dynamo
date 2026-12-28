@@ -361,8 +361,8 @@ def _pick_thorough_best_config(
     prefill_df: pd.DataFrame,
     decode_df: pd.DataFrame,
     picking_mode: str,
-    target_ttft: float,
-    target_tpot: float,
+    target_ttft: float | None,
+    target_tpot: float | None,
     request_latency: float | None,
     total_gpus: int,
     dgdr: DynamoGraphDeploymentRequestSpec,
@@ -382,7 +382,10 @@ def _pick_thorough_best_config(
         if request_latency is not None:
             lm_kwargs["target_request_latency"] = request_latency
         else:
-            lm_kwargs["target_tpot"] = target_tpot
+            if target_ttft is not None:
+                lm_kwargs["target_ttft"] = target_ttft
+            if target_tpot is not None:
+                lm_kwargs["target_tpot"] = target_tpot
         if dgdr.workload and dgdr.workload.requestRate is not None:
             lm_kwargs["target_request_rate"] = dgdr.workload.requestRate
         if dgdr.workload and dgdr.workload.concurrency is not None:
@@ -391,7 +394,9 @@ def _pick_thorough_best_config(
             lm_kwargs["max_total_gpus"] = total_gpus
         return pick_load_match(**lm_kwargs)
     else:
-        disagg_df = build_disagg_df_from_static(prefill_df, decode_df)
+        disagg_df = _layouts_within_budget(
+            build_disagg_df_from_static(prefill_df, decode_df), total_gpus
+        )
         pk_kwargs: dict = {
             "pareto_df": disagg_df,
             "total_gpus": total_gpus,
@@ -401,7 +406,10 @@ def _pick_thorough_best_config(
         if request_latency is not None:
             pk_kwargs["target_request_latency"] = request_latency
         else:
-            pk_kwargs["target_tpot"] = target_tpot
+            if target_ttft is not None:
+                pk_kwargs["target_ttft"] = target_ttft
+            if target_tpot is not None:
+                pk_kwargs["target_tpot"] = target_tpot
         return pick_default(**pk_kwargs)
 
 
