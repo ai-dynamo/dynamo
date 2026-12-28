@@ -113,14 +113,9 @@ impl RequestIndex {
         }
     }
 
-    pub(super) fn remove_worker_requests(&self, worker: WorkerWithDpRank) {
-        let request_ids: Vec<_> = self
-            .request_to_booking
-            .iter()
-            .filter(|entry| entry.value().booking.worker == worker)
-            .map(|entry| entry.key().clone())
-            .collect();
-        self.remove_requests_if_worker(worker, &request_ids);
+    pub(super) fn retain_workers(&self, mut keep: impl FnMut(WorkerWithDpRank) -> bool) {
+        self.request_to_booking
+            .retain(|_, entry| keep(entry.booking.worker));
     }
 
     #[cfg(any(test, feature = "testing"))]
@@ -188,7 +183,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_worker_requests_keeps_other_workers() {
+    fn retain_workers_keeps_other_workers() {
         let index = RequestIndex::default();
         let worker_a = WorkerWithDpRank::new(1, 0);
         let worker_b = WorkerWithDpRank::new(2, 0);
@@ -196,7 +191,7 @@ mod tests {
         index.set_request("req-b".to_string(), worker_b);
         index.set_request("req-c".to_string(), worker_a);
 
-        index.remove_worker_requests(worker_a);
+        index.retain_workers(|worker| worker != worker_a);
         assert_eq!(index.worker_for("req-a"), None);
         assert_eq!(index.worker_for("req-c"), None);
         assert_eq!(index.worker_for("req-b"), Some(worker_b));
