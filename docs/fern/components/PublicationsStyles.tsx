@@ -125,9 +125,10 @@ const PUBLICATIONS_CSS = `
   opacity: 0.5;
 }
 
-/* The arrow rides with the closing word. Inline alone is not enough: on a title
-   whose last line is full, the arrow is its own break opportunity and wraps to
-   a line by itself. */
+/* The arrow rides with the last two characters of the title. Inline alone is
+   not enough: on a title whose last line is full, the arrow is its own break
+   opportunity and wraps to a line by itself. Latin words still wrap whole,
+   since there is no break opportunity inside them. */
 .dynamo-pubs__title-end {
   white-space: nowrap;
 }

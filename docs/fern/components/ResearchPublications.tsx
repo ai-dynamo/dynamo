@@ -28,9 +28,9 @@ import { ExternalMark } from "./PublicationsStyles";
 
 function ResearchCard({ paper }: { paper: ResearchPaper }) {
   const { title, url, org, venue, date } = paper;
-  const words = title.trim().split(/\s+/);
-  const lastWord = words.pop() ?? "";
-  const leadingWords = words.join(" ");
+  const text = title.trim();
+  const titleStart = text.slice(0, -2);
+  const titleEnd = text.slice(-2);
   return (
     <a
       className="dynamo-pubs__card"
@@ -44,9 +44,9 @@ function ResearchCard({ paper }: { paper: ResearchPaper }) {
         <span className="dynamo-pubs__date">{date}</span>
       </span>
       <span className="dynamo-pubs__title">
-        {leadingWords ? `${leadingWords} ` : ""}
+        {titleStart}
         <span className="dynamo-pubs__title-end">
-          {lastWord}
+          {titleEnd}
           <ExternalMark />
         </span>
       </span>
