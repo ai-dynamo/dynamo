@@ -6275,8 +6275,8 @@ async fn session_binding_reports_the_live_worker_of_a_serving_request() {
                     .unwrap()
                     .unwrap()
             });
-        let lookup =
-            crate::session_affinity::serving_affinity_id(&SessionAffinityId::new(session), parent);
+        let lookup = crate::session_affinity::serving_affinity_override(parent)
+            .unwrap_or_else(|| SessionAffinityId::new(session));
         assert_eq!(lookup, *bound_under);
 
         assert_eq!(host.session_binding(&lookup), None);
@@ -6289,6 +6289,30 @@ async fn session_binding_reports_the_live_worker_of_a_serving_request() {
     bind_affinity_target(&host, &stale, AffinityTarget::worker(worker_id + 1)).await;
     assert_eq!(host.session_binding(&stale), None);
 
+    runtime.shutdown();
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn session_binding_soft_mode_rejects_overloaded_and_inhibited_workers() {
+    let (runtime, mut host) = affinity_mode_host("session-binding-availability").await;
+    let worker_id = host.available_worker_ids().into_iter().next().unwrap();
+    let session = SessionAffinityId::new("availability");
+    let target = AffinityTarget::worker(worker_id);
+    bind_affinity_target(&host, &session, target).await;
+    host.session_affinity_mode = SessionAffinityMode::Soft;
+    assert_eq!(host.session_binding(&session), Some(target));
+
+    host.inner.client.set_overloaded_instances(&[worker_id]);
+    assert_eq!(host.session_binding(&session), None);
+    host.session_affinity_mode = SessionAffinityMode::Hard;
+    assert_eq!(host.session_binding(&session), Some(target));
+
+    host.inner.client.set_overloaded_instances(&[]);
+    host.inner.client.report_instance_down(worker_id);
+    assert_eq!(host.session_binding(&session), Some(target));
+    host.session_affinity_mode = SessionAffinityMode::Soft;
+    assert_eq!(host.session_binding(&session), None);
     runtime.shutdown();
 }
 

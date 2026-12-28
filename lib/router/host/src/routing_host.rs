@@ -36,7 +36,7 @@ use crate::{
     request_lease::RequestAttemptRelease,
     session_affinity::{
         AffinityCoordinator, AffinityTarget, Hold, SessionAffinityMode, affinity_id,
-        explicit_target, from_table, invalid_argument, subagent_group_affinity_id,
+        explicit_target, from_table, invalid_argument, serving_affinity_override,
     },
     to_worker_selection_session_context,
 };
@@ -477,11 +477,11 @@ impl RoutingHost {
             if parent.is_empty() || parent == agent.session_id.trim() {
                 return None;
             }
-            parent.to_owned()
+            SessionAffinityId::new(parent)
         } else {
-            subagent_group_affinity_id(parent_session_id)
+            serving_affinity_override(Some(parent_session_id))?
         };
-        Some(Arc::new(SessionAffinityId::new(binding_id)))
+        Some(Arc::new(binding_id))
     }
 
     /// The worker accepted the send: tell the guard, then bind the held session
@@ -568,13 +568,19 @@ impl RoutingHost {
         (start..end).contains(&dp_rank)
     }
 
+    /// Whether this host maintains session bindings.
+    pub fn has_session_affinity(&self) -> bool {
+        self.affinity.is_some()
+    }
+
     /// The worker a serving request of `session_id` is bound to on this host: its binding is
-    /// unexpired and the worker is still a discovered member. Read-only: it takes no hold and
-    /// refreshes nothing.
+    /// unexpired and the worker is still discovered (and free in soft mode).
+    /// Read-only: it takes no hold and refreshes nothing.
     ///
     /// Discovery asks this before it picks a worker set, so that a session with a worker
-    /// stays on that worker's set while several sets serve one model. Pass the id from
-    /// [`serving_affinity_id`](crate::session_affinity::serving_affinity_id).
+    /// stays on that worker's set while several sets serve one model. Apply
+    /// [`serving_affinity_override`](crate::session_affinity::serving_affinity_override)
+    /// to subagent requests before looking up their binding.
     pub fn session_binding(&self, session_id: &SessionAffinityId) -> Option<AffinityTarget> {
         let target = self
             .affinity
@@ -582,7 +588,11 @@ impl RoutingHost {
             .peek_target(session_id)
             .ok()
             .flatten()?;
-        self.affinity_target_is_valid(target).then_some(target)
+        let available = match self.session_affinity_mode {
+            SessionAffinityMode::Hard => true,
+            SessionAffinityMode::Soft => self.inner.client.is_instance_free(target.worker_id),
+        };
+        (available && self.affinity_target_is_valid(target)).then_some(target)
     }
 
     /// Take a session-affinity slot under the same cleanup policy as every other

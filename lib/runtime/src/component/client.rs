@@ -652,6 +652,15 @@ impl Client {
             .is_ok()
     }
 
+    /// Whether an instance is routable and neither overloaded nor locally inhibited.
+    pub fn is_instance_free(&self, instance_id: u64) -> bool {
+        self.routing_instances
+            .snapshot()
+            .free_ids()
+            .binary_search(&instance_id)
+            .is_ok()
+    }
+
     pub fn instance_ids_avail(&self) -> Vec<u64> {
         self.routing_instances.routable_ids()
     }

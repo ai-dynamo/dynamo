@@ -6,9 +6,9 @@ use std::{
     sync::{Arc, OnceLock, Weak},
 };
 
+use crate::model::SessionLookup;
 use arc_swap::ArcSwap;
 use dashmap::{DashMap, mapref::entry::Entry};
-use dynamo_frontend_protocols::nvext::SessionAffinityId;
 use dynamo_kv_hints::KvTransferEnforcement;
 use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_kv_router::plugins::worker_selection::WorkerInputs;
@@ -1590,7 +1590,7 @@ impl ModelManager {
     pub fn get_chat_completions_selection(
         &self,
         model: &str,
-        session: Option<&SessionAffinityId>,
+        session: Option<SessionLookup<'_>>,
     ) -> Result<(String, ChatEngineSelection), ModelManagerError> {
         let catalog = self.catalog.load();
         let canonical = catalog
@@ -1610,7 +1610,7 @@ impl ModelManager {
         &self,
         model: &str,
         capability: &str,
-        session: Option<&SessionAffinityId>,
+        session: Option<SessionLookup<'_>>,
     ) -> Result<Option<(String, ChatEngineSelection)>, ModelManagerError> {
         let catalog = self.catalog.load();
         let canonical = catalog
@@ -1629,7 +1629,7 @@ impl ModelManager {
     pub fn get_completions_engine_with_parsing(
         &self,
         model: &str,
-        session: Option<&SessionAffinityId>,
+        session: Option<SessionLookup<'_>>,
     ) -> Result<
         (
             OpenAICompletionsStreamingEngine,
@@ -1642,7 +1642,7 @@ impl ModelManager {
             .models
             .get(model)
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_completions_engine_for_session(session)
+            .get_completions_engine_with_parsing(session)
     }
 
     pub fn get_generate_engine_with_parsing(

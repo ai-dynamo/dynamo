@@ -45,6 +45,9 @@ use crate::types::{
     },
 };
 
+/// Resolve the request's affinity key only when multiple eligible sets use affinity.
+pub type SessionLookup<'a> = &'a (dyn Fn() -> Option<SessionAffinityId> + Sync);
+
 /// Per-worker-type detail within a namespace: how many workers of this type are
 /// live and what peer types it depends on (DNF — a list of alternative AND-sets).
 #[derive(Debug, Clone, Serialize)]
@@ -1007,7 +1010,7 @@ impl Model {
     /// session's worker is selected when one does.
     pub(crate) fn get_chat_engine_with_image_policy(
         &self,
-        session: Option<&SessionAffinityId>,
+        session: Option<SessionLookup<'_>>,
     ) -> Result<ChatEngineSelection, ModelManagerError> {
         self.get_chat_engine_with_image_policy_for_capability(None, session)?
             .ok_or_else(|| self.engine_error(self.has_chat_engine()))
@@ -1016,7 +1019,7 @@ impl Model {
     pub(crate) fn get_chat_engine_with_image_policy_for_capability(
         &self,
         capability: Option<&str>,
-        session: Option<&SessionAffinityId>,
+        session: Option<SessionLookup<'_>>,
     ) -> Result<Option<ChatEngineSelection>, ModelManagerError> {
         if let Some(capability) = capability
             && !self.has_chat_engine_for_capability(capability)
@@ -1063,17 +1066,11 @@ impl Model {
             .map(|selection| (selection.engine, selection.parsing_options)))
     }
 
-    pub fn get_completions_engine_with_parsing(
-        &self,
-    ) -> Result<(OpenAICompletionsStreamingEngine, ParsingOptions), ModelManagerError> {
-        self.get_completions_engine_for_session(None)
-    }
-
     /// Select a completions engine for a request of `session`, from the WorkerSet that
     /// holds the session's worker when one does.
-    pub(crate) fn get_completions_engine_for_session(
+    pub fn get_completions_engine_with_parsing(
         &self,
-        session: Option<&SessionAffinityId>,
+        session: Option<SessionLookup<'_>>,
     ) -> Result<(OpenAICompletionsStreamingEngine, ParsingOptions), ModelManagerError> {
         self.select_worker_set_for_session(
             session,
@@ -1182,28 +1179,13 @@ impl Model {
         F: Fn(&WorkerSet) -> Option<T>,
         C: Fn(&WorkerSet) -> usize,
     {
-        self.select_worker_set_with_projection(extract, count_workers, |value, _| value)
+        self.select_worker_set_for_session(None, extract, count_workers, |value, _| value)
     }
 
-    pub(crate) fn select_worker_set_with_projection<T, U, F, C, M>(
-        &self,
-        extract: F,
-        count_workers: C,
-        project: M,
-    ) -> Option<U>
-    where
-        F: Fn(&WorkerSet) -> Option<T>,
-        C: Fn(&WorkerSet) -> usize,
-        M: Fn(T, &WorkerSet) -> U,
-    {
-        self.select_worker_set_for_session(None, extract, count_workers, project)
-    }
-
-    /// [`Self::select_worker_set_with_projection`] for a request of `session`: an eligible
-    /// set that holds a live binding for the session is selected before any weighting.
+    /// Prefer an eligible set with a live session binding before weighted selection.
     pub(crate) fn select_worker_set_for_session<T, U, F, C, M>(
         &self,
-        session: Option<&SessionAffinityId>,
+        session: Option<SessionLookup<'_>>,
         extract: F,
         count_workers: C,
         project: M,
@@ -1223,7 +1205,7 @@ impl Model {
     fn select_worker_set_from_snapshot<T, U, F, C, M>(
         &self,
         worker_sets: &WorkerSetMap,
-        session: Option<&SessionAffinityId>,
+        session: Option<SessionLookup<'_>>,
         extract: F,
         count_workers: C,
         project: M,
@@ -1294,12 +1276,17 @@ impl Model {
         // it to another set and give it a second worker with a cold cache. Requests that
         // raced before the first binding can leave one in several sets; the lowest
         // worker id then wins, so the choice does not depend on the order of the sets.
-        if let Some(session) = session
-            && let Some((_, bound)) = eligible
+        if eligible
+            .iter()
+            .any(|(_, _, ws)| ws.session_bindings.is_some())
+            && let Some(session) = session.and_then(|lookup| lookup())
+            && let Some((_, _, bound)) = eligible
                 .iter()
                 .enumerate()
-                .filter_map(|(index, (_, _, ws))| Some((ws.session_worker(session)?, index)))
-                .min()
+                .filter_map(|(index, (_, _, ws))| {
+                    Some((ws.session_worker(&session)?, ws.namespace(), index))
+                })
+                .min_by_key(|(worker, namespace, _)| (*worker, *namespace))
         {
             let (val, _, ws) = eligible.swap_remove(bound);
             return Some(project(val, ws));
@@ -2982,9 +2969,12 @@ mod tests {
         let (old_engine, old_bindings, old_workers) = add_set("old", vec![1]);
         let (_new_engine, new_bindings, _new_workers) = add_set("new", (10..19).collect());
         let old_picks = |session: Option<&SessionAffinityId>| {
+            let lookup = || session.cloned();
             (0..ROUNDS)
                 .filter(|_| {
-                    let selected = model.get_chat_engine_with_image_policy(session).unwrap();
+                    let selected = model
+                        .get_chat_engine_with_image_policy(Some(&lookup))
+                        .unwrap();
                     Arc::ptr_eq(&selected.engine, &old_engine)
                 })
                 .count()
@@ -3013,6 +3003,87 @@ mod tests {
         old_bindings.bind(&session, 1);
         old_workers.send_replace(Vec::new());
         assert_eq!(old_picks(Some(&session)), 0);
+    }
+
+    #[test]
+    fn session_lookup_skips_single_set_and_disabled_affinity() {
+        let model = Model::new("llama".to_string());
+        let (mut first, _first_workers) =
+            ws_serving_role("a", "mdc", WorkerType::Aggregated, vec![], vec![1]);
+        Arc::get_mut(&mut first).unwrap().session_bindings =
+            Some(Arc::new(TestSessionBindings::default()));
+        model.add_worker_set("a".to_string(), first);
+        let lookup = || panic!("session lookup must not run on the fast path");
+        assert!(
+            model
+                .get_chat_engine_with_image_policy(Some(&lookup))
+                .is_ok()
+        );
+
+        let (empty, _empty_workers) =
+            ws_serving_role("empty", "mdc", WorkerType::Aggregated, vec![], vec![]);
+        model.add_worker_set("empty".to_string(), empty);
+        assert!(
+            model
+                .get_chat_engine_with_image_policy(Some(&lookup))
+                .is_ok()
+        );
+
+        let disabled = Model::new("llama".to_string());
+        let (first, _first_workers) =
+            ws_serving_role("a", "mdc", WorkerType::Aggregated, vec![], vec![1]);
+        let (second, second_workers) =
+            ws_serving_role("b", "mdc", WorkerType::Aggregated, vec![], vec![2]);
+        disabled.add_worker_set("a".to_string(), first);
+        disabled.add_worker_set("b".to_string(), second);
+        assert!(
+            disabled
+                .get_chat_engine_with_image_policy(Some(&lookup))
+                .is_ok()
+        );
+        second_workers.send_replace(vec![]);
+        assert!(
+            disabled
+                .get_chat_engine_with_image_policy(Some(&lookup))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn session_binding_ties_use_namespace_in_either_snapshot_order() {
+        let model = Model::new("llama".to_string());
+        let session = SessionAffinityId::new("tie");
+        let lookup = || Some(session.clone());
+        let (mut first, _first_workers) =
+            ws_serving_role("a", "mdc", WorkerType::Aggregated, vec![], vec![1]);
+        let (mut second, _second_workers) =
+            ws_serving_role("b", "mdc", WorkerType::Aggregated, vec![], vec![1]);
+        let bindings = Arc::new(TestSessionBindings::default());
+        bindings.bind(&session, 1);
+        Arc::get_mut(&mut first).unwrap().session_bindings = Some(bindings.clone());
+        Arc::get_mut(&mut second).unwrap().session_bindings = Some(bindings);
+        for sets in [[first.clone(), second.clone()], [second, first]] {
+            let mut snapshot = HashMap::from([
+                ("slot-1".to_string(), sets[0].clone()),
+                ("slot-2".to_string(), sets[1].clone()),
+            ]);
+            // Control value iteration order without relying on HashMap's seed.
+            for (slot, set) in snapshot.values_mut().zip(sets) {
+                *slot = set;
+            }
+            assert_eq!(
+                model
+                    .select_worker_set_from_snapshot(
+                        &snapshot,
+                        Some(&lookup),
+                        |_| Some(()),
+                        WorkerSet::worker_count,
+                        |_, ws| ws.namespace().to_owned(),
+                    )
+                    .as_deref(),
+                Some("a")
+            );
+        }
     }
 
     /// Build a WorkerSet with an explicit worker_type / needs, a live worker

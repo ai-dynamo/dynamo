@@ -294,8 +294,10 @@ pub(super) async fn build_preprocessed_routing_with_session_affinity_mode(
 
 impl PreprocessedRouting {
     /// The router that binds this set's sessions.
-    pub(super) fn session_bindings(&self) -> Arc<dyn super::worker_set::SessionBindings> {
-        self.routing_host.clone()
+    pub(super) fn session_bindings(&self) -> Option<Arc<dyn super::worker_set::SessionBindings>> {
+        self.routing_host
+            .has_session_affinity()
+            .then(|| self.routing_host.clone() as Arc<dyn super::worker_set::SessionBindings>)
     }
 
     /// The normal way to build an inference pipeline. Connect this directly to HTTP layer.

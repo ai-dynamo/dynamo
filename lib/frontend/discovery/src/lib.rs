@@ -12,7 +12,7 @@ pub mod lora;
 mod model;
 pub use model::Model;
 pub use model::{
-    ChatEngineSelection, DecisionEngine, GenerateEngineSelection, ModelReadiness,
+    ChatEngineSelection, DecisionEngine, GenerateEngineSelection, ModelReadiness, SessionLookup,
     SystemOneExecutionSelection, SystemOneSelectionError, WorkerSetReadiness,
 };
 

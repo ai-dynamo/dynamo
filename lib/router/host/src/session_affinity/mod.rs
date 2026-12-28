@@ -45,17 +45,10 @@ fn max_entries_from(raw: Result<String, VarError>) -> Result<usize, Error> {
     }
 }
 
-/// The id a decode or aggregated request without an explicit target binds under: the
-/// subagent group of its parent session when it has one, otherwise its own session.
-/// `RoutingHost::group_binding_id` applies the same rule at dispatch.
-pub fn serving_affinity_id(
-    session_id: &SessionAffinityId,
-    parent_session_id: Option<&str>,
-) -> SessionAffinityId {
-    match parent_session_id {
-        Some(parent) => SessionAffinityId::new(subagent_group_affinity_id(parent)),
-        None => session_id.clone(),
-    }
+/// Override a decode or aggregated session with its parent's subagent group.
+/// Requests without a parent keep their own session ID.
+pub fn serving_affinity_override(parent_session_id: Option<&str>) -> Option<SessionAffinityId> {
+    parent_session_id.map(|parent| SessionAffinityId::new(subagent_group_affinity_id(parent)))
 }
 
 pub async fn create_affinity_coordinator(

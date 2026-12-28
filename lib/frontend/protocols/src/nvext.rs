@@ -160,6 +160,34 @@ impl NvExt {
         })
     }
 
+    /// Whether this request explicitly selects a worker or data-parallel rank.
+    pub fn has_explicit_target(&self) -> bool {
+        let Self {
+            backend_instance_id,
+            prefill_worker_id,
+            decode_worker_id,
+            dp_rank,
+            prefill_dp_rank,
+            greed_sampling: _,
+            use_raw_prompt: _,
+            annotations: _,
+            token_data: _,
+            max_thinking_tokens: _,
+            cache_salt: _,
+            extra_fields: _,
+            metadata_upload: _,
+            agent_hints: _,
+            request_timestamp_ms: _,
+            routing_constraints: _,
+            router: _,
+        } = self;
+        backend_instance_id.is_some()
+            || prefill_worker_id.is_some()
+            || decode_worker_id.is_some()
+            || dp_rank.is_some()
+            || prefill_dp_rank.is_some()
+    }
+
     /// Return true when this envelope contains any field other than `cache_salt`.
     pub fn has_non_cache_salt_fields(&self) -> bool {
         let Self {

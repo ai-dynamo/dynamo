@@ -940,7 +940,7 @@ impl ModelWatcher {
 
             worker_set.session_bindings = preprocessed_routing
                 .as_ref()
-                .map(|routing| routing.session_bindings());
+                .and_then(|routing| routing.session_bindings());
 
             // Add chat engine only if the model supports chat
             if card.model_type.supports_chat() {

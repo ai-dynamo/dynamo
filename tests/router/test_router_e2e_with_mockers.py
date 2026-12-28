@@ -659,9 +659,10 @@ def test_mocker_session_affinity_across_worker_sets(
     # The initial set has its own stack so that the scenario can retire it while
     # the replacement set and the frontend keep running.
     with contextlib.ExitStack() as initial_stack:
-        initial_workers = initial_stack.enter_context(workers("a", NUM_MOCKERS))
+        initial_workers = initial_stack.enter_context(workers("a", 1))
         _test_session_affinity_across_worker_sets(
             initial_workers=initial_workers,
+            surviving_workers_factory=lambda: workers("a", 1),
             replacement_workers_factory=lambda: workers("b", NUM_MOCKERS + 1),
             retire_initial_workers=initial_stack.close,
             namespace_prefix=namespace_prefix,

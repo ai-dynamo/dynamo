@@ -739,6 +739,7 @@ def _test_session_affinity(
 
 def _test_session_affinity_across_worker_sets(
     initial_workers,
+    surviving_workers_factory: Callable[[], Any],
     replacement_workers_factory: Callable[[], Any],
     retire_initial_workers: Callable[[], None],
     namespace_prefix: str,
@@ -844,14 +845,27 @@ def _test_session_affinity_across_worker_sets(
                 bound = await send(client, session_id)
                 assert bound in initial_ids, (bound, initial_ids)
 
-                with replacement_workers_factory() as replacement_workers:
-                    assert replacement_workers.num_workers > len(initial_ids)
+                # Bind before adding a peer so every stale binding names the worker
+                # we retire, while its WorkerSet stays eligible through the peer.
+                stale_sessions = [f"stale-{uuid.uuid4()}" for _ in range(rounds)]
+                for stale_session in stale_sessions:
+                    assert await send(client, stale_session) == bound
+
+                with (
+                    surviving_workers_factory() as surviving_workers,
+                    replacement_workers_factory() as replacement_workers,
+                ):
+                    assert (
+                        replacement_workers.num_workers
+                        > len(initial_ids) + surviving_workers.num_workers
+                    )
                     replacement_ids = await worker_ids(replacement_workers)
                     assert replacement_ids.isdisjoint(initial_ids)
                     await wait_for_served_workers(
                         client,
                         {
-                            initial_workers.namespace: len(initial_ids),
+                            initial_workers.namespace: len(initial_ids)
+                            + surviving_workers.num_workers,
                             replacement_workers.namespace: len(replacement_ids),
                         },
                     )
@@ -869,21 +883,31 @@ def _test_session_affinity_across_worker_sets(
                         await send(client, f"new-{uuid.uuid4()}")
                         for _ in range(rounds * 2)
                     }
-                    assert new_sessions & initial_ids, new_sessions
+                    assert new_sessions - replacement_ids, new_sessions
                     assert new_sessions & replacement_ids, new_sessions
 
-                    # The session's worker leaves: it binds once to a replacement
-                    # worker and stays there.
+                    # Keep the old set eligible so stale-binding rejection, not
+                    # the single-set fast path, permits spillover to the new set.
                     retire_initial_workers()
                     await wait_for_served_workers(
                         client,
                         {
-                            initial_workers.namespace: 0,
+                            initial_workers.namespace: surviving_workers.num_workers,
                             replacement_workers.namespace: len(replacement_ids),
                         },
                     )
+                    rebound_workers = {
+                        await send(client, stale_session)
+                        for stale_session in stale_sessions
+                    }
+                    assert rebound_workers.isdisjoint(initial_ids), rebound_workers
+                    assert rebound_workers & replacement_ids, (
+                        "stale bindings kept sessions on the still-live old set",
+                        rebound_workers,
+                        replacement_ids,
+                    )
                     rebound = await send(client, session_id)
-                    assert rebound in replacement_ids, (rebound, replacement_ids)
+                    assert rebound not in initial_ids, (rebound, initial_ids)
                     served_by = [await send(client, session_id) for _ in range(rounds)]
                     assert served_by == [rebound] * rounds, (rebound, served_by)
 

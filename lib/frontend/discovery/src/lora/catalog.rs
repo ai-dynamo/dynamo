@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::model::SessionLookup;
 use crate::types::openai::completions::OpenAICompletionsStreamingEngine;
-use dynamo_frontend_protocols::nvext::SessionAffinityId;
 use dynamo_frontend_protocols::openai::ParsingOptions;
 use dynamo_lora::runtime::{
     RuntimeLoraConfig, RuntimeLoraError, RuntimeLoraSelection, resolve_runtime_lora_model,
@@ -159,7 +159,7 @@ pub fn chat_selection(
     catalog: &CommittedCatalog,
     name: &str,
     capability: Option<&str>,
-    session: Option<&SessionAffinityId>,
+    session: Option<SessionLookup<'_>>,
 ) -> Result<Option<(String, ChatEngineSelection)>, ModelManagerError> {
     let canonical = catalog.canonical_name(name);
     let model = catalog
@@ -201,7 +201,7 @@ pub fn chat_selection(
 pub fn completions_selection(
     catalog: &CommittedCatalog,
     name: &str,
-    session: Option<&SessionAffinityId>,
+    session: Option<SessionLookup<'_>>,
 ) -> Result<(OpenAICompletionsStreamingEngine, ParsingOptions), ModelManagerError> {
     let model = catalog
         .get_model(name)
