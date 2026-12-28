@@ -69,9 +69,11 @@ cluster.
 
 ### Aggregated vs Disaggregated Architecture
 
-AIConfigurator evaluates two deployment architectures and recommends the best one for your workload:
+AIConfigurator evaluates two deployment architectures and recommends the best one for your workload.
+The diagram shows example layouts on 8 GPUs; the walkthrough below reports the ranked results for its
+workload.
 
-![Aggregated, from the walkthrough's aggregated rank 1 on 8 GPUs: the frontend, with its router, sends each request to one of two TP4 workers, each running prefill and decode, and streams the tokens back. Disaggregated, from the disaggregated rank 1: the frontend sends the prompt to one of two TP2 prefill workers; the prefill worker hands the KV cache to one TP4 decode worker over NIXL; the decode worker generates the tokens, which stream back through the frontend.](../../../assets/img/simulation-agg-vs-disagg.svg)
+![Example layouts on 8 GPUs. Aggregated: the frontend, with its router, sends each request to one of two TP4 workers, each running prefill and decode, and streams the tokens back. Disaggregated: the frontend sends the prompt to one of two TP2 prefill workers; the prefill worker hands the KV cache to one TP4 decode worker over NIXL; the decode worker generates the tokens, which stream back through the frontend.](../../../assets/img/simulation-agg-vs-disagg.svg)
 
 ### When to Use Each Architecture
 
