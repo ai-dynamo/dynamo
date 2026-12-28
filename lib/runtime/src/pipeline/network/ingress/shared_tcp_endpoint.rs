@@ -14,7 +14,7 @@ use crate::metrics::work_handler_pool::{
 };
 use crate::pipeline::network::PushWorkHandler;
 use crate::{protocols::EndpointId, transports::tcp::instance_path};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use bytes::Bytes;
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
@@ -22,14 +22,13 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
 type BoxRead = Box<dyn AsyncRead + Unpin + Send>;
 type BoxWrite = Box<dyn AsyncWrite + Unpin + Send>;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
-use tokio_util::bytes::BytesMut;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
@@ -529,8 +528,6 @@ impl SharedTcpServer {
         engine_sem: Arc<Semaphore>,
         queue_capacity: usize,
     ) -> Result<()> {
-        use crate::pipeline::network::codec::{TcpRequestMessage, TcpResponseMessage};
-
         // Channel for sending responses to the write task (zero-copy Bytes)
         let (response_tx, response_rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
 
@@ -563,7 +560,9 @@ impl SharedTcpServer {
         engine_sem: Arc<Semaphore>,
         queue_capacity: usize,
     ) -> Result<()> {
-        use crate::pipeline::network::codec::{TcpResponseMessage, ZeroCopyTcpDecoder};
+        use crate::pipeline::network::codec::{
+            MessageTooLarge, TcpResponseMessage, ZeroCopyTcpDecoder,
+        };
 
         // Create zero-copy decoder with optimized buffer size
         let mut decoder = ZeroCopyTcpDecoder::new();
@@ -589,12 +588,22 @@ impl SharedTcpServer {
                 }
                 Err(e) => {
                     tracing::warn!("Failed to read TCP request: {e}");
-                    // Send error response
-                    let error_response =
-                        TcpResponseMessage::new(Bytes::from(format!("Read error: {}", e)));
-                    if let Ok(encoded) = error_response.encode() {
-                        let _ = response_tx.send(encoded);
+                    if let Some(size) = e
+                        .get_ref()
+                        .and_then(|cause| cause.downcast_ref::<MessageTooLarge>())
+                    {
+                        decoder.drain_frame(&mut read_half, size.total_len).await?;
+                        let prefix = crate::pipeline::network::ACK_REQUEST_TOO_LARGE_PREFIX;
+                        if !send_response(TcpResponseMessage::new(Bytes::from(format!(
+                            "{prefix} {e}"
+                        )))) {
+                            break;
+                        }
+                        continue;
                     }
+                    send_response(TcpResponseMessage::new(Bytes::from(format!(
+                        "Read error: {e}"
+                    ))));
                     return Err(e.into());
                 }
             };
@@ -637,8 +646,6 @@ impl SharedTcpServer {
                 Some(h) => h,
                 None => {
                     tracing::warn!("No handler found for endpoint: {endpoint_path}");
-                    // The client only treats this prefix as a rejection; any other reply is
-                    // read as a success ACK and it waits for a response stream that never opens.
                     let error_response = TcpResponseMessage::new(Bytes::from(format!(
                         "{} unknown endpoint {endpoint_path}",
                         crate::pipeline::network::ACK_UNAVAILABLE_PREFIX
@@ -822,18 +829,13 @@ mod tests {
     use crate::pipeline::network::ingress::unified_server::RequestPlaneServer;
     use crate::tls_utils::test_certs::self_signed_pair;
     use async_trait::async_trait;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
-    use tokio::time::Instant;
+    use tokio::io::AsyncReadExt;
 
     /// Mock handler that simulates slow request processing for testing
     struct SlowMockHandler {
-        /// Tracks if a request is currently being processed
-        request_in_flight: Arc<AtomicBool>,
         /// Notifies when request processing starts
         request_started: Arc<Notify>,
-        /// Notifies when request processing completes
-        request_completed: Arc<Notify>,
         /// Duration to simulate request processing
         processing_duration: Duration,
     }
@@ -841,9 +843,7 @@ mod tests {
     impl SlowMockHandler {
         fn new(processing_duration: Duration) -> Self {
             Self {
-                request_in_flight: Arc::new(AtomicBool::new(false)),
                 request_started: Arc::new(Notify::new()),
-                request_completed: Arc::new(Notify::new()),
                 processing_duration,
             }
         }
@@ -856,7 +856,6 @@ mod tests {
             _payload: Bytes,
             _request_id: Option<String>,
         ) -> Result<(), PipelineError> {
-            self.request_in_flight.store(true, Ordering::SeqCst);
             self.request_started.notify_one();
 
             tracing::debug!(
@@ -869,8 +868,6 @@ mod tests {
 
             tracing::debug!("SlowMockHandler: Request completed");
 
-            self.request_in_flight.store(false, Ordering::SeqCst);
-            self.request_completed.notify_one();
             Ok(())
         }
 
@@ -904,12 +901,6 @@ mod tests {
         // Create SharedTcpServer
         let server = SharedTcpServer::new(bind_addr, cancellation_token.clone()).unwrap();
 
-        // Create a handler that takes 1s to process requests
-        let handler = Arc::new(SlowMockHandler::new(Duration::from_secs(1)));
-        let request_started = handler.request_started.clone();
-        let request_completed = handler.request_completed.clone();
-        let request_in_flight = handler.request_in_flight.clone();
-
         // Register endpoint
         let endpoint_path = "test_endpoint".to_string();
         let system_health = ready_system_health();
@@ -917,7 +908,7 @@ mod tests {
         server
             .register_endpoint(
                 endpoint_path.clone(),
-                handler.clone() as Arc<dyn PushWorkHandler>,
+                Arc::new(SlowMockHandler::new(Duration::ZERO)),
                 1,
                 "test_namespace".to_string(),
                 "test_component".to_string(),
@@ -936,103 +927,120 @@ mod tests {
             .expect("Handler should be registered")
             .clone();
 
-        // Spawn a task that simulates an inflight request
-        let request_task = tokio::spawn({
-            let handler = handler.clone();
-            async move {
-                let payload = Bytes::from("test payload");
-                handler.handle_payload(payload, None).await
-            }
-        });
-
         // Increment inflight counter manually to simulate the request being tracked
         endpoint_handler.inflight.fetch_add(1, Ordering::SeqCst);
 
-        // Wait for request to start processing
-        tokio::select! {
-            _ = request_started.notified() => {
-                tracing::debug!("Request processing started");
-            }
-            _ = tokio::time::sleep(Duration::from_secs(2)) => {
-                panic!("Timeout waiting for request to start");
-            }
-        }
-
-        // Verify request is in flight
+        let unregister = server.unregister_endpoint("test_endpoint", 1);
+        tokio::pin!(unregister);
         assert!(
-            request_in_flight.load(Ordering::SeqCst),
-            "Request should be in flight"
-        );
-
-        // Now unregister the endpoint while request is inflight
-        let unregister_start = Instant::now();
-        tracing::debug!("Starting unregister_endpoint with inflight request");
-
-        // Spawn unregister in a separate task so we can monitor its behavior
-        let unregister_task = tokio::spawn({
-            let server = server.clone();
-            let endpoint_path = endpoint_path.clone();
-            async move {
-                server.remove_handler(&endpoint_path, "test_endpoint").await;
-                Instant::now()
-            }
-        });
-
-        // Give unregister a moment to remove handler and start waiting
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        // Verify that unregister_endpoint hasn't returned yet (it should be waiting)
-        assert!(
-            !unregister_task.is_finished(),
+            futures::poll!(unregister.as_mut()).is_pending(),
             "unregister_endpoint should still be waiting for inflight request"
         );
-
-        tracing::debug!("Verified unregister is waiting, now waiting for request to complete");
-
-        // Wait for the request to complete
-        tokio::select! {
-            _ = request_completed.notified() => {
-                tracing::debug!("Request completed");
-            }
-            _ = tokio::time::sleep(Duration::from_secs(2)) => {
-                panic!("Timeout waiting for request to complete");
-            }
-        }
 
         // Decrement inflight counter and notify (simulating what the real code does)
         endpoint_handler.inflight.fetch_sub(1, Ordering::SeqCst);
         endpoint_handler.notify.notify_one();
 
-        // Now wait for unregister to complete
-        let unregister_end = tokio::time::timeout(Duration::from_secs(2), unregister_task)
+        tokio::time::timeout(Duration::from_secs(2), unregister)
             .await
             .expect("unregister_endpoint should complete after inflight request finishes")
-            .expect("unregister task should not panic");
-
-        let unregister_duration = unregister_end - unregister_start;
-
-        tracing::debug!("unregister_endpoint completed in {:?}", unregister_duration);
-
-        // Verify unregister_endpoint waited for the inflight request
-        assert!(
-            unregister_duration >= Duration::from_secs(1),
-            "unregister_endpoint should have waited ~1s for inflight request, but only took {:?}",
-            unregister_duration
-        );
-
-        // Verify request completed successfully
-        assert!(
-            !request_in_flight.load(Ordering::SeqCst),
-            "Request should have completed"
-        );
-
-        // Wait for request task to finish
-        request_task
-            .await
-            .expect("Request task should complete")
-            .expect("Request should succeed");
+            .expect("unregister_endpoint should succeed");
 
         tracing::info!("Test passed: unregister_endpoint properly waited for inflight TCP request");
+    }
+
+    fn raw_connection(read_half: BoxRead) -> tokio::io::DuplexStream {
+        let (client_r, server_w) = tokio::io::duplex(1024);
+        let (work_tx, _work_rx) = tokio::sync::mpsc::channel(1);
+        let _conn = tokio::spawn(SharedTcpServer::handle_connection(
+            read_half,
+            Box::new(server_w),
+            Arc::new(DashMap::new()),
+            work_tx,
+            Arc::new(Semaphore::new(1)),
+            1,
+        ));
+        client_r
+    }
+
+    async fn read_reply(client_r: &mut tokio::io::DuplexStream) -> Bytes {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let len = client_r.read_u32().await.unwrap() as usize;
+            let mut data = vec![0u8; len];
+            client_r.read_exact(&mut data).await.unwrap();
+            Bytes::from(data)
+        })
+        .await
+        .expect("worker should reply")
+    }
+
+    /// Frame header: endpoint path, `{}` headers, then the declared payload length.
+    fn request_frame(path: &[u8], payload_len: u32) -> Vec<u8> {
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&(path.len() as u16).to_be_bytes());
+        frame.extend_from_slice(path);
+        frame.extend_from_slice(&2u16.to_be_bytes());
+        frame.extend_from_slice(b"{}");
+        frame.extend_from_slice(&payload_len.to_be_bytes());
+        frame
+    }
+
+    #[tokio::test]
+    async fn large_rejection_preserves_pipelined_requests() {
+        use crate::pipeline::network::{ACK_REQUEST_TOO_LARGE_PREFIX, ACK_UNAVAILABLE_PREFIX};
+
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::large_rejection_preserves_pipelined_requests"
+            ),
+            &[("DYN_TCP_MAX_MESSAGE_SIZE", "4096")],
+        ) {
+            return;
+        }
+
+        let payload_len = 4 * 1024 * 1024;
+        let requests = std::io::Cursor::new(request_frame(b"before", 0))
+            .chain(std::io::Cursor::new(request_frame(b"large", payload_len)))
+            .chain(tokio::io::repeat(0).take(u64::from(payload_len)))
+            .chain(std::io::Cursor::new(request_frame(b"after", 0)));
+        let mut replies = raw_connection(Box::new(requests));
+        // No handlers are registered, so both small frames reach endpoint lookup.
+        assert_eq!(
+            read_reply(&mut replies).await,
+            format!("{ACK_UNAVAILABLE_PREFIX} unknown endpoint before")
+        );
+        assert!(
+            read_reply(&mut replies)
+                .await
+                .starts_with(ACK_REQUEST_TOO_LARGE_PREFIX.as_bytes())
+        );
+        assert_eq!(
+            read_reply(&mut replies).await,
+            format!("{ACK_UNAVAILABLE_PREFIX} unknown endpoint after")
+        );
+    }
+
+    /// Fails every read with `InvalidData`, as a TLS record error does.
+    struct InvalidDataReader;
+
+    impl tokio::io::AsyncRead for InvalidDataReader {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "bad record",
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn other_invalid_data_read_errors_are_not_reported_as_too_large() {
+        let reply = read_reply(&mut raw_connection(Box::new(InvalidDataReader))).await;
+        assert_eq!(&reply[..], b"Read error: bad record");
     }
 
     async fn send_ack(client: &TcpRequestClient, address: &str) -> Bytes {
@@ -1238,6 +1246,8 @@ mod tests {
     async fn test_worker_pool_bounds_concurrency() {
         crate::logging::init();
 
+        let permit_observations_before = WORK_HANDLER_PERMIT_WAIT_SECONDS.get_sample_count();
+
         // Use a small pool size for testing
         let pool_size = 3;
         let total_requests = 10;
@@ -1308,6 +1318,11 @@ mod tests {
             0,
             "All requests should have completed"
         );
+        assert!(
+            WORK_HANDLER_PERMIT_WAIT_SECONDS.get_sample_count()
+                >= permit_observations_before + total_requests as u64,
+            "permit_wait histogram should record at least one sample per dispatched work item"
+        );
 
         tracing::info!(
             "Test passed: max concurrent {} <= pool size {}",
@@ -1316,66 +1331,6 @@ mod tests {
         );
 
         // Cleanup
-        cancellation_token.cancel();
-    }
-
-    #[tokio::test]
-    async fn test_worker_pool_metrics_are_observed() {
-        crate::logging::init();
-
-        // Monotonic histogram counters: safe to assert even with parallel tests
-        // moving the gauges.
-        let permit_observations_before = WORK_HANDLER_PERMIT_WAIT_SECONDS.get_sample_count();
-
-        let pool_size = 2;
-        let total_requests = 4;
-        let (work_tx, work_rx) = tokio::sync::mpsc::channel::<WorkItem>(total_requests);
-        let cancellation_token = CancellationToken::new();
-        SharedTcpServer::start_worker_pool(
-            Arc::new(Semaphore::new(pool_size)),
-            work_rx,
-            cancellation_token.clone(),
-        );
-
-        let handler = Arc::new(ConcurrencyTrackingHandler::new(Duration::from_millis(25)));
-        let inflight = Arc::new(AtomicU64::new(0));
-        let notify = Arc::new(Notify::new());
-
-        for i in 0..total_requests {
-            inflight.fetch_add(1, Ordering::SeqCst);
-            // Mirror the production read_loop's inc so handle_work_item's dec has a pair.
-            WORK_HANDLER_QUEUE_DEPTH.inc();
-            let work_item = WorkItem {
-                service_handler: handler.clone() as Arc<dyn PushWorkHandler>,
-                payload: Bytes::from(format!("request {}", i)),
-                headers: std::collections::HashMap::new(),
-                inflight: inflight.clone(),
-                notify: notify.clone(),
-                instance_id: 1,
-                namespace: "test".to_string(),
-                component_name: "test".to_string(),
-                endpoint_name: "test".to_string(),
-            };
-            work_tx.send(work_item).await.expect("send should succeed");
-        }
-
-        // Wait for all work to drain
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while inflight.load(Ordering::SeqCst) > 0 {
-                notify.notified().await;
-            }
-        })
-        .await
-        .expect("all requests should complete");
-
-        // permit_wait histogram is monotonic and records one sample per dispatched
-        // work item — reliable across parallel test threads.
-        assert!(
-            WORK_HANDLER_PERMIT_WAIT_SECONDS.get_sample_count()
-                >= permit_observations_before + total_requests as u64,
-            "permit_wait histogram should record at least one sample per dispatched work item"
-        );
-
         cancellation_token.cancel();
     }
 

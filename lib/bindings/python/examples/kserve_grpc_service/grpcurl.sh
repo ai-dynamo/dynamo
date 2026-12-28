@@ -9,7 +9,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROTO_DIR="${SCRIPT_DIR}/../../../../llm/src/grpc/protos"
+PROTO_DIR="${SCRIPT_DIR}/../../../../frontend/llm/src/grpc/protos"
 
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8787}"

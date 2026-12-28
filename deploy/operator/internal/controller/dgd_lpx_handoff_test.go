@@ -79,6 +79,7 @@ func TestGroveComponentSelectionDoesNotMutateDGD(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Log("Select the exact managed subset without changing the DGD")
 			source := newLPXHandoffSource(t, "node-local-v2-hybrid")
+			source.UID = "dgd-uid"
 			lpxComponent := &source.Spec.Components[0]
 			if test.longNames {
 				source.Name = strings.Repeat("graph-", 10) + "a"
@@ -115,7 +116,9 @@ func TestGroveComponentSelectionDoesNotMutateDGD(t *testing.T) {
 			}
 			pcs := &grovev1alpha1.PodCliqueSet{
 				Name: pcsName, Namespace: source.Namespace, Generation: 1,
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(source, v1beta1.GroupVersion.WithKind("DynamoGraphDeployment"))},
 				Spec: grovev1alpha1.PodCliqueSetSpec{Template: grovev1alpha1.PodCliqueSetTemplateSpec{
+					TopologyConstraint: &grovev1alpha1.TopologyConstraint{TopologyName: "test-topology", PackDomain: "rack"},
 					Cliques: []*grovev1alpha1.PodCliqueTemplateSpec{{
 						Name:        "ordinary-frontend",
 						Labels:      map[string]string{consts.KubeLabelDynamoComponent: "ordinary-frontend"},

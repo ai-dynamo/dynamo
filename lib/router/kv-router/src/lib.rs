@@ -23,8 +23,11 @@
 //! Hosts import the owning crate's `host` module (`dynamo_scheduler::host`,
 //! `dynamo_kv_indexer::host`, `dynamo_slot_tracker::host`, `dynamo_session_affinity::host`,
 //! `dynamo_worker_selection::host`, `dynamo_admission::host`) for stage and kernel items. The
-//! pre-split paths of this crate keep resolving through 1.9 as deprecated re-exports (`compat.rs`;
-//! the README's migration map names each owner) and are removed in 1.10.
+//! pre-split paths in the supported public 1.7 Rust API keep resolving through 1.9 as deprecated
+//! re-exports in `compat.rs`, except those listed as **Removed** in the release notes. For example,
+//! `protocols::{RouterRequest, RouterResponse}` and `indexer::KvIndexerBuilder` are gone in 1.8.
+//! The retained pre-split paths are removed in 1.10. The README's migration map names each owner
+//! and points to the release notes for the full list of exceptions and replacements.
 
 pub mod plugins;
 pub mod scheduling;
@@ -43,21 +46,20 @@ pub use compat::{
     ActiveSequencesMultiWorker, AnchorAwareBranchShardedIndexer, AnchorRef, AnchorTask,
     BranchShardedIndexer, ClusterId, ConcurrentRadixTreeCompressed, ConditionalDisaggPolicyKind,
     DEFAULT_ROUTING_GROUP, KvCacheEventError, KvRouterConfig, KvSchedulerError,
-    KvTransferEnforcement, LocalBlockHash, LocalScheduler, LogicalNode, LoraWorkerFilter,
-    LowerTierContinuation, LowerTierIndexer, NodeId, NoopSequencePublisher, OverlapScores,
-    PositionalIndexer, PotentialLoad, PrefillLoadEstimator, PrefillTokenDeltas, RadixTree,
-    ReplicaWorkerPolicy, RequestId, RouterConfigOverride, RouterEvent, RouterEventSink,
-    RouterPrefillLoadModel, RouterQueuePolicy, RoutingPartitionId, RoutingPartitionRef,
-    SchedulerQueue, SchedulingRequest, SchedulingResponse, SequenceError, SequencePublisher,
-    SequenceRequest, SequenceSubscriber, SessionContext, SessionId, SessionPrefixIndexError,
-    SessionPrefixIndexer, SessionResidencyOwner, SharedCacheBackend, SharedCacheHits,
-    SharedCacheType, SharedKvCache, SyncIndexer, ThreadPoolIndexer, TrackingHashAlgorithm,
-    TrackingHashContext, TrackingHashScope, WorkerConfigLike, WorkerId, WorkerLoadProjection,
-    WorkerSelectionInput, WorkerSelectionInputTrigger, WorkerSelectionPolicyError, WorkerSelector,
-    WorkerType, approx, compute_block_hash_for_seq, concurrent_radix_tree_compressed,
-    conditional_disagg, identity, indexer, kv_hints, multi_worker_sequence, nested_map, protocols,
-    queue, radix_tree, recovery, selector, sequence, sequences, session_prefix_index, worker_type,
-    zmq_wire,
+    KvTransferEnforcement, LocalBlockHash, LocalScheduler, LogicalNode, LowerTierContinuation,
+    LowerTierIndexer, NodeId, NoopSequencePublisher, OverlapScores, PositionalIndexer,
+    PotentialLoad, PrefillLoadEstimator, PrefillTokenDeltas, RadixTree, ReplicaWorkerPolicy,
+    RequestId, RouterConfigOverride, RouterEvent, RouterEventSink, RouterPrefillLoadModel,
+    RouterQueuePolicy, RoutingPartitionId, RoutingPartitionRef, SchedulerQueue, SchedulingRequest,
+    SchedulingResponse, SequenceError, SequencePublisher, SequenceRequest, SequenceSubscriber,
+    SessionContext, SessionId, SessionPrefixIndexError, SessionPrefixIndexer,
+    SessionResidencyOwner, SharedCacheBackend, SharedCacheHits, SharedCacheType, SharedKvCache,
+    SyncIndexer, ThreadPoolIndexer, TrackingHashAlgorithm, TrackingHashContext, TrackingHashScope,
+    WorkerConfigLike, WorkerId, WorkerLoadProjection, WorkerSelectionInput,
+    WorkerSelectionInputTrigger, WorkerSelectionPolicyError, WorkerSelector, WorkerType, approx,
+    compute_block_hash_for_seq, concurrent_radix_tree_compressed, conditional_disagg, identity,
+    indexer, kv_hints, multi_worker_sequence, nested_map, protocols, queue, radix_tree, recovery,
+    selector, sequence, sequences, session_prefix_index, worker_type, zmq_wire,
 };
 
 #[cfg(any(test, feature = "bench"))]

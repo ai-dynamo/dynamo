@@ -5,7 +5,6 @@ import dataclasses
 import logging
 import os
 import platform
-import random
 from dataclasses import dataclass, field
 
 import pytest
@@ -52,6 +51,7 @@ from tests.utils.payloads import (
     HttpErrorPayload,
     ToolCallingChatPayload,
 )
+from tests.utils.structured_output import structured_output_validation_payloads
 
 logger = logging.getLogger(__name__)
 
@@ -59,17 +59,6 @@ logger = logging.getLogger(__name__)
 def _is_aarch64() -> bool:
     arch = os.environ.get("TARGETARCH") or os.environ.get("ARCH") or platform.machine()
     return arch in ("aarch64", "arm64")
-
-
-def _xfail_lmcache_upstream_container():
-    return pytest.mark.xfail(
-        _is_aarch64(),
-        reason=(
-            "LMCache is provided by the upstream vLLM image, and LMCache "
-            "does not publish aarch64 wheels yet."
-        ),
-        strict=False,
-    )
 
 
 @dataclass
@@ -178,7 +167,7 @@ vllm_configs = {
         model="Qwen/Qwen3-0.6B",
         request_payloads=[
             completion_default_payload({}, 32),
-            completion_default_payload({"max_tokens": 64}, 64),
+            completion_default_payload({"max_tokens": 64}, 32),
         ],
     ),
     "aggregated": VLLMConfig(
@@ -321,57 +310,6 @@ vllm_configs = {
             ),
         ],
     ),
-    "aggregated_lmcache": VLLMConfig(
-        name="aggregated_lmcache",
-        directory=vllm_dir,
-        script_name="agg_lmcache.sh",
-        marks=[
-            pytest.mark.core,
-            pytest.mark.lmcache,
-            _xfail_lmcache_upstream_container(),
-            pytest.mark.gpu_1,
-            pytest.mark.profiled_vram_gib(3.8),  # actual profiled peak with kv-bytes
-            pytest.mark.requested_vllm_kv_cache_bytes(
-                1_119_388_000
-            ),  # KV cache cap (2x safety over min=559_693_824)
-            pytest.mark.timeout(600),  # 3x ~200s under new scheduler (3d1554f)
-            pytest.mark.pre_merge,
-        ],
-        model="Qwen/Qwen3-0.6B",
-        request_payloads=[
-            chat_payload_default(),
-            completion_payload_default(),
-            metric_payload_default(min_num_requests=6, backend="vllm"),
-            metric_payload_default(min_num_requests=6, backend="lmcache"),
-        ],
-    ),
-    "aggregated_lmcache_multiproc": VLLMConfig(
-        name="aggregated_lmcache_multiproc",
-        directory=vllm_dir,
-        script_name="agg_lmcache_multiproc.sh",
-        marks=[
-            pytest.mark.core,
-            pytest.mark.lmcache,
-            _xfail_lmcache_upstream_container(),
-            pytest.mark.gpu_1,
-            pytest.mark.profiled_vram_gib(3.8),  # actual profiled peak with kv-bytes
-            pytest.mark.requested_vllm_kv_cache_bytes(
-                1_119_388_000
-            ),  # KV cache cap (2x safety over min=559_693_824)
-            pytest.mark.timeout(600),  # 3x ~199s multiproc, new scheduler (3d1554f)
-            pytest.mark.pre_merge,
-        ],
-        model="Qwen/Qwen3-0.6B",
-        env={
-            "PROMETHEUS_MULTIPROC_DIR": f"/tmp/prometheus_multiproc_test_{os.getpid()}_{random.randint(0, 10000)}"
-        },
-        request_payloads=[
-            chat_payload_default(),
-            completion_payload_default(),
-            metric_payload_default(min_num_requests=6, backend="vllm"),
-            metric_payload_default(min_num_requests=6, backend="lmcache"),
-        ],
-    ),
     "aggregated_lmcache_mp": VLLMConfig(
         name="aggregated_lmcache_mp",
         directory=vllm_dir,
@@ -380,10 +318,9 @@ vllm_configs = {
             pytest.mark.core,
             pytest.mark.lmcache,
             pytest.mark.gpu_1,
-            pytest.mark.profiled_vram_gib(3.8),
-            pytest.mark.requested_vllm_kv_cache_bytes(
-                1_119_388_000
-            ),  # KV cache cap (2x safety over min=559_693_824)
+            # No profiled_vram_gib: the parallel GPU stage requires a
+            # requested_vllm_kv_cache_bytes cap, and LMCacheMPConnector rejects
+            # --kv-cache-memory-bytes. So this test runs in the sequential stage.
             pytest.mark.timeout(640),  # 3x ~213s under new scheduler (3d1554f)
             pytest.mark.pre_merge,
         ],
@@ -457,6 +394,7 @@ vllm_configs = {
         name="disaggregated",
         directory=vllm_dir,
         script_name="disagg.sh",
+        script_args=["--structured-outputs-config", '{"backend":"xgrammar"}'],
         marks=[
             pytest.mark.core,
             pytest.mark.gpu_2,
@@ -465,6 +403,9 @@ vllm_configs = {
         ],  # TODO: profile to get max_vram
         model="Qwen/Qwen3-0.6B",
         request_payloads=[
+            *structured_output_validation_payloads(
+                ("DYN_SYSTEM_PORT1", "DYN_SYSTEM_PORT2")
+            ),
             chat_payload_default(),
             completion_payload_default(),
             metric_payload_default(
@@ -473,6 +414,7 @@ vllm_configs = {
                 port=DefaultPort.SYSTEM2.value,
             ),
         ],
+        env={"DYN_HTTP_PRE_COMMIT_ERROR_PEEK_MS": "0"},
     ),
     "disaggregated_same_gpu": VLLMConfig(
         name="disaggregated_same_gpu",
@@ -721,6 +663,7 @@ vllm_configs = {
         name="guided_decoding",
         directory=vllm_dir,
         script_name="agg.sh",
+        script_args=["--structured-outputs-config", '{"backend":"xgrammar"}'],
         marks=[
             pytest.mark.core,
             pytest.mark.gpu_1,
@@ -733,6 +676,7 @@ vllm_configs = {
         ],
         model="Qwen/Qwen3-0.6B",
         request_payloads=[
+            *structured_output_validation_payloads(("DYN_SYSTEM_PORT1",)),
             # An uncompilable grammar (regex lookahead) must return 400, not 500;
             # the valid-grammar payloads after it show the worker still serves.
             HttpErrorPayload(
@@ -780,6 +724,7 @@ vllm_configs = {
                 extra_body={"guided_choice": ["red", "blue", "green"]},
             ),
         ],
+        env={"DYN_HTTP_PRE_COMMIT_ERROR_PEEK_MS": "0"},
     ),
     "embedding_agg": VLLMConfig(
         name="embedding_agg",

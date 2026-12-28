@@ -11,7 +11,10 @@
 //! a *plausible* session. The four attributes below exist so that each of those
 //! is caught: a string, a whole-valued double, a fractional double, and a list.
 
-use dynamo_trtllm_sidecar::proto as pb;
+use prost_types_v14 as prost_types;
+use tonic_v14 as tonic;
+
+use dynamo_trtllm::proto as pb;
 use prost_types::{ListValue, Struct, Value, value::Kind};
 use tonic::Status;
 
@@ -56,6 +59,13 @@ pub(super) fn build_session(
     first_token: &pb::TokenInfo,
 ) -> pb::KvSessionRef {
     let mut attributes = vec![
+        // Location and identity fields TensorRT-LLM's context server stamps.
+        ("ctx_dp_rank", number_value(f64::from(DP_RANK))),
+        (
+            "ctx_info_endpoint",
+            string_value(&format!("tcp://{}:{}", config.kv_host, config.kv_port)),
+        ),
+        ("disagg_request_id", string_value(request_id)),
         (ATTR_REQUEST_ID, string_value(request_id)),
         (ATTR_PROMPT_TOKENS, number_value(prompt_tokens as f64)),
         (ATTR_TTFT_MS, number_value(TTFT_MS)),

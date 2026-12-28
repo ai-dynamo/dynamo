@@ -156,12 +156,75 @@ def test_preparation_and_capture_modes_reach_scoring(
     expected_rate = 2 if mode == "summary" else 1.5
     assert result["metrics"]["goodput_rps"] == expected_rate
     assert calls[0]["capture_per_request"] is (mode == "memory")
+    # Per-tick planner diagnostics stay on unless a config turns them off.
+    assert calls[0]["capture_planner_details"] is True
     assert calls[0]["substrate_config"]["ttft_ms"] == 100
     assert calls[0]["substrate_config"]["itl_ms"] == 10
     assert result["evaluation"]["trace"]["transformed"]
     assert result["evaluation"]["preparation"]["output"]["request_count"] == 6
     assert result["execution"]["setup_wall_s"] >= 0
     assert result["execution"]["replay_wall_s"] >= 0
+
+
+@pytest.mark.parametrize("limits", [None, {"min_total": 1, "max_total": 2}])
+def test_gpu_budget_is_held_in_transitions_only_with_worker_limits(
+    raw_match, tmp_path, monkeypatch, limits
+):
+    if limits is not None:
+        raw_match["backend"]["worker_limits"] = limits
+    config = _parse(raw_match, tmp_path)
+    calls = []
+
+    def replay(**kwargs):
+        calls.append(kwargs)
+        raise RuntimeError("stop after the replay call")
+
+    fake = types.ModuleType("autoscaling_arena.runners.sims")
+    fake.run_arena_replay = replay
+    monkeypatch.setitem(sys.modules, "autoscaling_arena.runners.sims", fake)
+    plain, limited = object(), object()
+    monkeypatch.setattr(
+        match_runner, "_build_sim_factory", lambda *args, **kwargs: plain
+    )
+    wrapped = []
+
+    def limit(factory, *args):
+        wrapped.append(factory)
+        return limited
+
+    monkeypatch.setattr(match_runner, "_limit_sim_factory", limit)
+    (result,) = match_runner.execute_match_config(config)["results"]
+    assert result["status"] == "failed"
+    # Worker limits bring both halves: the engine that keeps the fleet feasible
+    # and the replay adapter that holds the budget in transitions. Without
+    # them a match keeps its own engine and Dynamo's replay adapter.
+    assert calls[0]["hold_gpu_budget"] is (limits is not None)
+    assert (calls[0]["feasible_targets"] is not None) is (limits is not None)
+    assert calls[0]["autoscaler"] is (limited if limits is not None else plain)
+    assert wrapped == ([plain] if limits is not None else [])
+
+
+def test_unset_options_stay_out_of_the_resolved_config(raw_match, tmp_path):
+    # Published reports carry a digest of the resolved config: a config that
+    # uses none of the later options must resolve as it did before them.
+    backend = _parse(raw_match, tmp_path).to_dict()["backend"]
+    assert "worker_limits" not in backend
+    assert "planner_details" not in backend["replay"]
+
+    raw_match["backend"]["worker_limits"] = {"min_total": 1, "max_total": 2}
+    raw_match["backend"]["replay"]["planner_details"] = False
+    backend = _parse(raw_match, tmp_path).to_dict()["backend"]
+    assert backend["worker_limits"] == {"min_total": 1, "max_total": 2}
+    assert backend["replay"]["planner_details"] is False
+
+
+def test_planner_details_can_be_turned_off_per_match(raw_match, tmp_path):
+    assert _parse(raw_match, tmp_path).backend.replay.planner_details is True
+    raw_match["backend"]["replay"]["planner_details"] = False
+    assert _parse(raw_match, tmp_path).backend.replay.planner_details is False
+    raw_match["backend"]["replay"]["planner_details"] = "no"
+    with pytest.raises(MatchConfigError, match="backend.replay.planner_details"):
+        _parse(raw_match, tmp_path)
 
 
 def test_profile_conflicts_and_summary_policy_fail_before_replay(raw_match, tmp_path):

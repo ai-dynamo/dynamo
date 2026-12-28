@@ -11,7 +11,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 use std::sync::mpsc;
 use std::time::Duration;
-use tokio_stream::StreamExt;
 
 use super::local_model::RoutingConstraints;
 use super::*;
@@ -58,14 +57,14 @@ use rs::pipeline::{AsyncEngine, SingleIn};
 use rs::protocols::annotated::Annotated as RsAnnotated;
 use tracing::Instrument;
 
-use llm_rs::discovery::LoadThresholdConfig as RsLoadThresholdConfig;
-use llm_rs::kv_router::RoutingHost;
+use dynamo_model_card::router_config::LoadThresholdConfig as RsLoadThresholdConfig;
+use dynamo_router_host::RoutingHost;
 type RsRoutingHost = RoutingHost;
-type RsManagedKvRouter = llm_rs::kv_router::ManagedKvRouter;
-use llm_rs::kv_router::publisher::{KvEventSourceConfig, create_stored_blocks};
-use llm_rs::protocols::common::timing::RequestTracker;
-use llm_rs::protocols::common::{OutputOptions, SamplingOptions, StopConditions};
-use llm_rs::session_affinity::{
+type RsManagedKvRouter = dynamo_router_host::ManagedKvRouter;
+use dynamo_backend_common::kv_publisher::{KvEventSourceConfig, create_stored_blocks};
+use dynamo_frontend_protocols::request_state::tracker::RequestTracker;
+use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
+use dynamo_router_host::session_affinity::{
     MAX_SESSION_AFFINITY_TTL_SECS, SessionAffinityMode as RsSessionAffinityMode,
 };
 
@@ -297,6 +296,11 @@ struct KvIndexerCli {
     #[arg(long)]
     engine_owned_mm_identity: bool,
 
+    /// Translate initial workers' SGLang routing-label spans so every block
+    /// gets a Dynamo canonical ID
+    #[arg(long)]
+    mm_request_cache_scope: bool,
+
     /// Initial workers registered via --workers send one remove per block however
     /// many times they stored it (SGLang), so repeated stores are not counted
     #[arg(long)]
@@ -352,6 +356,7 @@ where
             model_name: cli.model_name,
             routing_group: cli.routing_group,
             engine_owned_mm_identity: cli.engine_owned_mm_identity,
+            mm_request_cache_scope: cli.mm_request_cache_scope,
             idempotent_stores: cli.idempotent_stores,
             peers: cli.peers,
             access_log: cli.access_log,
@@ -1088,6 +1093,15 @@ impl SelectionService {
     }
 
     /// Current per-model active load (pending counts + per-worker potential loads).
+    ///
+    /// Each model entry also has `expired_requests`, the requests removed by expiry since
+    /// the service started. A worker row with an active request also has
+    /// `oldest_request_age_secs`. Treat that key as optional: the age is read after the
+    /// counts, so a request that finishes in between leaves it out.
+    ///
+    /// Each call reads every active request, so its cost grows with their number: poll it,
+    /// do not call it once per request. The call blocks its thread for that read; from an
+    /// event loop, run it with `asyncio.to_thread`.
     #[pyo3(signature = (*, model_name = None, routing_group = None))]
     fn loads(
         &self,
@@ -1095,9 +1109,11 @@ impl SelectionService {
         model_name: Option<String>,
         routing_group: Option<String>,
     ) -> PyResult<Py<PyAny>> {
-        let loads = self
-            .inner
-            .loads(model_name.as_deref(), routing_group.as_deref());
+        // The age scan walks every active request: release the GIL for it.
+        let loads = py.detach(|| {
+            self.inner
+                .inspect_loads(model_name.as_deref(), routing_group.as_deref())
+        });
         pythonize(py, &loads).map(|o| o.unbind()).map_err(to_pyerr)
     }
 
@@ -1253,8 +1269,14 @@ fn init_standalone_logging() {
         .try_init();
 }
 
+/// `is_eagle` is the legacy boolean for a one-token lookahead; `lookahead_tokens` wins.
+fn resolve_lookahead_tokens(is_eagle: Option<bool>, lookahead_tokens: Option<u32>) -> Option<u32> {
+    lookahead_tokens.or(is_eagle.map(u32::from))
+}
+
 #[pyfunction]
-#[pyo3(name = "compute_block_hash_for_seq", signature = (tokens, kv_block_size, block_mm_infos=None, lora_name=None, is_eagle=None, cache_namespace=None))]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(name = "compute_block_hash_for_seq", signature = (tokens, kv_block_size, block_mm_infos=None, lora_name=None, is_eagle=None, cache_namespace=None, lookahead_tokens=None))]
 pub fn compute_block_hash_for_seq_py(
     _py: Python,
     tokens: Vec<u32>,
@@ -1263,6 +1285,7 @@ pub fn compute_block_hash_for_seq_py(
     lora_name: Option<String>,
     is_eagle: Option<bool>,
     cache_namespace: Option<String>,
+    lookahead_tokens: Option<u32>,
 ) -> PyResult<Vec<u64>> {
     if kv_block_size == 0 {
         return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
@@ -1282,7 +1305,7 @@ pub fn compute_block_hash_for_seq_py(
             block_mm_infos: mm_infos.as_deref(),
             lora_name: lora_name.as_deref(),
             cache_namespace: cache_namespace.as_deref(),
-            is_eagle,
+            lookahead_tokens: resolve_lookahead_tokens(is_eagle, lookahead_tokens),
         },
     );
 
@@ -1291,7 +1314,7 @@ pub fn compute_block_hash_for_seq_py(
 
 #[pyclass]
 pub(crate) struct WorkerMetricsPublisher {
-    inner: Arc<llm_rs::kv_router::publisher::WorkerMetricsPublisher>,
+    inner: Arc<dynamo_backend_common::kv_publisher::WorkerMetricsPublisher>,
 }
 
 #[pymethods]
@@ -1299,7 +1322,7 @@ impl WorkerMetricsPublisher {
     #[new]
     fn new() -> PyResult<Self> {
         let inner =
-            llm_rs::kv_router::publisher::WorkerMetricsPublisher::new().map_err(to_pyerr)?;
+            dynamo_backend_common::kv_publisher::WorkerMetricsPublisher::new().map_err(to_pyerr)?;
         Ok(Self {
             inner: inner.into(),
         })
@@ -1343,14 +1366,14 @@ impl WorkerMetricsPublisher {
 
 #[pyclass]
 pub(crate) struct MultimodalEmbeddingCachePublisher {
-    inner: Arc<llm_rs::kv_router::publisher::MultimodalEmbeddingCachePublisher>,
+    inner: Arc<dynamo_backend_common::kv_publisher::MultimodalEmbeddingCachePublisher>,
 }
 
 #[pymethods]
 impl MultimodalEmbeddingCachePublisher {
     #[new]
     fn new() -> Self {
-        let inner = llm_rs::kv_router::publisher::MultimodalEmbeddingCachePublisher::new();
+        let inner = dynamo_backend_common::kv_publisher::MultimodalEmbeddingCachePublisher::new();
         Self {
             inner: inner.into(),
         }
@@ -1383,7 +1406,7 @@ impl MultimodalEmbeddingCachePublisher {
 
 #[pyclass]
 pub(crate) struct KvEventPublisher {
-    inner: Arc<llm_rs::kv_router::publisher::KvEventPublisher>,
+    inner: Arc<dynamo_backend_common::kv_publisher::KvEventPublisher>,
     kv_block_size: usize,
     dp_rank: DpRank,
     warning_count: Arc<AtomicU32>,
@@ -1403,6 +1426,7 @@ enum KvEventInput {
         lora_name: Option<String>,
         is_eagle: Option<bool>,
         cache_salt: Option<String>,
+        lookahead_tokens: Option<u32>,
     },
     Removed {
         block_hashes: Vec<i64>,
@@ -1422,7 +1446,7 @@ impl KvEventPublisher {
     /// engine without going through the Python-side `__init__` (which
     /// requires an `Endpoint` and rebuilds the publisher from scratch).
     pub(crate) fn from_arc(
-        inner: Arc<llm_rs::kv_router::publisher::KvEventPublisher>,
+        inner: Arc<dynamo_backend_common::kv_publisher::KvEventPublisher>,
         dp_rank: DpRank,
     ) -> Self {
         let kv_block_size = inner.kv_block_size() as usize;
@@ -1448,7 +1472,7 @@ impl KvEventPublisher {
         parent_hash: Option<i64>,
         block_mm_infos: Option<&[Option<BlockExtraInfo>]>,
         lora_name: Option<&str>,
-        is_eagle: Option<bool>,
+        lookahead_tokens: Option<u32>,
         cache_salt: Option<&str>,
     ) -> KvCacheEvent {
         let block_hashes_u64: Vec<u64> = block_hashes.iter().map(|&hash| hash as u64).collect();
@@ -1466,7 +1490,7 @@ impl KvEventPublisher {
                     cache_salt,
                     &self.warning_count,
                     block_mm_infos,
-                    is_eagle,
+                    lookahead_tokens,
                     self.image_token_id,
                     self.video_token_id,
                 ),
@@ -1523,8 +1547,20 @@ impl KvEventPublisher {
     ///         so every event token at or above 1,000,000 is excluded from the
     ///         index. Otherwise only values that do not fit in 32 bits are.
     ///     idempotent_stores: Do not refcount repeated stores. Set for SGLang.
+    ///     recurrent_groups: KV cache group indexes of the model's recurrent
+    ///         state. When set, the publisher joins the events of these groups
+    ///         into one tagged event per complete checkpoint. When None, events
+    ///         of recurrent groups are filtered.
+    ///     mm_request_cache_scope: Translate SGLang routing-label spans so
+    ///         every block of the source gets a Dynamo canonical ID.
+    ///         A ZMQ source rejects this option together with recurrent groups
+    ///         because recurrent checkpoints require native block IDs.
+    ///     hash_lookahead_tokens: Tokens after each block that the worker's
+    ///         registered block hashes cover. KV events whose lookahead differs
+    ///         are dropped with a warning, because the router cannot match them.
+    ///         When None, nothing is checked.
     #[new]
-    #[pyo3(signature = (endpoint, worker_id=None, kv_block_size=0, dp_rank=0, enable_local_indexer=false, zmq_endpoint=None, zmq_topic=None, batching_timeout_ms=llm_rs::kv_router::publisher::DEFAULT_BATCHING_TIMEOUT_MS, image_token_id=None, kv_state_endpoint=None, video_token_id=None, engine_owned_mm_identity=false, idempotent_stores=false))]
+    #[pyo3(signature = (endpoint, worker_id=None, kv_block_size=0, dp_rank=0, enable_local_indexer=false, zmq_endpoint=None, zmq_topic=None, batching_timeout_ms=dynamo_backend_common::kv_publisher::DEFAULT_BATCHING_TIMEOUT_MS, image_token_id=None, kv_state_endpoint=None, video_token_id=None, engine_owned_mm_identity=false, idempotent_stores=false, recurrent_groups=None, mm_request_cache_scope=false, hash_lookahead_tokens=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         endpoint: Endpoint,
@@ -1540,6 +1576,9 @@ impl KvEventPublisher {
         video_token_id: Option<u32>,
         engine_owned_mm_identity: bool,
         idempotent_stores: bool,
+        recurrent_groups: Option<Vec<u32>>,
+        mm_request_cache_scope: bool,
+        hash_lookahead_tokens: Option<u32>,
     ) -> PyResult<Self> {
         let source_config = zmq_endpoint.map(|ep| KvEventSourceConfig::Zmq {
             liveness: None,
@@ -1550,6 +1589,9 @@ impl KvEventPublisher {
             video_token_id,
             engine_owned_mm_identity,
             idempotent_stores,
+            recurrent_groups,
+            mm_request_cache_scope,
+            hash_lookahead_tokens,
             recovery: None,
         });
 
@@ -1558,7 +1600,7 @@ impl KvEventPublisher {
         }
 
         let inner =
-            llm_rs::kv_router::publisher::KvEventPublisher::new_with_local_indexer_and_worker_id_at(
+            dynamo_backend_common::kv_publisher::KvEventPublisher::new_with_local_indexer_and_worker_id_at(
                 endpoint.inner.clone(),
                 kv_state_endpoint
                     .as_deref()
@@ -1584,7 +1626,7 @@ impl KvEventPublisher {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (token_ids, num_block_tokens, block_hashes, parent_hash=None, block_mm_infos=None, lora_name=None, is_eagle=None, cache_salt=None))]
+    #[pyo3(signature = (token_ids, num_block_tokens, block_hashes, parent_hash=None, block_mm_infos=None, lora_name=None, is_eagle=None, cache_salt=None, lookahead_tokens=None))]
     fn publish_stored(
         &self,
         py: Python,
@@ -1596,6 +1638,7 @@ impl KvEventPublisher {
         lora_name: Option<String>,
         is_eagle: Option<bool>,
         cache_salt: Option<String>,
+        lookahead_tokens: Option<u32>,
     ) -> PyResult<()> {
         let inner = self.inner.clone();
 
@@ -1613,7 +1656,7 @@ impl KvEventPublisher {
                 parent_hash,
                 mm_infos.as_deref(),
                 lora_name.as_deref(),
-                is_eagle,
+                resolve_lookahead_tokens(is_eagle, lookahead_tokens),
                 cache_salt.as_deref(),
             );
             inner.publish(event).map_err(to_pyerr)
@@ -1651,6 +1694,7 @@ impl KvEventPublisher {
                         lora_name,
                         is_eagle,
                         cache_salt,
+                        lookahead_tokens,
                     } => self.stored_event(
                         event_id,
                         &token_ids,
@@ -1659,7 +1703,7 @@ impl KvEventPublisher {
                         parent_hash,
                         block_mm_infos.as_deref(),
                         lora_name.as_deref(),
-                        is_eagle,
+                        resolve_lookahead_tokens(is_eagle, lookahead_tokens),
                         cache_salt.as_deref(),
                     ),
                     KvEventInput::Removed { block_hashes } => {
@@ -1988,19 +2032,19 @@ fn infer_metric_worker_type(
         || component.to_lowercase().contains("prefill")
         || endpoint.to_lowercase().contains("prefill");
     if endpoint_is_prefill || !track_active_blocks {
-        llm_rs::discovery::WORKER_TYPE_PREFILL
+        dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_PREFILL
     } else {
-        llm_rs::discovery::WORKER_TYPE_DECODE
+        dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE
     }
 }
 
 /// Keep the advertised role for existing router metadata and require the same explicit role for
 /// custom-policy dispatch. Legacy cards are ambiguous between decode and aggregated workers.
 fn advertised_and_policy_worker_roles(
-    card: &llm_rs::model_card::ModelDeploymentCard,
+    card: &dynamo_model_card::model_card::ModelDeploymentCard,
 ) -> (
-    Option<llm_rs::worker_type::WorkerType>,
-    Option<llm_rs::worker_type::WorkerType>,
+    Option<dynamo_router_protocol::worker_type::WorkerType>,
+    Option<dynamo_router_protocol::worker_type::WorkerType>,
 ) {
     (card.worker_type, card.worker_type)
 }
@@ -2027,11 +2071,12 @@ mod metric_worker_type_tests {
             .unwrap()
             .endpoint("generate".to_string());
         inner.register_endpoint_instance().await.unwrap();
-        let mut card = llm_rs::model_card::ModelDeploymentCard::with_name_only("encode-model");
-        card.worker_type = Some(llm_rs::worker_type::WorkerType::Encode);
-        card.model_input = llm_rs::model_type::ModelInput::Tokens;
-        card.model_type = llm_rs::model_type::ModelType::Chat;
-        llm_rs::local_model::register_model_card(&inner, &card)
+        let mut card =
+            dynamo_model_card::model_card::ModelDeploymentCard::with_name_only("encode-model");
+        card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Encode);
+        card.model_input = dynamo_model_card::model_type::ModelInput::Tokens;
+        card.model_type = dynamo_model_card::model_type::ModelType::Chat;
+        dynamo_model_card::local_model::register_model_card(&inner, &card)
             .await
             .unwrap();
         let client = inner.client().await.unwrap();
@@ -2059,29 +2104,35 @@ mod metric_worker_type_tests {
     fn preserves_prefill_fallback_before_discovery() {
         assert_eq!(
             infer_metric_worker_type("prod", "prefill-workers", "generate", true),
-            llm_rs::discovery::WORKER_TYPE_PREFILL
+            dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_PREFILL
         );
         assert_eq!(
             infer_metric_worker_type("prod", "workers", "generate", false),
-            llm_rs::discovery::WORKER_TYPE_PREFILL
+            dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_PREFILL
         );
         assert_eq!(
             infer_metric_worker_type("prod", "decode-workers", "generate", true),
-            llm_rs::discovery::WORKER_TYPE_DECODE
+            dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE
         );
     }
 
     #[test]
     fn requires_explicit_policy_role_for_legacy_cards() {
-        let mut card = llm_rs::model_card::ModelDeploymentCard::with_name_only("legacy");
+        let mut card = dynamo_model_card::model_card::ModelDeploymentCard::with_name_only("legacy");
         let (advertised, policy) = advertised_and_policy_worker_roles(&card);
         assert_eq!(advertised, None);
         assert_eq!(policy, None);
 
-        card.worker_type = Some(llm_rs::worker_type::WorkerType::Decode);
+        card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Decode);
         let (advertised, policy) = advertised_and_policy_worker_roles(&card);
-        assert_eq!(advertised, Some(llm_rs::worker_type::WorkerType::Decode));
-        assert_eq!(policy, Some(llm_rs::worker_type::WorkerType::Decode));
+        assert_eq!(
+            advertised,
+            Some(dynamo_router_protocol::worker_type::WorkerType::Decode)
+        );
+        assert_eq!(
+            policy,
+            Some(dynamo_router_protocol::worker_type::WorkerType::Decode)
+        );
     }
 
     #[tokio::test]
@@ -2092,7 +2143,7 @@ mod metric_worker_type_tests {
 
         assert_eq!(
             router.load_context().source(),
-            llm_rs::kv_router::RouterLoadSource::Encode
+            dynamo_state_sync::load::RouterLoadSource::Encode
         );
         assert!(router.load_context().monitor().is_none());
         assert!(!router.load_context().scheduler_load_sender().is_enabled());
@@ -2165,7 +2216,7 @@ async fn create_kv_router_from_endpoint(
     plugins: RouterPlugins,
 ) -> anyhow::Result<RsManagedKvRouter> {
     // Create ModelManager and use it to create KvRouter (ensures registration)
-    let model_manager = Arc::new(llm_rs::discovery::ModelManager::new());
+    let model_manager = Arc::new(dynamo_discovery::ModelManager::new());
     let endpoint_id = endpoint.id();
     let track_active_blocks = kv_router_config
         .as_ref()
@@ -2187,7 +2238,14 @@ async fn create_kv_router_from_endpoint(
         .map(|cfg| cfg.use_remote_indexer || cfg.serve_indexer)
         .unwrap_or(false);
     let needs_policy_role = plugins.has_custom_worker_selection();
-    let (model_name, policy_model_name, enable_eagle, worker_role, policy_worker_role, load_source) = {
+    let (
+        model_name,
+        policy_model_name,
+        lookahead_tokens,
+        worker_role,
+        policy_worker_role,
+        load_source,
+    ) = {
         let maybe_card = if needs_model_name || needs_policy_role {
             let wait_secs: u64 = std::env::var("DYN_ROUTER_MODEL_CARD_WAIT_SECS")
                 .ok()
@@ -2202,7 +2260,7 @@ async fn create_kv_router_from_endpoint(
                 needs_policy_role,
                 "Waiting for worker model card in discovery"
             );
-            llm_rs::discovery::wait_for_endpoint_model_card(
+            dynamo_discovery::wait_for_endpoint_model_card(
                 endpoint,
                 std::time::Duration::from_secs(wait_secs),
                 None,
@@ -2219,7 +2277,7 @@ async fn create_kv_router_from_endpoint(
                 .await?;
             instances.into_iter().find_map(|instance| {
                 instance
-                    .deserialize_model::<llm_rs::model_card::ModelDeploymentCard>()
+                    .deserialize_model::<dynamo_model_card::model_card::ModelDeploymentCard>()
                     .ok()
             })
         };
@@ -2236,10 +2294,10 @@ async fn create_kv_router_from_endpoint(
                 (
                     model_name,
                     Some(card.display_name.clone()),
-                    card.runtime_config.enable_eagle,
+                    card.runtime_config.hash_lookahead_tokens(),
                     worker_role,
                     policy_worker_role,
-                    llm_rs::kv_router::RouterLoadSource::from_worker_type(
+                    dynamo_state_sync::load::RouterLoadSource::from_worker_type(
                         card.effective_worker_type(),
                     ),
                 )
@@ -2254,29 +2312,30 @@ async fn create_kv_router_from_endpoint(
                     namespace = %endpoint_id.namespace,
                     component = %endpoint_id.component,
                     endpoint = %endpoint_id.name,
-                    "No model card found in discovery; defaulting to non-Eagle routing semantics"
+                    "No model card found in discovery; defaulting to plain block hashing"
                 );
                 (
                     None,
                     None,
-                    false,
+                    0,
                     None,
                     None,
-                    if metric_worker_type == llm_rs::protocols::common::timing::WORKER_TYPE_PREFILL
+                    if metric_worker_type
+                        == dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_PREFILL
                     {
-                        llm_rs::kv_router::RouterLoadSource::Prefill
+                        dynamo_state_sync::load::RouterLoadSource::Prefill
                     } else {
-                        llm_rs::kv_router::RouterLoadSource::Aggregated
+                        dynamo_state_sync::load::RouterLoadSource::Aggregated
                     },
                 )
             }
         }
     };
 
-    let load_context = llm_rs::kv_router::RoutingLoadContext::start(
+    let load_context = dynamo_state_sync::load::RoutingLoadContext::start(
         client.clone(),
         load_source,
-        llm_rs::discovery::LoadThresholdHandle::new(load_threshold_config),
+        dynamo_state_sync::load::LoadThresholdHandle::new(load_threshold_config),
         &endpoint.component().drt().child_token(),
         None,
     )
@@ -2305,7 +2364,7 @@ async fn create_kv_router_from_endpoint(
     } else {
         plugins
     };
-    let plugins = llm_rs::kv_router::plugins::RouterPluginBuilder::new(plugins);
+    let plugins = dynamo_router_host::plugins::RouterPluginBuilder::new(plugins);
     let kv_router = model_manager
         .kv_chooser_for_with_plugins_and_client(
             client,
@@ -2316,13 +2375,13 @@ async fn create_kv_router_from_endpoint(
             worker_role,
             metric_worker_type,
             model_name,
-            enable_eagle,
+            lookahead_tokens,
             load_context.scheduler_load_sender(),
             load_context.cancellation_token(),
         )
         .await?;
 
-    Ok(llm_rs::kv_router::ManagedKvRouter::new(
+    Ok(dynamo_router_host::ManagedKvRouter::new(
         load_context,
         kv_router,
     ))
@@ -2336,7 +2395,7 @@ pub(crate) struct KvRouter {
 /// Attach worker_id info from the tracker to `routing_data` so it survives the
 /// Rust->Python->Rust router path to the frontend (data survives, annotations don't).
 fn inject_worker_id_from_tracker(
-    data: &mut llm_rs::protocols::common::llm_backend::LLMEngineOutput,
+    data: &mut dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput,
     tracker: &RequestTracker,
 ) {
     let Some(worker_info) = tracker.get_worker_info() else {
@@ -2351,7 +2410,7 @@ fn inject_worker_id_from_tracker(
 /// Attach the request's timing to `routing_data` so it survives the
 /// Rust->Python->Rust router path to the frontend (data survives, annotations don't).
 fn inject_timing_from_tracker(
-    data: &mut llm_rs::protocols::common::llm_backend::LLMEngineOutput,
+    data: &mut dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput,
     tracker: &RequestTracker,
 ) {
     data.routing_data
@@ -2359,13 +2418,12 @@ fn inject_timing_from_tracker(
         .timing = Some(tracker.get_timing_info());
 }
 
-// TODO: can this reuse the stream conversion method in Client bindings?
 impl KvRouter {
     /// Helper method to process a request and create a Python async generator
     fn process_request_to_stream<'p>(
         py: Python<'p>,
         inner: Arc<RsRoutingHost>,
-        request: SingleIn<llm_rs::protocols::common::preprocessor::PreprocessedRequest>,
+        request: SingleIn<dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest>,
         tracker: Option<Arc<RequestTracker>>,
         response_buffer_size: usize,
         dispatch_span: tracing::Span,
@@ -2377,45 +2435,26 @@ impl KvRouter {
                 .await
                 .map_err(to_pyerr)?;
             let (tx, rx) =
-                tokio::sync::mpsc::channel::<RsAnnotated<Py<PyAny>>>(response_buffer_size);
+                tokio::sync::mpsc::channel::<RsAnnotated<crate::PendingPy>>(response_buffer_size);
 
-            tokio::spawn(async move {
-                let mut stream = stream;
-                let mut first_item = true;
-
-                while let Some(mut response) = stream.next().await {
-                    if first_item {
-                        first_item = false;
-                        if let (Some(tracker), Some(data)) = (&tracker, &mut response.data) {
-                            inject_worker_id_from_tracker(data, tracker);
-                        }
-                    }
-
-                    // On the terminal chunk, finalize timing and attach it for the frontend.
-                    if let (Some(tracker), Some(data)) = (&tracker, &mut response.data)
-                        && data.finish_reason.is_some()
-                    {
-                        tracker.record_finish();
-                        inject_timing_from_tracker(data, tracker);
-                    }
-
-                    let response = response.map_data(|data| {
-                        Python::attach(|py| {
-                            pythonize(py, &data)
-                                .map(|obj| obj.unbind())
-                                .map_err(|error| error.to_string())
-                        })
-                    });
-                    let is_error = response.is_error();
-
-                    if tx.send(response).await.is_err() {
-                        break;
-                    }
-                    if is_error {
-                        break;
+            let mut first_item = true;
+            // The receiver going away is normal for a KV router stream, so it is not logged.
+            tokio::spawn(crate::pump_responses(stream, tx, move |response| {
+                if first_item {
+                    first_item = false;
+                    if let (Some(tracker), Some(data)) = (&tracker, &mut response.data) {
+                        inject_worker_id_from_tracker(data, tracker);
                     }
                 }
-            });
+
+                // On the terminal chunk, finalize timing and attach it for the frontend.
+                if let (Some(tracker), Some(data)) = (&tracker, &mut response.data)
+                    && data.finish_reason.is_some()
+                {
+                    tracker.record_finish();
+                    inject_timing_from_tracker(data, tracker);
+                }
+            }));
 
             Ok(crate::AsyncResponseStream::new(rx, false))
         })
@@ -2424,7 +2463,7 @@ impl KvRouter {
     fn dispatch_request_to_stream<'p>(
         py: Python<'p>,
         inner: Arc<RsRoutingHost>,
-        request: SingleIn<llm_rs::protocols::common::preprocessor::PreprocessedRequest>,
+        request: SingleIn<dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest>,
         tracker: Option<Arc<RequestTracker>>,
         response_buffer_mode: ResponseBufferMode,
         dispatch_span: tracing::Span,
@@ -2587,32 +2626,34 @@ impl KvRouter {
             .map(|obj| depythonize_block_mm_infos(obj.bind(py)))
             .transpose()?;
 
-        let multi_modal_data: Option<llm_rs::protocols::common::preprocessor::MultimodalDataMap> =
-            if let Some(obj) = multi_modal_data {
-                Some(depythonize(obj.bind(py)).map_err(to_pyerr)?)
-            } else {
-                None
-            };
+        let multi_modal_data: Option<
+            dynamo_frontend_protocols::worker::preprocessor::MultimodalDataMap,
+        > = if let Some(obj) = multi_modal_data {
+            Some(depythonize(obj.bind(py)).map_err(to_pyerr)?)
+        } else {
+            None
+        };
 
-        let mm_routing_info: Option<llm_rs::protocols::common::preprocessor::MmRoutingInfo> =
-            if let Some(obj) = mm_routing_info {
-                Some(depythonize(obj.bind(py)).map_err(to_pyerr)?)
-            } else {
-                block_mm_infos.map(
-                    |infos| llm_rs::protocols::common::preprocessor::MmRoutingInfo {
-                        routing_token_ids: token_ids.clone(),
-                        block_mm_infos: infos,
-                        expanded_prompt_len: token_ids.len(),
-                    },
-                )
-            };
+        let mm_routing_info: Option<
+            dynamo_frontend_protocols::worker::preprocessor::MmRoutingInfo,
+        > = if let Some(obj) = mm_routing_info {
+            Some(depythonize(obj.bind(py)).map_err(to_pyerr)?)
+        } else {
+            block_mm_infos.map(|infos| {
+                dynamo_frontend_protocols::worker::preprocessor::MmRoutingInfo {
+                    routing_token_ids: token_ids.clone(),
+                    block_mm_infos: infos,
+                    expanded_prompt_len: token_ids.len(),
+                }
+            })
+        };
 
         // Create tracker to capture worker routing info from KvRouter
         let tracker = Arc::new(RequestTracker::new());
 
         // Build the PreprocessedRequest
         let mut request_builder =
-            llm_rs::protocols::common::preprocessor::PreprocessedRequest::builder();
+            dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest::builder();
         request_builder
             .model(model)
             .token_ids(token_ids)
@@ -2627,7 +2668,7 @@ impl KvRouter {
 
         // Set routing hints if worker_id or dp_rank is provided
         if worker_id.is_some() || dp_rank.is_some() || routing_constraints.is_some() {
-            let routing = llm_rs::protocols::common::preprocessor::RoutingHints {
+            let routing = dynamo_frontend_protocols::worker::preprocessor::RoutingHints {
                 backend_instance_id: worker_id,
                 dp_rank,
                 routing_constraints: routing_constraints.map(Into::into),
@@ -2661,7 +2702,7 @@ impl KvRouter {
     ) -> PyResult<Bound<'p, PyAny>> {
         let response_buffer_size = validate_response_buffer_size(response_buffer_size)?;
         // Depythonize the request directly into PreprocessedRequest
-        let mut request: llm_rs::protocols::common::preprocessor::PreprocessedRequest =
+        let mut request: dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest =
             depythonize(request.bind(py)).map_err(to_pyerr)?;
 
         // The tracker captures worker routing info, and carries on from the age an upstream
@@ -2739,12 +2780,12 @@ impl KvRouter {
                 .map_err(to_pyerr)?;
             let (outcome, booking) = admitted.into_parts();
             let (best_worker, overlap_blocks) = match outcome {
-                llm_rs::kv_router::FindBestMatchOutcome::Routed {
+                dynamo_router_host::FindBestMatchOutcome::Routed {
                     worker,
                     overlap_blocks,
                     ..
                 } => (worker, overlap_blocks),
-                llm_rs::kv_router::FindBestMatchOutcome::QueueRejected { rejection } => {
+                dynamo_router_host::FindBestMatchOutcome::QueueRejected { rejection } => {
                     return Err(crate::errors::queue_rejection_to_pyerr(rejection));
                 }
             };
@@ -2754,7 +2795,7 @@ impl KvRouter {
                 if !cfg.use_kv_events || cfg.predict_on_route_enabled() {
                     let mut tokens_with_hashes =
                         TokensWithHashes::new(token_ids.clone(), chooser.block_size())
-                            .with_is_eagle(chooser.is_eagle());
+                            .with_lookahead_tokens(chooser.lookahead_tokens());
                     if let Some(infos) = block_mm_infos.as_ref() {
                         tokens_with_hashes = tokens_with_hashes.with_mm_infos(infos.clone());
                     }

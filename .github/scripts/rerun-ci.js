@@ -84,12 +84,28 @@ module.exports = async function rerunFailedCI({ github, context, core, glamrCiRe
     ...repo, head_sha: sha, branch, event: 'push', per_page: 100,
   }));
   const latest = new Map();
+  // A run without PR associations does not name its PR. Use the fallback only when
+  // this PR is the only open PR from its head branch, and never after a failed lookup.
+  const onlyOpenPull = pull.head.repo?.id != null && await github.paginate(github.rest.pulls.list, {
+    ...repo, state: 'open', head: pull.head.label, per_page: 100,
+  }).then(open => open.length === 1 && open[0].number === issue.number, error => {
+    core.warning(`Could not list open PRs for this head branch (HTTP ${error.status ?? 'unknown'}).`);
+    messages.push('Could not check this branch for other open PRs. Any run without PR links was skipped. Post a new command to try again.');
+    return false;
+  });
   for (const run of runs) {
+    if (run.head_sha !== sha) continue;
     const copiedRun = run.event === 'push' && run.head_branch === branch &&
       run.actor.id === COPY_PR_BOT_ID;
+    const pullRequests = run.pull_requests ?? [];
+    // GitHub can omit PR associations for fork runs. The current commit, branch,
+    // and source repository still identify them. Never override a conflicting association.
+    const matchingPull = pullRequests.some(pr => pr.number === issue.number &&
+      pr.head.sha === sha && pr.base.ref === pull.base.ref);
+    const matchingSource = onlyOpenPull && pullRequests.length === 0 &&
+      pull.head.repo?.id != null && run.head_repository?.id === pull.head.repo.id;
     const pullRun = run.event === 'pull_request' && run.head_branch === pull.head.ref &&
-      run.pull_requests.some(pr => pr.number === issue.number &&
-        pr.head.sha === sha && pr.base.ref === pull.base.ref);
+      (matchingPull || matchingSource);
     if (!copiedRun && !pullRun) continue;
     if (!latest.has(run.path) || run.id > latest.get(run.path).id) latest.set(run.path, run);
   }

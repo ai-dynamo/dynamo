@@ -5,7 +5,7 @@ title: OTLP Metrics Export
 subtitle: Push the same metrics Dynamo serves at /metrics to an OpenTelemetry collector, and how the Prometheus-to-OTLP conversion behaves.
 ---
 
-Dynamo can push its metrics to an OpenTelemetry collector over OTLP, in addition to serving them at `/metrics`. Both surfaces carry the same metrics, including engine metrics from vLLM, SGLang, and TensorRT-LLM, and the frontend's own metrics (`dynamo_frontend_*`) on both the HTTP and KServe frontends. Earlier releases left the frontend's own metrics out of OTLP ([#18906](https://github.com/ai-dynamo/dynamo/issues/18906)); that gap is fixed.
+Dynamo can push its metrics to an OpenTelemetry collector over OTLP, in addition to serving them at `/metrics`. Both surfaces carry the same metrics, including engine metrics from vLLM, SGLang, TensorRT-LLM, and Triton, and the frontend's own metrics (`dynamo_frontend_*`) on both the HTTP and KServe frontends. Earlier releases left the frontend's own metrics out of OTLP ([#18906](https://github.com/ai-dynamo/dynamo/issues/18906)); that gap is fixed. The one exception is the Planner: its `dynamo_planner_*` metrics are exported over OTLP but stay on the planner's own port rather than the runtime's `/metrics`, as described under [Triton and Planner metrics](#triton-and-planner-metrics).
 
 Export is **off by default**. With it off, nothing is collected and nothing is sent.
 
@@ -30,6 +30,27 @@ These are the standard OpenTelemetry variables, and they mean the same thing for
 
 Header values are split on the first `=` only, so a bearer token containing base64 padding survives intact. Percent-decoding is not applied.
 
+### Writer Identity
+
+Set a unique `service.instance.id` in `OTEL_RESOURCE_ATTRIBUTES` for each process that exports metrics. Dynamo supplies `service.name=dynamo` by default but does not generate an instance ID. A Planner's Dynamo namespace and callback endpoint do not become OTLP resource attributes. Triton replicas serving the same model can also emit counters with identical metric names and point attributes. Without a distinct resource, a collector cannot tell those independent writers apart.
+
+For example, start two frontend processes against the same collector with a new ID for each launch. These assignments keep any existing resource attributes and add `service.instance.id`; if that key is already configured, replace its value instead of adding it twice.
+
+```bash
+export OTEL_METRICS_EXPORTER=otlp
+export OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://localhost:4317
+
+OTEL_RESOURCE_ATTRIBUTES="${OTEL_RESOURCE_ATTRIBUTES:+${OTEL_RESOURCE_ATTRIBUTES},}service.instance.id=$(python3 -c 'import uuid; print(uuid.uuid4())')" \
+  DYN_SYSTEM_PORT=8082 \
+  python3 -m dynamo.frontend --http-port 8000 --discovery-backend file --request-plane tcp &
+
+OTEL_RESOURCE_ATTRIBUTES="${OTEL_RESOURCE_ATTRIBUTES:+${OTEL_RESOURCE_ATTRIBUTES},}service.instance.id=$(python3 -c 'import uuid; print(uuid.uuid4())')" \
+  DYN_SYSTEM_PORT=8083 \
+  python3 -m dynamo.frontend --http-port 8001 --discovery-backend file --request-plane tcp &
+```
+
+Apply the same environment assignment to each Planner or Triton launch command. Keep the ID unchanged while that process runs, and choose a new ID when it restarts. All metrics exported by that runtime, including Planner and Triton metrics, carry its resource attributes. Preserve `service.instance.id` in the collector and storage backend so the two resources remain distinct.
+
 ## Relationship to `/metrics`
 
 Enabling OTLP export does not change `/metrics` in any way. The scrape path renders exactly what it always has: Dynamo's own metrics encoded by the Prometheus text encoder, followed by each engine's exposition text appended verbatim.
@@ -37,6 +58,11 @@ Enabling OTLP export does not change `/metrics` in any way. The scrape path rend
 On the frontend, HTTP or KServe, Dynamo's own metrics on `/metrics` are one block sorted by family name. Each family is declared once, a series that appears twice keeps the first sample merged, and a family whose help or type conflicts is dropped, as described under [Dropped and flagged data](#dropped-and-flagged-data). Earlier releases served the frontend's own registry first and the runtime's after it, so a scraper that parses the output by position, rather than by family name, may need updating.
 
 The two surfaces are fed independently — the scrape collects when Prometheus scrapes it, the exporter collects on its own interval — so enabling export adds one collection per interval and changes nothing about the scrape.
+
+### Triton and Planner metrics
+
+- **Triton engine metrics are typed from their exposition text.** Triton renders its metrics only as text, so for the OTLP export the Triton backend parses that text, and each family's type comes from its `# TYPE` line. They are exported unless metrics are turned off with `--allow-metrics false` (`DYN_TRITON_METRICS=false`), the same condition as for `/metrics`.
+- **Planner metrics are exported only from a live planner with collection on.** The `dynamo_planner_*` families are exported when the planner runs with a Dynamo runtime and a non-zero `metric_reporting_prometheus_port`, and stop at planner shutdown. They are not added to the runtime's `/metrics`: scrapers keep reading them from the planner's own port, so a scraper that reads both ports does not count them twice.
 
 ## Conversion principles
 
@@ -87,6 +113,4 @@ The original Prometheus type word travels with each metric in `metric.metadata` 
 ### Known gaps
 
 - **Exemplars are not converted**, so a backend cannot jump from a histogram bucket to the trace that produced it. This is a limitation of the data model rather than a choice: upstream Prometheus defines `Bucket.exemplar` and `Counter.exemplar`, but the `prometheus` Rust crate vendors a reduced copy of that schema without them, so an exemplar has nowhere to arrive. Nothing is being discarded.
-- **Triton engine metrics are not exported.** The Triton backend hands its metrics to Dynamo only as exposition text, so they appear at `/metrics` but not over OTLP.
-- **Planner metrics are not exported.** The Planner serves them from its own Prometheus client on its own port, outside the runtime's registry.
 - **`target_info` and `job`/`instance` handling** are scrape-side concerns and do not apply, since Dynamo pushes rather than being scraped by the collector.

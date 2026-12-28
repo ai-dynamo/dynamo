@@ -18,6 +18,7 @@ from dynamo.planner.connectors.base import (
     is_startup_aware_connector,
 )
 from dynamo.planner.core.budget import minimum_power_footprint_fits
+from dynamo.planner.core.live_signals import LiveSignals
 from dynamo.planner.core.types import (
     BatchDrainLimitDecision,
     BatchSchedulingObservation,
@@ -204,6 +205,12 @@ class PlannerEnvironmentImpl(PlannerEnvironment):
 
     async def collect_traffic(self) -> Optional[TrafficObservation]:
         return await self.traffic_provider.collect_traffic()
+
+    async def refresh_live_signals(self) -> Optional[LiveSignals]:
+        """The frontend series of the ``burst_scaling`` options, read up to
+        now; None when the traffic provider has none."""
+        refresh = getattr(self.traffic_provider, "refresh_live_signals", None)
+        return None if refresh is None else await refresh()
 
     async def collect_accept_length(self, interval_str: str) -> Optional[float]:
         return await self.traffic_provider.collect_accept_length(interval_str)

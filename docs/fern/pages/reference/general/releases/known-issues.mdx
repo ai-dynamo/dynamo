@@ -12,9 +12,71 @@ import { RELEASE_STATS } from "@/components/releases.data";
 
 Known issues summarize each release's GitHub release notes. The current release is listed first, with older releases collapsed below; artifact-specific issues sit at the bottom of the page.
 
+<a id="v180"></a>
+
+## v1.8.0 - current release
+
+<span className="dynref-badge dynref-badge--blue">Backend (TensorRT-LLM)</span> **Invalid Video Content:** The Python multimodal worker returns HTTP 500 instead of HTTP 415 when `video_url` points to non-video bytes. **Workaround:** Validate the media type before submitting video.
+
+<span className="dynref-badge dynref-badge--blue">Backend (TensorRT-LLM)</span> **Transparent Image Inputs:** The Python worker drops the alpha channel instead of compositing RGBA images onto white. **Workaround:** Composite transparent images onto white before submission.
+
+<span className="dynref-badge dynref-badge--blue">Backend (TensorRT-LLM)</span> **Invalid JSON Schema References:** With xgrammar, an invalid `$ref` in a structured-output schema returns HTTP 500 instead of HTTP 400. **Workaround:** Validate schema references before submission.
+
+<span className="dynref-badge dynref-badge--blue">Backend (SGLang and TensorRT-LLM)</span> **Source Paths in Structured-Output Errors:** HTTP 400 and streamed errors can include xgrammar C++ source paths. A fix is planned for v1.8.1. **Workaround:** Filter backend error details at the ingress proxy.
+
+<span className="dynref-badge dynref-badge--blue">Backend (vLLM)</span> **Standby Wake with Persisted KV:** At TP=2, the standby ignores the configured KV cache size when allocating scratch space and can fail to wake. **Workaround:** Leave `DYN_GMS_PERSIST_KV` unset so the standby allocates a fresh cache.
+
+<span className="dynref-badge dynref-badge--blue">Frontend</span> **Beam DFlash2 First Request:** Beam DFlash2 speculative decoding can fail on the first request because `DraftMHAView` lacks `follows_target_swa_ids`. The upstream SGLang fix is targeted for v1.9.0. **Workaround:** Disable Beam DFlash2 speculative decoding on affected builds.
+
+<span className="dynref-badge dynref-badge--blue">Frontend</span> **Sparse Kimi-K3 Tool Results:** The Kimi-K3 Python SGLang processor renumbers sparse tool results in native XTML instead of preserving caller-assigned positions. A fix is planned for v1.8.1. **Workaround:** Send tool results with contiguous indices.
+
+<span className="dynref-badge dynref-badge--blue">Frontend</span> **Batch Validation Diagnostics:** A failed preprocessing job reports neither the validation reason nor the input line or model in its batch API object. No workaround is available yet.
+
+<span className="dynref-badge dynref-badge--blue">Planner</span> **Cold-Start Capacity Spike:** Aggregated cold-start capacity estimates can briefly recommend scaling from two workers to one. **Workaround:** Set a minimum worker count during cold start.
+
+<span className="dynref-badge dynref-badge--blue">Planner</span> **Pending Replica Cancellation:** Consecutive hold checks can prevent cancellation of pending replicas under sustained low load. **Workaround:** Scale down pending replicas manually.
+
+<span className="dynref-badge dynref-badge--blue">Planner</span> **Router Throughput Metrics:** With `throughput_metrics_source=router`, the exact namespace filter misses router metrics whose namespace includes a worker hash. Reported demand stays at zero. No workaround is available yet.
+
+<span className="dynref-badge dynref-badge--blue">Runtime & Router</span> **KV Transfer After Worker Eviction:** After a disaggregated prefill or decode worker is evicted or restarted, NIXL RDMA requests can hang for 30 seconds or fail with HTTP 500. **Workaround:** Restart the affected worker group.
+
+<span className="dynref-badge dynref-badge--blue">Runtime & Router</span> **Gateway Disconnects Hold Stream Capacity:** A disconnected SSE client can retain a preprocessing slot in the Dynamo gateway and block later requests. The upstream fix is targeted for v1.9.0. No workaround is available yet.
+
+<span className="dynref-badge dynref-badge--blue">Runtime & Router</span> **Global Router Pool Has No Endpoints:** With Grove, a healthy worker in a Global Router-selected pool can remain outside the KV Router's routable set, leaving no endpoint for the request. No workaround is available yet.
+
+<span className="dynref-badge dynref-badge--blue">Runtime & Router</span> **Missing Candidate Count:** Round-robin and random routing omit `candidate_count` from the selected-worker INFO log. No workaround is available yet.
+
+<span className="dynref-badge dynref-badge--blue">Runtime & Router</span> **Decode-Only Worker Pin:** Pinning only the decode worker in a disaggregated deployment can return HTTP 500 on the prefill hop. **Workaround:** Pin both workers with `x-dynamo-worker-instance-id` and `x-dynamo-prefill-instance-id`, or pin neither.
+
+<span className="dynref-badge dynref-badge--blue">Kubernetes & Operator</span> **Deleted Resource Claim Template:** A DGD rolling update can deadlock when the old DCD scales to zero after its DRA `ResourceClaimTemplate` has been deleted. **Workaround:** Keep the referenced template until the rollout completes.
+
+<span className="dynref-badge dynref-badge--blue">Kubernetes & Operator</span> **Ray Token Authentication:** Operator launch commands can fail with Ray 2.61.0 and later because token authentication is on by default. **Workaround:** Pin Ray below 2.61.0 or configure Ray token authentication explicitly.
+
+<span className="dynref-badge dynref-badge--blue">Kubernetes & Operator</span> **Grove Selector Length:** Grove rejects PodCliqueSet creation when the DGD and component names produce a selector value longer than 63 bytes. **Workaround:** Shorten the names so the resulting selector fits in 63 bytes.
+
+<span className="dynref-badge dynref-badge--blue">Kubernetes & Operator</span> **DGDR Search Job Credentials and Cache:** DGDR v1beta2 search Jobs have no inputs for Hugging Face credentials or a persistent AISim cache. A fix is planned for v1.8.1. No workaround is available yet.
+
+<span className="dynref-badge dynref-badge--blue">Kubernetes & Operator</span> **Offline Mocker Cache Seeding:** The offline seed Job example can populate the AISim cache but leave `config.json` out of the worker's `HF_HOME`, preventing Mocker startup ([#20984](https://github.com/ai-dynamo/dynamo/pull/20984)). **Workaround:** Seed the model configuration and tokenizer in the Hugging Face cache mounted by the worker as well as populating `AISIM_DATA_CACHE/model-configs`.
+
+<span className="dynref-badge dynref-badge--blue">Kubernetes & Operator</span> **Snapshot Chart on EFA:** The EFA snapshot restore example cannot install the checkpoint chart from its former repository path. **Workaround:** Install the `snapshot` chart from `oci://ghcr.io/ai-dynamo/snapshot/snapshot` at the matching version.
+
+<span className="dynref-badge dynref-badge--blue">Kubernetes & Operator</span> **EFA Network Plugin:** On AWS EFA, SGLang and TensorRT-LLM workers can miss the AWS OFI NCCL plugin and silently fall back to sockets. **Workaround:** Include `/opt/amazon/ofi-nccl/lib` in `LD_LIBRARY_PATH` on those workers.
+
+<span className="dynref-badge dynref-badge--blue">Reinforcement Learning</span> **Slime Weight Synchronization:** The documented Slime revision cannot synchronize weights with the SGLang transaction API. No workaround is available yet.
+
+<span className="dynref-badge dynref-badge--blue">Reinforcement Learning</span> **Slime Trainer Restart:** A restarted Slime trainer cannot rejoin surviving external engines that retain the earlier NCCL weight-update group. No workaround is available yet.
+
+<span className="dynref-badge dynref-badge--blue">Reinforcement Learning</span> **Stale KV Cache After verl Refit:** The verl adapter can report a successful refit after cache reset fails or times out. The next rollout can reuse KV data from the previous weights. No workaround is available yet.
+
+<a id="v171"></a>
+
+## v1.7.1
+
+No new known issues. The [v1.7.0 known issues](#v170) still apply, except the misreported migration metrics and the HTTP 503 during a rolling update, which v1.7.1 fixes.
+
 <a id="v170"></a>
 
-## v1.7.0 — current release
+## v1.7.0
 
 <span className="dynref-badge dynref-badge--blue">SGLang</span> **Multimodal-Aware KV Routing Falls Back to Text:** Multimodal-aware KV routing does not work with SGLang in v1.7.0. SGLang now owns multimodal item identity ([sgl-project/sglang#43043](https://github.com/sgl-project/sglang/pull/43043)), so Dynamo routes SGLang image and video requests on their text prefix only. The upstream fix ([sgl-project/sglang#45737](https://github.com/sgl-project/sglang/pull/45737)) is merged but is not in SGLang v0.5.23, and a future Dynamo release picks it up with the next SGLang upgrade. No workaround is available yet.
 
@@ -34,7 +96,7 @@ Known issues summarize each release's GitHub release notes. The current release 
 
 <span className="dynref-badge dynref-badge--blue">vLLM</span> **CPU KV Offload Recomputes a Chunk on Aligned Prompts:** With CPU KV cache offloading on hybrid sliding-window and full-attention models, a prompt whose length is a multiple of the 64-token offload alignment reloads one chunk short of its prefix, so the request recomputes 64 prompt tokens instead of 1. Outputs are not affected. The cause is an upstream vLLM v0.33.0 defect, and a fix is planned for v1.8.0. No workaround is available yet.
 
-<span className="dynref-badge dynref-badge--blue">Frontend</span> **Migration Metrics Misreported:** The `dynamo_frontend_model_migration_limit` gauge reports a worker-sourced value instead of the Frontend's `--migration-limit`, and `dynamo_frontend_model_migration_total` increments even when no request moves to another worker. Request handling and failover are not affected. A fix is planned for v1.7.1. No workaround is available yet.
+<span className="dynref-badge dynref-badge--blue">Frontend</span> **Migration Metrics Misreported:** The `dynamo_frontend_model_migration_limit` gauge reports a worker-sourced value instead of the Frontend's `--migration-limit`, and `dynamo_frontend_model_migration_total` increments even when no request moves to another worker. Request handling and failover are not affected. Fixed in [v1.7.1](#v171).
 
 <span className="dynref-badge dynref-badge--blue">Frontend</span> **Request Error Details Dropped:** When a backend worker rejects a request with a request-level error, the Frontend returns a generic error without the worker's message, so clients cannot see why the request failed. The issue also affects v1.6.0. No workaround is available yet.
 
@@ -50,7 +112,7 @@ Known issues summarize each release's GitHub release notes. The current release 
 
 <span className="dynref-badge dynref-badge--blue">Router</span> **Decode-Only Worker Pin Fails in Disaggregated Serving:** In disaggregated deployments, a request that pins only a decode worker with `x-dynamo-worker-instance-id` or `decode_worker_id`, and sets no prefill pin, fails instead of letting the Router select a prefill worker. The issue also affects v1.6.0. **Workaround:** pin both workers with `x-dynamo-worker-instance-id` and `x-dynamo-prefill-instance-id`, or pin neither.
 
-<span className="dynref-badge dynref-badge--blue">Operator</span> **Rolling Update Returns HTTP 503:** During a Deployment-backed rolling update with Grove disabled, requests can fail with HTTP 503 when Dynamo Operator retires the old prefill worker before the replacement generation can serve, for example while a replacement decode pod is unschedulable. A fix is planned for v1.7.1. No workaround is available yet.
+<span className="dynref-badge dynref-badge--blue">Operator</span> **Rolling Update Returns HTTP 503:** During a Deployment-backed rolling update with Grove disabled, requests can fail with HTTP 503 when Dynamo Operator retires the old prefill worker before the replacement generation can serve, for example while a replacement decode pod is unschedulable. Fixed in [v1.7.1](#v171).
 
 <span className="dynref-badge dynref-badge--blue">Operator</span> **Brief 404 Errors During Rolling Updates:** During a rolling update of a disaggregated deployment annotated with `nvidia.com/deployment-rolling-update-max-surge: "1"` and `nvidia.com/deployment-rolling-update-max-unavailable: "0"`, inference requests can return HTTP 404 for up to about one second and then recover on their own. The issue also affects v1.6.0. No workaround is available yet.
 

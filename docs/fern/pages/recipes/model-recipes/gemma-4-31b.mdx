@@ -2,16 +2,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: "Gemma-4-31B"
-subtitle: "Serve Gemma-4-31B with Dynamo and TensorRT-LLM on B200, GB200, or H200 for long-context agentic workloads."
+subtitle: "Serve Gemma-4-31B with Dynamo and TensorRT-LLM on B200, GB200, or H200, or with the certified vLLM target on H200, for long-context agentic workloads."
 ---
 
 import { RecipeStyles } from "@/components/RecipeStyles";
 
 <RecipeStyles />
 
-Each target below is a Dynamo + TensorRT-LLM deployment of Gemma-4-31B for multimodal, reasoning, and tool-calling workloads.
+Each open-source target below is a Dynamo + TensorRT-LLM deployment of Gemma-4-31B for multimodal, reasoning, and tool-calling workloads.
 
 B200 and GB200 serve the NVFP4 checkpoint with FP8 KV cache and MTP speculative decoding, while H200 serves the BF16 checkpoint. All targets use KV-aware routing and CPU KV-cache offload.
+
+The **H200 Certified** target serves the BF16 checkpoint on vLLM with the same shape as the open-source H200 target. It uses only [Dynamo Enterprise Support](../../enterprise/overview.mdx) images pinned to release 1.8.0, and NIM Factory certified it.
 
 Pick your GPU architecture; every command on this page updates to match.
 
@@ -21,6 +23,8 @@ Pick your GPU architecture; every command on this page updates to match.
 <span className="dynamo-target-picker-dim">GPU</span>
 <input type="radio" id="recipe-sku-h200" name="recipe-sku" value="h200" />
 <label htmlFor="recipe-sku-h200">H200</label>
+<input type="radio" id="recipe-sku-h200-certified" name="recipe-sku" value="h200-certified" />
+<label htmlFor="recipe-sku-h200-certified">H200 <span className="dynamo-target-picker-hint">Certified</span></label>
 <input type="radio" id="recipe-sku-b200" name="recipe-sku" value="b200" defaultChecked />
 <label htmlFor="recipe-sku-b200">B200</label>
 <input type="radio" id="recipe-sku-gb200" name="recipe-sku" value="gb200" />
@@ -46,6 +50,13 @@ Pick your GPU architecture; every command on this page updates to match.
 <span><b>GPUs</b> 8x H200: 2 TP4 workers</span>
 <span><b>Parallelism</b> TP4 per worker, 2 replicas</span>
 <span><b>Routing</b> KV-aware</span>
+</div>
+<div className="dynamo-target-picker-summary" data-sku="h200-certified">
+<span><b>Checkpoint</b> google/gemma-4-31B-it</span>
+<span><b>Precision</b> BF16 weights + 16-bit KV cache</span>
+<span><b>GPUs</b> 8x H200: 2 TP4 workers</span>
+<span><b>Framework</b> vLLM</span>
+<span><b>Images</b> vllm-runtime-enterprise:1.8.0, dynamo-frontend-enterprise:1.8.0</span>
 </div>
 </div>
 
@@ -74,6 +85,14 @@ Pick your GPU architecture; every command on this page updates to match.
 
 </div>
 
+<div data-sku="h200-certified">
+
+- A Kubernetes cluster with the Dynamo platform 1.8.0 installed from the enterprise Helm chart and 8x H200 GPUs available. See [Install](../../enterprise/install.mdx) and set `RELEASE_VERSION=1.8.0` before running the Helm install.
+- A Hugging Face token with access to `google/gemma-4-31B-it`.
+- Room for 16 CPUs and 16 GiB of memory for the frontend pod, and 32 CPUs, 384 GiB of memory, and 128 GiB of ephemeral storage per worker pod.
+
+</div>
+
 ## Deploy
 
 ### 1. Create namespace and secret
@@ -88,6 +107,14 @@ kubectl create secret generic hf-token-secret \
 
 ### 2. Create storage
 
+<div data-sku="h200-certified">
+
+The certified target needs no model-cache PVC: each worker downloads the checkpoint into its own `emptyDir` volume at startup, and the startup probe waits up to 4 hours. Skip to step 4.
+
+</div>
+
+<div data-sku="b200 gb200 h200">
+
 <Warning>
 Edit `recipes/gemma4-31b/model-cache/model-cache.yaml` and set `storageClassName` to a ReadWriteMany storage class available on the target cluster.
 </Warning>
@@ -98,7 +125,17 @@ If the cluster already provides a shared ReadWriteMany model-cache persistent vo
 kubectl apply -f recipes/gemma4-31b/model-cache/model-cache.yaml -n ${NAMESPACE}
 ```
 
+</div>
+
 ### 3. Download the model
+
+<div data-sku="h200-certified">
+
+Not needed for the certified target.
+
+</div>
+
+<div data-sku="b200 gb200 h200">
 
 Edit `recipes/gemma4-31b/model-cache/model-download.yaml` before creating the Job. The B200 and GB200 downloads are enabled by default. For H200, comment out those commands and uncomment `hf download google/gemma-4-31B-it`. Download every checkpoint referenced by the selected deploy manifest.
 
@@ -106,6 +143,8 @@ Edit `recipes/gemma4-31b/model-cache/model-download.yaml` before creating the Jo
 kubectl apply -f recipes/gemma4-31b/model-cache/model-download.yaml -n ${NAMESPACE}
 kubectl wait --for=condition=Complete job/model-download -n ${NAMESPACE} --timeout=7200s
 ```
+
+</div>
 
 ### 4. Deploy the DGD
 
@@ -129,6 +168,14 @@ kubectl apply -f recipes/gemma4-31b/trtllm/agg-gb200-agentic/deploy.yaml -n ${NA
 
 ```bash
 kubectl apply -f recipes/gemma4-31b/trtllm/agg-h200-agentic/deploy.yaml -n ${NAMESPACE}
+```
+
+</div>
+
+<div data-sku="h200-certified" data-usecase="agentic" data-engine="vllm" data-variant="agg">
+
+```bash
+kubectl apply -f recipes/certified/gemma4-31b/vllm/agg-h200-agentic/deploy.yaml -n ${NAMESPACE}
 ```
 
 </div>
@@ -161,6 +208,14 @@ kubectl port-forward svc/gemma4-31b-agg-h200-agentic-frontend 8000:8000 -n ${NAM
 
 </div>
 
+<div data-sku="h200-certified">
+
+```bash
+kubectl port-forward svc/gemma4-31b-vllm-h200-agg-agentic-frontend 8000:8000 -n ${NAMESPACE}
+```
+
+</div>
+
 Then send a chat completion using the model name for your target:
 
 <div data-sku="b200">
@@ -183,7 +238,7 @@ curl http://localhost:8000/v1/chat/completions \
 
 </div>
 
-<div data-sku="h200">
+<div data-sku="h200 h200-certified">
 
 ```bash
 curl http://localhost:8000/v1/chat/completions \
@@ -206,14 +261,27 @@ Edit the `env` block in `perf/perf.yaml` to target your deployed DGD. Set `ENDPO
 | B200 aggregated agentic | `gemma4-31b-agg-b200-agentic-frontend:8000` | `nvidia/Gemma-4-31B-IT-NVFP4` | `192` |
 | GB200 aggregated agentic | `gemma4-31b-agg-gb200-agentic-frontend:8000` | `nvidia/Gemma-4-31B-IT-NVFP4` | `192` |
 | H200 aggregated agentic | `gemma4-31b-agg-h200-agentic-frontend:8000` | `google/gemma-4-31B-it` | `32` |
+| H200 Certified aggregated agentic | `gemma4-31b-vllm-h200-agg-agentic-frontend:8000` | `google/gemma-4-31B-it` | `32` |
 
 All targets use `/model-cache/traces/64k_400_90kv_agent_new_noschedule_short_15perc.jsonl` as `TRACE_FILE`.
+
+<div data-sku="h200-certified">
+
+The certified run capped input at the 262,144-token context length. To reproduce it, uncomment `--synthesis-max-isl "$SYNTHESIS_MAX_ISL"` in `perf/perf.yaml` and move it into the `aiperf profile` command; `SYNTHESIS_MAX_ISL` is already `262144`.
+
+</div>
 
 ### Dataset
 
 The Job passes the trace to AIPerf with `--custom-dataset-type mooncake_trace`. All targets use `/model-cache/traces/64k_400_90kv_agent_new_noschedule_short_15perc.jsonl`; its SHA-256 is `f20d3f2bc83dd1306cda659fbe34e7c4d85ca5497626c98bc0b1c4d2211379d0`.
 
 ### Stage the trace
+
+<div data-sku="h200-certified">
+
+The benchmark Job reads the trace from the `shared-model-cache` PVC, which the certified recipe does not create. Set `storageClassName` in `recipes/gemma4-31b/model-cache/model-cache.yaml` to a ReadWriteMany storage class on your cluster (`kubectl get storageclass`), then apply it before staging the trace.
+
+</div>
 
 Before creating the benchmark Job, materialize the trace and copy it to the `shared-model-cache` PVC. The Job exits before AIPerf starts when `TRACE_FILE` is absent. Keep `pvc-helper` running to fetch the benchmark artifacts after the run.
 
@@ -257,9 +325,12 @@ Measured on the 15% agentic trace subset. System throughput is per-GPU output to
 <tr data-highlight-sku="b200"><td>Agentic (15% subset)</td><td>Aggregated (8 workers)</td><td>B200</td><td>192</td><td>1,096.75</td><td>57.22</td><td>3,052.24</td></tr>
 <tr data-highlight-sku="gb200"><td>Agentic (15% subset)</td><td>Aggregated (8 workers)</td><td>GB200</td><td>192</td><td>1,037.40</td><td>49.98</td><td>2,893.94</td></tr>
 <tr data-highlight-sku="h200"><td>Agentic (15% subset)</td><td>Aggregated (2 TP4 workers)</td><td>H200</td><td>32</td><td>153.020</td><td>63.02</td><td>979.09</td></tr>
+<tr data-highlight-sku="h200-certified"><td>Agentic (15% subset)</td><td>Aggregated (2 TP4 workers)</td><td>H200 Certified</td><td>32</td><td>176.3</td><td>62.96</td><td>64.7</td></tr>
 </tbody>
 </table>
 </div>
+
+The H200 Certified row comes from NIM Factory release candidate `01MA1GVX79WM0F7BZC2J4PBKVG` on the 1.8.0-rc.9 vLLM runtime image. The run capped input at the 262,144-token context length; 1 of 3,541 requests failed.
 
 ## Compare All Targets
 
@@ -267,17 +338,17 @@ The B200 and GB200 targets serve the model on TensorRT-LLM with KV-aware routing
 
 <div className="dynamo-variant-table-wrap">
 <table className="dynamo-variant-table">
-<thead><tr><th></th><th data-highlight-sku="b200">B200 aggregated agentic</th><th data-highlight-sku="gb200">GB200 aggregated agentic</th><th data-highlight-sku="h200">H200 aggregated agentic</th></tr></thead>
+<thead><tr><th></th><th data-highlight-sku="b200">B200 aggregated agentic</th><th data-highlight-sku="gb200">GB200 aggregated agentic</th><th data-highlight-sku="h200">H200 aggregated agentic</th><th data-highlight-sku="h200-certified">H200 Certified aggregated agentic</th></tr></thead>
 <tbody>
-<tr><th>GPU per worker</th><td data-highlight-sku="b200">1x B200</td><td data-highlight-sku="gb200">1x GB200</td><td data-highlight-sku="h200">4x H200</td></tr>
-<tr><th>Mode</th><td data-highlight-sku="b200">Aggregated</td><td data-highlight-sku="gb200">Aggregated</td><td data-highlight-sku="h200">Aggregated</td></tr>
-<tr><th>Framework</th><td data-highlight-sku="b200">TensorRT-LLM</td><td data-highlight-sku="gb200">TensorRT-LLM</td><td data-highlight-sku="h200">TensorRT-LLM</td></tr>
-<tr><th>Precision</th><td data-highlight-sku="b200">NVFP4 + FP8 KV</td><td data-highlight-sku="gb200">NVFP4 + FP8 KV</td><td data-highlight-sku="h200">BF16 + 16-bit KV</td></tr>
-<tr><th>Parallelism</th><td data-highlight-sku="b200">TP1</td><td data-highlight-sku="gb200">TP1</td><td data-highlight-sku="h200">TP4</td></tr>
-<tr><th>Routing</th><td data-highlight-sku="b200">KV-aware</td><td data-highlight-sku="gb200">KV-aware</td><td data-highlight-sku="h200">KV-aware</td></tr>
-<tr><th>Speculative decoding</th><td data-highlight-sku="b200">EAGLE-style MTP</td><td data-highlight-sku="gb200">EAGLE-style MTP</td><td data-highlight-sku="h200">Not enabled; not yet verified</td></tr>
-<tr><th>Context length</th><td data-highlight-sku="b200">256K</td><td data-highlight-sku="gb200">256K</td><td data-highlight-sku="h200">256K</td></tr>
-<tr><th>KV cache offloading</th><td data-highlight-sku="b200">TensorRT-LLM managed</td><td data-highlight-sku="gb200">TensorRT-LLM managed</td><td data-highlight-sku="h200">TensorRT-LLM managed</td></tr>
+<tr><th>GPU per worker</th><td data-highlight-sku="b200">1x B200</td><td data-highlight-sku="gb200">1x GB200</td><td data-highlight-sku="h200">4x H200</td><td data-highlight-sku="h200-certified">4x H200</td></tr>
+<tr><th>Mode</th><td data-highlight-sku="b200">Aggregated</td><td data-highlight-sku="gb200">Aggregated</td><td data-highlight-sku="h200">Aggregated</td><td data-highlight-sku="h200-certified">Aggregated</td></tr>
+<tr><th>Framework</th><td data-highlight-sku="b200">TensorRT-LLM</td><td data-highlight-sku="gb200">TensorRT-LLM</td><td data-highlight-sku="h200">TensorRT-LLM</td><td data-highlight-sku="h200-certified">vLLM</td></tr>
+<tr><th>Precision</th><td data-highlight-sku="b200">NVFP4 + FP8 KV</td><td data-highlight-sku="gb200">NVFP4 + FP8 KV</td><td data-highlight-sku="h200">BF16 + 16-bit KV</td><td data-highlight-sku="h200-certified">BF16 + 16-bit KV</td></tr>
+<tr><th>Parallelism</th><td data-highlight-sku="b200">TP1</td><td data-highlight-sku="gb200">TP1</td><td data-highlight-sku="h200">TP4</td><td data-highlight-sku="h200-certified">TP4</td></tr>
+<tr><th>Routing</th><td data-highlight-sku="b200">KV-aware</td><td data-highlight-sku="gb200">KV-aware</td><td data-highlight-sku="h200">KV-aware</td><td data-highlight-sku="h200-certified">KV-aware</td></tr>
+<tr><th>Speculative decoding</th><td data-highlight-sku="b200">EAGLE-style MTP</td><td data-highlight-sku="gb200">EAGLE-style MTP</td><td data-highlight-sku="h200">Not enabled; not yet verified</td><td data-highlight-sku="h200-certified">Not enabled</td></tr>
+<tr><th>Context length</th><td data-highlight-sku="b200">256K</td><td data-highlight-sku="gb200">256K</td><td data-highlight-sku="h200">256K</td><td data-highlight-sku="h200-certified">256K</td></tr>
+<tr><th>KV cache offloading</th><td data-highlight-sku="b200">TensorRT-LLM managed</td><td data-highlight-sku="gb200">TensorRT-LLM managed</td><td data-highlight-sku="h200">TensorRT-LLM managed</td><td data-highlight-sku="h200-certified">256 GiB CPU per worker</td></tr>
 </tbody>
 </table>
 </div>
@@ -294,9 +365,32 @@ The B200 and GB200 targets serve the model on TensorRT-LLM with KV-aware routing
 - On the MTP-enabled B200 and GB200 variants, one-model speculative decoding does not support `min_p` or `min_tokens`; it rejects `frequency_penalty`, `presence_penalty`, and `repetition_penalty`. Greedy decoding (`temperature=0`) also rejects `n > 1` and `best_of > 1`.
 - This recipe supports only chat-type endpoints: `/v1/chat/completions` and `/v1/responses`.
 
+## Certified Target
+
+The H200 Certified target is a vLLM port of the open-source H200 target. It keeps BF16 weights, a 16-bit KV cache, two TP4 workers, and no speculative decoding, and differs as follows:
+
+- It uses the 1.8.0 enterprise images, which publish on NGC with the Dynamo 1.8.0 release.
+- Each worker downloads the checkpoint into an `emptyDir` volume, in place of the `shared-model-cache` PVC. To download once and reuse the weights across pods, create the `shared-model-cache` PVC from `recipes/gemma4-31b/model-cache/model-cache.yaml` with a ReadWriteMany storage class that supports file locking, then replace the `hf-cache` `emptyDir` in every worker with that PVC, mounted at `/hf-cache` with `subPath: hub`.
+- Each worker offloads up to 256 GiB of KV cache to CPU memory with vLLM's native offloading, in place of TensorRT-LLM's host cache.
+- It uses FlashInfer attention with 32 maximum sequences and CUDA graphs captured up to batch size 32, and the `gemma4` tool-call and reasoning parsers.
+- It serves text, image, and video requests, sampling 60 frames per video, and raises the request size limits for large media.
+
+### Certified Accuracy
+
+NIM Factory measured accuracy on the 1.8.0-rc.9 vLLM runtime image, release candidate `01MA1GVX79WM0F7BZC2J4PBKVG`:
+
+| Benchmark | H200 Certified |
+|-----------|---------------:|
+| GPQA Diamond, pass@1 (8 runs) | 86.11 |
+| GPQA Diamond, majority@8 | 87.88 |
+| OCRBench v2, English | 65.03 |
+| OCRBench v2, Chinese | 47.65 |
+| Video-MME v2, 250 videos, 60 frames, thinking off | 19.26 |
+
 ## Source
 
 - Source READMEs: [Gemma-4-31B recipe](https://github.com/ai-dynamo/dynamo/tree/main/recipes/gemma4-31b/) and [benchmark workflow](https://github.com/ai-dynamo/dynamo/blob/main/recipes/gemma4-31b/perf/README.md)
 - Deploy manifests: [B200](https://github.com/ai-dynamo/dynamo/blob/main/recipes/gemma4-31b/trtllm/agg-b200-agentic/deploy.yaml), [GB200](https://github.com/ai-dynamo/dynamo/blob/main/recipes/gemma4-31b/trtllm/agg-gb200-agentic/deploy.yaml), and [H200](https://github.com/ai-dynamo/dynamo/blob/main/recipes/gemma4-31b/trtllm/agg-h200-agentic/deploy.yaml)
+- Certified deploy manifest: [H200 Certified](https://github.com/ai-dynamo/dynamo/blob/main/recipes/certified/gemma4-31b/vllm/agg-h200-agentic/deploy.yaml)
 - Benchmark manifest: [perf.yaml](https://github.com/ai-dynamo/dynamo/blob/main/recipes/gemma4-31b/perf/perf.yaml)
 - Setup assets: [model-cache.yaml](https://github.com/ai-dynamo/dynamo/blob/main/recipes/gemma4-31b/model-cache/model-cache.yaml) and [model-download.yaml](https://github.com/ai-dynamo/dynamo/blob/main/recipes/gemma4-31b/model-cache/model-download.yaml)

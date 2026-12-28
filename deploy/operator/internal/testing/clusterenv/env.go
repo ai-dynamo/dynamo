@@ -56,6 +56,8 @@ type Options struct {
 	// The returned cleanup runs even after partial preparation or webhook failure.
 	// Callers must exclusively own the cluster while changing cluster-scoped state.
 	BeforeWebhooks func(context.Context, client.Client) (func(context.Context) error, error)
+	// BeforeWebhooksTimeout bounds preparation. By default it uses EventuallyTimeout.
+	BeforeWebhooksTimeout time.Duration
 }
 
 // Env lazily connects to one externally managed Kubernetes cluster.
@@ -171,7 +173,7 @@ func startRuntime(opts Options) (*runtimeEnv, error) {
 		opts: opts, config: config, scheme: opts.Scheme, client: k8sClient, kubeClient: kubeClient,
 	}
 	if opts.BeforeWebhooks != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), opts.EventuallyTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), opts.BeforeWebhooksTimeout)
 		rt.restore, err = opts.BeforeWebhooks(ctx, k8sClient)
 		cancel()
 		if err != nil {
@@ -487,6 +489,9 @@ func normalizeOptions(opts Options) Options {
 	}
 	if opts.EventuallyTimeout == 0 {
 		opts.EventuallyTimeout = 30 * time.Second
+	}
+	if opts.BeforeWebhooksTimeout == 0 {
+		opts.BeforeWebhooksTimeout = opts.EventuallyTimeout
 	}
 	if opts.NamespaceDeleteTimeout == 0 {
 		opts.NamespaceDeleteTimeout = 2 * time.Minute

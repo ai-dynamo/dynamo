@@ -1,0 +1,47 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: workers
+  namespace: upgrade-history-1-5-0-sglang-aggregated-multi-grove
+  annotations:
+    nvidia.com/enable-grove: 'true'
+spec:
+  backendFramework: sglang
+  components:
+  - name: frontend
+    type: frontend
+    replicas: 1
+    podTemplate:
+      spec:
+        containers:
+        - name: main
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.5.0
+          command:
+          - python3
+          args:
+          - -m
+          - dynamo.frontend
+    minAvailable: 1
+  - name: worker
+    type: worker
+    replicas: 1
+    multinode:
+      nodeCount: 2
+    podTemplate:
+      spec:
+        containers:
+        - name: main
+          image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.5.0
+          command:
+          - python3
+          - -m
+          - dynamo.sglang
+          args:
+          - --model-path
+          - Qwen/Qwen3-0.6B
+          resources:
+            limits:
+              nvidia.com/gpu: '1'
+    minAvailable: 1

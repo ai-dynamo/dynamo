@@ -19,6 +19,7 @@ import (
 	"time"
 
 	nvidiacomv1beta2 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta2"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/common"
 	commoncontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dgdrrunpublisher"
 	yamlv3 "go.yaml.in/yaml/v3"
@@ -205,6 +206,26 @@ func TestV1beta2RunControllerCreatesOneIsolatedAISimulateJob(t *testing.T) {
 	assertDGDRRunJobIsolation(t, job, run, f.reconciler.PlannerImage, f.reconciler.OperatorImage)
 	assertDGDRRunInput(t, f.client, job)
 	assertDGDRRunSupportResources(t, f.client, job, run)
+
+	t.Log("The sweeper receives only the optional Hugging Face key")
+	sweeper := containerNamed(t, job.Spec.Template.Spec.Containers, dgdrRunSweeperContainer)
+	wantEnv := []corev1.EnvVar{{
+		Name: "HF_TOKEN",
+		ValueFrom: &corev1.EnvVarSource{
+			SecretKeyRef: &corev1.SecretKeySelector{
+				Name:     "hf-token-secret",
+				Key:      "HF_TOKEN",
+				Optional: new(true),
+			},
+		},
+	}}
+	if !reflect.DeepEqual(sweeper.Env, wantEnv) || len(sweeper.EnvFrom) != 0 {
+		t.Fatalf("sweeper Env/EnvFrom = %#v/%#v, want %#v and no EnvFrom", sweeper.Env, sweeper.EnvFrom, wantEnv)
+	}
+	if _, found := dgdrRunVolume(job.Spec.Template.Spec.Volumes, dgdrRunDataCacheVolume); found {
+		t.Fatal("Job unexpectedly has a data cache volume")
+	}
+
 	stored := f.run()
 	assertDGDRRunPendingStatus(t, stored, job.Name)
 	assertDGDRRunStatusInputMatchesConfigMap(t, f.client, stored, job)
@@ -690,15 +711,339 @@ func TestV1beta2RunControllerWaitsForPublisherImageBeforeFreezingExecution(t *te
 		t.Fatalf("publisher image = %q, want %q", got, publisherImage)
 	}
 
-	t.Log("Observation and Job recreation use the frozen image even if the current setting is empty")
+	t.Log("The Run keeps observing the existing Job when the operator image setting is removed")
 	f.reconciler.OperatorImage = ""
 	f.reconcile()
+	if got := f.job(); got.ResourceVersion != job.ResourceVersion {
+		t.Fatalf("Job resourceVersion = %q, want unchanged %q", got.ResourceVersion, job.ResourceVersion)
+	}
+
+	t.Log("A stale informer list cannot end a Run whose Job still exists")
+	f.reconciler.Client = &staleJobListOnceClient{Client: f.client, hide: true}
+	result, err := f.reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(run)})
+	if err != nil || result.RequeueAfter != dgdrRunExecutionCacheRetry {
+		t.Fatalf("reconcile result/error = %+v/%v, want cache retry", result, err)
+	}
+	if meta.IsStatusConditionTrue(f.run().Status.Conditions, nvidiacomv1beta2.DGDRRunConditionCompleted) {
+		t.Fatal("the Run completed while the Job was missing from the cache")
+	}
+	f.reconciler.Client = f.client
+
+	t.Log("A missing Job ends the Run without starting another execution")
 	if err := f.client.Delete(t.Context(), job); err != nil {
 		t.Fatalf("delete Job: %v", err)
 	}
 	f.reconcile()
-	if got := containerNamed(t, f.job().Spec.Template.Spec.Containers, dgdrRunPublisherContainer).Image; got != publisherImage {
-		t.Fatalf("recreated publisher image = %q, want frozen %q", got, publisherImage)
+	f.reconcile()
+	if jobs := f.jobs(); len(jobs) != 0 {
+		t.Fatalf("Jobs = %d, want no replacement Job", len(jobs))
+	}
+	condition := meta.FindStatusCondition(f.run().Status.Conditions, nvidiacomv1beta2.DGDRRunConditionCompleted)
+	if condition == nil || condition.Status != metav1.ConditionTrue || condition.Reason != dgdrRunReasonJobMissing {
+		t.Fatalf("Completed condition = %+v, want True/%s", condition, dgdrRunReasonJobMissing)
+	}
+}
+
+func TestV1beta2RunControllerWaitsForReplacementJobToStop(t *testing.T) {
+	run := dgdrRunForTest(t, map[string]any{})
+	jobName := dgdrRunResourceName(run.Name)
+	run.Status.JobRef = &nvidiacomv1beta2.ResourceReference{Name: jobName, UID: "original-job"}
+	run.Status.Phase = nvidiacomv1beta2.DGDRRunPhaseRunning
+	job := &batchv1.Job{
+		Name:            jobName,
+		Namespace:       run.Namespace,
+		UID:             "replacement-job",
+		Finalizers:      []string{"example.com/pods-terminating"},
+		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(run, nvidiacomv1beta2.GroupVersion.WithKind("DynamoGraphDeploymentRun"))},
+		Status:          batchv1.JobStatus{Active: 1},
+	}
+	f := newDGDRRunFixture(t, run, job)
+	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(run)}
+
+	t.Log("Stop the replacement Job and keep the Run open while deletion is in progress")
+	result, err := f.reconciler.Reconcile(t.Context(), request)
+	if err != nil || result.RequeueAfter != dgdrRunExecutionCacheRetry {
+		t.Fatalf("reconcile result/error = %+v/%v, want cleanup retry", result, err)
+	}
+	if stopped := f.job(); stopped.DeletionTimestamp.IsZero() {
+		t.Fatal("replacement Job was not stopped")
+	}
+	if meta.IsStatusConditionTrue(f.run().Status.Conditions, nvidiacomv1beta2.DGDRRunConditionCompleted) {
+		t.Fatal("Run completed while its replacement Job was terminating")
+	}
+
+	t.Log("Keep waiting if the informer misses the terminating Job")
+	f.reconciler.Client = &staleJobListOnceClient{Client: f.client, hide: true}
+	result, err = f.reconciler.Reconcile(t.Context(), request)
+	if err != nil || result.RequeueAfter != dgdrRunExecutionCacheRetry {
+		t.Fatalf("reconcile result/error = %+v/%v, want cache retry", result, err)
+	}
+	if meta.IsStatusConditionTrue(f.run().Status.Conditions, nvidiacomv1beta2.DGDRRunConditionCompleted) {
+		t.Fatal("Run completed while its replacement Job was still visible to the API server")
+	}
+
+	t.Log("Complete with JobMissing once the replacement Job is gone")
+	job = f.job()
+	job.Finalizers = nil
+	if err := f.client.Update(t.Context(), job); err != nil {
+		t.Fatalf("finish deleting replacement Job: %v", err)
+	}
+	f.reconcile()
+	stored := f.run()
+	condition := meta.FindStatusCondition(stored.Status.Conditions, nvidiacomv1beta2.DGDRRunConditionCompleted)
+	if condition == nil || condition.Status != metav1.ConditionTrue || condition.Reason != dgdrRunReasonJobMissing {
+		t.Fatalf("Completed condition = %+v, want True/%s", condition, dgdrRunReasonJobMissing)
+	}
+	if stored.Status.JobRef == nil || stored.Status.JobRef.UID != run.Status.JobRef.UID {
+		t.Fatalf("jobRef = %+v, want original Job identity %q", stored.Status.JobRef, run.Status.JobRef.UID)
+	}
+}
+
+func TestV1beta2RunControllerRetriesRejectedJobCreate(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		err  error
+	}{
+		{name: "quota rejection", err: apierrors.NewForbidden(batchv1.Resource("jobs"), "search-1-aisimulate", errors.New("exceeded quota"))},
+		{name: "rate limit rejection", err: apierrors.NewTooManyRequests("rate limited", 1)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			attempts := 0
+			f := newDGDRRunFixtureWithInterceptor(t, interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if _, ok := obj.(*batchv1.Job); ok {
+						attempts++
+						if attempts < 3 {
+							return test.err
+						}
+					}
+					return c.Create(ctx, obj, opts...)
+				},
+			}, dgdrRunForTest(t, map[string]any{}))
+			request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.run())}
+
+			t.Log("Return each rejection to the rate limiter and keep the Run open")
+			for range 2 {
+				result, err := f.reconciler.Reconcile(t.Context(), request)
+				if !result.IsZero() || !errors.Is(err, test.err) {
+					t.Fatalf("reconcile result/error = %+v/%v, want rate-limited retry for %v", result, err, test.err)
+				}
+				condition := meta.FindStatusCondition(f.run().Status.Conditions, nvidiacomv1beta2.DGDRRunConditionCompleted)
+				if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != dgdrRunReasonJobCreateRetrying {
+					t.Fatalf("Completed condition = %+v, want False/%s", condition, dgdrRunReasonJobCreateRetrying)
+				}
+			}
+			if jobs := f.jobs(); len(jobs) != 0 {
+				t.Fatalf("Jobs = %d, want no Job after rejected creates", len(jobs))
+			}
+
+			t.Log("Create the first Job once the API server accepts the request")
+			f.reconcile()
+			f.reconcile()
+			if attempts != 3 {
+				t.Fatalf("Job create attempts = %d, want two rejections and one creation", attempts)
+			}
+			assertDGDRRunPendingStatus(t, f.run(), f.job().Name)
+		})
+	}
+}
+
+func TestV1beta2RunControllerRetriesRejectedJobReservationRelease(t *testing.T) {
+	run := dgdrRunForTest(t, map[string]any{})
+	attempts, releaseFailures := 0, 0
+	rejection := apierrors.NewTooManyRequests("Job create rate limited", 1)
+	f := newDGDRRunFixtureWithInterceptor(t, interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if _, ok := obj.(*batchv1.Job); ok {
+				attempts++
+				if attempts == 1 {
+					return rejection
+				}
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+		SubResourcePatch: func(ctx context.Context, c client.Client, subresource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			if run, ok := obj.(*nvidiacomv1beta2.DynamoGraphDeploymentRun); ok {
+				condition := meta.FindStatusCondition(run.Status.Conditions, nvidiacomv1beta2.DGDRRunConditionCompleted)
+				if condition != nil && condition.Reason == dgdrRunReasonJobCreateRetrying && releaseFailures < 2 {
+					releaseFailures++
+					return apierrors.NewTooManyRequests("status patch rate limited", 1)
+				}
+			}
+			return c.SubResource(subresource).Patch(ctx, obj, patch, opts...)
+		},
+	}, run)
+	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(run)}
+
+	t.Log("Retry releasing the same reservation while status writes are throttled")
+	for range 2 {
+		if _, err := f.reconciler.Reconcile(t.Context(), request); !errors.Is(err, rejection) {
+			t.Fatalf("reconcile error = %v, want the known Create rejection", err)
+		}
+		condition := meta.FindStatusCondition(f.run().Status.Conditions, nvidiacomv1beta2.DGDRRunConditionCompleted)
+		if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != dgdrRunReasonJobCreating {
+			t.Fatalf("Completed condition = %+v, want the open reservation", condition)
+		}
+	}
+
+	t.Log("Keep the rejection retryable after an unrelated annotation changes the resource version")
+	stored := f.run()
+	stored.Annotations["example.com/note"] = "keep"
+	if err := f.client.Update(t.Context(), stored); err != nil {
+		t.Fatalf("annotate Run: %v", err)
+	}
+	if _, err := f.reconciler.Reconcile(t.Context(), request); !errors.Is(err, rejection) || attempts != 1 {
+		t.Fatalf("reconcile error = %v, Create attempts = %d, want backoff before the next Create", err, attempts)
+	}
+	if got := f.run().Annotations["example.com/note"]; got != "keep" {
+		t.Fatalf("annotation = %q, want keep", got)
+	}
+	f.reconcile()
+	if attempts != 2 {
+		t.Fatalf("Job create attempts = %d, want one rejection and one creation", attempts)
+	}
+	assertDGDRRunPendingStatus(t, f.run(), f.job().Name)
+}
+
+func TestDGDRRunJobCreationStatusDoesNotBypassBackoff(t *testing.T) {
+	before := dgdrRunForTest(t, map[string]any{})
+	after := before.DeepCopy()
+
+	t.Log("Creation status updates do not wake the controller before its backoff expires")
+	for _, reason := range []string{dgdrRunReasonJobCreating, dgdrRunReasonJobCreateRetrying} {
+		meta.SetStatusCondition(&after.Status.Conditions, metav1.Condition{
+			Type:   nvidiacomv1beta2.DGDRRunConditionCompleted,
+			Status: metav1.ConditionFalse,
+			Reason: reason,
+		})
+		if dgdrRunUpdateTriggersReconcile(event.UpdateEvent{ObjectOld: before, ObjectNew: after}) {
+			t.Fatalf("%s status update bypasses the reconciliation backoff", reason)
+		}
+		before = after.DeepCopy()
+	}
+
+	t.Log("Supersession wakes a Run that is waiting to retry creation")
+	after.Annotations[dgdrV1beta2CancelRequestedByGenerationAnnotation] = "2"
+	if !dgdrRunUpdateTriggersReconcile(event.UpdateEvent{ObjectOld: before, ObjectNew: after}) {
+		t.Fatal("supersession update did not enqueue the Run")
+	}
+}
+
+func TestV1beta2RunControllerDoesNotRetryAnAmbiguousJobCreate(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		persisted bool
+	}{
+		{name: "the API server created the Job", persisted: true},
+		{name: "the API server creates the Job after the Run ends"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			attempts := 0
+			var pendingJob *batchv1.Job
+			var apiClient client.WithWatch
+			f := newDGDRRunFixtureWithInterceptor(t, interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					job, ok := obj.(*batchv1.Job)
+					if !ok {
+						return c.Create(ctx, obj, opts...)
+					}
+					attempts++
+					job.UID = "created-job"
+					pendingJob, apiClient = job.DeepCopy(), c
+					if test.persisted {
+						if err := c.Create(ctx, obj, opts...); err != nil {
+							return err
+						}
+					}
+					return errors.New("Job create response lost")
+				},
+			}, dgdrRunForTest(t, map[string]any{}))
+
+			t.Log("Lose the first create response after recording the attempt")
+			_, err := f.reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.run())})
+			if err == nil || !strings.Contains(err.Error(), "Job create response lost") {
+				t.Fatalf("reconcile error = %v, want the lost create response", err)
+			}
+			run := f.run()
+			startKey := types.NamespacedName{Namespace: run.Namespace, Name: dgdrRunStartConfigMapName(run)}
+			if err := f.client.Get(t.Context(), startKey, &corev1.ConfigMap{}); !apierrors.IsNotFound(err) {
+				t.Fatalf("start ConfigMap error = %v, want no gate before recording the Job UID", err)
+			}
+
+			t.Log("Observe the outcome without a second create request")
+			f.reconcile()
+			f.reconcile()
+			if attempts != 1 {
+				t.Fatalf("Job create attempts = %d, want 1", attempts)
+			}
+			if test.persisted {
+				assertDGDRRunPendingStatus(t, f.run(), f.job().Name)
+				gate := &corev1.ConfigMap{}
+				if err := f.client.Get(t.Context(), startKey, gate); err != nil || !metav1.IsControlledBy(gate, f.job()) {
+					t.Fatalf("start ConfigMap GET error = %v, owners = %v, want the observed Job as owner", err, gate.OwnerReferences)
+				}
+				return
+			}
+			condition := meta.FindStatusCondition(f.run().Status.Conditions, nvidiacomv1beta2.DGDRRunConditionCompleted)
+			if condition == nil || condition.Status != metav1.ConditionTrue || condition.Reason != dgdrRunReasonJobMissing {
+				t.Fatalf("Completed condition = %+v, want True/%s", condition, dgdrRunReasonJobMissing)
+			}
+
+			t.Log("A late Job requires a start ConfigMap that the terminal Run never creates")
+			if err := apiClient.Create(t.Context(), pendingJob); err != nil {
+				t.Fatalf("commit the outstanding Create: %v", err)
+			}
+			job := f.job()
+			volume, ok := dgdrRunVolume(job.Spec.Template.Spec.Volumes, dgdrRunServiceAccountVolume)
+			if !ok || volume.Projected == nil || !slices.ContainsFunc(volume.Projected.Sources, func(source corev1.VolumeProjection) bool {
+				return source.ConfigMap != nil && source.ConfigMap.Name == startKey.Name && !ptr.Deref(source.ConfigMap.Optional, false)
+			}) {
+				t.Fatalf("late Job is missing the required start ConfigMap projection: %+v", volume)
+			}
+			f.reconcile()
+			if err := f.client.Get(t.Context(), startKey, &corev1.ConfigMap{}); !apierrors.IsNotFound(err) {
+				t.Fatalf("start ConfigMap error = %v, want the gate to stay closed", err)
+			}
+			if jobs := f.jobs(); len(jobs) != 0 {
+				t.Fatalf("Jobs = %d, want the late Job stopped", len(jobs))
+			}
+		})
+	}
+}
+
+func TestV1beta2RunControllerWaitsForPodsOfMissingJob(t *testing.T) {
+	run := dgdrRunForTest(t, map[string]any{})
+	run.Status.JobRef = &nvidiacomv1beta2.ResourceReference{Name: dgdrRunResourceName(run.Name), UID: "deleted-job"}
+	pod := &corev1.Pod{
+		Name:      "old-job-pod",
+		Namespace: run.Namespace,
+		Labels:    map[string]string{batchv1.ControllerUidLabel: string(run.Status.JobRef.UID)},
+		Status:    corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	f := newDGDRRunFixture(t, run, pod)
+	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(run)}
+
+	t.Log("The API server removed the Job with background deletion, but its Pod still runs")
+	result, err := f.reconciler.Reconcile(t.Context(), request)
+	if err != nil || result.RequeueAfter != dgdrRunExecutionCacheRetry {
+		t.Fatalf("reconcile result/error = %+v/%v, want a Pod cleanup retry", result, err)
+	}
+	if meta.IsStatusConditionTrue(f.run().Status.Conditions, nvidiacomv1beta2.DGDRRunConditionCompleted) {
+		t.Fatal("Run completed while its original Pod was still running")
+	}
+
+	t.Log("The Pod has stopped, so the Run can finish even if Kubernetes retains the Pod object")
+	if err := f.client.Get(t.Context(), client.ObjectKeyFromObject(pod), pod); err != nil {
+		t.Fatalf("get original Pod: %v", err)
+	}
+	pod.Status.Phase = corev1.PodFailed
+	if err := f.client.Status().Update(t.Context(), pod); err != nil {
+		t.Fatalf("finish original Pod: %v", err)
+	}
+	f.reconcile()
+	condition := meta.FindStatusCondition(f.run().Status.Conditions, nvidiacomv1beta2.DGDRRunConditionCompleted)
+	if condition == nil || condition.Status != metav1.ConditionTrue || condition.Reason != dgdrRunReasonJobMissing {
+		t.Fatalf("Completed condition = %+v, want True/%s", condition, dgdrRunReasonJobMissing)
 	}
 }
 
@@ -741,7 +1086,7 @@ func TestV1beta2RunControllerFreezesExecutionBeforeCreatingTheJob(t *testing.T) 
 	}
 }
 
-func TestV1beta2RunControllerFailsClosedWithoutExecutionConfig(t *testing.T) {
+func TestV1beta2RunControllerObservesExistingJobWithoutExecutionConfig(t *testing.T) {
 	f := newDGDRRunFixture(t, dgdrRunForTest(t, map[string]any{}))
 	f.reconcile()
 
@@ -755,32 +1100,17 @@ func TestV1beta2RunControllerFailsClosedWithoutExecutionConfig(t *testing.T) {
 		t.Fatalf("delete ConfigMap: %v", err)
 	}
 
-	t.Log("Persist the permanent failure marker before taking cleanup action")
-	result, err := f.reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.run())})
-	if err != nil || result.RequeueAfter != dgdrRunExecutionCacheRetry {
-		t.Fatalf("marker result/error = %+v/%v, want durable state retry", result, err)
+	t.Log("Continue to report the original Job and its previously published input")
+	before := f.run().Status.AISim
+	f.reconcile()
+	f.reconcile()
+	if got := f.job(); got.ResourceVersion != job.ResourceVersion {
+		t.Fatalf("Job resourceVersion = %q, want unchanged %q", got.ResourceVersion, job.ResourceVersion)
 	}
-	if jobs := f.jobs(); len(jobs) != 1 {
-		t.Fatalf("Jobs = %d, want no deletion in the marker-writing reconciliation", len(jobs))
-	}
-	condition := meta.FindStatusCondition(f.run().Status.Conditions, nvidiacomv1beta2.DGDRRunConditionCompleted)
-	if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != dgdrRunReasonInvalidExecution {
-		t.Fatalf("cleanup condition = %+v, want False/%s", condition, dgdrRunReasonInvalidExecution)
-	}
-
-	t.Log("A later reconciliation observes the marker and stops the Job")
-	result, err = f.reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.run())})
-	if err != nil || result.RequeueAfter != dgdrRunExecutionCacheRetry {
-		t.Fatalf("cleanup result/error = %+v/%v, want deletion-observation retry", result, err)
-	}
-	if jobs := f.jobs(); len(jobs) != 0 {
-		t.Fatalf("Jobs = %d, want the invalid execution stopped", len(jobs))
-	}
-
-	t.Log("Publish Completed only after Job absence is observed")
-	_, err = f.reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.run())})
-	if err == nil || !strings.Contains(err.Error(), "immutable execution ConfigMap") {
-		t.Fatalf("reconcile error = %v, want missing immutable execution ConfigMap", err)
+	stored := f.run()
+	assertDGDRRunPendingStatus(t, stored, job.Name)
+	if !apiequality.Semantic.DeepEqual(stored.Status.AISim, before) {
+		t.Fatalf("AISim status = %+v, want the original input %+v", stored.Status.AISim, before)
 	}
 }
 
@@ -798,6 +1128,11 @@ func TestV1beta2RunControllerWaitsForExecutionConfigCacheLag(t *testing.T) {
 		t.Fatalf("remove ConfigMap from simulated cache: %v", err)
 	}
 	f.reconciler.APIReader = directReader
+	stored := f.run()
+	stored.Status.AISim = nil
+	if err := f.client.Status().Update(t.Context(), stored); err != nil {
+		t.Fatalf("clear previously published input: %v", err)
+	}
 
 	t.Log("Wait only when the uncached API confirms that the immutable artifact still exists")
 	result, err := f.reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.run())})
@@ -817,45 +1152,57 @@ func TestV1beta2RunControllerRejectsMutableExecutionConfig(t *testing.T) {
 	}
 	configMap.Immutable = new(false)
 
-	_, err := f.reconciler.existingRunExecution(configMap, run, job)
+	_, err := f.reconciler.existingRunExecution(configMap, run)
 	if err == nil || !strings.Contains(err.Error(), "must be immutable") {
 		t.Fatalf("existing execution error = %v, want mutable ConfigMap rejection", err)
 	}
 }
 
-func TestV1beta2RunControllerRejectsJobExecutionSkew(t *testing.T) {
+func TestV1beta2RunControllerObservesJobWithDifferentEnvironment(t *testing.T) {
 	f := newDGDRRunFixture(t, dgdrRunForTest(t, map[string]any{}))
 	f.reconcile()
 
-	t.Log("Mutate the observed Job away from the immutable execution identity")
+	t.Log("Simulate a Job created by an operator with different defaults")
 	job := f.job()
-	container := &job.Spec.Template.Spec.Containers[0]
-	container.Image = "example.com/dynamo-planner:other"
+	job.Spec.Template.Spec.Containers[0].Env = nil
 	if err := f.client.Update(t.Context(), job); err != nil {
-		t.Fatalf("update Job: %v", err)
+		t.Fatalf("seed Job: %v", err)
+	}
+	job.Status.Active = 1
+	if err := f.client.Status().Update(t.Context(), job); err != nil {
+		t.Fatalf("seed Job status: %v", err)
 	}
 
-	t.Log("Persist the failure marker without deleting the skewed Job")
-	result, err := f.reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.run())})
-	if err != nil || result.RequeueAfter != dgdrRunExecutionCacheRetry {
-		t.Fatalf("marker result/error = %+v/%v, want durable state retry", result, err)
+	t.Log("Observe the same Job without reconciling its environment")
+	f.reconcile()
+	f.reconcile()
+	if got := f.job(); got.ResourceVersion != job.ResourceVersion {
+		t.Fatalf("Job resourceVersion = %q, want unchanged %q", got.ResourceVersion, job.ResourceVersion)
 	}
-	if jobs := f.jobs(); len(jobs) != 1 {
-		t.Fatalf("Jobs = %d, want no deletion in the marker-writing reconciliation", len(jobs))
+	assertDGDRRunRunningStatus(t, f.run(), job.Name)
+}
+
+func TestDGDRRunJobPreservesExecutionWithoutDefaultHuggingFaceToken(t *testing.T) {
+	run := dgdrRunForTest(t, map[string]any{})
+	f := newDGDRRunFixture(t, run)
+	f.reconcile()
+	job := f.job()
+	configMap := &corev1.ConfigMap{}
+	if err := f.client.Get(t.Context(), client.ObjectKeyFromObject(job), configMap); err != nil {
+		t.Fatalf("get execution ConfigMap: %v", err)
 	}
 
-	t.Log("Observe the marker and stop the skewed Job")
-	result, err = f.reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.run())})
-	if err != nil || result.RequeueAfter != dgdrRunExecutionCacheRetry {
-		t.Fatalf("cleanup result/error = %+v/%v, want deletion-observation retry", result, err)
-	}
-	if jobs := f.jobs(); len(jobs) != 0 {
-		t.Fatalf("Jobs = %d, want the skewed execution stopped", len(jobs))
+	t.Log("Read an execution frozen before the default Hugging Face key was added")
+	delete(configMap.Data, dgdrRunDefaultHFTokenKey)
+	execution, err := dgdrRunExecutionFromConfigMap(configMap)
+	if err != nil {
+		t.Fatalf("decode legacy execution: %v", err)
 	}
 
-	_, err = f.reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.run())})
-	if err == nil || !strings.Contains(err.Error(), "planner image identities differ") {
-		t.Fatalf("terminal reconcile error = %v, want planner identity mismatch", err)
+	t.Log("The operator can still validate its original Job without environment bindings")
+	job.Spec.Template.Spec.Containers[0].Env = nil
+	if err := validateDGDRRunJobExecution(job, run, configMap.Name, execution); err != nil {
+		t.Fatalf("validate legacy Job: %v", err)
 	}
 }
 
@@ -1073,6 +1420,13 @@ func TestValidateDGDRRunJobExecutionRejectsImmutableBindingSkew(t *testing.T) {
 			wantErr: "planner command or arguments differ",
 		},
 		{
+			name: "missing optional Hugging Face reference",
+			mutate: func(job *batchv1.Job) {
+				job.Spec.Template.Spec.Containers[0].Env = nil
+			},
+			wantErr: "planner environment differs",
+		},
+		{
 			name: "planner environment secret",
 			mutate: func(job *batchv1.Job) {
 				job.Spec.Template.Spec.Containers[0].EnvFrom = []corev1.EnvFromSource{{
@@ -1257,6 +1611,196 @@ func TestValidateDGDRRunJobExecutionBindsTheTraceMount(t *testing.T) {
 				)
 			},
 			wantErr: "publisher volume mounts differ",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mutated := job.DeepCopy()
+			tt.mutate(mutated)
+			err := validateDGDRRunJobExecution(mutated, run, configMap.Name, execution)
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("validation error = %v, want %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestV1beta2RunControllerPassesTheTokenAndDataCacheToTheSweeperOnly(t *testing.T) {
+	token := corev1.EnvVar{Name: "HF_TOKEN", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+		Name: "hf-search-token", Key: "token",
+	}}}
+	cacheDir := corev1.EnvVar{Name: "AISIM_DATA_CACHE", Value: "/var/cache/aisim"}
+	offline := corev1.EnvVar{Name: "AISIM_DATA_OFFLINE", Value: "1"}
+	tests := []struct {
+		name      string
+		aisim     nvidiacomv1beta2.AISimSpec
+		wantEnv   []corev1.EnvVar
+		wantCache *corev1.VolumeMount
+	}{
+		{
+			name:    "token only",
+			aisim:   nvidiacomv1beta2.AISimSpec{HuggingFaceToken: &nvidiacomv1beta2.SecretKeyReference{Name: "hf-search-token", Key: "token"}},
+			wantEnv: []corev1.EnvVar{token},
+		},
+		{
+			name: "writable data cache",
+			aisim: nvidiacomv1beta2.AISimSpec{DataCache: &nvidiacomv1beta2.AISimDataCacheSpec{
+				PersistentVolumeClaim: nvidiacomv1beta2.AISimDataCachePVCSource{ClaimName: "aisim-cache"},
+			}},
+			wantEnv:   []corev1.EnvVar{common.HuggingFaceTokenEnv(), cacheDir},
+			wantCache: &corev1.VolumeMount{Name: dgdrRunDataCacheVolume, MountPath: "/var/cache/aisim"},
+		},
+		{
+			name: "read-only data cache and token",
+			aisim: nvidiacomv1beta2.AISimSpec{
+				HuggingFaceToken: &nvidiacomv1beta2.SecretKeyReference{Name: "hf-search-token", Key: "token"},
+				DataCache: &nvidiacomv1beta2.AISimDataCacheSpec{
+					PersistentVolumeClaim: nvidiacomv1beta2.AISimDataCachePVCSource{ClaimName: "aisim-cache", ReadOnly: true},
+				},
+			},
+			wantEnv:   []corev1.EnvVar{token, cacheDir, offline},
+			wantCache: &corev1.VolumeMount{Name: dgdrRunDataCacheVolume, MountPath: "/var/cache/aisim", ReadOnly: true},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			run := dgdrRunForTest(t, map[string]any{})
+			run.Spec.AISim.HuggingFaceToken = tt.aisim.HuggingFaceToken
+			run.Spec.AISim.DataCache = tt.aisim.DataCache
+			f := newDGDRRunFixture(t, run)
+			f.reconcile()
+			job := f.job()
+			assertDGDRRunJobIsolation(t, job, run, f.reconciler.PlannerImage, f.reconciler.OperatorImage)
+
+			t.Log("The sweeper reads the token from the named Secret key and finds the cache at the fixed path")
+			sweeper := containerNamed(t, job.Spec.Template.Spec.Containers, dgdrRunSweeperContainer)
+			if !reflect.DeepEqual(sweeper.Env, tt.wantEnv) || len(sweeper.EnvFrom) != 0 {
+				t.Fatalf("sweeper env = %#v, envFrom = %#v, want env %#v", sweeper.Env, sweeper.EnvFrom, tt.wantEnv)
+			}
+
+			t.Log("Only the sweeper mounts the whole claim, with the requested access")
+			var cacheMounts []corev1.VolumeMount
+			for _, mount := range sweeper.VolumeMounts {
+				if mount.Name == dgdrRunDataCacheVolume {
+					cacheMounts = append(cacheMounts, mount)
+				}
+			}
+			volume, found := dgdrRunVolume(job.Spec.Template.Spec.Volumes, dgdrRunDataCacheVolume)
+			if tt.wantCache == nil {
+				if found || len(cacheMounts) != 0 {
+					t.Fatalf("data cache volume = %#v, mounts = %#v, want none", volume, cacheMounts)
+				}
+				return
+			}
+			if !reflect.DeepEqual(cacheMounts, []corev1.VolumeMount{*tt.wantCache}) {
+				t.Fatalf("sweeper data cache mounts = %#v, want exactly %#v", cacheMounts, *tt.wantCache)
+			}
+			wantVolume := corev1.Volume{Name: dgdrRunDataCacheVolume,
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "aisim-cache", ReadOnly: tt.wantCache.ReadOnly},
+			}
+			if !found || !reflect.DeepEqual(volume, wantVolume) {
+				t.Fatalf("data cache volume = %#v, want %#v", volume, wantVolume)
+			}
+		})
+	}
+}
+
+func TestValidateDGDRRunJobExecutionBindsTheTokenAndDataCache(t *testing.T) {
+	run := dgdrRunForTest(t, map[string]any{})
+	run.Spec.AISim.HuggingFaceToken = &nvidiacomv1beta2.SecretKeyReference{Name: "hf-search-token", Key: "token"}
+	run.Spec.AISim.DataCache = &nvidiacomv1beta2.AISimDataCacheSpec{
+		PersistentVolumeClaim: nvidiacomv1beta2.AISimDataCachePVCSource{ClaimName: "aisim-cache", ReadOnly: true},
+	}
+	f := newDGDRRunFixture(t, run)
+	f.reconcile()
+	job := f.job()
+	configMap := &corev1.ConfigMap{}
+	if err := f.client.Get(t.Context(), client.ObjectKeyFromObject(job), configMap); err != nil {
+		t.Fatalf("get execution ConfigMap: %v", err)
+	}
+	execution, err := dgdrRunExecutionFromConfigMap(configMap)
+	if err != nil {
+		t.Fatalf("decode execution: %v", err)
+	}
+
+	t.Log("The Job built for a Run with a token and a data cache matches its frozen execution")
+	if err := validateDGDRRunJobExecution(job, run, configMap.Name, execution); err != nil {
+		t.Fatalf("validation error = %v, want the built Job accepted", err)
+	}
+
+	t.Log("Any change to the token, the cache claim or its mount is skew")
+	tests := []struct {
+		name    string
+		mutate  func(*batchv1.Job)
+		wantErr string
+	}{
+		{
+			name: "missing token",
+			mutate: func(job *batchv1.Job) {
+				job.Spec.Template.Spec.Containers[0].Env = job.Spec.Template.Spec.Containers[0].Env[1:]
+			},
+			wantErr: "planner environment differs",
+		},
+		{
+			name: "other token Secret",
+			mutate: func(job *batchv1.Job) {
+				job.Spec.Template.Spec.Containers[0].Env[0].ValueFrom.SecretKeyRef.Name = "other-token"
+			},
+			wantErr: "planner environment differs",
+		},
+		{
+			name: "downloads allowed from a read-only cache",
+			mutate: func(job *batchv1.Job) {
+				job.Spec.Template.Spec.Containers[0].Env = job.Spec.Template.Spec.Containers[0].Env[:2]
+			},
+			wantErr: "planner environment differs",
+		},
+		{
+			name: "legacy fsGroup with a cache claim",
+			mutate: func(job *batchv1.Job) {
+				job.Spec.Template.Spec.SecurityContext.FSGroup = ptr.To[int64](65532)
+			},
+			wantErr: "pod fsGroup differs",
+		},
+		{
+			name: "writable cache claim",
+			mutate: func(job *batchv1.Job) {
+				job.Spec.Template.Spec.Volumes[3].PersistentVolumeClaim.ReadOnly = false
+			},
+			wantErr: "data cache volume differs",
+		},
+		{
+			name: "other cache claim",
+			mutate: func(job *batchv1.Job) {
+				job.Spec.Template.Spec.Volumes[3].PersistentVolumeClaim.ClaimName = "other-cache"
+			},
+			wantErr: "data cache volume differs",
+		},
+		{
+			name: "missing cache claim",
+			mutate: func(job *batchv1.Job) {
+				job.Spec.Template.Spec.Volumes[3].Name = "other-volume"
+			},
+			wantErr: "data cache volume differs",
+		},
+		{
+			name: "missing cache mount",
+			mutate: func(job *batchv1.Job) {
+				job.Spec.Template.Spec.Containers[0].VolumeMounts = job.Spec.Template.Spec.Containers[0].VolumeMounts[:2]
+			},
+			wantErr: "planner volume mounts differ",
+		},
+		{
+			name: "token exposed to the publisher",
+			mutate: func(job *batchv1.Job) {
+				job.Spec.Template.Spec.Containers[1].Env = append(
+					job.Spec.Template.Spec.Containers[1].Env,
+					job.Spec.Template.Spec.Containers[0].Env[0],
+				)
+			},
+			wantErr: "publisher pod identity environment differs",
 		},
 	}
 
@@ -1496,6 +2040,9 @@ func assertDGDRRunJobIsolation(
 	}
 	if hasMount(publisher.VolumeMounts, dgdrRunTraceVolume) {
 		t.Fatal("publisher unexpectedly mounts the trace claim")
+	}
+	if hasMount(publisher.VolumeMounts, dgdrRunDataCacheVolume) {
+		t.Fatal("publisher unexpectedly mounts the data cache claim")
 	}
 }
 
@@ -2904,8 +3451,7 @@ func TestV1beta2RunControllerNeverRecreatesACanceledJobWhileItsOutcomeIsUnrecord
 func TestV1beta2RunControllerDoesNotLetAStaleRunUndoATraceCancellation(t *testing.T) {
 	tests := []struct {
 		name string
-		// recreateClaim replaces the deleted claim with a new one under the same name before the stale
-		// pass, so the stale pass protects it and creates a Job for the completed Run.
+		// recreateClaim replaces the deleted claim with a new one under the same name before the stale pass.
 		recreateClaim bool
 	}{
 		{name: "the claim is still being deleted"},
@@ -2968,15 +3514,11 @@ func TestV1beta2RunControllerDoesNotLetAStaleRunUndoATraceCancellation(t *testin
 			if got := f.run(); !reflect.DeepEqual(got.Status, canceled.Status) {
 				t.Fatalf("status = %+v, want the recorded cancellation %+v", got.Status, canceled.Status)
 			}
-			wantStaleJobs := 0
-			if tt.recreateClaim {
-				wantStaleJobs = 1
-			}
-			if jobs := f.jobs(); len(jobs) != wantStaleJobs {
-				t.Fatalf("Jobs = %d after the stale pass, want %d", len(jobs), wantStaleJobs)
+			if jobs := f.jobs(); len(jobs) != 0 {
+				t.Fatalf("Jobs = %d after the stale pass, want no replacement Job", len(jobs))
 			}
 
-			t.Log("The completed Run stops any Job the stale pass created, then releases the claim")
+			t.Log("The completed Run releases its claim without creating a Job")
 			f.reconcile()
 			f.reconcile()
 			if jobs := f.jobs(); len(jobs) != 0 {
@@ -3189,8 +3731,11 @@ func TestV1beta2RunControllerCancelsAJobWhoseJobRefWasNeverRecorded(t *testing.T
 
 	t.Log("Create the Job but fail the status patch that would record its jobRef")
 	f.reconciler.Client = interceptor.NewClient(f.client.(client.WithWatch), interceptor.Funcs{
-		SubResourcePatch: func(context.Context, client.Client, string, client.Object, client.Patch, ...client.SubResourcePatchOption) error {
-			return errors.New("injected status patch failure")
+		SubResourcePatch: func(ctx context.Context, c client.Client, subresource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			if run, ok := obj.(*nvidiacomv1beta2.DynamoGraphDeploymentRun); ok && run.Status.JobRef != nil {
+				return errors.New("injected status patch failure")
+			}
+			return c.SubResource(subresource).Patch(ctx, obj, patch, opts...)
 		},
 	})
 	if _, err := f.reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.run())}); err == nil {
@@ -3226,8 +3771,8 @@ func TestV1beta2RunControllerCancelsAJobWhoseJobRefWasNeverRecorded(t *testing.T
 	if jobs := f.jobs(); len(jobs) != 0 {
 		t.Fatalf("Jobs = %d, want the Job stopped", len(jobs))
 	}
-	if condition := meta.FindStatusCondition(f.run().Status.Conditions, nvidiacomv1beta2.DGDRRunConditionCompleted); condition != nil {
-		t.Fatalf("Completed condition = %+v, want none until the stop is confirmed", condition)
+	if condition := meta.FindStatusCondition(f.run().Status.Conditions, nvidiacomv1beta2.DGDRRunConditionCompleted); condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != dgdrRunReasonJobCreating {
+		t.Fatalf("Completed condition = %+v, want the Job creation marker until the stop is confirmed", condition)
 	}
 
 	t.Log("Once the API server confirms the Job is gone, the Run is canceled without a second uncached Job list")

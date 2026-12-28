@@ -6,6 +6,10 @@ sidebar-title: Disaggregated Serving
 description: Split prefill and decode across independent workers
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 Disaggregated serving separates the prefill and decode phases of inference into independent workers, each scalable on its own and connected by a KV cache transport such as [NIXL](../../developer-guide/knowledge-base/concepts/system-architecture/disaggregated-serving.md) or Mooncake (TokenSpeed only). This is the local equivalent of the disaggregated pattern in the [Kubernetes Disaggregated Serving guide](../../kubernetes/disaggregated-serving/overview.md) — the same architecture, driven by CLI flags instead of a DynamoGraphDeployment.
 
 For the architecture and when to use it, see [Disaggregated Serving](../../kubernetes/disaggregated-serving/overview.md).
@@ -36,7 +40,7 @@ The vLLM, SGLang, and TensorRT-LLM `launch/disagg.sh` presets start the frontend
     ./launch/disagg.sh
     ```
 
-    For how SGLang disaggregation works with Dynamo — the bootstrap mechanism and RDMA transfer flow — see [SGLang Disaggregation](../../developer-guide/knowledge-base/modular-components/backends/sglang/disaggregation.md).
+    For how SGLang disaggregation works with Dynamo, including the bootstrap mechanism and RDMA transfer flow, see [SGLang Disaggregation](../../developer-guide/knowledge-base/modular-components/backends/disaggregation.mdx).
   </Tab>
   <Tab title="TensorRT-LLM" language="trtllm">
     ```bash

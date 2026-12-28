@@ -717,14 +717,15 @@ impl DcCkfState {
     pub fn barrier_snapshot(
         &mut self,
     ) -> Result<(Option<DcCkfPublicationBatch>, Box<[u64]>), CkfBuildError> {
-        #[cfg(test)]
-        if std::mem::take(&mut self.fail_next_snapshot_allocation) {
-            return Err(CkfBuildError::AllocationFailed);
-        }
         let mut buckets = Vec::new();
         buckets
             .try_reserve_exact(self.format.bucket_count)
             .map_err(|_| CkfBuildError::AllocationFailed)?;
+        // Stands in for the reservation above failing.
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_snapshot_allocation) {
+            return Err(CkfBuildError::AllocationFailed);
+        }
         buckets
             .extend((0..self.format.bucket_count).map(|bucket| self.filter.load_bucket(bucket).0));
         // Keep the dirty tail owned by the producer until every fallible snapshot allocation is
@@ -837,12 +838,6 @@ impl DcCkfState {
         {
             return Ok(0);
         }
-        #[cfg(test)]
-        if self.fail_next_store_reserve {
-            self.fail_next_store_reserve = false;
-            return Err(KvCacheEventError::AllocationFailed);
-        }
-
         scratch
             .owner_increments
             .try_reserve(scratch.new_mappings.len())
@@ -898,6 +893,12 @@ impl DcCkfState {
             .ok_or(KvCacheEventError::AllocationFailed)?
             .min(self.format.bucket_count);
         self.reserve_publication_scratch(maximum_new_touches)?;
+        // Stands in for the last reservation above failing; nothing is committed before it.
+        #[cfg(test)]
+        if self.fail_next_store_reserve {
+            self.fail_next_store_reserve = false;
+            return Err(KvCacheEventError::AllocationFailed);
+        }
 
         if !scratch.new_mappings.is_empty() {
             if let Some(lineage) = self.source_lineage.get_mut(&worker) {
@@ -1569,6 +1570,30 @@ mod tests {
         assert_eq!(state.member_block_count(other_worker), 1);
         assert_eq!(state.stats().aggregation().unique_block_count(), 2);
         assert!(state.contains(shared));
+    }
+
+    #[test]
+    fn recurrent_group_events_never_touch_attention_membership() {
+        use crate::prelude::{KvCacheGroupKind, KvCacheGroupTag};
+
+        let worker = WorkerWithDpRank::new(1, 0);
+        let resident = canonical_root(7);
+        let mut state = DcCkfState::new(CkfConfig::new(32)).unwrap();
+        state.apply_event(stored(worker, 1, &[7]));
+        let tag = KvCacheGroupTag {
+            kind: KvCacheGroupKind::RecurrentCheckpoint,
+        };
+
+        // A recurrent checkpoint is published at the attention block's positional hash.
+        let removal = state.apply_event(removed(worker, 2, &[7]).with_kv_cache_group(tag));
+        assert!(removal.first_error().is_none());
+        assert_eq!(removal.unknown_removals(), 0);
+        assert!(state.contains(resident));
+
+        let store = state.apply_event(stored(worker, 3, &[8]).with_kv_cache_group(tag));
+        assert!(store.first_error().is_none());
+        assert!(!state.contains(canonical_root(8)));
+        assert_eq!(state.stats().aggregation().contribution_count(), 1);
     }
 
     #[test]

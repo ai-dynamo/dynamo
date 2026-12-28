@@ -22,7 +22,11 @@ from dynamo.common.configuration.utils import (
     add_negatable_bool_argument,
     parse_bool,
 )
-from dynamo.common.utils.nixl_telemetry import nixl_prometheus_base_port
+from dynamo.common.utils.nixl_telemetry import (
+    PROMETHEUS_EXPORTER,
+    PROMETHEUS_MP_EXPORTER,
+    nixl_prometheus_base_port,
+)
 
 from . import __version__
 from .benchmark_points import (
@@ -1071,7 +1075,12 @@ class DynamoVllmConfig(ConfigBase):
             if fpm_port is not None:
                 reservations.append(("DYN_FORWARDPASS_METRIC_PORT", fpm_port, fpm_port))
 
-        nixl_port = nixl_prometheus_base_port()
+        # vLLM's general plugins run while the engine arguments are built, so
+        # dynamo_nixl_telemetry may already have switched prometheus to
+        # prometheus_mp, which binds the same port.
+        nixl_port = nixl_prometheus_base_port(
+            exporters=(PROMETHEUS_EXPORTER, PROMETHEUS_MP_EXPORTER)
+        )
         if nixl_port is not None:
             reservations.append(
                 ("NIXL_TELEMETRY_PROMETHEUS_PORT", nixl_port, nixl_port)

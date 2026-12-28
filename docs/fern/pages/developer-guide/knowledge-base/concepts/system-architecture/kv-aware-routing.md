@@ -15,17 +15,7 @@ Round-robin and load-only policies do not account for that difference. KV-aware 
 
 ## Selection and Feedback Loop
 
-```mermaid
-flowchart LR
-  C["Client request"] --> H["Dynamo Frontend or EPP"]
-  H --> T["Tokenize and normalize"]
-  T --> R["KV router"]
-  I["KV cache index"] --> R
-  L["Active-load tracker"] --> R
-  R --> W["Selected worker"]
-  W --> E["KV lifecycle events"]
-  E --> I
-```
+![A client request reaches the request host, the Dynamo frontend or the Endpoint Picker Plugin (EPP), which tokenizes and normalizes it and passes the tokens to the KV router. The router reads prefix overlap per worker from its KV cache index and in-flight prefill and decode work from its active-load tracker, filters ineligible workers, scores the rest and sends the request to the selected backend worker. Workers publish KV events (blocks stored, removed or cleared) on the event plane, which keep the KV cache index current.](../../../../../assets/img/concepts-kv-routing-loop.svg)
 
 The request host tokenizes and normalizes the request before the router evaluates candidate workers. The KV cache index reports prefix overlap for each worker, and the active-load tracker accounts for work already assigned there. The router filters ineligible workers, scores the remaining candidates, and chooses one target.
 
@@ -52,6 +42,14 @@ The host determines where selection runs; it does not change the cache-and-load 
 In an aggregated deployment, KV-aware routing selects the worker that runs both prefill and decode. In a disaggregated deployment, it selects from separate prefill and decode pools and incorporates cache state appropriate to each hop.
 
 Selection and transfer are separate responsibilities. The router chooses the prefill and decode workers; backend transfer mechanisms such as NIXL move KV state between them. See [Disaggregated Serving](disaggregated-serving.md) for the serving architecture and [Router Design](../../modular-components/router/router-design.md) for router internals.
+
+## Measured Effect
+
+![Two bar charts comparing random routing with Dynamo KV-aware routing: Time To First Token is 3x faster and average request latency 2x faster with KV-aware routing.](../../../../../assets/img/kv-routing.png)
+
+*100,000 requests to DeepSeek-R1-Distill-Llama-70B FP8 on 2 H100 nodes, average input length 4,000 tokens and output length 800 tokens.*
+
+For a public production write-up of KV-aware routing, see [How Baseten achieved 2x faster inference with NVIDIA Dynamo](https://www.baseten.co/blog/how-baseten-achieved-2x-faster-inference-with-nvidia-dynamo/#how-baseten-uses-nvidia-dynamo).
 
 ## Related Documentation
 

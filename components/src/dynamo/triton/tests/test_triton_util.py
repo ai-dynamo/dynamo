@@ -207,6 +207,23 @@ def test_numpy_to_dynamo_values_numeric_scalar_dtype_roundtrip():
     assert values == [1.5, 2.5]
 
 
+@pytest.mark.parametrize(
+    "data_type, np_dtype, bits",
+    [
+        ("Float16", np.float16, [0x3E00, 0xC080, 0x4240, 0xC400]),
+        ("BFloat16", ml_dtypes.bfloat16, [0x3FC0, 0xC010, 0x4048, 0xC080]),
+    ],
+    ids=["fp16", "bf16"],
+)
+def test_numpy_to_dynamo_values_half_precision_sends_bit_patterns(
+    data_type, np_dtype, bits
+):
+    """Rust `half::f16` / `half::bf16` accept only u16 bit patterns, so
+    half-precision outputs go out as bits, not floats."""
+    arr = np.array(_HALF_DECODED, np_dtype).reshape(2, 2)
+    assert numpy_to_dynamo_values(arr, data_type) == bits
+
+
 def test_numpy_to_dynamo_values_bytes_unwraps_bytes_to_list_of_ints():
     """Bytes tensors serialize each element as a list of byte-ints
     (matches Dynamo's over-the-wire format)."""

@@ -9,6 +9,7 @@
 - **Choosing an HTTP status.** Only in the `http` module, behind the `http` feature. `http::http_action_for_class` maps the normalized class to a status. Don't pick a status from a reason, and don't add a status field to `DynamoError`.
 - **Putting text on an error.** `Diagnostic` is for logs and traces only; never copy it into a response or a metric label. Only `PublicDetails` may reach a client, and it does not sanitize, so fill it only where the value is known to be client-safe (#18133).
 - **Adding a field to `PublicDetails` or `DynamoError`.** They cross the wire between versions. Use `#[serde(default, skip_serializing_if = "Option::is_none")]` (`context_length_details_accept_payloads_without_prompt_tokens`).
+- **Changing `Annotated` or `MaybeError`.** `Annotated` is the stream item every response travels in, so it crosses the wire between versions like `DynamoError`: add a field with `#[serde(default, skip_serializing_if = "Option::is_none")]`. Its `anyhow` conversion, `AnnotatedExt::into_result`, lives in `dynamo-runtime`.
 - **Adding a dependency.** The crate depends on `serde` and `serde_json` only, and every component links it. The optional `http` feature adds `http` and `thiserror`; do not add dependencies or non-HTTP code behind it.
 
 ## Test

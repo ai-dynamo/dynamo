@@ -6,6 +6,10 @@ sidebar-title: "Using GAIE with vanilla vLLM"
 subtitle: Add Dynamo's advanced KV-aware routing to GAIE deployments that use upstream vLLM images.
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 <Warning>
 This on-ramp uses the **experimental standalone mode** of the Dynamo Endpoint Picker Plugin (EPP).
 This is a special operator-free integration for existing vanilla vLLM fleets, not the standard

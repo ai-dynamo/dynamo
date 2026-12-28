@@ -18,7 +18,7 @@ pub(crate) mod config;
 // that creates one policy per routing partition.
 pub use dynamo_scheduler::WorkerSelectionPolicyFactory;
 pub use dynamo_worker_selection::{
-    SelectionConfig, SharedCacheType, WorkerFilter, WorkerPicker, WorkerScorer,
+    SelectionConfig, SharedCacheType, SoftmaxPicker, WorkerFilter, WorkerPicker, WorkerScorer,
     WorkerSelectionPolicy, WorkerSelectionPolicyContext, WorkerSelectionPolicyError,
 };
 

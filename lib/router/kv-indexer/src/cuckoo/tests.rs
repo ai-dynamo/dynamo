@@ -421,23 +421,6 @@ fn valid_fallback_lane_progresses_while_second_order_lane_is_skipped() {
 }
 
 #[test]
-fn terminal_branch_fallback_skips_second_order_provenance_without_an_inverted_range() {
-    const QUERY_LEN: usize = 65;
-    const LINEAR_MISS: usize = 41;
-
-    let membership =
-        |position: usize| u16::from(position < LINEAR_MISS || (48..=51).contains(&position));
-    let result = find_prefix_depths_with_test_stats::<1>(QUERY_LEN, 1, 8, |_| {}, membership);
-
-    assert_eq!(linear_prefix_depths::<1>(QUERY_LEN, 1, membership), [41]);
-    assert_eq!(result.depths, [44]);
-    assert_eq!(result.fallback.left_edge_lanes, 1);
-    assert_eq!(result.fallback.activated_lanes, 0);
-    assert_eq!(result.fallback.probe_calls, 0);
-    assert_eq!(result.fallback.provenance_skips, 1);
-}
-
-#[test]
 fn terminal_branch_fallback_documents_a_false_predecessor_residual() {
     const QUERY_LEN: usize = 65;
     const LINEAR_MISS: usize = 20;

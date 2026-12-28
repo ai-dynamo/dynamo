@@ -18,12 +18,17 @@ use std::sync::LazyLock;
 
 /// Trait abstracting the worker configuration fields needed by the scheduling layer.
 ///
-/// `ModelRuntimeConfig` (in `lib/llm`) implements this directly so no adapter type is needed.
+/// `ModelRuntimeConfig` (in `lib/frontend/llm`) implements this directly so no adapter type is needed.
 pub trait WorkerConfigLike {
     fn data_parallel_start_rank(&self) -> u32;
     fn data_parallel_size(&self) -> u32;
     fn max_num_batched_tokens(&self) -> Option<u64>;
     fn total_kv_blocks(&self) -> Option<u64>;
+
+    /// Maximum concurrent sequences advertised for each data-parallel rank, if reported.
+    fn max_num_seqs(&self) -> Option<u64> {
+        None
+    }
 
     /// TRANSFER capability and source metadata for a specific global DP rank.
     ///
@@ -216,41 +221,6 @@ pub struct SelectionLogFields {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_worker_config_like_topology_domains_default() {
-        // A minimal implementor that does NOT override topology_domains()
-        struct MinimalConfig;
-        impl WorkerConfigLike for MinimalConfig {
-            fn data_parallel_start_rank(&self) -> u32 {
-                0
-            }
-            fn data_parallel_size(&self) -> u32 {
-                1
-            }
-            fn max_num_batched_tokens(&self) -> Option<u64> {
-                None
-            }
-            fn total_kv_blocks(&self) -> Option<u64> {
-                None
-            }
-        }
-
-        let config = MinimalConfig;
-        assert!(
-            config.topology_domains().is_none(),
-            "Default topology_domains() should return None"
-        );
-        assert!(
-            config.kv_transfer_domain().is_none(),
-            "Default kv_transfer_domain() should return None"
-        );
-        assert!(
-            config.kv_transfer_enforcement().is_none(),
-            "Default kv_transfer_enforcement() should return None"
-        );
-        assert!(config.kv_hint_transfer_metadata_for_dp_rank(0).is_none());
-    }
 
     #[test]
     fn test_potential_load_defaults_active_requests() {

@@ -12,6 +12,11 @@ container ports and the PodMonitor scrapes each one by name. NIXL accepts
 ``0`` and binds an ephemeral port, but exposes no accessor for the port it
 actually got, so nothing could name that port as a scrape target.
 
+SGLang uses these per-rank ports. vLLM uses NIXL's ``prometheus_mp`` exporter
+instead, which serves every rank on the one port: Dynamo's vLLM hook runs in
+each rank before vLLM gives it its rank index (see
+``dynamo.vllm.nixl_telemetry``).
+
 This module deliberately imports no inference engine: the derivation is pure
 arithmetic over a base port and a rank index, and the callers that know how to
 find a rank index live in the per-backend packages.
@@ -25,13 +30,21 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 
 MAX_PORT = 65535
 
 NIXL_TELEMETRY_ENABLE_ENV = "NIXL_TELEMETRY_ENABLE"
 NIXL_TELEMETRY_EXPORTER_ENV = "NIXL_TELEMETRY_EXPORTER"
 NIXL_TELEMETRY_PROMETHEUS_PORT_ENV = "NIXL_TELEMETRY_PROMETHEUS_PORT"
+NIXL_TELEMETRY_MULTIPROC_DIR_ENV = "NIXL_TELEMETRY_MULTIPROC_DIR"
+
+# Exporter plugin names. Both bind NIXL_TELEMETRY_PROMETHEUS_PORT. prometheus
+# binds it in every process. prometheus_mp (NIXL 1.5.0+) binds it in one
+# process, which serves every process that writes to the same
+# NIXL_TELEMETRY_MULTIPROC_DIR.
+PROMETHEUS_EXPORTER = "prometheus"
+PROMETHEUS_MP_EXPORTER = "prometheus_mp"
 
 # NIXL's Prometheus exporter uses this port when no override is configured.
 DEFAULT_NIXL_PROMETHEUS_PORT = 9090
@@ -97,22 +110,34 @@ def _parse_nixl_bool(env_name: str, raw: str) -> bool:
     raise ValueError(f"{env_name}={raw!r} is not a boolean value recognized by NIXL")
 
 
-def nixl_prometheus_base_port(env: Mapping[str, str] | None = None) -> int | None:
+def nixl_prometheus_base_port(
+    env: Mapping[str, str] | None = None,
+    *,
+    exporters: Collection[str] = (PROMETHEUS_EXPORTER,),
+    capture_requested: bool = False,
+) -> int | None:
     """Return the fixed Prometheus port selected by the NIXL environment.
 
-    ``None`` means this environment does not select the Prometheus exporter.
+    ``None`` means this environment does not select one of ``exporters``.
+    Callers that give each rank its own port pass only ``prometheus``; under
+    ``prometheus_mp`` the ranks share the port instead.
+
+    ``capture_requested`` says the caller's NIXL agents ask for telemetry in
+    their agent config, as vLLM's do. NIXL then builds the exporter when
+    ``NIXL_TELEMETRY_ENABLE`` is unset, not only when it is true.
+
     Invalid NIXL values raise, as they do during NIXL agent construction.
     """
     environ = os.environ if env is None else env
     enabled = environ.get(NIXL_TELEMETRY_ENABLE_ENV)
-    if enabled is None or not _parse_nixl_bool(NIXL_TELEMETRY_ENABLE_ENV, enabled):
+    if enabled is None:
+        if not capture_requested:
+            return None
+    elif not _parse_nixl_bool(NIXL_TELEMETRY_ENABLE_ENV, enabled):
         return None
 
     exporter = environ.get(NIXL_TELEMETRY_EXPORTER_ENV, "")
-    # TODO: NIXL main also has a prometheus_mp exporter that shares this port
-    # variable but aggregates all ranks behind one endpoint. Add separate
-    # reservation semantics when Dynamo moves to a NIXL release containing it.
-    if exporter != "prometheus":
+    if exporter not in exporters:
         return None
 
     raw_port = environ.get(NIXL_TELEMETRY_PROMETHEUS_PORT_ENV)

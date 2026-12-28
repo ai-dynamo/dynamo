@@ -1,0 +1,221 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Gemma-4-31B on H200: aggregated, 2 workers x TP4, agentic traffic. vLLM port of
+# recipes/gemma4-31b/trtllm/agg-h200-agentic, keeping its shape:
+#   * bf16 weights, not NVFP4 -- NVFP4 requires Blackwell.
+#   * 16-bit KV cache -- the full_attention layers use head_dim 512, and Hopper attention
+#     kernels support head_dim > 256 only with 16-bit KV.
+#   * TP4 per worker -- with ~58 GiB of weights and 16-bit KV, one H200 cannot hold the KV of a
+#     median agentic request.
+#   * 256 GiB of host KV cache per worker (64 GiB per rank), replacing TensorRT-LLM's
+#     host_cache_size. --kv-offloading-size is the total across TP ranks.
+#   * no speculative decoding.
+#
+# Each worker downloads the weights into an emptyDir Hugging Face cache, so completed files
+# survive container restarts.
+#
+# Prerequisites:
+#   - Dynamo Platform 1.8.0 installed
+#   - HF_TOKEN secret created:
+#       kubectl create secret generic hf-token-secret \
+#         --from-literal=HF_TOKEN=<your-token> -n <namespace>
+#
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: gemma4-31b-vllm-h200-agg-agentic
+spec:
+  backendFramework: vllm
+  components:
+    - name: Frontend
+      type: frontend
+      runtimeVersionOverride: "1.8.0"
+      replicas: 1
+      podTemplate:
+        spec:
+          containers:
+            - name: main
+              image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend-enterprise:1.8.0
+              imagePullPolicy: IfNotPresent
+              command:
+                - python3
+              args:
+                - -m
+                - dynamo.frontend
+                - --http-port
+                - "8000"
+                - --router-kv-events
+                - --kv-cache-block-size
+                - "64"
+              env:
+                - name: DYN_ROUTER_MODE
+                  value: kv
+                - name: HF_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: hf-token-secret
+                      key: HF_TOKEN
+                      optional: true
+                - name: DYN_TCP_MAX_MESSAGE_SIZE
+                  value: "2147483648"
+                - name: DYN_MM_MAX_DATA_URL_MB
+                  value: "1152"
+                - name: DYN_HTTP_BODY_LIMIT_MB
+                  value: "1152"
+              livenessProbe:
+                httpGet:
+                  path: /live
+                  port: 8000
+                periodSeconds: 30
+                timeoutSeconds: 30
+                failureThreshold: 10
+                successThreshold: 1
+              readinessProbe:
+                httpGet:
+                  path: /health
+                  port: 8000
+                periodSeconds: 30
+                timeoutSeconds: 30
+                failureThreshold: 10
+                successThreshold: 1
+              resources:
+                requests:
+                  cpu: "16"
+                  memory: 16Gi
+    - name: Worker
+      type: worker
+      runtimeVersionOverride: "1.8.0"
+      replicas: 2
+      sharedMemorySize: 40Gi
+      podTemplate:
+        spec:
+          containers:
+            - name: main
+              image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-enterprise:1.8.0
+              imagePullPolicy: IfNotPresent
+              startupProbe:
+                httpGet:
+                  path: /health
+                  port: 9090
+                periodSeconds: 30
+                timeoutSeconds: 30
+                failureThreshold: 480
+                successThreshold: 1
+              livenessProbe:
+                httpGet:
+                  path: /live
+                  port: 9090
+                periodSeconds: 30
+                timeoutSeconds: 30
+                failureThreshold: 30
+                successThreshold: 1
+              readinessProbe:
+                httpGet:
+                  path: /health
+                  port: 9090
+                periodSeconds: 30
+                timeoutSeconds: 30
+                failureThreshold: 30
+                successThreshold: 1
+              command:
+                - python3
+              args:
+                - -m
+                - dynamo.vllm
+                - --model
+                - $(MODEL_NAME)
+                - --served-model-name
+                - $(SERVED_MODEL_NAME)
+                - --tensor-parallel-size
+                - "4"
+                - --max-model-len
+                - "262144"
+                - --attention-backend
+                - FLASHINFER
+                - --max-num-seqs
+                - "32"
+                - --max-num-batched-tokens
+                - "12288"
+                - --max-cudagraph-capture-size
+                - "32"
+                - --gpu-memory-utilization
+                - "0.93"
+                # Must stay 16-bit on Hopper for this model; see the header.
+                - --kv-cache-dtype
+                - auto
+                - --enable-prefix-caching
+                - --block-size
+                - "64"
+                - --enable-multimodal
+                - --kv-events-config
+                - '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:20080","enable_kv_cache_events":true}'
+                - --kv-offloading-size
+                - "256"
+                - --kv-offloading-backend
+                - native
+                - --kv-transfer-config
+                - $(KV_TRANSFER_CONFIG)
+                - --dyn-tool-call-parser
+                - gemma4
+                - --dyn-reasoning-parser
+                - gemma4
+                - --custom-jinja-template
+                - /workspace/examples/chat_templates/gemma4_tool.jinja
+              env:
+                - name: KV_TRANSFER_CONFIG
+                  value: '{"kv_connector":"SimpleCPUOffloadConnector","kv_role":"kv_both","kv_connector_extra_config":{"lazy_offload":false}}'
+                - name: MODEL_NAME
+                  value: google/gemma-4-31B-it
+                - name: SERVED_MODEL_NAME
+                  value: google/gemma-4-31B-it
+                - name: HF_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: hf-token-secret
+                      key: HF_TOKEN
+                      optional: true
+                - name: HF_HUB_CACHE
+                  value: /hf-cache
+                - name: VLLM_USE_SIMPLE_KV_OFFLOAD
+                  value: "1"
+                - name: DYN_MM_VIDEO_NUM_FRAMES
+                  value: "60"
+                - name: DYN_TCP_MAX_MESSAGE_SIZE
+                  value: "2147483648"
+                - name: DYN_MM_MAX_DATA_URL_MB
+                  value: "1152"
+              resources:
+                requests:
+                  cpu: "32"
+                  memory: 384Gi
+                  ephemeral-storage: 128Gi
+                  nvidia.com/gpu: "4"
+                limits:
+                  nvidia.com/gpu: "4"
+              volumeMounts:
+                - name: hf-cache
+                  mountPath: /hf-cache
+              securityContext:
+                runAsUser: 0
+                runAsGroup: 0
+                capabilities:
+                  add:
+                    - IPC_LOCK
+                    - SYS_PTRACE
+                    - SYS_RESOURCE
+          volumes:
+            - name: hf-cache
+              emptyDir: {}

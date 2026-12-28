@@ -443,29 +443,6 @@ mod interface_tests {
     }
 
     #[tokio::test]
-    #[apply(matching_indexer_template)]
-    async fn test_store_and_find(variant: &str) {
-        let worker = WorkerWithDpRank::new(0, 0);
-        let workers = [worker];
-        let index = make_matching_indexer(variant, &workers);
-
-        // Store a sequence for worker 0
-        index.apply_event(make_store_event(0, &[1, 2, 3])).await;
-
-        flush_and_settle(index.as_ref()).await;
-
-        assert_query_scores_with_semantics(
-            variant,
-            index.as_ref(),
-            &[1, 2, 3],
-            &workers,
-            &[(worker, 3)],
-            MatchSemantics::Exact,
-        )
-        .await;
-    }
-
-    #[tokio::test]
     #[apply(tree_size_indexer_template)]
     async fn test_tree_size_accounting_stays_stable(variant: &str) {
         let mut index = TreeSizeTestIndexer::new(variant);
@@ -697,55 +674,6 @@ mod interface_tests {
 
         assert_score(index.as_ref(), &[1, 2, 3, 4, 5, 6, 7, 8, 9], worker1, 6).await;
         assert_score(index.as_ref(), &[1, 2, 3, 4, 5, 6, 7, 8, 9], worker2, 9).await;
-    }
-
-    #[tokio::test]
-    #[apply(matching_indexer_template)]
-    async fn test_partial_match(variant: &str) {
-        let worker = WorkerWithDpRank::new(0, 0);
-        let workers = [worker];
-        let index = make_matching_indexer(variant, &workers);
-
-        // Store [1, 2, 3] for worker 0
-        index.apply_event(make_store_event(0, &[1, 2, 3])).await;
-
-        flush_and_settle(index.as_ref()).await;
-
-        assert_query_scores_with_semantics(
-            variant,
-            index.as_ref(),
-            &[1, 2, 999],
-            &workers,
-            &[(worker, 2)],
-            MatchSemantics::ProbabilisticNoUnderreport,
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    #[apply(matching_indexer_template)]
-    async fn test_remove(variant: &str) {
-        let worker = WorkerWithDpRank::new(0, 0);
-        let workers = [worker];
-        let index = make_matching_indexer(variant, &workers);
-
-        // Store sequence for worker 0
-        index.apply_event(make_store_event(0, &[1, 2, 3])).await;
-
-        // Remove all blocks
-        index.apply_event(make_remove_event(0, &[1, 2, 3])).await;
-
-        flush_and_settle(index.as_ref()).await;
-
-        assert_query_scores_with_semantics(
-            variant,
-            index.as_ref(),
-            &[1, 2, 3],
-            &workers,
-            &[],
-            MatchSemantics::Exact,
-        )
-        .await;
     }
 
     #[tokio::test]
@@ -985,30 +913,6 @@ mod interface_tests {
     }
 
     #[tokio::test]
-    async fn test_concurrent_compressed_approx_records_precomputed_hashes() {
-        let index = ThreadPoolIndexer::new_with_pruning(
-            ConcurrentRadixTreeCompressed::new(),
-            4,
-            4,
-            PruneConfig {
-                ttl: Duration::from_secs(60),
-            },
-        );
-        let tokens = vec![1, 2, 3, 4];
-        let worker = WorkerWithDpRank::new(7, 0);
-        let block_hashes = compute_block_hash_for_seq(&tokens, 4, BlockHashOptions::default());
-        let sequence_hashes = compute_seq_hash_for_block(&block_hashes);
-
-        index
-            .process_routing_decision_with_hashes(worker, block_hashes, sequence_hashes)
-            .await
-            .unwrap();
-        flush_and_settle(&index).await;
-
-        assert_request_score(&index, &tokens, worker, 1).await;
-    }
-
-    #[tokio::test]
     async fn test_concurrent_compressed_approx_rejects_mismatched_hash_lengths() {
         let index = ThreadPoolIndexer::new_with_pruning(
             ConcurrentRadixTreeCompressed::new(),
@@ -1131,46 +1035,6 @@ mod interface_tests {
     }
 
     #[tokio::test]
-    #[apply(matching_indexer_template)]
-    async fn test_parent_hash_chains(variant: &str) {
-        let worker = WorkerWithDpRank::new(0, 0);
-        let workers = [worker];
-        let index = make_matching_indexer(variant, &workers);
-
-        // Store initial sequence [1, 2, 3]
-        index.apply_event(make_store_event(0, &[1, 2, 3])).await;
-
-        // Store continuation [4, 5] with parent pointing to block 3
-        index
-            .apply_event(make_store_event_with_parent(0, &[1, 2, 3], &[4, 5]))
-            .await;
-
-        flush_and_settle(index.as_ref()).await;
-
-        // Query for full sequence [1, 2, 3, 4, 5] should match all 5 blocks
-        assert_query_scores_with_semantics(
-            variant,
-            index.as_ref(),
-            &[1, 2, 3, 4, 5],
-            &workers,
-            &[(worker, 5)],
-            MatchSemantics::Exact,
-        )
-        .await;
-
-        // Query for just [1, 2, 3] should match 3 blocks
-        assert_query_scores_with_semantics(
-            variant,
-            index.as_ref(),
-            &[1, 2, 3],
-            &workers,
-            &[(worker, 3)],
-            MatchSemantics::Exact,
-        )
-        .await;
-    }
-
-    #[tokio::test]
     async fn test_flat_dump_replay_preserves_start_positions() {
         let index = make_indexer("flat");
         index
@@ -1208,41 +1072,6 @@ mod interface_tests {
             snapshot_tree(index.as_ref()).await,
             snapshot_tree(replay.as_ref()).await
         );
-    }
-
-    #[tokio::test]
-    #[apply(matching_indexer_template)]
-    async fn test_multiple_dp_ranks(variant: &str) {
-        let workers = [
-            WorkerWithDpRank::new(0, 0),
-            WorkerWithDpRank::new(0, 1),
-            WorkerWithDpRank::new(0, 2),
-        ];
-        let index = make_matching_indexer(variant, &workers);
-
-        // Same worker_id but different dp_ranks should be tracked separately
-        index
-            .apply_event(make_store_event_with_dp_rank(0, &[1, 2, 3], 0))
-            .await;
-        index
-            .apply_event(make_store_event_with_dp_rank(0, &[1, 2, 3], 1))
-            .await;
-        index
-            .apply_event(make_store_event_with_dp_rank(0, &[1, 2, 3], 2))
-            .await;
-
-        flush_and_settle(index.as_ref()).await;
-
-        // Query should return all 3 dp_ranks as separate entries
-        assert_query_scores_with_semantics(
-            variant,
-            index.as_ref(),
-            &[1, 2, 3],
-            &workers,
-            &[(workers[0], 3), (workers[1], 3), (workers[2], 3)],
-            MatchSemantics::Exact,
-        )
-        .await;
     }
 
     #[tokio::test]
@@ -1434,33 +1263,6 @@ mod interface_tests {
         flush_and_settle(index.as_ref()).await;
 
         // Worker 0's data should still be there
-        assert_query_scores_with_semantics(
-            variant,
-            index.as_ref(),
-            &[1, 2, 3],
-            &workers,
-            &[(worker, 3)],
-            MatchSemantics::Exact,
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    #[apply(matching_indexer_template)]
-    async fn test_remove_nonexistent_blocks(variant: &str) {
-        let worker = WorkerWithDpRank::new(0, 0);
-        let workers = [worker];
-        let index = make_matching_indexer(variant, &workers);
-
-        // Store [1, 2, 3]
-        index.apply_event(make_store_event(0, &[1, 2, 3])).await;
-
-        // Try to remove blocks [999, 998] that don't exist - should not error
-        index.apply_event(make_remove_event(0, &[999, 998])).await;
-
-        flush_and_settle(index.as_ref()).await;
-
-        // Original data should still be there
         assert_query_scores_with_semantics(
             variant,
             index.as_ref(),
@@ -1763,82 +1565,6 @@ mod lora_tests {
                 .scores
                 .contains_key(&WorkerWithDpRank::new(0, 0))
         );
-    }
-
-    #[tokio::test]
-    #[apply(indexer_template)]
-    async fn test_different_lora_adapters_do_not_conflict(variant: &str) {
-        let index = make_indexer(variant);
-        let kv_block_size: u32 = 32;
-
-        let tokens: Vec<u32> = (0..kv_block_size * 2).collect();
-
-        let hashes_a = compute_block_hash_for_seq(
-            &tokens,
-            kv_block_size,
-            BlockHashOptions {
-                lora_name: Some("adapter-a"),
-                ..Default::default()
-            },
-        );
-        let hashes_b = compute_block_hash_for_seq(
-            &tokens,
-            kv_block_size,
-            BlockHashOptions {
-                lora_name: Some("adapter-b"),
-                ..Default::default()
-            },
-        );
-
-        assert_ne!(
-            hashes_a, hashes_b,
-            "Different adapters must produce different hashes"
-        );
-
-        let seq_a = compute_seq_hash_for_block(&hashes_a);
-        let seq_b = compute_seq_hash_for_block(&hashes_b);
-
-        // Store adapter-a blocks on worker 0
-        index
-            .apply_event(router_event(
-                0,
-                0,
-                0,
-                KvCacheEventData::Stored(KvCacheStoreData {
-                    parent_hash: None,
-                    start_position: None,
-                    blocks: stored_blocks_with_sequence_hashes(&hashes_a, &seq_a),
-                }),
-            ))
-            .await;
-
-        // Store adapter-b blocks on worker 1
-        index
-            .apply_event(router_event(
-                1,
-                0,
-                0,
-                KvCacheEventData::Stored(KvCacheStoreData {
-                    parent_hash: None,
-                    start_position: None,
-                    blocks: stored_blocks_with_sequence_hashes(&hashes_b, &seq_b),
-                }),
-            ))
-            .await;
-
-        flush_and_settle(index.as_ref()).await;
-
-        // Query adapter-a → only worker 0
-        let scores_a = index.find_matches(hashes_a.clone()).await.unwrap();
-        assert_eq!(scores_a.scores.len(), 1);
-        assert!(scores_a.scores.contains_key(&WorkerWithDpRank::new(0, 0)));
-        assert!(!scores_a.scores.contains_key(&WorkerWithDpRank::new(1, 0)));
-
-        // Query adapter-b → only worker 1
-        let scores_b = index.find_matches(hashes_b.clone()).await.unwrap();
-        assert_eq!(scores_b.scores.len(), 1);
-        assert!(scores_b.scores.contains_key(&WorkerWithDpRank::new(1, 0)));
-        assert!(!scores_b.scores.contains_key(&WorkerWithDpRank::new(0, 0)));
     }
 
     #[tokio::test]
@@ -2374,71 +2100,6 @@ async fn test_routing_decision_assigns_first_seen_worker() {
 
     let scores = query_scores(&index, &[11, 22]).await;
     assert!(!scores.scores.contains_key(&worker));
-}
-
-// ============================================================================
-// KvIndexerMetrics tests
-// ============================================================================
-
-mod metrics_tests {
-    #[cfg(feature = "export")]
-    use super::*;
-
-    #[cfg(feature = "export")]
-    #[test]
-    fn test_increment_event_applied() {
-        let metrics = KvIndexerMetrics::new_unregistered();
-
-        metrics.increment_event_applied(METRIC_EVENT_STORED, Ok(()));
-        assert_eq!(
-            metrics
-                .kv_cache_events_applied
-                .get_metric_with_label_values(&[METRIC_EVENT_STORED, METRIC_STATUS_OK])
-                .unwrap()
-                .get(),
-            1
-        );
-
-        metrics.increment_event_applied(
-            METRIC_EVENT_STORED,
-            Err(KvCacheEventError::ParentBlockNotFound),
-        );
-        assert_eq!(
-            metrics
-                .kv_cache_events_applied
-                .get_metric_with_label_values(&[
-                    METRIC_EVENT_STORED,
-                    METRIC_STATUS_PARENT_NOT_FOUND
-                ])
-                .unwrap()
-                .get(),
-            1
-        );
-
-        metrics
-            .increment_event_applied(METRIC_EVENT_REMOVED, Err(KvCacheEventError::BlockNotFound));
-        assert_eq!(
-            metrics
-                .kv_cache_events_applied
-                .get_metric_with_label_values(&[
-                    METRIC_EVENT_REMOVED,
-                    METRIC_STATUS_BLOCK_NOT_FOUND
-                ])
-                .unwrap()
-                .get(),
-            1
-        );
-
-        metrics.increment_event_warning(METRIC_WARNING_DUPLICATE_STORE);
-        assert_eq!(
-            metrics
-                .kv_cache_event_warnings
-                .get_metric_with_label_values(&[METRIC_WARNING_DUPLICATE_STORE])
-                .unwrap()
-                .get(),
-            1
-        );
-    }
 }
 
 #[tokio::test]

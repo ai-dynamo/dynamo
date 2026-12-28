@@ -1,0 +1,41 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+id: qwen4-35b-a3b
+title: Qwen4-35B-A3B
+page: pages/recipes/model-recipes/qwen4-35b-a3b.mdx
+provider: qwen
+model:
+  name: Qwen4-35B-A3B
+  hf_id: Qwen/Qwen4-35B-A3B-FP8
+  precision: FP8
+status: experimental
+targets:
+- id: vllm-agg-b200
+  recommended: true
+  badge: functional
+  hardware:
+    gpu: B200
+    count: 2
+  runtime:
+    framework: vllm
+    image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0-qwen4-35B-dev.1
+  topology: aggregated
+  techniques:
+  - fp8
+  - kv-aware-routing
+  - reasoning-parser
+  - tool-calling
+  - structured-output
+  - image-input
+  - video-input
+  workload:
+    type: functional
+  deploy:
+    asset: recipes/qwen4-35b-a3b/vllm/agg-b200/deploy.yaml
+  expected_performance:
+    available: false
+related_benchmarks: []
+maintainer: null
+gaps:
+- No validated performance numbers are published for this recipe; the page covers functional use only.

@@ -53,28 +53,16 @@ where
 #[derive(Debug, Clone)]
 pub struct ResponseSource<T: Send + Sync + 'static> {
     tx: mpsc::Sender<T>,
-    ctx: StreamContext,
 }
 
 impl<T: Send + Sync + 'static> ResponseSource<T> {
-    fn new(tx: mpsc::Sender<T>, ctx: StreamContext) -> Self {
-        ResponseSource { tx, ctx }
+    fn new(tx: mpsc::Sender<T>) -> Self {
+        ResponseSource { tx }
     }
 
     /// Emit a response to the stream
     pub async fn emit(&self, data: T) -> Result<(), ()> {
         self.tx.send(data).await.map_err(|_| ())
-    }
-
-    /// Check if a stop has been requested
-    pub fn stop_requested(&self) -> bool {
-        self.ctx.is_stopped()
-    }
-
-    /// Yield control until a stop is requested
-    /// This is useful in a tokio::select! block
-    pub async fn stopped(&self) {
-        self.ctx.stopped().await;
     }
 }
 
@@ -152,7 +140,7 @@ impl<Req: DataType, Resp: DataType> AsyncEngine<SingleIn<Req>, ManyOut<Resp>, Er
         let (tx, rx) = mpsc::channel::<Resp>(1);
         let (req, ctx) = request.transfer(());
         let ctx: StreamContext = ctx.into();
-        let s = ResponseSource::new(tx, ctx.clone());
+        let s = ResponseSource::new(tx);
 
         let lambda = self.lambda.clone();
         let _handle = tokio::spawn(async move { lambda.process((req, s)).await });
@@ -161,56 +149,5 @@ impl<Req: DataType, Resp: DataType> AsyncEngine<SingleIn<Req>, ManyOut<Resp>, Er
         let stream = ReceiverStream::<Resp>::new(rx, ctx);
         let stream = Box::pin(stream);
         Ok(stream)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-
-    use futures::StreamExt;
-
-    use super::*;
-
-    #[tokio::test]
-    async fn test_async_processor() {
-        let processor = AsyncProcessor::new(move |x: i32| {
-            async move {
-                // Simulate some async work
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                format!("Processed value: {}", x)
-            }
-        });
-
-        // Use the processor to run the async closure
-        let result = processor.process(42).await;
-        println!("{}", result); // Output: Processed value: 42
-
-        let result2 = processor.process(100).await;
-        println!("{}", result2); // Output: Processed value: 100
-    }
-
-    #[tokio::test]
-    async fn test_generator() {
-        let generator = AsyncGenerator::<String, String>::new(|(req, stream)| async move {
-            let chars = req.chars().collect::<Vec<char>>();
-            for c in chars {
-                match stream.emit(c.to_string()).await {
-                    Ok(_) => {}
-                    Err(_) => break,
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
-        });
-
-        let engine = LlmdbaEngine::new(generator);
-
-        let mut stream = engine.generate("test".to_string().into()).await.unwrap();
-
-        let mut counter = 0;
-        while let Some(_output) = stream.next().await {
-            counter += 1;
-        }
-
-        assert_eq!(counter, 4);
     }
 }

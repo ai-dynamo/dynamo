@@ -650,6 +650,9 @@ func registerControllers(
 		if err := controller.SetupFailoverCascade(mgr); err != nil {
 			return err
 		}
+		if err := controller.SetupGroveMultinodeRestart(mgr, setupOptions); err != nil {
+			return err
+		}
 	}
 
 	if runtimeConfig.Gate.Enabled(features.Checkpoint) {

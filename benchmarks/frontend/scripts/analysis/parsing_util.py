@@ -11,7 +11,6 @@ Python objects — no formatting or report generation.
 Used by create_report.py for report generation.
 """
 
-import json
 import logging
 import re
 import sqlite3
@@ -27,7 +26,7 @@ sys.path.insert(0, str(_SCRIPT_DIR))
 from frontend_perf_analysis import (  # noqa: E402
     AiperfResult,
     PrometheusSnapshot,
-    _extract_aiperf_metrics,
+    parse_aiperf_json,
 )
 
 # ─── Prometheus parsing ────────────────────────────────────────────────────
@@ -159,29 +158,7 @@ def parse_prometheus_text(path: Path) -> Optional[PrometheusSnapshot]:
 
 def load_aiperf(obs_dir: Path) -> Optional[AiperfResult]:
     """Load aiperf results from the aiperf subdir."""
-    aiperf_dir = obs_dir / "aiperf"
-    for candidate in [
-        aiperf_dir / "profile_export_aiperf.json",
-        aiperf_dir / "profile_results.json",
-    ]:
-        if candidate.exists():
-            try:
-                with open(candidate) as f:
-                    data = json.load(f)
-                return _extract_aiperf_metrics(data)
-            except (json.JSONDecodeError, KeyError):
-                continue
-    # Try any json file in aiperf dir
-    if aiperf_dir.is_dir():
-        for jf in sorted(aiperf_dir.glob("*.json")):
-            try:
-                with open(jf) as f:
-                    data = json.load(f)
-                if "time_to_first_token" in data or "ttft" in data:
-                    return _extract_aiperf_metrics(data)
-            except (json.JSONDecodeError, KeyError):
-                continue
-    return None
+    return parse_aiperf_json(obs_dir / "aiperf")
 
 
 def load_prometheus(obs_dir: Path) -> Optional[PrometheusSnapshot]:

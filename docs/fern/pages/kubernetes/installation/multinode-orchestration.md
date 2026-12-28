@@ -4,6 +4,10 @@
 title: Multinode Orchestration
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 Multinode deployments require an orchestrator for workloads that span multiple nodes. Gang scheduling is strongly recommended to schedule all required Pods together and avoid partial resource allocation that can leave workloads stalled.
 
 ## Option 1: Grove
@@ -125,7 +129,7 @@ spec:
             example.com/engine-role: leader
           containers:
           - name: main
-            image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.0
+            image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
             command: [python3, -m, dynamo.vllm]
             args:
             - --model
@@ -150,7 +154,7 @@ spec:
             example.com/engine-role: worker
           containers:
           - name: main
-            image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.0
+            image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
             command: [python3, -m, dynamo.vllm]
             args:
             - --model

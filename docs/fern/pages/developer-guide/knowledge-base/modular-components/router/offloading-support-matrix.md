@@ -9,13 +9,13 @@ Use this matrix to see which KV offloading tiers the Dynamo KV router can use fo
 
 ## Support Matrix
 
-Legend: ✅ tier-aware routing · ⚠️ available but not fully validated · 🟡 router-visible, tier-agnostic · 🚧 Dynamo integration in progress · ❌ not yet supported · — does not exist for this framework.
+Legend: ✅ tier-aware routing · ⚠️ available but not fully validated · 🟡 router-visible, tier-agnostic · 🚧 Dynamo integration in progress · ❌ not yet supported · - does not exist for this framework.
 
 | Framework | Version gates | GPU | CPU RAM | Disk | Shared pool |
 | --- | --- | --- | --- | --- | --- |
 | [**vLLM**](#vllm) | vLLM v0.24.0+; Dynamo v1.3.0+ | ✅ KV events | ✅ `OffloadingConnector` + self-describing KV events (aggregated) | ⚠️ Unified `STORAGE` events map to the Disk tier with locality gating; available but not fully validated | 🚧 Remote locality is dropped; shared-pool indexing is still planned |
-| [**SGLang**](#sglang) | SGLang v0.5.11+; v0.5.13+ with Mooncake; Dynamo v1.2+ | ✅ KV events | ✅ HiCache + KV events | — no separate disk tier; HiCache's third tier is the shared pool (next column) | ✅ HiCache + Mooncake + `--shared-cache-type hicache` |
-| [**TensorRT-LLM**](#tensorrt-llm) | Dynamo v1.3.0+ for the current event flag | 🟡 `--publish-kv-events`; merged GPU + RAM view | 🟡 native host cache shares one router view with GPU; per-tier weights do not apply | — no native disk tier | — |
+| [**SGLang**](#sglang) | SGLang v0.5.11+; v0.5.13+ with Mooncake; Dynamo v1.2+ | ✅ KV events | ✅ HiCache + KV events | - no separate disk tier; HiCache's third tier is the shared pool (next column) | ✅ HiCache + Mooncake + `--shared-cache-type hicache` |
+| [**TensorRT-LLM**](#tensorrt-llm) | Dynamo v1.3.0+ for the current event flag | 🟡 `--publish-kv-events`; merged GPU + RAM view | 🟡 native host cache shares one router view with GPU; per-tier weights do not apply | - no native disk tier | - |
 
 ### Status Definitions
 
@@ -60,12 +60,12 @@ PYTHONHASHSEED=0 python3 -m dynamo.vllm \
   --kv-events-config '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:20080","enable_kv_cache_events":true}'
 ```
 
-- Versions: vLLM v0.24.0 or later. Earlier versions publish placeholder CPU events that the router silently drops — offloading still works engine-side, but the router only sees the GPU tier.
+- Versions: vLLM v0.24.0 or later. Earlier versions publish placeholder CPU events that the router silently drops - offloading still works engine-side, but the router only sees the GPU tier.
 - Disk and multi-tier offloading (`TieringOffloadingSpec`): vLLM emits a unified `STORAGE` medium. Dynamo maps worker-local `STORAGE` events to the Disk tier. The path is available but not yet fully validated.
 - Shared pools: `LOCAL` or absent locality remains worker-local; `REMOTE` or unknown locality is dropped. Dynamo does not yet build a shared-pool index from these events.
-- Cache-salted requests do not currently reuse `STORAGE`-tier entries for routing because those events omit the extra cache-namespace keys. See [Known Limitations](../backends/vllm/native-kv-offloading.md#known-limitations).
+- Cache-salted requests do not currently reuse `STORAGE`-tier entries for routing because those events omit the extra cache-namespace keys. See [Known Limitations](../backends/kv-cache-offloading.mdx#known-limitations).
 
-See [Native KV Offloading](../backends/vllm/native-kv-offloading.md) for the full support matrix (including disaggregated and tensor-parallel status), setup commands, verification, and troubleshooting.
+See [Native KV Offloading](../backends/kv-cache-offloading.mdx) for the full support matrix (including disaggregated and tensor-parallel status), setup commands, verification, and troubleshooting.
 
 ## SGLang
 
@@ -85,7 +85,7 @@ python3 -m dynamo.sglang \
 - For the Mooncake shared pool: add `--hicache-storage-backend mooncake` (plus its extra config) on the workers and `--shared-cache-type hicache --shared-cache-multiplier 0.5` on the frontend.
 - Versions: SGLang 0.5.11 or later emits host-tier (`CPU_PINNED`) events; earlier versions offload engine-side but the router only sees the GPU tier. With Mooncake, use SGLang 0.5.13 or later to avoid a bundled-Mooncake crash.
 
-See [Using HiCache](../backends/sglang/hicache.md) for full setup, scoring, verification, and troubleshooting.
+See [Using HiCache](../backends/kv-cache-offloading.mdx) for full setup, scoring, verification, and troubleshooting.
 
 ## TensorRT-LLM
 
@@ -127,7 +127,7 @@ logit = prefill_load_scale * adjusted_prefill_blocks   // default 1.0
 
 Before applying the device term, the router computes
 `effective_device_credit = overlap_score_credit / (1 + overlap_score_credit_decay * normalized_excess_prefill)`.
-The host, disk, shared-cache, and fetchable-block credits do not decay. `fetchable_blocks` are the blocks a worker could fetch from a peer through a KV fetch hint, such as from KVCR, beyond everything it holds.
+The host, disk, shared-cache, and fetchable-block credits do not decay. `fetchable_blocks` are the blocks a worker could fetch from a peer through a KV fetch hint, such as from [KVCR](../../kv-offload/kvcr.md), beyond everything it holds.
 
 The router picks the worker with the **minimum** logit.
 
@@ -141,12 +141,11 @@ These flags only affect routing. Values range from 0 to 1: 0 ignores lower-tier 
 | `--router-disk-cache-hit-weight` | `0.25` | Credit for each matched disk or external-tier block |
 | `--shared-cache-type` / `--shared-cache-multiplier` | `none` / `0.5` | **Experimental.** Enable shared-cache lookup and credit matches beyond the device-local prefix |
 
-See [Configuration and Tuning](configuration-and-tuning.md) for the cache-hit weight semantics, [Using HiCache](../backends/sglang/hicache.md#configuration) for the shared-cache flags, and [Router Operations](router-operations.md) for enabling event publishing per backend.
+See [Configuration and Tuning](configuration-and-tuning.md) for the cache-hit weight semantics, [Using HiCache](../backends/kv-cache-offloading.mdx#configuration) for the shared-cache flags, and [Router Operations](router-operations.md) for enabling event publishing per backend.
 
 ## See Also
 
-- [Router Guide](router-guide.md) — routing modes, deployment modes, and event transport
-- [Native KV Offloading](../backends/vllm/native-kv-offloading.md) — vLLM detail page
-- [Using HiCache](../backends/sglang/hicache.md) — SGLang detail page
-- [KV Cache Offloading](../backends/vllm/kv-cache-offloading.md) — vLLM offloading backend catalog (native, LMCache, FlexKV)
-- [Feature Matrix](../../../../reference/general/compatibility.mdx) — per-backend feature support across Dynamo
+- [Router Guide](router-guide.md) - routing modes, deployment modes, and event transport
+- [Engine KV Cache Offloading](../backends/kv-cache-offloading.mdx): vLLM native offloading, LMCache, FlexKV, and SGLang HiCache, one tab per engine
+- [KV Cache Management Overview](../../kv-offload/overview.md) - offload tiers, cache managers, and KVCR
+- [Feature Matrix](../../../../reference/general/compatibility.mdx) - per-backend feature support across Dynamo

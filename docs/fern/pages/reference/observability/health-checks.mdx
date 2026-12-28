@@ -173,8 +173,9 @@ The worker `/health` and `/live` status is decided in this order:
 
 LLM backends supply a minimal inference request that Dynamo sends through the registered worker
 endpoint. Successful response chunks from normal traffic reset the idle timer, including when client
-delivery fails. This reports engine progress, not completion of every request. For the lifecycle and
-rationale, see
+delivery fails. Once a request is cancelled, for example because its client timed out, its chunks and
+end of stream no longer reset the timer. This reports engine progress, not completion of every
+request. For the lifecycle and rationale, see
 [Observability Architecture](../../developer-guide/knowledge-base/concepts/observability-architecture.md#active-worker-health-checks).
 
 A canary sent while the engine is busy waits behind the work already running. A long prefill streams

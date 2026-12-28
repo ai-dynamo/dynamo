@@ -187,7 +187,10 @@ async def test_dedicated_pooling_registration_health_and_cleanup(
 
     engine = Mock()
     engine.server_args = SimpleNamespace(
-        served_model_name="resolved-pooler", model_path="pooler"
+        served_model_name="resolved-pooler",
+        model_path="pooler",
+        node_rank=0,
+        warmups=None,
     )
     engine.tokenizer_manager.tokenizer.bos_token_id = 1
     endpoint = Mock()

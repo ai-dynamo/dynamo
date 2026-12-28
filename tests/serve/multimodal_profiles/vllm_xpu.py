@@ -43,7 +43,7 @@ VLLM_TOPOLOGY_SCRIPTS: dict[str, str] = {
     "agg": "xpu/agg_multimodal_xpu.sh",
     "agg_video": "xpu/agg_multimodal_xpu.sh",
     # Aggregated MM-aware router. Default uses the Rust frontend with the
-    # `lightseek-mm` feature; the `_chat_processor` variant uses the vLLM
+    # `mm-routing` feature; the `_chat_processor` variant uses the vLLM
     # Python preprocessor (`--dyn-chat-processor=vllm`) to enable the
     # DYNAMO_MM_TRANSFER shm/NIXL pre-rendered mm_kwargs delivery channel.
     "agg_router": "xpu/agg_multimodal_router_xpu.sh",
@@ -62,9 +62,6 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
         topologies={
             "agg": TopologyConfig(
                 marks=[
-                    pytest.mark.skip(
-                        reason="vLLM XPU v0.29.0 lacks paged decode kernel 8,128,16,false,false,false; see #15417"
-                    ),
                     pytest.mark.post_merge,
                     pytest.mark.xpu_1,
                 ],
@@ -73,8 +70,18 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
                 timeout_s=300,
                 tests=[
                     # Vanilla / baseline single-XPU multimodal smoke
-                    # (HTTP-URL image, no frontend decoding).
-                    MmCase(payload=make_image_payload(["green"])),
+                    # (HTTP-URL image, no frontend decoding). The one multimodal
+                    # case the XPU PR lane runs (xpu_pre_merge, see pr-xpu.yaml).
+                    # It asserts on model output, so per tests/README.md "Flaky
+                    # Tests" it uses seed=0 with temperature=0 and in-process retry.
+                    MmCase(
+                        payload=make_image_payload(["green"], seed=0, max_attempts=3),
+                        marks=[
+                            pytest.mark.post_merge,
+                            pytest.mark.xpu_1,
+                            pytest.mark.xpu_pre_merge,
+                        ],
+                    ),
                     # Vanilla inline base64 path (no Rust frontend decode).
                     MmCase(
                         suffix="b64",
@@ -117,15 +124,12 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
                     )
                 ],
             ),
-            # Pre_merge gater for the lightseek MM-routing path. Fine-grained
+            # Pre_merge gater for the Rust-frontend MM-routing path. Fine-grained
             # assertions live in tests/mm_router/test_router_rust_mm_router_e2e.py
             # (post_merge).
             "agg_router": TopologyConfig(
                 health_check_workers=True,
                 marks=[
-                    pytest.mark.skip(
-                        reason="vLLM XPU v0.29.0 lacks paged decode kernel 8,128,16,false,false,false; see #15417"
-                    ),
                     pytest.mark.pre_merge,
                     pytest.mark.xpu_2,
                 ],
@@ -138,8 +142,8 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
             ),
             # The chat-processor variant of the MM-aware router: same routing
             # architecture, but the frontend uses --dyn-chat-processor=vllm
-            # (Python preprocessor) instead of the Rust+lightseek path. Kept
-            # on post_merge — the lightseek variant above (`agg_router`) is
+            # (Python preprocessor) instead of the Rust-frontend path. Kept
+            # on post_merge — the Rust-frontend variant above (`agg_router`) is
             # the pre_merge gate; adding chat_processor doubles the XPU0
             # queue time at worker scale without catching distinct bugs
             # (both paths share the kv_router downstream).
@@ -148,9 +152,6 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
             "agg_router_chat_processor": TopologyConfig(
                 health_check_workers=True,
                 marks=[
-                    pytest.mark.skip(
-                        reason="vLLM XPU v0.29.0 lacks paged decode kernel 8,128,16,false,false,false; see #15417"
-                    ),
                     pytest.mark.post_merge,
                     pytest.mark.xpu_2,
                 ],
@@ -172,9 +173,6 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
             # tests/mm_router/test_router_rust_mm_frontend_decode_e2e.py.
             "agg_router_frontend_decode": TopologyConfig(
                 marks=[
-                    pytest.mark.skip(
-                        reason="vLLM XPU v0.29.0 lacks paged decode kernel 8,128,16,false,false,false; see #15417"
-                    ),
                     pytest.mark.post_merge,
                     pytest.mark.xpu_2,
                 ],
@@ -189,13 +187,13 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
                 tests=[MmCase(payload=make_image_payload(["green"]))],
             ),
         },
-        extra_vllm_args=["--block-size", "16"],
+        extra_vllm_args=["--block-size", "64"],
     ),
-    # Lightseek-supported VLM coverage on `agg_router` (Rust-frontend
+    # VLM coverage on `agg_router` (Rust-frontend
     # MM-aware routing path). Each profile below adds the same smoke test
     # as Qwen3-VL-2B's agg_router (pre_merge), but on post_merge with the
     # corresponding family (Qwen2.5-VL, Qwen2-VL) — Qwen-family coverage,
-    # not the full lightseek FAMILIES list. SINGLE_GPU=true packs both workers onto GPU 0 to match
+    # not every supported family. SINGLE_GPU=true packs both workers onto GPU 0 to match
     # the gpu_1 single-GPU box. Initial VRAM profiles are estimates; the
     # first post_merge run will surface real peaks and we'll tighten.
     MultimodalModelProfile(
@@ -205,9 +203,6 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
             "agg_router": TopologyConfig(
                 health_check_workers=True,
                 marks=[
-                    pytest.mark.skip(
-                        reason="vLLM XPU v0.29.0 lacks paged decode kernel 8,128,16,false,false,false; see #15417"
-                    ),
                     pytest.mark.post_merge,
                 ],
                 timeout_s=500,
@@ -226,9 +221,6 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
             "agg_router": TopologyConfig(
                 health_check_workers=True,
                 marks=[
-                    pytest.mark.skip(
-                        reason="vLLM XPU v0.29.0 lacks paged decode kernel 8,128,16,false,false,false; see #15417"
-                    ),
                     pytest.mark.post_merge,
                 ],
                 timeout_s=500,
@@ -270,8 +262,6 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
         },
         extra_vllm_args=["--block-size", "64"],
     ),
-    # Audio: uses agg topology with DYN_CHAT_PROCESSOR=vllm because the Rust
-    # Jinja engine cannot render multimodal content arrays (audio_url).
     MultimodalModelProfile(
         name="Qwen/Qwen2-Audio-7B-Instruct",
         short_name="qwen2-audio-7b",
@@ -286,7 +276,6 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
                 ],
                 timeout_s=600,
                 gpu_marker="xpu_1",
-                env={"DYN_CHAT_PROCESSOR": "vllm"},
                 tests=[MmCase(payload=make_audio_payload(["Hester", "Pynne"]))],
             ),
         },
@@ -333,33 +322,6 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
         name="llava-hf/llava-1.5-7b-hf",
         short_name="llava-1.5-7b",
         topologies={
-            # Rust-frontend MM-aware routing for the LLaVA family. Two
-            # workers, one per GPU on the gpu_2 runner (no SINGLE_GPU
-            # packing — 7B × 2 would exceed 24 GiB on a single card). Each
-            # worker peaks ~19 GiB; the 24 GiB L4 tier has headroom.
-            # Skipped: LLaVA-1.5 on vLLM 0.20 is flaky — the model
-            # degenerates into "No." / newline-padded output even at
-            # temperature=0 (see PR #9336 for the e_pd manifestation
-            # and the comment block above on color-naming variance).
-            # The agg_router routing path is already covered by the
-            # Qwen3-VL-2B / Qwen2.5-VL-3B / Qwen2-VL-2B
-            # profiles above without the LLaVA flake.
-            "agg_router": TopologyConfig(
-                marks=[
-                    pytest.mark.skip(
-                        reason="LLaVA-1.5 flake on vLLM 0.20 (see PR #9336); "
-                        "agg_router routing path is covered by Qwen profiles"
-                    ),
-                    pytest.mark.post_merge,
-                ],
-                timeout_s=600,
-                gpu_marker="xpu_2",
-                profiled_vram_gib=19.2,
-                requested_vllm_kv_cache_bytes=4_318_854_000,
-                # cached_tokens-asserting payload proves MM-aware routing
-                # engaged for LLaVA-1.5 (placeholder-template `<image>` path).
-                tests=[MmCase(payload=make_image_payload_cached_tokens(["green"]))],
-            ),
             "agg": TopologyConfig(
                 # nightly-only: 7B 1-GPU footprint is tight (vram=19.2 GiB).
                 # Exercises a different image (coco bus) + a string-content
@@ -396,36 +358,6 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
                         ),
                     ),
                 ],
-            ),
-        },
-    ),
-    # LLaVA-NeXT covers a separate lightseek processor (LlavaNextProcessor,
-    # anyres multi-crop) vs LLaVA-1.5's plain LlavaProcessor. Same gpu_2
-    # multi-GPU layout as LLaVA-1.5 agg_router above; ~14 GiB / GPU.
-    #
-    # Skipped: LLaVA-NeXT inherits the same LLaVA-on-vLLM-0.20 output
-    # flake as LLaVA-1.5 (see PR #9336); the agg_router routing path is
-    # covered by the Qwen profiles above.
-    MultimodalModelProfile(
-        name="llava-hf/llava-v1.6-mistral-7b-hf",
-        short_name="llava-next-mistral-7b",
-        topologies={
-            "agg_router": TopologyConfig(
-                marks=[
-                    pytest.mark.skip(
-                        reason="LLaVA-NeXT inherits LLaVA-1.5 flake on vLLM 0.20 "
-                        "(see PR #9336); agg_router routing path is covered by "
-                        "Qwen profiles"
-                    ),
-                    pytest.mark.post_merge,
-                ],
-                timeout_s=600,
-                gpu_marker="xpu_2",
-                profiled_vram_gib=19.2,
-                requested_vllm_kv_cache_bytes=4_318_854_000,
-                # cached_tokens-asserting payload proves MM-aware routing
-                # engaged for LLaVA-NeXT (anyres multi-crop processor).
-                tests=[MmCase(payload=make_image_payload_cached_tokens(["green"]))],
             ),
         },
     ),

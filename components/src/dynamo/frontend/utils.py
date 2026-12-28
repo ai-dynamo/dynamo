@@ -129,91 +129,33 @@ def nvext_extra_field_requested(request: dict[str, Any], field: str) -> bool:
 
 
 class PromptLogprobsAccumulator:
-    """Carry requested prompt logprobs through buffered chat postprocessing."""
+    """Track whether the worker still owes the prompt logprobs a client asked for.
+
+    Dynamo returns them from the engine data a parsed step carries. A processor
+    that ends a choice itself uses this to hold the last step until they arrive.
+    """
 
     def __init__(self, request: dict[str, Any]):
-        self._include_root = (
+        # At the root of a unary response, or as an `nvext` extra field.
+        self._wanted = (
             request.get("prompt_logprobs") is not None
             and request.get("stream") is not True
-        )
-        self._include_nvext = nvext_extra_field_requested(request, "prompt_logprobs")
-        self._payload: list[Any] | None = None
-        self._emitted = False
+        ) or nvext_extra_field_requested(request, "prompt_logprobs")
+        self._received = False
 
     @property
     def needs_payload(self) -> bool:
-        return (
-            (self._include_root or self._include_nvext)
-            and self._payload is None
-            and not self._emitted
-        )
+        return self._wanted and not self._received
 
     def update(self, engine_response: dict[str, Any]) -> None:
-        if not self.needs_payload:
-            return
         engine_data = engine_response.get("engine_data")
         if not isinstance(engine_data, dict) or "prompt_logprobs" not in engine_data:
             return
-        payload = engine_data["prompt_logprobs"]
-        if not isinstance(payload, list):
-            raise ValueError("invalid prompt_logprobs payload: expected a list")
-        # The root field is validated by Rust; nvext otherwise stays untyped JSON.
-        if not self._include_root:
-            self._validate_nvext_payload(payload)
-        self._payload = payload
-
-    @staticmethod
-    def _validate_nvext_payload(payload: list[Any]) -> None:
-        for position in payload:
-            if position is None:
-                continue
-            if not isinstance(position, dict):
-                raise ValueError(
-                    "invalid prompt_logprobs payload: expected a token map"
-                )
-            for token_id, entry in position.items():
-                if (
-                    not isinstance(token_id, str)
-                    or not token_id.isascii()
-                    or not token_id.removeprefix("+").isdecimal()
-                    or int(token_id) > 2**32 - 1
-                ):
-                    raise ValueError(
-                        "invalid prompt_logprobs payload: invalid token ID"
-                    )
-                if not isinstance(entry, dict):
-                    raise ValueError(
-                        "invalid prompt_logprobs payload: expected an entry"
-                    )
-                logprob = entry.get("logprob")
-                if not isinstance(logprob, (int, float)) or isinstance(logprob, bool):
-                    raise ValueError("invalid prompt_logprobs payload: invalid logprob")
-                rank = entry.get("rank")
-                if rank is not None and (
-                    not isinstance(rank, int)
-                    or isinstance(rank, bool)
-                    or not 0 <= rank <= 2**32 - 1
-                ):
-                    raise ValueError("invalid prompt_logprobs payload: invalid rank")
-                decoded_token = entry.get("decoded_token")
-                if decoded_token is not None and not isinstance(decoded_token, str):
-                    raise ValueError(
-                        "invalid prompt_logprobs payload: invalid decoded token"
-                    )
-
-    def attach(self, chunk: dict[str, Any]) -> None:
-        if self._emitted or self._payload is None:
-            return
-        if not any(
-            choice.get("finish_reason") is not None for choice in chunk["choices"]
-        ):
-            return
-        if self._include_root:
-            chunk["prompt_logprobs"] = self._payload
-        if self._include_nvext:
-            chunk.setdefault("nvext", {})["prompt_logprobs"] = self._payload
-        self._emitted = True
-        self._payload = None
+        if self._received:
+            # A worker repeats them on each choice's last frame. Dynamo returns
+            # the copy it has already been given.
+            del engine_data["prompt_logprobs"]
+        self._received = True
 
 
 def worker_warmup() -> bool:
@@ -237,6 +179,32 @@ class PreprocessError(Exception):
 # multimodal data dict sent to the backend handler.
 _MEDIA_CONTENT_TYPES = ("image_url", "audio_url", "video_url")
 
+# Inline ``input_audio`` formats mapped to the MIME subtype of the ``audio_url``
+# data URL they become. Matches the Rust preprocessor (``mp3`` -> ``mpeg``).
+_INPUT_AUDIO_MIME_SUBTYPES = {"wav": "wav", "mp3": "mpeg"}
+
+
+def input_audio_data_url(part: dict[str, Any]) -> str | None:
+    """Return the ``audio_url`` data URL for an ``input_audio`` content part.
+
+    ``wav`` becomes ``data:audio/wav;base64,<data>`` and ``mp3`` becomes
+    ``data:audio/mpeg;base64,<data>``, as in the Rust preprocessor. Returns
+    ``None`` when ``data`` is empty or ``format`` is neither.
+    """
+    input_audio = part.get("input_audio")
+    if not isinstance(input_audio, dict):
+        return None
+    data = input_audio.get("data")
+    audio_format = input_audio.get("format")
+    subtype = (
+        _INPUT_AUDIO_MIME_SUBTYPES.get(audio_format)
+        if isinstance(audio_format, str)
+        else None
+    )
+    if not isinstance(data, str) or not data or subtype is None:
+        return None
+    return f"data:audio/{subtype};base64,{data}"
+
 
 def extract_mm_urls(
     messages: list[dict[str, Any]],
@@ -252,6 +220,10 @@ def extract_mm_urls(
 
     The UUID map is ``None`` when no user UUID is present. A media content part
     with neither a URL nor UUID is rejected instead of being silently dropped.
+
+    A user ``input_audio`` part becomes an ``audio_url`` entry whose URL is
+    ``data:audio/{wav|mpeg};base64,<data>`` with a ``None`` UUID slot, matching
+    the Rust preprocessor. Tool messages have no ``input_audio`` part type.
     """
     mm_data: dict[str, list[dict[str, str]]] = {}
     mm_uuids: dict[str, list[str | None]] = {}
@@ -267,6 +239,17 @@ def extract_mm_urls(
             if not isinstance(part, dict):
                 continue
             part_type = part.get("type")
+            if part_type == "input_audio" and msg.get("role") == "user":
+                audio_url = input_audio_data_url(part)
+                if audio_url is None:
+                    raise ValueError(
+                        "input_audio part must contain non-empty data and "
+                        "format 'wav' or 'mp3'"
+                    )
+                mm_data.setdefault("audio_url", []).append({"Url": audio_url})
+                # Rust has no UUID for input_audio; any `uuid` key is ignored.
+                mm_uuids.setdefault("audio_url", []).append(None)
+                continue
             if part_type not in _MEDIA_CONTENT_TYPES:
                 continue
 
@@ -320,6 +303,38 @@ def make_internal_error(request_id: str, detail: str | None = None) -> dict[str,
     }
 
 
+def parsed_finish_reason(
+    choice_finish: str | None, engine_finish: Any, *, local_stop: bool = False
+) -> Any:
+    """The finish reason to report for a choice this processor finished.
+
+    Dynamo maps the engine's reason to the OpenAI one. A choice the processor
+    ended at a stop it matched itself reports ``stop``, whatever the engine
+    said in the same step; ``local_stop`` says so where the engine's reason
+    (``eos``, ``stop``) does not show it. An aborted choice reports
+    ``cancelled``, which Dynamo does not turn into ``tool_calls``. A prefixed
+    engine reason is reported without its detail, the only form Dynamo reads.
+    """
+    if choice_finish is None:
+        return None
+    if isinstance(engine_finish, str):
+        if engine_finish == "cancelled" or engine_finish.startswith("abort"):
+            # ``abort`` and its prefixed forms, such as ``abort:cancelled``.
+            return "cancelled"
+        if engine_finish.startswith("content_filter"):
+            return "content_filter"
+    if local_stop:
+        return "stop"
+    if choice_finish in ("stop", "tool_calls") and engine_finish not in (
+        "eos",
+        "stop",
+        "content_filter",
+        "cancelled",
+    ):
+        return "stop"
+    return engine_finish if engine_finish is not None else choice_finish
+
+
 def as_error_envelope(error_payload: dict[str, Any]) -> dict[str, Any]:
     """Tag an error dict so the binding reads it as an error frame.
 
@@ -346,7 +361,7 @@ def backend_invalid_argument_to_http_error(exc: BaseException) -> HttpError | No
 
     Rust's HTTP service already performs this recovery
     (``extract_backend_error_if_present`` in
-    ``lib/llm/src/http/service/openai.rs``), but the Python chat processors do
+    ``lib/frontend/llm/src/http/service/openai.rs``), but the Python chat processors do
     not go through it, so they need their own. Mirror its status rules: honour
     an explicit code, and otherwise fall back to 400 -- the prefix itself is
     the discriminator proving the argument was invalid.

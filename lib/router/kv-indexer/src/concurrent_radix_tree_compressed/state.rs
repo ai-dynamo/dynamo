@@ -5,8 +5,8 @@
 
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
-use super::edge_index::EdgeIndex;
 use super::worker_set::WorkerSet;
+use crate::edge_index::EdgeIndex;
 use crate::prelude::*;
 
 pub(super) struct RemoveOutcome {
@@ -317,8 +317,8 @@ mod tests {
 
     use rustc_hash::FxHashSet;
 
-    use super::super::edge_index::SCAN_MAX_LEN;
     use super::*;
+    use crate::edge_index::SCAN_MAX_LEN;
 
     fn worker(id: u64) -> WorkerWithDpRank {
         WorkerWithDpRank::new(id, 0)

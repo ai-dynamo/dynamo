@@ -5,6 +5,10 @@ title: Install with AICR
 subtitle: Install the Dynamo Platform on an existing Kubernetes cluster with NVIDIA AI Cluster Runtime (AICR).
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 [NVIDIA AI Cluster Runtime (AICR)](https://github.com/NVIDIA/aicr) generates one version-locked **recipe** for the whole GPU and Dynamo stack, renders it into a deployable **bundle**, and validates the running cluster against the recipe. It is an alternative to the manual steps in [Install Dynamo](install-dynamo.md).
 
 This guide is written against AICR v1.1.2, whose Dynamo recipes install the `dynamo-platform` Helm chart 1.4.2 into the `dynamo-system` namespace. The commands target Amazon EKS with H100 GPUs and Ubuntu nodes; change the `--service`, `--accelerator`, and `--os` values to match your cluster.

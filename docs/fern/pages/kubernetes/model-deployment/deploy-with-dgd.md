@@ -5,11 +5,17 @@ title: Deploy with DGD
 subtitle: Author a DynamoGraphDeployment spec step by step — choose a model and backend, size parallelism for your hardware, then apply it and send requests.
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 A **DynamoGraphDeployment (DGD)** is the Kubernetes Custom Resource (CRD) that describes how to deploy a model with Dynamo. You write the spec, `kubectl apply` it, and the Dynamo operator reconciles it into the running pods, services, and scheduling resources that serve your model. One DGD describes one inference graph: a Frontend plus one or more workers.
 
 This guide walks through authoring that spec end to end: choose a model, pick a backend, choose aggregated or disaggregated serving, size the topology and parallelism for your hardware, then apply the deployment and send it a request. Each step fills in more of a single DGD spec. Environment-specific values — namespace, runtime image, HuggingFace token — stay in shell variables and are filled into the spec at apply time with `envsubst`, so the same YAML file moves between clusters unchanged.
 
 The examples use the `nvidia.com/v1beta1` API: `spec.components` is a list, and each component carries a standard Kubernetes `podTemplate`. (The older `nvidia.com/v1alpha1` API used a `spec.services` map with `extraPodSpec`; the operator still serves it and converts between the two.)
+
+The examples run in-process workers. For workers that run as a sidecar beside a stock engine image, see [Sidecar Backends](../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.mdx).
 
 ## Prerequisites
 
@@ -70,7 +76,7 @@ export NAMESPACE=your-namespace
 export HF_TOKEN=hf_xxxxxxxx                 # your HuggingFace token
 ```
 
-Gated or rate-limited models need the token as a Secret in your namespace. Create it once from `$HF_TOKEN`:
+For gated or rate-limited models, create the [Hugging Face Secret](../../developer-guide/security/secure-deployment-guidelines.md#hugging-face-credentials) in your namespace. If you have the token in `$HF_TOKEN`, use the following command.
 
 ```bash
 kubectl create secret generic hf-token-secret \
@@ -78,7 +84,7 @@ kubectl create secret generic hf-token-secret \
   -n ${NAMESPACE}
 ```
 
-Start the spec with a Frontend and one worker. The `${NAMESPACE}` and `${RUNTIME_IMAGE}` placeholders are expanded by `envsubst` when you apply (see the *Apply* step); the worker pulls the token from the Secret via `envFrom`, and the model name is passed to the engine as an argument. The worker's launch command is backend-specific — this guide defaults to **vLLM**; select your backend and the choice syncs across every code block on this page (you set the matching image in the next step):
+Start the spec with a Frontend and one worker. The `${NAMESPACE}` and `${RUNTIME_IMAGE}` placeholders are expanded by `envsubst` when you apply (see the *Apply* step). The worker reads `HF_TOKEN` through an optional `secretKeyRef` and passes the model name to the engine as an argument. The worker's launch command is backend-specific — this guide defaults to **vLLM**; select your backend and the choice syncs across every code block on this page (you set the matching image in the next step):
 
 <Tabs>
 <Tab title="vLLM" language="vllm">
@@ -107,9 +113,13 @@ spec:
         containers:
         - name: main
           image: ${RUNTIME_IMAGE}
-          envFrom:
-          - secretRef:
-              name: hf-token-secret
+          env:
+          - name: HF_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: hf-token-secret
+                key: HF_TOKEN
+                optional: true
           command:
           - python3
           - -m
@@ -146,9 +156,13 @@ spec:
         containers:
         - name: main
           image: ${RUNTIME_IMAGE}
-          envFrom:
-          - secretRef:
-              name: hf-token-secret
+          env:
+          - name: HF_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: hf-token-secret
+                key: HF_TOKEN
+                optional: true
           command:
           - python3
           - -m
@@ -192,9 +206,13 @@ spec:
         containers:
         - name: main
           image: ${RUNTIME_IMAGE}
-          envFrom:
-          - secretRef:
-              name: hf-token-secret
+          env:
+          - name: HF_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: hf-token-secret
+                key: HF_TOKEN
+                optional: true
           command:
           - python3
           - -m
@@ -226,21 +244,21 @@ The worker in the previous step runs **vLLM**. Dynamo also supports **SGLang** a
 <Tab title="vLLM" language="vllm">
 
 ```bash
-export RUNTIME_IMAGE=nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.0
+export RUNTIME_IMAGE=nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
 ```
 
 </Tab>
 <Tab title="SGLang" language="sglang">
 
 ```bash
-export RUNTIME_IMAGE=nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.7.0
+export RUNTIME_IMAGE=nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.8.0
 ```
 
 </Tab>
 <Tab title="TensorRT-LLM" language="trtllm">
 
 ```bash
-export RUNTIME_IMAGE=nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:1.7.0
+export RUNTIME_IMAGE=nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:1.8.0
 ```
 
 </Tab>
@@ -255,12 +273,14 @@ The launch module and the way each engine takes the model differ, which is why t
 | **Model argument** | `--model` | `--model-path` (+ `--served-model-name`) | `--model-path` (+ `--served-model-name`) |
 | **Where parallelism lives** | CLI flags | CLI flags | engine-config YAML (`--extra-engine-args`) |
 
-vLLM and SGLang take tensor/pipeline/data parallelism as CLI flags (covered in the topology step). TensorRT-LLM is the exception: it reads **all** parallelism from the engine-config YAML referenced by `--extra-engine-args`, not from worker flags.
+vLLM and SGLang take tensor/pipeline/data parallelism as CLI flags (covered in the topology step). TensorRT-LLM also has worker flags for parallelism, but this guide sets all parallelism in the engine-config YAML referenced by `--extra-engine-args`. See [Engine argument precedence](../../reference/backends/tensorrt-llm-configuration.mdx#engine-argument-precedence).
 
 > [!IMPORTANT]
 > **Check the model works on your hardware and backend before you deploy.** Not every model, GPU, and backend combination is valid — a quantization can be unsupported on your GPU architecture (for example, FP8 needs Hopper/Ada or newer; some FP4/NVFP4 paths need Blackwell), or an engine may not yet implement a model's architecture. Confirm against the backend's supported-models list ([vLLM](../../developer-guide/knowledge-base/modular-components/backends/vllm/overview.md), [SGLang](../../developer-guide/knowledge-base/modular-components/backends/sglang/overview.md), [TensorRT-LLM](../../developer-guide/knowledge-base/modular-components/backends/tensorrt-llm/overview.md)) and, for sizing, the [AIConfigurator support matrix](../../developer-guide/additional-resources/aiconfigurator-reference.md).
 
 You normally do not need to set the top-level `spec.backendFramework` field — the operator infers the backend from the worker command. Set it explicitly (`vllm`, `sglang`, or `trtllm`) only when a feature needs the framework known up front, such as GMS failover, or when the operator cannot infer it from the worker command, which includes every native sidecar engine launch.
+
+To run the engine's own server image with a Dynamo sidecar instead of `python3 -m dynamo.<backend>`, see [Deploy with a Sidecar Engine](deploy-with-a-sidecar-engine.mdx).
 
 For per-backend setup and tuning, see [vLLM](../../developer-guide/knowledge-base/modular-components/backends/vllm/overview.md), [SGLang](../../developer-guide/knowledge-base/modular-components/backends/sglang/overview.md), and [TensorRT-LLM](../../developer-guide/knowledge-base/modular-components/backends/tensorrt-llm/overview.md).
 
@@ -364,13 +384,13 @@ Now decide how many GPUs each worker needs and how to split the model across the
 - **Expert parallelism (EP)** applies to Mixture-of-Experts models only: it spreads a layer's experts across GPUs so no single GPU holds them all.
 - **`multinode.nodeCount`** is infrastructure, not a model split: it tells the operator how many physical nodes one worker spans. You set it when TP×PP exceeds the GPUs on a single node.
 
-The exact flag differs per backend. vLLM and SGLang take them as CLI args on the worker; TensorRT-LLM reads them from the engine-config YAML instead:
+The exact flag differs per backend. vLLM and SGLang take them as CLI args on the worker; for TensorRT-LLM this guide sets them in the engine-config YAML:
 
 | Knob | vLLM (CLI) | SGLang (CLI) | TensorRT-LLM (engine YAML) |
 |---|---|---|---|
 | **TP** | `--tensor-parallel-size` | `--tp` | `tensor_parallel_size` |
 | **PP** | `--pipeline-parallel-size` | `--pp` | `pipeline_parallel_size` |
-| **DP** | `--data-parallel-size` | `--dp` | `enable_attention_dp` |
+| **DP** | `--data-parallel-size` | `--dp` (replicas) or `--attention-data-parallel-size` (attention DP) | `enable_attention_dp` |
 | **EP** (MoE) | `--enable-expert-parallel` | `--ep-size` | `moe_expert_parallel_size` |
 | **MoE TP** | (follows TP) | `--tp` | `moe_tensor_parallel_size` |
 | **nodeCount** | `multinode.nodeCount` | `multinode.nodeCount` | `multinode.nodeCount` |
@@ -458,11 +478,11 @@ To pick actual numbers, start from a **[recipe](https://github.com/ai-dynamo/dyn
 </Tabs>
 
 > [!IMPORTANT]
-> **TensorRT-LLM sets parallelism in the engine config, not on the CLI.** TP, PP, and MoE parallelism are keys in the engine-config YAML referenced by `--extra-engine-args` — `tensor_parallel_size`, `pipeline_parallel_size`, `moe_tensor_parallel_size`, and `moe_expert_parallel_size` — not worker flags. Edit them there. Start from a per-model config under [`examples/backends/trtllm/engine_configs/`](https://github.com/ai-dynamo/dynamo/tree/main/examples/backends/trtllm/engine_configs/README.md) (it ships `agg.yaml`, `prefill.yaml`, and `decode.yaml` variants), and keep the worker's `nvidia.com/gpu` limit equal to the product of those sizes.
+> **For TensorRT-LLM, set parallelism in the engine config.** TP, PP, and MoE parallelism are keys in the engine-config YAML referenced by `--extra-engine-args`: `tensor_parallel_size`, `pipeline_parallel_size`, `moe_tensor_parallel_size`, and `moe_expert_parallel_size`. A key in that file replaces the value from the worker flag that sets the same engine argument, such as `--tensor-parallel-size`, so edit the YAML file. See [Engine argument precedence](../../reference/backends/tensorrt-llm-configuration.mdx#engine-argument-precedence). Start from a per-model config under [`examples/backends/trtllm/engine_configs/`](https://github.com/ai-dynamo/dynamo/tree/main/examples/backends/trtllm/engine_configs/README.md) (it ships `agg.yaml`, `prefill.yaml`, and `decode.yaml` variants), and keep the worker's `nvidia.com/gpu` limit equal to the product of those sizes.
 
 **Context length.** There is no uniform DGD field for maximum context length — it is an engine flag: `--max-model-len` (vLLM), `--context-length` (SGLang), or `max_seq_len` in the engine config (TensorRT-LLM). Longer context needs more free GPU memory for the KV cache, so it trades off against parallel size and concurrency. Set it when the default does not match your workload, for example `--max-model-len 32000`.
 
-**Mixture-of-Experts.** MoE models — DeepSeek-R1, Qwen3-235B, Kimi-K2 — add **expert parallelism (EP)** on top of the knobs above, and expose it as **two** sizes: how experts are split (EP) and how the non-expert (attention) weights are split (a tensor-parallel size for the MoE layers). In vLLM, enable EP with `--enable-expert-parallel`, typically alongside `--data-parallel-size` for the attention layers. In SGLang, use `--ep-size` with `--enable-dp-attention`. In TensorRT-LLM, set both `moe_expert_parallel_size` and `moe_tensor_parallel_size` in the engine config. Wide-EP deployments usually pair this with multinode and a fast all-to-all backend (for example `VLLM_ALL2ALL_BACKEND=deepep_low_latency`). For a worked multinode wide-EP example, see the [DeepSeek-R1 recipe](https://github.com/ai-dynamo/dynamo/blob/main/recipes/deepseek-r1/vllm/disagg/deploy_hopper_16gpu.yaml).
+**Mixture-of-Experts.** MoE models — DeepSeek-R1, Qwen3-235B, Kimi-K2 — add **expert parallelism (EP)** on top of the knobs above, and expose it as **two** sizes: how experts are split (EP) and how the non-expert (attention) weights are split (a tensor-parallel size for the MoE layers). In vLLM, enable EP with `--enable-expert-parallel`, typically alongside `--data-parallel-size` for the attention layers. In SGLang, use `--ep-size` for expert parallelism and `--attention-data-parallel-size <size>` for attention data parallelism. In TensorRT-LLM, set both `moe_expert_parallel_size` and `moe_tensor_parallel_size` in the engine config. Wide-EP deployments usually pair this with multinode and a fast all-to-all backend (for example `VLLM_ALL2ALL_BACKEND=deepep_low_latency`). For a worked multinode wide-EP example, see the [DeepSeek-R1 recipe](https://github.com/ai-dynamo/dynamo/blob/main/recipes/deepseek-r1/vllm/disagg/deploy_hopper_16gpu.yaml).
 
 **Multinode.** When TP × PP exceeds the GPUs on one node, set `multinode.nodeCount` on the worker so it spans machines; the operator schedules the pods and wires the engine's cross-node communication (Ray for vLLM, `--dist-init-addr`/`--nnodes` for SGLang, MPI for TensorRT-LLM). This needs Grove or LWS installed. To use different images, resources, placement, or commands for the leader and workers, provide [Role-Specific Pod Templates](../installation/multinode-orchestration.md#role-specific-pod-templates). New multinode components expose provider-independent `DYNAMO_RANK` and `DYNAMO_LEADER_ADDRESS` aliases for custom commands. See [Multinode Deployments](../installation/multinode-orchestration.md) and its [Portable Topology Environment Variables](../installation/multinode-orchestration.md#portable-topology-environment-variables) section, plus the `disagg-multinode.yaml` templates under each backend's `deploy/` folder.
 
@@ -496,7 +516,7 @@ kubectl wait --for=condition=Ready dynamographdeployment/qwen3-32b-agg \
   -n ${NAMESPACE} --timeout=600s
 ```
 
-If it stalls, `kubectl describe dynamographdeployment <name> -n ${NAMESPACE}` and the operator events surface the cause. Common rejections: a multinode component with neither Grove nor LWS installed, an `nvidia.com/gpu` limit that does not equal tensor-parallel × pipeline-parallel size, or a missing `envFrom` Secret.
+If it stalls, `kubectl describe dynamographdeployment <name> -n ${NAMESPACE}` and the operator events surface the cause. Common rejections: a multinode component with neither Grove nor LWS installed, an `nvidia.com/gpu` limit that does not equal tensor-parallel × pipeline-parallel size, or a required Secret reference that cannot be resolved.
 
 </Step>
 
@@ -585,7 +605,7 @@ shell syntax such as `$NAME` is not a Kubernetes reference. ConfigMap/Secret val
 and provider-injected variables remain runtime inputs; the operator does not fetch or expand them
 for ordering.
 
-For SGLang's NIXL exporter-port lookup, the operator replays the final ordered list without changing
+For workloads with a 1.8.x operator origin, SGLang's NIXL exporter-port lookup replays the final ordered list without changing
 the manifest. Earlier known values are substituted once, including Kubernetes dollar escaping;
 a later definition does not retroactively change an earlier expansion. Values from `valueFrom`,
 `envFrom`, or providers such as Grove remain unknown. An unresolved value alone does not cause
@@ -593,7 +613,7 @@ rendering to fail. Replay also leaves values unknown if their expansion exceeds 
 1 MiB output budget. For example, the lookup can resolve
 `NIXL_TELEMETRY_PROMETHEUS_PORT: "$(BASE_PORT)"` when `BASE_PORT` is known earlier in the final list.
 If the base port is unknown, the operator retains existing port declarations; automatic scrape-port
-alignment is not guaranteed. A known invalid port still fails rendering.
+alignment is not guaranteed. A known invalid port still fails rendering. Starting with origin 1.9.0, the operator skips this lookup. [Configure the exporter and ports on the engine container](../operations/observability.mdx#enable-nixl-telemetry).
 
 Use unique names within the DGD's root `spec.env` list (`spec.envs` in `v1alpha1`), regardless
 of origin. For origins 1.8.0 and later, admission rejects duplicates even when an update leaves
@@ -674,10 +694,13 @@ spec:
         - name: main
           image: ${RUNTIME_IMAGE}             # export: vllm-runtime image + tag
           workingDir: /workspace
-          envFrom:
-          - secretRef:
-              name: hf-token-secret           # substitute: your HuggingFace token Secret name
           env:
+          - name: HF_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: hf-token-secret
+                key: HF_TOKEN
+                optional: true
           - name: HF_HOME
             value: /home/dynamo/.cache/huggingface
           command:
@@ -733,10 +756,13 @@ spec:
         - name: main
           image: ${RUNTIME_IMAGE}             # export: sglang-runtime image + tag
           workingDir: /workspace
-          envFrom:
-          - secretRef:
-              name: hf-token-secret           # substitute: your HuggingFace token Secret name
           env:
+          - name: HF_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: hf-token-secret
+                key: HF_TOKEN
+                optional: true
           - name: HF_HOME
             value: /home/dynamo/.cache/huggingface
           command:
@@ -797,10 +823,13 @@ spec:
         - name: main
           image: ${RUNTIME_IMAGE}             # export: tensorrtllm-runtime image + tag
           workingDir: /workspace
-          envFrom:
-          - secretRef:
-              name: hf-token-secret           # substitute: your HuggingFace token Secret name
           env:
+          - name: HF_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: hf-token-secret
+                key: HF_TOKEN
+                optional: true
           - name: HF_HOME
             value: /home/dynamo/.cache/huggingface
           command:

@@ -73,6 +73,62 @@ def test_valid_chat_canary_preserves_request(monkeypatch, modality):
     }
 
 
+def _json_schema_canary_payload():
+    return {
+        "messages": [{"role": "user", "content": "Respond with JSON"}],
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "answer",
+                "schema": {"type": "string", "enum": ["ok"]},
+            },
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "output_modalities",
+    [
+        ("text", "audio"),
+        ("audio", "text"),
+        ("text", "image"),
+        ("image", "text"),
+        ("text", "video"),
+        ("video", "text"),
+    ],
+    ids=lambda modes: "-".join(modes),
+)
+def test_json_schema_canary_preserves_request_across_modality_orders(
+    monkeypatch, output_modalities
+):
+    payload = _json_schema_canary_payload()
+    monkeypatch.setenv("DYN_HEALTH_CHECK_PAYLOAD", json.dumps(payload))
+    modalities = list(output_modalities)
+
+    assert build_omni_health_check_payload(modalities) == {
+        **payload,
+        HEALTH_CHECK_KEY: True,
+    }
+    assert modalities == list(output_modalities)
+
+
+@pytest.mark.parametrize(
+    "output_modalities", [("audio",), ("video",), ()], ids=["audio", "video", "empty"]
+)
+def test_json_schema_canary_without_text_output_remains_rejected(
+    monkeypatch, output_modalities
+):
+    monkeypatch.setenv(
+        "DYN_HEALTH_CHECK_PAYLOAD", json.dumps(_json_schema_canary_payload())
+    )
+    modalities = list(output_modalities)
+
+    with pytest.raises(ValueError, match="configured Omni request protocol"):
+        build_omni_health_check_payload(modalities)
+
+    assert modalities == list(output_modalities)
+
+
 @pytest.mark.parametrize("modality", ["text", "image"])
 @pytest.mark.asyncio
 async def test_invalid_chat_canary_fails_before_model_loading(monkeypatch, modality):

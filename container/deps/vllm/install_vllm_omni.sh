@@ -53,32 +53,41 @@ fi
 
 export VLLM_OMNI_TARGET_DEVICE
 
+OMNI_SPEC="vllm-omni==${VLLM_OMNI_VERSION}"
+if [[ "${VLLM_OMNI_REF}" =~ ^[0-9a-f]{40}$ ]]; then
+  VLLM_MAJOR_MINOR="$(python3 -c 'import importlib.metadata as md; print(".".join(md.version("vllm").split(".")[:2]))')"
+  export VLLM_OMNI_VERSION_OVERRIDE="${VLLM_MAJOR_MINOR}.0.dev0+g${VLLM_OMNI_REF:0:10}"
+  OMNI_SPEC="vllm-omni @ https://github.com/vllm-project/vllm-omni/archive/${VLLM_OMNI_REF}.tar.gz"
+fi
+
 # Use --system flag only for CUDA (system Python), omit for CPU/XPU (venv)
 if [ "${VLLM_OMNI_TARGET_DEVICE}" = "cuda" ]; then
   # Move the installed OpenTelemetry SDK and exporters with any API version Omni
   # raises; an API newer than the SDK breaks SDK imports.
   mapfile -t otel_packages < <(python3 -c '
 import importlib.metadata as md
-# Capped at the tested release; the SDK pins the API. Move with Omni and vLLM.
-for name, version in (
+from packaging.version import Version
+# Capped at the tested release; the SDK pins the API. Never downgrade a newer base image.
+for name, cap in (
     ("opentelemetry-sdk", "1.45.2"),
     ("opentelemetry-exporter-otlp", "1.45.2"),
     ("opentelemetry-exporter-prometheus", "0.66b2"),
 ):
     try:
-        md.distribution(name)
+        dist = md.distribution(name)
     except md.PackageNotFoundError:
         continue
-    print(f"{name}<={version}")
+    target = dist.version if Version(dist.version) > Version(cap) else cap
+    print(f"{name}<={target}")
 ')
   uv pip install --system \
     --prerelease=allow \
     --constraints "${PROTECTED_CONSTRAINTS}" \
-    "vllm-omni==${VLLM_OMNI_VERSION}" "${otel_packages[@]}"
+    "${OMNI_SPEC}" "${otel_packages[@]}"
 else
   uv pip install \
     --prerelease=allow \
     --constraints "${PROTECTED_CONSTRAINTS}" \
     "${OVERRIDE_ARGS[@]}" \
-    "vllm-omni==${VLLM_OMNI_VERSION}"
+    "${OMNI_SPEC}"
 fi

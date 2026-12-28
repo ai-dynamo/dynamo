@@ -257,6 +257,97 @@ fetches, which would refresh KVCR recency; Disk/G3 tiers; the worker state
 agent's coalescing of events into chains of up to 128 blocks; and KV-aware
 placement, since sessions are partitioned across workers at random.
 
+### Router lookup mode
+
+`--router-lookup` makes every lookup through the router's `Indexer::Concurrent`
+with `find_tiered_matches_ref_with_limit`, the call the scheduler makes,
+instead of calling the backend. It needs `concurrent-radix-tree-compressed` and
+works with or without the lower-tier mode.
+
+- The lookup returns match details, not only overlap scores, so its service
+  time is not comparable with a run without the flag.
+- The service time includes dropping the result, as the scheduler drops it
+  after reading it.
+- With the lower-tier mode the lookup is one call, so
+  `lower_tier.query_service` is zero.
+- `router_lookup` in the result reports the lookups that credited device blocks
+  and the blocks credited. Compare two runs only if these agree.
+
+### Hybrid worker mode
+
+`--recurrent-checkpoints POLICY` makes every worker a hybrid worker: a model
+that keeps recurrent state next to its attention KV cache, such as Qwen3.5. A
+hybrid worker can resume a cached prefix only at a block where it holds a state
+checkpoint for every recurrent group, so the router caps its match at its
+deepest checkpoint. The flag implies `--router-lookup`.
+
+- Each worker declares itself hybrid before the run. The declaration starts
+  the checkpoint table's lanes, so it is made before the coordinator is pinned
+  to `--query-issuer-cpu`: the lanes run on the backend's CPUs.
+- Each lookup passes the most blocks the engine can reuse for the prompt, as
+  the scheduler derives it from the prompt's token count: an engine always
+  computes the final prompt token. The limit caps hybrid workers only.
+- After each store a worker owns, on any tier, the blocks the policy picks
+  become checkpoints on that tier. A checkpoint is published as a Dynamo
+  worker publishes it: one tagged `Stored`, the engine's recurrent groups
+  already joined. A removal takes its blocks' checkpoints with it, one tagged
+  `Removed`. KVCR cache owners publish none.
+- A checkpoint event goes through the router's ingest call
+  (`Indexer::try_apply_event`), as the event subscriber sends it: the issuer
+  thread queues it, and one of the checkpoint table's lanes applies it.
+  Checkpoint events have no per-event completions. They count toward
+  `update_issue_lag`, and the run's end waits for the lanes to drain, so lanes
+  that fall behind fail `kept_up`.
+- A corpus with a `Cleared` event is refused: the router waits for a clear's
+  checkpoint part before it clears its attention index, and the observed path
+  the attention events take here has no such step.
+
+| Policy | Checkpoints | What it shows |
+|---|---|---|
+| `none` | None | Every match is cut to zero. No worker holds a Device checkpoint, so the lookup skips the checkpoint search: this is the cost of the hybrid gate alone. |
+| `store-end` | The last block of each store | One checkpoint at the end of each stored run of blocks, the nearest this trace offers to vLLM's default retention. |
+| `every-block` | Every stored block | Dense retention: the largest table and the most events. |
+
+Without host tiers the lookup takes the forward evaluator. With
+`--num-host-blocks` it takes the general evaluator, as in any deployment that
+publishes a lower tier.
+
+```bash
+cargo bench --package dynamo-bench --bench mooncake_bench \
+  --no-default-features --features mooncake -- \
+  "$TRACE" --recurrent-checkpoints store-end \
+  --benchmark-duration-ms 12000 --result-json-output /tmp/hybrid.json \
+  concurrent-radix-tree-compressed --num-event-workers 8
+```
+
+`router_lookup.checkpoints` in the result reports the checkpoint stream: its
+events and blocks, one event per checkpoint change, and the checkpoints live on device at the
+end. `router_lookup.device_filter_slots` is the size of the checkpoint table's
+Device filter at the end: it starts at 262,144 slots and is rebuilt larger as
+Device checkpoints crowd it. The `total_*` fields and throughputs stay attention-only. For the cost of
+the checkpoint logic, compare against a `--router-lookup` run of the same
+trace without the flag.
+
+### Predict-on-route mode
+
+`--router-predicted-ttl-secs SECS` gives the router a predict-on-route side
+indexer, built as the frontend builds it for the flag of the same name, and
+records every request on it as a routing decision to the worker the trace sent
+the request to. The flag implies `--router-lookup`.
+
+- The decision is recorded on the query lane after the lookup's service time
+  is taken, so it costs lane throughput and not `query_service`.
+- The lookup merges the side indexer's scores into the device match. With
+  `--recurrent-checkpoints` it then takes the general evaluator, with or
+  without host tiers, and credits a hybrid worker up to a predicted checkpoint.
+- `SECS` is wall-clock time and the replay compresses the trace. With a
+  lifetime longer than the replay no prediction expires; a worker still keeps
+  only its 64 newest.
+- `router_lookup.records_decisions` is `true` in the result. The blocks
+  credited differ from a run without the flag, so compare `query_service`
+  between two builds with the flag set, not between a run with it and one
+  without.
+
 ### Choosing a load for A/B comparisons
 
 An overloaded replay and a keep-up replay measure different things, so choose

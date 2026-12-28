@@ -43,12 +43,12 @@ TEST
 python -m dynamo.frontend &
 
 echo "Starting Omni Realtime worker..."
-# --realtime serves a ModelType.Realtime bidirectional endpoint backed by
-# vLLM-Omni streaming; --output-modalities audio drives the talker so the
-# response carries synthesized speech (the thinker transcript streams too).
+# --endpoint-types realtime serves a bidirectional endpoint backed by
+# vLLM-Omni duplex sessions (qwen3_omni_duplex_mrv2.yaml by default);
+# --output-modalities audio drives the talker so the response carries speech.
 DYN_SYSTEM_PORT=${DYN_SYSTEM_PORT:-8081} \
     python -m dynamo.vllm.omni \
-    --realtime \
+    --endpoint-types realtime \
     --model "$MODEL" \
     --output-modalities audio \
     --trust-remote-code \

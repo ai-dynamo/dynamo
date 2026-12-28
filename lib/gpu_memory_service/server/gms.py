@@ -25,11 +25,7 @@ from gpu_memory_service.common.protocol.messages import (
     FreeAllocationResponse,
     GetAllocationRequest,
     GetAllocationResponse,
-    GetAllocationStateRequest,
-    GetAllocationStateResponse,
     GetEventHistoryResponse,
-    GetLockStateRequest,
-    GetLockStateResponse,
     GetRuntimeStateResponse,
     GetStateHashRequest,
     GetStateHashResponse,
@@ -331,31 +327,6 @@ class GMS:
                     size=info.size,
                     aligned_size=info.aligned_size,
                     layout_slot=info.layout_slot,
-                ),
-                -1,
-                False,
-            )
-
-        if msg_type is GetLockStateRequest:
-            snapshot = self._sessions.snapshot()
-            return (
-                GetLockStateResponse(
-                    state=snapshot.state.name,
-                    has_rw_session=snapshot.has_rw_session,
-                    ro_session_count=snapshot.ro_session_count,
-                    waiting_writers=snapshot.waiting_writers,
-                    committed=snapshot.committed,
-                    is_ready=snapshot.is_ready,
-                    layout_committed=snapshot.layout_committed,
-                ),
-                -1,
-                False,
-            )
-
-        if msg_type is GetAllocationStateRequest:
-            return (
-                GetAllocationStateResponse(
-                    allocation_count=self._allocations.allocation_count
                 ),
                 -1,
                 False,
