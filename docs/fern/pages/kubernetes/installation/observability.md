@@ -82,22 +82,22 @@ When enabled, the chart creates these PodMonitors:
 
 Each endpoint matches on a named container port, so a pod that does not declare that port produces no scrape target for it rather than a failing one.
 
+A frontend can move its own Prometheus endpoint by setting `DYN_HTTP_SVC_METRICS_PATH`. When it does, set `dynamo-operator.dynamo.metrics.podMonitors.frontendPath` to the same value. It defaults to `/metrics` and applies only to the two endpoints that scrape a frontend HTTP service: the `dynamo-frontend` monitor and the `dynamo-worker` sidecar endpoint on port `http`. The `engine-http` endpoint has its own `engineMetricsPath`. The remaining endpoints scrape the system status server, which always serves `/metrics`.
+
+> [!WARNING]
+> A mismatch fails silently. Prometheus scrapes the old path, receives a 404, and every `dynamo_frontend_*` series disappears while the pods stay healthy and the targets still exist. The SLA planner reads TTFT and ITL from those series, so it reads zero and never scales up.
+
 ### Add Pod labels to worker metrics
 
-To retain deployment context with worker metrics, configure the platform chart to copy selected Pod labels to the metrics scraped by `dynamo-worker`. For example, add this label to a worker's existing Pod template in a `v1beta1` DynamoGraphDeployment configured for tensor parallelism of 2:
+To compare worker throughput across deployment profiles, give each DynamoGraphDeployment a label that describes its planned layout. For example, use `2p4d` for a deployment configured with two prefill and four decode replicas, and `4p8d` for another deployment. Add the label under `spec.labels` in the existing `v1beta1` DynamoGraphDeployment. The operator copies it to the generated Pods:
 
 ```yaml
 spec:
-  components:
-  - name: MyWorker
-    podTemplate:
-      metadata:
-        labels:
-          tensor_parallel_size: "2"
-      # Keep the worker's existing podTemplate.spec here.
+  labels:
+    serving_profile: "2p4d"
 ```
 
-Then set this Helm value:
+Set this Helm value to copy the label from each worker Pod onto the samples scraped by `dynamo-worker`:
 
 ```yaml
 dynamo-operator:
@@ -105,23 +105,24 @@ dynamo-operator:
     metrics:
       podMonitors:
         workerPodTargetLabels:
-          - tensor_parallel_size
+          - serving_profile
 ```
 
-Use the value when installing or upgrading the platform chart. Verify that the generated worker Pods have the label; the chart does not create it. With vLLM generation metrics enabled and scraped, the following query groups output tokens per second by the label:
+Use the value when installing or upgrading the platform chart. Verify that the generated worker Pods have the label. After Prometheus scrapes the vLLM generation counter, query output tokens per second for one model and namespace, grouped by profile:
 
 ```promql
-sum by (tensor_parallel_size) (rate(vllm:generation_tokens_total[5m]))
+sum by (serving_profile) (
+  rate(vllm:generation_tokens_total{
+    namespace="dynamo-cloud", model="Qwen/Qwen3-0.6B", serving_profile!=""
+  }[5m])
+)
 ```
 
-The default list is empty. The configured labels apply to all endpoints of `dynamo-worker`, including sidecars, but not to other PodMonitors or independently scraped exporters such as DCGM. The labels describe metadata supplied by the deployer, not the configuration observed by an engine; keep them aligned with the engine arguments, and do not use them to infer live elastic state. A Pod label also cannot distinguish engines with different configurations in the same Pod. Only samples scraped after enabling the option carry these labels; existing samples are unchanged and remain available according to the Prometheus retention policy.
+Use the namespace and model from your deployment. The `serving_profile!=""` matcher selects only series with a profile. The profile describes the planned layout. Use Kubernetes replica status to check live replica counts during scaling, and consult the engine for its effective configuration. Samples scraped with the label retain it after the worker Pod is replaced, subject to Prometheus retention.
 
-Select only a few stable, low-cardinality labels and avoid names that collide with existing metric labels. Adding labels increases per-series metadata and index costs. Changing their values creates new time series, increasing storage over the retention period.
+The list is empty by default. Opting in adds the selected labels to all endpoints of `dynamo-worker`, including sidecars. Standalone frontend latency metrics use their own PodMonitor, and Grafana panels need explicit filters or grouping to use the new labels.
 
-A frontend can move its own Prometheus endpoint by setting `DYN_HTTP_SVC_METRICS_PATH`. When it does, set `dynamo-operator.dynamo.metrics.podMonitors.frontendPath` to the same value. It defaults to `/metrics` and applies only to the two endpoints that scrape a frontend HTTP service: the `dynamo-frontend` monitor and the `dynamo-worker` sidecar endpoint on port `http`. The `engine-http` endpoint has its own `engineMetricsPath`. The remaining endpoints scrape the system status server, which always serves `/metrics`.
-
-> [!WARNING]
-> A mismatch fails silently. Prometheus scrapes the old path, receives a 404, and every `dynamo_frontend_*` series disappears while the pods stay healthy and the targets still exist. The SLA planner reads TTFT and ITL from those series, so it reads zero and never scales up.
+Select a few stable labels with a small set of values. Use distinct names to avoid collisions with exported labels and scrape labels such as `namespace`, `pod`, and `container`. Additional labels increase per-series metadata and index costs. Changes to their values create new time series.
 
 ### DCGM exporter (GPU metrics)
 
