@@ -679,10 +679,8 @@ async fn handle_reader(
             }
         }
     }
-    // The writer can see the peer's close before this reader reads the peer's
-    // Kill or EOF. Its failed send then stands in for them, whichever arm ended
-    // the loop. The writer already checked that the request was live, because
-    // the failure itself leads the producer to stop this context.
+    // The writer may see the peer close before this reader sees Kill or EOF; its
+    // failed send, already checked live by the writer, then counts as the cancel.
     if !cancellation_seen && send_failed.load(Ordering::Acquire) {
         cancellation_seen = true;
         record_upstream_cancellation(context.as_ref(), "send_error");
@@ -743,9 +741,8 @@ async fn handle_writer(
                 "failed to send message to network; possible disconnect: {:?}",
                 e
             );
-            // Check liveness here, before the producer reacts to this failure
-            // by stopping the context. Set before `alive_rx` is dropped so the
-            // reader sees it on wake.
+            // Check liveness before the producer stops the context in reaction to
+            // this failure; store before `alive_rx` drops so the reader sees it.
             if !context.is_stopped() {
                 send_failed.store(true, Ordering::Release);
             }
