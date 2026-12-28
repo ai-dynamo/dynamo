@@ -727,7 +727,7 @@ def get_best_configs_for_target_load(
 
     # 4. GPU ceiling: prefer configs that fit; if none do, warn and cap to max_total_gpus
     gpu_capped = False
-    if max_total_gpus is not None and not sla_exceeded:
+    if max_total_gpus is not None:
         fits = candidates[candidates["total_gpus_needed"] <= max_total_gpus]
         if fits.empty:
             logger.warning(
@@ -737,8 +737,10 @@ def get_best_configs_for_target_load(
                 max_total_gpus,
                 max_total_gpus,
             )
+            single_fits = candidates[candidates["num_total_gpus"] <= max_total_gpus]
+            if not single_fits.empty:
+                candidates = single_fits.copy()
             # Cap replicas to what fits in the GPU budget and keep going.
-            # Switch to maximizing throughput since all configs exceed budget.
             # Save uncapped replicas to compute load_served_pct.
             uncapped_replicas = candidates["replicas_needed"].copy()
             candidates["replicas_needed"] = (
@@ -766,9 +768,14 @@ def get_best_configs_for_target_load(
 
     # 5. Rank and deduplicate per group
     if sla_exceeded:
-        # Sort by closest to SLA target(s), breaking ties by fewer GPUs / higher efficiency
-        sort_cols = ["_sla_violation", "total_gpus_needed", "tokens/s/gpu"]
-        sort_asc = [True, True, False]
+        # Sort by closest to SLA target(s); break ties by capped cluster
+        # throughput when GPU-capped or by fewer GPUs / higher efficiency otherwise.
+        if gpu_capped:
+            sort_cols = ["_sla_violation", "tokens/s/gpu_cluster", "tokens/s/gpu"]
+            sort_asc = [True, False, False]
+        else:
+            sort_cols = ["_sla_violation", "total_gpus_needed", "tokens/s/gpu"]
+            sort_asc = [True, True, False]
     elif gpu_capped:
         # GPU budget exceeded: maximize throughput with available GPUs
         sort_cols = ["tokens/s/gpu_cluster", "tokens/s/gpu"]

@@ -550,3 +550,67 @@ class TestThoroughPickerRespectsTtftAndItl:
         best = result["best_config_df"].iloc[0]
         assert (best["(p)parallel"], best["(d)parallel"]) == ("tp2", "tp2")
         assert best["num_total_gpus"] == 4
+
+    def test_load_match_caps_replicas_within_gpu_ceiling_on_sla_fallback(self):
+        """TTFT-violating but TPOT-compliant candidate still respects max_total_gpus and reports load_served_pct."""
+        prefill, decode = _layout_dfs(1)
+        dgdr = _make_dgdr(
+            workload=WorkloadSpec(isl=4000, osl=1000, requestRate=100.0),
+            sla=SLASpec(ttft=250.0, itl=50.0),
+        )
+
+        result = _pick_thorough_best_config(
+            prefill, decode, "load_match", 250.0, 50.0, None, 8, dgdr
+        )
+
+        best = result["best_config_df"].iloc[0]
+        assert best["ttft"] == 400.0
+        assert best["tpot"] == 10.0
+        assert best["replicas_needed"] == 4
+        assert best["total_gpus_needed"] == 8
+        assert "load_served_pct" in best.index
+        assert 0.0 < best["load_served_pct"] < 100.0
+        assert result["best_latencies"]["replicas_needed"] == 4
+        assert result["best_latencies"]["total_gpus_needed"] == 8
+        assert result["best_latencies"]["load_served_pct"] == pytest.approx(
+            best["load_served_pct"]
+        )
+
+    def test_load_match_sla_fallback_preserves_violation_ranking_under_gpu_ceiling(
+        self,
+    ):
+        """Under SLA fallback, GPU ceiling filters or caps replicas while preserving normalized-violation order."""
+        prefill, decode = _layout_dfs(1, 2)
+
+        # Capping path: all pairs violate TTFT<=150ms and exceed 8 GPUs at 100 req/s.
+        # TP2 prefill (200ms) must still beat TP1 prefill (400ms), capped within 8 GPUs.
+        dgdr_capped = _make_dgdr(
+            workload=WorkloadSpec(isl=4000, osl=1000, requestRate=100.0),
+            sla=SLASpec(ttft=150.0, itl=50.0),
+        )
+        res_capped = _pick_thorough_best_config(
+            prefill, decode, "load_match", 150.0, 50.0, None, 8, dgdr_capped
+        )
+        best_capped = res_capped["best_config_df"].iloc[0]
+        assert (best_capped["(p)parallel"], best_capped["(d)parallel"]) == (
+            "tp2",
+            "tp2",
+        )
+        assert best_capped["ttft"] == 200.0
+        assert best_capped["replicas_needed"] == 2
+        assert best_capped["total_gpus_needed"] == 8
+        assert 0.0 < best_capped["load_served_pct"] < 100.0
+
+        # Filtering path: at 0.3 req/s with 7 GPUs, TP2 prefill pairs need 8-9 GPUs
+        # (> 7) so they are filtered out in favor of TP1 pairs that fit in 6 GPUs.
+        dgdr_filtered = _make_dgdr(
+            hardware=HardwareSpec(gpuSku="h200_sxm", totalGpus=7, numGpusPerNode=8),
+            workload=WorkloadSpec(isl=4000, osl=1000, requestRate=0.3),
+            sla=SLASpec(ttft=150.0, itl=50.0),
+        )
+        res_filtered = _pick_thorough_best_config(
+            prefill, decode, "load_match", 150.0, 50.0, None, 7, dgdr_filtered
+        )
+        best_filtered = res_filtered["best_config_df"].iloc[0]
+        assert best_filtered["total_gpus_needed"] <= 7
+        assert "load_served_pct" not in best_filtered.index
