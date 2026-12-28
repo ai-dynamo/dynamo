@@ -4514,16 +4514,16 @@ class InstrumentedScheduler(AsyncScheduler):
             if admission_cap is None and self._kvwarm_circular_table_manager(manager):
                 # Newer vLLM's ring has no admission cap and holds one block.
                 admission_cap = self._kvwarm_ring_blocks(manager)
-            capped = apply_admission_cap and admission_cap is not None
+            admission_cap = admission_cap if apply_admission_cap else None
             if cached_tokens and (
-                not capped or self._bench_window_reuses_prefix(manager)
+                admission_cap is None or self._bench_window_reuses_prefix(manager)
             ):
                 if count_partial_block_copy:
                     blocks -= cached_tokens // block_size
                 else:
                     blocks = math.ceil((num_tokens - cached_tokens) / block_size)
                 blocks = max(0, blocks)
-            if capped:
+            if admission_cap is not None:
                 # Sliding-window and chunked-local managers recycle old blocks
                 # and expose their peak per-request reservation through this
                 # same cap used by vLLM's full-sequence admission check.
