@@ -1882,6 +1882,10 @@ class HandlerBase(BaseGenerativeHandler):
             for key, value in request["sampling_options"].items()
             if value is not None
         }
+        if "watermarking" in overrides and not hasattr(sampling_params, "watermarking"):
+            raise InvalidArgument(
+                "This version of TensorRT-LLM does not support request-level watermarking"
+            )
         # TRT-LLM's SamplingParams has no logit_bias field, so reject a
         # non-empty bias instead of generating without it.
         if overrides.pop("logit_bias", None):

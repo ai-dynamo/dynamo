@@ -481,8 +481,8 @@ COPY container/deps/requirements.aisimulate.txt /opt/dynamo/container/deps/requi
 
 # AISimulate is released separately as an abi3 wheel. Stage the pinned wheel
 # directly from NVIDIA's package index. Download only this
-# distribution; runtime images own dependency installation through their
-# requirements files and local wheels.
+# distribution; runtime images resolve its dependencies with constraints from
+# their installed package versions.
 RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.cache/uv,sharing=shared \
     export UV_CACHE_DIR=/root/.cache/uv && \
     source ${VIRTUAL_ENV}/bin/activate && \

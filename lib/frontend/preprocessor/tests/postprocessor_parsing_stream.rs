@@ -23,7 +23,7 @@ use dynamo_runtime::protocols::annotated::Annotated;
 use futures::{FutureExt, StreamExt, channel::mpsc, stream};
 use serde_json::Value;
 
-#[path = "../../../runtime/src/test_utils.rs"]
+#[path = "../../../transports/src/test_utils.rs"]
 mod test_utils;
 
 const REQUEST_JSON: &str = r#"{"messages":[{"role":"user","content":"What is the capital of Tuvalu?"}],"model":"Qwen/Qwen3-0.6B","max_completion_tokens":3000,"stream":true,"stream_options":{"include_usage":true,"continuous_usage_stats":false},"temperature":1.0,"top_p":1.0}"#;
@@ -3907,6 +3907,7 @@ async fn immediate_structured_json_streams_before_finish_across_unified_parsers(
 
         let mut options = ParsingOptions::new(Some(tool.into()), Some(reasoning.into()));
         options.structured_response = true;
+        options.json_answer = true;
         let batch = NvCreateChatCompletionResponse::from_annotated_stream(
             stream::iter(first.into_iter().chain(chunks)),
             options,
@@ -4070,6 +4071,7 @@ async fn glm_immediate_json_streams_before_finish() {
                 let mut options =
                     ParsingOptions::new(tool.map(str::to_owned), reasoning.map(str::to_owned));
                 options.structured_response = true;
+                options.json_answer = true;
                 let batch = NvCreateChatCompletionResponse::from_annotated_stream(
                     stream::iter(chunks.clone()),
                     options,

@@ -289,6 +289,10 @@ pub fn needs_tokenizer_check(
 pub struct UnifiedRequestPolicy {
     pub reasoning_disabled: bool,
     pub structured_response: bool,
+    /// The request constrains the answer to one JSON document: a JSON
+    /// `response_format` or a top-level `guided_json`. The parser then keeps
+    /// reasoning and tool markers inside that document's strings.
+    pub json_answer: bool,
     pub multiple_choices: bool,
 }
 
@@ -362,7 +366,10 @@ impl UnifiedRequestPolicy {
         family: &str,
         content: &str,
     ) -> anyhow::Result<UnifiedParserStartingState> {
-        let inferred = if !self.structured_response {
+        let inferred = if self.json_answer && StructuredJsonDocument::spans(family, content) {
+            // Markers in the answer's own document say nothing about the prompt.
+            UnifiedParserStartingState::Response
+        } else if !self.structured_response {
             detect_prefill_with(family, content, quote_aware_parsing())?
         } else if structured_json_response_prefill(family, content, true)?
             == Some(UnifiedParserStartingState::Response)
@@ -407,6 +414,20 @@ enum JsonDocumentScan {
 }
 
 impl StructuredJsonDocument {
+    /// Whether `text` is one JSON document, complete or cut off, and nothing else.
+    ///
+    /// A cut-off document is a thought instead when the text after its first
+    /// reasoning closer can open a JSON answer: a grammar that waits for the closer
+    /// admits `{"draft":"plan</think>{}`.
+    fn spans(family: &str, text: &str) -> bool {
+        match Self::default().scan(text) {
+            JsonDocumentScan::Open => !reasoning_closer_end(family, text)
+                .is_some_and(|end| opens_json_value(&text[end..])),
+            JsonDocumentScan::Closed(end) => text[end..].trim().is_empty(),
+            _ => false,
+        }
+    }
+
     fn scan(&mut self, text: &str) -> JsonDocumentScan {
         for (at, character) in text.char_indices() {
             if !self.started {
@@ -843,6 +864,21 @@ fn reasoning_marker_prefill(
         .transpose()
 }
 
+fn opens_json_value(text: &str) -> bool {
+    let text = text.trim_start().as_bytes();
+    match text.first() {
+        Some(b'{' | b'[' | b'"' | b'-' | b'0'..=b'9') => true,
+        _ => [b"true".as_slice(), b"false", b"null"]
+            .iter()
+            .any(|literal| {
+                let shared = literal.len().min(text.len());
+                !text.is_empty()
+                    && text[..shared] == literal[..shared]
+                    && !text.get(shared).is_some_and(u8::is_ascii_alphanumeric)
+            }),
+    }
+}
+
 fn starts_bare_json(content: &str) -> bool {
     matches!(content.trim_start().as_bytes().first(), Some(b'[' | b'{'))
 }
@@ -1156,6 +1192,11 @@ fn reasoning_marker_pair(family: &str) -> Option<(&'static str, &'static str)> {
 }
 
 fn kimi_channel_marker_position(content: &str, prefix: &str, channel: &str) -> Option<usize> {
+    kimi_channel_marker_span(content, prefix, channel).map(|(start, _)| start)
+}
+
+/// The first unquoted Kimi K3 channel marker, as its start and end offsets.
+fn kimi_channel_marker_span(content: &str, prefix: &str, channel: &str) -> Option<(usize, usize)> {
     content
         .match_indices(prefix)
         .filter_map(|(offset, _)| {
@@ -1178,9 +1219,20 @@ fn kimi_channel_marker_position(content: &str, prefix: &str, channel: &str) -> O
                 return None;
             }
             let marker = &content[offset..end + suffix_len];
-            first_unquoted_marker_position(content, marker)
+            first_unquoted_marker_position(content, marker).map(|at| (at, at + marker.len()))
         })
         .min()
+}
+
+/// Where the first reasoning closer in `text` ends, for families whose thought ends
+/// in a printable marker.
+fn reasoning_closer_end(family: &str, text: &str) -> Option<usize> {
+    match family {
+        "kimi_k3" => kimi_channel_marker_span(text, "<|close|>", "think").map(|(_, end)| end),
+        MISTRAL_UNIFIED_FAMILY => text.find("[/THINK]").map(|at| at + "[/THINK]".len()),
+        _ => reasoning_marker_pair(family)
+            .and_then(|(_, closer)| text.find(closer).map(|at| at + closer.len())),
+    }
 }
 
 fn infer_marker_prefill(content: &str, opener: &str, closer: &str) -> UnifiedParserStartingState {
@@ -2477,10 +2529,12 @@ impl ChoiceState {
             tool_output_mode,
             guided_streaming,
             argument_framing,
+            dynamo_parsers_v2::ResponseFraming::default(),
             None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_with_prefill_cache(
         family: &str,
         tools: &[Tool],
@@ -2488,6 +2542,7 @@ impl ChoiceState {
         tool_output_mode: UnifiedToolOutputMode,
         guided_streaming: bool,
         argument_framing: ArgumentFraming,
+        response_framing: dynamo_parsers_v2::ResponseFraming,
         mut cache: Option<&mut HarmonyPrefill>,
     ) -> anyhow::Result<Self> {
         // The built-in Harmony initializer resets its call counter. Replay consumed
@@ -2565,6 +2620,10 @@ impl ChoiceState {
                 invalid_guided_payload: invalid_guided_payload_policy(guided_streaming),
             })?;
             apply_argument_framing(family, parser.as_mut(), argument_framing)?;
+            // Before any prompt prefix is replayed. A forked Harmony checkpoint cannot
+            // take the call and needs none: a Harmony JSON message body already keeps
+            // markers inside strings.
+            parser.set_response_framing(response_framing)?;
             if let Some(tokens) = harmony_prefix_tokens {
                 // Consumed prompt deltas stay private; token replay preserves literal
                 // delimiter fragments without joining them to generated text.
@@ -3720,10 +3779,11 @@ fn parse_complete_in_mode(
         family == GLM47_UNIFIED_FAMILY && matches!(&effective_mode, UnifiedToolOutputMode::Native);
     let kimi_native = family == KIMI_K3_UNIFIED_FAMILY
         && matches!(&effective_mode, UnifiedToolOutputMode::Native);
-    let retained = glm_native
-        .then(|| glm_trailing_open_call(content))
-        .flatten()
-        .unwrap_or(content.len());
+    let retained = (glm_native
+        && !(policy.json_answer && StructuredJsonDocument::spans(family, content)))
+    .then(|| glm_trailing_open_call(content))
+    .flatten()
+    .unwrap_or(content.len());
     let starting_state = policy.batch_starting_state(family, &content[..retained])?;
     let structured_json_end = if policy.owns_structured_json(starting_state, &effective_mode) {
         match StructuredJsonDocument::default().scan(&content[..retained]) {
@@ -3753,6 +3813,9 @@ fn parse_complete_in_mode(
         parser.as_mut(),
         argument_framing(guided_tool_constraint),
     )?;
+    if policy.json_answer {
+        parser.set_response_framing(dynamo_parsers_v2::ResponseFraming::ConstrainedJson)?;
+    }
 
     let mut text = String::new();
     let mut reasoning = String::new();
@@ -4640,6 +4703,11 @@ where
         .filter(|_| family == "gpt_oss" || prefill == UnifiedParserStartingState::Reasoning);
     let has_consumed_harmony_prefix = family == "gpt_oss" && prefill_prefix.is_some();
     let argument_framing = argument_framing(&guided_tool_constraint);
+    let response_framing = if policy.json_answer {
+        dynamo_parsers_v2::ResponseFraming::ConstrainedJson
+    } else {
+        Default::default()
+    };
     let mut harmony_prefill_cache = policy.harmony_prefill_cache(family, prefill_prefix.clone());
     let tools = to_v2_tools(tool_definitions.as_deref());
     stream! {
@@ -5158,6 +5226,15 @@ where
                         {
                             if policy.structured_response {
                                 match original.delta.content.as_ref() {
+                                    // An answer cut off inside a string still owns the markers in it.
+                                    Some(ChatCompletionMessageContent::Text(text))
+                                        if policy.json_answer
+                                            && original.finish_reason.is_some()
+                                            && starts_bare_json(text)
+                                            && StructuredJsonDocument::spans(family, text) =>
+                                    {
+                                        UnifiedParserStartingState::Response
+                                    }
                                     Some(ChatCompletionMessageContent::Text(text)) => match structured_json_response_prefill(family, text, original.finish_reason.is_some()) {
                                         Ok(Some(state)) => state,
                                         Ok(None) => UnifiedParserStartingState::Reasoning,
@@ -5217,7 +5294,7 @@ where
                         let owns_structured_json = policy
                             .owns_structured_json(choice_prefill.starting_state, &mode)
                             && !records.get(&original.index).is_some_and(|record| record.detoured);
-                        match ChoiceState::new_with_prefill_cache(family, &tools, choice_prefill, mode, guided_streaming, argument_framing, cache) {
+                        match ChoiceState::new_with_prefill_cache(family, &tools, choice_prefill, mode, guided_streaming, argument_framing, response_framing, cache) {
                             Ok(mut state) => {
                                 if let Some(streaming) = kimi_native_tool_call_streaming {
                                     state.stream_kimi_native_tool_calls = streaming;
@@ -6456,6 +6533,7 @@ pub(crate) mod tests {
             UnifiedToolOutputMode::Native,
             true,
             ArgumentFraming::default(),
+            dynamo_parsers_v2::ResponseFraming::default(),
             Some(&mut cache),
         )
         .unwrap();
@@ -6481,6 +6559,7 @@ pub(crate) mod tests {
             UnifiedToolOutputMode::Native,
             true,
             ArgumentFraming::default(),
+            dynamo_parsers_v2::ResponseFraming::default(),
             Some(&mut cache),
         )
         .unwrap();
@@ -6596,6 +6675,7 @@ pub(crate) mod tests {
                     UnifiedToolOutputMode::Native,
                     true,
                     ArgumentFraming::default(),
+                    dynamo_parsers_v2::ResponseFraming::default(),
                     Some(&mut cache),
                 )
                 .unwrap()
@@ -6641,6 +6721,7 @@ pub(crate) mod tests {
             UnifiedToolOutputMode::Native,
             true,
             ArgumentFraming::default(),
+            dynamo_parsers_v2::ResponseFraming::default(),
             Some(&mut other_cache),
         )
         .unwrap();
@@ -6660,6 +6741,7 @@ pub(crate) mod tests {
             },
             true,
             ArgumentFraming::default(),
+            dynamo_parsers_v2::ResponseFraming::default(),
             Some(&mut other_cache),
         )
         .unwrap();
@@ -6762,6 +6844,7 @@ pub(crate) mod tests {
                     mode,
                     true,
                     ArgumentFraming::default(),
+                    dynamo_parsers_v2::ResponseFraming::default(),
                     Some(&mut cache),
                 )
                 .unwrap();
@@ -7007,6 +7090,7 @@ pub(crate) mod tests {
         let structured = UnifiedRequestPolicy {
             reasoning_disabled: false,
             structured_response: true,
+            json_answer: true,
             ..Default::default()
         };
         assert!(
@@ -7040,6 +7124,7 @@ pub(crate) mod tests {
         let policy = UnifiedRequestPolicy {
             reasoning_disabled: false,
             structured_response: true,
+            json_answer: true,
             multiple_choices: false,
         };
         let chunks = vec![
@@ -12868,6 +12953,7 @@ pub(crate) mod tests {
     async fn structured_json_then_reasoning_close_matches_batch_and_streaming() {
         let policy = UnifiedRequestPolicy {
             structured_response: true,
+            json_answer: true,
             ..Default::default()
         };
         let raw = r#"{"plan":"check"}</think>{"answer":42}"#;
@@ -15936,7 +16022,7 @@ pub(crate) mod tests {
             "/../llm/tests/data/sample-models/mock-mistral-tekken/tekken.json"
         ))
         .unwrap();
-        let pre_v11: tokenizers::Tokenizer = serde_json::from_value(serde_json::json!({
+        let pre_v11 = dynamo_tokenizers::HuggingFaceTokenizer::from_json(serde_json::json!({
             "version": "1.0", "truncation": null, "padding": null,
             "added_tokens": [{"id": 1, "content": "[TOOL_CALLS]", "special": true,
                 "single_word": false, "lstrip": false, "rstrip": false, "normalized": false}],
@@ -15944,7 +16030,6 @@ pub(crate) mod tests {
             "model": {"type": "BPE", "vocab": {"a": 0, "[TOOL_CALLS]": 1}, "merges": []}
         }))
         .unwrap();
-        let pre_v11 = dynamo_tokenizers::HuggingFaceTokenizer::from_tokenizer(pre_v11);
 
         for (tool, reasoning) in [
             (Some("mistral"), Some("mistral")),
@@ -16252,6 +16337,7 @@ pub(crate) mod tests {
     async fn muse_spark_structured_response_bare_and_final_json_stay_content() {
         let policy = UnifiedRequestPolicy {
             structured_response: true,
+            json_answer: true,
             ..Default::default()
         };
         let cases = [
@@ -16324,10 +16410,89 @@ pub(crate) mod tests {
         assert!(failures.is_empty(), "{failures:#?}");
     }
 
+    #[test]
+    fn glm47_cut_off_json_answer_keeps_a_tool_marker_inside_its_string() {
+        let raw = r#"{"note":"<tool_call> more"#;
+        // `response_format`, then a top-level `guided_json`.
+        for structured_response in [true, false] {
+            let policy = UnifiedRequestPolicy {
+                structured_response,
+                json_answer: true,
+                ..Default::default()
+            };
+            let batch =
+                parse_complete_with_policy("glm47", raw, &GuidedToolConstraint::None, &[], policy)
+                    .unwrap();
+            assert_eq!((batch.text.as_str(), batch.reasoning.as_str()), (raw, ""));
+            assert!(batch.tool_calls.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn json_answer_leaves_a_json_shaped_thought_with_an_open_string_to_reasoning() {
+        // The prompt opened the thought; the deferred grammar starts after its closer.
+        // Mistral 4 has no `response_format` row: there the existing structured-response
+        // probe reads this output as the answer with or without `json_answer`.
+        for (family, closer, answer, structured_response) in [
+            (GLM47_UNIFIED_FAMILY, "</think>", "{}", true),
+            (QWEN3_UNIFIED_FAMILY, "</think>", "{}", true),
+            (GLM47_UNIFIED_FAMILY, "</think>", "42", true),
+            (QWEN3_UNIFIED_FAMILY, "</think>", " true", false),
+            (KIMI_K3_UNIFIED_FAMILY, "<|close|>think<|sep|>", "{}", true),
+            (KIMI_K3_UNIFIED_FAMILY, "<|close|>think<|sep|>", "{}", false),
+            (MISTRAL_UNIFIED_FAMILY, "[/THINK]", "{}", false),
+        ] {
+            let policy = UnifiedRequestPolicy {
+                structured_response,
+                json_answer: true,
+                ..Default::default()
+            };
+            let raw = format!(r#"{{"draft":"plan{closer}{answer}"#);
+            let raw = raw.as_str();
+            let batch =
+                parse_complete_with_policy(family, raw, &GuidedToolConstraint::None, &[], policy)
+                    .unwrap();
+            assert_eq!(
+                (batch.reasoning.as_str(), batch.text.as_str()),
+                (r#"{"draft":"plan"#, answer),
+                "{family} {answer} structured_response={structured_response}"
+            );
+            let responses = apply_stream_with_policy(
+                stream::iter([chunk(raw, true)]),
+                None,
+                GuidedToolConstraint::None,
+                UnifiedParserStartingState::Reasoning,
+                family,
+                false,
+                policy,
+            )
+            .collect::<Vec<_>>()
+            .await;
+            let choices = collect_choices(&responses);
+            let reasoning = choices
+                .iter()
+                .filter_map(|choice| choice.delta.reasoning_content.as_deref())
+                .collect::<String>();
+            let text = choices
+                .iter()
+                .filter_map(|choice| match choice.delta.content.as_ref() {
+                    Some(ChatCompletionMessageContent::Text(text)) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<String>();
+            assert_eq!(
+                (reasoning.as_str(), text.as_str()),
+                (r#"{"draft":"plan"#, answer),
+                "{family} {answer} structured_response={structured_response}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn structured_response_json_stays_content_at_every_split_for_all_families_and_choices() {
         let policy = UnifiedRequestPolicy {
             structured_response: true,
+            json_answer: true,
             ..Default::default()
         };
         for prefill in [
@@ -16447,6 +16612,7 @@ pub(crate) mod tests {
     async fn structured_unopened_channel_prefix_flush_and_progress() {
         let policy = UnifiedRequestPolicy {
             structured_response: true,
+            json_answer: true,
             ..Default::default()
         };
         for raw in [" \n", "\"unterminated <think>", "{", "[", "42"] {
@@ -16523,6 +16689,7 @@ pub(crate) mod tests {
     async fn structured_mistral_think_opener_is_not_a_json_root() {
         let policy = UnifiedRequestPolicy {
             structured_response: true,
+            json_answer: true,
             ..Default::default()
         };
         for (chunks, want_content, want_reasoning) in [
@@ -16607,6 +16774,7 @@ pub(crate) mod tests {
         assert_eq!(probe.decision(true), Some(UnifiedParserStartingState::None));
         let policy = UnifiedRequestPolicy {
             structured_response: true,
+            json_answer: true,
             ..Default::default()
         };
         let resolved =
@@ -16698,6 +16866,7 @@ pub(crate) mod tests {
     async fn structured_response_literal_native_markers_match_batch_and_stream() {
         let policy = UnifiedRequestPolicy {
             structured_response: true,
+            json_answer: true,
             ..Default::default()
         };
         let tools = weather_tools();
@@ -16789,6 +16958,7 @@ pub(crate) mod tests {
     fn structured_json_document_is_owned_only_for_native_structured_responses() {
         let structured = UnifiedRequestPolicy {
             structured_response: true,
+            json_answer: true,
             ..Default::default()
         };
         use UnifiedParserStartingState as State;
@@ -16862,6 +17032,7 @@ pub(crate) mod tests {
     async fn structured_response_channel_markers_in_json_strings_match_batch_and_stream() {
         let policy = UnifiedRequestPolicy {
             structured_response: true,
+            json_answer: true,
             ..Default::default()
         };
         let tools = weather_tools();
@@ -16937,6 +17108,7 @@ pub(crate) mod tests {
      {
         let policy = UnifiedRequestPolicy {
             structured_response: true,
+            json_answer: true,
             ..Default::default()
         };
         let tools = weather_tools();
@@ -18180,6 +18352,7 @@ mod beam_routing_tests {
         let structured = UnifiedRequestPolicy {
             reasoning_disabled: false,
             structured_response: true,
+            json_answer: true,
             ..Default::default()
         };
         let framed = parse_complete_with_policy(

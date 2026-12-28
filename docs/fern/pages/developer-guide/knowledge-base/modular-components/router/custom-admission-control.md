@@ -19,7 +19,8 @@ Dynamo calls `classify` before it queues a request. It runs synchronously and re
 ![An incoming request goes to your RequestClassifier plugin. Its classify function either rejects the request, which returns an error to the client, or queues it with any policy class, queue deadline, scheduling cost, preferred workers, or backend priority it sets. Dynamo puts the request in its scheduling queue. Before dispatching each queue head, Dynamo asks the optional dispatch gate. Go sends the request to worker selection and dispatch. Hold keeps it queued until the gate calls notify, the worker set changes, or the hold deadline passes.](../../../../../assets/img/router-admission-control-flow.svg)
 
 - A classifier works with built-in or [custom worker selection](custom-worker-selection.mdx). Dynamo still enforces eligibility, hard pins and reservations.
-- It runs in the embedded KV router of `dynamo.frontend`, on aggregated or decode routing. In disaggregated serving, remote prefill can start before this decision.
+- It runs in the embedded KV router of `dynamo.frontend`, on aggregated routing and, in disaggregated serving, on the prefill hop. There Dynamo classifies, queues and gates a request before remote prefill starts, and the decode hop does not queue it again.
+- In disaggregated serving the prefill hop must use KV routing. When the decode worker set has no prefill worker set to pair with, or the prefill hop uses another router mode, Dynamo serves disaggregated requests without classifying or queueing them and logs a warning. While a paired prefill worker set is still activating, requests fail with a retryable error.
 - Standalone selection, including the standalone EPP, does not support a configured classifier.
 
 ## Build the Classifier
@@ -274,6 +275,7 @@ impl DispatchGate for SessionGate {
 ```
 
 - If the gate ranks requests across lanes, implement the optional `prepare` method. Call `can_dispatch(lane_key, request_id, target)` in preference order, using a `LaneKey` derived from the same value passed to `set_lane_key`. The callback returns true when the request heads that lane and passes the router's capacity check for the proposed target. Stop at the first match. The router can call `prepare` to check readiness and wakes the selected lane only when draining the queue. Record reservations in `dispatched`.
+- The router orders each lane, so only its head can dispatch, even when a later request in the lane would fit. Call `is_lane_head(lane_key, request_id)` before a queued request affects a decision, such as holding room for it. Ask again on each call to `prepare`, because a new arrival can take the head.
 - Keep `check` a read with no waiting; Dynamo may ask it more than once about one head.
 - Use `DispatchDecision::Go { target, backend_priority: Some(priority) }` to override the backend priority set during classification; `DispatchDecision::go(target)` preserves that priority.
 - Call `notify` on the handle from `attach` when what the gate waits for changes. Freed worker capacity alone does not re-ask a held request.

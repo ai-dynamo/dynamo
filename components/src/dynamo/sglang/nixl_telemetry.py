@@ -201,6 +201,9 @@ def run_scheduler_process_with_rank_fixups(*args: Any, **kwargs: Any) -> Any:
     """
     from sglang.srt.managers.scheduler import run_scheduler_process
 
+    from dynamo.sglang._compat import default_kv_view_follows_target_swa_ids
+
+    default_kv_view_follows_target_swa_ids()
     _assign_nixl_prometheus_port(run_scheduler_process, args, kwargs)
     _share_scheduler_metrics_ipc_name(run_scheduler_process, args, kwargs)
     return run_scheduler_process(*args, **kwargs)

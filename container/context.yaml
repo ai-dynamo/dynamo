@@ -109,8 +109,8 @@ vllm:
     enterprise:
       cuda13.2:
         runtime_image: nvcr.io/nvidia/vllm-base-enterprise-nightly
-        runtime_image_tag: 20261210-a72210e
-        baseline_sbom: vllm-base-enterprise-nightly@6ecb5cba
+        runtime_image_tag: 20261214-cdba56a
+        baseline_sbom: vllm-base-enterprise-nightly@2f26a099
   xpu:
     base_image: vllm/vllm-openai-xpu
     runtime_image: vllm/vllm-openai-xpu
@@ -163,8 +163,8 @@ sglang:
     enterprise:
       cuda13.0:
         runtime_image: nvcr.io/nvidia/sglang-base-enterprise-nightly
-        runtime_image_tag: 20261207-c9de9fc
-        baseline_sbom: sglang-base-enterprise-nightly@05cefb68
+        runtime_image_tag: 20261215-3b9eaf9
+        baseline_sbom: sglang-base-enterprise-nightly@76c2a6b6
   xpu:
     base_image: lmsysorg/sglang
     base_image_tag: v0.5.23-xpu

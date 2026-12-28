@@ -1,11 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::fmt;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use dynamo_tokens::SequenceHash;
 use parking_lot::Mutex;
+
+use super::RequestInputs;
 
 const REPLY_UNKNOWN: u8 = 0;
 // A later non-stop outcome can disqualify a stop from short retention.
@@ -13,24 +15,48 @@ const REPLY_SINGLE_CHOICE_STOP: u8 = 1;
 const REPLY_OTHER: u8 = 2;
 const REPLY_TOOL_CALL: u8 = 3;
 
+struct MmRoutingInfo {
+    tokens: Box<[u32]>,
+    block_hashes: Vec<Vec<u64>>,
+    usage: Mutex<MmUsage>,
+}
+
+#[derive(Default)]
+struct MmUsage {
+    replayed: usize,
+    prompt: Option<usize>,
+    output: usize,
+}
+
+struct TokenHistory {
+    inputs: RequestInputs,
+    prompt: OnceLock<Arc<Vec<u32>>>,
+    initial_prompt_len: OnceLock<usize>,
+    mm: OnceLock<Box<MmRoutingInfo>>,
+    output: Mutex<Vec<u32>>,
+}
+
+impl fmt::Debug for TokenHistory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenHistory")
+            .field("inputs", &self.inputs)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug)]
 struct Observed {
     context_tokens: AtomicUsize,
     reply_end: AtomicU8,
-    /// KV block hashes for the prompt and streamed output when the
-    /// classifier declares [`super::RequestInputs::OUTPUT_HASHES`]. `None` otherwise
-    /// so non-opt-in requests pay no mutex or heap allocation.
-    hashes: Option<Box<LogicalHashes>>,
+    tokens: Option<Box<TokenHistory>>,
 }
 
-#[derive(Debug, Default)]
-struct LogicalHashes {
-    prompt: OnceLock<Vec<SequenceHash>>,
-    output: Mutex<Vec<SequenceHash>>,
-}
-
-/// Shared view of what the host has observed for one request: its latest logical
-/// context, how its reply ended, and any opted-in per-request inputs.
+/// Shared read handle for what the host has observed on one request: its latest logical
+/// context, how its reply ended, and any opt-in token history.
+///
+/// The atomic fields ([`Self::context_tokens`], [`Self::reply_tool_call`],
+/// [`Self::reply_single_choice_stop`]) and [`Self::prompt_tokens`] are lock-free;
+/// [`Self::output_tokens`] takes a mutex to clone a snapshot of the streamed output.
 #[derive(Debug, Clone)]
 pub struct RequestProgress {
     observed: Arc<Observed>,
@@ -47,17 +73,26 @@ pub struct RequestProgressUpdater {
 
 impl RequestProgress {
     pub(crate) fn new(initial_context_tokens: usize) -> (Self, RequestProgressUpdater) {
-        Self::new_with_output_hashes(initial_context_tokens, false)
+        Self::new_with_inputs(initial_context_tokens, RequestInputs::NONE)
     }
 
-    pub(crate) fn new_with_output_hashes(
+    pub(crate) fn new_with_inputs(
         initial_context_tokens: usize,
-        track_output_hashes: bool,
+        request_inputs: RequestInputs,
     ) -> (Self, RequestProgressUpdater) {
+        let tokens = (!request_inputs.is_empty()).then(|| {
+            Box::new(TokenHistory {
+                inputs: request_inputs,
+                prompt: OnceLock::new(),
+                initial_prompt_len: OnceLock::new(),
+                mm: OnceLock::new(),
+                output: Mutex::new(Vec::new()),
+            })
+        });
         let observed = Arc::new(Observed {
             context_tokens: AtomicUsize::new(initial_context_tokens),
             reply_end: AtomicU8::new(REPLY_UNKNOWN),
-            hashes: track_output_hashes.then(Box::default),
+            tokens,
         });
         (
             Self {
@@ -67,6 +102,14 @@ impl RequestProgress {
         )
     }
 
+    /// Monotonic high-water mark of context tokens observed across all attempts of this
+    /// request.
+    ///
+    /// Because this value never decreases across retries, it can include tokens from a
+    /// discarded attempt that were not forwarded to the client. For logical work accounting
+    /// at completion, use [`super::ClassifyEvent::Completed`]'s `context_tokens` (which
+    /// resets to the expanded replay length on retry) or [`Self::prompt_tokens`] /
+    /// [`Self::output_tokens`] when opted in.
     #[inline]
     pub fn context_tokens(&self) -> usize {
         self.observed.context_tokens.load(Ordering::Relaxed)
@@ -105,28 +148,72 @@ impl RequestProgress {
             reply_end => Some(reply_end == REPLY_SINGLE_CHOICE_STOP),
         }
     }
-
-    /// Stable content identities for complete prompt blocks, in the configured public
-    /// or keyed domain. Independent of the active-sequence load tracking settings.
-    pub fn prompt_sequence_hashes(&self) -> Option<&[SequenceHash]> {
+    /// Prompt token IDs captured before classification when the classifier declared
+    /// [`RequestInputs::PROMPT_TOKENS`]. Remains stable across migration retries; returns
+    /// `None` when not requested or not yet observed.
+    ///
+    /// Matching token IDs alone does not establish KV reuse: two prompts can share identical
+    /// multimodal placeholder token IDs with different media content, or run with different
+    /// LoRA adapters or cache namespaces. A plugin estimating KV reuse must account for those
+    /// separately or scope matching to text-only sessions with a fixed adapter and cache
+    /// namespace.
+    pub fn prompt_tokens(&self) -> Option<&[u32]> {
         self.observed
-            .hashes
-            .as_deref()?
-            .prompt
-            .get()
-            .map(Vec::as_slice)
+            .tokens
+            .as_deref()
+            .and_then(|tokens| tokens.prompt.get())
+            .map(|prompt| prompt.as_slice())
     }
 
-    /// Complete blocks materialized from streamed choice 0, extending
-    /// [`Self::prompt_sequence_hashes`] in the same hash domain.
-    ///
-    /// Populated only when the classifier declares [`super::RequestInputs::OUTPUT_HASHES`];
-    /// empty otherwise. Other choices (`n > 1`) are omitted.
-    pub fn output_sequence_hashes(&self) -> Vec<SequenceHash> {
+    /// Unpadded routing tokens from the original multimodal prompt, stable across retries.
+    /// `None` for text or when [`RequestInputs::MM_ROUTING_INFO`] was not requested.
+    /// An empty slice signals media without a usable routing prompt.
+    pub fn mm_routing_tokens(&self) -> Option<&[u32]> {
+        Some(&self.observed.tokens.as_deref()?.mm.get()?.tokens)
+    }
+
+    /// Extra media identities for a routing block, in prompt order. The routing
+    /// tokens themselves can also encode media identity.
+    pub fn mm_block_hashes(&self, block: usize) -> &[u64] {
         self.observed
-            .hashes
+            .tokens
             .as_deref()
-            .map_or_else(Vec::new, |hashes| hashes.output.lock().clone())
+            .and_then(|tokens| tokens.mm.get())
+            .and_then(|mm| mm.block_hashes.get(block))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Worker-reported prompt length (if known) and generated token count for a
+    /// multimodal request. With OUTPUT_TOKENS, streamed IDs also count between reports.
+    pub fn mm_token_counts(&self) -> Option<(Option<usize>, usize)> {
+        let tokens = self.observed.tokens.as_deref()?;
+        let usage = tokens.mm.get()?.usage.lock();
+        Some((usage.prompt, usage.output.max(tokens.output.lock().len())))
+    }
+
+    /// Full cloned snapshot of streamed primary-choice (`index == 0`) output token IDs
+    /// observed so far when the classifier declared [`RequestInputs::OUTPUT_TOKENS`]. Empty
+    /// when not requested.
+    ///
+    /// Clones the reply buffer under the writer's mutex; read once at completion rather than
+    /// polling on every token (which would copy O(n²) token IDs over a reply).
+    pub fn output_tokens(&self) -> Vec<u32> {
+        self.observed
+            .tokens
+            .as_deref()
+            .filter(|tokens| tokens.inputs.contains(RequestInputs::OUTPUT_TOKENS))
+            .map_or_else(Vec::new, |tokens| tokens.output.lock().clone())
+    }
+
+    /// Length of [`Self::output_tokens`] without copying the buffer, so it can be polled while
+    /// the reply streams. Retries reconcile it the same way: tokens a discarded attempt
+    /// generated are not counted. Zero when [`RequestInputs::OUTPUT_TOKENS`] was not requested.
+    pub fn output_token_count(&self) -> usize {
+        self.observed
+            .tokens
+            .as_deref()
+            .filter(|tokens| tokens.inputs.contains(RequestInputs::OUTPUT_TOKENS))
+            .map_or(0, |tokens| tokens.output.lock().len())
     }
 }
 
@@ -170,27 +257,74 @@ impl RequestProgressUpdater {
         );
     }
 
-    pub(crate) fn observe_prompt_sequence_hashes(&self, prompt: Vec<SequenceHash>) {
-        let Some(hashes) = self.observed.hashes.as_deref() else {
+    /// Record prompt token IDs on the first attempt. On a retry, treat the replay suffix
+    /// past the initial prompt as authoritative for output tokens (replacing any tokens
+    /// observed before a discarded attempt) without mutating [`RequestProgress::prompt_tokens`].
+    pub(crate) fn observe_prompt_tokens(&self, token_ids: &Arc<Vec<u32>>) {
+        let Some(tokens) = self.observed.tokens.as_deref() else {
             return;
         };
-        if let Some(original) = hashes.prompt.get() {
-            // Replayed output is now part of the prompt. Include any newly complete
-            // block exactly once and keep the original classification input intact.
-            let mut output = hashes.output.lock();
-            let seen = original.len() + output.len();
-            if let Some(new_blocks) = prompt.get(seen..) {
-                output.extend_from_slice(new_blocks);
+        if tokens.initial_prompt_len.set(token_ids.len()).is_ok() {
+            if tokens.inputs.contains(RequestInputs::PROMPT_TOKENS) {
+                let _ = tokens.prompt.set(Arc::clone(token_ids));
             }
-        } else {
-            let _ = hashes.prompt.set(prompt);
+            return;
+        }
+        let Some(&base) = tokens.initial_prompt_len.get() else {
+            return;
+        };
+        let replayed = token_ids.get(base..).unwrap_or_default();
+        if let Some(mm) = tokens.mm.get() {
+            let mut usage = mm.usage.lock();
+            usage.replayed = replayed.len();
+            usage.output = replayed.len();
+        }
+        if tokens.inputs.contains(RequestInputs::OUTPUT_TOKENS) {
+            let mut output = tokens.output.lock();
+            output.clear();
+            output.extend_from_slice(replayed);
         }
     }
 
-    /// Append canonical KV block hashes materialized from streamed output tokens.
-    pub fn append_output_sequence_hashes(&self, hashes: impl IntoIterator<Item = SequenceHash>) {
-        if let Some(slot) = self.observed.hashes.as_deref() {
-            slot.output.lock().extend(hashes);
+    pub(crate) fn observe_mm_routing_info(
+        &self,
+        routing_tokens: &[u32],
+        block_hashes: impl Iterator<Item = Vec<u64>>,
+    ) {
+        if let Some(tokens) = self.observed.tokens.as_deref()
+            && tokens.inputs.contains(RequestInputs::MM_ROUTING_INFO)
+        {
+            tokens.mm.get_or_init(|| {
+                Box::new(MmRoutingInfo {
+                    tokens: routing_tokens.into(),
+                    block_hashes: block_hashes.collect(),
+                    usage: Mutex::default(),
+                })
+            });
+        }
+    }
+
+    pub(crate) fn observe_mm_usage(&self, prompt: usize, output: usize) {
+        if let Some(mm) = self.observed.tokens.as_deref().and_then(|t| t.mm.get()) {
+            let mut usage = mm.usage.lock();
+            // A retry includes the previously generated suffix in its prompt.
+            if prompt > usage.replayed {
+                usage.prompt = Some(prompt - usage.replayed);
+            }
+            usage.output = usage.replayed.saturating_add(output);
+        }
+    }
+
+    /// Append streamed primary-choice output token IDs when [`RequestInputs::OUTPUT_TOKENS`]
+    /// was requested.
+    pub(crate) fn observe_output_token_ids(&self, token_ids: &[u32]) {
+        if token_ids.is_empty() {
+            return;
+        }
+        if let Some(tokens) = self.observed.tokens.as_deref()
+            && tokens.inputs.contains(RequestInputs::OUTPUT_TOKENS)
+        {
+            tokens.output.lock().extend_from_slice(token_ids);
         }
     }
 }

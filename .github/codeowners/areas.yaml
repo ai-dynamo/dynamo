@@ -101,6 +101,7 @@ areas:
   - components/src/dynamo/pool_relay/
   - container/global-discovery-service.yaml
   - deploy/global-discovery-mcs/
+  - deploy/helm/charts/global-discovery-mcs/
   - lib/global/view-receiver/
   - docs/fern/pages/developer-guide/knowledge-base/modular-components/router/multi-dc-kv-routing.md
   - lib/global/
@@ -262,6 +263,9 @@ areas:
   - lib/telemetry/src/perf/
   - lib/frontend/llm/tests/
   - lib/router/host/tests/
+  - lib/pipeline/
+  - lib/planes/
+  - lib/transports/
   - lib/runtime/
   - lib/runtime/benches/
   - lib/runtime/docs/
@@ -269,7 +273,6 @@ areas:
   - lib/runtime/lib/
   - lib/runtime/src/component/
   - lib/runtime/src/compute/
-  - lib/runtime/src/config/
   - lib/env-names/
   - lib/runtime/src/discovery/
   - lib/runtime/src/pipeline/
@@ -311,6 +314,7 @@ areas:
   - lib/telemetry/src/lib.rs
   - lib/telemetry/src/stream.rs
   - lib/metrics/
+  - lib/planes/src/transport_metrics.rs
   - lib/runtime/src/metrics/
 - label: fault-tolerance
   github_team: '@ai-dynamo/dynamo-fault-tolerance-codeowners'
@@ -1470,6 +1474,7 @@ shared:
   - operator
   - gms
   - planner
+  - global-router
 - glob: .github/actions/check-deploy-component/action.yml
   owners:
   - ops

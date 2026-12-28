@@ -34,7 +34,7 @@ Include `nvext` as a top-level field alongside standard OpenAI-compatible fields
 | `use_raw_prompt` | `bool` | `None` | Preprocessor | Bypasses the prompt template and passes the prompt directly to the tokenizer. |
 | `annotations` | `string[]` | `None` | Preprocessor | Triggers out-of-band information in the SSE stream via the `event:` field. |
 | `backend_instance_id` | `u64` | `None` | Router | Routes the request to a specific backend instance. |
-| `token_data` | `u32[]` | `None` | Preprocessor | Pre-tokenized prompt tokens. When present, the frontend skips tokenization. |
+| `token_data` | `u32[]` | `None` | Preprocessor | Pre-tokenized prompt tokens. When present, the default chat processor uses these IDs and skips tokenization. `/v1/completions` uses them only for a single string `prompt`: a token-array `prompt` takes precedence, and `prompt_embeds` replaces both. With `--dyn-chat-processor vllm` or `sglang`, `/v1/chat/completions` ignores this field and tokenizes the rendered messages. |
 | `max_thinking_tokens` | `u32` | `None` | Backend | Maximum thinking tokens allowed (passed through to backends). |
 | `cache_salt` | `string` | `None` | Router / supported backends | Namespaces Dynamo KV routing. Supported backends also isolate backend KV-cache reuse; see [Backend support](#backend-support). This is the recommended cache-isolation input. |
 | `extra_fields` | `string[]` | `None` | Response builder | Fields to include in the response `nvext`. Supported: `"worker_id"`, `"timing"`, `"routed_experts"`, `"engine_data"`, `"stop_reason"`, `"detailed_finish_reason"`, `"prompt_token_ids"`, `"completion_token_ids"`, `"prompt_logprobs"`. |
@@ -263,7 +263,7 @@ When the client requests response metadata via `extra_fields`, the response incl
 | Field | Requested Via | Description |
 |-------|---------------|-------------|
 | `worker_id` | `extra_fields: ["worker_id"]` | Prefill/decode worker IDs and data parallel ranks that processed the request. After a request migration, these name the workers of the latest attempt. |
-| `timing` | `extra_fields: ["timing"]` | Per-request timing information (TTFT, ITL, queue time, etc.). |
+| `timing` | `extra_fields: ["timing"]` | Per-request timing information, returned with each finishing choice. See [Timing Fields](#timing-fields). |
 | `routed_experts` | `extra_fields: ["routed_experts"]` | Backend-specific routed expert capture payload returned by compatible vLLM and SGLang engines. |
 | `engine_data` | `extra_fields: ["engine_data"]` | Opaque backend-provided engine metadata. |
 | `stop_reason` | `extra_fields: ["stop_reason"]` | Backend-specific matched stop condition, returned under `nvext` because it is not part of the OpenAI completions schema. Dynamo currently serves this as a response-level field for single-choice requests; supporting `n > 1` will require an indexed per-choice shape. |
@@ -272,6 +272,29 @@ When the client requests response metadata via `extra_fields`, the response incl
 | `completion_token_ids` | `extra_fields: ["completion_token_ids"]` | Generated token IDs. Requires a single prompt and one generated choice. |
 | `prompt_logprobs` | `extra_fields: ["prompt_logprobs"]` | Prompt log probabilities requested with the top-level `prompt_logprobs` field. Emitted on the final response. |
 | `token_ids` | Automatic (GAIE Stage 1) | Tokenized prompt for reuse in Stage 2 query-only mode. |
+
+### Timing Fields
+
+Dynamo adds `nvext.timing` only to a response that carries a `finish_reason`.
+When streaming, this is each chunk in which a choice finishes, not only the last chunk.
+With `n > 1`, choices can finish in different chunks, so a client must read every chunk with a `finish_reason` to see each timing object.
+Each timing object describes the whole request, measured when that chunk was built.
+Durations are in milliseconds.
+`request_received_ms` is always present.
+Dynamo leaves out any other field it did not measure for the request.
+
+| Field | Description |
+|-------|-------------|
+| `request_received_ms` | Time the request was received, in epoch milliseconds. |
+| `prefill_wait_time_ms` | Time from request received to prefill start (queue time). |
+| `prefill_time_ms` | Time from prefill start to the first token. |
+| `ttft_ms` | Time to first token. |
+| `total_time_ms` | Time from request received until the choice in this response finished. |
+| `kv_hit_rate` | KV cache hit rate, from 0.0 to 1.0. |
+| `router_queue_depth` | Number of requests waiting in the router queue when the request was routed. |
+| `kv_transfer_estimated_latency_ms` | Upper-bound estimate of the KV cache transfer time. Disaggregated serving only. |
+
+`nvext.timing` has no inter-token latency (ITL) field.
 
 ### Detailed Finish Reason
 
@@ -329,8 +352,12 @@ Dynamo supports this field for requests with one choice.
             "decode_dp_rank": 0
         },
         "timing": {
+            "request_received_ms": 1764374400000,
+            "prefill_wait_time_ms": 1.3,
+            "prefill_time_ms": 43.9,
             "ttft_ms": 45.2,
-            "itl_ms": 12.1
+            "total_time_ms": 210.4,
+            "kv_hit_rate": 0.5
         }
     }
 }

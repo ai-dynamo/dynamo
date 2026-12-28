@@ -164,6 +164,43 @@ The GPU world must be set up as follows, or recovery cannot work:
   not followed: give each rank's final URL (a rank behind an http-to-https
   redirect never forms).
 
+Recommended with vLLM 0.35.0 and later:
+
+- **Keep requests across a recovery.** Next to `--enable-fault-tolerance`,
+  start every rank with
+  `--fault-tolerance-config '{"request_failure_policy": "recompute"}'`.
+  Put every fault-tolerance key in this one object: a second
+  `--fault-tolerance-config` replaces the first. Under the default
+  policy, `fail`, a fault aborts every unfinished request on each faulted
+  rank. Under `recompute` a survivor puts its running requests back in
+  its queue. After a successful round it computes them again and
+  finishes them. Their streams pause for the fault detection, the round
+  and that recompute, and then continue. A dead rank's requests are not
+  kept. They fail when its engine gives up, `engine_recovery_timeout_sec`
+  (120 s by default) after its fault, or sooner if escalation removes the
+  rank. A survivor's kept requests fail the same way when recovery fails.
+  Leave `--retry-abort` off: it aborts the requests that `recompute` kept.
+  A request whose input makes a step raise goes back in the queue too, so
+  it can fault the rank again after every `retry`. vLLM sets no limit, and
+  each recovery starts a new incident here. vLLM 0.34.0 refuses the
+  `request_failure_policy` key at startup. The controller has not yet run
+  on GPUs with `recompute`.
+- **Timeouts longer than a recovery.** With `recompute`, a survivor's
+  streams are silent from the fault until its requests resume: fault
+  detection, the round, then the recompute. vLLM 0.35.0's own
+  fault-tolerance test allows 75 s for detection. That is two 30 s waits
+  and a margin: a CPU collective timeout, which the test sets with
+  `--cpu-distributed-timeout-seconds 30`, and the NIXL EP GPU kernel's
+  own timeout. Without that flag, a CPU collective waits up to PyTorch's
+  1800 s. Every read timeout on the request path, in clients,
+  proxies and load balancers, must be longer than detection plus
+  `--recovery-deadline` (110 s by default) plus the recompute. With
+  `dynamo.frontend` (Dynamo's HTTP server) in the request path, leave
+  `DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS` unset or above that sum. Also set
+  `DYN_HTTP_SSE_KEEP_ALIVE_INTERVAL_MS=15000` (15 s), so that proxies see
+  traffic. Start every rank with `--sse-keep-alive-interval 15` as well,
+  so that proxies in front of `vllm serve` see traffic during the pause.
+
 ## Front ends
 
 vLLM has two OpenAI front ends. The controller is written for both. It has
@@ -176,11 +213,12 @@ engines behind it.
 - **Python** (`vllm serve`, the default).
 - **Rust** (`VLLM_USE_RUST_FRONTEND=1 vllm serve`). It serves the
   fault-tolerance routes only with vllm#69913, which no vLLM release
-  contains yet; vLLM 0.34.0 refuses `--enable-fault-tolerance` with it.
-  With #69913, start every rank as
+  contains yet; vLLM 0.34.0 and 0.35.0 refuse `--enable-fault-tolerance`
+  with it. With #69913, start every rank as
 
   ```bash
   VLLM_USE_RUST_FRONTEND=1 vllm serve <model> --enable-fault-tolerance \
+    --fault-tolerance-config '{"request_failure_policy": "recompute"}' \
     --data-parallel-rank R --api-server-count 1 ...
   ```
 
@@ -196,7 +234,7 @@ What the controller sees from each:
 |---|---|---|
 | Routes and bodies | FT status and apply, `/v1/models`, `/v1/completions` | The same |
 | After `202 Accepted` | Marks the order `recovering` a moment later, in a background task | Has already marked it |
-| A malformed order | 400, `{"error": {"message": ..., "type": "Bad Request", ...}}` | 400, the same with `"type": "BadRequestError"`; also refuses a non-boolean `abort` |
+| A malformed order | 400, `{"error": {"message": ..., "type": "Bad Request", ...}}`; from 0.35.0 also refuses a non-boolean `abort` | 400, the same with `"type": "BadRequestError"`; also refuses a non-boolean `abort` |
 | Fault tolerance off | 404 on the FT routes | 404 |
 | Elastic-EP gate | 503 `{"error": ...}` on every route but `/health` and `/is_scaling_elastic_ep` while a resize runs or once the rank is retired | None: the resize routes answer 501 |
 | `/health` while faulted | 200 | 200 |
@@ -235,7 +273,12 @@ reads `/health`.
   until the engine pushes a new status. After a successful round a survivor
   reports plain `healthy`.
 - `retry` params: `{}`. With `--retry-abort` the controller adds
-  `{"abort": true}`, which vLLM 0.34.0 ignores.
+  `{"abort": true}`. vLLM 0.34.0 ignores it. From vLLM 0.35.0 each
+  survivor then aborts every request its scheduler holds, after the
+  round's check-in and before it recovers. That includes the requests
+  that the `recompute` policy kept. Under the default `fail`, the fault
+  has already aborted every unfinished request. Leave it off with
+  `recompute`.
 - `scale_down` params: `{"removed_dp_ranks": [...]}`. When the removed set
   includes the rank hosting the coordination store (the lowest live rank),
   the round also carries `dp_master_ip` (the store address of the new lowest
@@ -299,9 +342,9 @@ and so on.
 | `--max-rounds` | `3` | Rounds per incident before escalating |
 | `--round-timeout` | none | Escalate if a round has not ended after this; by default it may run until the recovery deadline |
 | `--recovery-deadline` | `110s` | Escalate if not recovered this long after the first survivor fault |
-| `--retry-abort` | off | Send `{"abort": true}` with retry rounds (vLLM 0.34.0 ignores it) |
+| `--retry-abort` | off | Send `{"abort": true}` with retry rounds (vLLM 0.34.0 ignores it; from 0.35.0 it aborts every unfinished request, even under `recompute`) |
 | `--state-dir DIR` | required unless `--dry-run` | Epoch and last round record |
-| `--escalate-cmd TEMPLATE` | none | Run through `sh -c` when escalating |
+| `--escalate-cmd TEMPLATE` | none | Run through `sh -c` when escalating (see Escalation command) |
 | `--escalate-timeout` | `30s` | Kill the escalation command and its process group after this |
 | `--dry-run` | off | Log decisions; send nothing, run nothing, write nothing (see below) |
 | `--log-format` | `text` | `text` or `json` logs on stderr; `RUST_LOG` sets the level |
@@ -345,15 +388,27 @@ at most one day.
   To protect a world that was restarted some other way, delete
   `<world>.round.json` first; the epoch file keeps request ids unique.
 - **Escalation fails closed.** The controller logs at error level, marks the
-  last round record `escalated`, runs `--escalate-cmd` (`{world}` and
-  `{reason}` become single-quoted shell words; `FT_CONTROLLER_WORLD` and
-  `FT_CONTROLLER_REASON` are also set) in its own process group, which is
+  last round record `escalated`, runs `--escalate-cmd` (see Escalation
+  command) in its own process group, which is
   killed as a whole if the command runs longer than `--escalate-timeout` (a
   process that starts its own session, such as with `setsid` or as a
   daemon, leaves the group and is the command's own job), prints
   `FT_CONTROLLER_ESCALATED world=... reason=...` and exits with code 3, so a
   supervisor restarts the world. The reason is always one line: line breaks
   in vLLM errors are escaped.
+- **Escalation command.** `--escalate-cmd` runs through `sh -c` with the
+  world name in `FT_CONTROLLER_WORLD` and the reason in
+  `FT_CONTROLLER_REASON`. `{world}` in the template becomes the world name in
+  single quotes, which `--world` limits to letters, digits, `-`, `_` and `.`. The reason
+  can carry text from a front end, such as a vLLM error, and the shell runs
+  text put into its command as code, so the reason never goes there: a
+  template with `{reason}` makes the controller refuse to start (exit code
+  2). Read the reason from the environment, in double quotes
+  (`notify "$FT_CONTROLLER_REASON"`), and pass it on only as data, such as
+  `jq --arg r "$FT_CONTROLLER_REASON"` or
+  `awk 'BEGIN { print ENVIRON["FT_CONTROLLER_REASON"] }'`. Anything that
+  runs its input as code (`eval`, `sh -c`, `ssh`, shell arithmetic such as
+  `$(( ))`) runs the reason as code too: never give it the reason.
 - **Dry run.** Where it would escalate, a dry run prints
   `FT_CONTROLLER_WOULD_ESCALATE world=... reason=...`, does not exit, and
   watches again once every rank is healthy. As it sends no wakes, idle
