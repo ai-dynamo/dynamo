@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import argparse
 import asyncio
 import json
 from types import SimpleNamespace
@@ -19,7 +20,11 @@ from dynamo.sglang.capacity import (
 # Keep import errors so the fixture still fails if a registration test runs.
 _register_import_error = None
 try:
+    from sglang.srt.configs.model_config import is_deepseek_v4
+    from sglang.srt.server_args import ServerArgs
+
     from dynamo.sglang import register as _register
+    from dynamo.sglang._compat import get_sglang_model_config
 except ImportError as exc:
     _register = None
     _register_import_error = exc
@@ -401,14 +406,8 @@ def test_hicache_native_offloading_capacity_ignores_invalid_values(value):
         ),
     ],
 )
+@pytest.mark.usefixtures("register")
 def test_hicache_derives_ratio_based_capacity(tmp_path, hf_config, expected):
-    import argparse
-
-    from sglang.srt.configs.model_config import is_deepseek_v4
-    from sglang.srt.server_args import ServerArgs
-
-    from dynamo.sglang._compat import get_sglang_model_config
-
     (tmp_path / "config.json").write_text(json.dumps(hf_config))
     parser = argparse.ArgumentParser()
     ServerArgs.add_cli_args(parser)

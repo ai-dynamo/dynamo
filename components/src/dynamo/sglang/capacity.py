@@ -250,17 +250,15 @@ def get_hicache_native_offloading_capacity(
             or (getattr(server_args, "dcp_size", 1) or 1) > 1
         ):
             return None
+        # Deferred to function body so pre-commit test collection can import
+        # `capacity` without sglang installed.
         from sglang.srt.configs.model_config import is_deepseek_v4
 
         from dynamo.sglang._compat import get_sglang_model_config
 
         # DeepSeek V4 sizes its host pool with a different page rule, so the
         # estimate below would overstate it. Omit capacity we cannot prove.
-        try:
-            hf_config = get_sglang_model_config(server_args).hf_config
-        except Exception:
-            return None
-        if is_deepseek_v4(hf_config):
+        if is_deepseek_v4(get_sglang_model_config(server_args).hf_config):
             return None
         page_size = getattr(server_args, "page_size", None)
         ratio = getattr(server_args, "hicache_ratio", None)
