@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::{SinkExt, StreamExt};
 use rustls::pki_types::ServerName;
@@ -144,6 +145,7 @@ impl TcpClient {
         // The reader watches the receiver lifetime to distinguish a live writer
         // from one that has already finished producing responses.
         let (alive_tx, alive_rx) = tokio::sync::oneshot::channel::<()>();
+        let send_failed = Arc::new(AtomicBool::new(false));
 
         let reader_span = tracing::Span::current();
         let reader_task = tokio::spawn(
@@ -151,6 +153,7 @@ impl TcpClient {
                 framed_reader,
                 context.clone(),
                 alive_tx,
+                send_failed.clone(),
                 cancellation_counter,
             )
             .instrument(reader_span),
@@ -184,7 +187,14 @@ impl TcpClient {
         let writer_context = context.clone();
         let writer_task = tokio::spawn(async move {
             let _writer_guard = writer_guard;
-            handle_writer(framed_writer, bytes_rx, alive_rx, writer_context).await
+            handle_writer(
+                framed_writer,
+                bytes_rx,
+                alive_rx,
+                send_failed,
+                writer_context,
+            )
+            .await
         });
 
         let subject = info.subject.clone();
@@ -575,11 +585,13 @@ async fn wait_for_server_shutdown(
     Ok(())
 }
 
-/// Read peer controls and count an unexpected EOF that cancels a live request.
+/// Read peer controls and count an unexpected EOF, or a writer that failed to
+/// send because the peer went away, as one cancellation of a live request.
 async fn handle_reader(
     framed_reader: FramedRead<BoxRead, TwoPartCodec>,
     context: Arc<dyn AsyncEngineContext>,
     alive_tx: tokio::sync::oneshot::Sender<()>,
+    send_failed: Arc<AtomicBool>,
     cancellation_counter: Option<IntCounter>,
 ) -> FramedRead<BoxRead, TwoPartCodec> {
     let mut framed_reader = framed_reader;
@@ -653,7 +665,9 @@ async fn handle_reader(
                     }
                     None => {
                         tracing::debug!("tcp stream closed by server");
-                        if !alive_tx.is_closed() && !context.is_stopped() {
+                        if (!alive_tx.is_closed() || send_failed.load(Ordering::Acquire))
+                            && !context.is_stopped()
+                        {
                             cancellation_seen = true;
                             record_upstream_cancellation(context.as_ref(), "eof");
                             context.kill();
@@ -663,6 +677,13 @@ async fn handle_reader(
                 }
             }
             _ = alive_tx.closed() => {
+                // The writer can see the peer's close before this reader reads
+                // the peer's Kill or EOF. A failed send then stands in for them.
+                if send_failed.load(Ordering::Acquire) && !context.is_stopped() {
+                    cancellation_seen = true;
+                    record_upstream_cancellation(context.as_ref(), "send_error");
+                    context.kill();
+                }
                 break;
             }
         }
@@ -678,6 +699,7 @@ async fn handle_writer(
     mut framed_writer: FramedWrite<BoxWrite, TwoPartCodec>,
     mut bytes_rx: tokio::sync::mpsc::Receiver<TwoPartMessage>,
     alive_rx: tokio::sync::oneshot::Receiver<()>,
+    send_failed: Arc<AtomicBool>,
     context: Arc<dyn AsyncEngineContext>,
 ) -> Result<FramedWrite<BoxWrite, TwoPartCodec>> {
     // Keep one cancellation future per stream. Recreating these futures for every queued
@@ -721,6 +743,8 @@ async fn handle_writer(
                 "failed to send message to network; possible disconnect: {:?}",
                 e
             );
+            // Set before `alive_rx` is dropped so the reader sees it on wake.
+            send_failed.store(true, Ordering::Release);
             send_sentinel = false;
             break;
         }
@@ -932,12 +956,14 @@ mod tests {
                 reader,
                 controller.clone(),
                 alive_tx,
+                Arc::default(),
                 Some(counter.clone()),
             ));
             let writer_task = tokio::spawn(handle_writer(
                 writer,
                 bytes_rx,
                 alive_rx,
+                Arc::default(),
                 controller.clone(),
             ));
             let mut server = FramedWrite::new(server, TwoPartCodec::default());
@@ -984,12 +1010,14 @@ mod tests {
                 reader,
                 controller.clone(),
                 alive_tx,
+                Arc::default(),
                 Some(counter.clone()),
             ));
             let writer_task = tokio::spawn(handle_writer(
                 writer,
                 bytes_rx,
                 alive_rx,
+                Arc::default(),
                 controller.clone(),
             ));
             bytes_tx
@@ -1012,6 +1040,67 @@ mod tests {
         .expect("reader must cancel without waiting for the socket send");
     }
 
+    /// A send that fails because the peer left counts one cancellation even
+    /// when the reader never reads a Kill or EOF, and a Kill read earlier is
+    /// not counted again.
+    #[tokio::test]
+    async fn test_peer_close_during_send_counts_one_cancellation() {
+        for control in [None, Some(ControlMessage::Kill)] {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                // The reader's peer stays open and silent after any control, so
+                // the reader can only leave when the writer finishes.
+                let (reader_io, reader_peer) = tokio::io::duplex(64);
+                let (writer_io, mut writer_peer) = tokio::io::duplex(1);
+                let reader =
+                    FramedRead::new(Box::new(reader_io) as BoxRead, TwoPartCodec::default());
+                let writer =
+                    FramedWrite::new(Box::new(writer_io) as BoxWrite, TwoPartCodec::default());
+                let (bytes_tx, bytes_rx) = mpsc::channel(1);
+                let (alive_tx, alive_rx) = oneshot::channel();
+                let send_failed = Arc::new(AtomicBool::new(false));
+                let controller = Arc::new(Controller::default());
+                let counter = IntCounter::new("tcp_close_during_send", "send regression").unwrap();
+                let reader_task = tokio::spawn(handle_reader(
+                    reader,
+                    controller.clone(),
+                    alive_tx,
+                    send_failed.clone(),
+                    Some(counter.clone()),
+                ));
+                let writer_task = tokio::spawn(handle_writer(
+                    writer,
+                    bytes_rx,
+                    alive_rx,
+                    send_failed,
+                    controller.clone(),
+                ));
+                bytes_tx
+                    .send(TwoPartMessage::from_header(Bytes::from_static(b"response")))
+                    .await
+                    .unwrap();
+
+                // Reading the first byte proves the writer is inside send.
+                writer_peer.read_exact(&mut [0]).await.unwrap();
+                let mut reader_peer = FramedWrite::new(reader_peer, TwoPartCodec::default());
+                if let Some(control) = &control {
+                    reader_peer.send(control_message(control)).await.unwrap();
+                    controller.killed().await;
+                }
+                drop(writer_peer);
+
+                writer_task.await.unwrap().unwrap();
+                reader_task.await.unwrap();
+                assert!(controller.is_killed(), "control={control:?}");
+                assert_eq!(counter.get(), 1, "control={control:?}");
+                drop(reader_peer);
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!("reader must exit after a failed send: control={control:?}")
+            });
+        }
+    }
+
     #[tokio::test]
     async fn test_peer_eof_preserves_already_stopped_context() {
         let ReaderHarness {
@@ -1032,6 +1121,7 @@ mod tests {
                 framed_reader,
                 controller.clone(),
                 alive_tx,
+                Arc::default(),
                 Some(counter.clone()),
             ),
         )
@@ -1104,11 +1194,25 @@ mod tests {
         let reader_context = controller.clone();
         let counter_clone = cancellation_counter.clone();
         let reader_task = tokio::spawn(async move {
-            handle_reader(framed_reader, reader_context, alive_tx, Some(counter_clone)).await
+            handle_reader(
+                framed_reader,
+                reader_context,
+                alive_tx,
+                Arc::default(),
+                Some(counter_clone),
+            )
+            .await
         });
         let writer_context = controller.clone();
         let writer_task = tokio::spawn(async move {
-            handle_writer(framed_writer, bytes_rx, alive_rx, writer_context).await
+            handle_writer(
+                framed_writer,
+                bytes_rx,
+                alive_rx,
+                Arc::default(),
+                writer_context,
+            )
+            .await
         });
 
         drop(bytes_tx);
@@ -1147,7 +1251,14 @@ mod tests {
         // Kill the context
         controller.kill();
 
-        let result = handle_writer(framed_writer, bytes_rx, alive_rx, controller).await;
+        let result = handle_writer(
+            framed_writer,
+            bytes_rx,
+            alive_rx,
+            Arc::default(),
+            controller,
+        )
+        .await;
 
         assert!(result.is_ok());
 
@@ -1185,7 +1296,14 @@ mod tests {
         // Stop the context
         controller.stop();
 
-        let result = handle_writer(framed_writer, bytes_rx, alive_rx, controller).await;
+        let result = handle_writer(
+            framed_writer,
+            bytes_rx,
+            alive_rx,
+            Arc::default(),
+            controller,
+        )
+        .await;
 
         assert!(result.is_ok());
 
@@ -1220,6 +1338,7 @@ mod tests {
                 writer,
                 bytes_rx,
                 alive_rx,
+                Arc::default(),
                 Arc::new(Controller::default()),
             ));
 
@@ -1267,7 +1386,14 @@ mod tests {
         // Close the sender
         drop(bytes_tx);
 
-        let result = handle_writer(framed_writer, bytes_rx, alive_rx, controller).await;
+        let result = handle_writer(
+            framed_writer,
+            bytes_rx,
+            alive_rx,
+            Arc::default(),
+            controller,
+        )
+        .await;
 
         assert!(result.is_ok());
 
@@ -1324,11 +1450,25 @@ mod tests {
 
         let reader_context = controller.clone();
         let reader_task = tokio::spawn(async move {
-            handle_reader(framed_reader, reader_context, alive_tx, None).await
+            handle_reader(
+                framed_reader,
+                reader_context,
+                alive_tx,
+                Arc::default(),
+                None,
+            )
+            .await
         });
         let writer_context = controller.clone();
         let writer_task = tokio::spawn(async move {
-            handle_writer(framed_writer, bytes_rx, alive_rx, writer_context).await
+            handle_writer(
+                framed_writer,
+                bytes_rx,
+                alive_rx,
+                Arc::default(),
+                writer_context,
+            )
+            .await
         });
 
         // Bypass the codec and write a complete but invalid TwoPartCodec
@@ -1470,10 +1610,9 @@ mod tests {
         } = reader_harness().await;
 
         // Spawn the reader task
-        let reader_handle =
-            tokio::spawn(
-                async move { handle_reader(framed_reader, controller, alive_tx, None).await },
-            );
+        let reader_handle = tokio::spawn(async move {
+            handle_reader(framed_reader, controller, alive_tx, Arc::default(), None).await
+        });
 
         // Drop the alive_rx to close the channel (simulating writer finishing)
         drop(alive_rx);
@@ -1501,7 +1640,14 @@ mod tests {
         // Spawn the reader task
         let controller_clone = controller.clone();
         let reader_handle = tokio::spawn(async move {
-            handle_reader(framed_reader, controller_clone, alive_tx, None).await
+            handle_reader(
+                framed_reader,
+                controller_clone,
+                alive_tx,
+                Arc::default(),
+                None,
+            )
+            .await
         });
 
         // Send multiple Stop messages (first one will stop, subsequent ones are no-ops)
@@ -1541,7 +1687,14 @@ mod tests {
         // Spawn the reader task
         let controller_clone = controller.clone();
         let reader_handle = tokio::spawn(async move {
-            handle_reader(framed_reader, controller_clone, alive_tx, None).await
+            handle_reader(
+                framed_reader,
+                controller_clone,
+                alive_tx,
+                Arc::default(),
+                None,
+            )
+            .await
         });
 
         // Send Stop first, then Kill
@@ -1590,6 +1743,7 @@ mod tests {
                 framed_reader,
                 controller_clone,
                 alive_tx,
+                Arc::default(),
                 Some(counter_clone),
             )
             .await
@@ -1634,6 +1788,7 @@ mod tests {
                 framed_reader,
                 controller_clone,
                 alive_tx,
+                Arc::default(),
                 Some(counter_clone),
             )
             .await
