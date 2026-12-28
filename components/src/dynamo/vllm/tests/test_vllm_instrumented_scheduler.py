@@ -3879,17 +3879,20 @@ def test_prefill_seed_budget_skips_rows_without_cached_tokens():
 def test_prefill_schedule_mismatch_retires_requests_and_waits_for_frees():
     stub = _prefill_grid_stub()
     point = BenchmarkPoint(point_type="prefill", total_prefill_tokens=8, batch_size=2)
+    stub._bench_active = True
     stub._bench_current_point = point
     stub._bench_sync_pending = True
     stub._bench_skipped_points = []
     stub._bench_cleanup_requests = MagicMock()
     stub._bench_frees_pending = MagicMock(return_value=True)
+    stub._update_from_output = MagicMock(return_value={})
     scheduled = instrumented_scheduler_module.ScheduledRequestMetrics(
         num_prefill_requests=1, sum_prefill_tokens=8
     )
     stub._extract_scheduled = MagicMock(return_value=scheduled)
 
-    stub._bench_synchronize_output(SimpleNamespace(total_num_scheduled_tokens=8))
+    rejected = SimpleNamespace(total_num_scheduled_tokens=8)
+    stub._bench_synchronize_output(rejected)
 
     assert not stub._bench_sync_pending
     assert not stub._bench_should_record_scheduled(scheduled)
@@ -3899,9 +3902,50 @@ def test_prefill_schedule_mismatch_retires_requests_and_waits_for_frees():
     ]
     stub._bench_cleanup_requests.assert_called_once()
     assert stub._bench_current_point is None
+    stub.update_from_output(rejected, None)
     assert stub._bench_step_prefill() is None
+    stub._bench_frees_pending.assert_called_once()
     stub._bench_cleanup_requests.assert_called_once()
     assert stub._bench_drain_pending
+
+
+def test_prefill_schedule_mismatch_waits_for_queued_output():
+    stub = _prefill_grid_stub()
+    stub._bench_active = True
+    stub._bench_current_point = BenchmarkPoint(
+        point_type="prefill", total_prefill_tokens=8, batch_size=2
+    )
+    stub._bench_sync_pending = True
+    stub._bench_skipped_points = []
+    stub._bench_cleanup_requests = MagicMock()
+    stub._bench_frees_pending = MagicMock(return_value=False)
+    stub._bench_current_fpms = []
+    stub._schedule_times = deque()
+    stub._bench_pop_next = MagicMock(return_value=None)
+    stub._bench_realseed_pending_step = MagicMock(return_value=False)
+    stub._bench_stop_at_timeout_boundary = MagicMock(return_value=False)
+    stub._update_from_output = MagicMock(return_value={})
+    stub._extract_scheduled = MagicMock(
+        return_value=instrumented_scheduler_module.ScheduledRequestMetrics(
+            num_prefill_requests=1, sum_prefill_tokens=8
+        )
+    )
+    rejected = SimpleNamespace(total_num_scheduled_tokens=8)
+    stub._bench_synchronize_output(rejected)
+
+    # A queue of depth three can schedule twice more before this output arrives.
+    assert stub._bench_step_prefill() is None
+    assert stub._bench_step_prefill() is None
+    stub._bench_pop_next.assert_not_called()
+
+    # An equal but unrelated output cannot release the rejected batch.
+    stub.update_from_output(SimpleNamespace(total_num_scheduled_tokens=8), None)
+    assert stub._bench_step_prefill() is None
+    stub._bench_pop_next.assert_not_called()
+
+    stub.update_from_output(rejected, None)
+    assert stub._bench_step_prefill() is None
+    stub._bench_pop_next.assert_called_once_with("prefill")
 
 
 def test_mamba_connector_uses_scheduler_per_group_cache_lookup():

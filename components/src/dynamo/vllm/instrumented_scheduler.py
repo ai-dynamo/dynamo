@@ -2998,7 +2998,10 @@ class InstrumentedScheduler(AsyncScheduler):
         if not self._bench_active:
             return self._update_from_output(scheduler_output, model_runner_output)
         try:
-            return self._update_from_output(scheduler_output, model_runner_output)
+            result = self._update_from_output(scheduler_output, model_runner_output)
+            if scheduler_output is self._bench_rejected_prefill_output:
+                self._bench_rejected_prefill_output = None
+            return result
         except Exception as error:
             point = self._bench_current_point
             logger.exception(
@@ -5611,6 +5614,7 @@ class InstrumentedScheduler(AsyncScheduler):
             logger.warning("Skipping benchmark prefill point: %s", error)
             self._bench_sync_pending = False
             self._bench_prefill_schedule_mismatch = True
+            self._bench_rejected_prefill_output = output
             return
         self._bench_sync_pending = False
         self._bench_point_deadline = (
@@ -5655,6 +5659,8 @@ class InstrumentedScheduler(AsyncScheduler):
         self._bench_active = False
         self._bench_phase = _BenchPhase.IDLE
         self._bench_sync_pending = False
+        self._bench_prefill_schedule_mismatch = False
+        self._bench_rejected_prefill_output = None
         self._bench_extra_steps_left = 0
         self._bench_expected_fpms = 1
         self._bench_power_window = None
@@ -6166,7 +6172,12 @@ class InstrumentedScheduler(AsyncScheduler):
                 self._bench_cleanup_requests()
                 self._bench_drain_pending = True
                 return None
-            if self._bench_frees_pending():
+            # A rejected batch can still be in the engine queue even if vLLM
+            # has no deferred frees. Keep its metrics out of the next point.
+            if (
+                self._bench_rejected_prefill_output is not None
+                or self._bench_frees_pending()
+            ):
                 return None
             self._bench_prefill_schedule_mismatch = False
 
@@ -6376,6 +6387,7 @@ class InstrumentedScheduler(AsyncScheduler):
     _bench_realseed_staged: bool = False
     _bench_realseed_retried: bool = False
     _bench_prefill_schedule_mismatch: bool = False
+    _bench_rejected_prefill_output: SchedulerOutput | None = None
 
     def _kvwarm_flag_on(self) -> bool:
         """KV warm-up master switch (``DYN_BENCH_KV_WARMUP``, default on)."""
