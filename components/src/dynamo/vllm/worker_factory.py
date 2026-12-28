@@ -1793,8 +1793,38 @@ class WorkerFactory:
         config: Config,
         generate_endpoint: Endpoint,
         vllm_config: VllmConfig,
+        engine_client: AsyncLLM,
     ) -> Optional[Any]:
         if state_agent_settings(config) is None:
+            parallel = vllm_config.parallel_config
+            if (
+                parallel.data_parallel_backend == "ray"
+                and not parallel.data_parallel_external_lb
+                and not parallel.data_parallel_hybrid_lb
+                and config.engine_args.enable_prefix_caching
+                and config.engine_args.kv_events_config is not None
+                and config.engine_args.kv_events_config.enable_kv_cache_events
+            ):
+                sources = await asyncio.wait_for(
+                    engine_client.engine_core.call_utility_all_async(
+                        "get_dynamo_kv_event_source"
+                    ),
+                    timeout=30,
+                )
+                publisher_endpoints = dict(sources)
+                start, size = get_dp_range_for_worker(vllm_config)
+                if len(publisher_endpoints) != len(sources) or set(
+                    publisher_endpoints
+                ) != set(range(start, start + size)):
+                    raise RuntimeError(
+                        "KV publisher addresses do not cover the current DP ranks"
+                    )
+                return self.setup_kv_event_publisher(
+                    config,
+                    generate_endpoint,
+                    vllm_config,
+                    publisher_endpoints=publisher_endpoints,
+                )
             return self.setup_kv_event_publisher(
                 config,
                 generate_endpoint,
@@ -2639,6 +2669,7 @@ class WorkerFactory:
             config,
             generate_endpoint,
             vllm_config,
+            engine_client,
         )
         if kv_publishers:
             handler.kv_publishers = kv_publishers
@@ -2931,6 +2962,7 @@ class WorkerFactory:
             config,
             generate_endpoint,
             vllm_config,
+            engine_client,
         )
         if kv_publishers:
             handler.kv_publishers = kv_publishers

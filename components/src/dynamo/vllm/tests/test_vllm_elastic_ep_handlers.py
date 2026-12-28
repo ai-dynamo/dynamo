@@ -496,7 +496,7 @@ def test_scale_warns_when_added_publisher_is_not_ready():
     assert published_with == [True]
 
 
-@pytest.mark.parametrize("source_ranks", [[0, 1], [0, 1, 1]])
+@pytest.mark.parametrize("source_ranks", [[0, 1], [0, 1, 2, 2]])
 def test_scale_preserves_fpm_relay_when_rank_sources_are_incomplete(source_ranks):
     engine = _FakeVllmEngine(prev_dp=2)
     handler = _make_self(engine, [])
@@ -520,7 +520,7 @@ def test_scale_preserves_fpm_relay_when_rank_sources_are_incomplete(source_ranks
     publish.assert_awaited_once_with(_GENERATE_ENDPOINT, 0, 3)
 
 
-@pytest.mark.parametrize("source_ranks", [[0, 1], [0, 1, 1]])
+@pytest.mark.parametrize("source_ranks", [[0, 1], [0, 1, 2, 2]])
 def test_scale_does_not_start_kv_publishers_with_incomplete_sources(source_ranks):
     engine = _FakeVllmEngine(prev_dp=2)
     handler = _make_self(engine, [])

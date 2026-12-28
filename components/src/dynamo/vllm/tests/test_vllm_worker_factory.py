@@ -322,6 +322,7 @@ async def test_state_agent_setup_failure_never_falls_back_to_legacy(monkeypatch)
         Mock(),
         Mock(),
         Mock(),
+        Mock(),
     )
 
     assert result is None
@@ -1574,6 +1575,7 @@ async def _enter_restore_path(
     setup_vllm_engine: Mock | None = None,
     factory: WorkerFactory | None = None,
     gms_shadow_mode: bool = False,
+    engine_args=None,
 ) -> None:
     """Run one worker-creation path; it ends in ``register`` or the error under test."""
     method_name, mode = _RESTORE_PATHS[path]
@@ -1595,7 +1597,7 @@ async def _enter_restore_path(
         enable_multimodal=False,
         frontend_decoding=False,
         use_vllm_tokenizer=False,
-        engine_args=SimpleNamespace(enable_lora=False),
+        engine_args=engine_args or SimpleNamespace(enable_lora=False),
         endpoint_types="chat,completions",
         gms_shadow_mode=gms_shadow_mode,
     )
@@ -1654,6 +1656,63 @@ def _restored_endpoint() -> Mock:
 def _assert_not_served(endpoint: Mock) -> None:
     endpoint.serve_endpoint.assert_not_called()
     endpoint.serve_bidirectional_endpoint.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["decode", "prefill"])
+@pytest.mark.parametrize("startup", ["cold", "snapshot"])
+async def test_ray_startup_uses_remote_kv_publisher_endpoints(
+    path, startup, restore_path_stubs, monkeypatch
+):
+    snapshot, engine_client = _restore_snapshot_engine()
+    engine_setup, _stat_logger = snapshot
+    vllm_config = engine_setup[1]
+    parallel = vllm_config.parallel_config
+    parallel.data_parallel_backend = "ray"
+    parallel.data_parallel_external_lb = False
+    parallel.data_parallel_hybrid_lb = False
+    parallel.data_parallel_size = 2
+    monkeypatch.setattr(
+        "dynamo.vllm.worker_factory.get_dp_range_for_worker", lambda _config: (0, 2)
+    )
+    publisher_endpoints = {0: "tcp://node-0:5557", 1: "tcp://remote-node:5558"}
+    engine_client.engine_core.call_utility_all_async = AsyncMock(
+        return_value=list(publisher_endpoints.items())
+    )
+    setup_publishers = Mock(return_value={0: Mock(), 1: Mock()})
+    register = AsyncMock(side_effect=_ReachedRegistration)
+    factory = _make_factory(
+        setup_vllm_engine_fn=Mock(return_value=engine_setup),
+        setup_kv_event_publisher_fn=setup_publishers,
+        register_vllm_model_fn=register,
+    )
+    endpoint = _restored_endpoint()
+    with pytest.raises(_ReachedRegistration):
+        await asyncio.wait_for(
+            _enter_restore_path(
+                path,
+                snapshot if startup == "snapshot" else None,
+                register,
+                endpoint,
+                factory=factory,
+                engine_args=SimpleNamespace(
+                    enable_lora=False,
+                    enable_prefix_caching=True,
+                    kv_events_config=SimpleNamespace(enable_kv_cache_events=True),
+                ),
+            ),
+            timeout=5,
+        )
+
+    engine_client.engine_core.call_utility_all_async.assert_awaited_once_with(
+        "get_dynamo_kv_event_source"
+    )
+    setup_publishers.assert_called_once_with(
+        register.call_args.args[3],
+        endpoint,
+        vllm_config,
+        publisher_endpoints=publisher_endpoints,
+    )
 
 
 @pytest.mark.asyncio
