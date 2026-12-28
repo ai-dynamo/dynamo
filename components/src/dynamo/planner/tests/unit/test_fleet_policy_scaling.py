@@ -37,6 +37,7 @@ from dynamo.planner.control_api import _MinimumEndpointValidationError
 from dynamo.planner.core import agent_scaling, mpc_scaling
 from dynamo.planner.core.agent_scaling import AgentAutoscaler, feasible_fleets
 from dynamo.planner.core.base import NativePlannerBase
+from dynamo.planner.core.frontend_feedback import FrontendFeedback
 from dynamo.planner.core.live_signals import LiveSignals
 from dynamo.planner.core.outcome_feedback import resident_workers
 from dynamo.planner.core.types import (
@@ -56,11 +57,15 @@ from dynamo.planner.offline.replay_signals import ReplaySignalFeeder
 from dynamo.planner.plugins.builtins import policy_engines
 from dynamo.planner.plugins.clock import VirtualClock
 from dynamo.planner.plugins.orchestrator.engine_adapter import OrchestratorEngineAdapter
+from dynamo.planner.plugins.transport.errors import PluginTimeoutError
+from dynamo.planner.plugins.transport.in_process import InProcessTransport
 from dynamo.planner.plugins.types import (
     FpmData,
     ObservationData,
     PipelineContext,
     ProposeStageRequest,
+    TrafficMetrics,
+    WorkerState,
 )
 from dynamo.planner.reconfiguration import candidate_config
 
@@ -533,10 +538,40 @@ def test_joined_latency_pairs_count_for_the_requests_they_stand_for(agent_client
     assert kept["latency_population"] == 6464
     assert len(kept["latency_samples"]) == 64
     # 99% of the requests were fast, not the half of the pairs that were.
-    assert (
-        kept["latency_samples"].count(list(fast)) + kept["latency_samples"].count(fast)
-        == 63
+    assert [tuple(pair) for pair in kept["latency_samples"]].count(fast) in (63, 64)
+
+
+@pytest.mark.parametrize("first", ["fast", "slow"])
+def test_joined_latency_pairs_do_not_follow_a_pattern_in_the_requests(
+    agent_client, first
+):
+    engine = OrchestratorEngineAdapter(
+        config(agent_scaling=AGENT), capabilities(), clock=VirtualClock()
     )
+    callback, _ = engine.completion_feedback_request()
+    feedback = engine._builtins["agent_propose"]._policy()._policy.feedback
+    callback(sample(0))
+    fast, slow = (20.0, 12.0), (200.0, 12.0)
+    # 128 requests in 5 s, a fast and a slow one in turn. Every second keeps
+    # the pairs of all its requests, so 64 are drawn from 128 of one weight.
+    turn = (fast, slow) if first == "fast" else (slow, fast)
+    requests = [turn[index % 2] for index in range(128)]
+    for second in range(1, 6):
+        ended = second * 128 // 5
+        joined = sample(
+            second, completed=ended, pairs=requests[(second - 1) * 128 // 5 : ended]
+        )
+        joined["interval_start_ms"] = (second - 1) * 1000
+        callback(joined)
+
+    kept = [
+        tuple(pair)
+        for pair in feedback.latest["completion_feedback"]["latency_samples"]
+    ]
+    assert len(kept) == 64
+    # Half of the requests were fast, whichever came first. A draw of every
+    # other request keeps the fast ones alone, or none of them.
+    assert 20 <= kept.count(fast) <= 44
 
 
 def test_telemetry_sampled_less_often_is_refused(agent_client):
@@ -711,16 +746,22 @@ def slow_search(stub_perf_model):
     plugin = policy_engines.BuiltinMpcPropose(planner, capabilities(), VirtualClock())
     plugin.on_completion_feedback(sample(0))
     searching, finish = threading.Event(), threading.Event()
+    booked = []
 
     async def search(tick, _tick_input):
         searching.set()
         finish.wait(timeout=10)
-        return PlannerEffects(scale_to=ScalingDecision(num_decode=3))
+        effects = PlannerEffects(scale_to=ScalingDecision(num_decode=3))
+        return effects, lambda: booked.append(tick.at_s)
 
-    plugin._policy().tick = search
+    plugin._policy().decide = search
     request = ProposeStageRequest(context=PipelineContext())
     return SimpleNamespace(
-        plugin=plugin, request=request, searching=searching, finish=finish
+        plugin=plugin,
+        request=request,
+        searching=searching,
+        finish=finish,
+        booked=booked,
     )
 
 
@@ -760,12 +801,117 @@ async def test_an_mpc_decision_that_comes_too_late_is_not_applied(slow_search):
 
     slow_search.finish.set()
     await asyncio.wait_for(asyncio.wrap_future(plugin._search), timeout=5)
-    # Its decision was dropped; the tick after it decides again.
+    # Its decision was dropped, and the controller did not book it; the tick
+    # after it decides again.
+    assert slow_search.booked == []
     slow_search.searching.clear()
     response = await plugin.Propose(request)
     await plugin.shutdown()
     assert slow_search.searching.is_set()
     assert [target.replicas for target in response.override.targets] == [3]
+    assert len(slow_search.booked) == 1
+
+
+def mpc_request(requests, *, disagg=False):
+    """What a tick proposes on that saw ``requests`` in 15 s on one worker
+    of each pool."""
+    return ProposeStageRequest(
+        context=PipelineContext(
+            observations=ObservationData(
+                traffic=TrafficMetrics(
+                    duration_s=15.0, num_req=requests, isl=512, osl=128
+                ),
+                workers=WorkerState(
+                    ready_decode=1,
+                    expected_decode=1,
+                    ready_prefill=1 if disagg else None,
+                    expected_prefill=1 if disagg else None,
+                ),
+            )
+        )
+    )
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+async def test_the_tick_after_a_late_mpc_decision_plans_as_if_it_was_not_made(
+    stub_perf_model, mode
+):
+    disagg = mode == "disagg"
+    planner = config(
+        mode=mode,
+        ais_perf_model=PERF_MODEL,
+        mpc_scaling={
+            **MPC,
+            "cold_start_seconds": 30.0,
+            "adjustment_interval_seconds": 15,
+        },
+    )
+
+    async def proposal_at_45s(*, timed_out):
+        """The fleet proposed at 45 s. The tick at 30 s chose to add workers,
+        and that decision was not applied: its search outlived the call's
+        deadline, or the controller never booked it."""
+        clock = VirtualClock(start_now=30.0)
+        plugin = policy_engines.BuiltinMpcPropose(planner, capabilities(disagg), clock)
+        for at in range(0, 35, 5):
+            plugin.on_completion_feedback(
+                sample(
+                    at,
+                    p=int(disagg),
+                    completed=8 * at,
+                    good=8 * at,
+                    pairs=[(60.0, 12.0)] * 10,
+                )
+            )
+        controller = plugin._policy()
+        decide, finish = controller.decide, threading.Event()
+
+        async def outlives_its_call(tick, tick_input):
+            finish.wait(timeout=10)
+            return await decide(tick, tick_input)
+
+        async def never_booked(tick, tick_input):
+            effects, _ = await decide(tick, tick_input)
+            return effects, lambda: None
+
+        if timed_out:
+            controller.decide = outlives_its_call
+            call = InProcessTransport(plugin.plugin_id, plugin, timeout_seconds=0.05)
+            with pytest.raises(PluginTimeoutError):
+                await call.call("Propose", mpc_request(240.0, disagg=disagg))
+            finish.set()
+            await asyncio.wait_for(asyncio.wrap_future(plugin._search), timeout=5)
+        else:
+            controller.decide = never_booked
+            dropped = await plugin.Propose(mpc_request(240.0, disagg=disagg))
+            assert max(target.replicas for target in dropped.override.targets) > 1
+        controller.decide = decide
+        # The fleet serves on, slower than the controller modelled it.
+        for at in (35, 40, 45):
+            measured = sample(
+                at,
+                p=int(disagg),
+                completed=8 * at,
+                good=240,
+                pairs=[(150.0, 12.0)] * 10,
+            )
+            measured["traffic"]["avg_ttft_ms"] = 150.0
+            plugin.on_completion_feedback(measured)
+        clock.advance(15.0)
+        response = await plugin.Propose(mpc_request(117.0, disagg=disagg))
+        await plugin.shutdown()
+        return [
+            (target.sub_component_type, target.replicas)
+            for target in response.override.targets
+        ]
+
+    # A booked decision would hold the controller's latency level through the
+    # cold start of workers that never started, and this tick would plan
+    # without the latencies measured since.
+    assert await proposal_at_45s(timed_out=True) == await proposal_at_45s(
+        timed_out=False
+    )
 
 
 def test_a_rank_that_has_not_reported_again_keeps_its_frame(stub_perf_model):
@@ -1407,6 +1553,16 @@ def test_replay_counts_a_completion_that_produced_no_token():
     assert (first.ended, first.completed) == (20, 20)
     # The latencies still stand for the five requests that had one.
     assert sum(first.ttft_buckets) == 5
+    # The policy's feedback counts all 20 as completed, and as good only
+    # those of the five that met the objectives.
+    feedback = FrontendFeedback(
+        ttft_ms=500.0, itl_ms=50.0, prefill_gpus=0, decode_gpus=8
+    )
+    feedback.observe_fleet(0.0, WorkerCounts(ready_num_decode=1))
+    _, counted = feedback.samples(feeder.signals, 0.0)
+    counters = counted["completion_feedback"]
+    assert (counters["completed_requests"], counters["good_requests"]) == (20, 5)
+    assert counters["latency_population"] == 5
 
 
 # ---- the live host --------------------------------------------------------- #

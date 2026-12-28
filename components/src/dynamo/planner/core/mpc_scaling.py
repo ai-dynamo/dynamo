@@ -34,7 +34,7 @@ import abc
 import logging
 import math
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from dynamo.planner.core.fleet_signals import (
@@ -1443,8 +1443,23 @@ class MPCAutoscaler:
     async def tick(
         self, scheduled_tick: ScheduledTick, tick_input: TickInput
     ) -> PlannerEffects:
+        effects, book = await self.decide(scheduled_tick, tick_input)
+        book()
+        return effects
+
+    async def decide(
+        self, scheduled_tick: ScheduledTick, tick_input: TickInput
+    ) -> tuple[PlannerEffects, Callable[[], None]]:
+        """The fleet for this tick, and the call that books it.
+
+        The tick's observations are taken in here. What follows from the
+        decision itself is entered by the returned call alone: the orders of
+        the workers it adds, the hold on calibration while the fleet changes,
+        the scale-down credit it spends. A decision that is not applied is
+        not booked, and the ticks after it plan as if it had not been made.
+        """
         if self._mode == "disagg":
-            return await self._tick_disagg(scheduled_tick, tick_input)
+            return self._decide_disagg(scheduled_tick, tick_input)
         t_s = scheduled_tick.at_s
         wc = tick_input.worker_counts
         traffic = tick_input.traffic
@@ -1464,7 +1479,7 @@ class MPCAutoscaler:
 
         observed_rps = self._observe_traffic(traffic)
         if not self._traffic_observed:
-            return self._effects(t_s, None, expected)
+            return self._effects(t_s, None, expected), self._booking(t_s, [])
 
         # None (no rank reported) counts as no observed backlog.
         queue_depth = aggregate_queue_depth(fpm, pool="all") or 0
@@ -1578,15 +1593,36 @@ class MPCAutoscaler:
             )
         best_action = max(best_action, reactive_floor, self._min_replicas)
         best_action = min(best_action, self._max_replicas)
-        if best_action != expected:
-            book.downsize_ticks = 0
-            book.down_credit = 0.0
+        return (
+            self._effects(t_s, None, best_action),
+            self._booking(t_s, [(book, expected, best_action)]),
+        )
+
+    def _booking(
+        self, t_s: float, pools: list[tuple[_PoolBook, int, int]]
+    ) -> Callable[[], None]:
+        """The call that books a decision. ``pools`` holds the order book,
+        the fleet and the target of each pool, the decode pool last."""
+        changed = [book for book, fleet, target in pools if target != fleet]
+        hold_until = None
+        if changed:
             # Added workers join the fleet in service after the cold start.
-            joins = self._cold_start_s if best_action > expected else 0.0
-            self._hold_until = t_s + joins + self._residence_s()
-        book.book(t_s, best_action)
-        self._current_replicas = best_action
-        return self._effects(t_s, None, best_action)
+            adds = any(target > fleet for _, fleet, target in pools)
+            joins = self._cold_start_s if adds else 0.0
+            hold_until = t_s + joins + self._residence_s()
+
+        def book_decision() -> None:
+            for book in changed:
+                book.downsize_ticks = 0
+                book.down_credit = 0.0
+            if hold_until is not None:
+                self._hold_until = hold_until
+            for book, _, target in pools:
+                book.book(t_s, target)
+            if pools:
+                self._current_replicas = pools[-1][2]
+
+        return book_decision
 
     # ---- disaggregated pools ------------------------------------ #
 
@@ -2100,9 +2136,9 @@ class MPCAutoscaler:
         new_good = sum(s * self._good_fraction(t, i) for _, t, s, i in after)
         return after[-1][0] < before[-1][0] - 0.5 or new_good > old_good * 1.05 + 1e-6
 
-    async def _tick_disagg(
+    def _decide_disagg(
         self, scheduled_tick: ScheduledTick, tick_input: TickInput
-    ) -> PlannerEffects:
+    ) -> tuple[PlannerEffects, Callable[[], None]]:
         t_s = scheduled_tick.at_s
         wc = tick_input.worker_counts
         fpm = tick_input.fpm_observations
@@ -2122,7 +2158,7 @@ class MPCAutoscaler:
 
         observed_rps = self._observe_traffic(tick_input.traffic)
         if not self._traffic_observed:
-            return self._effects(t_s, exp_p, exp_d)
+            return self._effects(t_s, exp_p, exp_d), self._booking(t_s, [])
         # None (no rank reported) counts as no observed backlog.
         q_p = aggregate_queue_depth(fpm, pool="prefill") or 0
         q_d = aggregate_queue_depth(fpm, pool="decode") or 0
@@ -2276,21 +2312,12 @@ class MPCAutoscaler:
                     ),
                 )
         n_p, n_d = best
-        if n_p != exp_p:
-            self._book_p.downsize_ticks = 0
-        if n_d != exp_d:
-            self._book_d.downsize_ticks = 0
-        if (n_p, n_d) != (exp_p, exp_d):
-            joins = self._cold_start_s if n_p > exp_p or n_d > exp_d else 0.0
-            self._hold_until = t_s + joins + self._residence_s()
-        if n_p != exp_p:
-            self._book_p.down_credit = 0.0
-        if n_d != exp_d:
-            self._book_d.down_credit = 0.0
-        self._book_p.book(t_s, n_p)
-        self._book_d.book(t_s, n_d)
-        self._current_replicas = n_d
-        return self._effects(t_s, n_p, n_d)
+        return (
+            self._effects(t_s, n_p, n_d),
+            self._booking(
+                t_s, [(self._book_p, exp_p, n_p), (self._book_d, exp_d, n_d)]
+            ),
+        )
 
     async def shutdown(self) -> None:
         return None

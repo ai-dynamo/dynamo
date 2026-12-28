@@ -306,7 +306,9 @@ Requirements and limits:
   Prometheus, and replay emulates them. The share of requests within an
   objective is read from the histogram bucket that holds it, so its resolution is the bucket
   width of the frontend (`DYN_METRICS_TTFT_*`, `DYN_METRICS_ITL_*`); the ITL share counts token
-  gaps, not requests. Prometheus must scrape the frontend every 5 seconds
+  gaps, not requests. A request that completes without an output token counts as completed and
+  meets no objective: the shares apply to the completions that produced a first token, which
+  are counted against the TTFT observations. Prometheus must scrape the frontend every 5 seconds
   (`burst_scaling.signals.scrape_interval_seconds`), and a scrape is read one scrape later
   (`lag_scrapes: 1`). While the newest sample is older than 10 seconds when the series are
   read, the policy holds the fleet; `burst_scaling.signals.max_staleness_seconds` does not
@@ -342,7 +344,8 @@ Requirements and limits:
 - The MPC searches the candidate fleets on a thread of its own, so a long search (many fleets,
   a long `cold_start_seconds`) does not block the Planner. A decision that is not ready when the
   pipeline's deadline passes is not applied, and the ticks that follow hold the fleet until that
-  search has ended.
+  search has ended. The controller does not record that decision, so the next search plans from
+  the fleet in service.
 - The sections are fixed at startup. A runtime change of the GPU budget, the minimum endpoints,
   or the SLA targets builds the policy again: it applies from the next decision, and a policy
   on frontend feedback first waits for the scrapes that begin after the change. A minimum above

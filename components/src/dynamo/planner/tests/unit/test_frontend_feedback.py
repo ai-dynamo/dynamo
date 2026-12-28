@@ -87,6 +87,42 @@ def test_a_stream_that_failed_is_ended_and_not_completed():
     assert counters["completed_requests"] == counters["good_requests"] == 8
 
 
+def test_a_completion_without_an_output_token_is_completed_and_not_good():
+    series, translator = signals(), feedback()
+    # No request of the first scrape produced a token. In the second one ten
+    # did, all within the objectives, and ten more did not.
+    series.add_ended(5, 40, 40)
+    scrape(series, 10, ttfts_s=[0.2] * 10)
+    series.add_ended(10, 10, 10)
+
+    emitted = run(series, translator, 15)
+
+    (_, without), (mixed,) = emitted[10], emitted[15]
+    counters = without["completion_feedback"]
+    assert (counters["completed_requests"], counters["good_requests"]) == (40, 0)
+    assert (counters["latency_samples"], counters["latency_population"]) == ([], 0)
+    # The counters are cumulative: 20 more completed, and ten of them are good.
+    counters = mixed["completion_feedback"]
+    assert (counters["completed_requests"], counters["good_requests"]) == (60, 10)
+    assert len(counters["latency_samples"]) == counters["latency_population"] == 10
+
+
+def test_a_first_token_counts_for_a_completion_of_a_later_scrape():
+    series, translator = signals(), feedback()
+    # Ten streams get their first token in one scrape and complete two
+    # scrapes later, as a live frontend observes a long answer.
+    for _ in range(10):
+        series.observe("ttft", 5, 0.2)
+        series.add_mean("ttft", 5, 1, 0.2)
+    scrape(series, 15, completed=10)
+
+    emitted = run(series, translator, 20)
+
+    counters = emitted[20][-1]["completion_feedback"]
+    assert (counters["completed_requests"], counters["good_requests"]) == (10, 10)
+    assert counters["latency_population"] == 10
+
+
 def test_the_policies_reader_takes_the_samples():
     series, translator = signals(), feedback()
     reader = OutcomeFeedback(slo=SLO)

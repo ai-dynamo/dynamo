@@ -22,8 +22,14 @@ mean ITL. What it gives approximately:
   histogram, which the frontend observes per token and not per request: it
   is the share of token gaps within the objective, so a long answer counts
   for more than a short one;
-* the requests that met both objectives are the completed ones times both
-  shares;
+* a request that completed without an output token has no latencies and
+  met no objective. The frontend observes a TTFT at every first token, so
+  the completions that produced one are counted against those
+  observations: a completion is one of them while a first token observed up
+  to its scrape is not yet matched to an earlier completion. A stream that
+  failed after its first token leaves that token to a later completion;
+* the requests that met both objectives are the completions that produced
+  a first token times both shares;
 * the latency pairs are synthesized: each objective gets the measured mean
   and the share above, so the pairs hold what the scrape knows and no more;
 * GPU-seconds are integrated from the worker counts the planner observes.
@@ -172,6 +178,8 @@ class FrontendFeedback:
         self._typical_itl_ms: Optional[float] = None
         self._mean_ttft_ms: Optional[float] = None
         self._mean_itl_ms: Optional[float] = None
+        # First tokens observed and not yet matched to a completion.
+        self._first_tokens = 0.0
         # (planner time, cumulative GPU-seconds) at every fleet observation.
         self._gpu_seconds: deque[tuple[float, float]] = deque()
         # (ready, starting, draining) workers of each pool.
@@ -363,14 +371,19 @@ class FrontendFeedback:
             self._mean_itl_ms = scrape.itl_sum_s / scrape.itl_count * 1000.0
         completed = self._whole("completed", scrape.completed)
         failed = self._whole("failed", max(0.0, scrape.ended - scrape.completed))
+        # The shares and the latency pairs are those of the completions that
+        # produced a first token; the others count as completed alone.
+        self._first_tokens += observed
+        with_token = min(completed, math.floor(self._first_tokens + 1e-9))
+        self._first_tokens -= with_token
         good = self._whole(
-            "good", completed * self._ttft_share * self._itl_share, limit=completed
+            "good", with_token * self._ttft_share * self._itl_share, limit=with_token
         )
         self._completed += completed
         self._terminal += completed + failed
         self._good += good
         sample = self._sample("periodic", start_s, end_s)
-        pairs = self._latency_pairs(scrape, completed)
+        pairs = self._latency_pairs(scrape, with_token)
         if observed > 0 and self._mean_ttft_ms is not None:
             sample["traffic"].update(
                 avg_ttft_ms=self._mean_ttft_ms, ttft_count=round(observed)
@@ -380,7 +393,7 @@ class FrontendFeedback:
                 avg_itl_ms=self._mean_itl_ms, itl_count=round(scrape.itl_count)
             )
         sample["completion_feedback"].update(
-            latency_samples=pairs, latency_population=max(completed, len(pairs))
+            latency_samples=pairs, latency_population=max(with_token, len(pairs))
         )
         return sample
 

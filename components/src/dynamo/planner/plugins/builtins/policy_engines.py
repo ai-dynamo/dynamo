@@ -24,9 +24,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from pathlib import Path
-from typing import Any, Literal, Mapping, Optional
+from typing import Any, Callable, Literal, Mapping, Optional
 
 from dynamo.common.ais_perf_model import engine_perf_config
 from dynamo.common.forward_pass_metrics import ForwardPassMetrics
@@ -76,8 +77,11 @@ def _joined_pairs(samples: list[Mapping[str, Any]]) -> list[Any]:
     """At most ``MAX_PAIRS`` latency pairs for the requests of ``samples``
     together. The pairs of a sample stand for its ``latency_population``
     requests, so a pair of a busy interval counts for more requests than one
-    of a quiet interval: the pairs are drawn at even steps through the
-    requests they stand for."""
+    of a quiet interval. The requests the pairs stand for are cut into as
+    many equal parts as pairs are drawn, and one pair is drawn at a random
+    place of each part: a draw at even steps would follow a pattern that
+    repeats in the requests and keep one side of it. The places are seeded
+    with the interval's start, so the same samples give the same pairs."""
     weighted: list[tuple[Any, float]] = []
     for sample in samples:
         feedback = sample["completion_feedback"]
@@ -92,12 +96,17 @@ def _joined_pairs(samples: list[Mapping[str, Any]]) -> list[Any]:
         return [pair for pair, _ in weighted]
     count = min(MAX_PAIRS, len(weighted))
     step = sum(weights) / count
+    places = random.Random(int(samples[0]["interval_start_ms"]))
+    place = places.random() * step
     drawn: list[Any] = []
     reached = 0.0
     for pair, weight in weighted:
         reached += weight
-        while len(drawn) < count and (len(drawn) + 0.5) * step < reached:
+        while len(drawn) < count and place < reached:
             drawn.append(pair)
+            place = (len(drawn) + places.random()) * step
+    # A place within rounding of the end belongs to the last pair.
+    drawn.extend([weighted[-1][0]] * (count - len(drawn)))
     return drawn
 
 
@@ -499,7 +508,7 @@ class BuiltinMpcPropose(_PolicyEnginePropose):
         self._solver = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="mpc-scaling"
         )
-        self._search: Optional[Future[PlannerEffects]] = None
+        self._search: Optional[Future[tuple[PlannerEffects, Callable[[], None]]]] = None
 
     def _searching(self) -> bool:
         return self._search is not None and not self._search.done()
@@ -513,8 +522,14 @@ class BuiltinMpcPropose(_PolicyEnginePropose):
 
     async def _decide(self, tick: ScheduledTick, tick_input: TickInput) -> Any:
         policy = self._policy()
-        self._search = self._solver.submit(asyncio.run, policy.tick(tick, tick_input))
-        return await asyncio.wrap_future(self._search)
+        self._search = self._solver.submit(asyncio.run, policy.decide(tick, tick_input))
+        effects, book = await asyncio.wrap_future(self._search)
+        # Only a search that ended within the call's deadline gets here, and
+        # only its decision is booked: one the pipeline gave up on would
+        # otherwise leave the controller planning around workers that were
+        # never ordered.
+        book()
+        return effects
 
     def _deliver(self, sample: Mapping[str, Any]) -> None:
         # Feedback changes what a search reads: it waits for one to end.
