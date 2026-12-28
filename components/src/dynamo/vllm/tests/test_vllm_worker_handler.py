@@ -3592,19 +3592,18 @@ class TestRLAdminRouteHardening:
         )
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("paused", [False, True])
-    async def test_flush_cache_clears_connector_only_when_paused(self, paused):
+    async def test_unpaused_flush_cache_keeps_connector(self):
         # Connector resets need generation paused; an unpaused flush stays
-        # local-only, as before.
+        # local-only, as before. test_cache_invalidation_clears_connector_tiers
+        # covers the paused flush.
         handler = self._make_rl_handler()
-        handler._paused = paused
 
         response = await handler.flush_cache({})
 
         assert response["status"] == "ok"
         handler.engine_client.reset_prefix_cache.assert_awaited_once()
         kwargs = handler.engine_client.reset_prefix_cache.await_args.kwargs
-        assert kwargs.get("reset_connector", False) is paused
+        assert kwargs.get("reset_connector", False) is False
 
     @staticmethod
     def _make_rl_handler():
