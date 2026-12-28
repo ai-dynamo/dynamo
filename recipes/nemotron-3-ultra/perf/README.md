@@ -30,6 +30,8 @@ kubectl set env --local -f "${PERF_DIR}/perf.yaml" -o yaml \
   DGD_NAME="${DGD_NAME}" ENDPOINT="${BENCH_SERVICE}:8000" \
   CONTEXT=256k CONCURRENCY=96 GPU_COUNT=8 WORKER_REPLICAS=2 | \
   kubectl create -n "${NAMESPACE}" -f -
+kubectl wait -n "${NAMESPACE}" --for=condition=Ready pod \
+  -l app.kubernetes.io/name=perf-nemotron-ultra --timeout=15m
 kubectl logs -n "${NAMESPACE}" -f job/perf-nemotron-ultra
 ```
 
