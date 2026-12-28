@@ -325,18 +325,22 @@ and run as a non-root user.
 
 ## LPX Client Identity
 
-For every LPX DynamoGraphDeployment (DGD), the operator creates Secret
-`lpx-id-<DGD UID>` once. The DGD owns it, it is immutable, and the operator never
-rewrites it or adopts a Secret the DGD does not control. It holds:
+For each LPX DynamoGraphDeployment (DGD), the operator creates an immutable
+Secret named `lpx-id-<DGD UID>`. The DGD owns the Secret. The operator never
+rewrites it or adopts a Secret that the DGD does not control.
 
-- `client.key` and `client.pem`: an Ed25519 key and a self-signed client certificate
-  (client authentication only, not a CA, valid for 10 years). Only the `main`
-  container of agent Pods mounts them, read-only at `/etc/lpx/identity`, together with
-  the optional platform CA from Secret `lpx-server-ca`. Agent Pods also publish the certificate in the annotation
-  `lpx.nvidia.com/client-cert`, so software on the LPU node can authenticate them.
-- `private.key` and `private.key.pub`: the DGD's own SSH key pair. It replaces the
-  cluster-wide MPI SSH Secret in the DGD's LPX Pods, so one DGD's key does not open
-  another DGD's Pods.
+New Secrets contain only the Ed25519 private key (`client.key`) and the
+self-signed client certificate (`client.pem`). The certificate is valid for
+10 years and permits client authentication only. Only the `main` container
+of each agent Pod mounts these files. It mounts them read-only at
+`/etc/lpx/identity` with the optional CA bundle from `lpx-server-ca`.
+The agent Pod also publishes the certificate in the `lpx.nvidia.com/client-cert`
+annotation so that software on the LPU node can authenticate the agent.
+
+The operator leaves Secret references in LPX role templates unchanged.
+Remove references to the shared MPI SSH Secret before you upgrade.
+Pods that mount that Secret share its key. Older identity Secrets can retain
+SSH keys until Kubernetes deletes the Secret with its DGD.
 
 Treat these Secrets as credentials: in workload namespaces, do not grant tenants
 Secret read, Pod exec or Pod update.

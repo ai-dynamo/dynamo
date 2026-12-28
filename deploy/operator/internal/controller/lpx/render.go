@@ -30,13 +30,11 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
 	lpx "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
 	lpxv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx/scheduler/v1alpha1"
-	"github.com/ai-dynamo/dynamo/deploy/operator/internal/secret"
 	grovecommon "github.com/ai-dynamo/grove/operator/api/common"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
@@ -46,7 +44,7 @@ const (
 	// clientCertAnnotation publishes an agent Pod's client certificate, base64 DER.
 	clientCertAnnotation = "lpx.nvidia.com/client-cert"
 	// clientIdentityAnnotation names the identity Secret and its certificate's SHA-256 on every
-	// clique and scaling group. New keys change it, so Grove rolls every Pod onto them.
+	// clique and scaling group. Grove rolls every Pod when the certificate changes.
 	clientIdentityAnnotation = "lpx.nvidia.com/client-identity"
 	// identityVolume and identityMountPath belong to the operator in agent templates.
 	identityVolume    = "lpx-identity"
@@ -256,8 +254,6 @@ func (r *graphReconciler) renderDesiredPodCliqueSet(
 // container the DGD's client key and certificate from Secret lpx-id-<DGD UID> plus the optional
 // lpx-server-ca bundle. The Secret is created once, never rewritten and never adopted. Agent Pods
 // also publish the certificate in an annotation, so node-side software can authenticate them.
-// Secret references to the cluster-wide MPI SSH Secret in LPX Pods get the DGD's own SSH key pair
-// instead, under the same key names, so one DGD's key no longer opens another DGD's Pods.
 func (r *graphReconciler) stampClientIdentity(ctx context.Context, dgd *v1beta1.DynamoGraphDeployment, pcs *grovev1alpha1.PodCliqueSet) error {
 	name := "lpx-id-" + string(dgd.UID)
 	key := client.ObjectKey{Namespace: dgd.Namespace, Name: name}
@@ -283,14 +279,7 @@ func (r *graphReconciler) stampClientIdentity(ctx context.Context, dgd *v1beta1.
 		return fmt.Errorf("LPX client identity Secret %s/%s is not controlled by this DGD or holds no certificate", dgd.Namespace, name)
 	}
 
-	// Template items keep resolving; without items, only the SSH keys are projected.
-	sshItems := func(items []corev1.KeyToPath) []corev1.KeyToPath {
-		if len(items) > 0 {
-			return items
-		}
-		return []corev1.KeyToPath{{Key: "private.key", Path: "private.key"}, {Key: "private.key.pub", Path: "private.key.pub"}}
-	}
-	// A recreated Secret holds new keys under the same name, so the marker names the certificate too.
+	// Include the certificate in the marker because a new Secret can have the same name.
 	marker := fmt.Sprintf("%s/%x", name, sha256.Sum256(block.Bytes))
 	for i := range pcs.Spec.Template.PodCliqueScalingGroupConfigs {
 		group := &pcs.Spec.Template.PodCliqueScalingGroupConfigs[i]
@@ -308,17 +297,6 @@ func (r *graphReconciler) stampClientIdentity(ctx context.Context, dgd *v1beta1.
 			clique.Annotations = make(map[string]string)
 		}
 		clique.Annotations[clientIdentityAnnotation] = marker
-		for i := range clique.Spec.PodSpec.Volumes {
-			volume := &clique.Spec.PodSpec.Volumes[i]
-			if volume.Secret != nil && volume.Secret.SecretName == r.config.MPI.SSHSecretName {
-				volume.Secret.SecretName, volume.Secret.Items = name, sshItems(volume.Secret.Items)
-			}
-			for _, source := range ptr.Deref(volume.Projected, corev1.ProjectedVolumeSource{}).Sources {
-				if source.Secret != nil && source.Secret.Name == r.config.MPI.SSHSecretName {
-					source.Secret.Name, source.Secret.Items = name, sshItems(source.Secret.Items)
-				}
-			}
-		}
 		if clique.Annotations[lpxv1alpha1.PodRoleAnnotation] != lpxv1alpha1.PodRoleAgent {
 			// Only agents publish a certificate; one authored on any other role is dropped.
 			delete(clique.Annotations, clientCertAnnotation)
@@ -357,7 +335,7 @@ func (r *graphReconciler) stampClientIdentity(ctx context.Context, dgd *v1beta1.
 }
 
 // newClientIdentitySecret returns an Ed25519 key with its self-signed, non-CA client certificate,
-// valid from one hour ago for ten years, and an SSH key pair.
+// valid from one hour ago for ten years.
 func newClientIdentitySecret(namespace, name string) (*corev1.Secret, error) {
 	now := time.Now()
 	public, private, err := ed25519.GenerateKey(rand.Reader)
@@ -385,10 +363,6 @@ func newClientIdentitySecret(namespace, name string) (*corev1.Secret, error) {
 	if err != nil {
 		return nil, err
 	}
-	sshKey, sshPub, err := secret.GenerateSSHKeyPair()
-	if err != nil {
-		return nil, err
-	}
 	return &corev1.Secret{
 		Name: name, Namespace: namespace,
 		Type: corev1.SecretTypeOpaque,
@@ -397,9 +371,6 @@ func newClientIdentitySecret(namespace, name string) (*corev1.Secret, error) {
 		Data: map[string][]byte{
 			"client.pem": pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER}),
 			"client.key": pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}),
-			// The shared MPI SSH Secret's key names, so template items resolve unchanged.
-			"private.key":     sshKey,
-			"private.key.pub": sshPub,
 		},
 	}, nil
 }

@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -998,16 +999,18 @@ func TestStampClientIdentity(t *testing.T) {
 	dgd.UID = "dgd-uid"
 	r, desired := newPreparedLPXTestReconciler(t, registry, ctx, child, dgd)
 
-	t.Log("The first render creates the DGD's key; agents get its certificate and mount, every clique the UID")
+	t.Log("The first render creates only the client key and certificate for the DGD")
 	pcs := renderLPXTestPodCliqueSet(t, ctx, r, child, dgd, desired)
 	secret := &corev1.Secret{}
 	require.NoError(t, r.Get(ctx, client.ObjectKey{Namespace: dgd.Namespace, Name: "lpx-id-dgd-uid"}, secret))
 	require.True(t, metav1.IsControlledBy(secret, dgd))
 	require.True(t, ptr.Deref(secret.Immutable, false))
-	require.NotEmpty(t, secret.Data["private.key"])
-	require.NotEmpty(t, secret.Data["private.key.pub"])
+	require.ElementsMatch(t, []string{"client.key", "client.pem"}, slices.Collect(maps.Keys(secret.Data)))
+	require.NotEmpty(t, secret.Data["client.key"])
 	block, _ := pem.Decode(secret.Data["client.pem"])
 	require.NotNil(t, block)
+
+	t.Log("Every clique gets the UID and only agents get the certificate and mount")
 	marker := fmt.Sprintf("lpx-id-dgd-uid/%x", sha256.Sum256(block.Bytes))
 	agents := 0
 	for _, clique := range pcs.Spec.Template.Cliques {
@@ -1035,39 +1038,35 @@ func TestStampClientIdentity(t *testing.T) {
 	require.Equal(t, pcs.Spec.Template.Cliques, again.Spec.Template.Cliques)
 	require.Equal(t, pcs.Spec.Template.PodCliqueScalingGroupConfigs, again.Spec.Template.PodCliqueScalingGroupConfigs)
 
-	t.Log("References to the cluster-wide MPI SSH Secret get the DGD's own key pair; template items still resolve")
-	config := *r.config
-	config.MPI.SSHSecretName = "ssh-secret" // the fixtures' templates mount this Secret
-	r.config = &config
-	fresh, _, err := r.renderPodCliqueSet(ctx, child, dgd, []*lpx.Workload{desired.workload}, nil)
-	require.NoError(t, err)
-	custom := []corev1.KeyToPath{{Key: "private.key.pub", Path: "authorized_keys"}}
-	spec := &fresh.Spec.Template.Cliques[0].Spec.PodSpec
-	spec.Volumes = append(spec.Volumes, corev1.Volume{Name: "ssh-projected",
-		Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{{Secret: &corev1.SecretProjection{
-			Name: "ssh-secret", Items: custom}}}}})
-	require.NoError(t, r.stampClientIdentity(ctx, dgd, fresh))
-	plain := 0
-	for _, clique := range fresh.Spec.Template.Cliques {
-		for _, volume := range clique.Spec.PodSpec.Volumes {
-			if volume.Name == "ssh-secret" {
-				plain++
-				require.Equal(t, "lpx-id-dgd-uid", volume.Secret.SecretName, clique.Name)
-				require.Equal(t, []corev1.KeyToPath{{Key: "private.key", Path: "private.key"}, {Key: "private.key.pub", Path: "private.key.pub"}},
-					volume.Secret.Items, clique.Name)
-			}
-		}
-	}
-	require.Positive(t, plain)
-	index := slices.IndexFunc(spec.Volumes, func(volume corev1.Volume) bool { return volume.Name == "ssh-projected" })
-	projected := spec.Volumes[index].Projected.Sources[0].Secret
-	require.Equal(t, "lpx-id-dgd-uid", projected.Name)
-	require.Equal(t, custom, projected.Items)
-
 	t.Log("A Secret the DGD does not control is never adopted")
 	secret.OwnerReferences = nil
 	require.NoError(t, r.Update(ctx, secret))
 	require.ErrorContains(t, r.stampClientIdentity(ctx, dgd, again), "is not controlled by this DGD")
+}
+
+func TestStampClientIdentityPreservesSecretVolumes(t *testing.T) {
+	t.Log("Reference the configured MPI Secret directly and in a projected volume")
+	ctx := t.Context()
+	child, dgd, registry := newLPXTestDGD(t, lpx.PipelineSingle)
+	const name = "mpi-run-ssh-secret"
+	direct := corev1.Volume{Name: "direct", Secret: &corev1.SecretVolumeSource{SecretName: name}}
+	projected := corev1.Volume{Name: "projected", Projected: &corev1.ProjectedVolumeSource{
+		Sources: []corev1.VolumeProjection{{Secret: &corev1.SecretProjection{
+			Name: name, Items: []corev1.KeyToPath{{Key: "private.key.pub", Path: "authorized_keys"}},
+		}}},
+	}}
+	spec := &dgd.Spec.Components[0].ComponentRole(v1beta1.ComponentRoleLPXAgent).PodTemplate.Spec
+	spec.Volumes = append(spec.Volumes, *direct.DeepCopy(), *projected.DeepCopy())
+	r, desired := newPreparedLPXTestReconciler(t, registry, ctx, child, dgd)
+	r.config.MPI.SSHSecretName = name
+
+	t.Log("The agent keeps both Secret references and their key selections")
+	pcs := renderLPXTestPodCliqueSet(t, ctx, r, child, dgd, desired)
+	require.NotEmpty(t, pcs.Spec.Template.Cliques)
+	for _, clique := range pcs.Spec.Template.Cliques {
+		require.Contains(t, clique.Spec.PodSpec.Volumes, direct, clique.Name)
+		require.Contains(t, clique.Spec.PodSpec.Volumes, projected, clique.Name)
+	}
 }
 
 func TestRecreatedClientIdentityRollsEveryClique(t *testing.T) {
@@ -1077,7 +1076,7 @@ func TestRecreatedClientIdentityRollsEveryClique(t *testing.T) {
 	r, desired := newPreparedLPXTestReconciler(t, registry, ctx, child, dgd)
 	live := renderLPXTestPodCliqueSet(t, ctx, r, child, dgd, desired)
 
-	t.Log("The Secret is deleted while the workload runs; the next render generates new keys under the same name")
+	t.Log("Delete the Secret and render a new identity under the same name")
 	require.NoError(t, r.Delete(ctx, &corev1.Secret{Namespace: dgd.Namespace, Name: "lpx-id-" + string(dgd.UID)}))
 	recreated := renderLPXTestPodCliqueSet(t, ctx, r, child, dgd, desired)
 
