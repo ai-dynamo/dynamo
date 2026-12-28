@@ -331,15 +331,11 @@ get_options() {
             RUNTIME=""
     fi
 
-    # The caller's --gpus value, captured before the device branches overwrite it.
-    # xpu and rocm both assign GPUS="none" as their own bookkeeping - that is how
-    # they switch the NVIDIA runtime off - which leaves the caller's opt-out
-    # indistinguishable from the branch's by the time the device flags are built.
+    # The device branches set GPUS="none" to drop the NVIDIA runtime; keep the caller's value.
     GPUS_REQUESTED="$GPUS"
 
     # --device selects accelerator backend. cuda (default) keeps existing behaviour.
     # xpu wires Intel GPU access (/dev/dri + host render group) and disables the NVIDIA runtime.
-    # rocm wires AMD GPU access (/dev/kfd + /dev/dri + host video and render groups) and disables the NVIDIA runtime.
     DEVICE_FLAGS=""
     case "${DEVICE,,}" in
         cuda|"")
@@ -358,10 +354,7 @@ get_options() {
             GPUS="none"
             GPU_STRING=""
             RUNTIME=""
-            # Only when the caller still wants GPUs. `--device rocm --gpus none`
-            # otherwise maps /dev/kfd and /dev/dri anyway: the devices the caller
-            # just declined, and on a host that has no such nodes, a container
-            # that cannot start at all.
+            # `--gpus none` maps no AMD devices.
             if [[ "${GPUS_REQUESTED,,}" != "none" ]]; then
                 DEVICE_FLAGS="--device /dev/kfd --device /dev/dri"
                 for GPU_GROUP in video render; do

@@ -203,8 +203,11 @@ sglang:
     # gfx942;gfx950;gfx1250); Radeon needs a base built for its gfx target.
     base_image_tag: v1.0.0-rocm724-mi35x
     runtime_image_tag: v1.0.0-rocm724-mi35x
-    # NIXL as vllm.rocm.
-    nixl_ref: v1.5.2
+    # The base image's own NIXL commit (sglang v1.0.0 docker/rocm.Dockerfile):
+    # it has ai-dynamo/nixl#2371 (ROCM_IPC_MIN_ZCOPY=0, XGMI zero-copy for GPU
+    # RMA), which v1.5.2 lacks. nixl-sys 1.5.2 loads this build's libnixl_capi;
+    # the C++ API between the two only adds getXferTraceInfo.
+    nixl_ref: c656976fcd6d3b10e34ecae01bfbc399b275f574
     nixl_ucx_ref: v1.23.0-rc1
     # No baseline_sbom: rocm images are unshipped and skip the compliance stages.
   enable_media_ffmpeg: "true"

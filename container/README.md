@@ -33,13 +33,13 @@ Below is a summary of the general file structure for the framework Dockerfile st
 |  /usr/local/rustup/ | Installed via rustup-init (→ wheel_builder, dev) |
 |  /usr/local/cargo/ | Installed via rustup-init (→ wheel_builder, dev) |
 |  /usr/local/cuda/ | Inherited from BASE_IMAGE (→ wheel_builder, runtime) |
-| **STAGE: wheel_builder** | **FROM quay.io/pypa/manylinux_2_28_${ARCH_ALT}** |
+| **STAGE: wheel_builder** | **FROM quay.io/pypa/manylinux_2_28_${ARCH_ALT}** (ROCm: the upstream ROCm image) |
 |  /opt/dynamo/dist/*.whl | Built wheels (→ runtime)
-| **STAGE: nixl_builder** (XPU and CPU only) | **FROM wheel_builder_base** |
+| **STAGE: nixl_builder** (XPU, CPU and ROCm) | **FROM wheel_builder_base** |
 |  /usr/local/ucx/ | Built from source (→ runtime)
-|  /opt/intel/intel_nixl/ (XPU), /opt/nvidia/nvda_nixl/ (CPU) | Built from source (→ runtime)
+|  /opt/intel/intel_nixl/ (XPU), /opt/nvidia/nvda_nixl/ (CPU), /opt/amd/amd_nixl/ (ROCm) | Built from source (→ runtime)
 |  /opt/dynamo/dist/nixl/ | Built nixl wheels (→ runtime)
-| **STAGE: runtime** | **FROM ${RUNTIME_IMAGE} (multi-arch upstream runtime image)** |
+| **STAGE: runtime** | **FROM ${RUNTIME_IMAGE} (upstream runtime image; multi-arch, ROCm amd64 only)** |
 |  /usr/bin/nats-server | COPY from dynamo_base |
 |  /usr/local/bin/etcd/ | COPY from dynamo_base |
 |  /opt/dynamo/wheelhouse/ | COPY from wheel_builder |

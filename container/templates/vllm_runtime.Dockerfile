@@ -286,11 +286,8 @@ RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.
 {% endif %}
 
 {% if device == "rocm" -%}
-{# vLLM imports nixl_rocm directly on ROCm (vllm/distributed/nixl_utils.py,
-   _get_nixl_package_name); Dynamo's own code imports `nixl`, which the meta
-   wheel resolves to nixl_rocm. Assert both, and that no CUDA NIXL sneaked in:
-   two NIXL pybind11 extensions in one interpreter abort with
-   'nixl_thread_sync_t is already registered'. -#}
+{# vLLM imports nixl_rocm directly (vllm/distributed/nixl_utils.py); Dynamo
+   imports `nixl`, which the meta wheel resolves to nixl_rocm. -#}
 RUN python3 -c "import importlib.util, sys; sys.exit('nixl_rocm not importable -- check -Dwheel_variant=rocm in nixl_builder') if importlib.util.find_spec('nixl_rocm') is None else None" && \
     python3 -c "import importlib.util, sys; sys.exit('nixl_cu12/nixl_cu13 must not be co-installed with nixl_rocm') if any(importlib.util.find_spec(m) for m in ('nixl_cu12', 'nixl_cu13')) else None" && \
     python3 -c "import inspect, sys, vllm.distributed.nixl_utils as u; src = inspect.getsource(u._get_nixl_package_name); sys.exit('this vLLM does not import nixl_rocm on ROCm: ' + src) if '\"nixl_rocm\"' not in src else print('vLLM imports nixl_rocm on ROCm: OK')" && \

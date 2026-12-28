@@ -166,14 +166,20 @@ ${LD_LIBRARY_PATH:-}
 {% endif %}
 
 {% if device == "rocm" -%}
-# ROCm builds NIXL from source in nixl_builder (the upstream lmsysorg/sglang
-# ROCm image ships no NIXL), so install that wheel here, for every target (dev
-# and local-dev too, as in the vLLM template), for the disaggregated KV transport. SGLang imports `nixl`; the meta wheel (>= v1.5.2) resolves it to
-# nixl_rocm when no CUDA is found. LD_LIBRARY_PATH above points at the native libs.
+# The base image installs its own NIXL (distribution nixl-cu12, module nixl_rocm)
+# and links site-packages/nixl -> nixl_rocm. Installing the meta wheel through
+# that link would overwrite nixl_rocm with the dispatcher, so drop both first.
+# Every target needs NIXL for the disaggregated KV transport.
 RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
     export PIP_CACHE_DIR=/root/.cache/pip && \
+    SITE="$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')" && \
+    if [ -L "$SITE/nixl" ]; then rm "$SITE/nixl"; fi && \
+    if pip show nixl-cu12 >/dev/null 2>&1; then \
+        pip uninstall -y --break-system-packages nixl-cu12; \
+    fi && \
     pip install --break-system-packages --no-deps \
         /opt/dynamo/wheelhouse/nixl/nixl*.whl && \
+    test ! -L "$SITE/nixl" && \
     python3 -c "import importlib.util, sys; sys.exit('nixl_cu12/nixl_cu13 must not be co-installed with nixl_rocm') if any(importlib.util.find_spec(m) for m in ('nixl_cu12', 'nixl_cu13')) else None" && \
     python3 -c "from nixl._api import nixl_agent; from nixl_rocm._api import nixl_agent as direct; assert nixl_agent is direct, 'nixl meta does not resolve to nixl_rocm'; print('nixl -> nixl_rocm: OK')"
 
@@ -571,8 +577,7 @@ CMD []
    already skips them, and their pre_runtime carries no dynamo venv to scan.
    Also skipped for rocm: the third-party accelerator runtime image is not part
    of an NVIDIA release and its vendored packages are not covered by this
-   policy's overrides. Only the compliance stage is skipped; the final runtime
-   stage below is still emitted. #}
+   policy's overrides. #}
 {% if target not in ("dev", "local-dev") and device != "rocm" %}
 {% include "templates/compliance.Dockerfile" %}
 {% endif %}
