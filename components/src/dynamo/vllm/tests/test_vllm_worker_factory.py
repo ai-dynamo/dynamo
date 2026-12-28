@@ -73,6 +73,7 @@ def _make_config(**overrides) -> Mock:
         "gms_shadow_mode": False,
         "realtime": False,
         "classify_worker": False,
+        "fpm_trace": False,
     }
     defaults.update(overrides)
     return Mock(**defaults)
@@ -1664,6 +1665,7 @@ def _assert_not_served(endpoint: Mock) -> None:
 async def test_ray_startup_uses_remote_kv_publisher_endpoints(
     path, startup, restore_path_stubs, monkeypatch
 ):
+    monkeypatch.delenv("DYN_FORWARDPASS_METRIC_PORT", raising=False)
     snapshot, engine_client = _restore_snapshot_engine()
     engine_setup, _stat_logger = snapshot
     vllm_config = engine_setup[1]
