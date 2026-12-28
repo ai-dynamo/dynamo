@@ -370,10 +370,21 @@ def _pick_thorough_best_config(
     """Dispatch to pick_autoscale / pick_load_match / pick_default, return result dict."""
     if picking_mode == "autoscale":
         return pick_autoscale(prefill_df, decode_df, target_ttft, target_tpot)
-    elif picking_mode == "load_match":
-        disagg_df = _layouts_within_budget(
-            build_disagg_df_from_static(prefill_df, decode_df), total_gpus
+
+    disagg_df = build_disagg_df_from_static(prefill_df, decode_df)
+    if request_latency is None and not disagg_df.empty:
+        # The pickers assume the sweep enforced TTFT. Keep their best-effort
+        # fallback when no measured pair meets both targets within budget.
+        meets_sla = (disagg_df["ttft"] <= target_ttft) & (
+            disagg_df["tpot"] <= target_tpot
         )
+        if total_gpus:
+            meets_sla &= disagg_df["num_total_gpus"] <= total_gpus
+        if meets_sla.any():
+            disagg_df = disagg_df[meets_sla].reset_index(drop=True)
+
+    if picking_mode == "load_match":
+        disagg_df = _layouts_within_budget(disagg_df, total_gpus)
         lm_kwargs: dict = {
             "pareto_df": disagg_df,
             "serving_mode": "disagg",
@@ -391,7 +402,6 @@ def _pick_thorough_best_config(
             lm_kwargs["max_total_gpus"] = total_gpus
         return pick_load_match(**lm_kwargs)
     else:
-        disagg_df = build_disagg_df_from_static(prefill_df, decode_df)
         pk_kwargs: dict = {
             "pareto_df": disagg_df,
             "total_gpus": total_gpus,
