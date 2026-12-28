@@ -3858,6 +3858,24 @@ def test_prefill_cache_fit_accounts_for_sliding_window_hits(bounded_replay):
     ) is (not bounded_replay)
 
 
+def test_prefill_seed_budget_skips_rows_without_cached_tokens():
+    stub = _prefill_grid_stub(block_size=128, num_gpu_blocks=94)
+    stub.max_model_len = 16384
+    stub.max_num_scheduled_tokens = 128
+    stub.kv_cache_manager.coordinator = SimpleNamespace(
+        single_type_managers=[
+            SimpleNamespace(block_size=128),
+            SimpleNamespace(block_size=128, mamba_cache_mode="align"),
+        ]
+    )
+    rows = [[16, 8192], [16, 0], [16, 0], [16, 0]]
+
+    # 66 seed blocks for the only prefix, 12 new blocks and 12 reserve blocks.
+    assert stub._bench_prefill_point_feasible(64, 4, 8192, rows=rows)
+    stub.cache_config.num_gpu_blocks = 90
+    assert not stub._bench_prefill_point_feasible(64, 4, 8192, rows=rows)
+
+
 def test_prefill_schedule_mismatch_retires_requests_and_waits_for_frees():
     stub = _prefill_grid_stub()
     point = BenchmarkPoint(point_type="prefill", total_prefill_tokens=8, batch_size=2)

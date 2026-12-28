@@ -4414,6 +4414,7 @@ class InstrumentedScheduler(AsyncScheduler):
             seed_prompt_counts = [
                 (self._bench_seed_prompt_len(kv_read_tokens), count)
                 for (_, kv_read_tokens), count in prompt_counts.items()
+                if kv_read_tokens > 0
             ]
             if any(
                 prompt_len + 1 > max_model_len for prompt_len, _ in seed_prompt_counts
