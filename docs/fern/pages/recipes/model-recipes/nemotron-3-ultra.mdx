@@ -82,22 +82,44 @@ placement before applying a manifest.
 
 ## Prepare the model cache
 
-To reproduce the GB300 run, set `MODEL_REVISION` in the download Job to
-`02462641f13d3af838b904f48195b9bb8a1e4ebc` before populating the cache.
-
-Create and populate the model cache, then validate the model view before deployment:
+Select the GPU for the download and deployment steps. Run the commands from the repository root
+in the same shell.
 
 ```bash
-# Edit storageClassName in model-cache.yaml first.
-kubectl apply -f recipes/nemotron-3-ultra/model-cache/model-cache.yaml -n ${NAMESPACE}
+GPU=gb300   # b200, gb200, gb300, or h200
+CACHE_DIR=recipes/nemotron-3-ultra/model-cache
+```
 
-kubectl apply -f recipes/nemotron-3-ultra/model-cache/model-download.yaml -n ${NAMESPACE}
-kubectl wait --for=condition=Complete \
-  job/nemotron-ultra-model-download -n ${NAMESPACE} --timeout=12h
+If `shared-model-cache` already exists, skip PVC creation. Otherwise, set `storageClassName`
+in `model-cache.yaml` before applying it.
 
-kubectl apply -f recipes/nemotron-3-ultra/model-cache/model-validate.yaml -n ${NAMESPACE}
+```bash
+kubectl apply -f "${CACHE_DIR}/model-cache.yaml" -n "${NAMESPACE}"
+```
+
+Skip the download if the cache already contains the required revision. For a fresh cache,
+the following command pins the checkpoint used for the GB300 256K benchmark and uses the
+default download Job for B200, GB200, and H200.
+
+```bash
+if [ "${GPU}" = gb300 ]; then
+  kubectl set env --local -f "${CACHE_DIR}/model-download.yaml" -o yaml \
+    MODEL_REVISION=02462641f13d3af838b904f48195b9bb8a1e4ebc | \
+    kubectl apply -n "${NAMESPACE}" -f -
+else
+  kubectl apply -f "${CACHE_DIR}/model-download.yaml" -n "${NAMESPACE}"
+fi
 kubectl wait --for=condition=Complete \
-  job/nemotron-ultra-model-validate -n ${NAMESPACE} --timeout=30m
+  job/nemotron-ultra-model-download -n "${NAMESPACE}" --timeout=12h
+```
+
+Validate the model files before deployment. The validation Job checks the required files
+but does not verify the checkpoint revision.
+
+```bash
+kubectl apply -f "${CACHE_DIR}/model-validate.yaml" -n "${NAMESPACE}"
+kubectl wait --for=condition=Complete \
+  job/nemotron-ultra-model-validate -n "${NAMESPACE}" --timeout=30m
 ```
 
 The runtime image and model weights are decoupled. The download Job writes the checkpoint to the
@@ -105,10 +127,9 @@ PVC; the deployment pods mount that validated model view.
 
 ## Deploy
 
-Deploy an aggregated profile. For GB300, set `GPU=gb300` and `CONTEXT=256K`.
+Deploy an aggregated profile using the GPU selected above. GB300 supports 256K only.
 
 ```bash
-GPU=h200       # b200, gb200, gb300, or h200
 CONTEXT=256K   # 256K only for GB300, otherwise 256K or 1M
 PROFILE=agg-${GPU}-agentic-${CONTEXT}-kv-router
 
