@@ -968,9 +968,11 @@ export const RESEARCH_PAPERS: ResearchPaper[] = [
 ];
 
 /**
- * Citations: papers that cite Dynamo in their related work or bibliography
- * without building on it. Listed so readers can find adjacent work. Tagged
- * from each paper's own title and abstract, not from how it cites Dynamo.
+ * Citations: papers that cite or mention Dynamo, or another product in its
+ * ecosystem such as vLLM or SGLang, without building on Dynamo. A paper does
+ * not have to name Dynamo or NIXL to be listed. Listed so readers can find
+ * adjacent work. Tagged from each paper's own title and abstract, not from how
+ * it mentions those products.
  */
 export const CITING_PAPERS: ResearchPaper[] = [
   {
