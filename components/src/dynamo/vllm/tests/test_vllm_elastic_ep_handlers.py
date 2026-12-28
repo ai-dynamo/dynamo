@@ -23,7 +23,7 @@ pytest.importorskip("vllm.config")
 
 from vllm.v1.engine.exceptions import EngineDeadError  # noqa: E402
 
-from dynamo.llm.exceptions import InvalidArgument
+from dynamo.llm.exceptions import HttpError
 from dynamo.vllm.handlers import BaseWorkerHandler  # noqa: E402
 
 pytestmark = [
@@ -352,9 +352,10 @@ def test_scale_success(prev_dp, new_dp):
             assert BaseWorkerHandler._to_local_dp_rank(handler, rank) == rank
         else:
             with pytest.raises(
-                InvalidArgument, match="outside the worker's current range"
-            ):
+                HttpError, match="outside the worker's current range"
+            ) as error:
                 BaseWorkerHandler._to_local_dp_rank(handler, rank)
+            assert error.value.code == 503
     # The FPM tracker expects every published rank and so reports a missing rank
     # (and the planner drops the pool's metrics) unless one relay covers each.
     assert published_with == [(list(range(new_dp)), list(range(new_dp)))]

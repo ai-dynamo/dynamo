@@ -103,6 +103,7 @@ from dynamo.llm import (
 from dynamo.llm.exceptions import (
     Cancelled,
     EngineShutdown,
+    HttpError,
     InvalidArgument,
     WorkerOverloaded,
 )
@@ -2510,7 +2511,8 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             return None
         if dp_rank < self.dp_range[0] or dp_rank >= self.dp_range[0] + self.dp_range[1]:
             if self.dp_range != self.launch_dp_range:
-                raise InvalidArgument(
+                raise HttpError(
+                    503,
                     f"DP rank {dp_rank} is outside the worker's current range {self.dp_range} after Elastic EP scaling"
                 )
             logger.warning(
