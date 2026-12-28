@@ -439,9 +439,10 @@ fn run_simulation(trace: &[SessionTrace], mut policy: Policy) -> SimSummary {
     let mut post_returning_within_slo: usize = 0;
     let mut post_new_waits: Vec<f64> = Vec::new();
     let mut burst_new_waits: Vec<f64> = Vec::new();
+    let mut pending_new_sessions: usize = trace.len();
 
     while let Some(ev) = events.pop() {
-        if ev.time_secs > SIM_HORIZON_SECS {
+        if ev.time_secs > SIM_HORIZON_SECS && pending_new_sessions == 0 {
             break;
         }
         let now = ev.time_secs;
@@ -465,6 +466,7 @@ fn run_simulation(trace: &[SessionTrace], mut policy: Policy) -> SimSummary {
                         EventKind::NewSessionCheck { session_id },
                     );
                 } else {
+                    pending_new_sessions -= 1;
                     if (BURST_END_SECS..=SIM_HORIZON_SECS).contains(&sess.arrival_secs) {
                         post_new_waits.push(queued_for);
                     } else if (BURST_START_SECS..BURST_END_SECS).contains(&sess.arrival_secs) {
@@ -515,7 +517,6 @@ fn run_simulation(trace: &[SessionTrace], mut policy: Policy) -> SimSummary {
             }
         }
 
-        // Dispatch next runnable turn onto the prefill engine if idle and KV capacity allows pinning.
         if !prefill_busy
             && let Some(pos) = ready_queue.iter().position(|item| {
                 let turn = &trace[item.session_id].turns[item.turn_idx];
@@ -555,7 +556,10 @@ fn run_simulation(trace: &[SessionTrace], mut policy: Policy) -> SimSummary {
                 pre_expected_prefix_tokens += prev_prefix;
                 pre_hit_tokens += hit_tokens;
             }
-            if item.turn_idx > 0 && (BURST_END_SECS..=SIM_HORIZON_SECS).contains(&item.ready_at) {
+            if now <= SIM_HORIZON_SECS
+                && item.turn_idx > 0
+                && (BURST_END_SECS..=SIM_HORIZON_SECS).contains(&item.ready_at)
+            {
                 post_returning_calls += 1;
                 post_expected_prefix_tokens += prev_prefix;
                 post_hit_tokens += hit_tokens;
@@ -578,6 +582,8 @@ fn run_simulation(trace: &[SessionTrace], mut policy: Policy) -> SimSummary {
             );
         }
     }
+
+    debug_assert_eq!(pending_new_sessions, 0);
 
     post_new_waits.sort_by(f64::total_cmp);
     burst_new_waits.sort_by(f64::total_cmp);
@@ -663,7 +669,7 @@ fn main() {
         BURST_ARRIVAL_RATE,
     );
     println!(
-        "Post-burst window: [{:.0}s..{:.0}s] | Returning-call TTFT-SLO proxy: (queue_wait + prefill_with_recompute) <= {:.2}s",
+        "Post-burst window: [{:.0}s..{:.0}s] (pending new-session admissions drained past horizon) | Returning-call TTFT-SLO proxy: (queue_wait + prefill_with_recompute) <= {:.2}s",
         BURST_END_SECS, SIM_HORIZON_SECS, RETURNING_TTFT_SLO_SECS,
     );
     println!();

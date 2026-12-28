@@ -381,6 +381,7 @@ pub struct ExpectedDemandEstimator {
     session_expiry: Duration,
     observation_decay: f64,
     last_now: Duration,
+    next_generation: u64,
     sessions: FxHashMap<Arc<str>, SessionEntry>,
     bins: [BinState; RAMP_METER_NUM_BINS],
     queued_entries: usize,
@@ -402,6 +403,7 @@ impl ExpectedDemandEstimator {
             session_expiry: config.effective_session_expiry(),
             observation_decay: config.observation_decay,
             last_now: Duration::ZERO,
+            next_generation: 0,
             sessions: FxHashMap::default(),
             bins,
             queued_entries: 0,
@@ -504,7 +506,6 @@ impl ExpectedDemandEstimator {
             let key = Arc::clone(key);
             let old_bin = entry.bin;
             let old_tokens = entry.longest_tokens;
-            let old_gen = entry.generation;
             let idle = effective_now.saturating_sub(entry.last_activity);
             let idle_bin = self.bin_for_idle(idle);
 
@@ -512,7 +513,7 @@ impl ExpectedDemandEstimator {
             self.bins[old_bin].remove_session(old_tokens);
 
             let new_tokens = old_tokens.max(prompt_tokens);
-            let new_gen = old_gen.wrapping_add(1);
+            let new_gen = self.allocate_generation();
             if let Some(session) = self.sessions.get_mut(&key) {
                 session.longest_tokens = new_tokens;
                 session.last_activity = effective_now;
@@ -525,15 +526,16 @@ impl ExpectedDemandEstimator {
             self.maybe_compact_queues();
         } else {
             let key: Arc<str> = Arc::from(session_id);
+            let generation = self.allocate_generation();
             let entry = SessionEntry {
                 longest_tokens: prompt_tokens,
                 last_activity: effective_now,
                 bin: 0,
-                generation: 1,
+                generation,
             };
             self.sessions.insert(Arc::clone(&key), entry);
             self.bins[0].add_session(prompt_tokens);
-            self.bins[0].queue.push_back((key, 1));
+            self.bins[0].queue.push_back((key, generation));
             self.queued_entries += 1;
             self.maybe_compact_queues();
         }
@@ -663,6 +665,12 @@ impl ExpectedDemandEstimator {
             expired_sessions_total: self.expired_sessions_total,
             ended_sessions_total: self.ended_sessions_total,
         }
+    }
+
+    #[inline]
+    fn allocate_generation(&mut self) -> u64 {
+        self.next_generation = self.next_generation.wrapping_add(1);
+        self.next_generation
     }
 
     #[inline]
@@ -933,10 +941,12 @@ impl RampMeterGate {
             recheck.notify();
         }
     }
-}
 
-impl DispatchGate for RampMeterGate {
-    fn check(&self, head: &DispatchHead<'_>) -> DispatchDecision {
+    fn check_with_clock(
+        &self,
+        head: &DispatchHead<'_>,
+        mut now_fn: impl FnMut() -> Instant,
+    ) -> DispatchDecision {
         if !self.enabled {
             return DispatchDecision::go(None);
         }
@@ -944,24 +954,51 @@ impl DispatchGate for RampMeterGate {
             return DispatchDecision::go(None);
         };
 
-        let now_instant = Instant::now();
-        let now = self.elapsed_since_epoch(now_instant);
-        let queued_for = now_instant.saturating_duration_since(head.queued_at());
         let estimate_tokens = head.info().isl_tokens() as u64;
-
-        let decision = self.inner.lock().check_session(
-            Some(session_ctx.session_id()),
-            estimate_tokens,
-            queued_for,
-            now,
-        );
+        let (decision, max_new_session_wait, retry_interval, checked_at) = {
+            let mut core = self.inner.lock();
+            let checked_at = now_fn();
+            let now = self.elapsed_since_epoch(checked_at);
+            let queued_for = checked_at.saturating_duration_since(head.queued_at());
+            let decision = core.check_session(
+                Some(session_ctx.session_id()),
+                estimate_tokens,
+                queued_for,
+                now,
+            );
+            (
+                decision,
+                core.config().max_new_session_wait,
+                core.config().retry_interval,
+                checked_at,
+            )
+        };
 
         match decision {
             RampMeterDecision::Admit => DispatchDecision::go(None),
-            RampMeterDecision::Hold { retry_after } => DispatchDecision::Hold {
-                until: Some(now_instant + retry_after),
-            },
+            RampMeterDecision::Hold { retry_after } => {
+                let after_check = now_fn();
+                let after_queued_for = after_check.saturating_duration_since(head.queued_at());
+                if after_queued_for >= max_new_session_wait {
+                    return DispatchDecision::go(None);
+                }
+
+                let deadline = checked_at + retry_after;
+                let until = if deadline > after_check {
+                    deadline
+                } else {
+                    let remaining = max_new_session_wait - after_queued_for;
+                    after_check + retry_interval.min(remaining)
+                };
+                DispatchDecision::Hold { until: Some(until) }
+            }
         }
+    }
+}
+
+impl DispatchGate for RampMeterGate {
+    fn check(&self, head: &DispatchHead<'_>) -> DispatchDecision {
+        self.check_with_clock(head, Instant::now)
     }
 
     fn dispatched(&self, head: &DispatchHead<'_>, _target: Option<WorkerWithDpRank>) {
@@ -1030,7 +1067,6 @@ mod tests {
             ));
         }
 
-        // Zero first edge
         let mut bad_edges = cfg.clone();
         bad_edges.idle_bin_edges[0] = Duration::ZERO;
         assert_eq!(
@@ -1305,17 +1341,45 @@ mod tests {
     }
 
     #[test]
+    fn reopened_session_does_not_reuse_stale_queue_entry() {
+        let cfg = test_config(100_000);
+        let mut est = ExpectedDemandEstimator::new(&cfg).unwrap();
+
+        est.observe_call("B", 1_000, Duration::from_secs(0));
+        est.observe_call("A", 2_000, Duration::from_secs(1));
+        est.observe_call("C", 3_000, Duration::from_secs(2));
+        assert!(est.end_session("A", Duration::from_secs(2)));
+        est.observe_call("A", 5_000, Duration::from_secs(9));
+
+        let snap = est.snapshot(Duration::from_secs(12));
+        assert_eq!(snap.open_sessions, 3);
+        assert_eq!(snap.bins[0].session_count, 1);
+        assert_eq!(snap.bins[0].longest_tokens_sum, 5_000);
+        assert_eq!(snap.bins[1].session_count, 2);
+        assert_eq!(snap.bins[1].longest_tokens_sum, 4_000);
+        for bin in &snap.bins[2..] {
+            assert_eq!(bin.session_count, 0);
+            assert_eq!(bin.longest_tokens_sum, 0);
+        }
+        assert_eq!(est.sessions.get("A").unwrap().bin, 0);
+        assert_eq!(est.sessions.get("B").unwrap().bin, 1);
+        assert_eq!(est.sessions.get("C").unwrap().bin, 1);
+    }
+
+    #[test]
     fn queue_compaction_keeps_repeated_session_updates_bounded() {
         let cfg = test_config(100_000);
         let mut est = ExpectedDemandEstimator::new(&cfg).unwrap();
+        est.observe_call("anchor-session", 500, Duration::ZERO);
         for i in 0..500u64 {
-            est.observe_call("hot-session", 1_000 + i, Duration::from_millis(i));
+            est.observe_call("hot-session", 1_000 + i, Duration::from_millis(i + 1));
         }
-        assert_eq!(est.open_sessions(), 1);
+        assert_eq!(est.open_sessions(), 2);
         assert!(est.queued_entries <= COMPACTION_MIN_SESSIONS * 4);
-        let snap = est.snapshot(Duration::from_millis(500));
-        assert_eq!(snap.bins[0].session_count, 1);
-        assert_eq!(snap.bins[0].longest_tokens_sum, 1_499);
+        let snap = est.snapshot(Duration::from_millis(501));
+        assert_eq!(snap.open_sessions, 2);
+        assert_eq!(snap.bins[0].session_count, 2);
+        assert_eq!(snap.bins[0].longest_tokens_sum, 1_999);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1349,7 +1413,6 @@ mod tests {
         assert!(!gate.is_known_session("sess-existing"));
         assert_eq!(gate.snapshot().open_sessions, 0);
 
-        // 2. dispatched() registers the session and notifies recheck.
         gate.dispatched(&head_existing, None);
         assert!(gate.is_known_session("sess-existing"));
         assert_eq!(gate.snapshot().open_sessions, 1);
@@ -1389,5 +1452,106 @@ mod tests {
         assert!(gate.end_session("sess-existing"));
         assert!(!gate.is_known_session("sess-existing"));
         assert_eq!(wakes.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn dispatch_gate_check_deadline_stays_in_future_after_lock_contention() {
+        let mut cfg = test_config(10_000);
+        cfg.return_probability_priors = [1.0; RAMP_METER_NUM_BINS];
+        cfg.max_new_session_wait = Duration::from_secs(10);
+        cfg.retry_interval = Duration::from_millis(20);
+
+        let gate = Arc::new(RampMeterGate::new(cfg).unwrap());
+        gate.observe_call("sess-existing", 9_000);
+
+        let queued_at = Instant::now();
+        let guard = gate.inner.lock();
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started_clone = Arc::clone(&started);
+        let gate_clone = Arc::clone(&gate);
+
+        let handle = std::thread::spawn(move || {
+            let s_new = SessionContext::new("sess-new".to_string(), None, None, None);
+            let head_new = DispatchHead::new(
+                Some("req-new"),
+                Some(&s_new),
+                2_000,
+                None,
+                "default",
+                queued_at,
+            );
+            started_clone.store(true, Ordering::Release);
+            gate_clone.check(&head_new)
+        });
+
+        while !started.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(60));
+        let unlock_at = Instant::now();
+        drop(guard);
+
+        let decision = handle.join().unwrap();
+        match decision {
+            DispatchDecision::Hold { until: Some(until) } => {
+                assert!(
+                    until > unlock_at,
+                    "retry deadline {until:?} must remain after lock release {unlock_at:?}"
+                );
+                assert!(
+                    until <= queued_at + Duration::from_secs(10),
+                    "retry deadline must not exceed max_new_session_wait"
+                );
+            }
+            other => panic!("expected Hold with future deadline, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dispatch_gate_check_recomputes_or_admits_when_estimator_outlasts_retry_deadline() {
+        let mut cfg = test_config(10_000);
+        cfg.return_probability_priors = [1.0; RAMP_METER_NUM_BINS];
+        cfg.max_new_session_wait = Duration::from_secs(5);
+        cfg.retry_interval = Duration::from_millis(250);
+
+        let t0 = Instant::now();
+        let gate = RampMeterGate::with_epoch(cfg, t0).unwrap();
+        gate.observe_call("sess-existing", 9_000);
+
+        let s_new = SessionContext::new("sess-new".to_string(), None, None, None);
+        let head_new = DispatchHead::new(Some("req-new"), Some(&s_new), 2_000, None, "default", t0);
+
+        // Estimator work exceeds retry_interval (250ms) while wait budget remains.
+        let mut samples = [t0, t0 + Duration::from_millis(400)].into_iter();
+        assert_eq!(
+            gate.check_with_clock(&head_new, || samples.next().unwrap()),
+            DispatchDecision::Hold {
+                until: Some(t0 + Duration::from_millis(650)),
+            }
+        );
+
+        // Estimator work exceeds retry_interval with less than retry_interval remaining before max wait.
+        let mut samples = [
+            t0 + Duration::from_millis(4_500),
+            t0 + Duration::from_millis(4_900),
+        ]
+        .into_iter();
+        assert_eq!(
+            gate.check_with_clock(&head_new, || samples.next().unwrap()),
+            DispatchDecision::Hold {
+                until: Some(t0 + Duration::from_secs(5)),
+            }
+        );
+
+        // Estimator work crosses max_new_session_wait: admit immediately instead of dropping wake-up.
+        let mut samples = [
+            t0 + Duration::from_millis(4_800),
+            t0 + Duration::from_millis(5_050),
+        ]
+        .into_iter();
+        assert_eq!(
+            gate.check_with_clock(&head_new, || samples.next().unwrap()),
+            DispatchDecision::go(None)
+        );
     }
 }
