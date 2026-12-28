@@ -1978,7 +1978,11 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         # weight-update / pause / resume mutating engine cache state.
         async with self._pause_lock:
             try:
-                await self.engine_client.reset_prefix_cache(reset_connector=True)
+                # Connector resets (e.g. MooncakeStoreConnector) need generation
+                # paused, so an unpaused flush clears only the local cache.
+                await self.engine_client.reset_prefix_cache(
+                    reset_connector=getattr(self, "_paused", False)
+                )
                 logger.debug("[RL] Prefix cache flushed")
                 return {"status": "ok", "message": "Cache flushed"}
             except EngineDeadError as e:
