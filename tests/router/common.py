@@ -2010,7 +2010,7 @@ async def _zmq_replay_cycle(
     model_name: str,
 ):
     """Pause indexer listeners, create gaps, then force each stream to reveal them."""
-    await asyncio.sleep(1)
+    await asyncio.sleep(0.2)
     worker_ids = list(engine_workers.worker_id_to_zmq_ports.keys())
     dp_size = getattr(engine_workers, "dp_size", None) or 1
 
@@ -2077,7 +2077,7 @@ async def _zmq_replay_cycle(
         f"Expected {len(replay_targets)} targeted post-resume requests, "
         f"got {successful_post}"
     )
-    await asyncio.sleep(2)
+    await asyncio.sleep(0.5)
 
 
 def _test_router_indexers_sync(
@@ -2269,7 +2269,7 @@ def _test_router_indexers_sync(
 
         # NATS interruption test: stop NATS, send requests, restart
         if test_nats_interruption:
-            await asyncio.sleep(1)
+            await asyncio.sleep(0.25)
 
             assert nats_server is not None  # Validated at function entry
             logger.info("=== NATS INTERRUPTION TEST: Phase 1 ===")
@@ -2287,7 +2287,7 @@ def _test_router_indexers_sync(
             logger.info("Restarting NATS server (fresh state)")
             nats_server.start()
 
-            await asyncio.sleep(5)
+            await asyncio.sleep(1.5)
 
         if test_zmq_replay and standalone_indexer_url:
             await _zmq_replay_cycle(
@@ -2301,7 +2301,7 @@ def _test_router_indexers_sync(
                 model_name,
             )
 
-        await asyncio.sleep(1)
+        await asyncio.sleep(0.25)
 
         if standalone_indexer_url and standalone_indexer_b_url:
             logger.info(
@@ -2361,7 +2361,7 @@ def _test_router_indexers_sync(
 
         # NATS interruption test: stop NATS again, send requests, restart, send more
         if test_nats_interruption:
-            await asyncio.sleep(1)
+            await asyncio.sleep(0.25)
 
             assert nats_server is not None  # Validated at function entry
             logger.info("=== NATS INTERRUPTION TEST: Phase 2 ===")
@@ -2378,7 +2378,7 @@ def _test_router_indexers_sync(
 
             logger.info("Restarting NATS server (fresh state)")
             nats_server.start()
-            await asyncio.sleep(5)
+            await asyncio.sleep(1.5)
 
             logger.info("Sending 5 more requests after NATS recovery")
             successful_recovery = await send_requests_to_router(
@@ -2402,18 +2402,15 @@ def _test_router_indexers_sync(
 
         # Wait for internal synchronization and ZMQ event propagation
         logger.info("Waiting for final synchronization")
-        await asyncio.sleep(2)
-
-        # Dump states from all sources
-        logger.info("Dumping states from all sources")
-        state1_json = await kv_router1.dump_events()
-        state2_json = await kv_router2.dump_events()
-
-        state1 = json.loads(state1_json)
-        state2 = json.loads(state2_json)
-
-        sorted_state1 = sorted(state1, key=sort_key)
-        sorted_state2 = sorted(state2, key=sort_key)
+        deadline = time.monotonic() + 10.0
+        while True:
+            state1 = json.loads(await kv_router1.dump_events())
+            state2 = json.loads(await kv_router2.dump_events())
+            sorted_state1 = sorted(state1, key=sort_key)
+            sorted_state2 = sorted(state2, key=sort_key)
+            if sorted_state1 == sorted_state2 or time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(0.2)
 
         logger.info(f"Router 1 has {len(sorted_state1)} events")
         logger.info(f"Router 2 has {len(sorted_state2)} events")
@@ -2872,7 +2869,6 @@ def _test_router_decisions_disagg_round_robin_prefill_dp_rank(
                     )
                 return counts
 
-            await asyncio.sleep(2.0)
             baseline_counts = stored_blocks_by_dp_rank(
                 await observer_router.dump_events()
             )
@@ -2900,10 +2896,20 @@ def _test_router_decisions_disagg_round_robin_prefill_dp_rank(
                             f"{response.status}: {await response.text()}"
                         )
                         await response.text()
-                    await asyncio.sleep(0.5)
+                    await asyncio.sleep(0.05)
 
-            await asyncio.sleep(2.0)
-            final_counts = stored_blocks_by_dp_rank(await observer_router.dump_events())
+            deadline = time.monotonic() + 10.0
+            while True:
+                final_counts = stored_blocks_by_dp_rank(
+                    await observer_router.dump_events()
+                )
+                all_ranks_active = all(
+                    final_counts.get(dp_rank, 0) - baseline_counts.get(dp_rank, 0) > 0
+                    for dp_rank in range(expected_prefill_dp_ranks)
+                )
+                if all_ranks_active or time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(0.1)
             return prefill_worker_id, baseline_counts, final_counts
 
         async def test_sync():
@@ -3233,32 +3239,36 @@ def _test_router_decisions(
         _dp_b = dp_rank_b if dp_rank_b is not None else 0
 
         async def _verify_scores():
-            # Wait for ZMQ events to propagate to the indexer
-            await asyncio.sleep(3)
-
-            async with aiohttp.ClientSession() as session:
-                async with session.post(
-                    f"{standalone_indexer_url}/query",
-                    json={"token_ids": req4_tokens, "model_name": model_name},
-                ) as resp:
-                    assert resp.status == 200, f"POST /query failed: {resp.status}"
-                    scores = (await resp.json())["scores"]
-
-                    id_a = str(worker_a_id)
-                    id_b = str(worker_b_id)
-                    dp_a = str(_dp_a)
-                    dp_b = str(_dp_b)
-                    score_a = scores[id_a][dp_a]
-                    score_b = scores[id_b][dp_b]
-
-                    logger.info(
-                        f"Standalone indexer /query: {id_a}[{dp_a}]={score_a}, "
-                        f"{id_b}[{dp_b}]={score_b}"
-                    )
-                    assert score_a > score_b, (
-                        f"Expected instance {id_a} dp_rank {dp_a} score {score_a} > "
-                        f"instance {id_b} dp_rank {dp_b} score {score_b} for req4 tokens"
-                    )
+            id_a, id_b = str(worker_a_id), str(worker_b_id)
+            dp_a, dp_b = str(_dp_a), str(_dp_b)
+            score_a = score_b = None
+            try:
+                async with aiohttp.ClientSession() as session, asyncio.timeout(10.0):
+                    while True:
+                        async with session.post(
+                            f"{standalone_indexer_url}/query",
+                            json={"token_ids": req4_tokens, "model_name": model_name},
+                        ) as resp:
+                            if resp.status == 200:
+                                scores = (await resp.json())["scores"]
+                                score_a = scores.get(id_a, {}).get(dp_a)
+                                score_b = scores.get(id_b, {}).get(dp_b)
+                                if (
+                                    score_a is not None
+                                    and score_b is not None
+                                    and score_a > score_b
+                                ):
+                                    logger.info(
+                                        f"Standalone indexer /query: {id_a}[{dp_a}]={score_a}, "
+                                        f"{id_b}[{dp_b}]={score_b}"
+                                    )
+                                    return
+                        await asyncio.sleep(0.1)
+            except TimeoutError:
+                raise AssertionError(
+                    f"Expected instance {id_a} dp_rank {dp_a} score {score_a} > "
+                    f"instance {id_b} dp_rank {dp_b} score {score_b} for req4 tokens"
+                ) from None
 
         asyncio.run(_verify_scores())
 
@@ -3268,40 +3278,46 @@ def _test_router_decisions(
         _dp_b = dp_rank_b if dp_rank_b is not None else 0
 
         async def _verify_selection_service_scores():
-            # The sidecar readiness gate confirms registration; allow KV events to settle.
-            await asyncio.sleep(3)
-
-            async with aiohttp.ClientSession() as session:
-                async with session.post(
-                    f"{standalone_selector_url}/overlap_scores",
-                    json={"token_ids": req4_tokens, "model_name": model_name},
-                ) as resp:
-                    assert (
-                        resp.status == 200
-                    ), f"POST /overlap_scores failed: {resp.status} {await resp.text()}"
-                    body = await resp.json()
-
-                    scores = {
-                        (worker["worker_id"], worker["dp_rank"]): worker
-                        for worker in body["workers"]
-                    }
-                    score_a = scores[(worker_a_id, _dp_a)]["device_blocks"]
-                    score_b = scores[(worker_b_id, _dp_b)]["device_blocks"]
-
-                    logger.info(
-                        "Standalone selection /overlap_scores: %s[%s]=%s, %s[%s]=%s",
-                        worker_a_id,
-                        _dp_a,
-                        score_a,
-                        worker_b_id,
-                        _dp_b,
-                        score_b,
-                    )
-                    assert score_a > score_b, (
-                        f"Expected selection service worker {worker_a_id} dp_rank {_dp_a} "
-                        f"score {score_a} > worker {worker_b_id} dp_rank {_dp_b} "
-                        f"score {score_b} for req4 tokens"
-                    )
+            score_a = score_b = None
+            try:
+                async with aiohttp.ClientSession() as session, asyncio.timeout(10.0):
+                    while True:
+                        async with session.post(
+                            f"{standalone_selector_url}/overlap_scores",
+                            json={"token_ids": req4_tokens, "model_name": model_name},
+                        ) as resp:
+                            if resp.status == 200:
+                                body = await resp.json()
+                                scores = {
+                                    (worker["worker_id"], worker["dp_rank"]): worker[
+                                        "device_blocks"
+                                    ]
+                                    for worker in body["workers"]
+                                }
+                                score_a = scores.get((worker_a_id, _dp_a))
+                                score_b = scores.get((worker_b_id, _dp_b))
+                                if (
+                                    score_a is not None
+                                    and score_b is not None
+                                    and score_a > score_b
+                                ):
+                                    logger.info(
+                                        "Standalone selection /overlap_scores: %s[%s]=%s, %s[%s]=%s",
+                                        worker_a_id,
+                                        _dp_a,
+                                        score_a,
+                                        worker_b_id,
+                                        _dp_b,
+                                        score_b,
+                                    )
+                                    return
+                        await asyncio.sleep(0.1)
+            except TimeoutError:
+                raise AssertionError(
+                    f"Expected selection service worker {worker_a_id} dp_rank {_dp_a} "
+                    f"score {score_a} > worker {worker_b_id} dp_rank {_dp_b} "
+                    f"score {score_b} for req4 tokens"
+                ) from None
 
         asyncio.run(_verify_selection_service_scores())
 
