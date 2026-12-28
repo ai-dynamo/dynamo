@@ -705,6 +705,7 @@ impl KvEventPublisher {
         if let Some(receiver) = startup.as_mut() {
             tokio::select! {
                 result = receiver => {
+                    startup.take();
                     if result.is_err() {
                         self.cancellation_token.cancel();
                         anyhow::bail!("KV event publisher initialization failed");
@@ -712,7 +713,6 @@ impl KvEventPublisher {
                 },
                 _ = self.cancellation_token.cancelled() => anyhow::bail!("KV event listener stopped during initialization"),
             }
-            startup.take();
         }
         drop(startup);
         let is_stopped = self

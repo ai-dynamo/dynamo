@@ -46,6 +46,13 @@ mod test_event_processing {
                 .await
                 .expect("readiness must complete without data events");
             assert_eq!(result.is_ok(), startup_succeeds);
+            assert!(publisher.startup.lock().await.is_none());
+            if !startup_succeeds {
+                let result = tokio::time::timeout(Duration::from_secs(1), publisher.ready_shared())
+                    .await
+                    .expect("a second readiness wait must complete after initialization fails");
+                assert!(result.is_err());
+            }
             drop(finish_tx);
             tokio::time::timeout(Duration::from_secs(1), publisher.terminated())
                 .await

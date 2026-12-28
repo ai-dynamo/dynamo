@@ -387,8 +387,7 @@ def test_state_agent_mode_warns_about_added_ranks(prev_dp, new_dp):
         assert "warning" not in result
 
 
-@pytest.mark.parametrize("error_type", [Exception, RuntimeError, OSError])
-def test_scale_success_survives_a_failed_dp_range_publish(error_type):
+def test_scale_success_survives_a_failed_dp_range_publish():
     # The engine has already scaled, so a failure to start a relay or to update
     # discovery must not turn the scale into an error or a restart.
     engine = _FakeVllmEngine(prev_dp=2)
@@ -396,9 +395,9 @@ def test_scale_success_survives_a_failed_dp_range_publish(error_type):
     handler = _make_self(engine, shutdown)
     _add_rank_sources(handler)
     launch_relays = handler.fpm_relays
-    handler.start_kv_publishers.side_effect = error_type("publisher bind failed")
-    handler.start_fpm_relays.side_effect = error_type("relay bind failed")
-    publish = AsyncMock(side_effect=error_type("discovery unavailable"))
+    handler.start_kv_publishers.side_effect = Exception("publisher bind failed")
+    handler.start_fpm_relays.side_effect = RuntimeError("relay bind failed")
+    publish = AsyncMock(side_effect=OSError("discovery unavailable"))
 
     result, _ = _run(
         engine, {"new_data_parallel_size": 3}, fake_self=handler, publish=publish
