@@ -24,6 +24,7 @@ from vllm.v1.engine.exceptions import EngineGenerateError
 
 import dynamo.llm as dynamo_llm
 from dynamo.llm.exceptions import HttpError, InvalidArgument
+from dynamo.vllm import cache_info
 from dynamo.vllm import decision_execution as decisions
 from dynamo.vllm import envs, errors
 from dynamo.vllm import handlers as vllm_handlers
@@ -149,6 +150,22 @@ def test_kv_event_block_size_falls_back_to_cache_config():
         cache_config=SimpleNamespace(block_size=16),
     )
     assert get_configured_kv_event_block_size(vllm_config) == 16
+
+
+@pytest.mark.asyncio
+async def test_kv_event_block_size_resolves_when_cli_flag_is_omitted():
+    config = parse_args(["--model", "Qwen/Qwen3-0.6B"])
+    assert config.engine_args.block_size is None
+
+    engine = SimpleNamespace(
+        engine_core=SimpleNamespace(call_utility_async=AsyncMock(return_value=[])),
+    )
+    vllm_config = SimpleNamespace(
+        additional_config=None,
+        cache_config=SimpleNamespace(block_size=16),
+    )
+    assert await cache_info.configure_kv_event_block_size(engine, vllm_config) == 16
+    assert cache_info.get_configured_kv_event_block_size(vllm_config) == 16
 
 
 @pytest.mark.parametrize(

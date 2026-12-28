@@ -372,6 +372,67 @@ def run_router_decisions_test(
         )
 
 
+def run_router_e2e_contract_test(
+    *,
+    engine_process_cls,
+    engine_args_name: str,
+    engine_args: dict[str, Any],
+    request,
+    request_plane: str,
+    model_name: str,
+    block_size: int,
+    component_name: str,
+    num_workers: int,
+    single_gpu: bool,
+    test_payload: dict[str, Any] | None = None,
+    include_cache_salt_isolation: bool = False,
+):
+    """Check routing decisions on cold workers before running other scenarios."""
+    process = _create_engine_process(
+        engine_process_cls=engine_process_cls,
+        engine_args_name=engine_args_name,
+        engine_args=engine_args,
+        request=request,
+        request_plane=request_plane,
+        default_process_kwargs={
+            "num_workers": num_workers,
+            "single_gpu": single_gpu,
+        },
+        engine_process_kwargs=None,
+    )
+    with process as engine_workers:
+        endpoint_name = f"{engine_workers.namespace}.{component_name}.generate"
+        with managed_runtime(request_plane=request_plane) as runtime:
+            _test_router_decisions(
+                engine_workers,
+                runtime.endpoint(endpoint_name),
+                model_name,
+                request,
+                block_size=block_size,
+            )
+
+        if include_cache_salt_isolation:
+            with managed_runtime(request_plane=request_plane) as runtime:
+                _test_router_cache_salt_isolation(
+                    engine_workers,
+                    runtime.endpoint(endpoint_name),
+                    model_name,
+                    block_size,
+                )
+
+        frontend_port = allocate_frontend_ports(request, 1)[0]
+        _test_router_basic(
+            engine_workers=engine_workers,
+            block_size=block_size,
+            request=request,
+            frontend_port=frontend_port,
+            test_payload=test_payload or build_test_payload(model_name),
+            num_requests=10,
+            frontend_timeout=180,
+            request_plane=request_plane,
+        )
+
+
 def run_cache_salt_isolation_test(
     *,
     engine_process_cls,

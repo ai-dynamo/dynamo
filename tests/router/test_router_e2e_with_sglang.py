@@ -17,12 +17,11 @@ from huggingface_hub import snapshot_download
 from tests.router.e2e_harness import (
     ManagedEngineProcessMixin,
     build_test_payload,
-    run_basic_router_test,
-    run_cache_salt_isolation_test,
     run_disagg_router_decisions_test,
     run_indexers_sync_test,
     run_lora_isolation_test,
     run_router_decisions_test,
+    run_router_e2e_contract_test,
 )
 from tests.router.helper import generate_random_suffix
 from tests.serve.lora_utils import DEFAULT_LORA_NAME, DEFAULT_LORA_REPO
@@ -339,43 +338,15 @@ class SGLangProcess(ManagedEngineProcessMixin):
 @pytest.mark.profiled_vram_gib(12.0)
 @pytest.mark.requested_sglang_kv_tokens(2048)
 @pytest.mark.parametrize("request_plane", ["tcp"], indirect=True)
-@pytest.mark.timeout(270)  # 3x ~89s (sglang gpu_1 log)
-def test_sglang_kv_router_basic(
+@pytest.mark.timeout(360)
+def test_sglang_kv_router_e2e_contract(
     request,
     runtime_services_dynamic_ports,
     predownload_models,
     set_ucx_tls_no_mm,
     request_plane,
 ):
-    run_basic_router_test(
-        engine_process_cls=SGLangProcess,
-        engine_args_name="sglang_args",
-        engine_args=SGLANG_ARGS,
-        num_workers=2,
-        single_gpu=True,
-        request=request,
-        request_plane=request_plane,
-        block_size=PAGE_SIZE,
-        model_name=MODEL_NAME,
-    )
-
-
-@pytest.mark.e2e
-@pytest.mark.model(MODEL_NAME)
-@pytest.mark.pre_merge
-@pytest.mark.gpu_1
-@pytest.mark.profiled_vram_gib(12.0)
-@pytest.mark.requested_sglang_kv_tokens(2048)
-@pytest.mark.timeout(300)
-@pytest.mark.parametrize("request_plane", ["tcp"], indirect=True)
-def test_router_decisions_sglang_multiple_workers(
-    request,
-    runtime_services_dynamic_ports,
-    predownload_models,
-    set_ucx_tls_no_mm,
-    request_plane,
-):
-    run_router_decisions_test(
+    run_router_e2e_contract_test(
         engine_process_cls=SGLangProcess,
         engine_args_name="sglang_args",
         engine_args=SGLANG_ARGS,
@@ -386,7 +357,7 @@ def test_router_decisions_sglang_multiple_workers(
         component_name="backend",
         num_workers=2,
         single_gpu=True,
-        test_dp_rank=False,
+        include_cache_salt_isolation=True,
     )
 
 
@@ -430,33 +401,6 @@ def test_router_lora_isolation_sglang(
         component_name="backend",
         lora_name=DEFAULT_LORA_NAME,
         lora_uri=f"file://{lora_dir}",
-    )
-
-
-@pytest.mark.e2e
-@pytest.mark.model(MODEL_NAME)
-@pytest.mark.pre_merge
-@pytest.mark.gpu_1
-@pytest.mark.profiled_vram_gib(12.0)
-@pytest.mark.requested_sglang_kv_tokens(2048)
-@pytest.mark.timeout(300)
-@pytest.mark.parametrize("request_plane", ["tcp"], indirect=True)
-def test_router_cache_salt_isolation_sglang(
-    request,
-    runtime_services_dynamic_ports,
-    predownload_models,
-    set_ucx_tls_no_mm,
-    request_plane,
-):
-    run_cache_salt_isolation_test(
-        engine_process_cls=SGLangProcess,
-        engine_args_name="sglang_args",
-        engine_args=SGLANG_ARGS,
-        request=request,
-        request_plane=request_plane,
-        model_name=MODEL_NAME,
-        block_size=PAGE_SIZE,
-        component_name="backend",
     )
 
 
