@@ -46,7 +46,10 @@ def read_result(path: Path, suite: str, context: RunContext) -> dict[str, Any]:
         result = _load_object(path)
     except (OSError, ValueError) as exc:
         return {"execution_status": "result unavailable", "error": str(exc)}
+    if type(result.get("contract_version")) is not int:
+        raise ValueError(f"{suite}: invalid contract version")
     expected = {
+        "contract_version": 1,
         "suite": suite,
         "model": context.model,
         "runtime": context.runtime,
@@ -54,7 +57,76 @@ def read_result(path: Path, suite: str, context: RunContext) -> dict[str, Any]:
     }
     if any(result.get(key) != value for key, value in expected.items()):
         raise ValueError(f"{suite}: result identity does not match this run")
+    if result.get("execution_status") not in (
+        "planned",
+        "complete",
+        "incomplete",
+        "error",
+    ):
+        raise ValueError(f"{suite}: unsupported execution status")
+    if result.get("verdict") not in ("pass", "fail", "inconclusive"):
+        raise ValueError(f"{suite}: unsupported verdict")
+    for key in ("summary", "coverage", "provenance"):
+        value = result.get(key)
+        if value is not None and not isinstance(value, dict):
+            raise ValueError(f"{suite}: {key} must be an object")
+    publication_score(result)
     return result
+
+
+def publication_score(result: dict[str, Any]) -> float | None:
+    """Validate a completed suite before exposing its final percentage."""
+    if result.get("execution_status") != "complete" or result.get("error"):
+        return None
+    summary = result.get("summary")
+    if not isinstance(summary, dict):
+        raise ValueError("complete result has no summary object")
+    counts = [summary.get(key) for key in ("passed", "failed", "completed", "total")]
+    if any(type(count) is not int or count < 0 for count in counts):
+        raise ValueError("complete result has invalid outcome counts")
+    passed, failed, completed, total = counts
+    if total <= 0 or completed != total or passed + failed != total:
+        raise ValueError("complete result has inconsistent outcome counts")
+    score = summary.get("score")
+    if score is None:
+        return None
+    if (
+        type(score) not in (int, float)
+        or not math.isfinite(score)
+        or not 0 <= score <= 1
+        or not math.isclose(score, passed / total, rel_tol=1e-9, abs_tol=1e-12)
+    ):
+        raise ValueError("complete result score does not match its outcome counts")
+    suite = result.get("suite")
+    if suite == "custom" and "failure_categories" not in summary:
+        raise ValueError("Custom result is missing failure ownership counts")
+    categories = summary.get("failure_categories", {})
+    if not isinstance(categories, dict):
+        raise ValueError("result failure categories must be an object")
+    if suite == "custom":
+        ownership_categories = (
+            "dynamo_api",
+            "infrastructure",
+            "model_quality",
+            "unclassified",
+        )
+        for category, count in categories.items():
+            if type(count) is not int or count < 0:
+                raise ValueError("Custom result has invalid failure ownership counts")
+            if category not in ownership_categories and count:
+                raise ValueError("Custom result has unrecognized failure ownership")
+    if (
+        summary.get("infrastructure_failures")
+        or summary.get("unclassified_failures")
+        or categories.get("infrastructure")
+        or categories.get("unclassified")
+    ):
+        return None
+    if suite == "custom" and sum(categories.values()) != failed:
+        raise ValueError("Custom failure ownership counts do not match failed records")
+    if suite not in SUITES or _selected(suite, result, require_coverage=True) != total:
+        raise ValueError("completed counts do not match selected coverage")
+    return float(score)
 
 
 def _cell(value: Any) -> str:
@@ -63,15 +135,33 @@ def _cell(value: Any) -> str:
     )
 
 
-def _selected(suite: str, result: dict[str, Any]) -> Any:
+def _selected(
+    suite: str, result: dict[str, Any], *, require_coverage: bool = False
+) -> Any:
     summary = result.get("summary") or {}
-    coverage = result.get("coverage") or {}
+    coverage = result.get("coverage")
+    if coverage is None:
+        coverage = {}
+    if not isinstance(coverage, dict):
+        raise ValueError("result coverage must be an object")
     # Planned reports have zero summary totals but retain the selected coverage.
-    if suite == "custom" and "generic_record_count" in coverage:
-        return sum(
-            coverage.get(f"{group}_record_count", 0)
+    if suite == "custom":
+        record_keys = tuple(
+            f"{group}_record_count"
             for group in ("generic", "model_specific", "complete_profile", "capability")
         )
+        if require_coverage and any(key not in coverage for key in record_keys):
+            raise ValueError("Custom result is missing selected record counts")
+    if suite == "custom" and "generic_record_count" in coverage:
+        record_counts = [coverage.get(key, 0) for key in record_keys]
+        if any(type(count) is not int or count < 0 for count in record_counts):
+            raise ValueError("result has invalid selected record counts")
+        return sum(record_counts)
+    if require_coverage:
+        selected = coverage.get("resolved_case_count")
+        if type(selected) is not int or selected <= 0:
+            raise ValueError("result is missing a valid selected case count")
+        return selected
     return coverage.get("resolved_case_count", summary.get("total", "—"))
 
 
@@ -96,19 +186,12 @@ def render_summary(context: RunContext, results: dict[str, dict[str, Any]]) -> s
         state = result.get("execution_status", "unknown")
         summary = result.get("summary") or {}
         selected = _selected(suite, result)
-        score = summary.get("score")
-        valid_score = (
-            state == "complete"
-            and isinstance(score, (int, float))
-            and not isinstance(score, bool)
-            and math.isfinite(score)
-            and 0 <= score <= 1
-        )
-        completed = f'{summary.get("completed", "—")}/{selected}'
+        score = publication_score(result)
+        completed = f"{summary.get('completed', '—')}/{selected}"
         passed = (
-            f'{summary.get("passed", "—")}/{selected}' if state == "complete" else "—"
+            f"{summary.get('passed', '—')}/{selected}" if score is not None else "—"
         )
-        percentage = f"{score:.2%}" if valid_score else "—"
+        percentage = f"{score:.2%}" if score is not None else "—"
         lines.append(
             "| "
             + " | ".join(
@@ -128,8 +211,8 @@ def render_summary(context: RunContext, results: dict[str, dict[str, Any]]) -> s
         if suite == "custom" and "suite" in result:
             details.extend(
                 [
-                    f'- Custom case profile: `{coverage.get("resolved_case_profile", "unavailable")}`',
-                    f'- Custom capabilities: `{json.dumps(coverage.get("applied_capabilities", []))}`',
+                    f"- Custom case profile: `{coverage.get('resolved_case_profile', 'unavailable')}`",
+                    f"- Custom capabilities: `{json.dumps(coverage.get('applied_capabilities', []))}`",
                 ]
             )
         selection = (result.get("provenance") or {}).get(
@@ -140,7 +223,7 @@ def render_summary(context: RunContext, results: dict[str, dict[str, Any]]) -> s
             categories = json.dumps(summary["failure_categories"], sort_keys=True)
             details.append(f"- {suite} failure categories: `{categories}`")
         if result.get("error"):
-            details.append(f'- {suite} execution issue: {_cell(result["error"])}')
+            details.append(f"- {suite} execution issue: {_cell(result['error'])}")
     lines.extend(
         [
             "",
@@ -256,6 +339,7 @@ def run(args: argparse.Namespace) -> int:
             succeeded
             and returncode == 0
             and result.get("execution_status") == expected_state
+            and not result.get("error")
         )
         results[suite] = result
     summary = render_summary(context, results)
@@ -265,9 +349,9 @@ def run(args: argparse.Namespace) -> int:
     if args.dry_run and results["custom"].get("coverage"):
         coverage = results["custom"]["coverage"]
         print(
-            f'Custom plan: profile={coverage["resolved_case_profile"]}, '
-            f'cases={coverage["resolved_case_count"]}, '
-            f'records={_selected("custom", results["custom"])}'
+            f"Custom plan: profile={coverage['resolved_case_profile']}, "
+            f"cases={coverage['resolved_case_count']}, "
+            f"records={_selected('custom', results['custom'])}"
         )
     print(summary)
     print(f"Results: {output_dir}\nPR summary: {output_dir / 'pr-summary.md'}")

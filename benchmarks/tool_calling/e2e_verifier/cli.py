@@ -643,6 +643,7 @@ def _run_custom(
     expected_modes = tuple(selection["modes"])
     expected_iterations = int(selection["iterations"])
     expected = int(selection["record_count"])
+    counts_match = passed >= 0 and failed >= 0 and passed + failed == total
     matrix_matches = (
         actual_case_ids == expected_case_ids
         and actual_modes == expected_modes
@@ -651,7 +652,10 @@ def _run_custom(
     )
     result["execution_status"] = (
         "complete"
-        if matrix_matches and total == expected and classified_failed == failed
+        if matrix_matches
+        and counts_match
+        and total == expected
+        and classified_failed == failed
         else "incomplete"
     )
     if not matrix_matches:
@@ -664,6 +668,11 @@ def _run_custom(
             f"actual_iterations={actual_iterations}, "
             f"expected_profile={selection['resolved_case_profile']}, "
             f"actual_profile={actual_profile}"
+        )
+    elif not counts_match:
+        result["error"] = (
+            "custom report has inconsistent outcome counts: "
+            f"passed={passed}, failed={failed}, completed={total}"
         )
     elif total != expected:
         result[
@@ -680,7 +689,13 @@ def _run_custom(
         "failed": failed,
         "total": expected,
         "completed": total,
-        "score": passed / total if total else None,
+        "score": (
+            passed / total
+            if result["execution_status"] == "complete"
+            and not failure_categories["infrastructure"]
+            and not failure_categories["unclassified"]
+            else None
+        ),
         "failure_categories": failure_categories,
         "failure_subcategories": failure_subcategories,
         "dynamo_api_failures": failure_categories["dynamo_api"],
@@ -1040,14 +1055,19 @@ def _run_bfcl_evaluation(
     correct = sum(correct for correct, _ in category_counts.values())
     completed_total = sum(completed_counts.values())
     total = len(expected_ids)
-    score = correct / completed_total if completed_total else None
+    counts_valid = all(
+        0 <= category_correct <= category_total
+        for category_correct, category_total in category_counts.values()
+    )
     result["execution_status"] = (
-        "complete" if completed_counts == expected_counts else "incomplete"
+        "complete"
+        if completed_counts == expected_counts and counts_valid
+        else "incomplete"
     )
     if result["execution_status"] == "incomplete":
         result["error"] = (
-            "BFCL scored counts did not match the fixed selection: "
-            f"expected={expected_counts}, completed={completed_counts}"
+            "BFCL scored counts did not match the fixed selection or outcome bounds: "
+            f"expected={expected_counts}, scored={category_counts}"
         )
     result["verdict"] = "inconclusive"
     result["summary"] = {
@@ -1055,7 +1075,7 @@ def _run_bfcl_evaluation(
         "failed": completed_total - correct,
         "total": total,
         "completed": completed_total,
-        "score": score,
+        "score": correct / total if result["execution_status"] == "complete" else None,
     }
     result["artifacts"] = {
         "runner_logs": log_parts,

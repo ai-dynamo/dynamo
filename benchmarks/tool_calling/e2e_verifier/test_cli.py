@@ -416,8 +416,12 @@ def test_native_runtime_labels_round_trip_in_suite_result(
     assert result["execution_status"] == "planned"
 
 
+@pytest.mark.parametrize(
+    ("total_adjustment", "correct_adjustment", "expected_status"),
+    [(0, 0, "complete"), (-1, -1, "incomplete"), (0, 1, "incomplete")],
+)
 def test_bfcl_completes_only_after_exact_generation_and_scoring(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, total_adjustment, correct_adjustment, expected_status
 ) -> None:
     output_dir = tmp_path / "bfcl"
     profile, _ = _profile(DEFAULT_PROFILES, "qualification")
@@ -440,14 +444,16 @@ def test_bfcl_completes_only_after_exact_generation_and_scoring(
         if "evaluate" in command:
             score_root = output_dir / "score" / "example_model"
             score_root.mkdir(parents=True)
-            for category, case_ids in cases.items():
+            for index, (category, case_ids) in enumerate(cases.items()):
                 path = score_root / f"BFCL_v3_{category}_score.json"
                 path.write_text(
                     json.dumps(
                         {
                             "accuracy": 1.0,
-                            "correct_count": len(case_ids),
-                            "total_count": len(case_ids),
+                            "correct_count": len(case_ids)
+                            + (correct_adjustment if index == 0 else 0),
+                            "total_count": len(case_ids)
+                            + (total_adjustment if index == 0 else 0),
                         }
                     ),
                     encoding="utf-8",
@@ -468,13 +474,14 @@ def test_bfcl_completes_only_after_exact_generation_and_scoring(
 
     _run_bfcl(args, config, result)
 
-    assert result["execution_status"] == "complete"
+    assert result["execution_status"] == expected_status
+    assert result["verdict"] == "inconclusive"
     assert result["summary"] == {
-        "passed": 50,
-        "failed": 0,
+        "passed": 50 + correct_adjustment,
+        "failed": total_adjustment - correct_adjustment,
         "total": 50,
-        "completed": 50,
-        "score": 1.0,
+        "completed": 50 + total_adjustment,
+        "score": 1.0 if expected_status == "complete" else None,
     }
 
 
@@ -843,8 +850,59 @@ def test_custom_verdict_uses_failure_ownership(
     assert _custom_verdict(execution_status, failure_categories) == expected
 
 
-def test_custom_rejects_a_report_with_case_selection_drift(
-    tmp_path: Path, monkeypatch
+@pytest.mark.parametrize(
+    ("drop_case", "summary", "expected_status", "error_fragment"),
+    [
+        (
+            True,
+            {"passed": 144, "failed": 0, "total": 144},
+            "incomplete",
+            "fixed qualification selection",
+        ),
+        (
+            False,
+            {"passed": 143, "failed": 0, "total": 143},
+            "incomplete",
+            "completed 143/144",
+        ),
+        (
+            False,
+            {"passed": 144, "failed": 1, "total": 144},
+            "incomplete",
+            "inconsistent outcome counts",
+        ),
+        (
+            False,
+            {"passed": -1, "failed": 145, "total": 144},
+            "incomplete",
+            "inconsistent outcome counts",
+        ),
+        (
+            False,
+            {
+                "passed": 143,
+                "failed": 1,
+                "total": 144,
+                "failure_categories": {"infrastructure": 1},
+            },
+            "complete",
+            None,
+        ),
+        (
+            False,
+            {
+                "passed": 143,
+                "failed": 1,
+                "total": 144,
+                "failure_categories": {"unclassified": 1},
+            },
+            "complete",
+            None,
+        ),
+    ],
+)
+def test_custom_withholds_scores_for_unusable_reports(
+    tmp_path: Path, monkeypatch, drop_case, summary, expected_status, error_fragment
 ) -> None:
     output_dir = tmp_path / "custom"
     config, _ = _profile(DEFAULT_PROFILES, "qualification")
@@ -862,11 +920,13 @@ def test_custom_rejects_a_report_with_case_selection_drift(
                 {
                     "config": {
                         "case_profile": "gemma4",
-                        "case_ids": custom_selection["case_ids"][:-1],
+                        "case_ids": custom_selection["case_ids"][:-1]
+                        if drop_case
+                        else custom_selection["case_ids"],
                         "modes": ["nonstream", "stream"],
                         "iterations": 1,
                     },
-                    "summary": {"passed": 144, "failed": 0, "total": 144},
+                    "summary": summary,
                 }
             ),
             encoding="utf-8",
@@ -888,9 +948,11 @@ def test_custom_rejects_a_report_with_case_selection_drift(
 
     _run_custom(args, config["custom"], result)
 
-    assert result["execution_status"] == "incomplete"
+    assert result["execution_status"] == expected_status
     assert result["verdict"] == "inconclusive"
-    assert "did not match the fixed qualification selection" in result["error"]
+    assert result["summary"]["score"] is None
+    if error_fragment:
+        assert error_fragment in result["error"]
 
 
 def test_tau2_dry_run_uses_fixed_tasks_and_one_trial(tmp_path: Path) -> None:

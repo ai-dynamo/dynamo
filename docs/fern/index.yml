@@ -1170,6 +1170,10 @@ navigation:
         path: pages/reference/general/compatibility.mdx
         slug: compatibility
 
+      - page: Tool-Calling Verification
+        path: pages/reference/general/tool-calling-verification.md
+        slug: tool-calling-verification
+
       - section: Releases
         icon: tag
         slug: releases

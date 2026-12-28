@@ -366,3 +366,20 @@ The standalone client runs against an existing deployment. When integrating it
 into CI, the external harness owns deployment readiness, artifact retention,
 dashboards, cleanup, and notifications. Dynamo owns case selection, validators,
 evaluator versions, scoring, and the `suite-result.json` contract.
+
+Run Custom and BFCL through `benchmarks.tool_calling.e2e_verifier` in both
+standalone and nightly workflows. The `manual`, `pr`, and `nightly` profiles
+inherit the same `qualification` selection. Use the same verifier Dynamo SHA,
+model profile, and request controls when comparing runs; a Dynamo release under
+test can differ from the Dynamo checkout that supplies the verifier.
+
+For Custom and BFCL, `summary.score` is `null` when execution is incomplete or
+the score is invalid. Custom infrastructure and unclassified failures also
+withhold the final score. A complete Custom run with behavioral failures still
+reports its numeric score, independently of its compatibility verdict. The
+standalone summary checks contract identity, selected coverage, and outcome
+counts before displaying a percentage.
+
+Update the [release score tables](../../docs/fern/pages/reference/general/tool-calling-verification.md)
+manually from valid recorded results, preserving the tested build and verifier
+SHA for each snapshot.

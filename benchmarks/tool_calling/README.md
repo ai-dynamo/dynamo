@@ -4,6 +4,11 @@ Validate an **already-running Dynamo endpoint** when checking an existing model,
 an image or parser change, or new-model support. One command runs **Custom and
 BFCL**, then generates scores, a PR summary, and a report archive.
 
+See the [Dynamo verification scores](../../docs/fern/pages/reference/general/tool-calling-verification.md)
+for recorded Custom and BFCL results by model and Dynamo backend, including
+sidecars. The tables are updated manually for each release and identify the
+Dynamo build under test separately from the verifier commit.
+
 ## Prerequisites
 
 - Python **3.11+**, Git, and a client that can reach the endpoint.
