@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import copy
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -13,6 +13,9 @@ from dynamo.llm import KvRouterConfig
 from dynamo.mocker.config import normalize_mocker_config, performance_config
 
 from .constants import AIS_BACKEND_VERSIONS
+
+# The KvRouterConfig weights the router sweep varies.
+_SWEPT_ROUTER_WEIGHTS = ("overlap_score_credit", "prefill_load_scale")
 
 
 def _build_candidate_engine_args(
@@ -77,3 +80,32 @@ def _build_router_config(
     router_config.overlap_score_credit = overlap_score_credit
     router_config.prefill_load_scale = prefill_load_scale
     return router_config
+
+
+def _require_router_weights_apply(
+    base_router_config: Mapping[str, Any] | None,
+    worker_types: Sequence[str],
+) -> None:
+    """Fail before a KV-router sweep that would not tune a role it routes.
+
+    A role that names no policy in the caller's policy file runs the default
+    worker-selection policy. When that policy has no overlap_score_credit or
+    prefill_load_scale parameter, the sweep would still report a winning pair
+    for the role.
+    """
+    router_config = _build_router_config(base_router_config, 1.0, 1.0)
+    for worker_type in worker_types:
+        try:
+            parameters = router_config.policy_parameters(worker_type)
+        except ValueError:
+            # The role names its own policy, which the caller chose.
+            continue
+        missing = [name for name in _SWEPT_ROUTER_WEIGHTS if name not in parameters]
+        if missing:
+            raise ValueError(
+                f"the router sweep varies {' and '.join(_SWEPT_ROUTER_WEIGHTS)}, but "
+                f"the {worker_type} role runs the default worker-selection policy, "
+                f"which has no {' or '.join(missing)} parameter; name "
+                f"dynamo-linear-cost-fn or kvcr for worker_selection.{worker_type} "
+                "in router.baseRouterConfig.router_policy_config"
+            )

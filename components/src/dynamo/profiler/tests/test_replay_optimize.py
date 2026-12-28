@@ -1231,17 +1231,107 @@ def test_build_router_config_pins_linear_policy_after_a_to_json_round_trip() -> 
     )
 
 
-def test_build_router_config_keeps_an_explicit_policy_path(tmp_path) -> None:
-    user_policy = tmp_path / "policy.yaml"
-    user_policy.write_text("worker_selection:\n  aggregated: default\n")
+def _policy_file(tmp_path, text: str) -> dict[str, Any]:
+    path = tmp_path / "policy.yaml"
+    path.write_text(text)
+    return {"router_policy_config": str(path)}
 
-    router_config = replay_optimize._build_router_config(
-        {"router_policy_config": str(user_policy)}, 0.5, 2.0
+
+def test_build_router_config_keeps_an_explicit_policy_path(tmp_path) -> None:
+    base_router_config = _policy_file(
+        tmp_path, "worker_selection:\n  aggregated: dynamo-linear-cost-fn\n"
     )
 
-    assert _policy_config_path(router_config) == str(user_policy)
+    router_config = replay_optimize._build_router_config(base_router_config, 0.5, 2.0)
+
+    assert (
+        _policy_config_path(router_config) == base_router_config["router_policy_config"]
+    )
     assert router_config.overlap_score_credit == 0.5
     assert router_config.prefill_load_scale == 2.0
+
+
+def _fail_if_replayed(**kwargs):
+    raise AssertionError("the sweep ran a replay")
+
+
+@pytest.mark.parametrize(
+    ("optimize", "spec", "policy", "untuned_role"),
+    [
+        (
+            optimize_dense_agg_with_replay,
+            _agg_spec,
+            "worker_selection:\n  aggregated: default\n",
+            "aggregated",
+        ),
+        (
+            optimize_dense_agg_with_replay,
+            _agg_spec,
+            "worker_selection:\n  decode: dynamo-linear-cost-fn\n",
+            "aggregated",
+        ),
+        (
+            optimize_dense_disagg_with_replay,
+            _disagg_spec,
+            "worker_selection:\n  prefill: dynamo-linear-cost-fn\n",
+            "decode",
+        ),
+    ],
+    ids=["agg-names-default", "agg-role-omitted", "disagg-decode-omitted"],
+)
+def test_router_sweep_rejects_a_role_whose_default_policy_ignores_the_weights(
+    tmp_path, monkeypatch, optimize, spec, policy, untuned_role
+) -> None:
+    monkeypatch.setattr(
+        replay_optimize.evaluate, "_run_agg_replay_for_state", _fail_if_replayed
+    )
+    monkeypatch.setattr(
+        replay_optimize.evaluate, "_run_replay_for_state", _fail_if_replayed
+    )
+
+    with pytest.raises(
+        ValueError,
+        match=f"the {untuned_role} role runs the default worker-selection policy",
+    ):
+        optimize(spec(base_router_config=_policy_file(tmp_path, policy)))
+
+
+@pytest.mark.parametrize(
+    ("policy", "worker_types"),
+    [
+        (None, ("aggregated",)),
+        (None, ("prefill", "decode")),
+        ("worker_selection:\n  aggregated: dynamo-linear-cost-fn\n", ("aggregated",)),
+        # An explicitly named policy is the caller's choice, even one without the weights.
+        ("worker_selection:\n  aggregated: dynamo-two-tier-cost-fn\n", ("aggregated",)),
+    ],
+    ids=["pinned-agg", "pinned-disagg", "names-linear", "names-two-tier"],
+)
+def test_router_sweep_accepts_roles_that_name_a_policy(
+    tmp_path, policy, worker_types
+) -> None:
+    base_router_config = None if policy is None else _policy_file(tmp_path, policy)
+
+    replay_optimize.engine_args._require_router_weights_apply(
+        base_router_config, worker_types
+    )
+
+
+def test_round_robin_sweep_skips_the_router_weight_check(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(
+        replay_optimize.aic, "_enumerate_dense_tp_candidates", lambda *args: ([], [])
+    )
+
+    # Round robin sweeps no router weights, so the sweep gets to the next guardrail.
+    with pytest.raises(ValueError, match="no dense TP candidates"):
+        optimize_dense_agg_with_replay(
+            _agg_spec(
+                router_mode="round_robin",
+                base_router_config=_policy_file(
+                    tmp_path, "worker_selection:\n  aggregated: default\n"
+                ),
+            )
+        )
 
 
 def test_kv_router_config_validates_amplified_overlap_credit() -> None:

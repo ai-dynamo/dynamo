@@ -32,6 +32,7 @@ from typing import Literal
 
 from . import aic, evaluate
 from .constants import DEFAULT_SEARCH_ROUNDS
+from .engine_args import _require_router_weights_apply
 from .models import DenseAggReplayState, DenseReplayOptimizationResult, DenseReplayState
 from .scoring import _finalize_result, _pick_best_record
 from .specs import ReplayOptimizeSpec, RouterMode
@@ -281,6 +282,10 @@ def optimize_dense_disagg_with_replay(
         raise ValueError(
             "hardware.totalGpus must be at least 2 for disaggregated replay"
         )
+    if spec.router.mode is not RouterMode.ROUND_ROBIN:
+        _require_router_weights_apply(
+            spec.router.baseRouterConfig, ("prefill", "decode")
+        )
 
     backend = spec.engine.backend.value
     system = str(spec.hardware.gpuSku)
@@ -410,6 +415,8 @@ def optimize_dense_agg_with_replay(
         )
     if spec.hardware.totalGpus < 1:
         raise ValueError("hardware.totalGpus must be at least 1 for aggregated replay")
+    if spec.router.mode is not RouterMode.ROUND_ROBIN:
+        _require_router_weights_apply(spec.router.baseRouterConfig, ("aggregated",))
 
     backend = spec.engine.backend.value
     system = str(spec.hardware.gpuSku)
