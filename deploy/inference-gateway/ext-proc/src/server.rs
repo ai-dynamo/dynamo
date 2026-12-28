@@ -63,7 +63,6 @@ struct RequestContext {
     model_server_streaming: bool,
     request_route: Option<RequestRoute>,
     body_routed: bool,
-    prefill_complete_signaled: bool,
 
     /// Set once we've validated the gateway's `ProtocolConfiguration`.
     /// `protocol_config` may appear on every `ProcessingRequest`; we only
@@ -113,7 +112,6 @@ impl RequestContext {
             model_server_streaming: false,
             request_route: None,
             body_routed: false,
-            prefill_complete_signaled: false,
             protocol_validated: false,
             request_headers: Vec::new(),
             request_metadata: HashMap::new(),
@@ -142,6 +140,39 @@ impl RequestContext {
             body,
             candidate_subset: extract_candidate_subset(&self.request_metadata),
         }
+    }
+
+    fn finish_request_body(&mut self, route: RequestRoute, buffer: &mut Vec<u8>) -> RequestInfo {
+        self.trace.body_eos = self.since_headers();
+        if let Some(elapsed) = self.trace.body_eos {
+            metrics::observe_stage(Stage::ReceiveBody, elapsed);
+        }
+        self.take_request(route, Bytes::from(std::mem::take(buffer)))
+    }
+
+    fn mark_routed(&mut self) {
+        self.routed_at = Some(Instant::now());
+        self.trace.routed = self.since_headers();
+    }
+
+    /// Return true once, for the first non-empty chunk after routing.
+    fn record_response_chunk(&mut self, body: &ext_proc::HttpBody) -> bool {
+        self.trace.record_chunk(Instant::now());
+        if body.body.is_empty() {
+            return false;
+        }
+        let Some(routed) = self.routed_at.take() else {
+            return false;
+        };
+        self.trace.first_chunk = self.since_headers();
+        // A unary response's first chunk is the whole answer. An error body is no token.
+        if self.model_server_streaming && self.response_succeeded() {
+            metrics::observe_stage(Stage::FirstResponse, routed.elapsed());
+            if let Some(elapsed) = self.trace.first_chunk {
+                metrics::observe_stage(Stage::EppTtft, elapsed);
+            }
+        }
+        true
     }
 
     /// Time since the request headers arrived: the offsets in the stream
@@ -270,6 +301,8 @@ struct StreamTrace {
     outcome: Option<Outcome>,
     /// Request body messages received.
     body_msgs: u32,
+    /// Passthrough selection starts at headers, without waiting for a body.
+    header_pick: bool,
     /// The end of the request body.
     body_eos: Option<Duration>,
     /// The routing decision and the forwarded body ready.
@@ -312,7 +345,8 @@ impl StreamTrace {
         let elapsed = |from: Option<Duration>, to: Option<Duration>| {
             from.zip(to).map(|(from, to)| to.saturating_sub(from))
         };
-        let pick = elapsed(self.body_eos, self.routed.or(end));
+        let pick_start = self.body_eos.or(self.header_pick.then_some(Duration::ZERO));
+        let pick = elapsed(pick_start, self.routed.or(end));
         self.max_chunk_gap >= SLOW_GAP
             || (self.streamed
                 && elapsed(self.routed, self.response_headers).is_some_and(|d| d >= SLOW_GAP))
@@ -545,7 +579,8 @@ impl<P: EndpointPicker> ExtProcServer<P> {
         ctx: &mut RequestContext,
         req_info: RequestInfo,
     ) -> Result<(), ExtProcError> {
-        let started = req_info.route.requires_body().then(Instant::now);
+        ctx.trace.header_pick = req_info.route == RequestRoute::Passthrough;
+        let started = (req_info.route != RequestRoute::Models).then(Instant::now);
         let picked = picker.pick(&req_info, &[]).await;
         if let Some(started) = started {
             metrics::observe_stage(Stage::Pick, started.elapsed());
@@ -560,6 +595,9 @@ impl<P: EndpointPicker> ExtProcServer<P> {
                 &result.headers,
                 result.selected_prefill_endpoint.as_deref(),
             ));
+            if ctx.trace.header_pick {
+                ctx.mark_routed();
+            }
             return Ok(());
         }
 
@@ -656,14 +694,16 @@ impl<P: EndpointPicker> ExtProcServer<P> {
         ));
 
         ctx.trace.body_bytes_out = forwarded_body.len();
-        ctx.req_body_resp = envoy_helpers::build_request_body_responses(&forwarded_body);
+        ctx.req_body_resp = envoy_helpers::build_request_body_chunk_responses(
+            &forwarded_body,
+            ctx.req_trailer_resp.is_none(),
+        );
         tracing::debug!(
             has_header_resp = ctx.req_header_resp.is_some(),
             body_resp_count = ctx.req_body_resp.len(),
             "[MUTATION] Responses prepared, waiting for drain"
         );
-        ctx.routed_at = Some(Instant::now());
-        ctx.trace.routed = ctx.since_headers();
+        ctx.mark_routed();
 
         Ok(())
     }
@@ -934,23 +974,23 @@ impl<P: EndpointPicker> ExternalProcessor for ExtProcServer<P> {
                                 if !body.end_of_stream {
                                     continue;
                                 }
-                                if let Some(received) = ctx.headers_received_at {
-                                    metrics::observe_stage(Stage::ReceiveBody, received.elapsed());
-                                }
-                                ctx.trace.body_eos = ctx.since_headers();
-                                let raw_body = Bytes::from(std::mem::take(&mut body_buf));
-                                pending_pick = Some(ctx.take_request(route, raw_body));
+                                pending_pick = Some(ctx.finish_request_body(route, &mut body_buf));
                             }
                         }
                         Some(processing_request::Request::RequestTrailers(_)) => {
-                            if ctx.request_route.is_some_and(|route| !route.requires_body()) {
-                                ctx.req_trailer_resp = Some(ProcessingResponse {
-                                    response: Some(ext_proc::processing_response::Response::RequestTrailers(
-                                        ext_proc::TrailersResponse::default(),
-                                    )),
-                                    ..Default::default()
-                                });
+                            let Some(route) = ctx.request_route else {
+                                return Err(Status::failed_precondition("request trailers before headers"));
+                            };
+                            // With trailers, the last body frame does not carry EOS.
+                            if route.requires_body() && !ctx.body_routed {
+                                pending_pick = Some(ctx.finish_request_body(route, &mut body_buf));
                             }
+                            ctx.req_trailer_resp = Some(ProcessingResponse {
+                                response: Some(ext_proc::processing_response::Response::RequestTrailers(
+                                    ext_proc::TrailersResponse::default(),
+                                )),
+                                ..Default::default()
+                            });
                         }
                         Some(processing_request::Request::ResponseHeaders(ref hdr)) => {
                             ExtProcServer::<P>::handle_response_headers(&mut ctx, hdr);
@@ -966,36 +1006,9 @@ impl<P: EndpointPicker> ExternalProcessor for ExtProcServer<P> {
                             ctx.trace.streamed = ctx.model_server_streaming;
                         }
                         Some(processing_request::Request::ResponseBody(ref body)) => {
-                            ctx.trace.record_chunk(Instant::now());
-                            // Signal prefill completion on the first non-empty
-                            // response body chunk (the first generated token).
-                            // In streaming mode the upstream flushes HTTP
-                            // response headers before producing any token, so
-                            // signaling on ResponseHeaders would release prefill
-                            // bookkeeping before decode actually starts. The
-                            // first non-empty body chunk is the earliest signal
-                            // that prefill produced output and decode is underway.
-                            if ctx.body_routed
-                                && !ctx.prefill_complete_signaled
-                                && !body.body.is_empty()
-                            {
-                                ctx.prefill_complete_signaled = true;
-                                // A first token only in a streamed 2xx response:
-                                // a unary response's first chunk is the whole
-                                // answer, and an error body is no token.
-                                let routed = ctx.routed_at.take();
-                                if ctx.model_server_streaming && ctx.response_succeeded() {
-                                    if let Some(routed) = routed {
-                                        metrics::observe_stage(
-                                            Stage::FirstResponse,
-                                            routed.elapsed(),
-                                        );
-                                    }
-                                    if let Some(received) = ctx.headers_received_at {
-                                        metrics::observe_stage(Stage::EppTtft, received.elapsed());
-                                    }
-                                }
-                                ctx.trace.first_chunk = ctx.since_headers();
+                            // Streaming headers can precede generation. Only the first
+                            // non-empty chunk of a generation route releases prefill.
+                            if ctx.record_response_chunk(body) && ctx.body_routed {
                                 // Hand back the picker's own booking id (falls
                                 // back to request_id if it booked nothing).
                                 let booking_id = ctx
@@ -1867,6 +1880,101 @@ mod tests {
             ),
             Some(ChatCompletions)
         );
+    }
+
+    #[tokio::test]
+    async fn passthrough_times_the_first_chunk_without_prefill() {
+        let mut ctx = RequestContext::new();
+        ctx.headers_received_at = Some(Instant::now());
+        let request = ctx.take_request(RequestRoute::Passthrough, Bytes::new());
+        assert!(
+            ExtProcServer::<Tracker>::pick_endpoint(&Tracker::agg(), &mut ctx, request)
+                .await
+                .is_ok()
+        );
+        assert!(ctx.trace.routed.is_some() && ctx.routed_at.is_some());
+        assert!(!ctx.body_routed);
+
+        ctx.model_server_streaming = true;
+        assert!(!ctx.record_response_chunk(&HttpBody::default()));
+        assert!(ctx.trace.first_chunk.is_none());
+        let token = HttpBody {
+            body: vec![1],
+            end_of_stream: false,
+        };
+        assert!(ctx.record_response_chunk(&token));
+        let first = ctx.trace.first_chunk.unwrap();
+        assert!(!ctx.record_response_chunk(&token));
+        assert_eq!(ctx.trace.first_chunk, Some(first));
+        ctx.trace.routed = Some(SLOW_PHASE);
+        assert!(
+            ctx.trace.is_slow(None),
+            "count the pick from headers without a body EOS"
+        );
+        ctx.trace.routed = None;
+        assert!(ctx.trace.is_slow(Some(SLOW_PHASE)));
+    }
+
+    #[tokio::test]
+    async fn trailers_finish_buffered_generation_once_before_acknowledgment() {
+        use ext_proc::{body_mutation::Mutation, processing_response::Response};
+        let tracker = Arc::new(Tracker::agg().minting());
+        let mut client = connect(tracker.clone()).await;
+        let (tx, rx) = mpsc::channel(4);
+        let mut output = client
+            .process(ReceiverStream::new(rx))
+            .await
+            .unwrap()
+            .into_inner();
+        let mut frames = request_only_stream("trailer");
+        let Some(ProcReq::RequestBody(body)) = &mut frames[1].request else {
+            unreachable!()
+        };
+        let expected = body.body.clone();
+        body.end_of_stream = false;
+        let tail = body.body.split_off(body.body.len() / 2);
+        frames.push(ProcessingRequest {
+            request: Some(ProcReq::RequestBody(HttpBody {
+                body: tail,
+                end_of_stream: false,
+            })),
+            ..Default::default()
+        });
+        frames.push(ProcessingRequest {
+            request: Some(ProcReq::RequestTrailers(Default::default())),
+            ..Default::default()
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for frame in frames {
+                tx.send(frame).await.unwrap();
+            }
+            assert!(matches!(
+                output.message().await.unwrap().unwrap().response,
+                Some(Response::RequestHeaders(_))
+            ));
+            let Some(Response::RequestBody(reply)) =
+                output.message().await.unwrap().unwrap().response
+            else {
+                panic!("missing body")
+            };
+            let Some(Mutation::StreamedResponse(chunk)) =
+                reply.response.unwrap().body_mutation.unwrap().mutation
+            else {
+                panic!("missing streamed body")
+            };
+            assert_eq!(chunk.body, expected);
+            assert!(!chunk.end_of_stream);
+            assert!(matches!(
+                output.message().await.unwrap().unwrap().response,
+                Some(Response::RequestTrailers(_))
+            ));
+            drop(tx);
+            assert!(output.message().await.unwrap().is_none());
+        })
+        .await
+        .expect("trailers must complete routing without waiting for body EOS");
+        assert_eq!(tracker.add.load(Ordering::SeqCst), 1);
+        assert_eq!(*tracker.freed.lock().unwrap(), ["res-0"]);
     }
 
     #[tokio::test]

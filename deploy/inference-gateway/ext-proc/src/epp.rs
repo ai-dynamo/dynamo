@@ -40,7 +40,7 @@ use dynamo_runtime::pipeline::RouterMode;
 use dynamo_runtime::{DistributedRuntime, Runtime};
 use dynamo_scheduler::host::{RouterConfigOverride, RoutingConstraints};
 use dynamo_session_affinity::host::{
-    AffinityError, AffinityLease, SessionAffinity, SessionAffinityConfig,
+    AffinityError, AffinityLease, AffinityTarget, SessionAffinity, SessionAffinityConfig,
 };
 use tokio::sync::Semaphore;
 use uuid::Uuid;
@@ -339,15 +339,29 @@ pub struct Router {
 
 struct PassthroughSessions {
     table: SessionAffinity,
+    workers: RuntimeConfigWatch,
     // Start the binding's idle TTL only when its last stream finishes.
     leases: DashMap<String, AffinityLease>,
 }
 
 impl PassthroughSessions {
-    fn new(ttl: Duration) -> Result<Self, AffinityError> {
-        Ok(Self {
-            table: SessionAffinity::with_config(SessionAffinityConfig::new(ttl))?,
+    fn new(table: SessionAffinity, workers: RuntimeConfigWatch) -> Self {
+        Self {
+            table,
+            workers,
             leases: DashMap::new(),
+        }
+    }
+
+    fn is_registered(&self, target: AffinityTarget) -> bool {
+        let workers = self.workers.borrow();
+        let Some(config) = workers.get(&target.worker_id) else {
+            return false;
+        };
+        target.dp_rank.is_none_or(|rank| {
+            config
+                .data_parallel_rank_range()
+                .is_ok_and(|ranks| ranks.contains(&rank))
         })
     }
 }
@@ -372,10 +386,11 @@ async fn pick_passthrough(
                 .acquire(id, None)
                 .await
                 .map_err(affinity_error)?;
-            // A removed pod must not pin every retry to a dead worker. A subset
-            // or temporary overload, on the other hand, leaves the binding intact.
+            // A pod can outlive its generate instance. Subset exclusions and
+            // temporary overload do not remove a registered target.
             if let Some(target) = hold.target()
-                && !read_index(index).endpoints.contains_key(&target.worker_id)
+                && (!sessions.is_registered(target)
+                    || !read_index(index).endpoints.contains_key(&target.worker_id))
             {
                 hold.invalidate();
                 hold = sessions
@@ -424,15 +439,21 @@ async fn pick_passthrough(
         .get(&worker.worker_id)
         .cloned()
         .ok_or(PickError::NoEndpoints)?;
-    let lease = session
-        .map(|(sessions, hold)| {
-            sessions
-                .table
-                .commit(hold, worker.into())
-                .map(|lease| (sessions, lease))
-        })
-        .transpose()
-        .map_err(affinity_error)?;
+    let lease = if let Some((sessions, hold)) = session {
+        // Selection can await admission while discovery removes the worker or its rank.
+        let target = worker.into();
+        if !sessions.is_registered(target) {
+            hold.invalidate();
+            return Err(PickError::NoEndpoints);
+        }
+        let lease = sessions
+            .table
+            .commit(hold, target)
+            .map_err(affinity_error)?;
+        Some((sessions, lease))
+    } else {
+        None
+    };
 
     // Until the endpoint and binding are confirmed, dropping the admission
     // handle releases the booking, including on cancellation.
@@ -512,8 +533,8 @@ impl Router {
         component: &str,
         passthrough_session_ttl: Option<Duration>,
     ) -> Result<Self> {
-        let passthrough_sessions = passthrough_session_ttl
-            .map(PassthroughSessions::new)
+        let passthrough_table = passthrough_session_ttl
+            .map(|ttl| SessionAffinity::with_config(SessionAffinityConfig::new(ttl)))
             .transpose()?;
         let container_discovery = validate_kube_discovery_mode()?;
 
@@ -574,6 +595,8 @@ impl Router {
             );
             config_watch
         };
+        let passthrough_sessions =
+            passthrough_table.map(|table| PassthroughSessions::new(table, config_watch.clone()));
         let parser = RequestParser::new(bootstrap.card.runtime_config, config_watch);
 
         let mut prefill_config = kv_router_config;
@@ -3654,6 +3677,13 @@ mod tests {
         }
     }
 
+    fn test_workers() -> HashMap<u64, ModelRuntimeConfig> {
+        HashMap::from([
+            (7, ModelRuntimeConfig::default()),
+            (8, ModelRuntimeConfig::default()),
+        ])
+    }
+
     async fn kv_router(
         drt: &DistributedRuntime,
         role: WorkerType,
@@ -3668,10 +3698,7 @@ mod tests {
             .unwrap()
             .endpoint("generate");
         let client = endpoint.client().await.unwrap();
-        let (_workers_tx, workers_rx) = tokio::sync::watch::channel(HashMap::from([
-            (7, ModelRuntimeConfig::default()),
-            (8, ModelRuntimeConfig::default()),
-        ]));
+        let (_workers_tx, workers_rx) = tokio::sync::watch::channel(test_workers());
         let config = KvRouterConfig {
             use_kv_events: false,
             router_track_active_blocks: false,
@@ -3709,11 +3736,18 @@ mod tests {
         .await
         .unwrap();
         let decode = kv_router(&drt, WorkerType::Decode, None).await;
+        // Model discovery advancing ahead of the scheduler's local worker catalog.
+        let mut live = test_workers();
+        live.get_mut(&8).unwrap().data_parallel_start_rank = 1;
+        let (workers, configs) = tokio::sync::watch::channel(live);
         let index = RwLock::new(WorkerEndpointIndex {
             endpoints: HashMap::from([(7, "a:80".into()), (8, "b:80".into())]),
             ..Default::default()
         });
-        let sessions = PassthroughSessions::new(Duration::from_secs(60)).unwrap();
+        let table =
+            SessionAffinity::with_config(SessionAffinityConfig::new(Duration::from_secs(60)))
+                .unwrap();
+        let sessions = PassthroughSessions::new(table, configs);
         let request = RequestInfo {
             request_id: "client-id".into(),
             headers: vec![(HEADER_DYNAMO_SESSION_ID.into(), "session".into())],
@@ -3730,6 +3764,12 @@ mod tests {
                 Some(HashSet::from([worker])),
             )
         };
+        assert!(
+            matches!(pick(8).await, Err(PickError::NoEndpoints)),
+            "do not commit a stale rank"
+        );
+        assert!(sessions.leases.is_empty());
+        workers.send_replace(test_workers());
         let first = pick(7).await.unwrap();
         assert_eq!(first.endpoint, "a:80");
         assert!(first.token_ids.is_none());
@@ -3747,6 +3787,23 @@ mod tests {
         assert_ne!(next_id, id);
         sessions.leases.remove(&next_id).unwrap();
         decode.free(&next_id).await.unwrap();
+
+        // The pod can outlive the generate instance. Only discovery drops worker 8.
+        write_index(&index).endpoints.insert(7, "a:80".into());
+        assert!(
+            pick(7).await.is_err(),
+            "a live binding must stay on worker 8"
+        );
+        workers.send_modify(|live| {
+            live.remove(&8);
+        });
+        let rebound = pick(7)
+            .await
+            .expect("deregistered worker must not keep a session pinned");
+        assert_eq!(rebound.endpoint, "a:80");
+        let rebound_id = rebound.reservation_id.unwrap();
+        sessions.leases.remove(&rebound_id).unwrap();
+        decode.free(&rebound_id).await.unwrap();
         assert!(sessions.leases.is_empty());
         drt.shutdown();
     }
