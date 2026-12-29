@@ -1003,6 +1003,7 @@ fn removed_rank_2(world: &str) -> RoundRecord {
         next_store_port: u32::from(STORE_PORT_BASE),
         escalated: false,
         recovered: false,
+        capacity: None,
     }
 }
 

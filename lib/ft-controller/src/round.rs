@@ -59,6 +59,9 @@ pub struct RoundRecord {
     /// count the removed ranks as members.
     #[serde(default)]
     pub recovered: bool,
+    /// Only present in opt-in standby mode. Updated atomically with this round.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<Box<crate::standby::Capacity>>,
 }
 
 /// A request id that no other round of any controller epoch uses.
@@ -293,6 +296,7 @@ mod tests {
             next_store_port: 29650,
             escalated: false,
             recovered: false,
+            capacity: None,
         }
     }
 

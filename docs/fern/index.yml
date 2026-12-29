@@ -1503,6 +1503,9 @@ navigation:
           - page: Graceful Shutdown Architecture
             path: pages/developer-guide/knowledge-base/concepts/fault-tolerance/graceful-shutdown-architecture.md
             slug: graceful-shutdown-architecture
+          - page: vLLM Fault-Tolerant Scale-Up RFC
+            path: pages/developer-guide/knowledge-base/concepts/fault-tolerance/ft-scale-up-rfc.md
+            slug: ft-scale-up-rfc
       - section: Observability
         slug: knowledge-base/concepts/observability
         path: pages/developer-guide/knowledge-base/concepts/observability/overview.mdx

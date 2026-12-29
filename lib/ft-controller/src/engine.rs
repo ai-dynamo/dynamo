@@ -52,10 +52,13 @@ pub trait EngineFt: Send + Sync {
 /// exactly one HTTP request to the rank's own URL; a 3xx answer counts as no
 /// answer to an order and as an unreachable rank to a status poll.
 pub fn http_client() -> reqwest::Result<Client> {
+    direct_client().build()
+}
+
+pub(crate) fn direct_client() -> reqwest::ClientBuilder {
     Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .build()
 }
 
 /// [`EngineFt`] over HTTP.
@@ -102,6 +105,58 @@ impl HttpEngine {
             wake_timeout,
             model: OnceCell::new(),
         })
+    }
+
+    /// Only 202 is a receipt. Ambiguous responses require a status poll.
+    pub(crate) async fn send_growth(&self, body: &serde_json::Value) -> Result<bool> {
+        let result = self
+            .client
+            .post(self.apply_url.clone())
+            .timeout(self.call_timeout)
+            .json(body)
+            .send()
+            .await;
+        let Ok(response) = result else {
+            return Ok(false);
+        };
+        let status = response.status();
+        anyhow::ensure!(
+            !status.is_client_error(),
+            "growth refused with HTTP {status}"
+        );
+        Ok(status == 202)
+    }
+
+    pub(crate) async fn verify(&self) -> Result<()> {
+        let health = self.models_url.join("../health")?;
+        let response = self
+            .client
+            .get(health)
+            .timeout(self.call_timeout)
+            .send()
+            .await?;
+        anyhow::ensure!(response.status() == 200, "health check failed");
+        let model = self.model.get_or_try_init(|| self.served_model()).await?;
+        let response = self
+            .client
+            .post(self.completions_url.clone())
+            .timeout(self.call_timeout)
+            .json(&serde_json::json!({
+                "model": model,
+                "prompt": "One plus one equals",
+                "max_tokens": 8,
+                "ignore_eos": true,
+                "temperature": 0,
+            }))
+            .send()
+            .await?;
+        anyhow::ensure!(response.status().is_success(), "completion request failed");
+        let reply: serde_json::Value = response.json().await?;
+        anyhow::ensure!(
+            reply["usage"]["completion_tokens"] == 8,
+            "incomplete verification"
+        );
+        Ok(())
     }
 
     async fn served_model(&self) -> Result<String> {
