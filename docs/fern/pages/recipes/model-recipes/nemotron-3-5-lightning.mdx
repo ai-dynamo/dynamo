@@ -761,7 +761,9 @@ TensorRT-LLM rows are experimental smoke or inventory results in the source READ
 
 <div data-sku="gb300" data-variant="trtllm-agg">
 
-GB300 uses AIPerf Gen TPS/user p50. AIPerf recorded 130 empty responses per run. These match the sessions rejected for context length by vLLM. TensorRT-LLM logs also show prompts exceeding the 262,144-token context window. Percentiles cover the 3,411 valid responses.
+GB300 uses AIPerf Gen TPS/user p50. AIPerf recorded 130 requests without generated content per run. The same requests exceeded the context limit on vLLM. Percentiles cover the 3,411 valid responses.
+
+In a separate replay of one affected request on each GB300 TensorRT-LLM profile, both workers logged 287,260 prompt tokens against a 262,144-token limit. Both frontends returned HTTP 200 and streamed an error with code 500 followed by `[DONE]`. The original runs did not retain the raw streams.
 
 </div>
 

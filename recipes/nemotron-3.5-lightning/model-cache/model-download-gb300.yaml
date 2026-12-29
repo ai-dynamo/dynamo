@@ -54,6 +54,8 @@ spec:
                   optional: true
           args:
             - |
+              import fcntl
+              import os
               from pathlib import Path
 
               from huggingface_hub import snapshot_download
@@ -62,17 +64,26 @@ spec:
                   "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16": "a9904d24bcc1d289a1950fa9d2b978c47cf903b9",
                   "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4-DSpark": "6d127b50ecd98562cea85d0087680b7d86091fb0",
               }
-              for model, revision in checkpoints.items():
-                  snapshot = Path(snapshot_download(repo_id=model, revision=revision))
-                  # Offline consumers resolve the model ID through refs/main.
-                  ref = snapshot.parents[1] / "refs" / "main"
-                  ref.parent.mkdir(exist_ok=True)
-                  if ref.exists() and ref.read_text().strip() != revision:
-                      raise RuntimeError(f"{model} already uses another revision. Use a separate PVC.")
-                  if not ref.exists():
-                      ref.write_text(revision)
-                  assert Path(snapshot_download(repo_id=model, local_files_only=True)) == snapshot
-                  print(f"Cached {model} at {revision}", flush=True)
+              cache = Path(os.environ["HF_HOME"])
+              with (cache / ".lightning-download.lock").open("a") as lock:
+                  fcntl.flock(lock, fcntl.LOCK_EX)
+                  # Check both offline refs before reserving the cache for GB300.
+                  refs = {}
+                  for model, revision in checkpoints.items():
+                      ref = cache / "hub" / ("models--" + model.replace("/", "--")) / "refs" / "main"
+                      if ref.exists() and ref.read_text().strip() != revision:
+                          raise RuntimeError(f"{model} already uses another revision. Use a separate PVC.")
+                      refs[model] = ref
+
+                  (cache / ".lightning-gb300").touch(exist_ok=True)
+                  for model, revision in checkpoints.items():
+                      snapshot = Path(snapshot_download(repo_id=model, revision=revision))
+                      ref = refs[model]
+                      ref.parent.mkdir(exist_ok=True)
+                      if not ref.exists():
+                          ref.write_text(revision)
+                      assert Path(snapshot_download(repo_id=model, local_files_only=True)) == snapshot
+                      print(f"Cached {model} at {revision}", flush=True)
           volumeMounts:
             - name: shared-model-cache
               mountPath: /model-cache

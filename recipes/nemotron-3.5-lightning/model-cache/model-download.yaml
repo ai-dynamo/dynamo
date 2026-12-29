@@ -44,16 +44,24 @@ spec:
               value: "1"
           args:
             - |
+              import fcntl
               import os
               from pathlib import Path
+
               from huggingface_hub import snapshot_download
 
-              for env_name in ("BASE_MODEL", "DFLASH_MODEL", "DSPARK_MODEL"):
-                  repo_id = os.environ[env_name]
-                  print(f"Downloading {repo_id}", flush=True)
-                  snapshot_download(repo_id=repo_id)
+              cache = Path(os.environ["HF_HOME"])
+              with (cache / ".lightning-download.lock").open("a") as lock:
+                  fcntl.flock(lock, fcntl.LOCK_EX)
+                  if (cache / ".lightning-gb300").exists():
+                      raise RuntimeError("This cache is pinned for GB300. Use a separate PVC.")
 
-              for path in Path("/model-cache/hub").glob("*/snapshots"):
+                  for env_name in ("BASE_MODEL", "DFLASH_MODEL", "DSPARK_MODEL"):
+                      repo_id = os.environ[env_name]
+                      print(f"Downloading {repo_id}", flush=True)
+                      snapshot_download(repo_id=repo_id)
+
+              for path in (cache / "hub").glob("*/snapshots"):
                   print(path)
           volumeMounts:
             - name: shared-model-cache

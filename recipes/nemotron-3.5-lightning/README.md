@@ -111,9 +111,13 @@ If the existing cache points to different revisions, use a separate Dynamo
 namespace with its own `shared-model-cache` PVC. Reuse the populated PVC when
 switching profiles. The serving pods load the checkpoints offline.
 
-Do not run the other download Jobs against the GB300 cache. They download the
-latest revisions, which can change the checkpoint that GB300 loads on its next
-restart.
+Use a volume that supports file locking across nodes. All three Lightning
+download Jobs take the same lock. The GB300 Job marks the cache as pinned
+before downloading. The other two Jobs stop if they find that marker, so use
+a separate PVC for other GPU families.
+
+If you populated the GB300 cache before this change, rerun the updated GB300
+Job to mark the volume before running any other Lightning download Job.
 
 ### H100, H200, B200 and GB200
 
