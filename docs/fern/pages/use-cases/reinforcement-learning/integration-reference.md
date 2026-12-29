@@ -213,7 +213,7 @@ A Python vLLM worker started with `--enable-sleep-mode` serves `/engine/control/
 - A `control/wake_up` that leaves any memory asleep, such as `{"tags": ["weights"]}` after a level 2 sleep, returns `"is_sleeping": true`. The worker stays paused and unregistered. The wake that restores the last tag resumes generation and registers the worker again.
 - `resume_generation` on a sleeping worker returns immediately with `"is_sleeping": true` and leaves generation paused until that last wake.
 - `control/sleep` after a partial wake releases the woken memory again. It returns an error if the weights are still asleep, because vLLM cannot put the KV cache back to sleep while the weights sleep.
-- If that sleep fails midway, partial wakes and sleeps return an error until a full `control/wake_up` with `{}`. As after any level 2 sleep, reload the weights after that wake.
+- If that sleep fails midway, partial wakes and sleeps return an error until a full `control/wake_up` with `{}`. As after any level 2 sleep, reload the weights after that wake. The full wake registers the worker and resumes generation before that reload, so keep new rollout work gated until the weights are in place.
 
 Workers from releases before this behavior answer a partial wake with "Engine woke" and resume generation with memory still asleep. Send them only `control/wake_up` with `{}`.
 
