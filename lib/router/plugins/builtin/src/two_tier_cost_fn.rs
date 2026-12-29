@@ -355,9 +355,10 @@ fn factory(overrides: Overrides, rng: RandomStream) -> WorkerSelectionPolicyFact
     })
 }
 
-/// Build a policy factory from a role's `parameters`.
+/// Build a policy factory from a role's `parameters`. Its policies draw ties from `rng`.
 fn provider(
     parameters: &WorkerSelectionPolicyParameters,
+    rng: RandomStream,
 ) -> Result<WorkerSelectionPolicyFactory, WorkerSelectionPolicyProviderError> {
     // `TwoTierThresholds` rejects an out-of-range value. The defaults it fills in for omitted
     // keys are valid, so this checks exactly the keys the role sets.
@@ -366,13 +367,17 @@ fn provider(
         .validate()
         .map_err(WorkerSelectionPolicyProviderError::new)?;
 
-    Ok(factory(parameters.deserialize()?, None))
+    Ok(factory(parameters.deserialize()?, rng))
 }
 
 pub fn register(
     registry: &mut RouterPluginRegistry,
+    rng: RandomStream,
 ) -> Result<(), WorkerSelectionPolicyRegistryError> {
-    registry.register_worker_selection(POLICY_TYPE, Arc::new(provider))
+    registry.register_worker_selection(
+        POLICY_TYPE,
+        Arc::new(move |parameters| provider(parameters, rng.clone())),
+    )
 }
 
 #[cfg(test)]

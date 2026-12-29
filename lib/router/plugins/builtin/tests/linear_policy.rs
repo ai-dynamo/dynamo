@@ -604,6 +604,60 @@ fn unseeded_sampling_matches_reference_with_the_same_random_draw() {
     }
 }
 
+/// A seeded replay resolves a role that names the linear policy or `kvcr` from the seeded
+/// registry, and the role then breaks ties as the linear policy does on the same stream.
+#[test]
+fn seeded_registry_gives_named_linear_roles_the_seeded_ties() {
+    let (workers, mut request) = fixture(8, 17);
+    // Cost every rank alike, so each pick is a draw among sixteen ties.
+    for load in request.worker_loads.values_mut() {
+        load.active_requests = 0;
+        load.active_decode_blocks = 0;
+        load.additional_active_blocks = 0;
+    }
+    let picks = |policy: WorkerSelectionPolicy| {
+        (0..32)
+            .map(|_| {
+                policy
+                    .select_worker(support::selection_input(&workers, &request, 16))
+                    .unwrap()
+                    .worker
+            })
+            .collect::<Vec<_>>()
+    };
+
+    for policy_type in ["dynamo-linear-cost-fn", "kvcr"] {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            format!("worker_selection:\n  aggregated: {policy_type}\n"),
+        )
+        .unwrap();
+        let config = KvRouterConfig {
+            router_policy_config: Some(file.path().display().to_string()),
+            overlap_score_credit: 0.0,
+            prefill_load_scale: 0.0,
+            decode_active_request_weight: 1.0,
+            ..Default::default()
+        };
+        let stream = Arc::new(Mutex::new(fastrand::Rng::with_seed(7)));
+        let factory = dynamo_router_policies::seeded_registry(stream)
+            .unwrap()
+            .resolve_for_worker_type(&config, WorkerType::Aggregated)
+            .unwrap()
+            .unwrap();
+        let named = factory(WorkerSelectionPolicyContext::new(
+            &SelectionConfig::from(&config),
+            WorkerType::Aggregated,
+            RoutingPartitionRef::new("model", "default"),
+        ));
+
+        let expected = picks(seeded(&config, "decode", 7));
+        assert!(expected.iter().collect::<HashSet<_>>().len() > 1);
+        assert_eq!(picks(named), expected, "{policy_type}");
+    }
+}
+
 #[test]
 fn unseeded_minimum_picker_only_selects_workers_tied_for_lowest_cost() {
     let (workers, mut request) = fixture(8, 17);

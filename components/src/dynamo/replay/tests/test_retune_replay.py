@@ -358,6 +358,40 @@ def test_candidate_replays_share_common_random_numbers(tmp_path):
     assert evaluate({"cache_threshold": 0.0})[0] != baseline[0]
 
 
+@pytest.mark.integration
+@pytest.mark.timeout(120)
+def test_a_named_two_tier_role_shares_the_candidate_replay_seed(tmp_path):
+    # A Planner-only sweep accepts a router policy file. A role that names the
+    # two-tier policy there runs the default policy, so its candidate replays
+    # must draw ties from the same seeded stream and score as the default does.
+    window = _write_trace(
+        tmp_path / "window.jsonl", count=200, gap_ms=40, blocks=16, output_tokens=128
+    )
+    policy = tmp_path / "policy.yaml"
+    policy.write_text("worker_selection:\n  aggregated: dynamo-two-tier-cost-fn\n")
+    startup = json.loads(KvRouterConfig(cache_threshold=1.0).to_json())
+
+    def evaluate(router_config: dict) -> tuple[float, dict]:
+        return sweep.evaluate_candidate(
+            str(window),
+            RetuneEngineSpec(extra_engine_args=_engine(), router_config=router_config),
+            1.0,
+            RetuneParams(router={}, planner={}),
+            {"aggregated": 4},
+            None,
+            None,
+            45.0,
+            100.0,
+            8.0,
+            "GoodputPerGPU",
+        )
+
+    default = evaluate(startup)
+    named = {**startup, "router_policy_config": str(policy)}
+    for _ in range(3):
+        assert evaluate(named) == default
+
+
 # Report fields measured on the wall clock, not on the simulated one.
 _WALL_CLOCK_FIELDS = (
     "wall_time_ms",

@@ -4,6 +4,7 @@
 //! Startup parameters and provider registration for the linear policy.
 
 use dynamo_kv_router::plugins::worker_selection::*;
+use parking_lot::Mutex;
 use std::sync::{Arc, Once};
 
 use super::{Preset, policy_for_role};
@@ -145,8 +146,13 @@ impl PolicyParameters {
     }
 }
 
-/// The provider that builds `preset` for a role that selects `policy_type`.
-fn provider(policy_type: &'static str, preset: Preset) -> WorkerSelectionPolicyProvider {
+/// The provider that builds `preset` for a role that selects `policy_type`. Its policies draw
+/// ties from `rng`.
+fn provider(
+    policy_type: &'static str,
+    preset: Preset,
+    rng: Option<Arc<Mutex<fastrand::Rng>>>,
+) -> WorkerSelectionPolicyProvider {
     Arc::new(move |parameters| {
         let parameters: Parameters = parameters.deserialize()?;
         parameters.validate()?;
@@ -158,12 +164,14 @@ fn provider(policy_type: &'static str, preset: Preset) -> WorkerSelectionPolicyP
                 );
             });
         }
+        let rng = rng.clone();
         Ok(Arc::new(move |context| {
             policy_for_role(
                 context.selection_config().clone(),
                 context.worker_type(),
                 parameters.resolve(context.selection_config()),
                 preset,
+                rng.clone(),
             )
         }))
     })
@@ -172,10 +180,15 @@ fn provider(policy_type: &'static str, preset: Preset) -> WorkerSelectionPolicyP
 /// Add the linear policy, under its current and its deprecated name, if `registry` lacks it.
 /// Every host links it through [`crate::with_defaults`], so a host without the policy catalog
 /// can still select the cost function that was the default before two-tier.
-pub(crate) fn register_missing(registry: &mut RouterPluginRegistry) {
+pub(crate) fn register_missing(
+    registry: &mut RouterPluginRegistry,
+    rng: Option<Arc<Mutex<fastrand::Rng>>>,
+) {
     for policy_type in [LINEAR_POLICY_TYPE, LEGACY_LINEAR_POLICY_TYPE] {
-        match registry.register_worker_selection(policy_type, provider(policy_type, Preset::Linear))
-        {
+        match registry.register_worker_selection(
+            policy_type,
+            provider(policy_type, Preset::Linear, rng.clone()),
+        ) {
             Ok(()) | Err(WorkerSelectionPolicyRegistryError::Duplicate { .. }) => {}
             Err(error) => unreachable!("{policy_type} is a valid policy type name: {error}"),
         }
@@ -185,7 +198,11 @@ pub(crate) fn register_missing(registry: &mut RouterPluginRegistry) {
 /// Register `kvcr`, and the linear policy when the host's defaults have not already added it.
 pub(crate) fn register(
     registry: &mut RouterPluginRegistry,
+    rng: Option<Arc<Mutex<fastrand::Rng>>>,
 ) -> Result<(), WorkerSelectionPolicyRegistryError> {
-    register_missing(registry);
-    registry.register_worker_selection(KVCR_POLICY_TYPE, provider(KVCR_POLICY_TYPE, Preset::Kvcr))
+    register_missing(registry, rng.clone());
+    registry.register_worker_selection(
+        KVCR_POLICY_TYPE,
+        provider(KVCR_POLICY_TYPE, Preset::Kvcr, rng),
+    )
 }

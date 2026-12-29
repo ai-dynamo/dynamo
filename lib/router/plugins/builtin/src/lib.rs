@@ -36,8 +36,23 @@ pub fn default_registry() -> RouterPluginRegistry {
 pub fn with_defaults(registry: RouterPluginRegistry) -> RouterPluginRegistry {
     let mut registry = registry.with_default_factory(default_factory());
     router_modes::register_missing(&mut registry);
-    linear::register_missing(&mut registry);
+    linear::register_missing(&mut registry, None);
     registry
+}
+
+/// A registry holding only the shipped cost-function policies, each breaking ties on `rng`: the
+/// two-tier and linear cost functions and `kvcr`. A seeded replay resolves a role that names
+/// one of them here instead of in the host's registry, whose policies draw from entropy, so
+/// the role replays as reproducibly as the default does under [`default_factory_with_rng`].
+/// Every other named policy still draws from entropy in a seeded replay,
+/// `dynamo-sticky-min-load` included.
+pub fn seeded_registry(
+    rng: std::sync::Arc<parking_lot::Mutex<fastrand::Rng>>,
+) -> Result<RouterPluginRegistry, RouterPluginRegistryError> {
+    let mut registry = RouterPluginRegistry::default();
+    linear::register(&mut registry, Some(rng.clone()))?;
+    two_tier_cost_fn::register(&mut registry, Some(rng))?;
+    Ok(registry)
 }
 
 // `default_registry` and `with_defaults` are the host half of this crate: they set the host's
@@ -52,11 +67,11 @@ use dynamo_kv_router::plugins::*;
 /// than overriding it. The linear policy names are skipped when [`with_defaults`] already added
 /// them.
 pub fn register(registry: &mut RouterPluginRegistry) -> Result<(), RouterPluginRegistryError> {
-    linear::register(registry)?;
+    linear::register(registry, None)?;
     // The router's built-in hints run under kvcr by default, so they register with it.
     registry.register_builtin_hint_policies()?;
     sticky_min_load::register(registry)?;
-    two_tier_cost_fn::register(registry)?;
+    two_tier_cost_fn::register(registry, None)?;
     thunderagent::register(registry)?;
     duru::register(registry)?;
     output_length::register(registry)?;

@@ -201,7 +201,9 @@ pub struct ReplayScope {
     /// Request identity and KV-router selection semantics of offline replays that do not pass
     /// their own [`ReplayCaptureOptions`]. [`ReplayDeterminism::CanonicalV1`] assigns ordinal
     /// request IDs and seeds every KV-router selector, so two replays of the same input and
-    /// configuration produce the same report. A configured worker-selection policy is not seeded.
+    /// configuration produce the same report. The seed reaches a configured
+    /// `dynamo-two-tier-cost-fn`, `dynamo-linear-cost-fn` or `kvcr` policy and no other
+    /// configured policy.
     pub determinism: ReplayDeterminism,
 }
 

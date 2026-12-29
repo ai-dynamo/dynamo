@@ -100,6 +100,7 @@ pub fn linear_factory() -> WorkerSelectionPolicyFactory {
             context.worker_type(),
             PolicyParameters::from(context.selection_config()),
             Preset::Linear,
+            None,
         )
     })
 }
@@ -109,6 +110,7 @@ fn policy_for_role(
     role: WorkerType,
     parameters: PolicyParameters,
     preset: Preset,
+    rng: Option<Arc<Mutex<fastrand::Rng>>>,
 ) -> WorkerSelectionPolicy {
     let parameters = role_parameters(&config, role, parameters);
     runtime_policy(
@@ -116,7 +118,7 @@ fn policy_for_role(
         parameters,
         preset,
         role.default_selector_label(),
-        None,
+        rng,
     )
 }
 

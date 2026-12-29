@@ -199,3 +199,76 @@ fn seeded_default_keeps_canonical_ties_across_runtime_updates() {
         );
     }
 }
+
+/// A seeded replay resolves a role that names the two-tier policy from the seeded registry. With
+/// or without parameters of its own, the role then breaks ties as the seeded default does.
+#[test]
+fn seeded_registry_gives_a_named_two_tier_role_the_defaults_ties() {
+    let (workers, mut request) = fixture(8, 160);
+    for load in request.worker_loads.values_mut() {
+        load.active_requests = 0;
+    }
+    let stream = || Arc::new(Mutex::new(fastrand::Rng::with_seed(42)));
+    let picks = |factory: WorkerSelectionPolicyFactory, config: &KvRouterConfig| {
+        let policy = factory(WorkerSelectionPolicyContext::new(
+            &SelectionConfig::from(config),
+            WorkerType::Decode,
+            RoutingPartitionRef::new("model", "default"),
+        ));
+        (0..32)
+            .map(|_| {
+                policy
+                    .select_worker(selection_input(&workers, &request, 16))
+                    .unwrap()
+                    .worker
+            })
+            .collect::<Vec<_>>()
+    };
+    let select = |selection: &str| {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            format!("worker_selection:\n  decode: {selection}\n"),
+        )
+        .unwrap();
+        let config = KvRouterConfig {
+            router_policy_config: Some(file.path().display().to_string()),
+            ..Default::default()
+        };
+        (file, config)
+    };
+
+    let default = picks(
+        dynamo_router_policies::default_factory_with_rng(Some(stream())),
+        &KvRouterConfig::default(),
+    );
+    for selection in [
+        "dynamo-two-tier-cost-fn",
+        "{type: dynamo-two-tier-cost-fn, parameters: {cache_threshold: 0.75}}",
+    ] {
+        let (_file, config) = select(selection);
+        let factory = dynamo_router_policies::seeded_registry(stream())
+            .unwrap()
+            .resolve_for_worker_type(&config, WorkerType::Decode)
+            .unwrap()
+            .unwrap();
+        assert_eq!(picks(factory, &config), default, "{selection}");
+    }
+
+    // The seeded registry holds only the cost-function policies. Another shipped policy
+    // resolves in the host's registry and is unknown here, so replay keeps the host's factory.
+    let (_file, config) = select("dynamo-sticky-min-load");
+    let mut host = default_registry();
+    dynamo_router_policies::register(&mut host).unwrap();
+    assert!(
+        host.resolve_for_worker_type(&config, WorkerType::Decode)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        dynamo_router_policies::seeded_registry(stream())
+            .unwrap()
+            .resolve_for_worker_type(&config, WorkerType::Decode)
+            .is_err()
+    );
+}

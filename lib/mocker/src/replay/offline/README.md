@@ -24,9 +24,11 @@ virtual-time runtime and its liveness contract.
 
 Each worker pool runs the worker-selection policy the router config selects for its role,
 resolved from `ReplayScope::router_plugins` (the policies Dynamo ships when unset). The policy
-is built by its registered factory, so the replay seed does not reach it and a policy that
-reads the clock reads wall time. Conversation affinity pins a session's worker under every
-policy. `request_classifier` plugins are not supported.
+is built by its registered factory, and a policy that reads the clock reads wall time. The
+replay seed reaches the default policy and a selected `dynamo-two-tier-cost-fn`,
+`dynamo-linear-cost-fn` or `kvcr`, which break ties on it; it reaches no other selected
+policy. Conversation affinity pins a session's worker under every policy.
+`request_classifier` plugins are not supported.
 
 ## Reproducibility
 

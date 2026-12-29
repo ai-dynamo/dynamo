@@ -241,8 +241,13 @@ pub(super) fn replay_selector(config: &KvRouterConfig) -> anyhow::Result<Default
 
 /// The selector of one replay worker pool. A worker-selection policy that `config` selects for
 /// `worker_type` resolves from `router_plugins` (the policies Dynamo ships when `None`) and is
-/// built by its registered factory. Otherwise the selector runs Dynamo's default, which
-/// `selector_seed` seeds.
+/// built by its registered factory. Otherwise the selector runs Dynamo's default.
+///
+/// `selector_seed` seeds the default, and a selected cost-function policy that Dynamo ships
+/// (`dynamo-two-tier-cost-fn`, `dynamo-linear-cost-fn`, `kvcr`), so naming one of them replays
+/// as reproducibly as leaving the role on the default. Any other selected policy is built as
+/// for a live router and no seed reaches it: one that draws at random, as
+/// `dynamo-sticky-min-load` does among ties, still differs from replay to replay.
 pub(super) fn replay_selector_with_seed(
     config: &KvRouterConfig,
     worker_type: WorkerType,
@@ -253,17 +258,27 @@ pub(super) fn replay_selector_with_seed(
         anyhow::bail!("offline replay does not support request_classifier plugins");
     }
     let selection_config = SelectionConfig::from(config);
+    let rng = selector_seed
+        .map(|seed| std::sync::Arc::new(parking_lot::Mutex::new(fastrand::Rng::with_seed(seed))));
     let factory = if config
         .selected_worker_selection_policy_instance_for(worker_type)?
         .is_some()
     {
-        replay_plugins(router_plugins)?
+        // Resolve as the live router does first, so replay rejects what it rejects.
+        let factory = replay_plugins(router_plugins)?
             .resolve_for_worker_type(config, worker_type)?
-            .context("no worker-selection policy factory resolved")?
+            .context("no worker-selection policy factory resolved")?;
+        // The seeded registry knows only the shipped cost-function policies; for any other
+        // policy it reports an unknown type and the factory above stands.
+        match rng {
+            Some(rng) => dynamo_router_policies::seeded_registry(rng)?
+                .resolve_for_worker_type(config, worker_type)
+                .ok()
+                .flatten()
+                .unwrap_or(factory),
+            None => factory,
+        }
     } else {
-        let rng = selector_seed.map(|seed| {
-            std::sync::Arc::new(parking_lot::Mutex::new(fastrand::Rng::with_seed(seed)))
-        });
         dynamo_router_policies::default_factory_with_rng(rng)
     };
     Ok(DefaultWorkerSelector::with_policy_factory(
