@@ -41,7 +41,7 @@ pub trait EngineFt: Send + Sync {
     /// and implementations must not retry it.
     async fn apply(&self, order: &ApplyRequest) -> Result<(), ApplyError>;
     /// Sends one tiny request so an idle engine runs a step and notices a dead
-    /// peer. Its answer does not matter.
+    /// peer. A timeout is expected; a 4xx or 5xx answer is an error.
     async fn wake(&self) -> Result<()>;
 }
 
@@ -50,11 +50,13 @@ pub trait EngineFt: Send + Sync {
 /// are ignored, so a proxy meant for other traffic never sits between the
 /// controller and the ranks. Redirects are not followed, so an order is
 /// exactly one HTTP request to the rank's own URL; a 3xx answer counts as no
-/// answer to an order and as an unreachable rank to a status poll.
+/// answer to an order and as an unreachable rank to a status poll. reqwest's
+/// own retries are off for the same reason.
 pub fn http_client() -> reqwest::Result<Client> {
     Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .build()
 }
 
@@ -111,9 +113,11 @@ impl HttpEngine {
             .timeout(self.call_timeout)
             .send()
             .await
-            .with_context(|| format!("GET {}", self.models_url))?
-            .error_for_status()
             .with_context(|| format!("GET {}", self.models_url))?;
+        let code = response.status();
+        if !code.is_success() {
+            bail!("GET {}: HTTP {code}", self.models_url);
+        }
         let models: ModelList = response
             .json()
             .await
@@ -145,29 +149,31 @@ impl EngineFt for HttpEngine {
     }
 
     async fn apply(&self, order: &ApplyRequest) -> Result<(), ApplyError> {
-        let response = self
+        let mut response = self
             .client
             .post(self.apply_url.clone())
             .timeout(self.call_timeout)
             .json(order)
             .send()
             .await
-            .map_err(|error| ApplyError::NoAnswer(error.to_string()))?;
+            .map_err(|error| ApplyError::NoAnswer(format!("{:#}", anyhow!(error))))?;
         let code = response.status();
         if code.is_success() {
             return Ok(());
         }
-        let mut body = response
-            .text()
-            .await
-            .unwrap_or_else(|error| format!("<unreadable body: {error}>"));
-        if body.len() > MAX_BODY {
-            let mut end = MAX_BODY;
-            while !body.is_char_boundary(end) {
-                end -= 1;
+        let mut body = Vec::new();
+        while body.len() < MAX_BODY {
+            match response.chunk().await {
+                Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+                Ok(None) => break,
+                Err(error) => {
+                    body = format!("<unreadable body: {error}>").into_bytes();
+                    break;
+                }
             }
-            body.truncate(end);
         }
+        body.truncate(MAX_BODY);
+        let body = String::from_utf8_lossy(&body).into_owned();
         if code.is_client_error() {
             Err(ApplyError::Refused {
                 status: code.as_u16(),
@@ -190,6 +196,9 @@ impl EngineFt for HttpEngine {
         match sent {
             Ok(response) => {
                 tracing::debug!(url = %self.completions_url, status = %response.status(), "wake answered");
+                response
+                    .error_for_status()
+                    .with_context(|| format!("POST {}", self.completions_url))?;
                 Ok(())
             }
             Err(error) if error.is_timeout() => {
@@ -356,5 +365,102 @@ mod tests {
         let error = engine.status().await.unwrap_err();
         assert!(format!("{error:#}").contains("HTTP 308"), "{error:#}");
         assert_eq!(hits.load(Ordering::SeqCst), 0, "a redirect was followed");
+    }
+
+    /// An [`HttpEngine`] with the controller's own client, on `app`.
+    async fn engine_for(app: axum::Router) -> HttpEngine {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        engine_at(&base)
+    }
+
+    fn engine_at(base: &str) -> HttpEngine {
+        let timeout = Duration::from_secs(5);
+        HttpEngine::new(
+            http_client().unwrap(),
+            &base.parse().unwrap(),
+            timeout,
+            timeout,
+        )
+        .unwrap()
+    }
+
+    fn retry_order() -> ApplyRequest {
+        ApplyRequest {
+            instruction: Instruction::Retry,
+            params: json!({}),
+            request_id: "w-e1-r1-0000beef".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_order_keeps_its_cause() {
+        // Bound and dropped, so nothing listens on the port.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        match engine_at(&base).apply(&retry_order()).await {
+            Err(ApplyError::NoAnswer(why)) => assert!(why.contains("refused"), "{why}"),
+            other => panic!("expected no answer, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_apply_error_body_is_read_only_up_to_the_limit() {
+        use axum::body::Body;
+        use futures::{StreamExt, stream};
+
+        // The body never ends, so reading all of it would time out.
+        let refuse = || async {
+            let start = stream::iter([Ok::<_, std::io::Error>("x".repeat(MAX_BODY + 100))]);
+            (
+                StatusCode::BAD_REQUEST,
+                Body::from_stream(start.chain(stream::pending())),
+            )
+        };
+        let app =
+            axum::Router::new().route("/v1/fault_tolerance/apply", axum::routing::post(refuse));
+        match engine_for(app).await.apply(&retry_order()).await {
+            Err(ApplyError::Refused { status: 400, body }) => {
+                assert_eq!(body, "x".repeat(MAX_BODY));
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redirected_model_lookup_is_an_error() {
+        let models = || async {
+            (
+                StatusCode::TEMPORARY_REDIRECT,
+                axum::Json(json!({"data": [{"id": "wrong"}]})),
+            )
+        };
+        let app = axum::Router::new()
+            .route("/v1/models", axum::routing::get(models))
+            .route(
+                "/v1/completions",
+                axum::routing::post(|| async { StatusCode::OK }),
+            );
+        let error = engine_for(app).await.wake().await.unwrap_err();
+        assert!(error.to_string().contains("HTTP 307"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn a_rejected_wake_is_an_error() {
+        for status in [StatusCode::NOT_FOUND, StatusCode::SERVICE_UNAVAILABLE] {
+            let app = axum::Router::new()
+                .route(
+                    "/v1/models",
+                    axum::routing::get(|| async { axum::Json(json!({"data": [{"id": "m"}]})) }),
+                )
+                .route(
+                    "/v1/completions",
+                    axum::routing::post(move || async move { status }),
+                );
+            let error = engine_for(app).await.wake().await.unwrap_err();
+            assert!(format!("{error:#}").contains(status.as_str()), "{error:#}");
+        }
     }
 }
