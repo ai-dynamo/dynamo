@@ -727,6 +727,42 @@ async def test_rollback_resets_only_deviating_routers_and_never_by_revision() ->
     assert len(client.writes()) == 1
 
 
+async def test_rollback_compares_a_linear_router_on_its_own_parameters() -> None:
+    # What a frontend running dynamo-linear-cost-fn reports: none of the thresholds.
+    linear = {
+        "overlap_score_credit": 1.0,
+        "overlap_score_credit_decay": 0.0,
+        "prefill_load_scale": 1.0,
+        "decode_active_request_weight": 0.0,
+        "host_cache_hit_weight": 0.75,
+        "disk_cache_hit_weight": 0.25,
+        "shared_cache_multiplier": 0.0,
+        "router_temperature": 0.0,
+    }
+    actuator, _, client, _ = make_actuator([pod("fe-0")])
+    frontend = client.frontend("fe-0")
+    at_initial = frontend.add(FakeRouter("a", linear))
+    deviating = frontend.add(
+        FakeRouter(
+            "b", linear, revision=1, current={**linear, "router_temperature": 0.5}
+        )
+    )
+    initials = {"a": dict(linear), "b": dict(linear)}
+
+    for _ in range(3):
+        report = await actuator.reconcile(
+            ROLLBACK, initials=initials, expected_frontends=1
+        )
+        assert report.converged
+        assert report.new_initials == {}
+        # P14 stays strict: a map without the thresholds never matches startup.
+        assert report.parity_ok is False
+
+    assert client.writes() == [("reset", "fe-0", "b", 1)]
+    assert deviating.current == linear
+    assert at_initial.revision == 0
+
+
 async def test_rollback_without_learning_leaves_unknown_routers_alone() -> None:
     actuator, _, client, _ = make_actuator([pod("fe-0")])
     frontend = client.frontend("fe-0")

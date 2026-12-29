@@ -508,7 +508,9 @@ class RouterActuator:
                 for outcome in outcomes
                 if outcome.ok
                 for router in outcome.routers
-                if _same_map(router.configuration, initials.get(router.router_id))
+                if _same_configuration(
+                    router.configuration, initials.get(router.router_id)
+                )
             }
             converged = (
                 target_error is None and set(initials).intersection(seen) <= restored
@@ -536,7 +538,7 @@ class RouterActuator:
             router_id: dict(configuration)
             for router_id, configuration in self._latched.items()
             if router_id in seen
-            and not _same_map(initials.get(router_id), configuration)
+            and not _same_configuration(initials.get(router_id), configuration)
         }
         admin_api_disabled = any(
             count >= self._admin_disabled_rounds
@@ -763,14 +765,14 @@ class RouterActuator:
             # planner never wrote it, so it is not the planner's to touch.
             return None
         if mode == "rollback":
-            if initial is None or not _same_map(configuration, initial):
+            if initial is None or not _same_configuration(configuration, initial):
                 return ("reset", {})
             return None
         # apply
         if initial is None:
             # Revision > 0 and never latched: learn the initial first.
             return ("reset", {})
-        if not _same_map(state.initials.get(router.router_id), initial):
+        if not _same_configuration(state.initials.get(router.router_id), initial):
             # Latched but not persisted yet: hold until the state records it.
             return None
         if state.router_hosts is not None and set(
@@ -844,7 +846,10 @@ class RouterActuator:
                 if self._left_alone(router, state):
                     continue
                 expected = self._target_map(router, state)
-                if expected is None or not _same_map(router.configuration, expected):
+                same = (
+                    _same_map if state.target.mode == "apply" else _same_configuration
+                )
+                if expected is None or not same(router.configuration, expected):
                     return False
             if outcome.pod.ready and covered != set(self._startup_maps):
                 return False
@@ -983,3 +988,19 @@ def _same_map(
     if left is None or right is None:
         return False
     return all(_close(left.get(key), right.get(key)) for key in POLICY_PARAMETER_KEYS)
+
+
+def _same_configuration(
+    left: Optional[Mapping[str, float]], right: Optional[Mapping[str, float]]
+) -> bool:
+    """The same parameter names with equal values, whatever policy reports them.
+
+    A router is at its initial when every parameter it reports is, so a router
+    whose policy has other parameters than the thresholds is not reset forever.
+    """
+
+    if left is None or right is None:
+        return False
+    return left.keys() == right.keys() and all(
+        _close(left[key], right[key]) for key in left
+    )
