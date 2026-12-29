@@ -99,14 +99,14 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_structural_tags_before_discovery() {
-        use dynamo_backend_common::{WorkerConfig, structural_tag::parse_structural_tag};
+        use dynamo_backend_common::{WorkerConfig, structural_tag::resolve_structural_tag};
 
         let factory = engine_factory(Parameters {
             model_path: "org/model".into(),
             transport: GrpcTransportConfig::default(),
         });
         let worker = WorkerConfig {
-            structural_tag: parse_structural_tag("true").unwrap().0,
+            structural_tag: resolve_structural_tag(None, true),
             ..Default::default()
         };
         let result = factory(EngineTarget::new(
