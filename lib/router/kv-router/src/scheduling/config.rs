@@ -139,6 +139,7 @@ fn log_env_config(config: &KvRouterConfig) {
         router_prefill_policy = ?config.router_prefill_policy,
         router_decode_policy = ?config.router_decode_policy,
         conditional_disagg_enabled = config.conditional_disagg_enabled,
+        conditional_disagg_media_requires_prefill = config.conditional_disagg_media_requires_prefill,
         conditional_disagg_policy = ?config.conditional_disagg_policy,
         conditional_disagg_eff_isl_threshold = config.conditional_disagg_eff_isl_threshold,
         conditional_disagg_eff_isl_ratio_threshold = config.conditional_disagg_eff_isl_ratio_threshold,
@@ -394,6 +395,7 @@ struct KvRouterConfigSerde {
     shared_cache_type: SharedCacheType,
     router_predicted_ttl_secs: Option<f64>,
     conditional_disagg_enabled: bool,
+    conditional_disagg_media_requires_prefill: bool,
     conditional_disagg_policy: ConditionalDisaggPolicyKind,
     conditional_disagg_eff_isl_threshold: usize,
     conditional_disagg_eff_isl_ratio_threshold: f64,
@@ -438,6 +440,8 @@ impl Default for KvRouterConfigSerde {
             shared_cache_type: config.shared_cache_type,
             router_predicted_ttl_secs: config.router_predicted_ttl_secs,
             conditional_disagg_enabled: config.conditional_disagg_enabled,
+            conditional_disagg_media_requires_prefill: config
+                .conditional_disagg_media_requires_prefill,
             conditional_disagg_policy: config.conditional_disagg_policy,
             conditional_disagg_eff_isl_threshold: config.conditional_disagg_eff_isl_threshold,
             conditional_disagg_eff_isl_ratio_threshold: config
@@ -615,6 +619,10 @@ pub struct KvRouterConfig {
     #[serde(default)]
     pub conditional_disagg_enabled: bool,
 
+    /// Keep media on remote prefill when block-level media routing metadata is absent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub conditional_disagg_media_requires_prefill: bool,
+
     /// Which conditional-disagg policy to run.
     #[serde(default)]
     pub conditional_disagg_policy: ConditionalDisaggPolicyKind,
@@ -677,6 +685,7 @@ impl Default for KvRouterConfig {
             shared_cache_type: SharedCacheType::default(),
             router_predicted_ttl_secs: None,
             conditional_disagg_enabled: false,
+            conditional_disagg_media_requires_prefill: false,
             conditional_disagg_policy: ConditionalDisaggPolicyKind::default(),
             conditional_disagg_eff_isl_threshold: default_conditional_disagg_eff_isl_threshold(),
             conditional_disagg_eff_isl_ratio_threshold:
@@ -739,6 +748,8 @@ impl TryFrom<KvRouterConfigSerde> for KvRouterConfig {
             shared_cache_type: compat.shared_cache_type,
             router_predicted_ttl_secs: compat.router_predicted_ttl_secs,
             conditional_disagg_enabled: compat.conditional_disagg_enabled,
+            conditional_disagg_media_requires_prefill: compat
+                .conditional_disagg_media_requires_prefill,
             conditional_disagg_policy: compat.conditional_disagg_policy,
             conditional_disagg_eff_isl_threshold: compat.conditional_disagg_eff_isl_threshold,
             conditional_disagg_eff_isl_ratio_threshold: compat
@@ -2194,6 +2205,29 @@ worker_selection:
         );
         let decoded: KvRouterConfig = serde_json::from_value(encoded).unwrap();
         assert!(decoded.enable_session_prefix_index);
+    }
+
+    #[test]
+    fn media_prefill_flag_is_omitted_for_legacy_readers_unless_enabled() {
+        // v1.6 frontends reject unknown fields in a worker's router config,
+        // even when the advertised value is false.
+        let wire = serde_json::to_value(KvRouterConfig::default()).unwrap();
+        assert!(
+            wire.get("conditional_disagg_media_requires_prefill")
+                .is_none()
+        );
+        let decoded: KvRouterConfig = serde_json::from_value(wire).unwrap();
+        assert!(!decoded.conditional_disagg_media_requires_prefill);
+
+        let enabled = KvRouterConfig {
+            conditional_disagg_enabled: true,
+            conditional_disagg_media_requires_prefill: true,
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(enabled).unwrap();
+        assert_eq!(wire["conditional_disagg_media_requires_prefill"], true);
+        let decoded: KvRouterConfig = serde_json::from_value(wire).unwrap();
+        assert!(decoded.conditional_disagg_media_requires_prefill);
     }
 
     #[test]
