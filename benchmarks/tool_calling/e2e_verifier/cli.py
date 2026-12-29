@@ -10,7 +10,6 @@ import argparse
 import hashlib
 import json
 import os
-import re
 import subprocess
 import sys
 import time
@@ -18,11 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from ..custom.model_profiles import model_case_profile
-from ..custom.regression_cases import (
-    common_regression_case_ids,
-    profile_regression_case_ids,
-)
+from ..custom.model_profiles import model_case_profile, model_profile
 from . import CONTRACT_VERSION
 from .bfcl_capture import FAILURES_FILE, TRACE_FILE
 
@@ -33,8 +28,6 @@ CUSTOM_SELECTION_FILE = "custom-case-ids.json"
 CUSTOM_GENERIC_CASE_COUNT = 72
 CUSTOM_MODES = ("nonstream", "stream")
 CUSTOM_ITERATIONS = 1
-DECLARATIVE_PROFILE_ROOT = ROOT.parent / "custom" / "configs" / "case_profiles"
-_CASE_PROFILE_NAME = re.compile(r"^[a-z0-9][a-z0-9_]*$")
 CUSTOM_FAILURE_CATEGORIES = (
     "dynamo_api",
     "infrastructure",
@@ -189,36 +182,6 @@ def _case_id_group(value: Any, *, label: str) -> tuple[str, ...]:
     return case_ids
 
 
-def _complete_profile_case_ids(profile: str) -> tuple[str, ...]:
-    if _CASE_PROFILE_NAME.fullmatch(profile) is None:
-        raise ValueError(f"invalid complete custom case profile: {profile!r}")
-    path = DECLARATIVE_PROFILE_ROOT / f"{profile}.json"
-    payload = _load_object(path)
-    if payload.get("profile") != profile:
-        raise ValueError(f"case profile metadata mismatch in {path}")
-    raw_cases = payload.get("cases")
-    if not isinstance(raw_cases, list):
-        raise ValueError(f"case profile cases must be a list in {path}")
-    case_ids = _case_id_group(
-        [case.get("case_id") if isinstance(case, dict) else None for case in raw_cases],
-        label=f"{profile} complete profile",
-    )
-    expected = int(payload.get("logical_cases") or 0)
-    if len(case_ids) != expected:
-        raise ValueError(
-            f"case profile {profile} declares {expected} cases but contains "
-            f"{len(case_ids)}"
-        )
-    combined = (
-        *case_ids,
-        *common_regression_case_ids(),
-        *profile_regression_case_ids(profile),
-    )
-    if len(combined) != len(set(combined)):
-        raise ValueError(f"duplicate complete custom regression IDs in {profile}")
-    return tuple(sorted(combined))
-
-
 def _contract_capabilities(request_contract_json: str) -> tuple[str, ...]:
     contract = json.loads(request_contract_json or "{}")
     if not isinstance(contract, dict):
@@ -322,21 +285,10 @@ def _custom_selection(
         )
     )
 
-    raw_complete_profiles = config.get("complete_case_profiles") or []
-    if not isinstance(raw_complete_profiles, list) or not all(
-        isinstance(profile, str) and profile for profile in raw_complete_profiles
-    ):
+    if config.get("complete_case_profiles"):
         raise ValueError(
-            "custom qualification complete_case_profiles must be a string list"
-        )
-    complete_profiles = tuple(raw_complete_profiles)
-    if len(complete_profiles) != len(set(complete_profiles)):
-        raise ValueError("custom qualification has duplicate complete case profiles")
-    overlap = sorted(set(complete_profiles) & set(model_specific_groups))
-    if overlap:
-        raise ValueError(
-            "custom profiles cannot be both complete and model-specific: "
-            + ", ".join(overlap)
+            "custom qualification uses shared generic cases for every model; "
+            "remove complete_case_profiles and use model_specific_cases for regressions"
         )
 
     raw_profile_temperatures = config.get("profile_temperatures") or {}
@@ -359,26 +311,18 @@ def _custom_selection(
         if configured_profile == "auto"
         else configured_profile
     )
-    complete_profile_case_ids: tuple[str, ...] = ()
-    if resolved_profile in complete_profiles:
-        selected_generic_case_ids: tuple[str, ...] = ()
-        model_specific_case_ids: tuple[str, ...] = ()
-        complete_profile_case_ids = _complete_profile_case_ids(resolved_profile)
-        overlap = sorted(set(complete_profile_case_ids) & set(capability_case_ids))
-        if overlap:
-            raise ValueError(
-                f"complete case profile {resolved_profile} already lists "
-                "capability-gated cases: " + ", ".join(overlap)
-            )
-        case_ids = tuple(sorted((*complete_profile_case_ids, *capability_case_ids)))
-    else:
-        selected_generic_case_ids = generic_case_ids
-        model_specific_case_ids = model_specific_groups.get(resolved_profile, ())
-        case_ids = tuple(
-            sorted((*generic_case_ids, *model_specific_case_ids, *capability_case_ids))
-        )
+    model_specific_case_ids = model_specific_groups.get(resolved_profile, ())
+    case_ids = tuple(
+        sorted((*generic_case_ids, *model_specific_case_ids, *capability_case_ids))
+    )
+    family_temperature = model_profile(resolved_profile).temperature
     temperature = float(
-        raw_profile_temperatures.get(resolved_profile, config["temperature"])
+        raw_profile_temperatures.get(
+            resolved_profile,
+            family_temperature
+            if family_temperature is not None
+            else config["temperature"],
+        )
     )
 
     raw_modes = config.get("modes")
@@ -400,9 +344,10 @@ def _custom_selection(
     hash_payload = {
         "resolved_case_profile": resolved_profile,
         "case_groups": {
-            "generic": selected_generic_case_ids,
+            "generic": generic_case_ids,
             "model_specific": model_specific_case_ids,
-            "complete_profile": complete_profile_case_ids,
+            # Retained in contract v1 so existing selection hashes stay stable.
+            "complete_profile": (),
         },
         "modes": modes,
         "iterations": iterations,
@@ -415,19 +360,16 @@ def _custom_selection(
     selection_hash = hashlib.sha256(
         json.dumps(hash_payload, separators=(",", ":"), sort_keys=True).encode()
     ).hexdigest()
-    generic_record_count = len(selected_generic_case_ids) * len(modes) * iterations
+    generic_record_count = len(generic_case_ids) * len(modes) * iterations
     model_specific_record_count = len(model_specific_case_ids) * len(modes) * iterations
-    complete_profile_record_count = (
-        len(complete_profile_case_ids) * len(modes) * iterations
-    )
     capability_record_count = len(capability_case_ids) * len(modes) * iterations
     selection = {
         "case_profile": configured_profile,
         "resolved_case_profile": resolved_profile,
         "case_groups": {
-            "generic": list(selected_generic_case_ids),
+            "generic": list(generic_case_ids),
             "model_specific": list(model_specific_case_ids),
-            "complete_profile": list(complete_profile_case_ids),
+            "complete_profile": [],
             "capability": list(capability_case_ids),
         },
         "applied_capabilities": list(applied_capabilities),
@@ -435,19 +377,16 @@ def _custom_selection(
         "modes": list(modes),
         "iterations": iterations,
         "temperature": temperature,
-        "generic_case_count": len(selected_generic_case_ids),
+        "generic_case_count": len(generic_case_ids),
         "model_specific_case_count": len(model_specific_case_ids),
-        "complete_profile_case_count": len(complete_profile_case_ids),
+        "complete_profile_case_count": 0,
         "capability_case_count": len(capability_case_ids),
         "generic_record_count": generic_record_count,
         "model_specific_record_count": model_specific_record_count,
-        "complete_profile_record_count": complete_profile_record_count,
+        "complete_profile_record_count": 0,
         "capability_record_count": capability_record_count,
         "record_count": (
-            generic_record_count
-            + model_specific_record_count
-            + complete_profile_record_count
-            + capability_record_count
+            generic_record_count + model_specific_record_count + capability_record_count
         ),
         "selection_hash": selection_hash,
     }

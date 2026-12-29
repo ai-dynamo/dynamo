@@ -412,8 +412,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         choices=(
             "auto",
-            *probe.INLINE_CASE_PROFILES,
-            *probe.available_case_profiles(),
+            *probe.CASE_PROFILES,
             "all",
         ),
     )

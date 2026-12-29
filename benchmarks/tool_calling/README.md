@@ -17,10 +17,15 @@ tables manually for each release.
 
 | Part | Location |
 |---|---|
-| Tests | `custom/` contains cases, model profiles, and validators; `e2e_verifier/profiles.json` selects the Custom and BFCL cases. |
+| Model evaluations | `custom/tool_calling_probe.py` and `custom/regression_cases.py` define live model scenarios; `e2e_verifier/profiles.json` selects the Custom and BFCL cases. Every model family has an entry in `custom/configs/model_profiles.json`. |
 | Verifier | `e2e_verifier/` runs the suites and writes their results; `utils/run_verification.py` runs both suites and packages reports. |
 | Results table | [Dynamo verification scores](../../docs/fern/pages/reference/general/tool-calling-verification.md) |
 | Documentation | This guide covers setup, result interpretation, coverage, and adding tests. |
+
+The pytest files under [`tests/`](tests/) check the verifier implementation using
+fixtures and local HTTP servers. They cover selection, request construction,
+validation, scoring, and reports. Run the verifier commands below to evaluate a
+real model endpoint.
 
 ## Prerequisites
 
@@ -98,6 +103,13 @@ python3 benchmarks/tool_calling/utils/run_verification.py \
 Custom selects its case profile from `--model`. Use `--dry-run` to inspect the
 resolved profile, especially for a new family or custom served alias.
 
+Every recognized family has an explicit entry in
+[`custom/configs/model_profiles.json`](custom/configs/model_profiles.json).
+All families use the same 72 qualification scenarios, with additive regressions
+where applicable. The family configuration sets reasoning controls and
+expectations, forbidden parser markers, and any temperature override. Muse and
+Qwen use this same structure.
+
 - **Recognized family:** use its matching profile and supported request controls.
 - **Unknown family or alias:** selection falls back to `generic`. This baseline
   assumes switchable reasoning: some thinking-on cases require reasoning, and
@@ -110,10 +122,12 @@ resolved profile, especially for a new family or custom served alias.
   described in [Extend coverage](#extend-coverage). Keep the real served model ID
   in requests; do not rename `--model` to force a different profile.
 
-The `enabled` and `disabled` objects merge into the cases' existing
-`chat_template_kwargs`. They do not replace the profile, remove existing keys,
-set top-level request fields such as `reasoning_effort`, or change reasoning
-expectations. Empty objects retain the original controls.
+For families that accept template controls, the `enabled` and `disabled` objects
+merge into the cases' existing `chat_template_kwargs`. They do not replace the
+profile, remove existing keys, set top-level request fields such as
+`reasoning_effort`, or change reasoning expectations. Empty objects retain the
+original controls. Always-on families retain their configured controls and
+expectations; deployment capabilities and provenance still apply.
 
 Declare `capabilities:["vision"]` in the request contract only for a deployment
 that supports image inputs; it adds eight cases in both modes. See
@@ -158,7 +172,7 @@ benchmark scores.
 
 | Suite | Fixed coverage | Target |
 |---|---:|---:|
-| Custom | 72 generic cases in streaming and nonstreaming modes, plus matching model-specific cases or a complete model profile | 10–12 min |
+| Custom | 72 shared cases in streaming and nonstreaming modes, plus matching family and capability regressions | 10–12 min |
 | BFCL | 50 BFCL v3 cases across 8 categories | 3–5 min |
 
 The exact selections, budgets, concurrency, and evaluator image digests live in
@@ -176,8 +190,8 @@ the Responses API, including its native unary and SSE completion/error states.
 
 The shared regression definitions in `custom/regression_cases.py` add eleven
 generic cases, five distinct family cases, and eight vision cases selected by
-capability. Complete profiles append these definitions too; they do not
-silently replace them with their original JSON selection.
+capability. The eleven generic regressions are included in the shared 72-case
+qualification baseline for every family.
 
 | Regression group | Cases | Source |
 |---|---|---|
@@ -194,8 +208,8 @@ family-specific template arguments, and each request carries at most four
 images.
 
 Qualification selects 72 generic cases, 74 for Kimi K2, 77 for GLM, 77 for
-MiniMax M2, 74 for the inline Qwen Coder profile, 75 for complete Muse, and 76
-for complete Qwen XML. A deployment that declares `vision` adds the eight image
+MiniMax M2, 74 for Qwen Coder, 75 for Muse, and 74 for Qwen XML.
+A deployment that declares `vision` adds the eight image
 cases to any of these. Each case runs in both modes.
 A model is not required to generate
 multiple calls just because parallel calls are permitted; image-order cases
@@ -219,7 +233,7 @@ disables enforcement attribution, while retaining argument-quality checks.
 Not every model accepts images, so vision cases are selected by deployment
 capability rather than by model family. `capability_cases.vision` in
 `e2e_verifier/profiles.json` lists them; the verifier appends that group to any
-profile's selection, including complete profiles, only when the request
+profile's selection only when the request
 contract declares `vision`. Text-only deployments neither select nor dispatch
 them, and their selection hashes are unchanged. Pass deployment metadata
 through the existing request contract, for example:
@@ -307,7 +321,8 @@ reasoning delimiters in `content`, OpenAI-shaped tool-call JSON leaked into
 `content`, reasoning-only or empty final messages, typed scalars returned as
 strings, and tool call IDs reused from the conversation history.
 
-Every case that disables thinking also asserts that none happened: an empty
+For switchable-reasoning families, cases that disable thinking assert that
+none happened: an empty
 `reasoning_content` is required, and when the backend reports
 `usage.completion_tokens_details.reasoning_tokens` it must be zero
 (`unexpected_reasoning_tokens`). With thinking enabled, reasoning tokens with
@@ -316,6 +331,10 @@ forced tool call comes back with thinking disabled and `content` reads like a
 thinking block, the record fails with `reasoning_text_in_content`: the
 template ignored the flag and the frontend folded the reasoning into content
 (dynamo #17521, #17578).
+
+Always-on families run those same scenarios with their supported controls and
+without an assertion that reasoning must disappear. Positive reasoning checks
+remain enabled. The family configuration records this difference explicitly.
 
 ### Failure taxonomy
 
@@ -337,13 +356,12 @@ first one in the table order raised by an error of that category.
 
 ```mermaid
 flowchart LR
-    M[Served model ID] --> P[Resolve model profile]
-    G[72 generic cases] --> S[Exact selection]
+    M[Served model ID] --> P[Resolve family configuration]
+    G[72 shared cases] --> S[Exact selection]
     P --> X[Matching model-specific cases]
     X --> S
-    P --> F[Optional complete model profile]
-    F --> S
-    S --> Q[Merge model request controls]
+    P --> Q[Apply family controls and expectations]
+    S --> Q
     Q --> N[Nonstream run]
     Q --> R[Stream run]
     N & R --> V[Validate exact records]
@@ -351,13 +369,12 @@ flowchart LR
 
 Applicability and provenance are separate:
 
-- **Generic** cases form the baseline for profiles that use the shared selection.
+- **Generic** cases form the shared baseline for every family.
 - **Model-specific** cases run only for the resolved model profile. Kimi K2
   currently adds two multi-turn cases.
-- **Complete profiles** replace the generic selection when a model's protocol
-  requires a different contract. Muse Glimmer starts with 61 declarative cases
-  and adds eleven common and three Muse regressions, for 75 cases and 150 records.
-  It uses always-on reasoning and sends no thinking-control kwargs.
+- **Family configuration** adapts request controls and expectations without
+  replacing the baseline. Muse adds three regressions, for 75 cases and 150
+  records, and uses always-on reasoning without thinking-control kwargs.
 - A `customer_` prefix identifies a customer regression. A customer case can
   be generic or model-specific.
 
@@ -427,30 +444,32 @@ files in the shared artifacts and disclose the uncommitted experiment.
 
 ## Extend coverage
 
-1. Add a reusable Custom case and assertion in `tool_calling_probe.py`.
+1. Add a reusable model-evaluation case and assertion in
+   `custom/tool_calling_probe.py`, or a targeted regression in
+   `custom/regression_cases.py`.
 2. Add universal cases to `generic_cases`, additive profile cases to
-   `model_specific_cases`, or register a declarative replacement under
-   `complete_case_profiles` in `profiles.json`.
-3. Edit complete declarative profiles directly in `custom/configs/case_profiles/`.
-   These JSON files are the source of truth; no generation step is required.
-   Register new model families and served-name aliases in
-   `custom/model_profiles.py`. Match their template controls and reasoning
-   expectations in the case definitions.
+   `model_specific_cases`, and capability cases to `capability_cases` in
+   `e2e_verifier/profiles.json`. All families share the generic selection.
+3. For a new family, add an explicit entry to
+   `custom/configs/model_profiles.json`, even when its settings match another
+   family. Set its supported request controls, reasoning expectations, marker
+   checks, and temperature. Register served-name aliases in
+   `custom/model_profiles.py`.
 4. Add a `customer_` prefix when preserving a customer regression.
 5. Register any new error kind in `ERROR_KIND_SUBCATEGORIES` and in the
    owning `*_ERROR_KINDS` set, so it classifies instead of landing in
    `unclassified.unknown_kind`.
-6. Update the focused tests and verify the exact selection and record counts.
+6. Update the verifier implementation tests under `tests/` and verify the exact
+   selection and record counts. These pytest tests use fixtures; the model
+   scenarios above execute through the verifier against a running endpoint.
 
 For contributors editing the verifier, install pytest in the client environment
 and run the focused CPU tests.
 
 ```bash
 python3 -m pip install pytest
-python3 -m pytest -q \
-  benchmarks/tool_calling/custom/tests/test_probe_reliability.py \
-  benchmarks/tool_calling/e2e_verifier/test_cli.py \
-  benchmarks/tool_calling/utils/tests/test_run_verification.py
+python3 -m pytest -q --confcutdir=benchmarks/tool_calling \
+  benchmarks/tool_calling/tests
 ```
 
 ## Harness integration

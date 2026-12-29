@@ -4,7 +4,7 @@
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
-use dynamo_runtime::config::environment_names::llm;
+use crate::config::env;
 
 #[derive(Clone)]
 pub struct LoRACache {
@@ -19,7 +19,7 @@ impl LoRACache {
     /// Get cache path from DYN_LORA_PATH environment variable.
     /// Defaults to `$HOME/.cache/dynamo_loras` if not set.
     pub fn from_env() -> Result<Self> {
-        let cache_root = std::env::var(llm::DYN_LORA_PATH).unwrap_or_else(|_| {
+        let cache_root = std::env::var(env::DYN_LORA_PATH).unwrap_or_else(|_| {
             // Use $HOME/.cache/dynamo_loras as default, fallback to /tmp if HOME is not set
             let home = std::env::var("HOME")
                 .or_else(|_| std::env::var("USERPROFILE"))

@@ -3,7 +3,7 @@
 
 //! Catalog for the custom worker-selection policy examples.
 
-use dynamo_kv_router::plugins::prelude::*;
+use dynamo_kv_router::plugins::worker_selection::*;
 
 /// Register every policy type supplied by this example catalog.
 pub fn register(
@@ -12,7 +12,8 @@ pub fn register(
     soft_pin_repin_policy::register(registry)?;
     simple_filter_score_pick_policy::register(registry)?;
     disagg_filter_score_pick_policy::register(registry)?;
-    simple_stacked_score_pick_policy::register(registry)
+    simple_stacked_score_pick_policy::register(registry)?;
+    adaptive_imbalance_policy::register(registry)
 }
 
 #[cfg(test)]
@@ -39,6 +40,10 @@ mod tests {
         assert!(matches!(
             simple_stacked_score_pick_policy::register(&mut registry),
             Err(WorkerSelectionPolicyRegistryError::Duplicate { name }) if name == "simple-stacked-score-pick"
+        ));
+        assert!(matches!(
+            adaptive_imbalance_policy::register(&mut registry),
+            Err(WorkerSelectionPolicyRegistryError::Duplicate { name }) if name == "adaptive-imbalance"
         ));
     }
 }

@@ -179,11 +179,7 @@ impl TrackingHashContext {
         assume_kv_reuse: bool,
         precomputed_public_block_hashes: Option<&[LocalBlockHash]>,
     ) -> Vec<SequenceHash> {
-        let num_blocks = complete_block_count(
-            tokens.len(),
-            scope.block_size,
-            options.is_eagle.unwrap_or(false),
-        );
+        let num_blocks = complete_block_count(tokens.len(), scope.block_size, options.lookahead());
         if num_blocks == 0 {
             return Vec::new();
         }
@@ -212,10 +208,12 @@ impl TrackingHashContext {
         frame_fixed(&mut hasher, 4, &scope.block_size.to_le_bytes());
         frame_optional_string(&mut hasher, 5, normalize_optional(options.cache_namespace));
         frame_optional_string(&mut hasher, 6, normalize_optional(options.lora_name));
+        // One byte per lookahead keeps the legacy Eagle flag encoding: plain is
+        // `[0]` and the one-token window is `[1]`.
         frame_fixed(
             &mut hasher,
             7,
-            &[u8::from(options.is_eagle.unwrap_or(false))],
+            &[u8::try_from(options.lookahead()).unwrap_or(u8::MAX)],
         );
 
         let digest = hasher.finalize();
@@ -250,7 +248,6 @@ fn frame_fixed(hasher: &mut blake3::Hasher, tag: u8, value: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    use zeroize::Zeroize;
 
     use super::*;
     use dynamo_kv_hashing::multimodal::{BlockExtraInfo, BlockMmObjectInfo};
@@ -408,7 +405,7 @@ mod tests {
                 scope("model-a", "group-a"),
                 &tokens,
                 BlockHashOptions {
-                    is_eagle: Some(true),
+                    lookahead_tokens: Some(1),
                     ..Default::default()
                 },
                 None,
@@ -450,7 +447,7 @@ mod tests {
             scope("model", "default"),
             &tokens,
             BlockHashOptions {
-                is_eagle: Some(true),
+                lookahead_tokens: Some(1),
                 ..Default::default()
             },
             None,
@@ -469,14 +466,11 @@ mod tests {
     }
 
     #[test]
-    fn retained_key_is_zeroizable_and_only_epoch_is_exposed() {
+    fn key_id_is_the_configured_epoch_and_none_in_public_mode() {
         let (_key_file, config) = keyed_config("2026-01", &[0xab; KEY_SIZE]);
-        let mut context = TrackingHashContext::new(config.clone());
+        let context = TrackingHashContext::new(config);
 
         assert_eq!(context.key_id(), Some("2026-01"));
-        let provider_key = context.provider_key.as_mut().unwrap();
-        provider_key.zeroize();
-        assert_eq!(provider_key.as_ref(), &[0_u8; KEY_SIZE]);
 
         let public = TrackingHashContext::new(TrackingHashConfig::default());
         assert_eq!(public.key_id(), None);

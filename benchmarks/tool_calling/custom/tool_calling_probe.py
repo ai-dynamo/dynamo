@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import copy
 import dataclasses
 import datetime as dt
 import json
@@ -43,8 +44,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 
-from case_profile_loader import available_case_profiles, load_case_profile
-from model_profiles import INLINE_CASE_PROFILES, model_case_profile
+from model_profiles import CASE_PROFILES, model_case_profile, model_profile
 from regression_cases import build_guided_output_cases, build_regression_cases
 from request_policy import effective_tool_policy
 from responses_adapter import build_responses_payload
@@ -55,6 +55,7 @@ from schema_validation import validate_json_schema as validate_full_schema
 
 DEFAULT_BASE_URL = "https://inference-api.nvidia.com/v1"
 DEFAULT_OUTPUT_ROOT = str(Path(__file__).resolve().parent / "data")
+INLINE_CASE_PROFILES = CASE_PROFILES
 
 RAW_TOOL_MARKERS = (
     "<｜DSML｜",
@@ -1074,14 +1075,7 @@ class Case:
 
 
 def build_cases(profile: str = "generic") -> tuple[Case, ...]:
-    declarative_cases = load_case_profile(profile, Case)
-    if declarative_cases is not None:
-        return (
-            *declarative_cases,
-            *build_regression_cases(Case, profile),
-            *build_guided_output_cases(Case, profile),
-        )
-
+    settings = model_profile(profile)
     book_flight = TOOLS["book_flight"]
     weather = TOOLS["get_weather"]
     calculate = TOOLS["calculate"]
@@ -1131,34 +1125,16 @@ def build_cases(profile: str = "generic") -> tuple[Case, ...]:
             ),
         },
     )
-    thinking_enabled = {"chat_template_kwargs": {"thinking": True}}
-    thinking_disabled = {"chat_template_kwargs": {"thinking": False}}
-    disabled_reasoning_expectation: bool | None = False
-    if profile == "qwen3_coder":
-        thinking_enabled = {
-            "chat_template_kwargs": {"enable_thinking": True, "thinking": True}
-        }
-        thinking_disabled = {
-            "chat_template_kwargs": {"enable_thinking": False, "thinking": False}
-        }
-    if profile in ("glm47", "glm5"):
-        thinking_enabled = {
-            "chat_template_kwargs": {"enable_thinking": True, "thinking": True}
-        }
-        thinking_disabled = {
-            "chat_template_kwargs": {"enable_thinking": False, "thinking": False}
-        }
-    if profile == "gpt_oss":
-        thinking_enabled = {"reasoning_effort": "low"}
-        thinking_disabled = {"reasoning_effort": "low"}
-        # GPT-OSS does not expose a disabled reasoning effort. Its lowest
-        # supported setting may still emit reasoning, so do not assert absence.
-        disabled_reasoning_expectation = None
+    thinking_enabled = settings.enabled_request
+    thinking_disabled = settings.disabled_request
+    # Always-on families keep these scenarios without asserting that reasoning
+    # disappears when their supported request controls cannot disable it.
+    disabled_reasoning_expectation = settings.disabled_expectation
 
     def merge_request_overrides(
         defaults: dict[str, Any], overrides: dict[str, Any] | None
     ) -> dict[str, Any]:
-        merged = dict(defaults)
+        merged = copy.deepcopy(defaults)
         if not overrides:
             return merged
         for key, value in overrides.items():
@@ -1168,21 +1144,28 @@ def build_cases(profile: str = "generic") -> tuple[Case, ...]:
                 and isinstance(value, dict)
             ):
                 nested = dict(merged[key])
-                nested.update(value)
+                nested.update(copy.deepcopy(value))
                 merged[key] = nested
             else:
-                merged[key] = value
+                merged[key] = copy.deepcopy(value)
         return merged
 
     def with_default_thinking(case: Case) -> Case:
-        if case.preserve_request_defaults:
-            return case
-        return dataclasses.replace(
-            case,
-            request_overrides=merge_request_overrides(
+        changes: dict[str, Any] = {}
+        if not case.preserve_request_defaults:
+            changes["request_overrides"] = merge_request_overrides(
                 thinking_enabled, case.request_overrides
-            ),
-        )
+            )
+        if settings.forbidden_output_fragments:
+            changes["forbidden_output_fragments"] = tuple(
+                dict.fromkeys(
+                    (
+                        *case.forbidden_output_fragments,
+                        *settings.forbidden_output_fragments,
+                    )
+                )
+            )
+        return dataclasses.replace(case, **changes) if changes else case
 
     all_cases = (
         Case(
@@ -6011,8 +5994,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         choices=(
             "auto",
-            *INLINE_CASE_PROFILES,
-            *available_case_profiles(),
+            *CASE_PROFILES,
             "all",
         ),
         help="Case profile to run. auto infers from --model.",

@@ -18,7 +18,10 @@ RAW_REASONING_MARKERS = ("</think>", "<mm:think>", "</mm:think>")
 
 
 def apply_request_contract(
-    cases: Iterable[Any], contract: dict[str, Any]
+    cases: Iterable[Any],
+    contract: dict[str, Any],
+    *,
+    apply_reasoning_controls: bool = True,
 ) -> tuple[Any, ...]:
     enabled = contract.get("enabled", {})
     disabled = contract.get("disabled", {})
@@ -59,7 +62,7 @@ def apply_request_contract(
         current = dict(current) if isinstance(current, dict) else {}
         is_disabled = any(value is False for value in current.values())
         expected = disabled if is_disabled else enabled
-        if expected and not case.preserve_request_defaults:
+        if apply_reasoning_controls and expected and not case.preserve_request_defaults:
             current.update(expected)
             overrides["chat_template_kwargs"] = current
         result.append(
@@ -98,9 +101,18 @@ def main(argv: list[str] | None = None) -> int:
     report = importlib.import_module("tool_calling_static_report")
     original_build_cases = report.probe.build_cases
     original_validate_result = report.probe.validate_result
+    resolve_model_profile = getattr(report.probe, "model_profile", None)
 
     def contracted_build_cases(profile: str = "generic") -> tuple[Any, ...]:
-        return apply_request_contract(original_build_cases(profile), contract)
+        return apply_request_contract(
+            original_build_cases(profile),
+            contract,
+            apply_reasoning_controls=(
+                resolve_model_profile(profile).accepts_template_controls
+                if resolve_model_profile is not None
+                else True
+            ),
+        )
 
     def validate_with_reasoning_markers(case: Any, result: Any) -> tuple[Any, Any]:
         errors, warnings = original_validate_result(case, result)

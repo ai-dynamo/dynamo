@@ -79,7 +79,7 @@ def common_regression_case_ids() -> tuple[str, ...]:
 
 
 def profile_regression_case_ids(profile: str) -> tuple[str, ...]:
-    """Return family-only IDs; complete profiles also need the shared IDs."""
+    """Return the family regressions added to the shared scenario catalog."""
 
     if profile == "all":
         return (*_QWEN_IDS, *_MUSE_IDS)
