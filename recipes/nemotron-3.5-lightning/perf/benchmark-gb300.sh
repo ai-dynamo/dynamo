@@ -16,10 +16,19 @@
 
 set -euo pipefail
 
+FRONTEND="vllm-agg-gb300-${1:-}-bf16-frontend"
 case "${1:-}" in
   dspark) CONCURRENCY=${CONCURRENCY:-152} ;;
   mtp) CONCURRENCY=${CONCURRENCY:-208} ;;
-  *) echo "Usage: $0 dspark|mtp" >&2; exit 2 ;;
+  trt-mtp)
+    CONCURRENCY=${CONCURRENCY:-64}
+    FRONTEND=trtllm-agg-gb300-mtp-bf16-frontend
+    ;;
+  trt-base)
+    CONCURRENCY=${CONCURRENCY:-64}
+    FRONTEND=trtllm-agg-gb300-bf16-frontend
+    ;;
+  *) echo "Usage: $0 dspark|mtp|trt-mtp|trt-base" >&2; exit 2 ;;
 esac
 
 if ! [[ "$CONCURRENCY" =~ ^[1-9][0-9]*$ ]]; then
@@ -34,7 +43,7 @@ case "$1/$CONCURRENCY" in
 esac
 
 MODEL=nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
-URL="${URL:-http://vllm-agg-gb300-$1-bf16-frontend:8000}"
+URL="${URL:-http://${FRONTEND}:8000}"
 TRACE_FILE="$(dirname "$0")/traces/64k_400_90kv_agent_new_noschedule_short_15perc.jsonl"
 RESULT_DIR="${RESULT_DIR:-gb300-$1-$CONCURRENCY-$(date -u +%Y%m%dT%H%M%SZ)}"
 

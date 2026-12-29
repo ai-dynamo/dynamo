@@ -17,6 +17,7 @@ TensorRT-LLM recipes.
 | vLLM | H100, H200, B200, GB200 | Aggregate and selected 1P/1D disaggregated | MTP, DFlash, DSpark; NVFP4 on H100/H200 and BF16 on B200/GB200 |
 | vLLM | GB300 | [Single aggregate worker](vllm/README.md#gb300) | BF16 base with NVFP4 DSpark or built-in MTP |
 | TensorRT-LLM | H100, H200, B200, GB200 | Aggregate | None, MTP; NVFP4 on H100/H200 and BF16 on B200/GB200 |
+| TensorRT-LLM | GB300 | [Single aggregate worker](trtllm/README.md#gb300) | BF16 with three-token MTP or standard decoding |
 
 The NVFP4 recipes are organized as `vllm/{agg,disagg}-{hardware}-{specdec}` and
 `trtllm/agg-{hardware}[-{specdec}]`. B200, GB200 and GB300 recipes use BF16 base weights
@@ -46,8 +47,9 @@ for the complete per-platform inventory and runtime configuration.
 
 ## Quick start
 
-For GB300, follow the [single-GPU deployment](vllm/README.md#gb300) and
-[agentic benchmark](perf/README.md#gb300). Skip the B200 commands below.
+For GB300, skip the B200 commands below. Choose [vLLM](vllm/README.md#gb300) and its
+[benchmark](perf/README.md#gb300), or [TensorRT-LLM](trtllm/README.md#gb300) and its
+[benchmark](perf/README.md#gb300-tensorrt-llm).
 
 ### B200 example
 

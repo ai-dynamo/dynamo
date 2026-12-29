@@ -70,8 +70,15 @@ This recipe deploys the NVFP4 or BF16 variant of `NVIDIA-Nemotron-3.5-Lightning-
 <span><b>Runtime</b> vLLM, aggregate worker</span>
 <span><b>Spec decode</b> DSpark or MTP</span>
 </div>
-<div className="dynamo-target-picker-summary" data-sku="gb300" data-variant="vllm-disagg trtllm-agg">
-<span><b>Status</b> Select vLLM aggregated for GB300.</span>
+<div className="dynamo-target-picker-summary" data-sku="gb300" data-variant="trtllm-agg">
+<span><b>Checkpoint</b> nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16</span>
+<span><b>Precision</b> BF16</span>
+<span><b>GPUs</b> 1x GB300</span>
+<span><b>Runtime</b> TensorRT-LLM, aggregate worker</span>
+<span><b>Spec decode</b> None or MTP</span>
+</div>
+<div className="dynamo-target-picker-summary" data-sku="gb300" data-variant="vllm-disagg">
+<span><b>Status</b> Select an aggregated target for GB300.</span>
 </div>
 <div className="dynamo-target-picker-summary" data-sku="b200" data-variant="vllm-disagg">
 <span><b>Checkpoint</b> nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16</span>
@@ -165,6 +172,14 @@ This recipe deploys the NVFP4 or BF16 variant of `NVIDIA-Nemotron-3.5-Lightning-
 
 </div>
 
+<div data-sku="gb300" data-variant="trtllm-agg">
+
+Use one ARM64 node labeled `nvidia.com/gpu.product=NVIDIA-GB300`. The worker requests one GPU, 8 CPU cores and 128 GiB of memory, with 40 GiB of shared memory. The frontend requests 4 CPU cores and 16 GiB. Provide a writable ReadWriteMany PVC named `shared-model-cache` with at least 70 GiB free.
+
+Both experimental targets use TensorRT-LLM 1.3.0rc24 in the Lightning-specific Dynamo runtime, with TP1, FP8 KV cache and the BF16 base checkpoint. Choose three-token MTP or standard decoding. Neither TensorRT-LLM profile requires an external draft model. The shared GB300 download Job also stages the DSpark draft for vLLM.
+
+</div>
+
 <div data-sku="gb300" data-variant="agg">
 
 Use one ARM64 node labeled `nvidia.com/gpu.product=NVIDIA-GB300`. The worker requests one GPU, 8 CPU cores and 128 GiB of memory, with 40 GiB of shared memory. The frontend requests 4 CPU cores and 16 GiB. Provide a writable ReadWriteMany PVC named `shared-model-cache` with at least 70 GiB free.
@@ -218,7 +233,7 @@ kubectl wait --for=condition=Complete job/model-download-bf16 -n ${NAMESPACE} --
 
 </div>
 
-<div data-sku="gb300" data-variant="agg">
+<div data-sku="gb300" data-variant="agg trtllm-agg">
 
 Use only the GB300 Job for the [pinned checkpoints](https://github.com/ai-dynamo/dynamo/blob/main/recipes/nemotron-3.5-lightning/README.md#gb300). If the existing cache uses different revisions, select a separate Dynamo namespace with its own `shared-model-cache` PVC.
 
@@ -236,6 +251,24 @@ Continue in the same shell only after the cache Job completes.
 </div>
 
 Then deploy the selected target.
+
+<div data-sku="gb300" data-variant="trtllm-agg">
+
+```bash
+METHOD=trt-mtp  # or trt-base
+case "$METHOD" in
+  trt-mtp)  PROFILE=agg-gb300-mtp-bf16 ;;
+  trt-base) PROFILE=agg-gb300-bf16 ;;
+esac
+DGD_NAME="trtllm-$PROFILE"
+MANIFEST="$ROOT/trtllm/$PROFILE/deploy.yaml"
+kubectl apply -f "$MANIFEST" -n "$NAMESPACE"
+kubectl wait -n "$NAMESPACE" --for=condition=Ready "dgd/$DGD_NAME" --timeout=30m
+```
+
+Before switching profiles, stop the port-forward and delete the current deployment with `kubectl delete -f "$MANIFEST" -n "$NAMESPACE"`.
+
+</div>
 
 <div data-sku="gb300" data-variant="agg">
 
@@ -387,7 +420,7 @@ Use `trtllm/agg-gb200-bf16/deploy.yaml` for the no-spec fallback.
 
 Port-forward the frontend service for the deployment you applied:
 
-<div data-sku="gb300" data-variant="agg">
+<div data-sku="gb300" data-variant="agg trtllm-agg">
 
 After the deployment is ready, run this command in the deployment shell. Leave it running and send the smoke test from another terminal.
 
@@ -495,7 +528,7 @@ kubectl port-forward svc/trtllm-agg-gb200-mtp-bf16-frontend 8000:8000 -n ${NAMES
 
 Then send a chat completion request:
 
-<div data-sku="gb300" data-variant="agg">
+<div data-sku="gb300" data-variant="agg trtllm-agg">
 
 ```bash
 curl -fsS http://localhost:8000/v1/models
@@ -543,6 +576,21 @@ curl http://localhost:8000/v1/chat/completions \
 The checked-in recipe includes benchmark results in [`recipes/nemotron-3.5-lightning/perf/README.md`](https://github.com/ai-dynamo/dynamo/blob/main/recipes/nemotron-3.5-lightning/perf/README.md). The pass criteria are `tok/s/user >= 50` and TTFT p50 under 5 seconds.
 
 To reproduce the shape, run AIPerf against the selected frontend with a Mooncake trace replay and the target concurrency from the table.
+
+<div data-sku="gb300" data-variant="trtllm-agg">
+
+Run AIPerf 0.12.0 from the repository root with Git LFS installed. In a new shell, set `METHOD=trt-mtp` or `METHOD=trt-base` to match the deployment.
+
+To reproduce the measurements, run the script in the frontend namespace with `URL` unset. The script resolves the Service for the selected method. Schedule the client Pod on an eligible node and add tolerations for any blocking taints. To use the port-forward instead, keep it running and set `export URL=http://localhost:8000` in the client shell.
+
+```bash
+git lfs pull --include="recipes/kimi-k2.6/perf/traces/64k_400_90kv_agent_new_noschedule_short_15perc.jsonl"
+bash recipes/nemotron-3.5-lightning/perf/benchmark-gb300.sh "$METHOD"
+```
+
+The highest passing full replays tested were concurrency 64 with three-token MTP and 64 without speculative decoding. Both used normal acceptance. Each AIPerf 0.12.0 replay sent all 3,541 requests after two warm-up bursts. The targets are TTFT p50 below 5,000 ms and Gen TPS/user p50 of at least 50 tok/s. Output tok/s/GPU equals aggregate throughput on this single GPU.
+
+</div>
 
 <div data-sku="gb300" data-variant="agg">
 
@@ -711,6 +759,12 @@ TensorRT-LLM rows are experimental smoke or inventory results in the source READ
 
 ## Expected Performance
 
+<div data-sku="gb300" data-variant="trtllm-agg">
+
+GB300 uses AIPerf Gen TPS/user p50. AIPerf recorded 130 empty responses per run. These match the sessions rejected for context length by vLLM. TensorRT-LLM logs also show prompts exceeding the 262,144-token context window. Percentiles cover the 3,411 valid responses.
+
+</div>
+
 <div data-sku="gb300" data-variant="agg">
 
 GB300 uses AIPerf Gen TPS/user p50 for user output. Each run returned 3,411 valid responses and 130 HTTP 400 errors from requests exceeding the 262,144-token context window. Percentiles cover successful requests.
@@ -738,6 +792,8 @@ GB300 uses AIPerf Gen TPS/user p50 for user output. Each run returned 3,411 vali
 <tr data-sku="gb200" data-variant="agg"><td><code>vllm/agg-gb200-mtp-bf16/deploy.yaml</code></td><td>MTP</td><td>Single worker</td><td>18</td><td>228.77</td><td>2289.75</td><td>127.21</td></tr>
 <tr data-sku="gb300" data-variant="agg"><td><code>vllm/agg-gb300-dspark-bf16/deploy.yaml</code></td><td>DSpark</td><td>Single worker</td><td>152</td><td>160.06</td><td>9394.15</td><td>51.64</td></tr>
 <tr data-sku="gb300" data-variant="agg"><td><code>vllm/agg-gb300-mtp-bf16/deploy.yaml</code></td><td>MTP</td><td>Single worker</td><td>208</td><td>171.87</td><td>10460.65</td><td>50.50</td></tr>
+<tr data-sku="gb300" data-variant="trtllm-agg"><td><code>trtllm/agg-gb300-bf16/deploy.yaml</code></td><td>None</td><td>Single worker</td><td>64</td><td>222.00</td><td>3054.54</td><td>50.44</td></tr>
+<tr data-sku="gb300" data-variant="trtllm-agg"><td><code>trtllm/agg-gb300-mtp-bf16/deploy.yaml</code></td><td>MTP</td><td>Single worker</td><td>64</td><td>252.69</td><td>4782.67</td><td>73.67</td></tr>
 <tr data-sku="b200" data-variant="vllm-disagg"><td><code>vllm/disagg-b200-dspark-bf16/deploy.yaml</code></td><td>DSpark</td><td>1P1D</td><td>80</td><td>1059.12</td><td>3711.37</td><td>92.78</td></tr>
 <tr data-sku="h100" data-variant="vllm-disagg"><td><code>vllm/disagg-h100-dflash/deploy.yaml</code></td><td>DFlash</td><td>1P1D</td><td>12</td><td>542.71</td><td>1117.29</td><td>186.21</td></tr>
 <tr data-sku="h100" data-variant="vllm-disagg"><td><code>vllm/disagg-h100-dspark/deploy.yaml</code></td><td>DSpark</td><td>1P1D</td><td>24</td><td>2028.23</td><td>1445.29</td><td>120.44</td></tr>
@@ -768,6 +824,7 @@ GB300 uses AIPerf Gen TPS/user p50 for user output. Each run returned 3,411 vali
 <tr data-sku="h200" data-variant="agg"><td>vLLM</td><td>Aggregated</td><td>H200</td><td>MTP, DFlash, DSpark</td><td><code>vllm/agg-h200-dspark-kv-router/deploy.yaml</code> (DSpark + KV router)<br /><code>vllm/agg-h200-dspark/deploy.yaml</code><br /><code>vllm/agg-h200-dflash/deploy.yaml</code><br /><code>vllm/agg-h200-mtp/deploy.yaml</code></td></tr>
 <tr data-sku="gb200" data-variant="agg"><td>vLLM</td><td>Aggregated</td><td>GB200</td><td>MTP, DSpark</td><td><code>vllm/agg-gb200-dspark-bf16/deploy.yaml</code><br /><code>vllm/agg-gb200-mtp-bf16/deploy.yaml</code></td></tr>
 <tr data-sku="gb300" data-variant="agg"><td>vLLM</td><td>Aggregated</td><td>GB300</td><td>MTP, DSpark</td><td><code>vllm/agg-gb300-dspark-bf16/deploy.yaml</code><br /><code>vllm/agg-gb300-mtp-bf16/deploy.yaml</code></td></tr>
+<tr data-sku="gb300" data-variant="trtllm-agg"><td>TensorRT-LLM</td><td>Aggregated</td><td>GB300</td><td>None, MTP</td><td><code>trtllm/agg-gb300-bf16/deploy.yaml</code><br /><code>trtllm/agg-gb300-mtp-bf16/deploy.yaml</code></td></tr>
 <tr data-sku="b200" data-variant="vllm-disagg"><td>vLLM</td><td>Disaggregated 1P1D</td><td>B200</td><td>DSpark</td><td><code>vllm/disagg-b200-dspark-bf16/deploy.yaml</code></td></tr>
 <tr data-sku="h100" data-variant="vllm-disagg"><td>vLLM</td><td>Disaggregated 1P1D</td><td>H100</td><td>DFlash, DSpark</td><td><code>vllm/disagg-h100-dspark/deploy.yaml</code><br /><code>vllm/disagg-h100-dflash/deploy.yaml</code></td></tr>
 <tr data-sku="h200" data-variant="vllm-disagg"><td>vLLM</td><td>Disaggregated 1P1D</td><td>H200</td><td>DFlash, DSpark</td><td><code>vllm/disagg-h200-dspark/deploy.yaml</code><br /><code>vllm/disagg-h200-dflash/deploy.yaml</code></td></tr>
@@ -790,7 +847,7 @@ GB300 uses AIPerf Gen TPS/user p50 for user output. Each run returned 3,411 vali
 
 </div>
 
-<div data-sku="h100 h200 b200 gb200" data-variant="trtllm-agg">
+<div data-variant="trtllm-agg">
 
 - TensorRT-LLM manifests are experimental in this recipe.
 

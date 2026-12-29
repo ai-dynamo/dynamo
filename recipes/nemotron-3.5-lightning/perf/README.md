@@ -70,6 +70,32 @@ bash recipes/nemotron-3.5-lightning/perf/benchmark-gb300.sh "$METHOD"
 
 AIPerf 0.12.0 reported inconsistent `total_output_tokens` values on these vLLM runs. We verified `output_token_throughput.avg` by summing per-request output lengths and dividing by the measured duration.
 
+### GB300 TensorRT-LLM
+
+Both experimental targets use TensorRT-LLM 1.3.0rc24 in the Lightning-specific Dynamo runtime, with TP1, FP8 KV cache and the BF16 base checkpoint. Choose three-token MTP or standard decoding. Neither TensorRT-LLM profile requires an external draft model. The shared GB300 download Job also stages the DSpark draft for vLLM.
+
+The highest passing full replays tested were concurrency 64 with three-token MTP and 64 without speculative decoding. Both used normal acceptance. Each AIPerf 0.12.0 replay sent all 3,541 requests after two warm-up bursts. The targets are TTFT p50 below 5,000 ms and Gen TPS/user p50 of at least 50 tok/s. Output tok/s/GPU equals aggregate throughput on this single GPU.
+
+AIPerf recorded 130 empty responses per run. These match the sessions rejected for context length by vLLM. TensorRT-LLM logs also show prompts exceeding the 262,144-token context window. Percentiles cover the 3,411 valid responses.
+
+| Spec decode | Concurrency | Valid | Errors | TTFT p50 (ms) | Output tok/s/GPU | Output tok/s ÷ concurrency | Gen tok/s/user p50 | Result |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| None | 48 | 3411 | 130 | 193.11 | 1513.87 | 31.54 | 32.12 | Miss |
+| None | **64** | 3411 | 130 | 222.00 | 3054.54 | 47.73 | 50.44 | Pass |
+| None | 72 | 3411 | 130 | 223.82 | 2071.70 | 28.77 | 30.00 | Miss |
+| MTP | **64** | 3411 | 130 | 252.69 | 4782.67 | 74.73 | 73.67 | Pass |
+| MTP | 72 | 3411 | 130 | 269.56 | 3443.88 | 47.83 | 45.52 | Miss |
+| MTP | 80 | 3411 | 130 | 262.19 | 3904.00 | 48.80 | 46.73 | Miss |
+
+Run AIPerf 0.12.0 from the repository root with Git LFS installed. In a new shell, set `METHOD=trt-mtp` or `METHOD=trt-base` to match the deployment.
+
+To reproduce the measurements, run the script in the frontend namespace with `URL` unset. The script resolves the Service for the selected method. Schedule the client Pod on an eligible node and add tolerations for any blocking taints. To use the port-forward instead, keep it running and set `export URL=http://localhost:8000` in the client shell. Use `CONCURRENCY` to select another row.
+
+```bash
+git lfs pull --include="recipes/kimi-k2.6/perf/traces/64k_400_90kv_agent_new_noschedule_short_15perc.jsonl"
+bash recipes/nemotron-3.5-lightning/perf/benchmark-gb300.sh "$METHOD"
+```
+
 ### H100 and H200
 
 | Precision | Recipe | FW | Mode | GPU | Routing | Spec method | Spec tok | Synthetic AL | Concurrency | Requests | Valid requests | Errors | TTFT p50 (ms) | Output tok/s/GPU | Tok/s/user |
