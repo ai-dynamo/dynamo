@@ -7,8 +7,8 @@ page: pages/recipes/model-recipes/gemma-4-31b.mdx
 provider: google
 model:
   name: Gemma-4-31B
-  hf_id: nvidia/Gemma-4-31B-IT-NVFP4 (B200/GB200) / google/gemma-4-31B-it (H200)
-  precision: NVFP4 + FP8 KV (B200/GB200) / BF16 + 16-bit KV (H200)
+  hf_id: nvidia/Gemma-4-31B-IT-NVFP4 (B200/GB200/GB300) / google/gemma-4-31B-it (H200)
+  precision: NVFP4 + FP8 KV (B200/GB200/GB300) / BF16 + 16-bit KV (H200)
 status: experimental
 targets:
 - id: agg-b200-agentic
@@ -65,6 +65,36 @@ targets:
   expected_performance:
     available: true
     summary: 1,037.40 output tok/s/GPU, 49.98 user output tok/s P50, TTFT P50 2,893.94 ms at concurrency 192 over 8 TP1 workers
+- id: trtllm-agg-gb300-agentic
+  badge: community
+  maintainer: "@hrittikhere"
+  recommended: false
+  hardware:
+    gpu: GB300
+    count: 8
+  runtime:
+    framework: trtllm
+    image: nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:1.8.0
+  topology: aggregated
+  techniques:
+  - tp1
+  - nvfp4
+  - fp8-kv-cache
+  - kv-aware-routing
+  - mtp-speculative-decoding
+  - cpu-kv-offload
+  workload:
+    type: agentic-trace-replay
+    traffic: Mooncake agentic trace, 64K median ISL / 400 median OSL, 90% KV-cache reuse, concurrency 272
+  deploy:
+    asset: recipes/gemma4-31b/trtllm/agg-gb300-agentic/deploy.yaml
+  benchmark:
+    tool: aiperf
+    asset: recipes/gemma4-31b/perf/perf.yaml
+    patch: recipes/gemma4-31b/trtllm/agg-gb300-agentic/perf-patch.yaml
+  expected_performance:
+    available: true
+    summary: 1,404.48 output tok/s/GPU, 51.03 user output tok/s p50, TTFT p50 4,202.52 ms at concurrency 272 over 8 TP1 workers (3,411 valid, 130 context rejections)
 - id: agg-h200-agentic
   recommended: true
   hardware:
