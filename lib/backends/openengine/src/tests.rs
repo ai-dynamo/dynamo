@@ -25,6 +25,7 @@ struct Mock {
     generate_error: Option<Status>,
     generate_request_limit: Option<usize>,
     first_token_text_bytes: usize,
+    reported_prompt_tokens: Option<u32>,
     abort: Arc<Mutex<Option<pb::AbortRequest>>>,
     telemetry: bool,
 }
@@ -49,6 +50,7 @@ impl pb::inference_server::Inference for Mock {
         ));
         let request_id = request.request_id;
         let first_token_text_bytes = self.first_token_text_bytes;
+        let prompt_tokens = self.reported_prompt_tokens.unwrap_or(3);
         let stream = async_stream::stream! {
             yield Ok(pb::GenerateResponse {
                 request_id: request_id.clone(),
@@ -66,7 +68,7 @@ impl pb::inference_server::Inference for Mock {
                     reason: pb::FinishReason::Length as i32,
                     ..Default::default()
                 })),
-                usage: Some(pb::Usage { prompt_tokens: 3, completion_tokens: 1, ..Default::default() }),
+                usage: Some(pb::Usage { prompt_tokens, completion_tokens: 1, ..Default::default() }),
             });
         };
         Ok(Response::new(Box::pin(stream)))
@@ -386,6 +388,39 @@ async fn cancellation_after_first_token_reports_partial_usage() {
 }
 
 #[tokio::test]
+async fn finished_usage_falls_back_to_the_request_prompt_count() {
+    for (reported, expected) in [(0, 4), (3, 3)] {
+        let endpoint = serve(Mock {
+            reported_prompt_tokens: Some(reported),
+            ..Default::default()
+        })
+        .await;
+        let engine = OpenEngine::new(endpoint, GrpcTransportConfig::default());
+        engine.start(0).await.unwrap();
+        let request = PreprocessedRequest::builder()
+            .model("mock".to_string())
+            .token_ids(vec![1, 2, 3, 4])
+            .stop_conditions(StopConditions::default())
+            .sampling_options(SamplingOptions::default())
+            .output_options(OutputOptions::default())
+            .build()
+            .unwrap();
+        let mut stream = engine
+            .generate(request, GenerateContext::new(mock_context(), None))
+            .await
+            .unwrap();
+        assert_eq!(stream.next().await.unwrap().unwrap().token_ids, [11]);
+        let finished = stream.next().await.unwrap().unwrap();
+        let usage = finished.completion_usage.unwrap();
+        assert_eq!(usage.prompt_tokens, expected);
+        assert_eq!(usage.completion_tokens, 1);
+        assert_eq!(usage.total_tokens, expected + 1);
+        assert!(stream.next().await.is_none());
+        engine.cleanup().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn no_kv_events_conformance() {
     let endpoint = serve(Mock::default()).await;
     run_conformance(|| OpenEngine::new(endpoint.clone(), GrpcTransportConfig::default()))
@@ -413,7 +448,7 @@ fn stop_completion_preserves_matched_reason() {
         )),
         ..Default::default()
     };
-    let output = convert::response(response).unwrap().unwrap();
+    let output = convert::response(response, 0).unwrap().unwrap();
     assert_eq!(
         output.stop_reason,
         Some(dynamo_backend_common::StopReason::Int(18))

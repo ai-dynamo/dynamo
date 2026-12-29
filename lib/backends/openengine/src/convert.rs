@@ -408,7 +408,10 @@ pub fn engine_error_message(error: &pb::EngineError, engine: &str) -> (pb::Error
     (code, message)
 }
 
-pub(super) fn response(wire: pb::GenerateResponse) -> Result<Option<LLMEngineOutput>, DynamoError> {
+pub(super) fn response(
+    wire: pb::GenerateResponse,
+    request_prompt_tokens: u32,
+) -> Result<Option<LLMEngineOutput>, DynamoError> {
     use pb::generate_response::Event;
     let invalid = |message| protocol_error(PEER, message);
     match wire.event {
@@ -440,7 +443,12 @@ pub(super) fn response(wire: pb::GenerateResponse) -> Result<Option<LLMEngineOut
                 _ => return Err(invalid("Generate returned an unknown finish reason")),
             };
             if let Some(stats) = wire.usage {
-                let mut total = usage(stats.prompt_tokens, stats.completion_tokens);
+                let prompt_tokens = if stats.prompt_tokens == 0 {
+                    request_prompt_tokens
+                } else {
+                    stats.prompt_tokens
+                };
+                let mut total = usage(prompt_tokens, stats.completion_tokens);
                 total.prompt_tokens_details =
                     prompt_tokens_details(stats.cached_prompt_tokens, None);
                 chunk = chunk.with_usage(total);
