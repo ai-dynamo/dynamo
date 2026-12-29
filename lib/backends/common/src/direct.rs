@@ -35,7 +35,7 @@ use dynamo_model_card::local_model::model_card_instance;
 use dynamo_model_card::local_model::runtime_config::{
     DIRECT_KV_EVENTS_ENDPOINTS_RUNTIME_KEY, DIRECT_KV_EVENTS_IDEMPOTENT_STORES_RUNTIME_KEY,
 };
-use dynamo_model_card::model_type::{ModelInput, ModelType};
+use dynamo_model_card::model_type::ModelInput;
 use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_runtime::DistributedRuntime;
 use dynamo_runtime::component::{Instance, TransportType};
@@ -620,12 +620,13 @@ impl DirectEngineHost {
             config.model_name = engine_config.model.clone();
         }
         let card = match engine {
-            EngineKind::Frames(_) => {
+            EngineKind::Frames(engine) => {
                 // Frame engines own preprocessing and need no local model files.
                 let local_model = build_local_model(&config, engine_config, true, None).await?;
                 let mut card = local_model.into_card();
-                card.model_type = ModelType::Actions;
+                card.model_type = engine.model_type();
                 card.model_input = ModelInput::Text;
+                card.enable_frame_input();
                 card.worker_type = Some(WorkerType::Aggregated);
                 card
             }
@@ -946,6 +947,7 @@ mod tests {
 
     use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
     use dynamo_model_card::model_card::ModelDeploymentCard;
+    use dynamo_model_card::model_type::ModelType;
     use dynamo_runtime::Runtime;
     use dynamo_runtime::discovery::DiscoveryQuery;
     use dynamo_runtime::distributed::DistributedConfig;
@@ -1589,12 +1591,17 @@ mod tests {
     }
 
     struct FakeFrameEngine {
+        model_types: ModelType,
         state: Arc<EngineState>,
         refusal: Option<DynamoError>,
     }
 
     #[async_trait]
     impl FrameEngine for FakeFrameEngine {
+        fn model_type(&self) -> ModelType {
+            self.model_types
+        }
+
         async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
             if !self.state.up.load(Ordering::SeqCst) {
                 return Err(error(
@@ -1684,6 +1691,7 @@ mod tests {
         dispatch.frames.write().insert(
             instance_id_for_url(A),
             Arc::new(FakeFrameEngine {
+                model_types: ModelType::Realtime,
                 state: Arc::default(),
                 refusal: None,
             }),
@@ -1713,6 +1721,7 @@ mod tests {
         dispatch.frames.write().insert(
             instance_id_for_url(A),
             Arc::new(FakeFrameEngine {
+                model_types: ModelType::Actions,
                 state: Arc::default(),
                 refusal: Some(refusal),
             }),
@@ -1882,6 +1891,7 @@ mod tests {
         let factory_state = state.clone();
         let factory: DirectEngineFactory = Arc::new(move |_: &DirectEngineSpec| {
             let engine = Arc::new(FakeFrameEngine {
+                model_types: ModelType::Actions,
                 state: factory_state.clone(),
                 refusal: None,
             });
@@ -1909,6 +1919,7 @@ mod tests {
         assert_eq!(card.name(), "policy");
         assert_eq!(card.model_type, ModelType::Actions);
         assert_eq!(card.model_input, ModelInput::Text);
+        assert!(card.uses_frame_input());
         assert_eq!(card.worker_type, Some(WorkerType::Aggregated));
         assert!(
             card.router_config.is_none(),
@@ -1978,6 +1989,7 @@ mod tests {
 
         let config = WorkerConfig::default();
         let action = EngineKind::Frames(Arc::new(FakeFrameEngine {
+            model_types: ModelType::Actions,
             state: Arc::default(),
             refusal: None,
         }));
@@ -2006,6 +2018,7 @@ mod tests {
         }
         let two = || {
             let engine: Arc<dyn FrameEngine> = Arc::new(FakeFrameEngine {
+                model_types: ModelType::Actions,
                 state: Arc::default(),
                 refusal: None,
             });

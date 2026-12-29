@@ -2984,6 +2984,9 @@ mod tests {
 
     #[async_trait]
     impl FrameEngine for ValidationFrameMock {
+        fn model_type(&self) -> ModelType {
+            ModelType::Actions
+        }
         async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
             unreachable!("not used in validation tests")
         }

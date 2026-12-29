@@ -316,13 +316,19 @@ impl Model {
             .any(|worker_set| worker_set.is_prefill_set())
     }
 
-    /// The model types some WorkerSet has an engine for, from one load of the
-    /// WorkerSets. A type is set exactly when its `has_*_engine` check is true. This
-    /// is the one table from [`ModelType`] to engines: the catalog's per-type and
-    /// all-types questions both read it.
-    pub(crate) fn engine_model_types(&self) -> ModelType {
+    /// Loads the worker sets once and returns the union of the model types they serve.
+    /// The catalog uses this mapping from engines to [`ModelType`] flags for both
+    /// `has_models_of_type` and `served_model_types`.
+    ///
+    /// A frame router serves every model type advertised by its worker set.
+    /// Typed worker sets contribute the types of their installed engines.
+    pub fn engine_model_types(&self) -> ModelType {
         let mut types = ModelType::empty();
         for worker_set in self.worker_sets.load().values() {
+            if worker_set.has_frame_engine() {
+                types |= worker_set.card().model_type.difference(ModelType::Prefill);
+                continue;
+            }
             for (has_engine, model_type) in [
                 (worker_set.has_chat_engine(), ModelType::Chat),
                 (worker_set.has_completions_engine(), ModelType::Completions),
@@ -336,7 +342,6 @@ impl Model {
                 (worker_set.has_videos_engine(), ModelType::Videos),
                 (worker_set.has_tensor_engine(), ModelType::TensorBased),
                 (worker_set.has_realtime_engine(), ModelType::Realtime),
-                (worker_set.has_action_engine(), ModelType::Actions),
                 (worker_set.has_classify_engine(), ModelType::Classify),
                 (worker_set.has_pooling_engine(), ModelType::Pooling),
                 (worker_set.has_rerank_engine(), ModelType::Rerank),
@@ -818,9 +823,19 @@ impl Model {
             .ok_or_else(|| self.engine_error(self.has_tensor_engine()))
     }
 
-    pub(crate) fn get_action_engine(&self) -> Result<FrameStreamEngine, ModelManagerError> {
-        self.select_worker_set_with(|ws| ws.action_engine.clone())
-            .ok_or_else(|| self.engine_error(self.has_action_engine()))
+    pub fn has_frame_engine(&self, model_type: ModelType) -> bool {
+        self.worker_sets
+            .load()
+            .values()
+            .any(|ws| ws.frame_engine_for(model_type).is_some())
+    }
+
+    pub(crate) fn get_frame_engine(
+        &self,
+        model_type: ModelType,
+    ) -> Result<FrameStreamEngine, ModelManagerError> {
+        self.select_worker_set_with(|ws| ws.frame_engine_for(model_type).cloned())
+            .ok_or_else(|| self.engine_error(self.has_frame_engine(model_type)))
     }
 
     pub fn get_realtime_engine(&self) -> Result<RealtimeBidirectionalEngine, ModelManagerError> {

@@ -7,5 +7,6 @@ use dynamo_runtime::pipeline::BidirectionalStreamingEngine;
 
 pub use dynamo_frontend_protocols::types::experimental::frames::{Frame, FrameKind, FrameResponse};
 
-/// One routed stream for an HTTP exchange or WebSocket session.
+/// The frontend exchanges frames with this engine for the lifetime of a request
+/// or session. The engine can route a whole session or individual messages.
 pub type FrameStreamEngine = BidirectionalStreamingEngine<Frame, FrameResponse>;

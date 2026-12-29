@@ -781,8 +781,9 @@ impl State {
     /// Check the model's local HTTP routes independently of process readiness.
     /// Every registered HTTP engine must have its corresponding route enabled.
     pub(crate) fn model_http_routes_ready(&self, model: &dynamo_discovery::Model) -> bool {
+        let types = model.engine_model_types();
         let routes = [
-            (model.has_chat_engine(), EndpointType::Chat),
+            (types.supports_chat(), EndpointType::Chat),
             (
                 model.has_chat_engine() && self.responses_api_enabled,
                 EndpointType::Responses,
@@ -791,19 +792,19 @@ impl State {
                 model.has_chat_engine() && self.anthropic_api_enabled,
                 EndpointType::AnthropicMessages,
             ),
-            (model.has_completions_engine(), EndpointType::Completion),
+            (types.supports_completions(), EndpointType::Completion),
             (model.has_embeddings_engine(), EndpointType::Embedding),
             (model.has_classify_engine(), EndpointType::Classify),
             (model.has_pooling_engine(), EndpointType::Pooling),
             (model.has_rerank_engine(), EndpointType::Rerank),
             (model.has_images_engine(), EndpointType::Images),
             (model.has_videos_engine(), EndpointType::Videos),
-            (model.has_audios_engine(), EndpointType::Audios),
+            (types.supports_audios(), EndpointType::Audios),
             (
-                model.has_transcriptions_engine(),
+                types.supports_transcriptions(),
                 EndpointType::Transcriptions,
             ),
-            (model.has_realtime_engine(), EndpointType::Realtime),
+            (types.supports_realtime(), EndpointType::Realtime),
             (model.has_action_engine(), EndpointType::Actions),
             (
                 model.has_decision_engine() && self.systemone_enabled(),

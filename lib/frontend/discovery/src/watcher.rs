@@ -23,7 +23,7 @@ use dynamo_runtime::{
 use dynamo_scheduler::host::PrefillLoadEstimator;
 
 use crate::WorkerSet;
-use crate::types::experimental::frames::{Frame, FrameResponse};
+use crate::types::experimental::frames::{Frame, FrameResponse, FrameStreamEngine};
 use crate::types::generic::realtime::{DynamoRealtimeClientEvent, RealtimeServerEvent};
 use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedEmbeddingRequest;
@@ -242,6 +242,7 @@ pub struct ModelWatcher {
     /// Worker capabilities accepted by the frontend's engine-native Generate routes.
     /// Keep raw pipelines out of default-off and backend-mismatched paths.
     generate_engine_capabilities: Vec<&'static str>,
+    supported_frame_types: ModelType,
     systemone_enabled: bool,
     plugins: RouterPluginBuilder,
 }
@@ -357,6 +358,7 @@ impl ModelWatcher {
             tokenizer_fallback_enabled: None,
             native_parser_overrides: NativeParserOverrides::default(),
             generate_engine_capabilities: Vec::new(),
+            supported_frame_types: ModelType::empty(),
             systemone_enabled: false,
             plugins,
         }
@@ -388,6 +390,11 @@ impl ModelWatcher {
 
     pub fn set_generate_engine_capabilities(&mut self, capabilities: Vec<&'static str>) {
         self.generate_engine_capabilities = capabilities;
+    }
+
+    /// Only admit frame workers whose advertised types all have frontend routes.
+    pub fn set_supported_frame_types(&mut self, types: ModelType) {
+        self.supported_frame_types = types;
     }
 
     pub fn set_systemone_enabled(&mut self, enabled: bool) {
@@ -1066,10 +1073,6 @@ impl ModelWatcher {
                 );
             }
         } else if card.model_input == ModelInput::Text {
-            // Text workers tokenize in the backend and can advertise multiple
-            // OpenAI surfaces. Build each declared surface independently:
-            // ModelType is a bitflag, so choosing one mutually-exclusive branch
-            // would silently omit engines for mixed-capability cards.
             let load_thresholds = load_threshold_handle(&router_config);
             let load_context = RoutingLoadContext::start(
                 client,
@@ -1081,6 +1084,19 @@ impl ModelWatcher {
             .await?;
             let client = load_context.client().clone();
 
+            worker_set.load_thresholds = Some(load_thresholds);
+            worker_set.set_load_context(load_context);
+
+            if card.uses_frame_input() {
+                worker_set.frame_engine =
+                    Some(build_frame_router(client, router_config.router_mode).await?);
+                return Ok(PreparedWorkerSet::new(worker_set, card.clone()));
+            }
+
+            // Text workers tokenize in the backend and can advertise multiple
+            // OpenAI surfaces. Build each declared surface independently:
+            // ModelType is a bitflag, so choosing one mutually-exclusive branch
+            // would silently omit engines for mixed-capability cards.
             if card.model_type.supports_embedding() {
                 let push_router = PushRouter::<
                     NvCreateEmbeddingRequest,
@@ -1232,17 +1248,6 @@ impl ModelWatcher {
                 worker_set.realtime_engine = Some(Arc::new(realtime_router));
             }
 
-            if card.model_type.supports_actions() {
-                // `Text` is overloaded for Actions too; frames pass through opaque.
-                let action_router = PushRouter::<Frame, FrameResponse>::from_client_with_options(
-                    client.clone(),
-                    router_config.router_mode,
-                    dynamo_router_host::plugins::push_router_options(),
-                )
-                .await?;
-                worker_set.action_engine = Some(Arc::new(action_router));
-            }
-
             if card.model_type.is_empty() {
                 tracing::info!(
                     model_name = card.name(),
@@ -1254,9 +1259,6 @@ impl ModelWatcher {
                     card.model_type
                 );
             }
-
-            worker_set.load_thresholds = Some(load_thresholds);
-            worker_set.set_load_context(load_context);
         } else if card.model_input == ModelInput::Tokens && card.model_type.supports_embedding() {
             // Case 4: Tokens + Embeddings
             // Create preprocessing pipeline similar to Backend
@@ -1340,6 +1342,19 @@ impl ModelWatcher {
     }
 }
 
+async fn build_frame_router(
+    client: dynamo_runtime::component::Client,
+    mode: RouterMode,
+) -> anyhow::Result<FrameStreamEngine> {
+    let router = PushRouter::<Frame, FrameResponse>::from_client_with_options(
+        client,
+        mode,
+        dynamo_router_host::plugins::push_router_options(),
+    )
+    .await?;
+    Ok(Arc::new(router))
+}
+
 /// Reject a chat card whose tokenizer lacks a token its configured unified family
 /// needs. Only such a family loads the tokenizer here, and the caller reuses it. Every
 /// serving chat pipeline is checked, including factory and text-input pipelines,
@@ -1394,6 +1409,23 @@ impl ControllerHost for ModelWatcher {
         card.runtime_config.normalize_structural_tag_compatibility();
         self.apply_tokenizer_overrides(&mut card);
         validate_card_shape(&card)?;
+        let uses_frame_input = card.uses_frame_input();
+        anyhow::ensure!(
+            !uses_frame_input || self.supported_frame_types.contains(card.model_type),
+            "model '{}': frontend has no frame route for {}",
+            card.name(),
+            card.model_type.difference(self.supported_frame_types)
+        );
+        // Actions can also travel over the request plane. HTTP setup
+        // requires the direct host's in-process request context.
+        if uses_frame_input && card.model_type != ModelType::Actions {
+            anyhow::ensure!(
+                self.drt.discovery_is_process_local()
+                    && self.drt.direct_dispatch::<Frame, FrameResponse>().is_some(),
+                "model '{}': frame input requires a direct frame host",
+                card.name()
+            );
+        }
         let worker_decision = self.systemone_enabled
             && card
                 .runtime_config
@@ -1407,8 +1439,8 @@ impl ControllerHost for ModelWatcher {
             role_routing::serving_set_routing(card.router_config.as_ref(), &self.router_config)
                 .router_mode;
         anyhow::ensure!(
-            !card.model_type.supports_actions() || router_mode.supports_bidirectional(),
-            "model '{}': action policies require round-robin, random, or least-loaded routing; got {}",
+            !uses_frame_input || router_mode.supports_bidirectional(),
+            "model '{}': frame engines require round-robin, random, or least-loaded routing; got {}",
             card.name(),
             router_mode.telemetry_label(),
         );
@@ -1722,11 +1754,20 @@ impl ControllerHost for ModelWatcher {
 
 fn validate_card_shape(card: &ModelDeploymentCard) -> anyhow::Result<()> {
     anyhow::ensure!(!card.name().is_empty(), "model name cannot be empty");
+    if card.uses_frame_input() {
+        anyhow::ensure!(
+            card.model_input == ModelInput::Text
+                && card.worker_type == Some(WorkerType::Aggregated)
+                && !card.model_type.difference(ModelType::Prefill).is_empty(),
+            "model '{}': frame capability requires an aggregated text-input worker with a serving model type",
+            card.name()
+        );
+        return Ok(());
+    }
     anyhow::ensure!(
-        !card.model_type.supports_actions() || card.model_input == ModelInput::Text,
-        "model '{}': action policies require text input; got {}",
+        !card.model_type.supports_actions(),
+        "model '{}': action policies require frame input",
         card.name(),
-        card.model_input.as_str(),
     );
     if card.worker_type.is_none() && card.model_type.supports_prefill() {
         // Registered for serving readiness only; see `prepare_worker_set`.
@@ -4507,24 +4548,72 @@ request_classifier:
     }
 
     #[test]
-    fn actions_require_text_input_even_when_combined_with_other_model_types() {
+    fn actions_require_frame_input() {
         let mut card = ModelDeploymentCard::with_name_only("robot");
-        for (input, other_type) in [
-            (ModelInput::Tokens, ModelType::Chat),
-            (ModelInput::Tensor, ModelType::TensorBased),
-        ] {
-            card.model_input = input;
-            card.model_type = ModelType::Actions | other_type;
+        card.model_input = ModelInput::Text;
+        card.worker_type = Some(WorkerType::Aggregated);
+        for types in [ModelType::Actions, ModelType::Actions | ModelType::Realtime] {
+            card.model_type = types;
             assert!(
                 validate_card_shape(&card)
                     .unwrap_err()
                     .to_string()
-                    .contains("require text input")
+                    .contains("require frame input")
             );
         }
+        card.enable_frame_input();
+        validate_card_shape(&card).unwrap();
+        card.model_input = ModelInput::Tokens;
+        assert!(validate_card_shape(&card).is_err());
+        card.model_input = ModelInput::Text;
+        card.worker_type = Some(WorkerType::Decode);
+        assert!(validate_card_shape(&card).is_err());
+    }
+
+    #[tokio::test]
+    async fn actions_use_frames_without_a_direct_host() {
+        let runtime = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let manager = Arc::new(ModelManager::new());
+        let mut watcher = ModelWatcher::new(
+            drt,
+            manager.clone(),
+            RouterConfig::default(),
+            0,
+            None,
+            None,
+            None,
+            Arc::new(Metrics::new()),
+        );
+        let mut card = ModelDeploymentCard::with_name_only("robot");
         card.model_input = ModelInput::Text;
         card.model_type = ModelType::Actions;
-        validate_card_shape(&card).unwrap();
+        card.worker_type = Some(WorkerType::Aggregated);
+        card.enable_frame_input();
+
+        let check = |watcher: &ModelWatcher, card: &ModelDeploymentCard| {
+            let DiscoveryEvent::Added(instance) = discovered_card("policies", 1, card) else {
+                unreachable!()
+            };
+            watcher.normalize(instance, &NamespaceFilter::Global)
+        };
+        assert!(check(&watcher, &card).is_err());
+        watcher.set_supported_frame_types(ModelType::Actions);
+        let mut mixed = card.clone();
+        mixed.model_type |= ModelType::Embedding;
+        let error = check(&watcher, &mixed).unwrap_err().to_string();
+        assert!(error.contains("no frame route for embedding"), "{error}");
+
+        let (events, task) = watch_test_watcher(watcher);
+        apply_discovery_event(&events, discovered_card("policies", 1, &card)).await;
+        let model = wait_for_model(&manager, card.name(), Model::has_action_engine).await;
+        assert_eq!(model.engine_model_types(), ModelType::Actions);
+        assert!(!model.has_frame_engine(ModelType::Realtime));
+        drop(events);
+        task.await.unwrap();
+        runtime.shutdown();
     }
 
     #[tokio::test]
@@ -4538,7 +4627,7 @@ request_classifier:
             RouterMode::LeastLoaded,
             RouterMode::KV,
         ] {
-            let watcher = ModelWatcher::new(
+            let mut watcher = ModelWatcher::new(
                 drt.clone(),
                 Arc::new(ModelManager::new()),
                 RouterConfig {
@@ -4551,6 +4640,7 @@ request_classifier:
                 None,
                 Arc::new(Metrics::new()),
             );
+            watcher.set_supported_frame_types(ModelType::Actions);
             for (worker_mode, supported) in [
                 (None, frontend_mode != RouterMode::KV),
                 (Some(RouterMode::RoundRobin), true),
@@ -4564,6 +4654,8 @@ request_classifier:
                 let mut card = ModelDeploymentCard::with_name_only("robot");
                 card.model_type = ModelType::Actions;
                 card.model_input = ModelInput::Text;
+                card.worker_type = Some(WorkerType::Aggregated);
+                card.enable_frame_input();
                 card.router_config = worker_mode.map(|router_mode| RouterConfig {
                     router_mode,
                     ..Default::default()

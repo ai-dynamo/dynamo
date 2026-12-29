@@ -574,18 +574,29 @@ async def test_external_registration_skips_model_assets(
         assert card["model_type"] == card_type
         assert card["model_info"] is None
         assert card["aliases"] == ["proxy-alias"]
+        runtime_data = card["runtime_config"].get("runtime_data", {})
+        assert runtime_data.get("dynamo.frames.v1", False) is (card_type == "Actions")
     finally:
         rt.shutdown()
 
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
-async def test_action_registration_rejects_token_input(temp_file_store):
+@pytest.mark.parametrize(
+    ("model_input", "error"),
+    [
+        (ModelInput.Tokens, r"Actions requires ModelInput\.Text"),
+        (ModelInput.Text, "separate aggregated endpoint"),
+    ],
+)
+async def test_action_registration_rejects_mixed_inputs(
+    temp_file_store, model_input, error
+):
     rt = _runtime()
     try:
-        with pytest.raises(ValueError, match=r"Actions requires ModelInput\.Text"):
+        with pytest.raises(ValueError, match=error):
             await register_model(
-                ModelInput.Tokens,
+                model_input,
                 ModelType.Chat | ModelType.Actions,
                 rt.endpoint("test.policy.generate"),
                 "policy",
