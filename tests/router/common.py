@@ -2896,7 +2896,6 @@ def _test_router_decisions_disagg_round_robin_prefill_dp_rank(
                             f"{response.status}: {await response.text()}"
                         )
                         await response.text()
-                    await asyncio.sleep(0.05)
 
             deadline = time.monotonic() + 10.0
             while True:
