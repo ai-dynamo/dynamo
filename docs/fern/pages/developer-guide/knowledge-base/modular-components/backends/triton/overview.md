@@ -204,7 +204,7 @@ output [ { name: "probs" data_type: TYPE_FP32   dims: [ -1 ] } ]
 ensemble_scheduling { ... }
 ```
 
-When the model has more than one `BYTES` input or `FP32` output, disambiguate with `--classify-input-name` / `--classify-output-name`.
+When the model has several required `TYPE_STRING` inputs, several that are all optional, or more than one `FP32` output, disambiguate with `--classify-input-name` / `--classify-output-name`.
 Class labels come from Triton's own `label_filename` on the output when set; when absent, response `label` fields are `null`.
 
 ### Request Controls
@@ -305,7 +305,7 @@ output [ { name: "embedding" data_type: TYPE_FP32   dims: [ 768 ] } ]
 ensemble_scheduling { ... }
 ```
 
-When the model has more than one `BYTES` input or `FP32` output, disambiguate with `--embeddings-input-name` / `--embeddings-output-name`.
+When the model has several required `TYPE_STRING` inputs, several that are all optional, or more than one `FP32` output, disambiguate with `--embeddings-input-name` / `--embeddings-output-name`.
 The output vector length is whatever the model's `FP32` output declares; the Dynamo Triton Runtime does not reshape or truncate it.
 
 ### Model Repository Layout
