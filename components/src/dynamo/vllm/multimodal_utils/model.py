@@ -316,8 +316,9 @@ def construct_qwen_decode_mm_data(
       from prefill; decode still needs `mm_features` for mRoPE initialization.
 
     WAR Details:
-    - We generate unique placeholder embeddings based on request_id to prevent
-      incorrect prefix cache matches between different images with same dimensions.
+    - We generate placeholder embeddings that no other request of this process
+      shares, to prevent incorrect prefix cache matches between different images
+      with same dimensions.
     - Without this, zero embeddings + same image_grid_thw would create identical
       cache signatures, causing decode to incorrectly reuse cached KV from
       different images.
@@ -335,23 +336,30 @@ def construct_qwen_decode_mm_data(
         raise ValueError("No image grid provided for Qwen model.")
     if embeddings_shape is None:
         raise ValueError("embeddings_shape is required for Qwen decode mm data.")
+    if dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError(
+            f"Qwen decode placeholders need float16, bfloat16 or float32, got {dtype}."
+        )
 
-    # WAR: Use request_id hash as seed for unique placeholder values.
-    # This prevents prefix cache from incorrectly matching different images
-    # that happen to have the same dimensions (same image_grid_thw).
-    # bit ops to convert request ID to somewhat unique value that fits in the dtype range
+    # WAR: a per-process request number makes the placeholders unique, so the
+    # prefix cache cannot match different images that happen to have the same
+    # dimensions (same image_grid_thw).
     if not hasattr(construct_qwen_decode_mm_data, "_counter"):
         construct_qwen_decode_mm_data._counter = 0  # type: ignore[attr-defined]
-    fill_value = construct_qwen_decode_mm_data._counter  # type: ignore[attr-defined]
+    request_number = construct_qwen_decode_mm_data._counter  # type: ignore[attr-defined]
     construct_qwen_decode_mm_data._counter += 1  # type: ignore[attr-defined]
-    max_val = (
-        torch.finfo(dtype).max if dtype.is_floating_point else torch.iinfo(dtype).max
-    )
-    if construct_qwen_decode_mm_data._counter > max_val:  # type: ignore[attr-defined]
-        construct_qwen_decode_mm_data._counter = 0  # type: ignore[attr-defined]
-    image_embeds = torch.full(
-        embeddings_shape, fill_value=fill_value, dtype=dtype, device="cpu"
-    )
+    image_embeds = torch.zeros(embeddings_shape, dtype=dtype, device="cpu")
+    # Write the request number into every embedding row as base-256 digits.
+    # float16, bfloat16 and float32 hold 0..256 exactly, so two requests never
+    # share a placeholder, image by image; a single fill value is rounded in
+    # float16 from 2049 on and repeats.
+    column = 0
+    while True:
+        image_embeds[..., column] = request_number % 256
+        request_number //= 256
+        column += 1
+        if request_number == 0 or column == image_embeds.shape[-1]:
+            break
     if image_embeds.ndim == 3:
         image_embeds = image_embeds.squeeze(0)
 

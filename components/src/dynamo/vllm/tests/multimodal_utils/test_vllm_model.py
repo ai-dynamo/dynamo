@@ -50,6 +50,24 @@ class TestMultiModalUtils:
             # Embedding values are randomly genearted as placehodler, we only check the shape
             assert mm_data["image"]["image_embeds"].shape == (2, 1024)
 
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    def test_construct_qwen_decode_mm_data_placeholders_never_repeat(
+        self, monkeypatch, dtype
+    ):
+        # Without a UUID, decode's cache identity for an image is its placeholder,
+        # so two requests with same-size images must never share one.
+        monkeypatch.setattr(construct_qwen_decode_mm_data, "_counter", 0, raising=False)
+        seen = {}
+        for i in range(2100):
+            embeds = construct_qwen_decode_mm_data(
+                image_grid_thw=[[1, 4, 4]],
+                embeddings_shape=[4, 8],
+                request_id=str(i),
+                dtype=dtype,
+            )["image"]["image_embeds"]
+            first = seen.setdefault(embeds.view(torch.int16).numpy().tobytes(), i)
+            assert first == i, f"requests {first} and {i} share a placeholder"
+
 
 class TestLoadVisionModel:
     def test_vllm_encoder_settings_from_environment(self, monkeypatch):
