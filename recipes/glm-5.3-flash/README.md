@@ -32,7 +32,7 @@ overlays. These recipes use `RadixArk/GLM-5.3-Flash-NVFP4` at revision
 
 Video input is unavailable in the SGLang disaggregated recipe because frontend decoding is unsupported on this path and the runtime image omits SGLang's video decoder dependencies.
 
-### GB300 SGLang aggregated
+### GB300 SGLang Aggregated
 
 Use one ARM64 node with four free GB300 GPUs connected by NVLink and labeled `nvidia.com/gpu.product=NVIDIA-GB300`. The TP4 worker requests 16 CPU cores and 768 GiB of host memory, including room for HiCache and the memory-backed weight cache. The frontend requests 4 cores and 16 GiB. Both components tolerate GPU and ARM64 `NoSchedule` taints. Provide access to the GLM-specific SGLang runtime, PyPI and Hugging Face.
 
