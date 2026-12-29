@@ -168,6 +168,7 @@ if you know the answer, fill it in.
 | `minimax_m2` (tool + reasoning) | NO | `thinking=false` / `enable_thinking=false` | — | — | Force reasoning with `<think>...</think>`; dynamically distinguishes bare guided JSON from reasoning followed by an XML tool payload. |
 | `minimax_m3` (tool + reasoning) | YES | `thinking_mode=disabled` when the rendered prompt ends with `</mm:think>` or a grammar controls the output, except prompt-open top-level `guided_*` (see PRE.2) | — | — | Prompt-prefilled `<mm:think>...</mm:think>` reasoning with MiniMax namespace-token XML tool calls. |
 | `minimax_append_think` (reasoning) | NO | — | — | OFF on `tool_choice=required/named` (universal, PRE.4) | Deprecated legacy MiniMax pass-through; does not populate `reasoning_content`. Use `minimax_m2` for MiniMax M2 tool-calling deployments. |
+| `solar_open2` (tool + reasoning) | NO (`<\|think:*\|>` / `<\|tool_*\|>` are ordinary tokens) | — (prompt-derived: `reasoning_effort=low` renders `<\|think:start\|><\|think:end\|>`, so parsing starts in content) | — | — (follows the rendered prompt tail) | Starts in reasoning only when the rendered prompt ends with `<\|think:start\|>`; native `<\|tool_call:start\|>NAME` calls with `<\|tool_arg:*\|>` arguments. |
 | `glm47` (tool) | NO | — | — | — | Plain XML. |
 | `jamba` (tool) | NO | — | — | — | `<tool_calls>` plain text wrapper. |
 | `qwen` (reasoning, basic `<think>`) | NO | — | — | — | Plain `<think>...</think>`. |

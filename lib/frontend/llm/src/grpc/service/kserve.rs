@@ -14,7 +14,9 @@ use dynamo_metrics::request::Metrics;
 
 use anyhow::Result;
 use derive_builder::Builder;
-use dynamo_discovery::ModelManager;
+use dynamo_discovery::{
+    CommittedCatalog, Model, ModelManager, ModelReadiness, WorkerSet, WorkerSetReadiness,
+};
 use dynamo_frontend_protocols::tensor::NvCreateTensorRequest;
 use dynamo_model_card::request_template::{RequestTemplate, resolve_request_model};
 use dynamo_model_card::tensor_model::TensorModelConfig;
@@ -308,8 +310,16 @@ impl KserveTransport {
             builder = builder.initial_stream_window_size(size);
         }
 
+        use dynamo_runtime::config::env_config::{DEFAULT_MAX_MESSAGE_SIZE, max_request_size};
+        let mut service = GrpcInferenceServiceServer::new(self.clone())
+            .max_decoding_message_size(DEFAULT_MAX_MESSAGE_SIZE);
+        if let Some(limit) = max_request_size() {
+            service = service
+                .max_decoding_message_size(limit.get())
+                .max_encoding_message_size(limit.get());
+        }
         builder
-            .add_service(GrpcInferenceServiceServer::new(self.clone()))
+            .add_service(service)
             .serve_with_shutdown(address.parse()?, observer.cancelled_owned())
             .await
             .inspect_err(|_| stop_token.cancel())?;
@@ -428,6 +438,7 @@ impl KserveServiceConfigBuilder {
             .enable_embeddings_endpoints(false)
             .enable_responses_endpoints(false)
             .enable_anthropic_endpoints(false)
+            .kserve_model_readiness(config.request_template.clone())
             .build()?;
 
         // Share the HTTP service's model manager, metrics, and lifecycle observer with gRPC state
@@ -504,6 +515,108 @@ fn apply_request_template(
             completion_request.inner.max_tokens = Some(template.max_completion_tokens);
         }
     }
+}
+
+struct KserveReadinessTarget<'a> {
+    workers: WorkerSetReadiness<'a>,
+    uses_tensor: bool,
+}
+
+impl<'a> KserveReadinessTarget<'a> {
+    fn named(model: &'a Model) -> Self {
+        let workers = model.worker_set_readiness();
+        let uses_tensor = workers.has_registered_engine(WorkerSet::has_tensor_engine);
+        Self {
+            workers,
+            uses_tensor,
+        }
+    }
+
+    fn engine(&self) -> fn(&WorkerSet) -> bool {
+        if self.uses_tensor {
+            WorkerSet::has_tensor_engine
+        } else {
+            WorkerSet::has_completions_engine
+        }
+    }
+
+    fn is_ready(&self) -> bool {
+        self.workers.is_ready(self.engine())
+    }
+}
+
+fn kserve_readiness_target<'catalog, 'name>(
+    catalog: &'catalog CommittedCatalog,
+    name: &'name str,
+    template: Option<&'name RequestTemplate>,
+) -> Option<(&'name str, KserveReadinessTarget<'catalog>)> {
+    let exact = catalog
+        .get_model_exact(name)
+        .map(KserveReadinessTarget::named);
+    let target = resolve_request_model(name, template);
+    // An empty-name tensor registration takes precedence over the template even
+    // when all of its tensor workers are unavailable.
+    if target == name || exact.as_ref().is_some_and(|route| route.uses_tensor) {
+        return exact.map(|route| (name, route));
+    }
+
+    // Template redirection dispatches directly to completions.
+    let workers = catalog.get_model_exact(target)?.worker_set_readiness();
+    Some((
+        target,
+        KserveReadinessTarget {
+            workers,
+            uses_tensor: false,
+        },
+    ))
+}
+
+pub(crate) fn is_named_kserve_model_ready(model: &Model) -> bool {
+    KserveReadinessTarget::named(model).is_ready()
+}
+
+/// Return the actual model reached by this request name if its dispatch path is ready.
+pub(crate) fn kserve_ready_model_name<'a>(
+    catalog: &CommittedCatalog,
+    name: &'a str,
+    template: Option<&'a RequestTemplate>,
+) -> Option<&'a str> {
+    let (target, route) = kserve_readiness_target(catalog, name, template)?;
+    route.is_ready().then_some(target)
+}
+
+pub(crate) fn kserve_model_readiness(
+    catalog: &CommittedCatalog,
+    model: &Model,
+    template: Option<&RequestTemplate>,
+) -> ModelReadiness {
+    const REASON: &str = "model KServe inference routes are not ready";
+    let Some((target, route)) = kserve_readiness_target(catalog, model.name(), template) else {
+        return model.readiness(|_| false, REASON);
+    };
+    let mut readiness = route.workers.describe(route.engine(), REASON);
+    if target != model.name() {
+        readiness.model = model.name().to_owned();
+    }
+    readiness
+}
+
+pub(crate) fn is_kserve_model_ready(
+    catalog: &CommittedCatalog,
+    name: &str,
+    template: Option<&RequestTemplate>,
+) -> bool {
+    kserve_ready_model_name(catalog, name, template).is_some()
+}
+
+pub(crate) fn has_kserve_ready_model(
+    catalog: &CommittedCatalog,
+    template: Option<&RequestTemplate>,
+) -> bool {
+    catalog
+        .request_models()
+        .any(|(name, model)| !name.is_empty() && is_named_kserve_model_ready(model))
+        || is_kserve_model_ready(catalog, "", template)
 }
 
 /// A `ModelInferRequest` resolved to the concrete inference flavor it targets.
@@ -797,19 +910,9 @@ impl GrpcInferenceService for KserveTransport {
                 let Some(request) = request else {
                     break;
                 };
-                let request = match request {
-                    Err(e) => {
-                        tracing::error!("Unexpected gRPC failed to read request: {}", e);
-                        yield ModelStreamInferResponse {
-                            error_message: e.to_string(),
-                            infer_response: None
-                        };
-                        continue;
-                    }
-                    Ok(request) => {
-                        request
-                    }
-                };
+                // A decode error can leave the rejected body unread. Polling again
+                // would interpret those bytes as the next gRPC frame header.
+                let request = request?;
 
                 // Each message is a new inference. A draining frontend takes none:
                 // the stream holds an in-flight permit, so serving on would keep
@@ -1099,7 +1202,11 @@ impl GrpcInferenceService for KserveTransport {
         // Only report ready when the frontend is admitting traffic and at least
         // one model has a WorkerSet that can actually serve an inference request.
         Ok(Response::new(inference::ServerReadyResponse {
-            ready: self.lifecycle.is_ready() && self.state.manager().has_any_ready_model(),
+            ready: self.lifecycle.is_ready()
+                && has_kserve_ready_model(
+                    &self.state.manager().catalog_snapshot(),
+                    self.request_template.as_ref(),
+                ),
         }))
     }
 
@@ -1111,10 +1218,11 @@ impl GrpcInferenceService for KserveTransport {
         // A draining frontend admits no inference, so no model on it is ready.
         Ok(Response::new(inference::ModelReadyResponse {
             ready: self.lifecycle.is_ready()
-                && self
-                    .state
-                    .manager()
-                    .is_model_ready_to_serve(request_model_name),
+                && is_kserve_model_ready(
+                    &self.state.manager().catalog_snapshot(),
+                    request_model_name,
+                    self.request_template.as_ref(),
+                ),
         }))
     }
 }
@@ -1188,15 +1296,14 @@ mod readiness_gate_tests {
     use super::inference::grpc_inference_service_server::GrpcInferenceService;
     use super::inference::{ModelReadyRequest, ServerReadyRequest};
     use super::*;
-    use dynamo_discovery::WorkerSet;
     use dynamo_model_card::model_card::ModelDeploymentCard;
     use dynamo_router_protocol::worker_type::WorkerType;
     use tonic::Request;
 
-    /// A WorkerSet with an explicit role/needs, a live worker, and a chat engine
+    /// A WorkerSet with an explicit role/needs, a live worker, and a completions engine
     /// attached. `namespace` is the WorkerSet's own namespace (sets sharing it
     /// form one deployment); the caller passes a distinct DashMap key.
-    fn chat_ws_with_role(
+    fn completions_ws_with_role(
         namespace: &str,
         mdcsum: &str,
         worker_type: WorkerType,
@@ -1205,11 +1312,8 @@ mod readiness_gate_tests {
         let mut card = ModelDeploymentCard::default();
         card.worker_type = Some(worker_type);
         card.needs = needs;
-        // Watch receiver keeps its last value after the sender drops → count 1.
-        let (_tx, rx) = tokio::sync::watch::channel(vec![1u64]);
         let mut ws = WorkerSet::new(namespace.to_string(), mdcsum.to_string(), card);
-        ws.set_instance_watcher(rx);
-        ws.set_chat_engine(Arc::new(
+        ws.set_completions_engine(Arc::new(
             dynamo_discovery::engines::StreamingEngineAdapter::new(
                 dynamo_discovery::engines::make_echo_engine(),
             ),
@@ -1238,7 +1342,7 @@ mod readiness_gate_tests {
         core.catalog().add_worker_set(
             "llama",
             "dep1",
-            chat_ws_with_role("dep1", "mdc", WorkerType::Aggregated, vec![]),
+            completions_ws_with_role("dep1", "mdc", WorkerType::Aggregated, vec![]),
         );
         let server_ready = || async {
             transport
@@ -1281,20 +1385,19 @@ mod readiness_gate_tests {
     }
 
     /// KServe `ModelReady` / `ServerReady` must reflect the namespace
-    /// completeness gate: a live decode-only WorkerSet with a chat engine but no
+    /// completeness gate: a live decode-only WorkerSet with a completions engine but no
     /// prefill peer reports NOT ready (even though an engine is attached), and
-    /// flips to ready once the prefill peer joins the same namespace. Drives the
-    /// real gRPC handlers end to end through `is_model_ready_to_serve`.
+    /// flips to ready once the prefill peer joins the same namespace.
     #[tokio::test]
     async fn model_ready_reflects_worker_set_completeness() {
         let svc = KserveService::builder().build().unwrap();
         let mm = svc.model_manager();
 
-        // Incomplete deployment: decode-only (needs a prefill peer), live + chat engine.
+        // Incomplete deployment: decode-only (needs a prefill peer), live + completions engine.
         mm.add_worker_set(
             "llama",
             "dep1",
-            chat_ws_with_role(
+            completions_ws_with_role(
                 "dep1",
                 "mdc-d",
                 WorkerType::Decode,
@@ -1323,7 +1426,7 @@ mod readiness_gate_tests {
         mm.add_worker_set(
             "llama",
             "dep1:prefill",
-            chat_ws_with_role(
+            completions_ws_with_role(
                 "dep1",
                 "mdc-p",
                 WorkerType::Prefill,
@@ -1352,13 +1455,19 @@ mod readiness_gate_tests {
 
 #[cfg(test)]
 mod unary_tensor_metrics_tests {
-    use super::{KserveService, inference};
+    use super::{KserveService, has_kserve_ready_model, inference};
+    use dynamo_discovery::engines::{StreamingEngineAdapter, make_echo_engine};
+    use dynamo_discovery::{ModelManager, WorkerSet};
     use dynamo_frontend_protocols::{
         Annotated,
         tensor::{FlattenTensor, NvCreateTensorRequest, NvCreateTensorResponse, Tensor},
     };
     use dynamo_metrics::request::{Endpoint, ErrorType, RequestType, Status as RequestStatus};
-    use dynamo_model_card::tensor_model::TensorMetadata;
+    use dynamo_model_card::{
+        model_card::ModelDeploymentCard, request_template::RequestTemplate,
+        tensor_model::TensorMetadata,
+    };
+    use dynamo_router_protocol::worker_type::WorkerType;
     use dynamo_runtime::{
         engine::AsyncEngine,
         pipeline::{AsyncEngineContextProvider, ManyOut, ResponseStream, SingleIn},
@@ -1400,6 +1509,57 @@ mod unary_tensor_metrics_tests {
                 context.context(),
             ))
         }
+    }
+
+    #[test]
+    fn kserve_readiness_uses_one_catalog_generation_during_model_handoff() {
+        let manager = ModelManager::new();
+        let completions = Arc::new(StreamingEngineAdapter::new(make_echo_engine()));
+        let template = RequestTemplate {
+            model: "mixed".into(),
+            temperature: 0.0,
+            max_completion_tokens: 32,
+        };
+        manager
+            .add_completions_model("mixed", "completions-card", completions.clone())
+            .unwrap();
+
+        let mut card = ModelDeploymentCard::with_name_only("mixed");
+        card.worker_type = Some(WorkerType::Aggregated);
+        let mut tensor = WorkerSet::new("tensor".into(), "tensor-card".into(), card);
+        let (_worker_ids, watcher) = tokio::sync::watch::channel(Vec::new());
+        tensor.set_instance_watcher(watcher);
+        tensor.set_tensor_engine(Arc::new(TensorEngine(
+            FlattenTensor::Int32(vec![0]),
+            vec![1],
+        )));
+        assert!(manager.add_worker_set("mixed", "tensor", tensor));
+
+        // A probe starts when only the template can reach completions.
+        let before = manager.catalog_snapshot();
+        assert!(!has_kserve_ready_model(&before, None));
+
+        // A completions-only alias remains routable while the primary name dispatches to tensor.
+        let completions_workers = manager
+            .get_model("mixed")
+            .unwrap()
+            .get_worker_set("__local_completions_mixed")
+            .unwrap();
+        assert!(manager.register_alias("mixed-completions", "mixed"));
+        assert!(manager.add_worker_set_arc(
+            "mixed-completions",
+            "completions",
+            completions_workers
+        ));
+        assert!(has_kserve_ready_model(&manager.catalog_snapshot(), None));
+
+        manager
+            .add_completions_model("replacement", "replacement-card", completions)
+            .unwrap();
+        manager.remove_completions_model("mixed").unwrap();
+
+        assert!(has_kserve_ready_model(&before, Some(&template)));
+        assert!(has_kserve_ready_model(&manager.catalog_snapshot(), None));
     }
 
     #[tokio::test]
@@ -1530,6 +1690,9 @@ mod drain_tests {
     use super::inference::model_infer_request::InferInputTensor;
     use super::*;
     use crate::frontend_input::FrontendCore;
+    use dynamo_frontend_protocols::tensor::{
+        FlattenTensor, NvCreateTensorRequest, NvCreateTensorResponse,
+    };
     use dynamo_runtime::pipeline::{
         AsyncEngine, AsyncEngineContextProvider, Error, ManyOut, ResponseStream, SingleIn,
     };
@@ -1680,6 +1843,126 @@ mod drain_tests {
             .expect("the request must reach the engine")
             .unwrap()
             .forget();
+    }
+
+    // Exercise TCP frame validation after KServe has decoded the raw tensor.
+    struct TcpTensorEngine;
+
+    #[async_trait::async_trait]
+    impl
+        AsyncEngine<
+            SingleIn<NvCreateTensorRequest>,
+            ManyOut<Annotated<NvCreateTensorResponse>>,
+            Error,
+        > for TcpTensorEngine
+    {
+        async fn generate(
+            &self,
+            request: SingleIn<NvCreateTensorRequest>,
+        ) -> Result<ManyOut<Annotated<NvCreateTensorResponse>>, Error> {
+            use dynamo_runtime::pipeline::network::egress::{
+                tcp_client::TcpRequestClient, unified_client::RequestPlaneClient,
+            };
+            let (mut request, _) = request.transfer(());
+            let FlattenTensor::Uint8(data) = request.tensors.remove(0).data else {
+                panic!("expected UINT8");
+            };
+            TcpRequestClient::new()?
+                .send_request(
+                    "127.0.0.1:0/generate".into(),
+                    data.into(),
+                    Default::default(),
+                )
+                .await?;
+            unreachable!("oversized frame should fail before connecting")
+        }
+    }
+
+    #[tokio::test]
+    async fn kserve_accepts_large_requests_unless_configured_lower() {
+        use dynamo_runtime::config::environment_names::request_plane::{
+            DYN_MAX_REQUEST_SIZE_MB, DYN_TCP_MAX_MESSAGE_SIZE,
+        };
+        // Isolate process-wide configuration from concurrent tests.
+        if std::env::var_os("TEST_KSERVE_LIMIT").is_none() {
+            for limit in [None, Some("1"), Some("8")] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child.env_remove(DYN_MAX_REQUEST_SIZE_MB);
+                child.env(DYN_TCP_MAX_MESSAGE_SIZE, "1024");
+                if let Some(mb) = limit {
+                    child.env(DYN_MAX_REQUEST_SIZE_MB, mb);
+                }
+                assert!(
+                    child
+                        .env("TEST_KSERVE_LIMIT", "1")
+                        .args(["--exact", std::thread::current().name().unwrap()])
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+            return;
+        }
+        let (core, engine) = core_with_gated_model();
+        engine.release.add_permits(1);
+        core.catalog()
+            .add_tensor_model("tcp", "test", Arc::new(TcpTensorEngine))
+            .unwrap();
+        let (mut client, server) = serve(&core).await;
+        let tensor = ModelInferRequest {
+            model_name: "tcp".into(),
+            inputs: vec![InferInputTensor {
+                name: "input".into(),
+                datatype: "UINT8".into(),
+                shape: vec![2048],
+                ..Default::default()
+            }],
+            raw_input_contents: vec![vec![0; 2048]],
+            ..Default::default()
+        };
+        let status = tokio::time::timeout(Duration::from_secs(5), client.model_infer(tensor))
+            .await
+            .expect("TCP rejection timed out")
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::OutOfRange, "{status}");
+        let mut request = infer_request();
+        request.inputs[0].contents.as_mut().unwrap().bytes_contents[0] =
+            vec![b'a'; 5 * 1024 * 1024];
+        let result = tokio::time::timeout(Duration::from_secs(5), client.model_infer(request))
+            .await
+            .expect("KServe request timed out");
+        if std::env::var(DYN_MAX_REQUEST_SIZE_MB).as_deref() != Ok("1") {
+            result.expect("large request should reach the engine");
+        } else {
+            assert_eq!(result.unwrap_err().code(), tonic::Code::OutOfRange);
+        }
+        if std::env::var(DYN_MAX_REQUEST_SIZE_MB).as_deref() == Ok("1") {
+            let mut oversized = infer_request();
+            oversized.inputs[0]
+                .contents
+                .as_mut()
+                .unwrap()
+                .bytes_contents[0] = vec![b'a'; 2 * 1024 * 1024];
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let mut replies = client
+                    .model_stream_infer(tokio_stream::iter([oversized, infer_request()]))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                let status = replies.message().await.unwrap_err();
+                assert_eq!(status.code(), tonic::Code::OutOfRange);
+                assert!(replies.message().await.unwrap().is_none());
+                assert_eq!(engine.started.available_permits(), 0);
+            })
+            .await
+            .expect("oversized stream must terminate after one rejection");
+        }
+        core.handle().lifecycle().shutdown_token().cancel();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]

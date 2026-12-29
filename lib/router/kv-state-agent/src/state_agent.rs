@@ -2096,13 +2096,14 @@ mod tests {
             cache_namespace: None,
             request_cache_salt: None,
             block_mm_infos: None,
-            is_eagle: Some(false),
+            lookahead_tokens: Some(0),
             group_idx: None,
             kv_cache_spec_kind: None,
             kv_cache_spec_sliding_window: None,
             locality: None,
             ownership: ownership.map(str::to_owned),
             session_id: None,
+            extra_key_folds: None,
         }
     }
 

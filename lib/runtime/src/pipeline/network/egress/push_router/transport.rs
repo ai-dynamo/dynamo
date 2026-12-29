@@ -325,7 +325,7 @@ mod tests {
         let input: ManyIn<u64> =
             Context::new(RequestStream::new(Box::pin(tokio_stream::iter(vec![1u64]))));
         let bidirectional_error = router
-            .bidirectional_dispatch(stale_id, input)
+            .bidirectional_dispatch(stale_id, input, None)
             .await
             .unwrap_err();
         assert_not_cannot_connect(&bidirectional_error);

@@ -1,0 +1,122 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 769" class="dyo" role="img" aria-labelledby="dyo-title dyo-desc">
+<title id="dyo-title">TensorRT-LLM E/P/D flow for image URLs</title>
+<desc id="dyo-desc">The client posts a chat request with an image URL to the frontend (step 1), which routes it to a prefill worker (step 2). The prefill worker sends the image URL to the encode worker (step 3), which runs TensorRT-LLM&#x27;s MultimodalEncoder: vision encoder and projector (step 4). The encode worker returns disaggregated params with multimodal embedding handles (step 5). The prefill worker runs prefill with the embeddings and builds the KV cache (step 6), then returns its prefill response to the frontend (step 7). The frontend routes the request to a decode worker (step 8), which receives the KV cache from the prefill worker (step 9) and streams tokens to the frontend (step 10), which streams them to the client (step 11).</desc>
+<style>.dyo{--dyo-text:#202020;--dyo-muted:#717171;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#4E7A00;--dyo-gfill:#F7FAEF;--dyo-nfill:#FAFAFA;--dyo-nstroke:#202020;--dyo-sfill:#F7FAEF;--dyo-hover:#E8F2D2;--dyo-pick:#E3F0C4;--dyo-faint:#D9D9D9;}@media (prefers-color-scheme: dark){.dyo{--dyo-text:#E6E6E6;--dyo-muted:#A0A0A0;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#9FD62B;--dyo-gfill:#1F2A12;--dyo-nfill:#1A1A1A;--dyo-nstroke:#E6E6E6;--dyo-sfill:#1F2A12;--dyo-hover:#2C3B19;--dyo-pick:#34481A;--dyo-faint:#4A4A4A;}}
+.dyo{font-family:Inter,system-ui,sans-serif;}
+.dyo rect,.dyo polyline,.dyo path,.dyo polygon,.dyo line{fill:none;}
+.dyo .dyo-gbox{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-gbox-strong{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-pick{fill:var(--dyo-pick);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-nbox{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-shadow{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:1;}
+.dyo .dyo-nshadow{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1;}
+.dyo .dyo-container{fill:none;stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-group{fill:none;stroke:var(--dyo-faint);stroke-width:1.5;stroke-dasharray:2 5;stroke-linecap:round;}
+.dyo .dyo-pool{fill:none;stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-bar{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-chip{fill:none;stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-chip-core{fill:var(--dyo-green);}
+.dyo .dyo-icon{fill:none;stroke:var(--dyo-muted);stroke-width:2;}
+.dyo .dyo-lifeline{stroke:var(--dyo-faint);stroke-width:2;stroke-dasharray:4 6;}
+.dyo .dyo-activation{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-notebox{fill:var(--dyo-nfill);stroke:var(--dyo-faint);stroke-width:1.5;}
+.dyo .dyo-solid{stroke:var(--dyo-text);stroke-width:2;}
+.dyo .dyo-dash{stroke:var(--dyo-dash);stroke-width:2;stroke-dasharray:8 6;}
+.dyo .dyo-green{stroke:var(--dyo-green);stroke-width:2.5;}
+.dyo .dyo-plot{stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-plot-dash{stroke:var(--dyo-dash);stroke-width:3;stroke-dasharray:10 7;}
+.dyo .dyo-axis{stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-mk-text{fill:var(--dyo-text);}
+.dyo .dyo-mk-muted{fill:var(--dyo-dash);}
+.dyo .dyo-mk-green{fill:var(--dyo-green);}
+.dyo .dyo-step{fill:var(--dyo-green);stroke:none;}
+.dyo .dyo-diamond{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-terminal{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo text{fill:var(--dyo-text);}
+.dyo .t-title{font-size:23.8px;font-weight:700;}
+.dyo .t-gtitle{font-size:23.8px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-name{font-size:21.4px;font-weight:700;}
+.dyo .t-gname{font-size:21.4px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-body{font-size:20.2px;}
+.dyo .t-sub{font-size:19.0px;fill:var(--dyo-muted);}
+.dyo .t-label{font-size:19.0px;fill:var(--dyo-muted);}
+.dyo .t-label-strong{font-size:19.0px;}
+.dyo .t-italic{font-size:19.0px;font-style:italic;fill:var(--dyo-muted);}
+.dyo .t-mono{font-size:19.0px;font-family:"JetBrains Mono",ui-monospace,Menlo,monospace;}
+.dyo .t-section{font-size:19.0px;font-weight:700;letter-spacing:0.06em;fill:var(--dyo-gtext);}
+.dyo .t-small{font-size:19.0px;fill:var(--dyo-muted);}
+.dyo .t-step{font-size:19.0px;font-weight:700;fill:#FFFFFF;}
+</style>
+<defs>
+<marker id="ah-solid" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-text"/></marker>
+<marker id="ah-dash" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-muted"/></marker>
+<marker id="ah-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-green"/></marker>
+</defs>
+<g transform="scale(0.840000)">
+<rect x="36" y="30" width="166.4" height="86" class="dyo-nbox"/>
+<text x="119.2" y="80.5" text-anchor="middle" class="t-name">CLIENT</text>
+<polyline points="119.2,116 119.2,906" class="dyo-lifeline"/>
+<rect x="226.4" y="30" width="166.4" height="86" class="dyo-gbox"/>
+<text x="309.6" y="80.5" text-anchor="middle" class="t-gname">FRONTEND</text>
+<polyline points="309.6,116 309.6,906" class="dyo-lifeline"/>
+<rect x="416.8" y="30" width="166.4" height="86" class="dyo-gbox"/>
+<text x="500" y="64.5" text-anchor="middle" class="t-gname">PREFILL</text>
+<text x="500" y="96.5" text-anchor="middle" class="t-sub">Worker</text>
+<polyline points="500,116 500,906" class="dyo-lifeline"/>
+<rect x="607.2" y="30" width="166.4" height="86" class="dyo-gbox"/>
+<text x="690.4" y="64.5" text-anchor="middle" class="t-gname">ENCODE</text>
+<text x="690.4" y="96.5" text-anchor="middle" class="t-sub">Worker</text>
+<polyline points="690.4,116 690.4,906" class="dyo-lifeline"/>
+<rect x="797.6" y="30" width="166.4" height="86" class="dyo-gbox"/>
+<text x="880.8" y="64.5" text-anchor="middle" class="t-gname">DECODE</text>
+<text x="880.8" y="96.5" text-anchor="middle" class="t-sub">Worker</text>
+<polyline points="880.8,116 880.8,906" class="dyo-lifeline"/>
+<polyline points="123.2,190 303.6,190" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="146.971" cy="173" r="17.8571" class="dyo-step"/>
+<text x="146.971" y="180.143" text-anchor="middle" class="t-step">1</text>
+<text x="222.4" y="180" text-anchor="middle" class="t-label-strong">Image URL</text>
+<polyline points="313.6,252 494,252" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="357.562" cy="235" r="17.8571" class="dyo-step"/>
+<text x="357.562" y="242.143" text-anchor="middle" class="t-step">2</text>
+<text x="412.8" y="242" text-anchor="middle" class="t-label-strong">Route</text>
+<polyline points="504,314 684.4,314" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="527.771" cy="297" r="17.8571" class="dyo-step"/>
+<text x="527.771" y="304.143" text-anchor="middle" class="t-step">3</text>
+<text x="603.2" y="304" text-anchor="middle" class="t-label-strong">Image URL</text>
+<polyline points="694.4,350 742.4,350 742.4,386 698.4,386" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="770.4" cy="368" r="17.8571" class="dyo-step"/>
+<text x="770.4" y="375.143" text-anchor="middle" class="t-step">4</text>
+<text x="792.4" y="375" text-anchor="start" class="t-label-strong">Encoder + projector</text>
+<polyline points="686.4,460 506,460" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="487.39" cy="443" r="17.8571" class="dyo-step"/>
+<text x="487.39" y="450.143" text-anchor="middle" class="t-step">5</text>
+<text x="603.2" y="450" text-anchor="middle" class="t-label-strong">Embedding handles</text>
+<text x="603.2" y="486" text-anchor="middle" class="t-italic">multimodal_embedding_handles</text>
+<polyline points="504,520 552,520 552,556 508,556" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="580" cy="538" r="17.8571" class="dyo-step"/>
+<text x="580" y="545.143" text-anchor="middle" class="t-step">6</text>
+<text x="602" y="545" text-anchor="start" class="t-label-strong">Prefill, build KV</text>
+<polyline points="496,630 315.6,630" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="302.038" cy="613" r="17.8571" class="dyo-step"/>
+<text x="302.038" y="620.143" text-anchor="middle" class="t-step">7</text>
+<text x="412.8" y="620" text-anchor="middle" class="t-label-strong">Prefill response</text>
+<polyline points="313.6,692 874.8,692" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="462.152" cy="675" r="17.8571" class="dyo-step"/>
+<text x="462.152" y="682.143" text-anchor="middle" class="t-step">8</text>
+<text x="603.2" y="682" text-anchor="middle" class="t-label-strong">Route with KV metadata</text>
+<polyline points="504,754 874.8,754" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="628.019" cy="737" r="17.8571" class="dyo-step"/>
+<text x="628.019" y="744.143" text-anchor="middle" class="t-step">9</text>
+<text x="698.4" y="744" text-anchor="middle" class="t-label-strong">KV cache</text>
+<polyline points="876.8,816 315.6,816" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="512.629" cy="799" r="17.8571" class="dyo-step"/>
+<text x="512.629" y="806.143" text-anchor="middle" class="t-step">10</text>
+<text x="603.2" y="806" text-anchor="middle" class="t-label-strong">Token stream</text>
+<polyline points="305.6,878 125.2,878" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="162.114" cy="861" r="17.8571" class="dyo-step"/>
+<text x="162.114" y="868.143" text-anchor="middle" class="t-step">11</text>
+<text x="222.4" y="868" text-anchor="middle" class="t-label-strong">Stream</text>
+</g>
+</svg>

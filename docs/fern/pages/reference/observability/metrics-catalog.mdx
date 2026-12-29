@@ -11,7 +11,7 @@ This page does not list:
 
 - Inference engine metrics (`vllm:*`, `sglang:*`, `trtllm_*`) that the engine itself defines. See [Engine Metrics](#engine-metrics).
 - Kubernetes operator metrics. See [Operator Metrics](operator-metrics.mdx).
-- NIXL transfer metrics, which NIXL serves on its own port. See the [NIXL telemetry documentation](https://github.com/ai-dynamo/nixl/blob/main/docs/telemetry.md).
+- NIXL transfer metrics, which NIXL serves on its own port. See the [NIXL telemetry documentation](https://docs.nvidia.com/nixl/user-guide/telemetry-guide/).
 - Velo metrics (`velo_*`), which the Velo library defines. Dynamo processes expose them when `DYN_RESPONSE_PLANE=velo`. See the [Velo metrics reference](https://github.com/ai-dynamo/velo/blob/main/docs/src/appendix/metrics.md).
 - KVBM metrics, including the block-pool metrics in the `kvbm-logical` crate. KVBM was removed in v1.8.0; see the documentation for v1.7 and earlier.
 
@@ -382,6 +382,7 @@ The `reason` values of `dynamo_component_kv_publisher_zmq_filtered_events_total`
 | `recurrent_placeholder` | A recurrent group's store with no block size. The engine does not publish self-describing recurrent events, so the Router gets no checkpoint. |
 | `recurrent_block_size` | A recurrent group's store whose block size is not the worker's KV block size, so it names no checkpoint the Router can match. |
 | `recurrent_duplicate_hash` | A malformed recurrent group's store: it repeats a block hash or names its own parent. |
+| `lookahead_mismatch` | A store whose hash lookahead differs from the lookahead the worker registered. The hash lookahead is the number of tokens after a block that its hash also covers. No request can match the store's blocks. Only workers that register a lookahead check it: `python -m dynamo.vllm` does. The publisher warns once per worker. |
 
 The four recurrent values appear only on workers that publish [recurrent-state checkpoints](../backends/vllm-configuration.mdx#recurrent-state-checkpoints-for-hybrid-models). A rising `recurrent_placeholder` or `recurrent_block_size` count means the Router gets no usable checkpoint from that worker.
 
@@ -800,7 +801,7 @@ With `--router-policy affinity`, the Global Frontend also records how it keeps s
 | `dynamo_global_frontend_affinity_lookups_total` | counter | `outcome` | Pin lookups for session requests: `hit` when the session has a live pin to one of the request's candidate pools, and `miss` when it has no pin, its pin has expired, or its pinned pool is not a candidate. A request whose pin write conflicts is looked up, and counted, a second time. A lookup that fails or runs out of time is not counted. | Experimental |
 | `dynamo_global_frontend_affinity_store_errors_total` | counter | `kind` | Session requests routed without affinity, counted once each: `backend` (the store returned an error), `timeout` (the lookup, write, and retry ran past `--affinity-timeout-ms`), `conflict` (the pin write conflicted on both tries), or `breaker_open` (the store was skipped while the breaker was open). The request goes to the best pool chosen so far. | Experimental |
 | `dynamo_global_frontend_affinity_store_writes_total` | counter | `reason` | Conditional pin writes sent to the affinity store, whether or not they apply: `create` (the session had no live pin), `move` (it was pinned to another pool), `refresh` (same pool, with half or less of `--session-idle-secs` left), or `repair` (replacing a record that could not be decoded). A retry after a conflict counts again. | Experimental |
-| `dynamo_global_frontend_affinity_cache_total` | counter | `outcome` | Pin reads through the in-memory cache in front of DynamoDB: `hit` (a cached entry younger than `--affinity-cache-ttl-ms` answered) or `miss` (the read went to DynamoDB). `invalidation` counts cache entries dropped after a failed read or a conflicting or failed write, and new sessions left uncached because the cache already holds `--affinity-cache-entries` sessions. Only with `--affinity-store dynamodb` and a nonzero `--affinity-cache-ttl-ms`. | Experimental |
+| `dynamo_global_frontend_affinity_cache_total` | counter | `outcome` | Pin reads through the in-memory cache in front of DynamoDB: `hit` (a cached entry younger than `--affinity-cache-ttl-ms` answered) or `miss` (the read went to DynamoDB). `invalidation` counts cache entries dropped after a failed read or a conflicting, failed or abandoned write, and new sessions left uncached because the cache already holds `--affinity-cache-entries` sessions. Only with `--affinity-store dynamodb` and a nonzero `--affinity-cache-ttl-ms`. | Experimental |
 | `dynamo_global_frontend_overhead_affinity_store_ms` | histogram | — | Time each session request spent in affinity storage, in milliseconds: its lookups, writes, and retry, cut off at `--affinity-timeout-ms` (default 20). Not recorded while the breaker is open. Uses the buckets of `dynamo_router_overhead_shared_cache_query_ms`. | Experimental |
 
 <ParamField path="dynamo_global_frontend_overhead_selection_ms" type="histogram">
@@ -854,9 +855,9 @@ Backend workers also expose their inference engine's own metrics at `/metrics` o
 
 | Engine | Prefix | Enabled by | Engine reference | Dynamo guide |
 |--------|--------|------------|------------------|--------------|
-| vLLM | `vllm:`, plus `lmcache:` with LMCache | Always on; `python -m dynamo.vllm` ignores `--disable-log-stats` | [vLLM Production Metrics](https://docs.vllm.ai/en/stable/usage/metrics/) | [vLLM Observability](../../developer-guide/knowledge-base/modular-components/backends/vllm/observability.md) |
-| SGLang | `sglang:` | `--enable-metrics` | [SGLang Production Metrics](https://docs.sglang.io/docs/references/production_metrics) | [SGLang Observability](../../developer-guide/knowledge-base/modular-components/backends/sglang/observability.md) |
-| TensorRT-LLM | `trtllm_` | `--publish-metrics`; per-request metrics also need `--publish-per-request-metrics` | [TensorRT-LLM metrics collector](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/metrics/collector.py) | [TensorRT-LLM Observability](../../developer-guide/knowledge-base/modular-components/backends/tensorrt-llm/observability.md) |
+| vLLM | `vllm:`, plus `lmcache:` with LMCache | Always on; `python -m dynamo.vllm` ignores `--disable-log-stats` | [vLLM Production Metrics](https://docs.vllm.ai/en/stable/usage/metrics/) | [vLLM Observability](../../developer-guide/knowledge-base/modular-components/backends/observability.mdx) |
+| SGLang | `sglang:` | `--enable-metrics` | [SGLang Production Metrics](https://docs.sglang.io/docs/references/production_metrics) | [SGLang Observability](../../developer-guide/knowledge-base/modular-components/backends/observability.mdx) |
+| TensorRT-LLM | `trtllm_` | `--publish-metrics`; per-request metrics also need `--publish-per-request-metrics` | [TensorRT-LLM metrics collector](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/metrics/collector.py) | [TensorRT-LLM Observability](../../developer-guide/knowledge-base/modular-components/backends/observability.mdx) |
 
 Some `trtllm_*` metrics are computed by Dynamo, not by TensorRT-LLM; see [TensorRT-LLM Metrics Computed by Dynamo](#tensorrt-llm-metrics-computed-by-dynamo). To compare equivalent metrics across engines, see [Metrics Comparison](metrics-comparison.md).
 

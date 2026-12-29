@@ -25,7 +25,7 @@ use crate::worker::FinishReason;
 use crate::worker::llm_backend::PromptLogprobs;
 use crate::worker::metadata_upload::ArtifactMode;
 pub use crate::worker::metadata_upload::MetadataUpload;
-use crate::worker::preprocessor::{AgentContext, RouterParams};
+use crate::worker::preprocessor::{AgentContext, InputTrigger, RouterParams};
 use crate::worker::timing::{TimingInfo, WorkerIdInfo};
 
 /// Request-level taint constraints carried by `nvext.routing_constraints`.
@@ -266,14 +266,17 @@ pub fn has_non_cache_salt_routing_headers(headers: &HeaderMap) -> bool {
     .any(|header| headers.contains_key(*header))
 }
 
-impl From<AgentContextHeaderValues> for AgentContext {
-    fn from(values: AgentContextHeaderValues) -> Self {
+impl AgentContext {
+    pub fn from_header_values(
+        values: AgentContextHeaderValues,
+        input_trigger: InputTrigger,
+    ) -> Self {
         Self {
             session_id: values.session_id,
             parent_session_id: values.parent_session_id,
             session_final: values.session_final,
             agent_headers: values.agent_headers,
-            input_trigger: None,
+            input_trigger: Some(input_trigger),
         }
     }
 }
@@ -298,8 +301,11 @@ impl SessionAffinityId {
     }
 }
 
+/// Build the agent context from session headers, with [`InputTrigger::Other`] as the trigger.
+/// Routes that classify the request body replace the trigger.
 pub fn agent_context_from_headers(headers: &HeaderMap) -> Option<AgentContext> {
-    agent_context_header_values(headers).map(AgentContext::from)
+    agent_context_header_values(headers)
+        .map(|values| AgentContext::from_header_values(values, InputTrigger::Other))
 }
 
 pub fn session_affinity_from_headers(headers: &HeaderMap) -> Option<SessionAffinityId> {
@@ -891,7 +897,7 @@ mod tests {
         HEADER_CLAUDE_CODE_AGENT_ID, HEADER_CLAUDE_CODE_PARENT_AGENT_ID,
         HEADER_CLAUDE_CODE_SESSION_ID, HEADER_CODEX_PARENT_THREAD_ID, HEADER_CODEX_THREAD_ID,
         HEADER_DYNAMO_PARENT_SESSION_ID, HEADER_DYNAMO_SESSION_FINAL, HEADER_DYNAMO_SESSION_ID,
-        HEADER_OPENCODE_PARENT_SESSION_ID, HEADER_OPENCODE_SESSION_ID,
+        HEADER_OPENCODE_PARENT_SESSION_ID, HEADER_OPENCODE_SESSION_ID, HEADER_SESSION_AFFINITY,
     };
 
     #[derive(Default)]
@@ -1481,6 +1487,7 @@ mod tests {
                 Some("parent-run-1"),
             ),
             (HEADER_DYNAMO_SESSION_ID, "generic-run-1", None, None),
+            (HEADER_SESSION_AFFINITY, "affinity-run-1", None, None),
         ];
 
         for (header_name, header_value, parent_header_value, expected_parent_session_id) in cases {
@@ -1601,6 +1608,34 @@ mod tests {
         assert_eq!(
             session_affinity_from_headers(&headers).unwrap().as_str(),
             "claude-session"
+        );
+    }
+
+    #[test]
+    fn session_affinity_header_is_lowest_precedence_root_session() {
+        let mut headers = HeaderMap::new();
+        headers.insert(HEADER_SESSION_AFFINITY, "affinity-run".parse().unwrap());
+        headers.insert(
+            HEADER_OPENCODE_PARENT_SESSION_ID,
+            "opencode-parent".parse().unwrap(),
+        );
+        assert_eq!(
+            session_affinity_from_headers(&headers).unwrap().as_str(),
+            "affinity-run"
+        );
+        // x-session-affinity has no parent header; other mappings' parents do not apply.
+        let agent_context = agent_context_from_headers(&headers).unwrap();
+        assert_eq!(agent_context.session_id.as_str(), "affinity-run");
+        assert_eq!(agent_context.parent_session_id, None);
+
+        // Any native agent session header wins over x-session-affinity.
+        headers.insert(
+            HEADER_OPENCODE_SESSION_ID,
+            "opencode-session".parse().unwrap(),
+        );
+        assert_eq!(
+            session_affinity_from_headers(&headers).unwrap().as_str(),
+            "opencode-session"
         );
     }
 

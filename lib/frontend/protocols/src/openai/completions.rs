@@ -557,6 +557,8 @@ impl TryFrom<worker::StreamingCompletionResponse> for dynamo_protocols::types::C
             response.delta.finish_reason.map(Into::into);
 
         let choice = dynamo_protocols::types::Choice {
+            prompt_token_ids: None,
+            token_ids: None,
             text,
             index,
             logprobs,

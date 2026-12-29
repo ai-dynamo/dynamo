@@ -149,7 +149,7 @@ impl AisPerfConfig {
 #[pymethods]
 impl KvRouterConfig {
     #[new]
-    #[pyo3(signature = (overlap_score_weight=None, host_cache_hit_weight=0.75, disk_cache_hit_weight=0.25, router_temperature=0.0, use_kv_events=true, *, router_replica_sync=false, router_track_active_blocks=true, router_track_output_blocks=false, router_assume_kv_reuse=true, router_track_prefill_tokens=true, router_prefill_load_model="none", router_ttl_secs=120.0, router_approximate_cache_policy="ttl", router_queue_threshold=None, router_event_threads=4, router_queue_policy="fcfs", use_remote_indexer=false, serve_indexer=false, enable_session_prefix_index=false, shared_cache_multiplier=None, shared_cache_type="none", router_predicted_ttl_secs=None, conditional_disagg_enabled=false, conditional_disagg_policy="isl_bounding", conditional_disagg_eff_isl_threshold=2048, conditional_disagg_eff_isl_ratio_threshold=0.7, conditional_disagg_prefill_busy_threshold=None, conditional_disagg_decode_busy_threshold=None, overlap_score_credit=1.0, overlap_score_credit_decay=0.0, prefill_load_scale=1.0, decode_active_request_weight=0.0, router_policy_config=None, router_prefill_policy=None, router_decode_policy=None, router_tracking_hash="public-xxh3-v1", router_tracking_key_file=None, router_tracking_key_id=None))]
+    #[pyo3(signature = (overlap_score_weight=None, host_cache_hit_weight=0.75, disk_cache_hit_weight=0.25, router_temperature=0.0, use_kv_events=true, *, router_replica_sync=false, router_track_active_blocks=true, router_track_output_blocks=false, router_assume_kv_reuse=true, router_track_prefill_tokens=true, router_prefill_load_model="none", router_ttl_secs=120.0, router_approximate_cache_policy="ttl", router_queue_threshold=None, router_event_threads=4, router_queue_policy="fcfs", use_remote_indexer=false, serve_indexer=false, enable_session_prefix_index=false, shared_cache_multiplier=None, shared_cache_type="none", router_predicted_ttl_secs=None, conditional_disagg_enabled=false, conditional_disagg_media_requires_prefill=false, conditional_disagg_policy="isl_bounding", conditional_disagg_eff_isl_threshold=2048, conditional_disagg_eff_isl_ratio_threshold=0.7, conditional_disagg_prefill_busy_threshold=None, conditional_disagg_decode_busy_threshold=None, overlap_score_credit=1.0, overlap_score_credit_decay=0.0, prefill_load_scale=1.0, decode_active_request_weight=0.0, router_policy_config=None, router_prefill_policy=None, router_decode_policy=None, router_tracking_hash="public-xxh3-v1", router_tracking_key_file=None, router_tracking_key_id=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         overlap_score_weight: Option<f64>,
@@ -175,6 +175,7 @@ impl KvRouterConfig {
         shared_cache_type: &str,
         router_predicted_ttl_secs: Option<f64>,
         conditional_disagg_enabled: bool,
+        conditional_disagg_media_requires_prefill: bool,
         conditional_disagg_policy: &str,
         conditional_disagg_eff_isl_threshold: usize,
         conditional_disagg_eff_isl_ratio_threshold: f64,
@@ -227,6 +228,7 @@ impl KvRouterConfig {
                 .map_err(PyValueError::new_err)?,
             router_queue_threshold,
             router_policy_config,
+            disable_queueing: false,
             router_prefill_policy,
             router_decode_policy,
             policy_model_name: None,
@@ -240,6 +242,7 @@ impl KvRouterConfig {
             shared_cache_multiplier,
             shared_cache_type: shared_cache_type.parse().map_err(PyValueError::new_err)?,
             conditional_disagg_enabled,
+            conditional_disagg_media_requires_prefill,
             conditional_disagg_policy: conditional_disagg_policy
                 .parse::<RsConditionalDisaggPolicyKind>()
                 .map_err(PyValueError::new_err)?,
@@ -559,19 +562,8 @@ pub(crate) struct EntrypointArgs {
 struct DirectEngines {
     /// What `--direct-backend` resolved to when the arguments were built, so an engine type
     /// that is not linked fails before any model is fetched.
-    backend: DirectBackend,
+    backend: plugins::EngineFactory,
     urls: Vec<String>,
-}
-
-/// How a `--direct` frontend builds the engines behind its URLs.
-#[derive(Clone)]
-enum DirectBackend {
-    /// One engine per URL, built by the factory of an engine type from the linked plugins.
-    Plugin(plugins::EngineFactory),
-    /// One Actions policy over every URL (`dynamo_robot_policy::direct_pool`). It pools its
-    /// replicas, which a plugin's factory, called once per URL, cannot, so it is not an
-    /// engine plugin.
-    PolicyScheduler,
 }
 
 impl std::fmt::Debug for DirectEngines {
@@ -935,7 +927,6 @@ fn py_engine_factory_to_callback(factory: PyEngineFactory) -> ChatEngineFactoryC
 async fn serve_direct_engines(
     drt: &dynamo_runtime::DistributedRuntime,
     direct: DirectEngines,
-    model_name: Option<String>,
     namespace: String,
     model_path: Option<String>,
 ) -> anyhow::Result<()> {
@@ -944,25 +935,13 @@ async fn serve_direct_engines(
         model_path,
     };
     let specs = direct_engine_specs(&direct.urls)?;
-    let (specs, factory) = match direct.backend {
-        DirectBackend::PolicyScheduler => {
-            dynamo_robot_policy::direct_pool(specs, options.namespace, model_name)?
-        }
-        DirectBackend::Plugin(engine) => {
-            (specs, plugins::host::direct_engine_factory(engine, options))
-        }
-    };
+    let factory = plugins::host::direct_engine_factory(direct.backend, options);
     dynamo_backend_common::direct::serve_direct_engines(drt, specs, factory).await?;
     Ok(())
 }
 
-/// The `--direct-backend` value of the policy-scheduler pool.
-const POLICY_SCHEDULER: &str = "policy-scheduler";
-
 /// The engine plugins this build links: the shipped ones, then what `catalog` registers. A
-/// catalog cannot take a shipped engine type's name, which is registered first, or
-/// `policy-scheduler`: `--direct-backend policy-scheduler` always selects the frontend's own
-/// pool, so that plugin could never be chosen.
+/// catalog cannot take a shipped engine type's name, which is registered first.
 pub(crate) fn linked_engine_plugins(
     catalog: impl FnOnce(
         &mut plugins::EnginePluginRegistry,
@@ -970,35 +949,21 @@ pub(crate) fn linked_engine_plugins(
 ) -> Result<plugins::EnginePluginRegistry, String> {
     let mut engines = dynamo_engine_plugins::default_registry();
     catalog(&mut engines).map_err(|error| error.to_string())?;
-    if engines.hosts(POLICY_SCHEDULER).is_some() {
-        return Err(format!(
-            "engine type {POLICY_SCHEDULER:?} is reserved for the frontend's own direct backend"
-        ));
-    }
     Ok(engines)
 }
 
-/// What `--direct-backend` names: the policy-scheduler pool, or the factory of an engine type
-/// from the engine plugins linked into this build. An unknown type is refused with the linked
-/// types and `policy-scheduler`, and one that does not list the direct host with the hosts it
-/// supports. [`EntrypointArgs`] resolves it when it is built, before `make_engine` runs.
-fn resolve_direct_backend(backend: &str) -> Result<DirectBackend, String> {
-    if backend == POLICY_SCHEDULER {
-        return Ok(DirectBackend::PolicyScheduler);
-    }
+/// What `--direct-backend` names: the factory of an engine type from the engine plugins linked
+/// into this build. An unknown type is refused with the linked types, and one that does not
+/// list the direct host with the hosts it supports. [`EntrypointArgs`] resolves it when it is
+/// built, before `make_engine` runs.
+fn resolve_direct_backend(backend: &str) -> Result<plugins::EngineFactory, String> {
     dynamo_engine_plugins::engine_plugin_registry()
         .resolve(
             plugins::EngineHost::Direct,
             backend,
             &EngineParameters::empty(),
         )
-        .map(DirectBackend::Plugin)
-        .map_err(|error| match error {
-            plugins::EnginePluginRegistryError::UnknownType { name, available } => format!(
-                "--direct-backend: unknown engine type {name:?}; available: {available}, {POLICY_SCHEDULER}"
-            ),
-            other => format!("--direct-backend: {other}"),
-        })
+        .map_err(|error| format!("--direct-backend: {error}"))
 }
 
 /// The namespace direct engines register in: the one this frontend's model
@@ -1055,7 +1020,6 @@ async fn select_engine(
                 serve_direct_engines(
                     &distributed_runtime.inner,
                     direct,
-                    args.model_name.clone(),
                     direct_namespace(args.namespace.as_deref(), args.namespace_prefix.as_deref()),
                     args.model_path
                         .as_ref()
@@ -1209,20 +1173,14 @@ mod direct_engine_tests {
 
     #[test]
     fn an_unknown_direct_backend_fails_with_the_linked_engine_types() {
-        assert!(matches!(
-            resolve_direct_backend("sglang"),
-            Ok(DirectBackend::Plugin(_))
-        ));
-        assert!(matches!(
-            resolve_direct_backend("policy-scheduler"),
-            Ok(DirectBackend::PolicyScheduler)
-        ));
+        assert!(resolve_direct_backend("sglang").is_ok());
+        assert!(resolve_direct_backend("policy-scheduler").is_ok());
         let Err(error) = resolve_direct_backend("toy") else {
             panic!("an engine type that is not linked must not resolve");
         };
         assert_eq!(
             error,
-            r#"--direct-backend: unknown engine type "toy"; available: sglang, policy-scheduler"#
+            r#"--direct-backend: unknown engine type "toy"; available: policy-scheduler, sglang"#
         );
     }
 
@@ -1243,18 +1201,19 @@ mod direct_engine_tests {
     }
 
     #[test]
-    fn a_catalog_adds_engine_types_but_cannot_take_a_shipped_or_reserved_name() {
+    fn a_catalog_adds_engine_types_but_cannot_take_a_shipped_name() {
         let linked = linked_engine_plugins(catalog_with("toy")).unwrap();
-        assert_eq!(linked.engine_types().collect::<Vec<_>>(), ["sglang", "toy"]);
+        assert_eq!(
+            linked.engine_types().collect::<Vec<_>>(),
+            ["policy-scheduler", "sglang", "toy"]
+        );
 
-        let Err(shipped) = linked_engine_plugins(catalog_with("sglang")) else {
-            panic!("a catalog must not replace a shipped engine type");
-        };
-        assert!(shipped.contains("already registered"), "{shipped}");
-        let Err(reserved) = linked_engine_plugins(catalog_with("policy-scheduler")) else {
-            panic!("a catalog must not take the policy-scheduler name");
-        };
-        assert!(reserved.contains("reserved"), "{reserved}");
+        for shipped in ["sglang", "policy-scheduler"] {
+            let Err(err) = linked_engine_plugins(catalog_with(shipped)) else {
+                panic!("a catalog must not replace shipped engine type {shipped}");
+            };
+            assert!(err.contains("already registered"), "{err}");
+        }
     }
 
     #[test]

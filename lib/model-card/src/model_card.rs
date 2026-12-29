@@ -30,7 +30,6 @@ use derive_builder::Builder;
 use dynamo_kv_indexer::host::{ExplicitIdentityMap, IndexerIdentitySpec};
 use dynamo_runtime::{slug::Slug, storage::kv};
 use serde::{Deserialize, Serialize};
-use tokenizers::Tokenizer as HfTokenizer;
 
 use crate::media_config::{MediaDecoder, MediaFetcher};
 use dynamo_tokenizers::TokenIdType;
@@ -253,32 +252,6 @@ fn instrumented_tokenizer_cache(
 
 /// Identify model deployment cards in the key-value store
 pub const ROOT_PATH: &str = "v1/mdc";
-
-/// Extract the set of atomic special-token strings from a HuggingFace tokenizer.
-///
-/// "Special" here means `AddedToken { special: true, .. }` — these are the only tokens
-/// guaranteed atomic in BPE (won't be merged with surrounding bytes), so they are the
-/// only safe boundary points for the L1 prefix cache.
-fn extract_hf_special_tokens(hf: &HfTokenizer) -> Vec<String> {
-    let added = hf.get_added_tokens_decoder();
-    let mut out: Vec<String> = added
-        .values()
-        .filter(|t| t.special)
-        .map(|t| t.content.clone())
-        .collect();
-    out.sort();
-    out.dedup();
-    out
-}
-
-/// Exclusive bound for client token ids: the largest id plus one, added tokens
-/// included. Ids can have gaps, so the token count is not a bound.
-fn hf_token_id_bound(hf: &HfTokenizer) -> Option<usize> {
-    hf.get_vocab(true)
-        .into_values()
-        .max()
-        .map(|id| id as usize + 1)
-}
 
 /// serde `deserialize_with` that maps an explicitly-present value -- *including
 /// an explicit JSON `null`* -- to `Some`. Paired with `#[serde(default)]` (which
@@ -1147,20 +1120,6 @@ pub struct ModelDeploymentCard {
     #[builder(default)]
     pub architectural_max_context_length: Option<u32>,
 
-    /// Deprecated v1.2 MDC wire field.
-    ///
-    /// This is only a deserialization fallback and serialization projection. Canonical state
-    /// remains in `runtime_config.context_length` and `architectural_max_context_length`.
-    ///
-    /// TODO(v1.5): Remove after the temporary v1.2-to-v1.4 upgrade exception expires.
-    #[serde(
-        default,
-        rename = "context_length",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[builder(default, setter(skip))]
-    legacy_context_length: Option<u32>,
-
     /// Size of a KV cache block.
     /// Passed to the engine, KV router, and trace replay hash path.
     pub kv_cache_block_size: u32,
@@ -1252,7 +1211,7 @@ pub struct ModelDeploymentCard {
     #[serde(skip, default)]
     checksum: OnceLock<String>,
 
-    /// Set when this card loads its tokenizer. See `hf_token_id_bound`.
+    /// Set when this card loads its tokenizer: one more than its largest token id.
     #[serde(skip, default)]
     tokenizer_id_bound: OnceLock<Option<usize>>,
 }
@@ -1313,26 +1272,13 @@ impl ModelDeploymentCard {
         ModelDeploymentCardBuilder::default()
     }
 
-    /// Return this card's explicit worker role, with compatibility for legacy cards.
+    /// Return this card's worker role.
     ///
-    /// Before `worker_type` was added, prefill cards used `ModelType::Prefill`; every other
-    /// worker was a full-request worker.
+    /// A card without `worker_type` is bucketed as aggregated only so it has a key; the
+    /// serving-readiness gate still refuses to vouch for its namespace.
     pub fn effective_worker_type(&self) -> dynamo_router_protocol::worker_type::WorkerType {
-        Self::resolve_worker_type(self.worker_type, self.model_type)
-    }
-
-    /// Resolve an explicit or legacy worker role without constructing a model card.
-    pub fn resolve_worker_type(
-        worker_type: Option<dynamo_router_protocol::worker_type::WorkerType>,
-        model_type: ModelType,
-    ) -> dynamo_router_protocol::worker_type::WorkerType {
-        worker_type.unwrap_or_else(|| {
-            if model_type.supports_prefill() {
-                dynamo_router_protocol::worker_type::WorkerType::Prefill
-            } else {
-                dynamo_router_protocol::worker_type::WorkerType::Aggregated
-            }
-        })
+        self.worker_type
+            .unwrap_or(dynamo_router_protocol::worker_type::WorkerType::Aggregated)
     }
 
     /// Create a ModelDeploymentCard where only the name is filled in.
@@ -1387,13 +1333,11 @@ impl ModelDeploymentCard {
         self.runtime_config
             .context_length
             .or(self.architectural_max_context_length)
-            .or(self.legacy_context_length)
             .unwrap_or(0)
     }
 
     pub(crate) fn for_mdc_wire(&self) -> Self {
         let mut card = self.clone();
-        card.legacy_context_length = Some(self.effective_context_length());
         card.runtime_config.normalize_structural_tag_compatibility();
         card
     }
@@ -1872,90 +1816,40 @@ impl ModelDeploymentCard {
                     anyhow::anyhow!("Tokenizer is URL-backed ({:?})", checked_file.url())
                 })?;
 
-                // Load HF first — needed both for fallback and (if cache is on) for
-                // extracting special-token strings. Alternate backends do not re-expose
-                // `get_added_tokens_decoder`, so capture specials from the raw HF
-                // tokenizer before any swap.
-                let mut hf = HfTokenizer::from_file(p)
-                    .inspect_err(|err| {
-                        if let Some(serde_err) = err.downcast_ref::<serde_json::Error>()
-                            && let Ok(contents) = std::fs::read_to_string(p)
-                        {
-                            dynamo_tokenizers::log_json_err(
-                                &p.display().to_string(),
-                                &contents,
-                                serde_err,
-                            );
-                        }
-                    })
-                    .map_err(anyhow::Error::msg)
-                    .with_context(|| p.display().to_string())?;
-                // Apply the tokenizer_config.json special-token merge eagerly so
-                // `extract_hf_special_tokens` below sees the same specials the
-                // wrapped tokenizer will use. Without this the L1 prefix cache's
-                // boundary list would diverge from the actual tokenizer
-                // (e.g. Qwen2-VL's `<|image_pad|>` would be in the tokenizer
-                // but missing from the cache specials), letting chat prefixes
-                // straddle a special-token boundary and reducing hit rate.
-                if let Some(model_dir) = p.parent() {
-                    dynamo_tokenizers::hf::merge_special_tokens_from_config(&mut hf, model_dir);
-                }
-                self.tokenizer_id_bound
-                    .get_or_init(|| hf_token_id_bound(&hf));
-
-                // Disable any truncation baked into `tokenizer.json`: the HF
-                // `tokenizers` crate honors it on `encode()`, silently clipping every
-                // prompt (e.g. `stepfun-ai/Step-3.7-Flash-*` caps at 2048), unlike
-                // Python `transformers`, which resets it on load. Match that: never
-                // truncate implicitly; over-length prompts are rejected elsewhere.
-                if hf.get_truncation().is_some() {
-                    tracing::warn!(
-                        "tokenizer.json declares a truncation config; disabling it so \
-                         prompts are not silently clipped"
-                    );
-                    // Hard-fail rather than warn: if we can't clear it, the prompt
-                    // would still be silently clipped, defeating the purpose.
-                    hf.with_truncation(None)
-                        .map_err(anyhow::Error::msg)
-                        .context("failed to disable tokenizer.json truncation")?;
-                }
-
-                // Padding belongs to the batching layer, not individual online requests.
-                if hf.get_padding().is_some() {
-                    tracing::warn!(
-                        "tokenizer.json declares a padding config; disabling it for online \
-                         tokenization"
-                    );
-                    hf.with_padding(None);
-                }
-
-                // Hold onto specials before any move of `hf`.
-                let specials: Vec<String> = if cache_enabled {
-                    extract_hf_special_tokens(&hf)
-                } else {
-                    Vec::new()
-                };
-
-                // Merge already applied above; just wrap. Embedding
-                // tokenizers use the HF post-processor to apply BOS/EOS when
+                // Use the selected backend's vocabulary for the cache and token ID checks.
+                type Loaded = (
+                    Arc<dyn dynamo_tokenizers::traits::Tokenizer>,
+                    TokenizerBackend,
+                    Vec<String>,
+                    Option<usize>,
+                );
+                // Embedding tokenizers use the HF post-processor to apply BOS/EOS when
                 // requested; normal tokenizers keep their existing defaults.
-                let wrap_hf = |hf: HfTokenizer| {
-                    let tokenizer = dynamo_tokenizers::HuggingFaceTokenizer::from_tokenizer(hf);
-                    dynamo_tokenizers::traits::Tokenizer::with_options(tokenizer, options)
+                let load_hf = || -> anyhow::Result<Loaded> {
+                    let hf = dynamo_tokenizers::HuggingFaceTokenizer::from_file(p)
+                        .with_context(|| format!("model '{}' ({})", self.name(), p.display()))?;
+                    let specials = hf.special_tokens().to_vec();
+                    let id_bound = hf.token_id_bound();
+                    let hf = dynamo_tokenizers::traits::Tokenizer::with_options(hf, options);
+                    Ok((Arc::new(hf), TokenizerBackend::Default, specials, id_bound))
                 };
 
                 // Pick the inner backend.
-                let (raw, cache_backend): (
-                    Arc<dyn dynamo_tokenizers::traits::Tokenizer>,
-                    TokenizerBackend,
-                ) = match tokenizer_backend {
-                    TokenizerBackend::Default => (Arc::new(wrap_hf(hf)), TokenizerBackend::Default),
+                let (raw, cache_backend, specials, id_bound): Loaded = match tokenizer_backend {
+                    TokenizerBackend::Default => load_hf()?,
                     TokenizerBackend::Fastokens => {
                         if let Some(path_str) = p.to_str() {
                             match dynamo_tokenizers::FastTokenizer::from_file(path_str) {
                                 Ok(fast) => {
                                     tracing::info!("Using fastokens tokenizer backend");
-                                    (Arc::new(fast), TokenizerBackend::Fastokens)
+                                    let specials = fast.special_tokens().to_vec();
+                                    let id_bound = fast.token_id_bound();
+                                    (
+                                        Arc::new(fast),
+                                        TokenizerBackend::Fastokens,
+                                        specials,
+                                        id_bound,
+                                    )
                                 }
                                 Err(e) => {
                                     if !is_fallback_enabled {
@@ -1967,7 +1861,7 @@ impl ModelDeploymentCard {
                                         %e,
                                         "Failed to load fastokens, falling back to HuggingFace"
                                     );
-                                    (Arc::new(wrap_hf(hf)), TokenizerBackend::Default)
+                                    load_hf()?
                                 }
                             }
                         } else {
@@ -1981,7 +1875,7 @@ impl ModelDeploymentCard {
                                 path = %p.display(),
                                 "Tokenizer path contains non-UTF-8 characters, skipping fastokens; falling back to HuggingFace"
                             );
-                            (Arc::new(wrap_hf(hf)), TokenizerBackend::Default)
+                            load_hf()?
                         }
                     }
                     TokenizerBackend::Basetenkenizer => {
@@ -1989,7 +1883,14 @@ impl ModelDeploymentCard {
                             match dynamo_tokenizers::BasetenTokenizer::from_file(path_str) {
                                 Ok(baseten) => {
                                     tracing::info!("Using basetenkenizer tokenizer backend");
-                                    (Arc::new(baseten), TokenizerBackend::Basetenkenizer)
+                                    let specials = baseten.special_tokens().to_vec();
+                                    let id_bound = baseten.token_id_bound();
+                                    (
+                                        Arc::new(baseten),
+                                        TokenizerBackend::Basetenkenizer,
+                                        specials,
+                                        id_bound,
+                                    )
                                 }
                                 Err(e) => {
                                     if !is_fallback_enabled {
@@ -2001,7 +1902,7 @@ impl ModelDeploymentCard {
                                         %e,
                                         "Failed to load basetenkenizer, falling back to HuggingFace"
                                     );
-                                    (Arc::new(wrap_hf(hf)), TokenizerBackend::Default)
+                                    load_hf()?
                                 }
                             }
                         } else {
@@ -2015,10 +1916,11 @@ impl ModelDeploymentCard {
                                 path = %p.display(),
                                 "Tokenizer path contains non-UTF-8 characters, skipping basetenkenizer; falling back to HuggingFace"
                             );
-                            (Arc::new(wrap_hf(hf)), TokenizerBackend::Default)
+                            load_hf()?
                         }
                     }
                 };
+                self.tokenizer_id_bound.get_or_init(|| id_bound);
 
                 if cache_enabled && !options.add_special_tokens {
                     let shared_cache = shared_tokenizer_cache();
@@ -2528,7 +2430,6 @@ impl ModelDeploymentCard {
             chat_template_file,
             prompt_context: None, // TODO - auto-detect prompt context
             architectural_max_context_length,
-            legacy_context_length: None,
             kv_cache_block_size: 0, // set later
             migration_limit: 0,
             model_type: Default::default(),  // set later
@@ -2944,29 +2845,28 @@ impl PromptFormatterArtifact {
     }
 
     pub fn chat_template_from_disk(directory: &Path) -> Result<Option<Self>> {
-        // Try chat_template.jinja first (raw Jinja template)
-        let jinja_path = directory.join("chat_template.jinja");
-        if jinja_path.exists() {
-            let f = CheckedFile::from_disk(&jinja_path)
-                .with_context(|| format!("Failed to load {}", jinja_path.display()))?;
-            return Ok(Some(Self::HfChatTemplateJinja {
-                file: f,
-                is_custom: false,
-            }));
-        }
+        use dynamo_renderer::model::ChatTemplateFile;
 
-        // Try chat_template.json (JSON with "chat_template" key, e.g. Qwen3-Omni)
-        let json_path = directory.join("chat_template.json");
-        if json_path.exists() {
-            let f = CheckedFile::from_disk(&json_path)
-                .with_context(|| format!("Failed to load {}", json_path.display()))?;
-            return Ok(Some(Self::HfChatTemplateJson {
-                file: f,
+        let Some(source) = ChatTemplateFile::discover(directory) else {
+            return Ok(None);
+        };
+        let (path, is_jinja) = match source {
+            ChatTemplateFile::Jinja(path) => (path, true),
+            ChatTemplateFile::Json(path) => (path, false),
+        };
+        let file = CheckedFile::from_disk(&path)
+            .with_context(|| format!("Failed to load {}", path.display()))?;
+        Ok(Some(if is_jinja {
+            Self::HfChatTemplateJinja {
+                file,
                 is_custom: false,
-            }));
-        }
-
-        Ok(None)
+            }
+        } else {
+            Self::HfChatTemplateJson {
+                file,
+                is_custom: false,
+            }
+        }))
     }
 }
 
@@ -4129,7 +4029,7 @@ mod ownership_tests {
                 serde_json::from_str(&card.to_json().unwrap()).unwrap();
             assert_eq!(
                 emitted["router_config"]["kv_router_config"]["router_prefill_load_model"],
-                "aic"
+                "ais"
             );
 
             for spelling in ["aic", "ais"] {
@@ -4161,18 +4061,21 @@ mod ownership_tests {
     }
 
     #[test]
-    fn context_length_wire_compatibility() {
+    fn top_level_context_length_is_ignored_and_not_written() {
         let card = ModelDeploymentCard::with_name_only("model");
-        let mut legacy_value = serde_json::to_value(&card).unwrap();
-        legacy_value["context_length"] = serde_json::json!(32_768);
+        let mut old_value = serde_json::to_value(&card).unwrap();
+        old_value["context_length"] = serde_json::json!(32_768);
 
-        let mut parsed: ModelDeploymentCard = serde_json::from_value(legacy_value).unwrap();
-        assert_eq!(parsed.effective_context_length(), 32_768);
+        // Older workers still send the top-level key; it must parse but carry no meaning.
+        let mut parsed: ModelDeploymentCard = serde_json::from_value(old_value).unwrap();
+        assert_eq!(parsed.effective_context_length(), 0);
 
         parsed.runtime_config.context_length = Some(8_192);
+        assert_eq!(parsed.effective_context_length(), 8_192);
         let wire_value: serde_json::Value =
             serde_json::from_str(&parsed.to_json().unwrap()).unwrap();
-        assert_eq!(wire_value["context_length"], 8_192);
+        assert!(wire_value.get("context_length").is_none());
+        assert_eq!(wire_value["runtime_config"]["context_length"], 8_192);
     }
 
     #[test]

@@ -88,6 +88,9 @@ fn setup_kv_publishers(
                     mm_request_cache_scope: false,
                     idempotent_stores,
                     recurrent_groups: None,
+                    // The registration names only `enable_eagle`, which cannot
+                    // describe a wider lookahead, so nothing is checked here.
+                    hash_lookahead_tokens: None,
                     recovery: None,
                 }),
                 None,

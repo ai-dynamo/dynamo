@@ -120,12 +120,6 @@ impl
         let ctx = context.context();
         let response_ctx = ctx.clone();
         let request_id = ctx.id().to_string();
-        assert_eq!(
-            request
-                .nvext
-                .and_then(|nvext| nvext.frontend_accepts_audio_chunks),
-            Some(true)
-        );
         let model = request.model.unwrap_or_default();
         let release = self.release.clone();
         let stream = stream! {
@@ -160,13 +154,6 @@ impl
         let ctx = context.context();
         let response_ctx = ctx.clone();
         let request_id = ctx.id().to_string();
-        assert_ne!(
-            request
-                .nvext
-                .as_ref()
-                .and_then(|nvext| nvext.frontend_accepts_audio_chunks),
-            Some(true)
-        );
         let output_format = request.response_format.unwrap_or_else(|| "wav".to_string());
         let model = request.model.unwrap_or_default();
         let waiting = self.waiting.clone();
@@ -1899,6 +1886,80 @@ async fn test_model_ready_endpoint() {
     );
 
     cancel_token.cancel();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn test_chat_post_uses_request_worker_counts() {
+    use dynamo_discovery::WorkerSet;
+    use dynamo_router_protocol::worker_type::WorkerType;
+    use std::time::Duration;
+
+    let (listener, port) = bind_random_port().await;
+    let service = HttpService::builder()
+        .port(port)
+        .enable_chat_endpoints(true)
+        .build()
+        .unwrap();
+    let state = service.state_clone();
+    let (prefill_workers, prefill_rx) = tokio::sync::watch::channel(Vec::new());
+
+    let mut prefill_card = ModelDeploymentCard::with_name_only("pd");
+    prefill_card.worker_type = Some(WorkerType::Prefill);
+    prefill_card.needs = vec![vec![WorkerType::Decode]];
+    let mut prefill = WorkerSet::new("pd".into(), "prefill".into(), prefill_card);
+    prefill.set_instance_watcher(prefill_rx);
+    assert!(state.manager().add_worker_set("pd", "prefill", prefill));
+
+    let mut decode_card = ModelDeploymentCard::with_name_only("pd");
+    decode_card.worker_type = Some(WorkerType::Decode);
+    decode_card.needs = vec![vec![WorkerType::Prefill]];
+    let mut decode = WorkerSet::new("pd".into(), "decode".into(), decode_card);
+    decode.set_chat_engine(Arc::new(CounterEngine {}));
+    assert!(state.manager().add_worker_set("pd", "decode", decode));
+
+    let cancel = CancellationToken::new();
+    let token = cancel.clone();
+    let task = tokio::spawn(async move { service.run_with_listener(token, listener).await });
+    wait_for_service_ready(port).await;
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let base = format!("http://127.0.0.1:{port}");
+    let chat = || async {
+        client
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::json!({
+                "model": "pd",
+                "messages": [{"role": "user", "content": "hi"}],
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    };
+    let probe = || async {
+        client
+            .get(format!("{base}/v1/models/pd/ready"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    };
+
+    assert_eq!(chat().await, StatusCode::SERVICE_UNAVAILABLE);
+    prefill_workers.send(vec![1]).unwrap();
+    assert_eq!(chat().await, StatusCode::OK);
+    assert_eq!(probe().await, StatusCode::OK);
+
+    // Discovery retains its last count for request selection when a watcher closes.
+    drop(prefill_workers);
+    assert_eq!(probe().await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(chat().await, StatusCode::OK);
+
+    cancel.cancel();
     task.await.unwrap().unwrap();
 }
 
@@ -4045,23 +4106,25 @@ async fn test_videos_non_positive_counts_return_400() {
             "num_inference_steps must be at least 1",
         ),
     ] {
-        let response = reqwest::Client::new()
-            .post(format!("http://localhost:{}/v1/videos", port))
-            .json(&body)
-            .send()
-            .await
-            .unwrap();
-        let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        assert_eq!(
-            status,
-            StatusCode::BAD_REQUEST,
-            "{body} must return HTTP 400; got {status}, body: {text}"
-        );
-        assert!(
-            text.contains(rule),
-            "expected the validation message to state the rule; got: {text}"
-        );
+        for path in ["/v1/videos", "/v1/videos/sync"] {
+            let response = reqwest::Client::new()
+                .post(format!("http://localhost:{port}{path}"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{path} with {body} must return HTTP 400; got {status}, body: {text}"
+            );
+            assert!(
+                text.contains(rule),
+                "expected the validation message for {path} to state the rule; got: {text}"
+            );
+        }
     }
 
     token.cancel();

@@ -394,7 +394,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
                         continue
                     # Bootstrap has already been sent. Surface failures now so
                     # the router can cancel decode instead of waiting for KV.
-                    _raise_if_sglang_error(finish_reason)
+                    _raise_if_sglang_error(finish_reason, context)
                     if finish_reason.get("type") == "abort":
                         break
 

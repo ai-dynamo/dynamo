@@ -398,13 +398,14 @@ mod test_event_processing {
             cache_namespace: None,
             request_cache_salt: None,
             block_mm_infos: None,
-            is_eagle: None,
+            lookahead_tokens: None,
             group_idx: None,
             kv_cache_spec_kind: None,
             kv_cache_spec_sliding_window: None,
             locality: None,
             ownership: None,
             session_id: None,
+            extra_key_folds: None,
         };
 
         let out = convert_event(
@@ -435,13 +436,14 @@ mod test_event_processing {
             cache_namespace: None,
             request_cache_salt: None,
             block_mm_infos: None,
-            is_eagle: None,
+            lookahead_tokens: None,
             group_idx: None,
             kv_cache_spec_kind: None,
             kv_cache_spec_sliding_window: None,
             locality: None,
             ownership: None,
             session_id: None,
+            extra_key_folds: None,
         };
         let lora_evt = RawKvEvent::BlockStored {
             block_hashes: vec![BlockHashValue::Unsigned(10)],
@@ -453,13 +455,14 @@ mod test_event_processing {
             cache_namespace: None,
             request_cache_salt: None,
             block_mm_infos: None,
-            is_eagle: None,
+            lookahead_tokens: None,
             group_idx: None,
             kv_cache_spec_kind: None,
             kv_cache_spec_sliding_window: None,
             locality: None,
             ownership: None,
             session_id: None,
+            extra_key_folds: None,
         };
 
         let wc = Arc::new(AtomicU32::new(0));
@@ -514,13 +517,14 @@ mod test_event_processing {
             cache_namespace: None,
             request_cache_salt: None,
             block_mm_infos: None,
-            is_eagle: None,
+            lookahead_tokens: None,
             group_idx: None,
             kv_cache_spec_kind: None,
             kv_cache_spec_sliding_window: None,
             locality: None,
             ownership: None,
             session_id: None,
+            extra_key_folds: None,
         };
         let evt2 = RawKvEvent::BlockStored {
             block_hashes: vec![BlockHashValue::Unsigned(10)],
@@ -532,13 +536,14 @@ mod test_event_processing {
             cache_namespace: None,
             request_cache_salt: None,
             block_mm_infos: None,
-            is_eagle: None,
+            lookahead_tokens: None,
             group_idx: None,
             kv_cache_spec_kind: None,
             kv_cache_spec_sliding_window: None,
             locality: None,
             ownership: None,
             session_id: None,
+            extra_key_folds: None,
         };
 
         let out1 = convert_event(
@@ -1027,6 +1032,7 @@ mod tests_startup_helpers {
                 mm_request_cache_scope,
                 idempotent_stores: false,
                 recurrent_groups,
+                hash_lookahead_tokens: None,
                 recovery: None,
             };
         let check = |groups: Option<Vec<u32>>, local_indexer: bool| {
@@ -1547,6 +1553,7 @@ mod tests_startup_helpers {
                 false,
                 None,
                 None,
+                None,
             )
         });
 
@@ -1752,6 +1759,7 @@ mod tests_startup_helpers {
             false,
             Some(vec![0, 1, 2]),
             None,
+            None,
         ));
 
         // The engine reports each of the three recurrent groups on its own,
@@ -1860,6 +1868,7 @@ mod tests_startup_helpers {
                 false,
                 None,
                 None,
+                None,
             )
         });
 
@@ -1966,6 +1975,7 @@ mod tests_startup_helpers {
                 false,
                 None,
                 None,
+                None,
             )
         });
 
@@ -2065,6 +2075,7 @@ mod tests_startup_helpers {
                 false,
                 None,
                 None,
+                None,
             )
         });
 
@@ -2082,13 +2093,14 @@ mod tests_startup_helpers {
                 cache_namespace: None,
                 request_cache_salt: None,
                 block_mm_infos: None,
-                is_eagle: None,
+                lookahead_tokens: None,
                 group_idx: None,
                 kv_cache_spec_kind: None,
                 kv_cache_spec_sliding_window: None,
                 locality: None,
                 ownership: None,
                 session_id: None,
+                extra_key_folds: None,
             }],
             data_parallel_rank: Some(0),
         };

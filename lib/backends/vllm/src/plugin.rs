@@ -137,6 +137,7 @@ mod tests {
             connect_attempt_timeout: Duration::from_secs(7),
             retry_interval: Duration::from_secs(2),
             startup_deadline: Duration::from_secs(11),
+            ..GrpcTransportConfig::default()
         };
         options.http_endpoint = Some(
             HttpEndpoint::parse("http://worker.example:8000", "--vllm-http-endpoint").unwrap(),

@@ -22,7 +22,11 @@ use super::{AffinityBinding, AffinityError, AffinityKey, AffinityStore, Expected
 /// writes nothing; soft affinity allows that, and the entry then ages out.
 /// A write still carries the expectation the entry came with, so a stale entry
 /// never overwrites a newer binding: it loses its conditional write, which
-/// invalidates the entry and sends the retry to the store.
+/// invalidates the entry and sends the retry to the store. A write dropped
+/// before it returns, because its request stopped waiting, invalidates the
+/// entry too: the write may still commit, as it does behind a
+/// [`DetachedAffinityStore`](super::DetachedAffinityStore), and the entry
+/// would then hold the binding it replaced until `ttl`.
 ///
 /// `ttl` is independent of a binding's own idle expiry: the entry holds
 /// `expires_at`, and the tracker applies it, so a cached binding that has
@@ -130,6 +134,28 @@ impl CachedAffinityStore {
     }
 }
 
+/// Forgets a key when dropped before [`finish`](Self::finish), so a write
+/// whose caller stopped waiting leaves no entry behind.
+struct WriteInFlight<'a> {
+    cache: &'a CachedAffinityStore,
+    key: &'a AffinityKey,
+    finished: bool,
+}
+
+impl WriteInFlight<'_> {
+    fn finish(mut self) {
+        self.finished = true;
+    }
+}
+
+impl Drop for WriteInFlight<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.cache.forget(self.key);
+        }
+    }
+}
+
 #[async_trait]
 impl AffinityStore for CachedAffinityStore {
     async fn read(&self, key: &AffinityKey) -> Result<Option<AffinityBinding>, AffinityError> {
@@ -155,7 +181,14 @@ impl AffinityStore for CachedAffinityStore {
         expected: &Expected,
         binding: &AffinityBinding,
     ) -> Result<WriteOutcome, AffinityError> {
-        match self.inner.compare_exchange(key, expected, binding).await {
+        let in_flight = WriteInFlight {
+            cache: self,
+            key,
+            finished: false,
+        };
+        let result = self.inner.compare_exchange(key, expected, binding).await;
+        in_flight.finish();
+        match result {
             // This replica now knows the record exactly, revision included.
             Ok(WriteOutcome::Applied) => {
                 self.remember(key, Some(binding.clone()));
@@ -183,7 +216,7 @@ mod tests {
 
     use dynamo_global_common::{PoolId, PoolIdDeriver, PoolKey, V1PoolIdDeriver};
 
-    use super::super::InMemoryAffinityStore;
+    use super::super::{DetachedAffinityStore, InMemoryAffinityStore};
     use super::*;
 
     /// Counts what actually reached the backing store.
@@ -334,6 +367,62 @@ mod tests {
                 .is_err()
         );
         assert!(cache.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_its_caller_gave_up_on_leaves_no_entry() {
+        /// Takes `delay` to answer a write.
+        struct SlowWrites {
+            inner: InMemoryAffinityStore,
+            delay: Duration,
+        }
+
+        #[async_trait]
+        impl AffinityStore for SlowWrites {
+            async fn read(
+                &self,
+                key: &AffinityKey,
+            ) -> Result<Option<AffinityBinding>, AffinityError> {
+                self.inner.read(key).await
+            }
+
+            async fn compare_exchange(
+                &self,
+                key: &AffinityKey,
+                expected: &Expected,
+                binding: &AffinityBinding,
+            ) -> Result<WriteOutcome, AffinityError> {
+                tokio::time::sleep(self.delay).await;
+                self.inner.compare_exchange(key, expected, binding).await
+            }
+        }
+
+        let slow = Arc::new(SlowWrites {
+            inner: InMemoryAffinityStore::default(),
+            delay: Duration::from_millis(50),
+        });
+        slow.inner
+            .compare_exchange(&key(), &Expected::Absent, &binding("one"))
+            .await
+            .unwrap();
+        // As in the frontend, where a write runs on after its caller stops
+        // waiting.
+        let detached = DetachedAffinityStore::new(slow.clone(), 4).unwrap();
+        let cache = cache(Arc::new(detached), Duration::from_secs(60));
+        assert_eq!(cache.read(&key()).await.unwrap().unwrap().revision, "one");
+
+        let (key, expected, two) = (key(), Expected::Revision("one".into()), binding("two"));
+        let write = cache.compare_exchange(&key, &expected, &two);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), write)
+                .await
+                .is_err()
+        );
+        assert!(cache.is_empty());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // The write committed after all, and the next read sees it rather
+        // than the binding it replaced.
+        assert_eq!(cache.read(&key).await.unwrap().unwrap().revision, "two");
     }
 
     #[tokio::test(start_paused = true)]

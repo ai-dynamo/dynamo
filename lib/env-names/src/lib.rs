@@ -444,6 +444,11 @@ pub mod llm {
     /// behavior at runtime, no redeploy required.
     pub const DYN_ENABLE_GUIDED_TOOL_STREAMING: &str = "DYN_ENABLE_GUIDED_TOOL_STREAMING";
 
+    /// Opt in to streaming native Kimi K3 tool-call fragments before the v2 parser
+    /// confirms that the tool call is complete. With the v2 parser (the default),
+    /// each call is buffered until complete unless this option is truthy.
+    pub const DYN_KIMI_K3_TOOL_CALL_STREAMING: &str = "DYN_KIMI_K3_TOOL_CALL_STREAMING";
+
     /// Backend stream inactivity timeout in seconds.
     ///
     /// When set to a positive integer, the frontend will kill the engine context
@@ -531,8 +536,12 @@ pub mod llm {
         pub const HISTOGRAM_PREFIX: &str = DEPRECATED_HISTOGRAM_PREFIX;
     }
 
-    /// Event-plane publication of forward-pass metrics: `full` (default) or `on_change`.
+    /// Event-plane publication of forward-pass metrics: `on_change` (default) or `full`.
     pub const DYN_FPM_PUBLISH_MODE: &str = "DYN_FPM_PUBLISH_MODE";
+    /// Minimum time between on_change publications for one DP rank, in milliseconds.
+    pub const DYN_FPM_MIN_PUBLISH_INTERVAL_MS: &str = "DYN_FPM_MIN_PUBLISH_INTERVAL_MS";
+    /// Refresh stable on_change load on the next eligible frame or complete DP iteration.
+    pub const DYN_FPM_MAX_PUBLISH_INTERVAL_MS: &str = "DYN_FPM_MAX_PUBLISH_INTERVAL_MS";
 
     /// Forward-pass-metrics trace configuration.
     pub mod fpm_trace {
@@ -687,6 +696,13 @@ pub mod llm {
         pub const DYN_REQUEST_TRACE_ROUTER_SELECTION_TOP_K: &str =
             "DYN_REQUEST_TRACE_ROUTER_SELECTION_TOP_K";
 
+        /// Fraction of eligible requests that emit a `request_payload` record,
+        /// in `[0.0, 1.0]`. The keep decision is a deterministic hash of the
+        /// request ID. Unset or `1.0` keeps every request; invalid values keep
+        /// every request and log a warning. Other record types are not sampled.
+        pub const DYN_REQUEST_TRACE_PAYLOAD_SAMPLE_RATIO: &str =
+            "DYN_REQUEST_TRACE_PAYLOAD_SAMPLE_RATIO";
+
         /// S3 bucket for the S3 request-trace sink. Required when
         /// `DYN_REQUEST_TRACE_SINKS` includes `s3`.
         pub const DYN_REQUEST_TRACE_S3_BUCKET: &str = "DYN_REQUEST_TRACE_S3_BUCKET";
@@ -800,6 +816,13 @@ pub mod request_plane {
     /// whose readers accept the packed form.
     pub const DYN_TOKEN_IDS_AS_BYTES: &str = "DYN_TOKEN_IDS_AS_BYTES";
 
+    /// Default HTTP body, TCP frame, KServe gRPC and sidecar engine message limit in MiB.
+    pub const DYN_MAX_REQUEST_SIZE_MB: &str = "DYN_MAX_REQUEST_SIZE_MB";
+
+    /// Sidecar engine message limit in bytes, including Triton HTTP bodies.
+    pub const DYN_SIDECAR_GRPC_MAX_MESSAGE_SIZE_BYTES: &str =
+        "DYN_SIDECAR_GRPC_MAX_MESSAGE_SIZE_BYTES";
+
     /// Maximum TCP request-plane message size, in bytes.
     pub const DYN_TCP_MAX_MESSAGE_SIZE: &str = "DYN_TCP_MAX_MESSAGE_SIZE";
 
@@ -890,6 +913,21 @@ pub mod tcp_response_stream {
     /// once at startup. A loopback fallback persists until restart, and an
     /// enumeration error fails server startup.
     pub const DYN_TCP_RESPONSE_STREAM_HOST: &str = "DYN_TCP_RESPONSE_STREAM_HOST";
+
+    /// Idle seconds before the TCP response stream server sends the first
+    /// keepalive probe on an accepted call-home connection (default: 30).
+    /// Set to `0` to disable keepalive and the derived `TCP_USER_TIMEOUT`.
+    pub const DYN_TCP_RESPONSE_STREAM_KEEPALIVE_SECS: &str =
+        "DYN_TCP_RESPONSE_STREAM_KEEPALIVE_SECS";
+
+    /// Seconds between unanswered keepalive probes (default: 10).
+    pub const DYN_TCP_RESPONSE_STREAM_KEEPALIVE_INTERVAL_SECS: &str =
+        "DYN_TCP_RESPONSE_STREAM_KEEPALIVE_INTERVAL_SECS";
+
+    /// Unanswered keepalive probes before the connection is closed (default: 3).
+    /// On Linux, response streams also get `TCP_USER_TIMEOUT` = idle + interval * retries.
+    pub const DYN_TCP_RESPONSE_STREAM_KEEPALIVE_RETRIES: &str =
+        "DYN_TCP_RESPONSE_STREAM_KEEPALIVE_RETRIES";
 
     /// TCP request-plane TLS configuration
     pub mod tls {
@@ -1131,6 +1169,8 @@ mod tests {
             llm::DYN_LORA_ENABLED,
             llm::DYN_SERVING_LOAD_PUBLISH,
             llm::DYN_FPM_PUBLISH_MODE,
+            llm::DYN_FPM_MIN_PUBLISH_INTERVAL_MS,
+            llm::DYN_FPM_MAX_PUBLISH_INTERVAL_MS,
             llm::DYN_ENABLE_SYSTEMONE_API,
             llm::DYN_SYSTEMONE_MAX_INFLIGHT_BRANCHES,
             llm::DYN_SYSTEMONE_MAX_INPUT_TOKENS,
@@ -1152,6 +1192,7 @@ mod tests {
             llm::DYN_PARSER_VERSION,
             llm::DYN_ENABLE_EXPERIMENTAL_PARSERS_V2,
             llm::DYN_ENABLE_GUIDED_TOOL_STREAMING,
+            llm::DYN_KIMI_K3_TOOL_CALL_STREAMING,
             llm::DYN_KV_STATE_AGENT_HOST_DISCOVERY_TIMEOUT_SECS,
             llm::DYN_MM_NIXL_PROGRESS_DELAY_US,
             llm::DYN_TOKEN_ECHO_DELAY_MS,
@@ -1194,6 +1235,7 @@ mod tests {
             llm::request_trace::DYN_REQUEST_TRACE_TOOL_EVENTS_ZMQ_ENDPOINT,
             llm::request_trace::DYN_REQUEST_TRACE_TOOL_EVENTS_ZMQ_TOPIC,
             llm::request_trace::DYN_REQUEST_TRACE_HTTP_HEADER_CAPTURE_LIST,
+            llm::request_trace::DYN_REQUEST_TRACE_PAYLOAD_SAMPLE_RATIO,
             llm::audit::DYN_AUDIT_OTEL_MAX_PAYLOAD_BYTES,
             // Model
             model::model_express::MODEL_EXPRESS_URL,
@@ -1221,6 +1263,8 @@ mod tests {
             response_plane::DYN_VELO_RESPONSE_BATCH_MS,
             response_plane::DYN_VELO_RESPONSE_HEARTBEAT_MS,
             response_plane::DYN_VELO_RESPONSE_PORT,
+            request_plane::DYN_MAX_REQUEST_SIZE_MB,
+            request_plane::DYN_SIDECAR_GRPC_MAX_MESSAGE_SIZE_BYTES,
             request_plane::DYN_TCP_MAX_MESSAGE_SIZE,
             request_plane::DYN_TCP_SHRINK_MESSAGE_SIZE,
             request_plane::DYN_TCP_RPC_HOST,
@@ -1229,6 +1273,9 @@ mod tests {
             tcp_response_stream::DYN_TCP_RESPONSE_STREAM_PORT,
             tcp_response_stream::DYN_TCP_LISTEN_BACKLOG,
             tcp_response_stream::DYN_TCP_RESPONSE_STREAM_HOST,
+            tcp_response_stream::DYN_TCP_RESPONSE_STREAM_KEEPALIVE_SECS,
+            tcp_response_stream::DYN_TCP_RESPONSE_STREAM_KEEPALIVE_INTERVAL_SECS,
+            tcp_response_stream::DYN_TCP_RESPONSE_STREAM_KEEPALIVE_RETRIES,
             tcp_response_stream::tls::DYN_TCP_TLS_CERT_PATH,
             tcp_response_stream::tls::DYN_TCP_TLS_KEY_PATH,
             tcp_response_stream::tls::DYN_TCP_TLS_CA_CERT_PATH,

@@ -233,8 +233,8 @@ pub struct AgentContext {
 
     /// Causal trigger that produced the request, derived from inbound request content.
     #[builder(default, setter(strip_option))]
-    // Optional for v1.2/v1.3 payloads during the v1.4/v1.5 N-2 window.
-    // TODO(v1.6): Make required after v1.3 falls outside the N-2 window.
+    // Frontends through v1.8 omit this on routes that do not classify the request body.
+    // TODO(v1.11): Make required after v1.8 falls outside the N-2 window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_trigger: Option<InputTrigger>,
 }
@@ -435,10 +435,12 @@ pub struct PreprocessedRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_embeds: Option<String>,
 
-    // Multimodal data
-    #[builder(default)]
+    /// Multimodal data. Behind `Arc`, like `token_ids`, so a clone of the request (each
+    /// migration attempt gets one) shares inline media that can be megabytes; a path that
+    /// changes it uses `Arc::make_mut`.
+    #[builder(default, setter(custom))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub multi_modal_data: Option<MultimodalDataMap>,
+    pub multi_modal_data: Option<Arc<MultimodalDataMap>>,
 
     /// User-provided backend cache identities aligned with `multi_modal_data`.
     #[builder(default)]
@@ -757,6 +759,13 @@ impl std::fmt::Debug for PreprocessedRequest {
             .field("output_options", &self.output_options)
             .field("extra_args", &"[REDACTED]")
             .finish_non_exhaustive()
+    }
+}
+
+impl PreprocessedRequestBuilder {
+    pub fn multi_modal_data(&mut self, media: Option<MultimodalDataMap>) -> &mut Self {
+        self.multi_modal_data = Some(media.map(Arc::new));
+        self
     }
 }
 
@@ -1213,6 +1222,39 @@ mod tests {
     }
 
     #[test]
+    fn shared_media_is_compatible_with_legacy_readers_and_writers() {
+        // The request as a peer reads and writes it without the shared field.
+        #[derive(Serialize, Deserialize)]
+        struct Legacy {
+            token_ids: Vec<TokenIdType>,
+            multi_modal_data: Option<MultimodalDataMap>,
+        }
+        const INLINE: &str = "data:image/jpeg;base64,/9j/AA==";
+        let wire = serde_json::json!({"image_url": [{"Url": INLINE}]});
+        let legacy = Legacy {
+            token_ids: vec![1],
+            multi_modal_data: Some(MultimodalDataMap::from([(
+                "image_url".to_string(),
+                vec![MultimodalData::RawUrl(INLINE.to_string())],
+            )])),
+        };
+
+        let json = serde_json::to_vec(&legacy).unwrap();
+        let current: PreprocessedRequest = serde_json::from_slice(&json).unwrap();
+        assert!(current.multi_modal_data.is_some());
+        let back: Legacy = serde_json::from_slice(&serde_json::to_vec(&current).unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(&back.multi_modal_data).unwrap(), wire);
+
+        // Named MessagePack is the default request codec.
+        let packed = rmp_serde::to_vec_named(&legacy).unwrap();
+        let current: PreprocessedRequest = rmp_serde::from_slice(&packed).unwrap();
+        assert!(current.multi_modal_data.is_some());
+        let packed = rmp_serde::to_vec_named(&current).unwrap();
+        let back: Legacy = rmp_serde::from_slice(&packed).unwrap();
+        assert_eq!(serde_json::to_value(&back.multi_modal_data).unwrap(), wire);
+    }
+
+    #[test]
     fn embedding_encoding_format_serde_omits_none() {
         let mut request = PreprocessedEmbeddingRequest {
             token_ids: vec![vec![1, 2, 3]],
@@ -1511,7 +1553,8 @@ mod tests {
     }
 
     #[test]
-    fn agent_context_accepts_missing_input_trigger() {
+    fn agent_context_input_trigger_wire_compatibility() {
+        // Frontends through v1.8 send no trigger on native `/generate`.
         let context: AgentContext = serde_json::from_str(r#"{"session_id":"root"}"#).unwrap();
         assert_eq!(context.input_trigger, None);
     }

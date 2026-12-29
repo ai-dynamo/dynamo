@@ -76,7 +76,7 @@ where
     where
         F: FnOnce(&mut T, &Instance) -> anyhow::Result<M>,
     {
-        let selected = self.select_by(mode, request.content())?;
+        let selected = self.select_by(mode, Some(request.content()))?;
         tracing::info!(
             router_mode = mode.telemetry_label(),
             worker_id = selected.instance_id,
@@ -425,6 +425,7 @@ where
         &self,
         instance_id: u64,
         input: ManyIn<T>,
+        mut reservation: Option<OccupancyReservation>,
     ) -> anyhow::Result<ManyOut<U>> {
         let route_start = Instant::now();
         let request_id = input.context().id().to_string();
@@ -458,6 +459,9 @@ where
                 return Err(error);
             }
         };
+        if let Some(reservation) = reservation.as_mut() {
+            reservation.retarget(instance_id);
+        }
         record_route_span_start(&route_span, route_trace_context.as_deref(), instance_id);
         if let Err(error) = self.check_workers_available(instance_id, &request_id) {
             record_route_error(&route_span, error.as_ref());
@@ -473,7 +477,11 @@ where
             .addressed
             .generate_bidirectional(instance, address, input);
         let stream = instrument_bidirectional_setup(&route_span, setup).await;
-        self.wrap_with_fault_detection(stream, instance_id, route_span)
+        let stream = self.wrap_with_fault_detection(stream, instance_id, route_span)?;
+        Ok(match reservation {
+            Some(reservation) => track_occupancy_stream(reservation, stream),
+            None => stream,
+        })
     }
 }
 
@@ -504,8 +512,12 @@ where
 /// worker. KV and Direct modes inherit the same `bail!` invariants as the
 /// unary impl.
 ///
+/// Every session type goes through this impl, realtime and action-policy sessions alike.
+/// Under `LeastLoaded` a session counts as one in-flight request on its worker from the pick
+/// until its response stream ends, yields an error, or is dropped.
+///
 /// **Reserve-before-observe rationale.** The router-mode strategies
-/// (`RoundRobin`, `Random`, `LeastLoaded`, `DeviceAwareWeighted`) don't depend on frame contents, so selection
+/// ([`RouterMode::supports_bidirectional`]) don't depend on frame contents, so selection
 /// runs immediately and connection setup proceeds in parallel with the
 /// client producing its first frame. A client that connects but never
 /// sends one still releases the slot via the response-stream-drop path;
@@ -517,7 +529,7 @@ where
     U: Data + for<'de> Deserialize<'de> + MaybeError,
 {
     async fn generate(&self, input: ManyIn<T>) -> Result<ManyOut<U>, Error> {
-        match self.router_mode {
+        let mode = match self.router_mode {
             RouterMode::KV => {
                 anyhow::bail!("KV routing should not call generate on PushRouter");
             }
@@ -526,28 +538,23 @@ where
                     "Direct routing should not call generate on PushRouter directly; use RoutingHost"
                 );
             }
-            // These modes drive `select_next_worker()` to `None` — they rely on
-            // the occupancy/load-aware selection the bidirectional path does not
-            // wire yet, which would otherwise surface as a misleading "no
-            // instances available" error below. Reject them explicitly until
-            // bidirectional support lands; tracked in
-            // https://github.com/ai-dynamo/dynamo/issues/10320.
-            RouterMode::PowerOfTwoChoices
-            | RouterMode::LeastLoaded
-            | RouterMode::DeviceAwareWeighted => {
-                anyhow::bail!(
-                    "{:?} routing is not yet supported for bidirectional dispatch",
-                    self.router_mode
-                );
+            mode if mode.supports_bidirectional() => mode,
+            mode => {
+                anyhow::bail!("{mode:?} routing is not yet supported for bidirectional dispatch");
             }
-            RouterMode::RoundRobin | RouterMode::Random => {}
-        }
+        };
 
-        let instance_id = self
-            .select_next_worker()
-            .ok_or_else(|| anyhow::anyhow!("no instances available for bidirectional routing"))?;
-
-        self.bidirectional_dispatch(instance_id, input).await
+        let selected = self.select_by(mode, None)?;
+        // The route span that `bidirectional_dispatch` opens records the worker and the mode.
+        tracing::debug!(
+            router_mode = mode.telemetry_label(),
+            worker_id = selected.instance_id,
+            candidate_count = selected.candidate_count,
+            load = selected.load,
+            "Selected worker"
+        );
+        self.bidirectional_dispatch(selected.instance_id, input, selected.reservation)
+            .await
     }
 }
 
@@ -667,35 +674,218 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bidirectional_generate_rejects_unsupported_load_aware_modes() {
+    async fn bidirectional_generate_rejects_device_aware_weighted() {
         let rt = Runtime::from_current().unwrap();
         let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
             .await
             .unwrap();
         let ns = drt.namespace("test_bidi_load_aware".to_string()).unwrap();
         let component = ns.component("test_component".to_string()).unwrap();
-
-        for mode in [RouterMode::LeastLoaded, RouterMode::DeviceAwareWeighted] {
-            let endpoint = component.endpoint("test_endpoint".to_string());
-            let client = endpoint.client().await.unwrap();
-            let router = PushRouter::<u64, TestResponse>::for_test(client, mode)
+        let endpoint = component.endpoint("test_endpoint".to_string());
+        let client = endpoint.client().await.unwrap();
+        let router =
+            PushRouter::<u64, TestResponse>::for_test(client, RouterMode::DeviceAwareWeighted)
                 .await
                 .unwrap();
 
-            let input: ManyIn<u64> =
-                Context::new(RequestStream::new(Box::pin(tokio_stream::iter(vec![1u64]))));
-            let result = router.generate(input).await;
-            assert!(
-                result.is_err(),
-                "bidirectional generate must reject {mode:?} (not yet supported)"
-            );
-            let err_msg = format!("{:?}", result.unwrap_err());
-            assert!(
-                err_msg.contains("not yet supported for bidirectional dispatch"),
-                "error should explain the mode is unsupported, not 'no instances': got {err_msg}"
-            );
+        let input: ManyIn<u64> =
+            Context::new(RequestStream::new(Box::pin(tokio_stream::iter(vec![1u64]))));
+        let result = router.generate(input).await;
+        assert!(
+            result.is_err(),
+            "bidirectional generate must reject DeviceAwareWeighted (not yet supported)"
+        );
+        let err_msg = format!("{:?}", result.unwrap_err());
+        assert!(
+            err_msg.contains("not yet supported for bidirectional dispatch"),
+            "error should explain the mode is unsupported, not 'no instances': got {err_msg}"
+        );
+
+        rt.shutdown();
+    }
+
+    #[tokio::test]
+    async fn bidirectional_least_loaded_tracks_session_occupancy_until_closed() {
+        struct EchoBidiDispatch {
+            picked: std::sync::Mutex<Vec<u64>>,
+            fail_next: std::sync::atomic::AtomicBool,
         }
 
+        #[async_trait]
+        impl StreamingDispatch<u64, TestResponse> for EchoBidiDispatch {
+            async fn generate(
+                &self,
+                _request: SingleIn<AddressedRequest<u64>>,
+            ) -> Result<ManyOut<TestResponse>, Error> {
+                unreachable!("bidirectional test only")
+            }
+
+            async fn generate_bidirectional(
+                &self,
+                instance: Instance,
+                _address: String,
+                input: ManyIn<u64>,
+            ) -> Result<ManyOut<TestResponse>, Error> {
+                self.picked.lock().unwrap().push(instance.id());
+                if self.fail_next.swap(false, Ordering::SeqCst) {
+                    return Err(crate::error::DynamoError::builder()
+                        .error_type(ErrorType::Cancelled)
+                        .message("session cancelled")
+                        .build()
+                        .into());
+                }
+                let ctx = input.context();
+                let (stream, _) = input.into_parts();
+                let stream = stream.take().unwrap();
+                let out = stream.map(|_| TestResponse { error: None });
+                Ok(crate::engine::ResponseStream::new(Box::pin(out), ctx))
+            }
+        }
+
+        let rt = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let endpoint = drt
+            .namespace("test_bidi_least_loaded".to_string())
+            .unwrap()
+            .component("test_component".to_string())
+            .unwrap()
+            .endpoint("test_endpoint".to_string());
+        let id = endpoint.id();
+        for (instance_id, url) in [(101u64, "http://a:1"), (202u64, "http://b:1")] {
+            drt.discovery()
+                .register_instance(crate::discovery::DiscoveryInstance::Endpoint(Instance {
+                    namespace: id.namespace.clone(),
+                    component: id.component.clone(),
+                    endpoint: id.name.clone(),
+                    instance_id,
+                    transport: crate::component::TransportType::Direct(url.to_string()),
+                    device_type: None,
+                    request_plane_codec: None,
+                }))
+                .await
+                .unwrap();
+        }
+        let client = endpoint.client().await.unwrap();
+        assert!(poll_until(|| client.instance_ids().len() == 2).await);
+
+        let dispatch = Arc::new(EchoBidiDispatch {
+            picked: std::sync::Mutex::new(Vec::new()),
+            fail_next: std::sync::atomic::AtomicBool::new(false),
+        });
+        let router = PushRouter::<u64, TestResponse>::from_client_with_options(
+            client.clone(),
+            RouterMode::LeastLoaded,
+            PushRouterOptions {
+                selectors: Some(test_selectors()),
+                dispatch: Some(dispatch.clone()),
+                ..PushRouterOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let (tx1, rx1) = tokio::sync::mpsc::channel(4);
+        let in1: ManyIn<u64> = Context::new(RequestStream::new(Box::pin(
+            tokio_stream::wrappers::ReceiverStream::new(rx1),
+        )));
+        let mut s1 = router.generate(in1).await.unwrap();
+        let first = *dispatch.picked.lock().unwrap().last().unwrap();
+        let other = if first == 101 { 202 } else { 101 };
+        assert_eq!(router.occupancy_for_test(first), 1);
+        assert_eq!(router.occupancy_for_test(other), 0);
+
+        // Sending normal frames keeps occupancy pinned at 1 for the entire session.
+        tx1.send(1).await.unwrap();
+        assert!(s1.next().await.unwrap().err().is_none());
+        assert_eq!(router.occupancy_for_test(first), 1);
+
+        // A second concurrent session goes to the idle worker.
+        let (tx2, rx2) = tokio::sync::mpsc::channel(4);
+        let in2: ManyIn<u64> = Context::new(RequestStream::new(Box::pin(
+            tokio_stream::wrappers::ReceiverStream::new(rx2),
+        )));
+        let s2 = router.generate(in2).await.unwrap();
+        assert_eq!(*dispatch.picked.lock().unwrap().last().unwrap(), other);
+        assert_eq!(router.occupancy_for_test(first), 1);
+        assert_eq!(router.occupancy_for_test(other), 1);
+
+        // Dropping session 2 releases its occupancy immediately.
+        drop(tx2);
+        drop(s2);
+        assert_eq!(router.occupancy_for_test(other), 0);
+        assert_eq!(router.occupancy_for_test(first), 1);
+
+        // A failed setup releases its occupancy immediately.
+        dispatch.fail_next.store(true, Ordering::SeqCst);
+        let in_fail: ManyIn<u64> =
+            Context::new(RequestStream::new(Box::pin(tokio_stream::iter(vec![1u64]))));
+        assert!(router.generate(in_fail).await.is_err());
+        assert_eq!(router.occupancy_for_test(other), 0);
+
+        // Closing session 1 to EOF releases its occupancy.
+        drop(tx1);
+        assert!(s1.next().await.is_none());
+        assert_eq!(router.occupancy_for_test(first), 0);
+
+        rt.shutdown();
+    }
+
+    /// A session whose picked worker has left discovery opens on another one. It must then
+    /// count against the worker that serves it, not the one that is gone, or least-loaded
+    /// reads the serving worker as idle for the whole session.
+    #[tokio::test]
+    async fn bidirectional_fallback_books_the_session_on_the_worker_that_serves_it() {
+        let rt = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let endpoint = drt
+            .namespace("test_bidi_fallback_booking".to_string())
+            .unwrap()
+            .component("test_component".to_string())
+            .unwrap()
+            .endpoint("test_endpoint".to_string());
+        let client = endpoint.client().await.unwrap();
+        endpoint.register_endpoint_instance().await.unwrap();
+        let real_id = client.wait_for_instances().await.unwrap()[0].id();
+        let stale_id = real_id.wrapping_add(1);
+        client.override_instance_avail(vec![stale_id, real_id]);
+
+        let dispatch = Arc::new(RecordingDispatch::default());
+        let router = PushRouter::<u64, TestResponse>::from_client_with_options(
+            client,
+            RouterMode::LeastLoaded,
+            PushRouterOptions {
+                selectors: Some(test_selectors()),
+                dispatch: Some(dispatch.clone()),
+                ..PushRouterOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        let state = router.occupancy_state.clone().unwrap();
+
+        // What `select_by` hands over when it picked `stale_id` just before it left.
+        let reservation = state.reserve(stale_id);
+        let input: ManyIn<u64> =
+            Context::new(RequestStream::new(Box::pin(tokio_stream::iter(vec![1u64]))));
+        let session = router
+            .bidirectional_dispatch(stale_id, input, Some(reservation))
+            .await
+            .unwrap();
+
+        assert_eq!(dispatch.bidi.lock().unwrap().last().unwrap().1, real_id);
+        assert_eq!(state.load(stale_id), 0, "the vanished worker holds nothing");
+        assert_eq!(
+            state.load(real_id),
+            1,
+            "the serving worker holds the session"
+        );
+
+        drop(session);
+        assert_eq!(state.load(real_id), 0);
         rt.shutdown();
     }
 

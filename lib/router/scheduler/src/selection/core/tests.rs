@@ -178,9 +178,10 @@ fn worker(worker_id: WorkerId) -> WorkerRequest {
         data_parallel_size: None,
         max_num_batched_tokens: Some(1024),
         total_kv_blocks: None,
+        max_num_seqs: None,
         cache_owner_capacity_blocks: None,
         stable_routing_id: None,
-        is_eagle: None,
+        lookahead_tokens: None,
         taints: HashSet::new(),
         topology_domains: HashMap::new(),
         kv_transfer_domain: None,
@@ -213,7 +214,7 @@ fn prompt() -> PromptRequest {
         isl_tokens: None,
         lora_name: None,
         cache_namespace: None,
-        is_eagle: None,
+        lookahead_tokens: None,
     }
 }
 
@@ -1051,6 +1052,8 @@ struct SelectionObservation {
     shared_beyond_device_blocks: Vec<u32>,
     /// Per row: worker, cache-owner blocks, cache-owner capacity.
     cache_owner: Vec<(WorkerId, Option<u64>, Option<u64>)>,
+    /// Per row: worker, advertised `max_num_seqs`.
+    max_num_seqs: Vec<(WorkerId, Option<u64>)>,
 }
 
 impl dynamo_worker_selection::WorkerPicker for CapturingPicker {
@@ -1084,6 +1087,12 @@ impl dynamo_worker_selection::WorkerPicker for CapturingPicker {
                         input.cache_owner_blocks(row),
                         info.cache_owner_capacity_blocks(),
                     )
+                })
+                .collect(),
+            max_num_seqs: (0..input.len())
+                .map(|row| {
+                    let info = input.info(row).expect("row in range");
+                    (info.worker().worker_id, info.max_num_seqs())
                 })
                 .collect(),
         });
@@ -1157,6 +1166,59 @@ async fn picker_reads_cache_owner_occupancy() {
     let mut seen = observed.lock()[0].cache_owner.clone();
     seen.sort_unstable();
     assert_eq!(seen, [(1, Some(2), Some(1024)), (2, None, Some(1024))]);
+    core.shutdown();
+}
+
+/// An advertised `max_num_seqs` reaches a policy through the real path: the registration, the
+/// worker catalog, and the scheduler config a row's `WorkerInfo` is read from.
+#[tokio::test]
+async fn picker_reads_max_num_seqs_from_the_worker_catalog() {
+    let (factory, observed) = capturing_policy_factory();
+    let core = core_with_host_and_policy(SelectionHost::default(), Some(factory));
+    core.upsert_worker(WorkerRequest {
+        max_num_seqs: Some(64),
+        ..worker(1)
+    })
+    .await
+    .unwrap();
+    core.upsert_worker(worker(2)).await.unwrap();
+
+    core.select(select_request()).await.unwrap();
+    let mut seen = observed.lock()[0].max_num_seqs.clone();
+    seen.sort_unstable();
+    assert_eq!(seen, [(1, Some(64)), (2, None)]);
+    core.shutdown();
+}
+
+/// `PATCH /workers/{id}` updates `max_num_seqs` as it does the other advertised capacities,
+/// and a patch that omits it leaves the value unchanged.
+#[tokio::test]
+async fn patched_max_num_seqs_reaches_the_picker() {
+    let (factory, observed) = capturing_policy_factory();
+    let core = core_with_host_and_policy(SelectionHost::default(), Some(factory));
+    core.upsert_worker(WorkerRequest {
+        max_num_seqs: Some(64),
+        ..worker(1)
+    })
+    .await
+    .unwrap();
+
+    for (patch, expected) in [
+        (serde_json::json!({"max_num_seqs": 128}), Some(128)),
+        (serde_json::json!({"total_kv_blocks": 4096}), Some(128)),
+    ] {
+        core.patch_worker(1, serde_json::from_value(patch).expect("worker patch"))
+            .await
+            .expect("patch worker");
+        core.select(select_request()).await.unwrap();
+        let seen = observed
+            .lock()
+            .last()
+            .expect("a selection")
+            .max_num_seqs
+            .clone();
+        assert_eq!(seen, [(1, expected)]);
+    }
     core.shutdown();
 }
 
@@ -1488,9 +1550,9 @@ async fn eligibility_refresh_preserves_adapter_hash_isolation_and_reservation_re
         core.upsert_worker(worker(1)).await.unwrap();
         core.upsert_worker(worker(2)).await.unwrap();
         let mut prompt = prompt();
-        let base_hashes = prompt.view().block_hashes_for_indexer(4, false).unwrap();
+        let base_hashes = prompt.view().block_hashes_for_indexer(4, 0).unwrap();
         prompt.lora_name = Some("dynamo-lora-legacy-alias".into());
-        let expected_hashes = prompt.view().block_hashes_for_indexer(4, false).unwrap();
+        let expected_hashes = prompt.view().block_hashes_for_indexer(4, 0).unwrap();
         assert_ne!(expected_hashes, base_hashes);
         let mut operation = lease_operation(prompt.view(), "accounting", true);
         operation.return_routing_hashes = true;
@@ -1977,7 +2039,7 @@ async fn uncached_selection_stays_uncached_after_queue_refresh_deadline() {
         8
     );
     let input = prompt();
-    let block_hashes = input.view().block_hashes_for_indexer(4, false).unwrap();
+    let block_hashes = input.view().block_hashes_for_indexer(4, 0).unwrap();
     let entry = core.entry(&default_key()).unwrap();
     assert!(entry.indexer.supports_overlap_refresh());
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -4232,9 +4294,10 @@ fn hint_config(worker_type: &str, endpoints: &[(u32, &str)]) -> SelectionWorkerC
         data_parallel_size: endpoints.len().max(1) as u32,
         max_num_batched_tokens: None,
         total_kv_blocks: None,
+        max_num_seqs: None,
         cache_owner_capacity_blocks: None,
         stable_routing_id: None,
-        is_eagle: None,
+        lookahead_tokens: None,
         taints: HashSet::new(),
         topology_domains: HashMap::new(),
         kv_transfer_domain: None,

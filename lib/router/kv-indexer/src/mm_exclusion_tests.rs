@@ -387,7 +387,7 @@ fn eagle_overlap_token_is_classified_with_the_preceding_block() {
             hashes(
                 &after_overlap[..=BLOCK],
                 BlockHashOptions {
-                    is_eagle: Some(true),
+                    lookahead_tokens: Some(1),
                     ..Default::default()
                 }
             )[0],

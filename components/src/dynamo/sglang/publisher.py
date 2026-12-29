@@ -35,13 +35,18 @@ from dynamo.common.utils.prometheus import (
 )
 from dynamo.llm import KvEventPublisher, WorkerMetricsPublisher
 from dynamo.runtime import Endpoint
-from dynamo.sglang._compat import override_server_args, sglang_mm_routing_mode
+from dynamo.sglang._compat import (
+    override_server_args,
+    resolved_server_args,
+    sglang_mm_routing_mode,
+)
 from dynamo.sglang._disagg import SGLANG_WORKER_GROUP_ID_KEY, get_sglang_worker_group_id
 from dynamo.sglang.args import Config
 from dynamo.sglang.capacity import (
     kv_event_block_size,
     kv_metrics_block_values,
     local_dp_rank_bounds,
+    local_fpm_rank_groups,
     publishes_kv_events,
 )
 from dynamo.sglang.gateway import (
@@ -63,7 +68,9 @@ def set_forward_pass_metrics_worker_id(
     server_args, generate_endpoint: Endpoint
 ) -> None:
     """Inject the endpoint instance identity and IPC path into SGLang before engine init."""
-    if not getattr(server_args, "enable_forward_pass_metrics", False):
+    if not getattr(
+        resolved_server_args(server_args), "enable_forward_pass_metrics", False
+    ):
         return
 
     import tempfile
@@ -492,20 +499,13 @@ class DynamoSglangPublisher:
             )
             return []
 
-        # FPM uses per-scheduler IPC endpoints suffixed by dp_rank.
-        # Unlike KV events (per-request, routed), every scheduler emits FPM
-        # independently — subscribe to all local DP ranks.
-        dp_ranks = range(*local_dp_rank_bounds(self.server_args))
-
         relays = []
-        for dp_rank in dp_ranks:
-            zmq_ep = f"{ipc_name}.{dp_rank}"
-            relay = FpmEventRelay(
-                endpoint=self.generate_endpoint,
-                zmq_endpoint=zmq_ep,
+        for ranks in local_fpm_rank_groups(self.server_args):
+            sockets = [f"{ipc_name}.{rank}" for rank in ranks]
+            relay = FpmEventRelay.for_ranks(
+                self.generate_endpoint, ranks.start, sockets
             )
             relays.append(relay)
-            logging.info(f"FPM relay for dp_rank={dp_rank} subscribing to {zmq_ep}")
         self.fpm_relays = relays
         return self.fpm_relays
 

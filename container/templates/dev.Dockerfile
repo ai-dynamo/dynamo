@@ -383,9 +383,9 @@ RUN --mount=type=bind,source=./container/deps/requirements.dev.txt,target=/tmp/r
     export UV_CACHE_DIR=/root/.cache/uv UV_GIT_LFS=1 UV_HTTP_TIMEOUT=300 UV_HTTP_RETRIES=5 && \
     # Git LFS init (needed for requirements with lfs=true); folded in to save a layer.
     git lfs install && \
-    # Keep the runtime's huggingface-hub and protobuf, as container/Dockerfile.test does.
-    "${VIRTUAL_ENV}/bin/python" -c 'import importlib.metadata as m, sys; have = {(d.metadata.get("Name") or "").lower().replace("_", "-") for d in m.distributions()}; print("\n".join(f"{p}=={m.version(p)}" for p in sys.argv[1:] if p in have))' \
-        huggingface-hub protobuf > /tmp/image-constraints/constraints.txt && \
+    # Keep the runtime's huggingface-hub and protobuf, and don't upgrade its numpy, as container/Dockerfile.test does.
+    "${VIRTUAL_ENV}/bin/python" -c 'import importlib.metadata as m, sys; have = {(d.metadata.get("Name") or "").lower().replace("_", "-") for d in m.distributions()}; print("\n".join(p + ("<=" if p == "numpy" else "==") + m.version(p) for p in sys.argv[1:] if p in have))' \
+        huggingface-hub protobuf numpy > /tmp/image-constraints/constraints.txt && \
     CONSTRAINT_ARGS="--constraint /tmp/image-constraints/constraints.txt" && \
 {% if device == "xpu" and framework == "sglang" %}
     uv pip install ${CONSTRAINT_ARGS} \

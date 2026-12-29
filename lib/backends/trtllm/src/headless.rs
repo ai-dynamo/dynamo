@@ -177,6 +177,7 @@ pub(crate) async fn relay(
                     mm_request_cache_scope: false,
                     idempotent_stores,
                     recurrent_groups: None,
+                    hash_lookahead_tokens: None,
                     recovery: None,
                 }),
                 leader_config.enable_local_indexer,
