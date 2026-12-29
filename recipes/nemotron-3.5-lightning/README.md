@@ -15,10 +15,11 @@ TensorRT-LLM recipes.
 | Backend | Hardware | Deployment modes | Speculative decoding |
 |---|---|---|---|
 | vLLM | H100, H200, B200, GB200 | Aggregate and selected 1P/1D disaggregated | MTP, DFlash, DSpark; NVFP4 on H100/H200 and BF16 on B200/GB200 |
+| vLLM | GB300 | [Single aggregate worker](vllm/README.md#gb300) | BF16 base with NVFP4 DSpark or built-in MTP |
 | TensorRT-LLM | H100, H200, B200, GB200 | Aggregate | None, MTP; NVFP4 on H100/H200 and BF16 on B200/GB200 |
 
 The NVFP4 recipes are organized as `vllm/{agg,disagg}-{hardware}-{specdec}` and
-`trtllm/agg-{hardware}[-{specdec}]`. B200 and GB200 recipes use BF16 weights
+`trtllm/agg-{hardware}[-{specdec}]`. B200, GB200 and GB300 recipes use BF16 base weights
 and include `-bf16` in the recipe directory and Kubernetes resource names.
 
 ## Repository layout
@@ -38,12 +39,17 @@ for the complete per-platform inventory and runtime configuration.
 1. Dynamo Platform and the `DynamoGraphDeployment` CRD installed on the target
    Kubernetes cluster.
 2. A namespace with access to the required GPU nodes.
-3. A Hugging Face secret named `hf-token-secret` with access to the target and
-   draft-model repositories.
+3. The H100, H200, B200 and GB200 download Jobs require `hf-token-secret`.
+   For GB300, the secret is optional for the public checkpoints.
 4. An image-pull secret when required by the cluster. Replace
    `your-image-pull-secret` in a manifest with the local secret name.
 
 ## Quick start
+
+For GB300, follow the [single-GPU deployment](vllm/README.md#gb300) and
+[agentic benchmark](perf/README.md#gb300). Skip the B200 commands below.
+
+### B200 example
 
 Create the shared model cache and populate it with the target and draft models:
 
@@ -88,6 +94,22 @@ EOF
 
 ## Model cache
 
+### GB300
+
+Use only [model-download-gb300.yaml](model-cache/model-download-gb300.yaml) for GB300.
+The `lightning-gb300-download` Job pins the two snapshots used for the replay.
+
+| Checkpoint | Revision |
+| --- | --- |
+| [BF16 base](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/tree/a9904d24bcc1d289a1950fa9d2b978c47cf903b9) | `a9904d24bcc1d289a1950fa9d2b978c47cf903b9` |
+| [NVFP4 DSpark draft](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4-DSpark/tree/6d127b50ecd98562cea85d0087680b7d86091fb0) | `6d127b50ecd98562cea85d0087680b7d86091fb0` |
+
+If the existing cache points to different revisions, use a separate Dynamo
+namespace with its own `shared-model-cache` PVC. Reuse the populated PVC when
+switching profiles. The serving pods load the checkpoints offline.
+
+### H100, H200, B200 and GB200
+
 [`model-cache/model-download.yaml`](model-cache/model-download.yaml) downloads:
 
 - `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4`
@@ -104,6 +126,6 @@ checkpoint you intend to retain.
 - H100 and H200 DFlash recipes use the NVFP4 DFlash checkpoint.
 - B200 and GB200 recipes use the BF16 base checkpoint with BF16 DFlash or
   DSpark drafts where applicable.
-- GB200 recipes require ARM-node scheduling.
+- GB200 and GB300 recipes require ARM-node scheduling.
 - Disaggregated vLLM recipes keep prefill and decode speculative-decoding
   settings aligned so NIXL cache metadata remains compatible.
