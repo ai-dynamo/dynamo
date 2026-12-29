@@ -325,12 +325,20 @@ pub async fn poll_load<F, S>(
     let mut ticks = interval(policy.interval);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut stale_at = Instant::now() + policy.staleness_limit;
+    let mut last_error: Option<DynamoError> = None;
     let mut warned = false;
     loop {
         let result = tokio::select! {
             biased;
             _ = shutdown.cancelled() => return,
             _ = tokio::time::sleep_until(stale_at) => {
+                let reason = last_error
+                    .map(|error| error.to_string())
+                    .unwrap_or_else(|| "no GetLoad failure completed".to_owned());
+                tracing::warn!(
+                    error = %reason.escape_debug(),
+                    "GetLoad samples went stale; withdrawing worker"
+                );
                 lost.cancel();
                 return;
             }
@@ -339,18 +347,22 @@ pub async fn poll_load<F, S>(
         match result {
             Ok(snapshots) => {
                 stale_at = Instant::now() + policy.staleness_limit;
+                last_error = None;
                 warned = false;
                 for snapshot in snapshots {
                     publisher.publish(snapshot.dp_rank, snapshot);
                 }
             }
-            Err(error) => match policy.logging {
-                LoadPollLogging::Silent => {}
-                LoadPollLogging::Plain => log_poll_failure(&error, &mut warned),
-                LoadPollLogging::Escaped => {
-                    log_poll_failure(error.to_string().escape_debug(), &mut warned)
+            Err(error) => {
+                match policy.logging {
+                    LoadPollLogging::Silent => {}
+                    LoadPollLogging::Plain => log_poll_failure(&error, &mut warned),
+                    LoadPollLogging::Escaped => {
+                        log_poll_failure(error.to_string().escape_debug(), &mut warned)
+                    }
                 }
-            },
+                last_error = Some(error);
+            }
         }
     }
 }
