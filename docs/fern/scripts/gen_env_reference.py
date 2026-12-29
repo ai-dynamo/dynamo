@@ -28,9 +28,7 @@ DEFAULT_SOURCE = REPO_ROOT / "lib" / "env-names" / "src" / "lib.rs"
 # Deliberately outside reference/general/: that directory is shared
 # across released doc versions, and this registry snapshot must stay
 # frozen with the release it was generated from.
-DEFAULT_OUTPUT = (
-    SCRIPT_DIR.parent / "pages" / "reference" / "environment-variables.mdx"
-)
+DEFAULT_OUTPUT = SCRIPT_DIR.parent / "pages" / "reference" / "environment-variables.mdx"
 
 # Registry entries that are not user-settable environment variables.
 # Prefixes are building blocks for generated names, ``OUT_DIR`` is set by
