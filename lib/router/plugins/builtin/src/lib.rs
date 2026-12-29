@@ -5,7 +5,7 @@
 //!
 //! Routing hosts always link the default, the routing modes, and the linear policy through
 //! `default_registry`, so every host can select the cost function that was the default before
-//! two-tier. The optional custom catalog adds `kvcr`, the named two-tier, and ThunderAgent
+//! two-tier. The optional custom catalog adds `kvcr`, the named two-tier, SITA, and ThunderAgent
 //! providers through `register`. The default itself uses the same public candidate inputs and scorer/picker
 //! dispatch as external policies. Sequence tracking, eligibility, and admission remain in
 //! dynamo-kv-router.
@@ -14,6 +14,7 @@ mod duru;
 mod linear;
 mod output_length;
 pub mod router_modes;
+mod sita;
 mod sticky_min_load;
 mod thunderagent;
 mod two_tier_cost_fn;
@@ -71,6 +72,7 @@ pub fn register(registry: &mut RouterPluginRegistry) -> Result<(), RouterPluginR
     // The router's built-in hints run under kvcr by default, so they register with it.
     registry.register_builtin_hint_policies()?;
     sticky_min_load::register(registry)?;
+    sita::register(registry)?;
     two_tier_cost_fn::register(registry, None)?;
     thunderagent::register(registry)?;
     duru::register(registry)?;
@@ -189,6 +191,42 @@ worker_selection:
     type: dynamo-sticky-min-load
     parameters:
       max_idle_secs: 600
+"#,
+        );
+        let factory = resolved
+            .unwrap()
+            .expect("a configured instance resolves to a factory");
+        let partition = RoutingPartitionRef::new("model", "default");
+        for worker_type in [
+            WorkerType::Aggregated,
+            WorkerType::Prefill,
+            WorkerType::Decode,
+        ] {
+            factory(WorkerSelectionPolicyContext::new(
+                &SelectionConfig::from(&config),
+                worker_type,
+                partition,
+            ));
+        }
+    }
+
+    /// The documented SITA instance resolves, parameters included, for every role.
+    #[test]
+    fn resolves_sita_yaml() {
+        let (config, resolved) = resolve(
+            r#"
+worker_selection:
+  aggregated:
+    type: dynamo-sita
+    parameters:
+      boundary_1: 1024
+      boundary_2: 8192
+      small_band_share: 0.5
+      spill_threshold: 0.85
+      score_load_gamma: 1.2
+      overlap_score_credit: 1.0
+  prefill: dynamo-sita
+  decode: dynamo-sita
 "#,
         );
         let factory = resolved

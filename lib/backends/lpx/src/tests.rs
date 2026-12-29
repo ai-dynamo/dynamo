@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 
 use crate::engine::{LpxEngine, LpxEngineOptions};
 use crate::model::DiscoveredEngine;
+use crate::pb;
 
 mod convert;
 mod engine;
@@ -108,6 +109,18 @@ fn decode_request() -> PreprocessedRequest {
     request
 }
 
+fn namespaced_decode_request(namespace: Option<&str>) -> (PreprocessedRequest, pb::KvOptions) {
+    let mut request = decode_request();
+    request.routing_mut().cache_namespace = namespace.map(str::to_owned);
+    let prefill = request.prefill_result.as_ref().unwrap();
+    let kv = pb::KvOptions {
+        session: Some(crate::handoff::decode_session(prefill).expect("valid handoff")),
+        cache_salt: namespace.filter(|ns| !ns.is_empty()).map(str::to_owned),
+        ..Default::default()
+    };
+    (request, kv)
+}
+
 /// One connection, retried at an interval the CLI cannot express.
 fn transport() -> GrpcTransportConfig {
     GrpcTransportConfig {
@@ -124,6 +137,18 @@ fn discovered(mode: DisaggregationMode) -> DiscoveredEngine {
         .expect("the fake is accepted")
 }
 
+fn model_with_cache_salt(supported: bool) -> pb::ModelInfo {
+    let mut model = fake::model_info();
+    let generation = model.generation.get_or_insert_default();
+    generation.supports_cache_salt = Some(supported);
+    model
+}
+
+fn discovered_with_cache_salt(mode: DisaggregationMode, supported: bool) -> DiscoveredEngine {
+    let model = model_with_cache_salt(supported);
+    DiscoveredEngine::check(fake::server_info(mode), model, mode).expect("the fake is accepted")
+}
+
 /// An engine in `mode` for `server` that skipped the bootstrap, as if it
 /// had passed, and started.
 async fn started(server: &FakeServer, mode: DisaggregationMode) -> LpxEngine {
@@ -135,6 +160,15 @@ async fn started(server: &FakeServer, mode: DisaggregationMode) -> LpxEngine {
         discovered,
         engine_config,
     );
+    engine.start(0).await.expect("start");
+    engine
+}
+
+async fn discover_and_start(server: &FakeServer, mode: DisaggregationMode) -> LpxEngine {
+    let mut options = options(&server.endpoint);
+    options.worker.disaggregation_mode = mode;
+    options.transport = transport();
+    let (engine, _) = discover(options).await.expect("discover");
     engine.start(0).await.expect("start");
     engine
 }
