@@ -1335,7 +1335,7 @@ fn log_prefill_failure(error: &anyhow::Error) {
             tracing::debug!(%error, "Remote prefill cancelled");
         }
         PrefillDispatchErrorClass::AtCapacity => {
-            tracing::warn!(%error, "request rejected by prefill worker (at capacity)");
+            tracing::warn!(%error, "prefill request rejected due to insufficient capacity");
         }
         PrefillDispatchErrorClass::Failed => {
             tracing::error!(%error, "Remote prefill failed, failing request");

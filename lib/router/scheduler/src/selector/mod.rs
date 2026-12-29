@@ -985,13 +985,7 @@ fn select_with_policy<C: WorkerConfigLike>(
                 .then_some(max_raw_cached_tokens as usize),
         )),
         Err(SelectionFailure::NoCandidates) => None,
-        Err(SelectionFailure::AllFiltered) => {
-            return Err(KvSchedulerError::AllEligibleWorkersFiltered);
-        }
-        Err(SelectionFailure::Policy(
-            dynamo_worker_selection::WorkerSelectionPolicyError::NoCapacity,
-        )) => return Err(KvSchedulerError::AllEligibleWorkersOverloaded),
-        Err(SelectionFailure::Policy(error)) => return Err(error.into()),
+        Err(failure) => return Err(failure.into()),
     };
     finish_selection(&source, policy.worker_label(), picked)
 }

@@ -604,6 +604,9 @@ impl From<dynamo_worker_selection::SelectionFailure> for KvSchedulerError {
         match failure {
             SelectionFailure::NoCandidates => Self::NoEndpoints,
             SelectionFailure::AllFiltered => Self::AllEligibleWorkersFiltered,
+            SelectionFailure::Policy(WorkerSelectionPolicyError::NoCapacity) => {
+                Self::AllEligibleWorkersOverloaded
+            }
             SelectionFailure::Policy(error) => Self::WorkerSelectionPolicy(error),
         }
     }
@@ -636,6 +639,22 @@ impl From<dynamo_admission::ClassificationError> for KvSchedulerError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_failure_distinguishes_exhausted_capacity_from_policy_errors() {
+        use dynamo_worker_selection::SelectionFailure;
+
+        let exhausted = SelectionFailure::Policy(WorkerSelectionPolicyError::NoCapacity);
+        assert!(matches!(
+            KvSchedulerError::from(exhausted),
+            KvSchedulerError::AllEligibleWorkersOverloaded
+        ));
+        let failed = SelectionFailure::Policy(WorkerSelectionPolicyError::failed("bad policy"));
+        assert!(matches!(
+            KvSchedulerError::from(failed),
+            KvSchedulerError::WorkerSelectionPolicy(WorkerSelectionPolicyError::Failed(_))
+        ));
+    }
 
     fn request_with_decode_load(
         isl_tokens: usize,
