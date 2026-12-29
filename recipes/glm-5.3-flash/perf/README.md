@@ -34,19 +34,26 @@ The targets are TTFT p50 below 5,000 ms and AIPerf Gen TPS/user p50 of at least 
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | GB300 | 1 × TP4 | 56 | 3493 | 0 | 51.61 | 633.62 | 243.37 |
 
-This run met both p50 targets.
+**Both p50 targets passed** across 3,493 valid requests with zero errors. Aggregate output reached 2,534.48 tok/s.
 
 AIPerf recorded server completion counts for all 3,493 requests. Its separate `output_token_count` metric covered 951 requests. Use `total_usage_completion_tokens` for the full count and `output_token_throughput` for the aggregate rate.
 
-Use a dedicated namespace for this deployment. Provide a writable
-`shared-model-cache` PVC for the tokenizer, trace and results. The helper and the
+Use a dedicated namespace per deployment. The model weights live in the worker Pod.
+For the tokenizer, trace and results, reuse a writable `shared-model-cache` PVC or
+create the [12 GiB claim](gb300-cache.yaml) below. The example uses the default
+StorageClass. For local storage, use a class with `WaitForFirstConsumer` and ensure
+an existing claim is accessible on the frontend node. The helper and the
 CPU-only Job run on the frontend node so they can share a ReadWriteOnce volume.
-Reserve another 8 CPU cores and 32 GiB of memory for the Job. Run from the
+Both tolerate the GPU and ARM64 `NoSchedule` taints. Reserve another 8 CPU cores and 32 GiB of memory for the Job. Run from the
 repository root with the same Kubernetes context and `NAMESPACE` as the deployment.
 
 ```bash
 PERF=recipes/glm-5.3-flash/sglang/agg-gb300-agentic/perf
 TRACE=64k_400_90kv_agent_new_noschedule_short_15perc.jsonl
+CLAIM=$(kubectl -n "$NAMESPACE" get pvc shared-model-cache --ignore-not-found -o name) &&
+  if [ -z "$CLAIM" ]; then
+    kubectl -n "$NAMESPACE" create -f recipes/glm-5.3-flash/perf/gb300-cache.yaml
+  fi
 git lfs pull --include="recipes/kimi-k2.6/perf/traces/$TRACE"
 kubectl apply -n "$NAMESPACE" -f "$PERF/helper.yaml"
 kubectl wait -n "$NAMESPACE" --for=condition=Ready pod/glm53-perf-helper --timeout=300s
@@ -59,16 +66,27 @@ Check the SHA-256 against [Trace and load settings](#trace-and-load-settings).
 Submit the GB300 overlay once in place of the base Job.
 
 ```bash
-kubectl apply -n "$NAMESPACE" -k recipes/glm-5.3-flash/sglang/agg-gb300-agentic/perf
-kubectl logs -n "$NAMESPACE" --pod-running-timeout=5m -f job/glm53-flash-bench
-kubectl wait -n "$NAMESPACE" --for=condition=Complete job/glm53-flash-bench --timeout=21600s
+kubectl create -n "$NAMESPACE" -k recipes/glm-5.3-flash/sglang/agg-gb300-agentic/perf
+kubectl wait -n "$NAMESPACE" --for=create pod -l job-name=glm53-flash-bench --timeout=5m
+kubectl wait -n "$NAMESPACE" --for=condition=Ready pod -l job-name=glm53-flash-bench --timeout=15m
+kubectl logs -n "$NAMESPACE" -f job/glm53-flash-bench
+kubectl wait -n "$NAMESPACE" --for=condition=Complete job/glm53-flash-bench --timeout=6h
 ```
 
-Copy the artifacts before cleanup. For a repeat run, set `ARTIFACT_DIR` to a
-fresh directory and reset the worker and frontend caches.
+Each benchmark Pod writes to a directory named with its UID. Copy the results
+before cleanup. The commands leave the PVC intact. For another run, reset
+the worker and frontend caches and repeat the GB300 steps in this section.
 
 ```bash
-kubectl cp -n "$NAMESPACE" glm53-perf-helper:/model-cache/aiperf-artifacts/gb300-c56 ./gb300-sglang-c56
+POD_UID=$(kubectl -n "$NAMESPACE" get pod -l job-name=glm53-flash-bench -o jsonpath='{.items[0].metadata.uid}')
+RESULT_DIR=$(mktemp -d "./gb300-sglang-c56.XXXXXXXX")
+kubectl cp -n "$NAMESPACE" "glm53-perf-helper:/model-cache/aiperf-artifacts/gb300-c56-$POD_UID" "$RESULT_DIR"
+ls "$RESULT_DIR/profile_export_aiperf.json"
+```
+
+After verifying the exported report, remove the Job, Service, ConfigMap and helper.
+
+```bash
 kubectl delete -n "$NAMESPACE" -k "$PERF"
 kubectl delete -n "$NAMESPACE" -f "$PERF/helper.yaml"
 ```

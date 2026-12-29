@@ -34,18 +34,17 @@ Video input is unavailable in the SGLang disaggregated recipe because frontend d
 
 ### GB300 SGLang aggregated
 
-Use one ARM64 node with four free GB300 GPUs connected by NVLink and labeled `nvidia.com/gpu.product=NVIDIA-GB300`. The TP4 worker requests 16 CPU cores and 768 GiB of host memory, including room for HiCache and the memory-backed weight cache. The frontend requests 4 cores and 16 GiB. Provide access to the GLM-specific SGLang runtime, PyPI and Hugging Face.
+Use one ARM64 node with four free GB300 GPUs connected by NVLink and labeled `nvidia.com/gpu.product=NVIDIA-GB300`. The TP4 worker requests 16 CPU cores and 768 GiB of host memory, including room for HiCache and the memory-backed weight cache. The frontend requests 4 cores and 16 GiB. Both components tolerate GPU and ARM64 `NoSchedule` taints. Provide access to the GLM-specific SGLang runtime, PyPI and Hugging Face.
 
-An init container downloads the pinned RadixArk NVFP4 checkpoint into a 224 GiB memory-backed volume. Replacing the worker Pod downloads it again. The deployment uses intra-node communication without a ComputeDomain. The benchmark uses a separate PVC for the trace and results.
+An init container downloads the pinned RadixArk NVFP4 checkpoint into a 224 GiB memory-backed volume. Replacing the worker Pod downloads it again. The deployment uses intra-node communication without a ComputeDomain. Only the benchmark needs a PVC for the tokenizer, trace and results.
 
-Run from the repository root with `NAMESPACE` set to an existing Dynamo namespace.
-Stop the watch after both components are ready.
+Run from the repository root with `NAMESPACE` set to a dedicated namespace on a cluster with the Dynamo operator installed. The public checkpoint needs no token secret.
 
 ```bash
 DGD=glm53-flash-sglang-agg-gb300
 RECIPE=recipes/glm-5.3-flash/sglang/agg-gb300-agentic
 kubectl apply -n "$NAMESPACE" -f "$RECIPE/deploy-gb300.yaml"
-kubectl get dgd "$DGD" -n "$NAMESPACE" -w
+kubectl wait -n "$NAMESPACE" --for=condition=Ready "dgd/$DGD" --timeout=3h
 ```
 
 ```bash
@@ -121,7 +120,7 @@ kubectl wait --for=condition=Complete job/glm53-flash-nvfp4-model-download \
   -n "$NAMESPACE" --timeout=7200s
 ```
 
-The Job populates the Hugging Face cache under `/shared-model-cache`. All SGLang
+The Job populates the Hugging Face cache under `/shared-model-cache`. B200 and GB200
 workers resolve `--model-path RadixArk/GLM-5.3-Flash-NVFP4` and the pinned
 `--revision` from that cache with offline mode enabled.
 Frontends obtain model metadata from workers and do not mount the cache.
