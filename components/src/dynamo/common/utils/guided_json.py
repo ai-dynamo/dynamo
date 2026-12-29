@@ -56,7 +56,7 @@ def admits_only_empty_object(schema: Any) -> bool:
 
 
 # Keywords holding subschemas; literal keywords such as ``const`` are skipped.
-# Mirrors ``rebase_schema_refs`` in lib/llm/src/protocols/openai/tools.rs.
+# Mirrors ``rebase_schema_refs`` in lib/frontend/protocols/src/openai/tools.rs.
 _SCHEMA_MAP_KEYWORDS = frozenset(
     {
         "$defs",
@@ -127,7 +127,9 @@ def build_required_tool_schema(
     tools: Iterable[tuple[str, dict[str, Any] | None]],
     parallel_tool_calls: bool | None,
 ) -> dict[str, Any]:
-    """Build the ``tool_choice="required"`` JSON schema for an array of calls.
+    """Build a JSON schema requiring calls to one or more eligible tools.
+
+    For a named SGLang choice the caller passes only the selected tool.
 
     ``tools`` holds ``(name, parameters)`` pairs. Nesting a parameter document
     under ``items.anyOf[i].properties.parameters`` would leave its local
@@ -136,7 +138,7 @@ def build_required_tool_schema(
     document that has local references or ``$defs`` therefore moves to
     ``$defs.tool_{i}`` with its references rebased onto that root; any other
     document stays inline. The callers' parameter dicts are not modified.
-    Port of ``build_required_schema`` in lib/llm/src/protocols/openai/tools.rs.
+    Port of ``build_required_schema`` in lib/frontend/protocols/src/openai/tools.rs.
 
     Raises ``ValueError`` when a tool's ``$defs`` is not an object.
     """

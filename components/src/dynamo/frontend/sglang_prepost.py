@@ -21,7 +21,6 @@ from sglang.srt.entrypoints.openai.protocol import (
 from sglang.srt.function_call.core_types import ToolCallItem
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
-from sglang.srt.function_call.utils import get_json_schema_constraint
 from sglang.srt.parser.reasoning_parser import GptOssDetector, ReasoningParser
 from xgrammar import StructuralTag, StructuralTagItem
 
@@ -558,17 +557,6 @@ def _with_thinking_template_kwargs(
     return request
 
 
-def _call_with_optional_parallel_tool_calls(
-    func: Any,
-    *args: Any,
-    parallel_tool_calls: Any,
-) -> Any:
-    """Call SGLang helpers across versions with/without parallel_tool_calls."""
-    if _callable_accepts_kwarg(func, "parallel_tool_calls"):
-        return func(*args, parallel_tool_calls=parallel_tool_calls)
-    return func(*args)
-
-
 def _call_structure_constraint(
     func: Any,
     *args: Any,
@@ -743,35 +731,26 @@ def build_tool_call_guided_decoding(
         if named_closed_zero_arg_tool(request) is not None:
             return {"regex": r"\{\}"}
 
-        if not is_named_choice:
-            # SGLang's builder nests each parameter document without rebasing
-            # its local $refs and merges every tool's $defs into one map.
-            try:
-                return {
-                    "json": build_required_tool_schema(
-                        (
-                            (tool.function.name, tool.function.parameters)
-                            for tool in sglang_tools
-                        ),
-                        parallel_tool_calls=parallel_tool_calls,
-                    )
-                }
-            except ValueError as exc:
-                raise InvalidArgument(str(exc)) from exc
+        # SGLang nests parameter documents without rebasing their local $refs.
+        forced_tools = sglang_tools
+        if is_named_choice:
+            name = sglang_tool_choice.function.name
+            selected = next((t for t in sglang_tools if t.function.name == name), None)
+            if selected is None:
+                raise InvalidArgument(f"tool_choice names unknown function {name!r}")
+            forced_tools = [selected]
 
-        # get_json_schema_constraint branches on isinstance(tool_choice,
-        # ToolChoice) for the named-function case — passing our raw dict
-        # would silently fall through and return None, disabling guided
-        # decoding and letting the model omit required fields.
-        constraint = (
-            "json_schema",
-            _call_with_optional_parallel_tool_calls(
-                get_json_schema_constraint,
-                sglang_tools,
-                sglang_tool_choice,
+        try:
+            schema = build_required_tool_schema(
+                (
+                    (tool.function.name, tool.function.parameters)
+                    for tool in forced_tools
+                ),
                 parallel_tool_calls=parallel_tool_calls,
-            ),
-        )
+            )
+        except ValueError as exc:
+            raise InvalidArgument(str(exc)) from exc
+        return {"json": schema}
     return _serialize_tool_constraint(constraint)
 
 

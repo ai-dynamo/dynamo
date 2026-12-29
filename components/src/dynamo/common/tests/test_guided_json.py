@@ -159,7 +159,7 @@ _PLAIN_PARAMETERS = {
 
 
 # Mirrors required_choice_preserves_local_references_without_defs in
-# lib/llm/src/protocols/openai/tools.rs.
+# lib/frontend/protocols/src/openai/tools.rs.
 @pytest.mark.parametrize(
     ("parameters", "reference_path", "target"),
     [
