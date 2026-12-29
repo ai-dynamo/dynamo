@@ -64,6 +64,18 @@ class ProfilerOperationalConfig:
     dry_run: bool = DEFAULT_DRY_RUN
     current_phase: ProfilingPhase = field(default=ProfilingPhase.Initializing)
 
+    def __post_init__(self) -> None:
+        if self.prefill_interpolation_granularity <= 0:
+            raise ValueError(
+                "prefill_interpolation_granularity must be a positive integer, "
+                f"got {self.prefill_interpolation_granularity}"
+            )
+        if self.decode_interpolation_granularity <= 0:
+            raise ValueError(
+                "decode_interpolation_granularity must be a positive integer, "
+                f"got {self.decode_interpolation_granularity}"
+            )
+
 
 # ---------------------------------------------------------------------------
 # Helpers
