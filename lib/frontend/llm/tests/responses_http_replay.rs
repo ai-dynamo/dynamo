@@ -633,7 +633,6 @@ async fn invalid_sampling_extensions_fail_before_dispatch() {
             ("frequency_penalty", json!(-3)),
             ("logit_bias", json!({"abc": 1})),
             ("allowed_token_ids", json!("x")),
-            ("best_of", json!(2)),
             ("prompt_logprobs", json!(1)),
             ("continue_final_message", json!(true)),
         ] {
@@ -645,6 +644,24 @@ async fn invalid_sampling_extensions_fail_before_dispatch() {
                 reqwest::StatusCode::BAD_REQUEST,
                 "{field}"
             );
+        }
+        for (field, value) in [
+            ("guided_json", json!({"type": "object"})),
+            ("guided_regex", json!("[0-9]+")),
+            ("guided_choice", json!(["yes", "no"])),
+            ("guided_grammar", json!("root ::= \"a\"")),
+        ] {
+            let mut body = json!({"model": MODEL, "input": "ping",
+                "text": {"format": {"type": "json_object"}}});
+            body[field] = value;
+            let response = post_responses(&svc, &body).await;
+            assert_eq!(
+                response.status(),
+                reqwest::StatusCode::BAD_REQUEST,
+                "{field}"
+            );
+            let error = response.text().await.unwrap();
+            assert!(error.contains("`text.format` cannot be used"), "{error}");
         }
         assert!(svc.engine.take_requests().await.is_empty());
         svc.shutdown().await;

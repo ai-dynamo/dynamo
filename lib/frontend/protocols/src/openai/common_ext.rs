@@ -90,7 +90,10 @@ pub struct CommonExt {
     pub skip_special_tokens: Option<bool>,
 
     /// Number of log probabilities to return per prompt token.
+    /// Runtime-rejected on `/v1/responses`. Hidden from the shared OpenAPI
+    /// schema so Responses does not advertise it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(ignore)]
     #[builder(default, setter(strip_option))]
     pub prompt_logprobs: Option<u32>,
 
@@ -119,13 +122,15 @@ pub struct CommonExt {
 
 /// Schema-only view of common extensions for the chat endpoint.
 ///
-/// The runtime type remains `CommonExt`. Its shared schema omits these two
-/// fields because completions rejects them; the chat request must expose them.
+/// The runtime type remains `CommonExt`. Its shared schema omits these
+/// fields because another endpoint rejects them; the chat request must expose them.
 #[derive(ToSchema)]
 #[allow(dead_code)]
 pub(crate) struct ChatCommonExt {
     #[serde(flatten)]
     common: CommonExt,
+    /// Number of log probabilities to return per prompt token.
+    prompt_logprobs: Option<u32>,
     /// Append the assistant generation prompt after the last message.
     /// Defaults to true when omitted or null. Incompatible with
     /// `continue_final_message=true`; set this explicitly to false to continue.
@@ -135,6 +140,16 @@ pub(crate) struct ChatCommonExt {
     /// Any final message role can be continued. Requires an explicit
     /// `add_generation_prompt=false`; omission or null defaults that flag to true.
     continue_final_message: Option<bool>,
+}
+
+/// Schema-only view of common extensions for the completions endpoint.
+#[derive(ToSchema)]
+#[allow(dead_code)]
+pub(crate) struct CompletionCommonExt {
+    #[serde(flatten)]
+    common: CommonExt,
+    /// Number of log probabilities to return per prompt token.
+    prompt_logprobs: Option<u32>,
 }
 
 pub(crate) fn extract_guided_decoding_options(

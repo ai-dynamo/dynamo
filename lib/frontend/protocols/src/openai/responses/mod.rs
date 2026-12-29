@@ -2588,12 +2588,15 @@ mod tests {
 
     #[test]
     fn unknown_fields_are_rejected_and_client_metadata_is_not() {
+        use crate::openai::validate::validate_no_unsupported_fields_with_ignore;
+
         let convert = |field: &str, value: serde_json::Value| {
             let mut body = serde_json::json!({"model": "test-model", "input": "hi"});
             body[field] = value;
             let req: NvCreateResponse = serde_json::from_value(body).unwrap();
             let chat_req: NvCreateChatCompletionRequest = req.try_into().unwrap();
-            chat_req.validate_with_max_top_logprobs(20)
+            // The explicit policy keeps the test independent of the environment.
+            validate_no_unsupported_fields_with_ignore(&chat_req.unsupported_fields, false)
         };
         for field in METADATA_FIELDS {
             convert(field, serde_json::json!({"thread_id": "t"})).unwrap();

@@ -6176,7 +6176,16 @@ pub fn validate_responses_fields(request: &NvCreateResponse) -> Result<(), Error
     if let Some(text) = &request.inner.text {
         use dynamo_frontend_protocols::openai::responses::convert_text_format;
         if let Some(response_format) = convert_text_format(text) {
-            validate::validate_response_format(&Some(response_format)).map_err(invalid_request)?;
+            let response_format = Some(response_format);
+            validate::validate_response_format(&response_format).map_err(invalid_request)?;
+            // The response echoes `text.format`, so another constraint must not replace it.
+            validate::validate_response_format_conflicts(&response_format, &request.common)
+                .map_err(|_| {
+                    invalid_request(
+                        "`text.format` cannot be used together with `guided_json`, \
+                         `guided_regex`, `guided_choice`, or `guided_grammar`",
+                    )
+                })?;
         }
     }
 

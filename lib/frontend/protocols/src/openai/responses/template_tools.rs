@@ -653,6 +653,11 @@ impl NvCreateChatCompletionRequest {
         parsers: ConfiguredParsers<'_>,
     ) -> Result<serde_json::Value, serde_json::Error> {
         let mut value = serde_json::to_value(self)?;
+        // The named passthrough fields (`stop_token_ids`, ...) are not serialized
+        // with the request; add them at the top level, as the client sent them.
+        for (key, field) in self.passthrough_extra_fields() {
+            value[key] = field.clone();
+        }
         if let Some((history, result_indices)) = self
             .python_positional_tool_history(parsers)
             .map_err(serde::ser::Error::custom)?

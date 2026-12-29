@@ -13,7 +13,7 @@ use crate::ValidateRequest;
 use super::{
     ContentProvider, OpenAIOutputOptionsProvider, OpenAISamplingOptionsProvider,
     OpenAIStopConditionsProvider,
-    common_ext::{CommonExt, CommonExtProvider},
+    common_ext::{CommonExt, CommonExtProvider, CompletionCommonExt},
     validate,
     worker::{self, OutputOptionsProvider, SamplingOptionsProvider, StopConditionsProvider},
 };
@@ -34,6 +34,7 @@ pub struct NvCreateCompletionRequest {
     pub inner: dynamo_protocols::types::CreateCompletionRequest,
 
     #[serde(flatten)]
+    #[schema(value_type = CompletionCommonExt)]
     pub common: CommonExt,
 
     #[serde(skip_serializing_if = "Option::is_none")]

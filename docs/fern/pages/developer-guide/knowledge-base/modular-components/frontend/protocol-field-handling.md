@@ -180,7 +180,8 @@ Chat completion, completion, and Responses requests capture extra top-level fiel
 map named `unsupported_fields`. The name describes the capture mechanism, not the final admission
 decision. A small named set is accepted and validated for downstream handling. Other fields are
 rejected by default. When `DYN_IGNORE_OPENAI_FE_UNSUPPORTED_FIELDS` is truthy, those other fields
-are ignored and dropped; the switch does not enable general forwarding. See the
+are ignored and dropped; the switch does not enable general forwarding. Responses requests treat a
+null unknown field as omitted. See the
 [frontend configuration reference](../../../../reference/components/frontend-configuration.mdx)
 for the exact switch behavior.
 
