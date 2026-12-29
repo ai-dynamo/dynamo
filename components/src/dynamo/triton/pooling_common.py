@@ -51,9 +51,8 @@ CONTROL_DTYPES: Final[dict[int, Any]] = {
     TYPE_STRING: np.object_,
 }
 
-# Control fields the wire always carries, with the value that means unset.
-# ``priority`` is ``i64`` with ``#[serde(default)]`` and no
-# ``skip_serializing_if``, so serde always emits it (default 0).
+# Control fields the wire always carries, with the value that means unset:
+# serde always emits ``priority`` (``i64``, default 0).
 CONTROL_WIRE_DEFAULTS: Final[dict[str, Any]] = {"priority": 0}
 
 
@@ -496,8 +495,7 @@ class PoolingWorkerHandlerBase(ABC):
             task_label=self.task_label,
         )
         # Triton BYTES input: object array of bytes-strings with shape [N, 1]
-        # when the model is batchable (max_batch_size > 0), else [N]. Each
-        # control tensor takes the same shape, one value per prompt.
+        # when the model is batchable (max_batch_size > 0), else [N].
         arr = np.array([[s.encode()] for s in prompts], dtype=object)
         if not self._batched:
             arr = arr.reshape(-1)

@@ -243,9 +243,8 @@ class TestInitAndResolve:
             )
 
     def test_resolves_control_inputs_at_startup(self) -> None:
-        # Beside optional STRING controls, the text input is the required
-        # STRING input. Only optional dims=[1] inputs of a type a JSON value
-        # can fill are controls; other optional inputs are allowed and unsent.
+        # The required STRING input is the text input. Only optional dims=[1]
+        # inputs a JSON value can fill are controls; others stay unsent.
         _, handler = _make_handler(
             inputs=[("TEXT", _STRING, [1]), *_CONTROL_INPUTS]
             + [("ids", _DT.TYPE_INT32, [-1]), ("scale", _DT.TYPE_FP16, [1])],
@@ -630,10 +629,8 @@ class TestValidation:
         ],
     )
     def test_undeclared_control_rejected(self, field: str, value: Any) -> None:
-        # Silently dropping a control the model does not declare would let a
-        # client send ``truncate_prompt_tokens=128`` and get a full-length
-        # classification back. Reject with 400 (ValueError ->
-        # BackendError::InvalidArgument in the Rust binding) before inference.
+        # Dropping an undeclared control would silently ignore, for example,
+        # ``truncate_prompt_tokens``; reject it with 400 before inference.
         model, handler = _make_handler()
         with pytest.raises(ValueError, match=f"does not accept '{field}'"):
             _run(handler, {"input": "x", field: value})
