@@ -14,7 +14,6 @@
 # limitations under the License.
 ---
 # Experimental aggregated TRT-LLM non-speculative deployment for Nemotron 3.5 Lightning BF16 on 1x GB300.
-# Runs the checkpoint without speculative decoding.
 apiVersion: v1
 kind: ConfigMap
 metadata:

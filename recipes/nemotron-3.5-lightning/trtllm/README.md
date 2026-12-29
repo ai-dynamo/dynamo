@@ -88,7 +88,7 @@ Run the [GB300 benchmark](../perf/README.md#gb300-tensorrt-llm) with the default
 
 ## Quick start
 
-For GB300, follow the [deployment steps above](#gb300). The following example uses B200.
+### B200 example
 
 ```bash
 export NAMESPACE=your-namespace

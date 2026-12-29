@@ -46,9 +46,10 @@ for the complete per-platform inventory and runtime configuration.
 
 ## Quick start
 
-For GB300, choose [vLLM](vllm/README.md#gb300) or its
-[benchmark](perf/README.md#gb300), or [TensorRT-LLM](trtllm/README.md#gb300) and its
-[benchmark](perf/README.md#gb300-tensorrt-llm).
+For GB300, follow the [vLLM](vllm/README.md#gb300) or
+[TensorRT-LLM](trtllm/README.md#gb300) steps, then run the matching
+[vLLM benchmark](perf/README.md#gb300) or
+[TensorRT-LLM benchmark](perf/README.md#gb300-tensorrt-llm).
 
 ### B200 example
 
