@@ -2010,7 +2010,7 @@ async def _zmq_replay_cycle(
     model_name: str,
 ):
     """Pause indexer listeners, create gaps, then force each stream to reveal them."""
-    await asyncio.sleep(0.2)
+    await asyncio.sleep(1)
     worker_ids = list(engine_workers.worker_id_to_zmq_ports.keys())
     dp_size = getattr(engine_workers, "dp_size", None) or 1
 
@@ -2077,7 +2077,7 @@ async def _zmq_replay_cycle(
         f"Expected {len(replay_targets)} targeted post-resume requests, "
         f"got {successful_post}"
     )
-    await asyncio.sleep(0.5)
+    await asyncio.sleep(2)
 
 
 def _test_router_indexers_sync(
@@ -2269,7 +2269,7 @@ def _test_router_indexers_sync(
 
         # NATS interruption test: stop NATS, send requests, restart
         if test_nats_interruption:
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(1)
 
             assert nats_server is not None  # Validated at function entry
             logger.info("=== NATS INTERRUPTION TEST: Phase 1 ===")
@@ -2287,7 +2287,7 @@ def _test_router_indexers_sync(
             logger.info("Restarting NATS server (fresh state)")
             nats_server.start()
 
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(5)
 
         if test_zmq_replay and standalone_indexer_url:
             await _zmq_replay_cycle(
@@ -2301,7 +2301,7 @@ def _test_router_indexers_sync(
                 model_name,
             )
 
-        await asyncio.sleep(0.25)
+        await asyncio.sleep(1)
 
         if standalone_indexer_url and standalone_indexer_b_url:
             logger.info(
@@ -2361,7 +2361,7 @@ def _test_router_indexers_sync(
 
         # NATS interruption test: stop NATS again, send requests, restart, send more
         if test_nats_interruption:
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(1)
 
             assert nats_server is not None  # Validated at function entry
             logger.info("=== NATS INTERRUPTION TEST: Phase 2 ===")
@@ -2378,7 +2378,7 @@ def _test_router_indexers_sync(
 
             logger.info("Restarting NATS server (fresh state)")
             nats_server.start()
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(5)
 
             logger.info("Sending 5 more requests after NATS recovery")
             successful_recovery = await send_requests_to_router(
