@@ -30,6 +30,7 @@ use crate::{
     routing_host::{
         PrefillDispatch, ResponseItemOutcome, cancelled_error, classification_failure,
         classifier_abort_error, classifier_failure_response, classify_response_item,
+        dispatch_staged_decode,
     },
     session_affinity::{AffinityTarget, SessionAffinityMode},
     worker_set_target::{RouterTargetState, WorkerSetTarget, WorkerSetTargetId},
@@ -1170,10 +1171,6 @@ impl PrefillRouter {
         }
         tracing::debug!("Prefill completed, proceeding to decode");
 
-        // Background Prefill releases this barrier after its routing attribution.
-        {
-            let _decode_permit = tracker.set_phase(RequestPhase::Decode).await;
-        }
         let mut decode_req = into_decode_request(req, outcome);
         if let Some(priority) = backend_priority {
             decode_req.routing_mut().priority = Some(priority);
@@ -1203,21 +1200,27 @@ impl PrefillRouter {
             (true, true) => PrefillNeed::BeforeFirst,
         };
         let migration_state = decode_req.migration_state.clone();
-        let decode = next.generate(context.map(|_| decode_req));
-        let decode_result = match completion {
-            Some(completion) => {
-                completion
-                    .forward_decode(
-                        decode,
-                        engine_ctx,
-                        output,
-                        (handoff != EncoderHandoff::MustConsume).then_some(prefill_engine_ctx),
-                        migration_state,
-                    )
-                    .await
+        let decode_result = dispatch_staged_decode(engine_ctx.as_ref(), async move {
+            // Background Prefill releases this barrier after its routing attribution.
+            drop(tracker.set_phase(RequestPhase::Decode).await);
+            let request = context.map(|_| decode_req);
+            match completion {
+                Some(completion) => {
+                    let ctx = request.context();
+                    completion
+                        .forward_decode(
+                            next.generate(request),
+                            ctx,
+                            output,
+                            (handoff != EncoderHandoff::MustConsume).then_some(prefill_engine_ctx),
+                            migration_state,
+                        )
+                        .await
+                }
+                None => next.generate(request).await,
             }
-            None => decode.await,
-        };
+        })
+        .await;
         drive_lifecycle(decode_result, request_lifecycle, lifecycle_retry_state)
     }
 

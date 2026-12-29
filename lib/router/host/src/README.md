@@ -304,6 +304,9 @@ newer booking that reused the same request id and worker.
   staged for it. The stages it still runs share one `CleanupBudget`, which starts the first
   time a stage sees the stopped context. When the budget runs out, the stage gives up and logs
   that the staged blocks will sit until they expire.
+  If the disconnected caller drops the pending handoff, the prefill router continues it
+  in the background. The route keeps its original budget. The same timeout also bounds
+  the entire background task, including the wait for prefill routing attribution.
 - A request that took the conditional bypass reached decode without staged KV, so it cancels
   normally.
 - Encoder handoffs retain the caller's context. For producers advertising

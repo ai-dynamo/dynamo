@@ -43,6 +43,9 @@ use std::{
 use tokio::time::timeout;
 use tokio_util::codec::FramedRead;
 
+#[path = "common/batch_handoff.rs"]
+mod batch_handoff;
+
 #[path = "common/request_metrics.rs"]
 mod request_metrics;
 

@@ -136,6 +136,7 @@ dynamo-discovery = { workspace = true, features = ["testing"] }
 dynamo-frontend-protocols = { workspace = true, features = ["testing"] }
 dynamo-preprocessor = { workspace = true, features = ["testing"] }
 dynamo-kv-router = { workspace = true, features = ["testing"] }
+dynamo-router-host = { workspace = true, features = ["testing"] }
 dynamo-runtime = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }
 criterion = { version = "0.5", features = ["html_reports"] }

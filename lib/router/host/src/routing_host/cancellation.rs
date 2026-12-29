@@ -6,6 +6,7 @@ use std::{future::Future, pin::Pin, sync::Mutex, time::Duration};
 // `tokio::time::Instant` rather than the std type so the budget is measured on
 // the same clock as the `tokio::time::timeout` that consumes it.
 use tokio::time::Instant;
+use tracing::Instrument;
 
 use dynamo_runtime::{
     error::{DynamoError, ErrorType},
@@ -41,6 +42,58 @@ impl CleanupBudget {
         let mut started = self.started.lock().unwrap();
         let start = *started.get_or_insert_with(Instant::now);
         CLEANUP_DISPATCH_TIMEOUT.saturating_sub(start.elapsed())
+    }
+}
+
+/// Keep polling the same handoff if a disconnected caller drops its generate
+/// future. Only remote prefill creates this obligation. A live caller awaits
+/// inline, and a completed handoff leaves nothing to dispatch in Drop.
+pub(crate) fn dispatch_staged_decode<F: Future + Send + 'static>(
+    context: &dyn AsyncEngineContext,
+    dispatch: F,
+) -> impl Future<Output = F::Output> {
+    let dispatch = Box::pin(dispatch);
+    async move {
+        let mut pending = PendingDecode {
+            context,
+            dispatch: None,
+        };
+        let result = pending.dispatch.insert(dispatch).await;
+        pending.dispatch = None;
+        result
+    }
+}
+
+struct PendingDecode<'a, F: Future + Send + 'static> {
+    context: &'a dyn AsyncEngineContext,
+    dispatch: Option<Pin<Box<F>>>,
+}
+
+impl<F: Future + Send + 'static> Drop for PendingDecode<'_, F> {
+    fn drop(&mut self) {
+        let Some(dispatch) = self.dispatch.take() else {
+            return;
+        };
+        if std::thread::panicking()
+            || !(self.context.is_stopped() || self.context.is_client_disconnected())
+        {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        // The in-progress route retains its original CleanupBudget. Also bound
+        // waits outside those stages, including the prefill phase barrier.
+        let deadline = Instant::now() + CLEANUP_DISPATCH_TIMEOUT;
+        let id = self.context.id().to_owned();
+        runtime.spawn(
+            async move {
+                if tokio::time::timeout_at(deadline, dispatch).await.is_err() {
+                    let _ = cleanup_budget_exhausted(&id, "decode.handoff");
+                }
+            }
+            .in_current_span(),
+        );
     }
 }
 
@@ -200,7 +253,7 @@ mod tests {
 
     use super::{
         CLEANUP_DISPATCH_TIMEOUT, CleanupBudget, StagedKv, await_with_cleanup_policy,
-        cancel_on_stop,
+        cancel_on_stop, dispatch_staged_decode,
     };
     use dynamo_frontend_protocols::request_state::tracker::RequestPhase;
 
@@ -245,6 +298,27 @@ mod tests {
         // Past the deadline the remaining budget saturates at zero rather than
         // wrapping, so a late stage gets no extension.
         assert_eq!(budget.remaining(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn abandoned_staged_handoff_is_bounded_outside_routing_stages() {
+        let context = Controller::new("pending-decode".to_string());
+        let (tx, dropped) = tokio::sync::oneshot::channel::<()>();
+        let mut handoff = Box::pin(dispatch_staged_decode(&context, async move {
+            let _guard = tx;
+            std::future::pending::<()>().await;
+        }));
+        assert!(futures::poll!(&mut handoff).is_pending());
+        context.kill();
+        let start = tokio::time::Instant::now();
+        drop(handoff);
+        // The paused clock advances to the task's deadline. Dropping the sender
+        // early or keeping it past the budget both fail this check.
+        tokio::time::timeout(CLEANUP_DISPATCH_TIMEOUT + Duration::from_secs(1), dropped)
+            .await
+            .expect("abandoned handoff outlived its budget")
+            .unwrap_err();
+        assert!(start.elapsed() >= CLEANUP_DISPATCH_TIMEOUT);
     }
 
     #[tokio::test]

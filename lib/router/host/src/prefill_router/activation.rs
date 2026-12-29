@@ -935,7 +935,20 @@ impl PrefillRouter {
         }
     }
 
-    #[cfg(test)]
+    /// Install an in-process prefill host without starting discovery or transport.
+    #[cfg(feature = "testing")]
+    pub fn set_test_host(&self, endpoint: &Endpoint, router: Arc<RoutingHost>) {
+        self.set_test_binding(Some(Arc::new(PrefillBinding {
+            target_id: WorkerSetTarget::Legacy(endpoint.clone()).id(),
+            endpoint_id: endpoint.id(),
+            router,
+            prefill_router_mode: RouterMode::RoundRobin,
+            encoder_result_requires_prefill: false,
+            owns_request_classifier: false,
+        })));
+    }
+
+    #[cfg(any(test, feature = "testing"))]
     pub(super) fn set_test_binding(&self, binding: Option<Arc<PrefillBinding>>) {
         let _target = self.target.lock();
         if let Some(binding) = &binding {

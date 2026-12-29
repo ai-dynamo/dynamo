@@ -12,8 +12,8 @@ homepage.workspace = true
 repository.workspace = true
 
 [features]
-# Exports the test-only handles that dynamo-discovery's tests use.
-testing = []
+# Test-only handles used by discovery and HTTP integration tests.
+testing = ["dynamo-session-affinity/testing"]
 
 [dependencies]
 # repo

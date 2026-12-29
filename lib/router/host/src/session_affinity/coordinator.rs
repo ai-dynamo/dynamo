@@ -206,8 +206,17 @@ impl AffinityCoordinator {
         self.inner.table.wait_for_reaper().await;
     }
 
-    #[cfg(test)]
-    pub(crate) async fn wait_for_initializing_waiter(&self) {
+    /// Keep a session in Initializing until the test drops the returned guard.
+    #[cfg(feature = "testing")]
+    pub async fn hold_initialization(&self, session: &SessionAffinityId) -> impl Drop + use<> {
+        let Hold::Initialize(guard) = self.acquire(session, None).await.unwrap() else {
+            panic!("expected a fresh session");
+        };
+        guard
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn wait_for_initializing_waiter(&self) {
         self.inner.table.wait_for_initializing_waiter().await;
     }
 
