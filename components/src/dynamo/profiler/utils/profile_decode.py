@@ -59,11 +59,8 @@ def _profile_decode_helper(
 
     osl = 500  # not too large to reduce ITL variance, not too small to have stable measurement
 
-    for isl in range(
-        100,
-        max_context_length - osl,
-        (max_context_length - osl) // interpolation_granularity,
-    ):
+    isl_step = max(1, (max_context_length - osl) // interpolation_granularity)
+    for isl in range(100, max_context_length - osl, isl_step):
         max_concurrency = max_kv_tokens // (isl + osl)
         if max_concurrency == 0:
             logger.warning(

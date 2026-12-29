@@ -38,11 +38,8 @@ def _profile_prefill_helper(
         )
         logger.error(error_message)
         raise ValueError(error_message)
-    for isl in range(
-        100,
-        max_context_length,
-        (max_context_length - 100) // interpolation_granularity,
-    ):
+    step = max(1, (max_context_length - 100) // interpolation_granularity)
+    for isl in range(100, max_context_length, step):
         ttft = get_ttft(isl)
         if ttft is not None:
             prefill_isl.append(isl)

@@ -112,3 +112,26 @@ def test_decode_profiling_fails_without_valid_measurements(tmp_path):
             attention_dp_size=1,
         )
     assert not (tmp_path / "raw_data.npz").exists()
+
+
+def test_profile_decode_helper_small_context_range(tmp_path, monkeypatch):
+    sampled = []
+
+    def fake_get_itl_and_thpt_per_gpu(isl, _osl, _num_request):
+        sampled.append(isl)
+        return 5.0, 125.0
+
+    monkeypatch.setattr(profile_decode, "get_num_request_range", lambda *args: [1])
+    monkeypatch.setattr(profile_decode, "plot_decode_3d_surface", lambda *args: None)
+
+    profile_decode._profile_decode_helper(
+        work_dir=str(tmp_path),
+        num_gpus=1,
+        max_kv_tokens=100_000,
+        max_context_length=604,
+        interpolation_granularity=200,
+        get_itl_and_thpt_per_gpu=fake_get_itl_and_thpt_per_gpu,
+        attention_dp_size=1,
+    )
+
+    assert sampled == [100, 101, 102, 103]
