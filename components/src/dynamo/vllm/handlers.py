@@ -324,7 +324,9 @@ class VllmEnginePauseController:
         # checkpoint_restore with no matching prepare.
         if self._prepare_for_process_checkpoint:
             await self._engine_client.checkpoint_prepare()
-        self._asleep_tags = set(_VLLM_SLEEP_TAGS)
+        # Level 0 only pauses scheduling; every memory tag stays awake.
+        scheduling_only = isinstance(level, int) and level < 1
+        self._asleep_tags = set() if scheduling_only else set(_VLLM_SLEEP_TAGS)
         self._is_paused = True
         return True
 

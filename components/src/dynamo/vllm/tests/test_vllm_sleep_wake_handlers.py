@@ -279,6 +279,19 @@ async def test_resume_generation_route_leaves_sleeping_engine_paused():
 
 
 @pytest.mark.asyncio
+async def test_resume_generation_route_resumes_after_level_0_sleep():
+    # Level 0 only pauses scheduling, so no memory is asleep.
+    handler = _make_handler()
+    await handler.sleep({"level": 0})
+    handler._paused = True  # RL pause_generation before a weight update
+
+    result = await handler.resume_generation({})
+
+    assert result == {"status": "ok", "message": "Engine resumed"}
+    handler.engine_client.resume_generation.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_sleep_after_partial_wake_up_sleeps_the_woken_memory():
     handler = _make_handler()
     handler.engine_client.wake_up = AsyncMock(side_effect=[False, True])
@@ -294,7 +307,6 @@ async def test_sleep_after_partial_wake_up_sleeps_the_woken_memory():
     assert handler.engine_client.sleep.await_args_list == [call(2), call(2)]
     handler.generate_endpoint.unregister_endpoint_instance.assert_awaited_once()
 
-    # Asleep again: the next sleep is a no-op, a full wake resumes once.
     assert (await handler.sleep({"level": 2}))["message"] == "Engine already sleeping"
     assert (await handler.wake_up({}))["message"] == "Engine woke"
     handler.engine_client.resume_generation.assert_awaited_once()
@@ -353,7 +365,6 @@ async def test_failed_sleep_after_partial_wake_up_requires_a_full_wake():
     assert (await handler.wake_up({}))["message"] == "Engine woke"
     assert handler.engine_client.wake_up.await_args_list == [call(["weights"]), call()]
 
-    # The next cycle wakes partially again.
     await handler.sleep({"level": 2})
     assert (await handler.wake_up({"tags": ["weights"]}))["is_sleeping"] is True
     handler.engine_client.resume_generation.assert_awaited_once()
