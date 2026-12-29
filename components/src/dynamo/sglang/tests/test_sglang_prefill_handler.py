@@ -579,6 +579,23 @@ _PROBE_HOST_CASES = {
         (FAKE_BOOTSTRAP_HOST, 1234, 17),
         True,
     ),
+    "inner_only_probe_with_real_host": (
+        lambda: {
+            "request": {
+                HEALTH_CHECK_KEY: True,
+                "token_ids": [7, 8],
+                "routing": {},
+                "bootstrap_info": {
+                    "bootstrap_host": "10.0.0.9",
+                    "bootstrap_port": 4321,
+                    "bootstrap_room": 5,
+                },
+            },
+            "sampling_params": {},
+        },
+        (FAKE_BOOTSTRAP_HOST, 4321, 5),
+        True,
+    ),
     "ordinary_router_request": (
         lambda: {
             "request": {
@@ -637,7 +654,9 @@ async def test_prefill_probe_forces_fake_bootstrap_host(monkeypatch, case, nativ
     ) == (host, port, room)
     if probe:
         # The probe relays engine output instead of a handoff.
-        assert all("disaggregated_params" not in chunk for chunk in chunks)
+        assert chunks == [
+            {"meta_info": {"id": "request-id", "finish_reason": {"type": "length"}}}
+        ]
     else:
         assert chunks[0]["disaggregated_params"] == {
             "bootstrap_host": host,
