@@ -580,6 +580,56 @@ async def test_builtin_pipeline_cancels_pending_decode_after_observation_window(
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("inventory_changes", [False, True])
+async def test_builtin_pipeline_invalidates_startup_repeat_between_load_ticks(
+    mode, inventory_changes
+):
+    config = _config(
+        mode,
+        min_endpoint=4,
+        enable_throughput_scaling=False,
+        load_adjustment_interval_seconds=3,
+        load_scale_cooldown_seconds=60,
+        scheduling={"scale_interval_seconds": 1},
+    )
+    adapter = OrchestratorEngineAdapter(config, _caps(), clock=VirtualClock())
+    starting = _counts(ready=4, pending=1, prefill=4)
+    became_ready = _counts(ready=5, pending=0, prefill=4)
+    tick = adapter.initial_tick(start_s=0.0)
+
+    # The first load tick proposes cancellation at t=3. At t=4 a worker
+    # becomes ready, then the original counts return at t=5, before load
+    # scaling runs again at t=6. That new startup must meet the cooldown.
+    for second in range(1, 7):
+        assert tick is not None
+        assert tick.at_s == second
+        assert tick.run_load_scaling is (second % 3 == 0)
+        counts = became_ready if inventory_changes and second == 4 else starting
+        obs = _obs(
+            ready=counts.ready_num_decode,
+            kv=100,
+            prefill=4,
+            decode_requests=1,
+            prefill_queue=500,
+        )
+        effects = await adapter.tick(
+            tick,
+            TickInput(now_s=tick.at_s, worker_counts=counts, fpm_observations=obs),
+        )
+        if second < 6 or inventory_changes:
+            assert effects.scale_to is None, second
+        else:
+            assert effects.scale_to is not None
+            assert effects.scale_to.num_decode == 4
+            assert effects.scale_to.num_prefill is None
+        if second == 6 and inventory_changes:
+            assert effects.diagnostics.load_decision_reason_decode == "scale_cooldown"
+        tick = effects.next_tick
+
+
+@pytest.mark.asyncio
 async def test_builtin_pipeline_keeps_ready_peer_reduction_with_startup_cancellation():
     config = _config(
         prefill_min_endpoint=3,

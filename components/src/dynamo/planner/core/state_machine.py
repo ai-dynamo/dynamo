@@ -615,6 +615,17 @@ class PlannerScalingState(BurstScalingMixin, LoadScalingMixin, ThroughputScaling
         self._decode_scaling_in_progress = counts.decode_scaling_in_progress
         self._pending_num_p = counts.pending_num_prefill
         self._pending_num_d = counts.pending_num_decode
+        if (
+            self._load_startup_cancel is not None
+            and (
+                self._num_p_workers,
+                self._num_d_workers,
+                self._pending_num_p,
+                self._pending_num_d,
+            )
+            != self._load_startup_cancel.inventory
+        ):
+            self._load_startup_cancel = None
         self._burst_observe_inventory()
 
     def _pending_startup(self, component: str) -> int:
