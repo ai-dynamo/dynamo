@@ -24,6 +24,7 @@ struct Mock {
     health_unimplemented: bool,
     server_info_unavailable: Arc<AtomicBool>,
     server_info_failed: Arc<Notify>,
+    server_info_succeeded: Arc<Notify>,
     load_unavailable: Arc<AtomicBool>,
     generate_unavailable: Arc<AtomicBool>,
     model_unavailable_once: Arc<AtomicBool>,
@@ -36,6 +37,7 @@ struct Mock {
     telemetry: bool,
     empty_load: bool,
     missing_used_kv_blocks: bool,
+    full_kv_cache: bool,
 }
 
 #[async_trait::async_trait]
@@ -96,6 +98,7 @@ impl pb::control_server::Control for Mock {
             self.server_info_failed.notify_one();
             return Err(Status::unavailable("mock server is unavailable"));
         }
+        self.server_info_succeeded.notify_one();
         Ok(Response::new(pb::ServerInfo {
             engine_role: pb::EngineRole::Aggregated as i32,
             supported_models: if self.extra_model {
@@ -153,7 +156,8 @@ impl pb::control_server::Control for Mock {
             ranks: include_per_rank
                 .then_some(pb::RankLoadInfo {
                     data_parallel_rank: Some(0),
-                    used_kv_blocks: (!self.missing_used_kv_blocks).then_some(1),
+                    used_kv_blocks: (!self.missing_used_kv_blocks)
+                        .then_some(if self.full_kv_cache { 8 } else { 1 }),
                     total_kv_blocks: Some(8),
                     ..Default::default()
                 })
@@ -775,6 +779,75 @@ async fn server_info_is_probed_with_load_ranks_but_no_publishers() {
     timeout(Duration::from_secs(5), mock.server_info_failed.notified())
         .await
         .expect("GetServerInfo probe runs without snapshot publishing");
+    engine.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn stale_load_clears_while_metadata_keeps_the_worker_alive() {
+    use dynamo_backend_common::SnapshotPublisher;
+    use dynamo_backend_common::metrics::{ComponentGauges, EngineMetrics, TestHierarchy};
+
+    let mock = Mock {
+        health_unimplemented: true,
+        telemetry: true,
+        full_kv_cache: true,
+        ..Default::default()
+    };
+    let endpoint = serve(mock.clone()).await;
+    let engine = OpenEngine::new(endpoint, GrpcTransportConfig::default());
+    engine.start(0).await.unwrap();
+    mock.server_info_succeeded.notified().await;
+    assert!(engine.readiness().is_none());
+
+    let bindings = telemetry::metrics(&engine, engine.connected().unwrap()).unwrap();
+    let metrics = EngineMetrics::from_hierarchy(TestHierarchy::new());
+    let gauges = ComponentGauges::new(&metrics, &bindings.dp_ranks).unwrap();
+    bindings.on_publisher_ready.unwrap()(Arc::new(SnapshotPublisher::new(
+        Arc::new(gauges),
+        Default::default(),
+    )))
+    .unwrap();
+    let registry = metrics.hierarchy().get_metrics_registry();
+    let wait_for_usage = |expected: f32| async move {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let scrape = registry.prometheus_expfmt_combined().unwrap();
+                if scrape.lines().any(|line| {
+                    line.starts_with("dynamo_component_gpu_cache_usage_percent{")
+                        && line
+                            .split_whitespace()
+                            .last()
+                            .and_then(|value| value.parse::<f32>().ok())
+                            == Some(expected)
+                }) {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("expected KV usage is published");
+    };
+    wait_for_usage(1.0).await;
+    mock.load_unavailable.store(true, Ordering::Relaxed);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(20)).await;
+    tokio::time::resume();
+    timeout(
+        Duration::from_secs(5),
+        mock.server_info_succeeded.notified(),
+    )
+    .await
+    .expect("GetServerInfo stays healthy");
+    wait_for_usage(1.0).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(11)).await;
+    tokio::time::resume();
+    wait_for_usage(0.0).await;
+    assert!(!engine.lost.is_cancelled());
+
+    mock.load_unavailable.store(false, Ordering::Relaxed);
+    wait_for_usage(1.0).await;
     engine.cleanup().await.unwrap();
 }
 
