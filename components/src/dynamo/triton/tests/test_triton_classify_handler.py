@@ -37,15 +37,15 @@ _STRING = _DT.TYPE_STRING
 
 # One optional dims=[1] control input per classify control field, covering
 # BOOL, integer and STRING types.
-_CONTROL_INPUTS = [
-    ("use_activation", _DT.TYPE_BOOL, [1]),
-    ("add_special_tokens", _DT.TYPE_BOOL, [1]),
-    ("truncate_prompt_tokens", _DT.TYPE_INT64, [1]),
-    ("truncation_side", _STRING, [1]),
-    ("mm_processor_kwargs", _STRING, [1]),
-    ("cache_salt", _STRING, [1]),
-    ("priority", _DT.TYPE_INT32, [1]),
-]
+_CONTROL_INPUTS = (
+    ("use_activation", _DT.TYPE_BOOL, (1,)),
+    ("add_special_tokens", _DT.TYPE_BOOL, (1,)),
+    ("truncate_prompt_tokens", _DT.TYPE_INT64, (1,)),
+    ("truncation_side", _STRING, (1,)),
+    ("mm_processor_kwargs", _STRING, (1,)),
+    ("cache_salt", _STRING, (1,)),
+    ("priority", _DT.TYPE_INT32, (1,)),
+)
 _CONTROL_NAMES = tuple(name for name, _, _ in _CONTROL_INPUTS)
 
 
