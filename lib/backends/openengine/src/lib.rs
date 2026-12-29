@@ -200,7 +200,16 @@ impl OpenEngine {
             ..Default::default()
         };
         let (kv_ranks, load_ranks, health) = tokio::try_join!(
-            telemetry::kv_ranks(&pool, 1, kv_block_size),
+            async {
+                if server.supported_models.len() > 1 {
+                    tracing::warn!(
+                        "Disabling OpenEngine KV events: the server advertises multiple models and subscriptions cannot filter by model"
+                    );
+                    Ok(Vec::new())
+                } else {
+                    telemetry::kv_ranks(&pool, 1, kv_block_size).await
+                }
+            },
             telemetry::load_ranks(&pool, 1),
             telemetry::health(&pool),
         )?;

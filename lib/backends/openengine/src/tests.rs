@@ -681,6 +681,24 @@ async fn health_load_kv_discovery_and_abort() {
 }
 
 #[tokio::test]
+async fn multi_model_server_does_not_expose_rank_only_kv_sources() {
+    let endpoint = serve(Mock {
+        extra_model: true,
+        telemetry: true,
+        ..Default::default()
+    })
+    .await;
+    let engine = OpenEngine::new(endpoint, GrpcTransportConfig::default());
+    engine.prepare("mock", None).await.unwrap();
+    let config = engine.start(0).await.unwrap();
+    assert_eq!(config.served_model_name.as_deref(), Some("mock"));
+    assert_eq!(config.llm.unwrap().kv_cache_block_size, Some(16));
+    assert_eq!(engine.connected().unwrap().load_ranks, [0]);
+    assert!(engine.kv_event_sources().await.unwrap().is_empty());
+    engine.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn kv_subscription_decodes_store_remove_and_clear() {
     use dynamo_kv_events::event::KvCacheEventData;
 
