@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import os
@@ -1472,25 +1473,41 @@ def is_gemma4_parser_pair(
     )
 
 
+def _append_text_buffer(buf: io.StringIO | None, text: str) -> io.StringIO | None:
+    if not text:
+        return buf
+    if buf is None:
+        buf = io.StringIO()
+    buf.write(text)
+    return buf
+
+
+def _drain_text_buffer(buf: io.StringIO | None) -> str:
+    if buf is None:
+        return ""
+    text = buf.getvalue()
+    buf.close()
+    return text
+
+
 def _reasoning_parser_uses_only_delta(
     reasoning_parser: ReasoningParser | None,
 ) -> bool:
     """Recognize the vLLM reasoning adapter and engine that only consume delta inputs."""
     if not isinstance(reasoning_parser, ParserEngineReasoningAdapter):
         return False
-    if not getattr(reasoning_parser, "engine_based_streaming", False):
+    if not reasoning_parser.engine_based_streaming:
         return False
 
     # The stock adapter forwards history to the engine, whose base method
     # ignores it, and end detection uses has_engine_confirmed_reasoning_end()
     # rather than is_reasoning_end_streaming(current_token_ids, ...).
     # An override at either layer may depend on the history.
-    engine = getattr(reasoning_parser, "_parser_engine", None)
-    engine_streaming = getattr(engine, "extract_reasoning_streaming", None)
+    engine = reasoning_parser._parser_engine
     return (
         getattr(reasoning_parser.extract_reasoning_streaming, "__func__", None)
         is ParserEngineReasoningAdapter.extract_reasoning_streaming
-        and getattr(engine_streaming, "__func__", None)
+        and getattr(engine.extract_reasoning_streaming, "__func__", None)
         is ParserEngine.extract_reasoning_streaming
     )
 
@@ -1680,16 +1697,16 @@ class StreamingPostProcessor:
         # arrive in the same chunk.  The streaming tool parser cannot handle
         # this correctly, so we accumulate text here and fall back to the
         # non-streaming extract_tool_calls() once the buffer is complete.
-        self._tool_text_buffer: list[str] | None = None
+        self._tool_text_buffer: io.StringIO | None = None
         self._pending_tool_opener = ""
         self._dynamo_json_fallback_chunks: dict[int, list[str]] = {}
         # Whole output of a fallback request whose reasoning is split at the end.
         self._dynamo_json_fallback_raw_chunks: dict[int, list[str]] = {}
         # Reasoning and answer text of the buffered non-streaming tool path.
-        self._buffered_reasoning_chunks: list[str] = []
-        self._buffered_content_chunks: list[str] = []
+        self._buffered_reasoning_buf: io.StringIO | None = None
+        self._buffered_content_buf: io.StringIO | None = None
         # Whole output of that path when it falls back to a text split at the end.
-        self._buffered_raw_chunks: list[str] = []
+        self._buffered_raw_buf: io.StringIO | None = None
         # Set when that path falls back to the text split of the whole output.
         self._buffered_text_split = False
 
@@ -2185,13 +2202,22 @@ class StreamingPostProcessor:
         ):
             self._buffered_text_split = True
             if self.previous_text:
-                self._buffered_raw_chunks.append(self.previous_text)
+                self._buffered_raw_buf = _append_text_buffer(
+                    self._buffered_raw_buf, self.previous_text
+                )
                 self.previous_text = ""
+            if self._buffered_reasoning_buf is not None:
+                self._buffered_reasoning_buf.close()
+                self._buffered_reasoning_buf = None
+            if self._buffered_content_buf is not None:
+                self._buffered_content_buf.close()
+                self._buffered_content_buf = None
             self.previous_token_ids = self.previous_token_ids.cleared()
 
         if self._buffered_text_split:
-            if delta_text:
-                self._buffered_raw_chunks.append(delta_text)
+            self._buffered_raw_buf = _append_text_buffer(
+                self._buffered_raw_buf, delta_text
+            )
         elif not self.reasoning_is_done and self.reasoning_parser:
             needs_history = not self._reasoning_parser_uses_only_delta
             current_text = self.previous_text + delta_text if needs_history else ""
@@ -2231,28 +2257,35 @@ class StreamingPostProcessor:
             )
             if split is not None:
                 if split.reasoning:
-                    self._buffered_reasoning_chunks.append(split.reasoning)
+                    self._buffered_reasoning_buf = _append_text_buffer(
+                        self._buffered_reasoning_buf, split.reasoning
+                    )
                 if split.content:
-                    self._buffered_content_chunks.append(split.content)
-        elif delta_text:
-            self._buffered_content_chunks.append(delta_text)
+                    self._buffered_content_buf = _append_text_buffer(
+                        self._buffered_content_buf, split.content
+                    )
+        else:
+            self._buffered_content_buf = _append_text_buffer(
+                self._buffered_content_buf, delta_text
+            )
 
         if not output.finish_reason:
             return None
 
         if self._buffered_text_split and self.reasoning_parser:
+            raw_text = _drain_text_buffer(self._buffered_raw_buf)
+            self._buffered_raw_buf = None
             reasoning, content = self.reasoning_parser.extract_reasoning(
-                "".join(self._buffered_raw_chunks),
+                raw_text,
                 request=self.request_for_sampling,
             )
-            self._buffered_raw_chunks.clear()
             buffered_reasoning = reasoning or ""
             buffered_content = content or ""
         else:
-            buffered_reasoning = "".join(self._buffered_reasoning_chunks)
-            buffered_content = "".join(self._buffered_content_chunks)
-        self._buffered_reasoning_chunks.clear()
-        self._buffered_content_chunks.clear()
+            buffered_reasoning = _drain_text_buffer(self._buffered_reasoning_buf)
+            buffered_content = _drain_text_buffer(self._buffered_content_buf)
+            self._buffered_reasoning_buf = None
+            self._buffered_content_buf = None
 
         saved_reasoning = buffered_reasoning or None
         if not self.request_for_sampling.include_reasoning:
@@ -2401,7 +2434,7 @@ class StreamingPostProcessor:
             self._pending_tool_opener = ""
             markers = self._tool_start_markers()
             if any(delta_text.startswith(marker) for marker in markers):
-                self._tool_text_buffer = []
+                self._tool_text_buffer = io.StringIO()
                 self.previous_text = ""
                 self.previous_token_ids = TokenIdPrefix()
             elif any(marker.startswith(delta_text) for marker in markers):
@@ -2429,13 +2462,13 @@ class StreamingPostProcessor:
         # use the non-streaming extract_tool_calls() once complete.
         # ------------------------------------------------------------------
         if self._tool_text_buffer is not None:
-            self._tool_text_buffer.append(delta_text)
+            self._tool_text_buffer.write(delta_text)
             # Parse once at the end: with multi-token steps (e.g. MTP) a chunk
             # can close one call and open the next, and splitting the response
             # between this parse and the streaming parser drops or re-indexes
             # the later calls.
             if output.finish_reason:
-                buffered_text = "".join(self._tool_text_buffer)
+                buffered_text = _drain_text_buffer(self._tool_text_buffer)
                 self._tool_text_buffer = None
                 delta_message = self._extract_tool_calls_from_text(buffered_text)
             else:
@@ -2521,12 +2554,13 @@ class StreamingPostProcessor:
                     # Tool call markup present — buffer for non-streaming
                     # extraction (streaming parser can't handle the combined
                     # reasoning-end + tool-start in a single chunk).
-                    self._tool_text_buffer = [post_content]
+                    self._tool_text_buffer = io.StringIO()
+                    self._tool_text_buffer.write(post_content)
                     if output.finish_reason:
                         # If finish_reason is already set, this is the final
                         # chunk; parse buffered text now instead of waiting for
                         # a later call that will never happen.
-                        buffered_text = "".join(self._tool_text_buffer)
+                        buffered_text = _drain_text_buffer(self._tool_text_buffer)
                         self._tool_text_buffer = None
                         delta_message = self._extract_tool_calls_from_text(
                             buffered_text,
