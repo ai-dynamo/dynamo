@@ -16,6 +16,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::capacity::{PoolCapacity, ReplicaBound};
 use crate::error::RolloutError;
 
 /// Specification for deploying a physical DynamoGraphDeployment (DGD) backing
@@ -73,6 +74,31 @@ pub trait DeploymentDriver: Send + Sync {
 
     /// Tears down a fully drained or aborted physical DGD.
     async fn teardown_dgd(&self, pool: &PoolKey) -> Result<(), RolloutError>;
+
+    /// Capacity of `pool` as the GPU allocator sees it. Capacity-aware steps
+    /// (`RolloutConfig::capacity`) need it for both pools; drivers that do not
+    /// manage GPU capacity keep the default, `Ok(None)`.
+    async fn pool_capacity(&self, _pool: &PoolKey) -> Result<Option<PoolCapacity>, RolloutError> {
+        Ok(None)
+    }
+
+    /// Places, or releases with `None`, the rollout's bound on `pool`'s
+    /// replica count. The allocator applies it on top of the pool's own
+    /// demand: a floor is requested at the pool's priority (surge), a cap
+    /// gives the difference back for the model's other version (swap).
+    /// The orchestrator calls this only when the bound changes, so an
+    /// allocator must keep reporting `capacity_blocked` for a standing refusal.
+    async fn set_replica_bound(
+        &self,
+        pool: &PoolKey,
+        _bound: Option<ReplicaBound>,
+    ) -> Result<(), RolloutError> {
+        Err(RolloutError::Deployment {
+            pool: pool.to_string(),
+            action: "set_replica_bound",
+            reason: "driver does not manage GPU capacity".to_string(),
+        })
+    }
 }
 
 /// Engine-neutral, open-source renderer producing `DynamoGraphDeployment`

@@ -113,6 +113,16 @@ pub enum RolloutError {
         timeout_ms: u64,
     },
 
+    #[error(
+        "rollout to `{canary_pool}` held at canary weight {canary_weight} for {held_ms}ms: {reason}"
+    )]
+    HoldTimeout {
+        canary_pool: PoolKey,
+        canary_weight: f64,
+        held_ms: u64,
+        reason: String,
+    },
+
     #[error("canary health gate evaluation failed: {reason}")]
     HealthGateError { reason: String },
 
