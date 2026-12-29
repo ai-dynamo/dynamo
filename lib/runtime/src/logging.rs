@@ -812,6 +812,7 @@ pub fn make_system_request_span<B>(req: &Request<B>) -> Span {
         trace_id = trace_parent.trace_id,
         parent_id = trace_parent.parent_id,
         trace_flags = trace_parent.trace_flags,
+        tracestate = trace_parent.tracestate,
         x_request_id = trace_parent.x_request_id,
         request_id = %request_id,
         model = tracing::field::Empty,
@@ -1000,8 +1001,11 @@ pub fn otel_parent_context_from_distributed(
     let mut headers = async_nats::HeaderMap::new();
     headers.insert("traceparent", ctx.create_traceparent());
 
-    if let Some(ref tracestate) = ctx.tracestate {
-        headers.insert("tracestate", tracestate.as_str());
+    // NATS header insertion panics on CR/LF before the propagator can reject the value.
+    if let Some(tracestate) = ctx.tracestate.as_deref()
+        && is_valid_tracestate(tracestate)
+    {
+        headers.insert("tracestate", tracestate);
     }
 
     let (otel_context, _trace_id, _parent_span_id) =
@@ -1028,6 +1032,7 @@ pub fn make_client_request_span(
                 trace_id = ctx.trace_id.as_str(),
                 parent_id = ctx.span_id.as_str(),
                 trace_flags = ctx.trace_flags.as_str(),
+                tracestate = ctx.tracestate.as_deref(),
                 x_request_id = ctx.x_request_id.as_deref(),
             )
         } else {
@@ -1038,6 +1043,7 @@ pub fn make_client_request_span(
                 trace_id = ctx.trace_id.as_str(),
                 parent_id = ctx.span_id.as_str(),
                 trace_flags = ctx.trace_flags.as_str(),
+                tracestate = ctx.tracestate.as_deref(),
                 x_request_id = ctx.x_request_id.as_deref(),
             )
         };
@@ -1094,7 +1100,6 @@ where
             let mut trace_flags: Option<String> = None;
             let mut x_request_id: Option<String> = None;
             let mut request_id: Option<String> = None;
-            let mut tracestate: Option<String> = None;
             let mut visitor = FieldVisitor::default();
             attrs.record(&mut visitor);
 
@@ -1133,10 +1138,11 @@ where
                 }
             }
 
-            // Extract tracestate
-            if let Some(tracestate_input) = visitor.fields.get("tracestate") {
-                tracestate = Some(tracestate_input.to_string());
-            }
+            // A captured context can supply span fields without passing through header extraction.
+            let mut tracestate = visitor
+                .fields
+                .remove("tracestate")
+                .filter(|state| is_valid_tracestate(state));
 
             // Extract x_request_id
             if let Some(x_request_id_input) = visitor.fields.get("x_request_id") {
@@ -2691,7 +2697,7 @@ pub mod tests {
     }
 
     #[test]
-    fn inference_tracestate_requires_a_valid_parent() {
+    fn http_request_tracestate_requires_a_valid_parent() {
         let provider = SdkTracerProvider::builder().build();
         let _interest = crate::test_utils::tracing_interest_guard();
         let _guard = tracing::subscriber::set_default(
@@ -2718,9 +2724,59 @@ pub mod tests {
                     .as_deref(),
                 expected
             );
-            let mut headers = std::collections::HashMap::new();
-            make_inference_request_span(&request)
-                .in_scope(|| inject_trace_headers_into_map(&mut headers));
+            for make_span in [
+                make_inference_request_span::<()>,
+                make_system_request_span::<()>,
+            ] {
+                let mut headers = HashMap::new();
+                make_span(&request).in_scope(|| inject_trace_headers_into_map(&mut headers));
+                assert_eq!(headers.get("tracestate").map(String::as_str), expected);
+            }
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::round_robin("round_robin", None)]
+    #[case::direct("direct", Some("7"))]
+    fn client_request_preserves_valid_tracestate(
+        #[case] operation: &str,
+        #[case] instance_id: Option<&str>,
+    ) {
+        let provider = SdkTracerProvider::builder().build();
+        let _interest = crate::test_utils::tracing_interest_guard();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::registry()
+                .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test")))
+                .with(DistributedTraceIdLayer),
+        );
+        for (state, expected) in [
+            (Some("vendor=opaque"), Some("vendor=opaque")),
+            (Some("a=one, b=two"), Some("a=one, b=two")),
+            (None, None),
+            (Some("a=one,a=two"), None),
+            (Some("vendor=bad\r\nvalue"), None),
+        ] {
+            let parent = DistributedTraceContext {
+                trace_id: "11111111111111111111111111111111".into(),
+                span_id: "2222222222222222".into(),
+                trace_flags: "00".into(),
+                parent_id: Some("3333333333333333".into()),
+                tracestate: state.map(str::to_owned),
+                x_request_id: None,
+                request_id: None,
+            };
+            let span = make_client_request_span(operation, "req", Some(&parent), instance_id);
+            let _enter = span.enter();
+            let client = get_distributed_tracing_context().unwrap();
+            assert_eq!(client.parent_id.as_ref(), Some(&parent.span_id));
+            assert_eq!(client.tracestate.as_deref(), expected);
+
+            let mut headers = HashMap::new();
+            inject_trace_headers_into_map(&mut headers);
+            assert_eq!(
+                headers["traceparent"],
+                format!("00-{}-{}-00", parent.trace_id, client.span_id)
+            );
             assert_eq!(headers.get("tracestate").map(String::as_str), expected);
         }
     }
