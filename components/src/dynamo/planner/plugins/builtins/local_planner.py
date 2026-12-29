@@ -300,6 +300,11 @@ class BuiltinLoadPropose:
     def __init__(self, config: PlannerConfig, state: PlannerScalingState) -> None:
         self._config = config
         self._state = state
+        # Fresh raw KV hit rate from the latest traffic pull (None on a scrape
+        # gap or failure). In mixed mode, traffic is pulled at the throughput
+        # cadence, so this value is retained only within that interval.
+        self._last_traffic_kv_hit_rate: float | None = None
+        self._last_traffic_at_s: float | None = None
 
     async def Propose(self, req: ProposeStageRequest) -> ProposeStageResponse:
         # See BuiltinLoadPredict.Predict for why builtin methods are async.
@@ -348,6 +353,27 @@ class BuiltinLoadPropose:
                 predicted_accept_length=predictions.predicted_accept_length,
             )
 
+        observed_kv_hit_rate: float | None = None
+        if obs is not None and obs.traffic is not None:
+            observed_kv_hit_rate = obs.traffic.kv_hit_rate
+            if self._config.enable_throughput_scaling:
+                self._last_traffic_kv_hit_rate = observed_kv_hit_rate
+                self._last_traffic_at_s = getattr(self._state, "_clock_now_s", None)
+        elif self._config.enable_throughput_scaling:
+            now_s = getattr(self._state, "_clock_now_s", None)
+            if (
+                now_s is not None
+                and self._last_traffic_at_s is not None
+                and self._last_traffic_at_s
+                <= now_s
+                < self._last_traffic_at_s
+                + self._config.throughput_adjustment_interval_seconds
+                - 1e-9
+            ):
+                observed_kv_hit_rate = self._last_traffic_kv_hit_rate
+            else:
+                self._last_traffic_kv_hit_rate = None
+
         decision = self._state.advance_load(
             _fpm_observations(req),
             predicted_kv_hit_rate=(
@@ -356,6 +382,7 @@ class BuiltinLoadPropose:
             predicted_accept_length=(
                 predictions.predicted_accept_length if predictions is not None else None
             ),
+            observed_kv_hit_rate=observed_kv_hit_rate,
         )
         if decision is None:
             return ProposeStageResponse(accept=AcceptResult())

@@ -37,7 +37,6 @@ LOAD_DECISION_STATES = [
     "scale_down_spacing",
     # Throughput scaling next to load scaling.
     "throughput_scale_down",
-    # Bidirectional PD reversal hysteresis and cold-wave prefill protection.
     "scale_down_refused_low_kv_hit_rate",
     "scale_reversal_cooldown",
 ]

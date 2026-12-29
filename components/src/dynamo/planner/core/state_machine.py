@@ -55,6 +55,13 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+class _Unset:
+    """Sentinel distinguishing an omitted argument from explicit ``None``."""
+
+
+_UNSET = _Unset()
+
+
 def normalize_speculative_accept_length(
     accept_length: Optional[float],
     capabilities: WorkerCapabilities,
@@ -196,6 +203,9 @@ class PlannerScalingState(BurstScalingMixin, LoadScalingMixin, ThroughputScaling
             "prefill": float("-inf"),
             "decode": float("-inf"),
         }
+        # Current load tick's fresh KV hit rate for the prefill cold-wave veto
+        # (distinct from ``_last_kv_hit_rate``, which SLA prediction retains).
+        self._current_load_kv_hit_rate: Optional[float] = None
 
         # Diagnostics scratch fields populated by mixins and read by adapters.
         self._diag_estimated_ttft_ms: Optional[float] = None
@@ -302,6 +312,7 @@ class PlannerScalingState(BurstScalingMixin, LoadScalingMixin, ThroughputScaling
         self._load_down_streak = {"prefill": 0, "decode": 0}
         self._load_emitted_from = None
         self._last_scale_down_s = {"prefill": float("-inf"), "decode": float("-inf")}
+        self._current_load_kv_hit_rate = None
         self._request_flow = RequestFlowTracker()
         self._clock_start_s = self._clock_now_s
 
@@ -368,10 +379,16 @@ class PlannerScalingState(BurstScalingMixin, LoadScalingMixin, ThroughputScaling
         *,
         predicted_kv_hit_rate: Optional[float] = None,
         predicted_accept_length: Optional[float] = None,
+        observed_kv_hit_rate: Optional[float] | _Unset = _UNSET,
     ) -> Optional[ScalingDecision]:
         self.observe_runtime_metadata(
             kv_hit_rate=predicted_kv_hit_rate,
             accept_length=predicted_accept_length,
+        )
+        self._current_load_kv_hit_rate = (
+            predicted_kv_hit_rate
+            if isinstance(observed_kv_hit_rate, _Unset)
+            else observed_kv_hit_rate
         )
         self._reconcile_dropped_load_change()
         self._load_gate_pools = set()
@@ -403,6 +420,26 @@ class PlannerScalingState(BurstScalingMixin, LoadScalingMixin, ThroughputScaling
         self._load_emitted_from = None
         if emitted_from is None:
             return
+        if emitted_from.startup_reduction_totals is not None:
+            totals_now = {
+                "prefill": self._num_p_workers + self._pending_num_p,
+                "decode": self._num_d_workers + self._pending_num_d,
+            }
+            expected_now = {
+                "prefill": self._expected_num_p,
+                "decode": self._expected_num_d,
+            }
+            for pool, before_total in emitted_from.startup_reduction_totals.items():
+                if totals_now[pool] < before_total:
+                    return
+                expected = expected_now[pool]
+                if expected is not None and expected < before_total:
+                    return
+            if emitted_from.last_direction is not None:
+                self._load_last_direction = emitted_from.last_direction
+            if emitted_from.last_direction_s is not None:
+                self._load_last_direction_s = emitted_from.last_direction_s
+            return
         if (self._num_p_workers, self._num_d_workers) != (
             emitted_from.ready_prefill,
             emitted_from.ready_decode,
@@ -416,7 +453,8 @@ class PlannerScalingState(BurstScalingMixin, LoadScalingMixin, ThroughputScaling
         ):
             # Still rolling out: the change was accepted.
             return
-        self._load_cooldown_until_s = emitted_from.cooldown_until_s
+        if emitted_from.cooldown_until_s is not None:
+            self._load_cooldown_until_s = emitted_from.cooldown_until_s
         if emitted_from.last_direction is not None:
             self._load_last_direction = emitted_from.last_direction
         if emitted_from.last_direction_s is not None:
