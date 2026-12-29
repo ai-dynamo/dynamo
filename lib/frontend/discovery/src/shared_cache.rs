@@ -1170,7 +1170,7 @@ mod tests {
         let cache = HicacheSharedKvCache::new(runtime_watch_with_config(mooncake_config()));
         let index = Arc::new(SessionPrefixIndexer::new());
         cache.attach_session_prefix_index(Arc::clone(&index));
-        let hashes = [0x1111_u64, 0x2222, 0x3333];
+        let hashes = [0x1111_u64, 0x2222, 0x3333, 0x4444];
         let device = WorkerWithDpRank::new(7, 0);
         index
             .update_session_from_stored_blocks(
@@ -1190,9 +1190,10 @@ mod tests {
             medium: Some("cpu".to_string()),
             session_id: Some("sess-b".to_string()),
         };
+        // A foreign descendant would advance the frontier if the scope check leaked.
         let foreign = MooncakeObjectEvent {
-            object_key: Some(format!("other_{}", key(0x2222))),
-            ..stored(0x2222)
+            object_key: Some(format!("other_{}", key(0x4444))),
+            ..stored(0x4444)
         };
         cache.apply_events(1, vec![stored(0x1111), stored(0x3333), foreign]);
 
