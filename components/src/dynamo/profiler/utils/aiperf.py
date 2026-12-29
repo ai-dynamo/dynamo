@@ -15,6 +15,7 @@
 
 import json
 import logging
+import math
 import os
 import random
 import subprocess
@@ -251,6 +252,14 @@ def get_prefill_ttft(
                 * (AIPERF_PREFILL_BENCHMARK_OSL - 1)
                 * (attn_dp_num_req_ratio - 1)
             )
+            if not math.isfinite(max_ttft) or max_ttft <= 0:
+                logger.warning(
+                    "Skipping DEP prefill sample at ISL %d: the corrected "
+                    "TTFT is not finite and positive (%s ms before averaging)",
+                    isl,
+                    max_ttft,
+                )
+                return None
             return max_ttft / float(attn_dp_num_req_ratio)
         except (KeyError, TypeError, ValueError):
             logger.warning(
