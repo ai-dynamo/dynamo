@@ -56,5 +56,9 @@ patches:
                     value: http://glm53-bench:8000/v1/chat/completions
                   - name: CONCURRENCY
                     value: "56"
+                  - name: POD_UID
+                    valueFrom:
+                      fieldRef:
+                        fieldPath: metadata.uid
                   - name: ARTIFACT_DIR
-                    value: /model-cache/aiperf-artifacts/gb300-c56
+                    value: /model-cache/aiperf-artifacts/gb300-c56-$(POD_UID)
