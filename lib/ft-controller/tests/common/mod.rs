@@ -1249,18 +1249,24 @@ impl Running {
         self.next_matching(Some).await
     }
 
+    fn event_deadline() -> tokio::time::Instant {
+        tokio::time::Instant::now() + Duration::from_secs(10)
+    }
+
+    async fn next_event_until(&mut self, deadline: tokio::time::Instant) -> Event {
+        // timeout_at polls the receiver first, even when the deadline has passed.
+        match tokio::time::timeout_at(deadline, self.events.recv()).await {
+            Ok(Some(event)) if tokio::time::Instant::now() < deadline => event,
+            Ok(None) => panic!("the controller ended: {:?}", (&mut self.task).await),
+            _ => panic!("timed out waiting for a controller event"),
+        }
+    }
+
     /// Waits for the first event `pick` returns something for.
     pub async fn next_matching<T>(&mut self, mut pick: impl FnMut(Event) -> Option<T>) -> T {
-        // StillForming reminders must not extend the wait for a match.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let deadline = Self::event_deadline();
         loop {
-            let next = tokio::time::timeout_at(deadline, self.events.recv())
-                .await
-                .expect("timed out waiting for a controller event");
-            let Some(event) = next else {
-                panic!("the controller ended: {:?}", (&mut self.task).await);
-            };
-            if let Some(found) = pick(event) {
+            if let Some(found) = pick(self.next_event_until(deadline).await) {
                 return found;
             }
         }
@@ -1275,18 +1281,19 @@ impl Running {
     /// Waits for the next recovery; returns the rounds sent on the way.
     pub async fn recovered(&mut self) -> (Vec<RoundRecord>, Recovery) {
         let mut rounds = Vec::new();
-        let recovery = self
-            .next_matching(|event| match event {
+        let mut deadline = Self::event_deadline();
+        loop {
+            match self.next_event_until(deadline).await {
                 Event::RoundSent(record) => {
+                    // Only a new round starts a fresh wait for recovery progress.
                     rounds.push(record);
-                    None
+                    deadline = Self::event_deadline();
                 }
-                Event::Recovered(recovery) => Some(recovery),
+                Event::Recovered(recovery) => return (rounds, recovery),
                 Event::WouldEscalate(reason) => panic!("would escalate: {reason}"),
-                _ => None,
-            })
-            .await;
-        (rounds, recovery)
+                _ => {}
+            }
+        }
     }
 
     /// Waits until the fault clears without any round.
