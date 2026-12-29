@@ -16,12 +16,16 @@ import logging
 import os
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import urlsplit
 
 import numpy as np
 import pytest
 import yaml
 
+from deploy.utils.dynamo_deployment import DynamoDeploymentClient
 from dynamo.profiler.profile_sla import run_profile
+from dynamo.profiler.utils.config_modifiers import CONFIG_MODIFIERS
+from dynamo.profiler.utils.defaults import DYNAMO_RUN_DEFAULT_PORT
 from dynamo.profiler.utils.dgdr_v1beta1_types import (
     BackendType,
     DynamoGraphDeploymentRequestSpec,
@@ -315,16 +319,14 @@ class TestThoroughEdgeCases:
 # ---------------------------------------------------------------------------
 
 
-def _mock_deployment_client():
-    """Create a mock DynamoDeploymentClient that returns immediately."""
-    client = MagicMock()
+def _mock_deployment_client(**kwargs):
+    """Keep the Service URL real while stubbing Kubernetes operations."""
+    client = DynamoDeploymentClient(**kwargs)
+    assert urlsplit(client.get_service_url()).port == DYNAMO_RUN_DEFAULT_PORT
     client.create_deployment = AsyncMock()
     client.wait_for_deployment_ready = AsyncMock()
     client.get_deployment_logs = AsyncMock()
     client.delete_deployment = AsyncMock()
-    client.get_service_url = MagicMock(return_value="http://mock:8000")
-    client.deployment_name = "mock-deployment"
-    client.base_log_dir = "/tmp"
     return client
 
 
@@ -364,7 +366,7 @@ def _make_thorough_patches(backend: str = "trtllm"):
     return [
         patch(
             "dynamo.profiler.thorough.DynamoDeploymentClient",
-            side_effect=lambda **kw: _mock_deployment_client(),
+            side_effect=_mock_deployment_client,
         ),
         patch("dynamo.profiler.thorough.get_prefill_ttft", return_value=50.0),
         patch(
@@ -385,8 +387,6 @@ _THOROUGH_PATCHES = _make_thorough_patches("trtllm")
 
 def _patch_kv_cache_log(backend: str = "trtllm"):
     """Patch get_kv_cache_size_from_dynamo_log on the real config modifier."""
-    from dynamo.profiler.utils.config_modifiers import CONFIG_MODIFIERS
-
     real_modifier = CONFIG_MODIFIERS[backend]
     return patch.object(
         real_modifier, "get_kv_cache_size_from_dynamo_log", return_value=100000
@@ -424,9 +424,15 @@ class TestThoroughMocked:
 
     @pytest.mark.pre_merge
     @pytest.mark.gpu_0
-    def test_thorough_planner_thorough_sweep(self, tmp_path):
+    def test_thorough_planner_thorough_sweep(self, tmp_path, monkeypatch):
         """Case 7b: thorough search + thorough interpolation, fully mocked."""
         dgdr = _load_dgdr(CONFIGS_DIR / "7b_thorough_planner_thorough_sweep.yaml")
+        # The Pod may listen on a different port from the operator-managed Service.
+        monkeypatch.setattr(
+            CONFIG_MODIFIERS["trtllm"],
+            "get_port",
+            lambda config: DYNAMO_RUN_DEFAULT_PORT + 1,
+        )
         ops = _make_ops(tmp_path)
 
         def mock_profile_prefill(work_dir, *args, **kwargs):
@@ -438,7 +444,7 @@ class TestThoroughMocked:
         interp_patches = [
             patch(
                 "dynamo.profiler.interpolation.DynamoDeploymentClient",
-                side_effect=lambda **kw: _mock_deployment_client(),
+                side_effect=_mock_deployment_client,
             ),
             patch(
                 "dynamo.profiler.interpolation.profile_prefill",

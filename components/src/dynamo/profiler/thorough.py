@@ -122,7 +122,6 @@ async def _benchmark_prefill_candidates(
             yaml.dump(candidate.dgd_config, f)
 
         model_name, model_path = config_modifier.get_model_name(candidate.dgd_config)
-        frontend_port = config_modifier.get_port(candidate.dgd_config)
 
         progress_msg = (
             f"Benchmarking prefill candidate {idx}/{total_prefill}: "
@@ -141,7 +140,6 @@ async def _benchmark_prefill_candidates(
             namespace=ops.k8s_namespace,
             base_log_dir=work_dir,
             model_name=model_name,
-            frontend_port=frontend_port,
             deployment_name=candidate.dgd_config["metadata"]["name"],
         )
         deployment_clients.append(client)
@@ -235,7 +233,6 @@ async def _benchmark_decode_candidates(
             yaml.dump(candidate.dgd_config, f)
 
         model_name, model_path = config_modifier.get_model_name(candidate.dgd_config)
-        frontend_port = config_modifier.get_port(candidate.dgd_config)
 
         progress_msg = (
             f"Benchmarking decode candidate {idx}/{total_decode}: "
@@ -254,7 +251,6 @@ async def _benchmark_decode_candidates(
             namespace=ops.k8s_namespace,
             base_log_dir=work_dir,
             model_name=model_name,
-            frontend_port=frontend_port,
             deployment_name=candidate.dgd_config["metadata"]["name"],
         )
         deployment_clients.append(client)

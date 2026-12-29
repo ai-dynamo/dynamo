@@ -137,12 +137,10 @@ async def run_interpolation(
         yaml.dump(prefill_config, f)
 
     logger.info("Using real GPUs for prefill interpolation.")
-    frontend_port = config_modifier.get_port(prefill_config)
     client = DynamoDeploymentClient(
         namespace=ops.k8s_namespace,
         base_log_dir=work_dir,
         model_name=model_name,
-        frontend_port=frontend_port,
         deployment_name=prefill_config["metadata"]["name"],
     )
     deployment_clients.append(client)
@@ -186,12 +184,10 @@ async def run_interpolation(
         yaml.dump(decode_config, f)
 
     logger.info("Using real GPUs for decode interpolation.")
-    frontend_port = config_modifier.get_port(decode_config)
     client = DynamoDeploymentClient(
         namespace=ops.k8s_namespace,
         base_log_dir=work_dir,
         model_name=model_name,
-        frontend_port=frontend_port,
         deployment_name=decode_config["metadata"]["name"],
     )
     deployment_clients.append(client)
