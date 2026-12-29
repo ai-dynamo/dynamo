@@ -120,7 +120,7 @@ type DynamoPoolRelayStatus struct {
 // uses only lowercase letters, digits, and hyphens, and is at most 52 characters.
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
-// +kubebuilder:resource:scope=Namespaced,shortName=dprelay
+// +kubebuilder:resource:scope=Namespaced,shortName={dprelay,dpr}
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
 // +kubebuilder:printcolumn:name="Endpoint",type=string,JSONPath=`.status.endpoint`
 type DynamoPoolRelay struct {
