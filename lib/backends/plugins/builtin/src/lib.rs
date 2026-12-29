@@ -39,6 +39,7 @@ pub fn engine_plugin_registry() -> &'static EnginePluginRegistry {
 /// engine crate into the frontend, which cannot serve it. List it once it supports
 /// `EngineHost::Direct`.
 pub fn register(registry: &mut EnginePluginRegistry) -> Result<(), EnginePluginRegistryError> {
+    dynamo_openai::plugin::register(registry)?;
     dynamo_robot_policy::plugin::register(registry)?;
     dynamo_sglang::plugin::register(registry)?;
     Ok(())
@@ -49,6 +50,23 @@ pub fn default_registry() -> EnginePluginRegistry {
     let mut registry = EnginePluginRegistry::default();
     register(&mut registry).expect("the shipped engine types have distinct names");
     registry
+}
+
+/// Normalize addresses before the host derives instance IDs and checks duplicates.
+/// Catalog engines retain the original gRPC address convention.
+pub fn direct_url(backend: &str, url: &str) -> Result<String, dynamo_backend_common::DynamoError> {
+    if backend == dynamo_openai::plugin::ENGINE_TYPE {
+        return dynamo_openai::normalize_url(url)
+            .map(String::from)
+            .map_err(|e| {
+                dynamo_backend_common::error::invalid_argument(format!("--engine-url: {e}"))
+            });
+    }
+    Ok(
+        dynamo_backend_common::transport::GrpcEndpoint::parse(url, "--engine-url")?
+            .as_str()
+            .to_string(),
+    )
 }
 
 #[cfg(test)]
@@ -63,7 +81,7 @@ mod tests {
             .engine_types()
             .map(str::to_owned)
             .collect();
-        assert_eq!(types, ["policy-scheduler", "sglang"]);
+        assert_eq!(types, ["openai", "policy-scheduler", "sglang"]);
     }
 
     #[test]
@@ -71,8 +89,9 @@ mod tests {
         let registry = default_registry();
         assert_eq!(
             registry.engine_types().collect::<Vec<_>>(),
-            ["policy-scheduler", "sglang"]
+            ["openai", "policy-scheduler", "sglang"]
         );
+        assert_eq!(registry.hosts("openai"), Some(&[EngineHost::Direct][..]));
         assert_eq!(
             registry.hosts("policy-scheduler"),
             Some(&[EngineHost::Direct][..])
