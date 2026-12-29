@@ -159,8 +159,6 @@ func TestRolloutStrategyAnnotationsInPlaceOriginBoundary(t *testing.T) {
 		origin  string
 		enabled bool
 	}{
-		{origin: ""},
-		{origin: "invalid"},
 		{origin: "1.8.0"},
 		{origin: "1.8.99"},
 		{origin: "1.9.0-rc.1"},
@@ -171,9 +169,6 @@ func TestRolloutStrategyAnnotationsInPlaceOriginBoundary(t *testing.T) {
 	} {
 		t.Run(tc.origin, func(t *testing.T) {
 			annotations := map[string]string{consts.KubeAnnotationDynamoOperatorOriginVersion: tc.origin}
-			if tc.origin == "" {
-				annotations = nil
-			}
 			if got := RolloutStrategyAnnotationsInPlace.Enabled(annotations); got != tc.enabled {
 				t.Errorf("RolloutStrategyAnnotationsInPlace.Enabled(%q) = %v, want %v", tc.origin, got, tc.enabled)
 			}

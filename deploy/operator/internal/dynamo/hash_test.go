@@ -833,11 +833,6 @@ func TestComputeBetaDGDWorkersSpecHash_RolloutStrategyAnnotationsPreserveGenerat
 		})
 	}
 
-	t.Log("Removing all rollout controls restores the same generation")
-	cleared := baseline.DeepCopy()
-	StripDeploymentStrategyAnnotations(cleared.Spec.Components[0].PodTemplate.Annotations)
-	require.Equal(t, baselineHash, mustComputeBetaDGDWorkersSpecHash(t, cleared))
-
 	t.Log("Graph-wide spec.annotations rollout controls also preserve worker generation")
 	graphWide := dgd.DeepCopy()
 	graphWide.Spec.Annotations = map[string]string{

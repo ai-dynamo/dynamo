@@ -356,8 +356,6 @@ func KubeTopologySourceAnnotationKeys() []string {
 	}
 }
 
-// KubeDeploymentStrategyAnnotationKeys returns annotations that configure
-// deployment rollout strategy rather than pod template identity.
 func KubeDeploymentStrategyAnnotationKeys() []string {
 	return []string{
 		KubeAnnotationDeploymentStrategy,

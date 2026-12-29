@@ -106,12 +106,15 @@ func ComputeDGDWorkersSpecHash(dgd *v1beta1.DynamoGraphDeployment) (string, erro
 	return hex.EncodeToString(hash[:])[:8], nil
 }
 
+// stripWorkerHashDeploymentStrategyAnnotations removes rollout strategy keys
+// from every generated component template. Callers only invoke it when
+// RolloutStrategyAnnotationsInPlace is enabled, after
+// GenerateDynamoComponentsDeployments has propagated the operator origin
+// annotation onto every template, so template.Annotations remains non-empty.
+// spec must not be nil.
 func stripWorkerHashDeploymentStrategyAnnotations(spec *v1beta1.DynamoComponentDeploymentSpec) {
 	for _, template := range ComponentPodTemplates(&spec.DynamoComponentDeploymentSharedSpec) {
 		StripDeploymentStrategyAnnotations(template.Annotations)
-		if len(template.Annotations) == 0 {
-			template.Annotations = nil
-		}
 	}
 }
 

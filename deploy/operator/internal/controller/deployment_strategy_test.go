@@ -67,47 +67,116 @@ func TestDeploymentStrategyFromAnnotations(t *testing.T) {
 }
 
 func TestGenerateDeployment_RolloutStrategyAnnotationsUpdateStrategyWithoutPodTemplateRollout(t *testing.T) {
-	t.Log("Render a 1.9.0-origin graph-owned worker Deployment with initial rollout controls")
-	makeDGD := func(origin, strategy, maxSurge, maxUnavailable string) *nvidiacomv1beta1.DynamoGraphDeployment {
-		dgd := &nvidiacomv1beta1.DynamoGraphDeployment{
-			Name:      "graph",
-			Namespace: "default",
-			UID:       "graph-uid",
-			Spec: nvidiacomv1beta1.DynamoGraphDeploymentSpec{
-				BackendFramework: "vllm",
-				Components: []nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{
-					{
-						ComponentName: "worker",
-						ComponentType: nvidiacomv1beta1.ComponentTypeWorker,
-						Replicas:      new(int32(3)),
-						PodTemplate: &corev1.PodTemplateSpec{
-							Annotations: map[string]string{
-								"example.com/keep":                                  "yes",
-								KubeAnnotationDeploymentStrategy:                    strategy,
-								KubeAnnotationDeploymentRollingUpdateMaxSurge:       maxSurge,
-								KubeAnnotationDeploymentRollingUpdateMaxUnavailable: maxUnavailable,
-							},
-							Spec: corev1.PodSpec{
-								Containers: []corev1.Container{{
-									Name:  consts.MainContainerName,
-									Image: "worker:1.8.0",
-								}},
-							},
+	t.Log("Define a baseline graph-owned worker DGD and verify rollout strategy transitions across 1.9.0 and 1.8.0 origins")
+	scheme := newDynamoGraphDeploymentControllerTestScheme(t)
+	baseDGD := &nvidiacomv1beta1.DynamoGraphDeployment{
+		Name:      "graph",
+		Namespace: "default",
+		UID:       "graph-uid",
+		Annotations: map[string]string{
+			consts.KubeAnnotationDynamoOperatorOriginVersion: "1.9.0",
+		},
+		Spec: nvidiacomv1beta1.DynamoGraphDeploymentSpec{
+			BackendFramework: "vllm",
+			Components: []nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{
+				{
+					ComponentName: "worker",
+					ComponentType: nvidiacomv1beta1.ComponentTypeWorker,
+					Replicas:      new(int32(3)),
+					PodTemplate: &corev1.PodTemplateSpec{
+						Annotations: map[string]string{
+							"example.com/keep":                                  "yes",
+							KubeAnnotationDeploymentStrategy:                    "RollingUpdate",
+							KubeAnnotationDeploymentRollingUpdateMaxSurge:       "0",
+							KubeAnnotationDeploymentRollingUpdateMaxUnavailable: "1",
+						},
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{{
+								Name:  consts.MainContainerName,
+								Image: "worker:1.8.0",
+							}},
 						},
 					},
 				},
 			},
-		}
-		if origin != "" {
-			dgd.Annotations = map[string]string{
-				consts.KubeAnnotationDynamoOperatorOriginVersion: origin,
-			}
-		}
-		return dgd
+		},
 	}
 
-	renderWorkerDeployment := func(t *testing.T, dgd *nvidiacomv1beta1.DynamoGraphDeployment) (string, *appsv1.Deployment) {
-		t.Helper()
+	steps := []struct {
+		story          string
+		origin         string
+		strategy       string
+		maxSurge       string
+		maxUnavailable string
+		wantStrategy   appsv1.DeploymentStrategy
+		expectStripped bool
+	}{
+		{
+			story:          "Render a 1.9.0-origin graph-owned worker Deployment with initial rollout controls",
+			origin:         "1.9.0",
+			strategy:       "RollingUpdate",
+			maxSurge:       "0",
+			maxUnavailable: "1",
+			wantStrategy: appsv1.DeploymentStrategy{
+				Type: appsv1.RollingUpdateDeploymentStrategyType,
+				RollingUpdate: &appsv1.RollingUpdateDeployment{
+					MaxSurge:       new(intstr.FromInt(0)),
+					MaxUnavailable: new(intstr.FromInt(1)),
+				},
+			},
+			expectStripped: true,
+		},
+		{
+			story:          "Changing max-unavailable and max-surge updates Deployment.Spec.Strategy with identical worker hash and PodTemplate",
+			origin:         "1.9.0",
+			strategy:       "RollingUpdate",
+			maxSurge:       "1",
+			maxUnavailable: "2",
+			wantStrategy: appsv1.DeploymentStrategy{
+				Type: appsv1.RollingUpdateDeploymentStrategyType,
+				RollingUpdate: &appsv1.RollingUpdateDeployment{
+					MaxSurge:       new(intstr.FromInt(1)),
+					MaxUnavailable: new(intstr.FromInt(2)),
+				},
+			},
+			expectStripped: true,
+		},
+		{
+			story:          "Switching strategy to Recreate updates Deployment.Spec.Strategy with identical worker hash and PodTemplate",
+			origin:         "1.9.0",
+			strategy:       "Recreate",
+			maxSurge:       "1",
+			maxUnavailable: "2",
+			wantStrategy:   appsv1.DeploymentStrategy{Type: appsv1.RecreateDeploymentStrategyType},
+			expectStripped: true,
+		},
+		{
+			story:          "Existing 1.8.0-origin DGD preserves rollout strategy annotations on rendered PodTemplate to avoid an upgrade rollout",
+			origin:         "1.8.0",
+			strategy:       "RollingUpdate",
+			maxSurge:       "0",
+			maxUnavailable: "1",
+			wantStrategy: appsv1.DeploymentStrategy{
+				Type: appsv1.RollingUpdateDeploymentStrategyType,
+				RollingUpdate: &appsv1.RollingUpdateDeployment{
+					MaxSurge:       new(intstr.FromInt(0)),
+					MaxUnavailable: new(intstr.FromInt(1)),
+				},
+			},
+			expectStripped: false,
+		},
+	}
+
+	var initialHash string
+	var initialTemplate corev1.PodTemplateSpec
+	for _, step := range steps {
+		t.Log(step.story)
+		dgd := baseDGD.DeepCopy()
+		dgd.Annotations[consts.KubeAnnotationDynamoOperatorOriginVersion] = step.origin
+		dgd.Spec.Components[0].PodTemplate.Annotations[KubeAnnotationDeploymentStrategy] = step.strategy
+		dgd.Spec.Components[0].PodTemplate.Annotations[KubeAnnotationDeploymentRollingUpdateMaxSurge] = step.maxSurge
+		dgd.Spec.Components[0].PodTemplate.Annotations[KubeAnnotationDeploymentRollingUpdateMaxUnavailable] = step.maxUnavailable
+
 		hash, err := dynamo.ComputeDGDWorkersSpecHash(dgd)
 		require.NoError(t, err)
 		dcds, err := dynamo.GenerateDynamoComponentsDeployments(dgd, nil, nil, dynamo.RollingUpdateContext{NewWorkerHash: hash})
@@ -120,7 +189,8 @@ func TestGenerateDeployment_RolloutStrategyAnnotationsUpdateStrategyWithoutPodTe
 			UID:        dgd.UID,
 			Controller: new(true),
 		}}
-		kubeClient := fake.NewClientBuilder().WithScheme(newDynamoGraphDeploymentControllerTestScheme(t)).WithObjects(workerDCD).Build()
+
+		kubeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(workerDCD).Build()
 		reconciler := &DynamoComponentDeploymentReconciler{
 			Client:        kubeClient,
 			Recorder:      events.NewFakeRecorder(10),
@@ -133,49 +203,26 @@ func TestGenerateDeployment_RolloutStrategyAnnotationsUpdateStrategyWithoutPodTe
 		depl, toDelete, err := reconciler.generateDeployment(t.Context(), generateResourceOption{dynamoComponentDeployment: workerDCD})
 		require.NoError(t, err)
 		require.False(t, toDelete)
-		return hash, depl
+		require.Equal(t, step.wantStrategy, depl.Spec.Strategy)
+		require.Equal(t, "yes", depl.Spec.Template.Annotations["example.com/keep"])
+
+		if step.expectStripped {
+			require.NotContains(t, depl.Spec.Template.Annotations, KubeAnnotationDeploymentStrategy)
+			require.NotContains(t, depl.Spec.Template.Annotations, KubeAnnotationDeploymentRollingUpdateMaxSurge)
+			require.NotContains(t, depl.Spec.Template.Annotations, KubeAnnotationDeploymentRollingUpdateMaxUnavailable)
+			if initialHash == "" {
+				initialHash = hash
+				initialTemplate = *depl.Spec.Template.DeepCopy()
+			} else {
+				require.Equal(t, initialHash, hash)
+				require.Equal(t, initialTemplate, depl.Spec.Template)
+			}
+		} else {
+			require.Equal(t, step.strategy, depl.Spec.Template.Annotations[KubeAnnotationDeploymentStrategy])
+			require.Equal(t, step.maxSurge, depl.Spec.Template.Annotations[KubeAnnotationDeploymentRollingUpdateMaxSurge])
+			require.Equal(t, step.maxUnavailable, depl.Spec.Template.Annotations[KubeAnnotationDeploymentRollingUpdateMaxUnavailable])
+		}
 	}
-
-	initialDGD := makeDGD("1.9.0", "RollingUpdate", "0", "1")
-	initialHash, initialDepl := renderWorkerDeployment(t, initialDGD)
-	require.Equal(t, appsv1.DeploymentStrategy{
-		Type: appsv1.RollingUpdateDeploymentStrategyType,
-		RollingUpdate: &appsv1.RollingUpdateDeployment{
-			MaxSurge:       new(intstr.FromInt(0)),
-			MaxUnavailable: new(intstr.FromInt(1)),
-		},
-	}, initialDepl.Spec.Strategy)
-	require.Equal(t, "yes", initialDepl.Spec.Template.Annotations["example.com/keep"])
-	require.NotContains(t, initialDepl.Spec.Template.Annotations, KubeAnnotationDeploymentStrategy)
-	require.NotContains(t, initialDepl.Spec.Template.Annotations, KubeAnnotationDeploymentRollingUpdateMaxSurge)
-	require.NotContains(t, initialDepl.Spec.Template.Annotations, KubeAnnotationDeploymentRollingUpdateMaxUnavailable)
-
-	t.Log("Changing max-unavailable and max-surge updates Deployment.Spec.Strategy with identical worker hash and PodTemplate")
-	updatedDGD := makeDGD("1.9.0", "RollingUpdate", "1", "2")
-	updatedHash, updatedDepl := renderWorkerDeployment(t, updatedDGD)
-	require.Equal(t, initialHash, updatedHash)
-	require.Equal(t, appsv1.DeploymentStrategy{
-		Type: appsv1.RollingUpdateDeploymentStrategyType,
-		RollingUpdate: &appsv1.RollingUpdateDeployment{
-			MaxSurge:       new(intstr.FromInt(1)),
-			MaxUnavailable: new(intstr.FromInt(2)),
-		},
-	}, updatedDepl.Spec.Strategy)
-	require.Equal(t, initialDepl.Spec.Template, updatedDepl.Spec.Template)
-
-	t.Log("Switching strategy to Recreate updates Deployment.Spec.Strategy with identical worker hash and PodTemplate")
-	recreateDGD := makeDGD("1.9.0", "Recreate", "1", "2")
-	recreateHash, recreateDepl := renderWorkerDeployment(t, recreateDGD)
-	require.Equal(t, initialHash, recreateHash)
-	require.Equal(t, appsv1.DeploymentStrategy{Type: appsv1.RecreateDeploymentStrategyType}, recreateDepl.Spec.Strategy)
-	require.Equal(t, initialDepl.Spec.Template, recreateDepl.Spec.Template)
-
-	t.Log("Existing 1.8.0-origin DGD preserves rollout strategy annotations on rendered PodTemplate to avoid an upgrade rollout")
-	legacyDGD := makeDGD("1.8.0", "RollingUpdate", "0", "1")
-	_, legacyDepl := renderWorkerDeployment(t, legacyDGD)
-	require.Equal(t, "RollingUpdate", legacyDepl.Spec.Template.Annotations[KubeAnnotationDeploymentStrategy])
-	require.Equal(t, "0", legacyDepl.Spec.Template.Annotations[KubeAnnotationDeploymentRollingUpdateMaxSurge])
-	require.Equal(t, "1", legacyDepl.Spec.Template.Annotations[KubeAnnotationDeploymentRollingUpdateMaxUnavailable])
 }
 
 func TestGenerateDeployment_StandaloneDCDRolloutStrategyOriginBoundary(t *testing.T) {
@@ -190,6 +237,7 @@ func TestGenerateDeployment_StandaloneDCDRolloutStrategyOriginBoundary(t *testin
 		{name: "unannotated standalone DCD preserves legacy pod template", templateOrigin: "1.9.0", expectStripped: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Log("Build a standalone DCD with rollout controls and test origin annotations")
 			podAnnotations := map[string]string{
 				"example.com/keep":                                  "yes",
 				KubeAnnotationDeploymentStrategy:                    "RollingUpdate",
@@ -221,6 +269,7 @@ func TestGenerateDeployment_StandaloneDCDRolloutStrategyOriginBoundary(t *testin
 				dcd.Annotations = map[string]string{consts.KubeAnnotationDynamoOperatorOriginVersion: tc.objectOrigin}
 			}
 
+			t.Log("Render the standalone Deployment through the DCD reconciler")
 			kubeClient := fake.NewClientBuilder().WithScheme(newDynamoGraphDeploymentControllerTestScheme(t)).WithObjects(dcd).Build()
 			reconciler := &DynamoComponentDeploymentReconciler{
 				Client:        kubeClient,
@@ -231,10 +280,11 @@ func TestGenerateDeployment_StandaloneDCDRolloutStrategyOriginBoundary(t *testin
 					GetSecretsFunc: func(_, _ string) ([]string, error) { return nil, nil },
 				},
 			}
-
 			depl, toDelete, err := reconciler.generateDeployment(t.Context(), generateResourceOption{dynamoComponentDeployment: dcd})
 			require.NoError(t, err)
 			require.False(t, toDelete)
+
+			t.Log("Verify Deployment.Spec.Strategy and origin-gated pod template annotation stripping")
 			require.Equal(t, appsv1.DeploymentStrategy{
 				Type: appsv1.RollingUpdateDeploymentStrategyType,
 				RollingUpdate: &appsv1.RollingUpdateDeployment{

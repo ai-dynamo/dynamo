@@ -335,14 +335,11 @@ func StripDeploymentStrategyAnnotations(annotations map[string]string) {
 // DCDOriginAnnotations returns the authoritative origin-version annotation map
 // for a DCD and its selected role component. Standalone DCDs use their own
 // immutable metadata; graph-owned DCDs use the DGD origin propagated onto the
-// selected pod template.
+// selected pod template. dcd must not be nil.
 func DCDOriginAnnotations(
 	dcd *v1beta1.DynamoComponentDeployment,
 	component *v1beta1.DynamoComponentDeploymentSharedSpec,
 ) map[string]string {
-	if dcd == nil {
-		return nil
-	}
 	if dcd.GetGraphDeploymentController() == nil {
 		return dcd.Annotations
 	}

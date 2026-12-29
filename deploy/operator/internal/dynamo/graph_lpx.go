@@ -19,6 +19,7 @@ import (
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	dynamolpx "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features/compatibility"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/provideroverride"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/semanticenv"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
@@ -156,11 +157,21 @@ func LPXInputRevision(dgd *v1beta1.DynamoGraphDeployment, restart string) (strin
 		return "", err
 	}
 
-	// Canonicalize authored lists on shallow copies; nested templates remain read-only.
+	stripRolloutStrategy := compatibility.RolloutStrategyAnnotationsInPlace.Enabled(dgd.Annotations)
+
+	// Canonicalize authored lists on shallow copies; clone templates only when stripping annotations.
 	canonical := make([]v1beta1.DynamoComponentDeploymentSharedSpec, len(components))
 	for index, component := range components {
 		canonical[index] = *component
+		if stripRolloutStrategy {
+			canonical[index].PodTemplate = stripPodTemplateDeploymentStrategyAnnotations(component.PodTemplate)
+		}
 		canonical[index].Roles = slices.Clone(component.Roles)
+		if stripRolloutStrategy {
+			for roleIndex := range canonical[index].Roles {
+				canonical[index].Roles[roleIndex].PodTemplate = stripPodTemplateDeploymentStrategyAnnotations(canonical[index].Roles[roleIndex].PodTemplate)
+			}
+		}
 		slices.SortFunc(canonical[index].Roles, func(a, b v1beta1.ComponentRoleSpec) int {
 			return strings.Compare(a.Name, b.Name)
 		})
@@ -176,10 +187,14 @@ func LPXInputRevision(dgd *v1beta1.DynamoGraphDeployment, restart string) (strin
 			annotations[key] = value
 		}
 	}
+	specAnnotations := dgd.Spec.Annotations
+	if stripRolloutStrategy {
+		specAnnotations = stripDeploymentStrategyAnnotationsCopy(specAnnotations)
+	}
 	input := lpxInputRevisionPayload{
 		Components:            canonical,
 		Labels:                dgd.Spec.Labels,
-		Annotations:           dgd.Spec.Annotations,
+		Annotations:           specAnnotations,
 		PropagatedAnnotations: annotations,
 		Environment:           dgd.Spec.Env,
 		PriorityClass:         dgd.Spec.PriorityClassName,
@@ -202,8 +217,12 @@ func LPXInputRevision(dgd *v1beta1.DynamoGraphDeployment, restart string) (strin
 				if len(source.Labels) != 0 {
 					input.AlphaLabels[component.ComponentName] = source.Labels
 				}
-				if len(source.Annotations) != 0 {
-					input.AlphaAnnotations[component.ComponentName] = source.Annotations
+				alphaAnnotations := source.Annotations
+				if stripRolloutStrategy {
+					alphaAnnotations = stripDeploymentStrategyAnnotationsCopy(alphaAnnotations)
+				}
+				if len(alphaAnnotations) != 0 {
+					input.AlphaAnnotations[component.ComponentName] = alphaAnnotations
 				}
 				if source.SubComponentType != "" {
 					input.AlphaSubComponentType[component.ComponentName] = source.SubComponentType
@@ -216,6 +235,32 @@ func LPXInputRevision(dgd *v1beta1.DynamoGraphDeployment, restart string) (strin
 		return "", err
 	}
 	return fmt.Sprintf("sha256:%x", sha256.Sum256(data)), nil
+}
+
+// stripPodTemplateDeploymentStrategyAnnotations returns template unchanged when
+// nil or unannotated, or a shallow copy whose cloned annotations omit
+// deployment rollout strategy keys.
+func stripPodTemplateDeploymentStrategyAnnotations(template *corev1.PodTemplateSpec) *corev1.PodTemplateSpec {
+	if template == nil || len(template.Annotations) == 0 {
+		return template
+	}
+	copied := *template
+	copied.Annotations = stripDeploymentStrategyAnnotationsCopy(template.Annotations)
+	return &copied
+}
+
+// stripDeploymentStrategyAnnotationsCopy returns a cloned map without
+// deployment rollout strategy keys, or nil when no annotations remain.
+func stripDeploymentStrategyAnnotationsCopy(annotations map[string]string) map[string]string {
+	if len(annotations) == 0 {
+		return nil
+	}
+	cloned := maps.Clone(annotations)
+	StripDeploymentStrategyAnnotations(cloned)
+	if len(cloned) == 0 {
+		return nil
+	}
+	return cloned
 }
 
 // lpxSchedulingMetadata preserves the scheduler inputs previously inherited
