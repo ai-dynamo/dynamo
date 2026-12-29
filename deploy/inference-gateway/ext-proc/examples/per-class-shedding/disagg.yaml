@@ -1,0 +1,167 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# examples/backends/vllm/deploy/gaie/disagg.yaml, which explains its settings, plus a router policy
+# that refuses retries first when the prefill workers are backed up.
+# Create the policy, then apply this file:
+#   kubectl create configmap qwen-router-policy -n <ns> \
+#     --from-file=router-policy.yaml=examples/router/policy-class-shedding.yaml
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: qwen
+spec:
+  backendFramework: vllm
+  components:
+  - name: Epp
+    type: epp
+    replicas: 1
+    podTemplate:
+      spec:
+        containers:
+        - name: main
+          env:
+          - name: DYN_KV_CACHE_BLOCK_SIZE
+            value: "16"
+          - name: DYN_MODEL_NAME
+            value: Qwen/Qwen3-0.6B
+          - name: DYN_ROUTER_POLICY_CONFIG
+            value: /etc/dynamo/router-policy.yaml
+          envFrom:
+          - secretRef:
+              name: hf-token-secret
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:my-tag
+          imagePullPolicy: IfNotPresent
+          # Make EPP schedule away from disk-starved nodes and mitigate its
+          # eviction under node DiskPressure: the ephemeral-storage request keeps
+          # it out of the kubelet's first-to-evict bucket. CI-stability specific.
+          resources:
+            requests:
+              cpu: "100m"
+              memory: 256Mi
+              ephemeral-storage: 1Gi
+          volumeMounts:
+          - mountPath: /etc/dynamo
+            name: router-policy
+            readOnly: true
+          # These lists replace the operator's defaults, so they repeat its cache volume.
+          - mountPath: /home/dynamo/.cache
+            name: hf-cache
+        # The EPP reads the policy once, at startup: restart it after changing the ConfigMap.
+        volumes:
+        - name: router-policy
+          configMap:
+            name: qwen-router-policy
+        - name: hf-cache
+          emptyDir: {}
+  - name: decode
+    type: decode
+    replicas: 1
+    sharedMemorySize: 2Gi
+    frontendSidecar: sidecar-frontend
+    podTemplate:
+      spec:
+        # No podAffinity: prefill and decode can land on the same host
+        # or different hosts. Stability over locality.
+        containers:
+        - name: main
+          args:
+          - exec python3 -m dynamo.vllm --model $MODEL_PATH --served-model-name $SERVED_MODEL_NAME
+            --tensor-parallel-size 1 --data-parallel-size 1 --disaggregation-mode
+            decode --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_buffer_device":"cpu"}'
+            --gpu-memory-utilization 0.50 --max-model-len 16384 --block-size 16
+          command:
+          - /bin/sh
+          - -c
+          env:
+          - name: SERVED_MODEL_NAME
+            value: Qwen/Qwen3-0.6B
+          - name: MODEL_PATH
+            value: Qwen/Qwen3-0.6B
+          # TCP only; NIXL requires cuda_copy on GPU nodes.
+          - name: UCX_TLS
+            value: tcp,self,cuda_copy
+          # Disable rendezvous protocol; force eager active-message path.
+          - name: UCX_RNDV_THRESH
+            value: "inf"
+          envFrom:
+          - secretRef:
+              name: hf-token-secret
+          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:my-tag
+          imagePullPolicy: IfNotPresent
+          resources:
+            limits:
+              nvidia.com/gpu: "1"
+            requests:
+              nvidia.com/gpu: "1"
+          workingDir: /workspace/examples/backends/vllm
+        - name: sidecar-frontend
+          args:
+          - -m
+          - dynamo.frontend
+          - --router-mode
+          - direct
+          envFrom:
+          - secretRef:
+              name: hf-token-secret
+          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:my-tag
+        tolerations:
+        - effect: NoSchedule
+          key: nvidia.com/gpu
+          operator: Exists
+  - name: prefill
+    type: prefill
+    replicas: 1
+    sharedMemorySize: 2Gi
+    frontendSidecar: sidecar-frontend
+    podTemplate:
+      spec:
+        # No podAffinity: prefill and decode can land on the same host
+        # or different hosts. Stability over locality.
+        containers:
+        - name: main
+          args:
+          - exec python3 -m dynamo.vllm --model $MODEL_PATH --served-model-name $SERVED_MODEL_NAME
+            --tensor-parallel-size 1 --data-parallel-size 1 --disaggregation-mode
+            prefill --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_producer","kv_buffer_device":"cpu"}'
+            --gpu-memory-utilization 0.50 --max-model-len 16384 --enable-prefix-caching
+            --block-size 16 --kv-events-config '{"enable_kv_cache_events":true}'
+          command:
+          - /bin/sh
+          - -c
+          env:
+          - name: SERVED_MODEL_NAME
+            value: Qwen/Qwen3-0.6B
+          - name: MODEL_PATH
+            value: Qwen/Qwen3-0.6B
+          # TCP only; NIXL requires cuda_copy on GPU nodes.
+          - name: UCX_TLS
+            value: tcp,self,cuda_copy
+          # Disable rendezvous protocol; force eager active-message path.
+          - name: UCX_RNDV_THRESH
+            value: "inf"
+          envFrom:
+          - secretRef:
+              name: hf-token-secret
+          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:my-tag
+          imagePullPolicy: IfNotPresent
+          resources:
+            limits:
+              nvidia.com/gpu: "1"
+            requests:
+              nvidia.com/gpu: "1"
+          workingDir: /workspace/examples/backends/vllm
+        - name: sidecar-frontend
+          args:
+          - -m
+          - dynamo.frontend
+          - --router-mode
+          - direct
+          envFrom:
+          - secretRef:
+              name: hf-token-secret
+          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:my-tag
+        tolerations:
+        - effect: NoSchedule
+          key: nvidia.com/gpu
+          operator: Exists

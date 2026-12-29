@@ -1,0 +1,20 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Refuses retries before first attempts when every eligible worker is backed up with prefill
+# work. Point DYN_ROUTER_POLICY_CONFIG at this file. In Dynamo mode, the Gateway endpoint picker
+# (EPP) puts a request marked as a retry in the `retry` class. Any client can name its class with
+# the x-dynamo-meta-policy-class header, so have the gateway set the header to enforce one.
+default_policy_class: first_attempt
+policy_classes:
+  # A worker is busy when its prefill tokens in flight exceed this multiple of its
+  # max_num_batched_tokens. A queue limit of 0 refuses the request instead of queueing it.
+  - name: first_attempt
+    quantum: 800
+    prefill_busy_threshold_frac: 0.95
+    request_queue_limit_per_worker: 0
+  # The client is prepared to come back, so its retries give way first.
+  - name: retry
+    quantum: 200
+    prefill_busy_threshold_frac: 0.70
+    request_queue_limit_per_worker: 0

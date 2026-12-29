@@ -115,6 +115,16 @@ Gateway topology.
   Controls worker exploration through normalized softmax sampling. `0` selects deterministically.
 </ParamField>
 
+<ParamField path="DYN_ROUTER_POLICY_CONFIG" type="path">
+  [Policy class](frontend-configuration.mdx#policy-classes) file, in the format the Frontend reads. A
+  request names its class in `x-dynamo-meta-policy-class`. When the file defines a class named `retry`,
+  a retry that names no class goes there: a request with `x-dynamo-retry-attempt` set to anything but
+  `0`, or with `x-envoy-attempt-count` above `1`. The client or a proxy in front of the gateway sets
+  the header, because Envoy does not consult the EPP again for its own retries. Prefill workers that
+  advertise a policy file of their own must define `retry` in it too, or a marked retry gets 400.
+  `examples/router/policy-class-shedding.yaml` refuses retries before first attempts.
+</ParamField>
+
 <ParamField path="DYN_ROUTER_REPLICA_SYNC" type="boolean" default="false">
   Publishes and consumes best-effort active-sequence state across EPP replicas through the Dynamo event
   plane. Has no effect at one replica, and the deprecated Go EPP cannot be replicated. Set it to `true`
