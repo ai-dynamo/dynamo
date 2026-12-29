@@ -1,10 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-#
-# BuildKit --secret selection shared by the CI image builds and compliance
-# exports. Source this file. Each add_* function appends to the bash array
-# named by its first argument. Callers decide whether to forward IRSA at all
-# and supply their own warning text.
+
+# Shared BuildKit --secret selection for CI builds. Source this file; each add_*
+# function appends to the bash array named by its first argument.
 
 # True when the runner has IRSA credentials: a web identity token file that
 # exists and a role ARN.
@@ -14,9 +12,8 @@ irsa_credentials_available() {
     && [ -n "${AWS_ROLE_ARN:-}" ]
 }
 
-# add_irsa_secret_args <array-name> <warning-text>
-# Appends the IRSA token and role secrets, or prints <warning-text> as a
-# workflow warning when the credentials are not available.
+# add_irsa_secret_args <array-name> <warning-text>: append the IRSA secrets,
+# or print <warning-text> as a workflow warning when credentials are missing.
 add_irsa_secret_args() {
   local -n _buildkit_irsa_args="$1"
   if irsa_credentials_available; then
@@ -27,9 +24,8 @@ add_irsa_secret_args() {
   fi
 }
 
-# add_pypi_secret_args <array-name>
-# Appends the PyPI proxy secrets when the index URLs and the netrc file are
-# all present; otherwise appends nothing.
+# add_pypi_secret_args <array-name>: append the PyPI proxy secrets when both
+# index URLs and the netrc file are present; otherwise append nothing.
 add_pypi_secret_args() {
   local -n _buildkit_pypi_args="$1"
   if [ -n "${PIP_INDEX_URL:-}" ] \
