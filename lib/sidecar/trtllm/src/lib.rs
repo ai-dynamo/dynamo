@@ -2,23 +2,32 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Dynamo sidecar for TensorRT-LLM's OpenEngine (`openengine.v1`) gRPC API.
+//!
+//! Hosts [`dynamo_trtllm::TrtllmEngine`] in a Dynamo worker beside an
+//! out-of-process TensorRT-LLM engine: it parses the sidecar's command line
+//! into [`dynamo_trtllm::TrtllmEngineOptions`], and builds with the `trtllm`
+//! plugin's factory, with those settings as its parameters. Once the shared
+//! sidecar runner has started probes and connected the runtime, the factory
+//! asks the engine which node this is: a leader serves inference, and a
+//! follower relays node-local telemetry.
 
-mod args;
-mod client;
-mod convert;
-/// Disaggregation wire contract, shared with the Mocker server so the two do
-/// not carry separate copies of the same keys.
-#[doc(hidden)]
-pub mod disagg;
-mod engine;
-mod model;
+use clap::Parser;
+use dynamo_sidecar_common::SidecarStartupError;
+use dynamo_trtllm::plugin::{self, TrtllmParameters};
 
-/// Generated OpenEngine gRPC types, exposed for the Mocker server until
-/// `openengine.v1` is published as a standalone protocol crate.
-#[doc(hidden)]
-pub mod proto;
+use args::Args;
 
-pub use engine::TrtllmSidecarEngine;
+pub mod args;
 
-#[cfg(test)]
-mod tests;
+/// Parse the command line, then build and host what the `trtllm` plugin builds for this node.
+pub fn run(argv: Vec<String>) -> anyhow::Result<()> {
+    let args = Args::try_parse_from(argv).map_err(SidecarStartupError::from)?;
+    let options = args.engine_options().map_err(SidecarStartupError::from)?;
+    options.validate().map_err(SidecarStartupError::from)?;
+    let factory = plugin::engine_factory(TrtllmParameters::from_options(&options));
+    dynamo_sidecar_common::run_engine(dynamo_sidecar_common::engine_bootstrap(
+        factory,
+        options.endpoint.as_str(),
+        options.worker,
+    ))
+}

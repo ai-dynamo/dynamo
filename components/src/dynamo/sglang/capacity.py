@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -18,9 +19,65 @@ class RuntimeCapacity:
     data_parallel_size: int
 
 
+def _positive_int(value: Any) -> int:
+    # Older SGLang exposes attn_dp_size as a derived-field descriptor, not an int.
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return 1
+
+
+def sglang_dp_layout(server_args: Any) -> tuple[int, bool]:
+    """Return ``(dp_size, enable_dp_attention)`` in the meaning Dynamo routes by.
+
+    ``dp_size`` is the number of SGLang DP ranks (one scheduler and one KV cache
+    each), and ``enable_dp_attention`` says whether they are attention-DP groups
+    inside one TP group rather than independent replicas.
+
+    Before SGLang #41818 (2026-09-30), ``--dp-size N --enable-dp-attention`` left
+    those two fields as given. Since then the pair is deprecated and resolves to
+    ``attn_dp_size=N`` with ``enable_dp_attention=False``; ``dp_size`` counts
+    replicas only, and SGLang has ``num_dp_ranks = dp_size * attn_dp_size``.
+    Reading only the old fields makes an attention-DP worker look like one rank,
+    so the router subscribes to rank 0's KV events and sends it every request.
+
+    ``attn_dp_size`` is checked first, as SGLang's
+    ``handle_deprecated_dp_attention`` does: the legacy flag decides the layout
+    only while ``attn_dp_size`` is 1. ``ServerArgs.resolved_dict()`` reports
+    ``enable_dp_attention = attn_dp_size > 1`` for older ``/server_info``
+    clients, so a resolved dump carries both fields. An elastic EP scale joiner
+    (``ep_join_mode == "scale"``) runs attention-DP paths with a group one rank
+    wide, as in SGLang's ``attn_dp_enabled_of``; the rank count does not follow
+    later scale-ups.
+    """
+    dp_size = _positive_int(getattr(server_args, "dp_size", 1))
+    attn_dp_size = _positive_int(getattr(server_args, "attn_dp_size", 1))
+    if attn_dp_size > 1:
+        return dp_size * attn_dp_size, True
+    if getattr(server_args, "enable_dp_attention", False):
+        return dp_size, True
+    return dp_size, getattr(server_args, "ep_join_mode", None) == "scale"
+
+
+def sglang_attention_tp_size(server_args: Any) -> int:
+    """Return the TP width of one attention group.
+
+    Under attention DP, SGLang names HiCache storage keys by the rank inside the
+    attention-TP group (``HiCacheController._generate_storage_config``), so the
+    keys cover ``tp_size // attn_dp_size // attn_cp_size`` ranks, not ``tp_size``.
+    """
+    tp_size = _positive_int(getattr(server_args, "tp_size", 1))
+    _, enable_dp_attention = sglang_dp_layout(server_args)
+    if not enable_dp_attention:
+        return tp_size
+    attn_dp_size = _positive_int(getattr(server_args, "attn_dp_size", 1))
+    if attn_dp_size == 1 and getattr(server_args, "enable_dp_attention", False):
+        attn_dp_size = _positive_int(getattr(server_args, "dp_size", 1))
+    attn_cp_size = _positive_int(getattr(server_args, "attn_cp_size", 1))
+    return max(1, tp_size // attn_dp_size // attn_cp_size)
+
+
 def local_dp_rank_bounds(server_args: Any) -> tuple[int, int]:
-    dp_size = getattr(server_args, "dp_size", 1) or 1
-    enable_dp_attention = getattr(server_args, "enable_dp_attention", False)
+    dp_size, enable_dp_attention = sglang_dp_layout(server_args)
     nnodes = getattr(server_args, "nnodes", 1) or 1
     node_rank = getattr(server_args, "node_rank", 0) or 0
 
@@ -35,6 +92,39 @@ def local_dp_rank_bounds(server_args: Any) -> tuple[int, int]:
     return 0, 1
 
 
+def local_fpm_rank_groups(server_args: Any) -> Iterator[range]:
+    """Yield independent DP ranks separately and group local attention-DP emitters."""
+    dp_size, attention_dp = sglang_dp_layout(server_args)
+    if not attention_dp or getattr(server_args, "ep_join_mode", None) == "scale":
+        for rank in range(*local_dp_rank_bounds(server_args)):
+            yield range(rank, rank + 1)
+        return
+
+    nodes = _positive_int(getattr(server_args, "nnodes", 1))
+    node = getattr(server_args, "node_rank", 0) or 0
+    pp_size = _positive_int(getattr(server_args, "pp_size", 1))
+    nodes_per_stage = max(1, nodes // pp_size)
+    stages_per_node = max(1, pp_size // nodes)
+    first_stage = (node // nodes_per_stage) * stages_per_node
+    if pp_size - 1 not in range(first_stage, first_stage + stages_per_node):
+        return
+
+    # Match SGLang's scheduler placement. A DP rank can span several nodes,
+    # and each CP slice's attention TP leader uses the same DP socket suffix.
+    tp_size = _positive_int(getattr(server_args, "tp_size", dp_size))
+    cp_size = _positive_int(getattr(server_args, "attn_cp_size", 1))
+    attn_tp = max(1, tp_size // dp_size // cp_size)
+    local_tp = tp_size // nodes_per_stage
+    start = (node % nodes_per_stage) * local_tp
+    leaders = range(
+        ((start + attn_tp - 1) // attn_tp) * attn_tp, start + local_tp, attn_tp
+    )
+    if leaders:
+        yield range(
+            leaders[0] // (attn_tp * cp_size), leaders[-1] // (attn_tp * cp_size) + 1
+        )
+
+
 def publishes_kv_events(server_args: Any) -> bool:
     """Whether this node should advertise a KV-event source.
 
@@ -47,8 +137,7 @@ def publishes_kv_events(server_args: Any) -> bool:
     distinct rank. Only the leader owns the single logical rank in multinode
     TP-only mode.
     """
-    dp_size = getattr(server_args, "dp_size", 1) or 1
-    enable_dp_attention = getattr(server_args, "enable_dp_attention", False)
+    dp_size, enable_dp_attention = sglang_dp_layout(server_args)
     nnodes = getattr(server_args, "nnodes", 1) or 1
     node_rank = getattr(server_args, "node_rank", 0) or 0
 
@@ -59,7 +148,7 @@ def publishes_kv_events(server_args: Any) -> bool:
 
 
 def model_card_dp_rank_bounds(server_args: Any) -> tuple[int, int]:
-    dp_size = getattr(server_args, "dp_size", 1) or 1
+    dp_size, _ = sglang_dp_layout(server_args)
     return 0, dp_size
 
 
@@ -68,8 +157,7 @@ def per_rank_max_running_requests(server_args: Any) -> int | None:
     if max_running_requests is None:
         return None
 
-    dp_size = getattr(server_args, "dp_size", 1) or 1
-    enable_dp_attention = getattr(server_args, "enable_dp_attention", False)
+    dp_size, enable_dp_attention = sglang_dp_layout(server_args)
     if dp_size <= 1 or not enable_dp_attention:
         return max_running_requests
 

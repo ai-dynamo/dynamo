@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use tonic_v14 as tonic;
+
 use std::collections::VecDeque;
 use std::fmt;
 use std::pin::Pin;
@@ -9,10 +11,10 @@ use std::sync::{Arc, Mutex};
 
 use clap::ValueEnum;
 use dashmap::DashMap;
-use dynamo_mocker::common::protocols::{EngineType, MockEngineArgs, WorkerType};
+use dynamo_mocker::common::protocols::{EngineType, MockerConfig, WorkerType};
 use dynamo_mocker::live::{LiveEngine, LiveEngineConfig, LiveRequest, RequestOutputBuffering};
 use dynamo_mocker::scheduler::MockerMetrics;
-use dynamo_trtllm_sidecar::proto as pb;
+use dynamo_trtllm::proto as pb;
 use futures::Stream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::{Request, Response, Status};
@@ -51,6 +53,9 @@ impl fmt::Display for ServerMode {
     }
 }
 
+/// TensorRT-LLM release this mocker matches, checked by `tests/sidecar.rs::parity_with_live_engine`.
+pub const ENGINE_VERSION: &str = "1.4.0rc5";
+
 #[derive(Clone, Debug)]
 pub struct MockerServerConfig {
     pub model: String,
@@ -63,6 +68,7 @@ pub struct MockerServerConfig {
     pub max_concurrent_requests: usize,
     pub kv_host: String,
     pub kv_port: u16,
+    pub is_request_recording_enabled: bool,
 }
 
 impl Default for MockerServerConfig {
@@ -75,6 +81,7 @@ impl Default for MockerServerConfig {
             max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
             kv_host: "127.0.0.1".to_string(),
             kv_port: 5600,
+            is_request_recording_enabled: false,
         }
     }
 }
@@ -114,10 +121,7 @@ pub struct TrtllmMockerService {
     engine: LiveEngine,
     request_permits: Arc<Semaphore>,
     inflight: Arc<DashMap<String, InFlight>>,
-    /// Requests the server accepted, so a test can assert what the client put
-    /// on the wire rather than only what came back. Bounded: this runs as a
-    /// long-lived process under load and the prompts are not worth retaining.
-    received: Arc<Mutex<VecDeque<pb::GenerateRequest>>>,
+    received: Option<Arc<Mutex<VecDeque<pb::GenerateRequest>>>>,
     /// Test hook: holds a request between registering it and handing it to the
     /// scheduler. That window is the one place an `Abort` cannot be carried out
     /// by `LiveEngine::cancel`, and it is too narrow to hit by racing.
@@ -126,13 +130,13 @@ pub struct TrtllmMockerService {
 }
 
 impl TrtllmMockerService {
-    pub fn new(config: MockerServerConfig, engine_args: MockEngineArgs) -> anyhow::Result<Self> {
+    pub fn new(config: MockerServerConfig, engine_args: MockerConfig) -> anyhow::Result<Self> {
         // Normalizing first is what applies the TensorRT-LLM rules: block-size
         // floor and default, the max_model_len rejection, and the capacity
         // scheduler policy check.
         let engine_args = engine_args.normalized()?;
         anyhow::ensure!(
-            engine_args.engine_type == EngineType::Trtllm,
+            engine_args.backend == EngineType::Trtllm,
             "Mocker engine_type must be trtllm"
         );
         anyhow::ensure!(engine_args.dp_size == 1, "Mocker dp_size must be 1");
@@ -160,7 +164,9 @@ impl TrtllmMockerService {
             served_model_name: config.model.clone(),
             served_model_aliases: Vec::new(),
             max_context_length: Some(config.context_length),
-            max_output_tokens: Some(request::MAX_NEW_TOKENS),
+            // Preserve the sidecar's default budget when max_tokens is omitted.
+            // Explicit requests may use the larger request::MAX_NEW_TOKENS cap.
+            max_output_tokens: Some(32_768),
             tokenizer_modes: Vec::new(),
             supports_text_input: Some(false),
             supports_token_ids_input: Some(true),
@@ -178,7 +184,7 @@ impl TrtllmMockerService {
                 guided_decoding: None,
                 max_num_sequences: Some(1),
                 supports_priority: Some(false),
-                supports_stop_in_output: Some(false),
+                supports_stop_in_output: Some(true),
                 supports_cache_salt: Some(false),
                 supports_prefix_cache_bypass: Some(false),
             }),
@@ -190,7 +196,7 @@ impl TrtllmMockerService {
         };
         let server_info = pb::ServerInfo {
             engine_name: "tensorrt_llm".to_string(),
-            engine_version: env!("CARGO_PKG_VERSION").to_string(),
+            engine_version: ENGINE_VERSION.to_string(),
             engine_role: match config.mode {
                 ServerMode::Aggregated => pb::EngineRole::Aggregated,
                 ServerMode::Prefill => pb::EngineRole::Prefill,
@@ -231,13 +237,13 @@ impl TrtllmMockerService {
                 total_kv_blocks: Some(u64::try_from(engine_args.num_gpu_blocks).map_err(|_| {
                     anyhow::anyhow!("num_gpu_blocks exceeds the Control API range")
                 })?),
-                max_running_requests: engine_args
-                    .max_num_seqs
+                max_running_requests: (engine_args.max_num_seqs != usize::MAX)
+                    .then_some(engine_args.max_num_seqs)
                     .map(u64::try_from)
                     .transpose()
                     .map_err(|_| anyhow::anyhow!("max_num_seqs exceeds the Control API range"))?,
-                max_batched_tokens: engine_args
-                    .max_num_batched_tokens
+                max_batched_tokens: (engine_args.max_num_batched_tokens != usize::MAX)
+                    .then_some(engine_args.max_num_batched_tokens)
                     .map(u64::try_from)
                     .transpose()
                     .map_err(|_| {
@@ -248,6 +254,9 @@ impl TrtllmMockerService {
             extra: None,
         };
 
+        let received = config
+            .is_request_recording_enabled
+            .then(|| Arc::new(Mutex::new(VecDeque::new())));
         Ok(Self {
             config: Arc::new(config),
             model_info: Arc::new(model_info),
@@ -266,7 +275,7 @@ impl TrtllmMockerService {
             )?,
             request_permits: Arc::new(Semaphore::new(max_concurrent_requests)),
             inflight: Arc::new(DashMap::new()),
-            received: Arc::new(Mutex::new(VecDeque::new())),
+            received,
             #[cfg(test)]
             submit_gate: None,
         })
@@ -304,9 +313,12 @@ impl TrtllmMockerService {
 
     /// Requests the server accepted, oldest first, up to `MAX_RECORDED_REQUESTS`.
     pub fn received_requests(&self) -> Vec<pb::GenerateRequest> {
-        self.received
+        let Some(received) = &self.received else {
+            return Vec::new();
+        };
+        received
             .lock()
-            .expect("received lock poisoned")
+            .unwrap_or_else(|poison| poison.into_inner())
             .iter()
             .cloned()
             .collect()
@@ -323,7 +335,7 @@ impl TrtllmMockerService {
     ) -> Result<
         (
             PreparedRequest,
-            LiveRequest,
+            anyhow::Result<LiveRequest>,
             OwnedSemaphorePermit,
             InFlightGuard,
             Arc<AtomicBool>,
@@ -337,8 +349,8 @@ impl TrtllmMockerService {
             .try_acquire_owned()
             .map_err(|_| Status::resource_exhausted("Mocker concurrent request limit reached"))?;
         let request = request.into_inner();
-        let prepared =
-            PreparedRequest::new(request.clone(), &self.config).map_err(|status| *status)?;
+        let recorded = self.received.as_ref().map(|_| request.clone());
+        let mut prepared = PreparedRequest::new(request, &self.config).map_err(|status| *status)?;
         // Claim the id before submitting: LiveEngine would otherwise reject the
         // duplicate with an anyhow that surfaces as an opaque INTERNAL.
         let claimed = Arc::new(AtomicBool::new(false));
@@ -368,15 +380,26 @@ impl TrtllmMockerService {
             gate.notified().await;
         }
 
-        let live = self
-            .engine
-            .submit(prepared.direct_request())
-            .await
-            .map_err(|error| {
-                Status::internal(format!("Mocker request submission failed: {error}"))
-            })?;
+        let direct = prepared.direct_request();
+        let live = async {
+            if prepared.has_kv_session {
+                let (registration, live) = self.engine.prepare_request(direct)?;
+                // Register before checking for an Abort that beat scheduler submission.
+                if claimed.load(Ordering::Acquire) {
+                    drop(registration);
+                } else {
+                    self.engine.submit_decode_prepared(registration).await?;
+                }
+                Ok(live)
+            } else {
+                self.engine.submit(direct).await
+            }
+        }
+        .await;
+        if live.is_ok()
+            && let (Some(received), Some(request)) = (&self.received, recorded)
         {
-            let mut received = self.received.lock().expect("received lock poisoned");
+            let mut received = received.lock().unwrap_or_else(|poison| poison.into_inner());
             if received.len() == MAX_RECORDED_REQUESTS {
                 received.pop_front();
             }
@@ -425,8 +448,6 @@ fn candidate_modes() -> Vec<i32> {
     ]
 }
 
-/// The only place a `GenerateResponse` is built, so no call site can emit one
-/// with an empty `event` oneof -- which the sidecar rejects outright.
 /// Why the response loop stopped. Keeping the reason separate from the terminal
 /// event is what lets the terminal be emitted in exactly one place.
 enum Exit {
@@ -502,16 +523,32 @@ impl pb::inference_server::Inference for TrtllmMockerService {
         &self,
         request: Request<pb::GenerateRequest>,
     ) -> Result<Response<Self::GenerateStream>, Status> {
-        let (prepared, mut live, permit, guard, claimed) = self.start_generation(request).await?;
+        let (prepared, live, permit, guard, claimed) = self.start_generation(request).await?;
         let config = Arc::clone(&self.config);
 
         let stream = async_stream::try_stream! {
             let _permit = permit;
             let _guard = guard;
-            let request_id = prepared.request_id.clone();
+            let request_id = prepared.request_id.as_str();
+            let mut live = match live {
+                Ok(live) => live,
+                Err(error) => {
+                    if claimed.swap(true, Ordering::AcqRel) {
+                        yield prepared.finished(pb::FinishReason::Cancelled, 0, None);
+                    } else {
+                        yield engine_error(
+                            request_id,
+                            pb::ErrorCode::Internal,
+                            &format!("Mocker request submission failed: {error}"),
+                            false,
+                        );
+                    }
+                    return;
+                }
+            };
 
             if let Some(prompt) = prepared.prompt_output() {
-                yield response(&request_id, pb::generate_response::Event::Prompt(prompt));
+                yield response(request_id, pb::generate_response::Event::Prompt(prompt));
             }
 
             let mut generated = 0usize;
@@ -537,17 +574,20 @@ impl pb::inference_server::Inference for TrtllmMockerService {
                 let Some(token_id) = signal.token_id else {
                     break Exit::MissingToken;
                 };
-                if prepared.is_stop_token(token_id, generated) {
+                let stopped = prepared.is_stop_token(token_id, generated);
+                if !stopped || prepared.streams_stop_token() {
+                    // Position before the increment: the first output token is 0,
+                    // which is the one a decode request replays from the handoff.
+                    let position = generated;
+                    generated += 1;
+                    yield response(
+                        request_id,
+                        pb::generate_response::Event::Token(prepared.token_output(token_id, position)),
+                    );
+                }
+                if stopped {
                     break Exit::Stopped(token_id);
                 }
-                // Position before the increment: the first output token is 0,
-                // which is the one a decode request replays from the handoff.
-                let position = generated;
-                generated += 1;
-                yield response(
-                    &request_id,
-                    pb::generate_response::Event::Token(prepared.token_output(token_id, position)),
-                );
                 if signal.completed {
                     break Exit::Completed;
                 }
@@ -575,20 +615,20 @@ impl pb::inference_server::Inference for TrtllmMockerService {
                     // capacity here would teach the sidecar a mapping no real
                     // server produces.
                     Exit::Rejected => yield engine_error(
-                        &request_id,
+                        request_id,
                         pb::ErrorCode::Internal,
                         "request exceeds the simulated KV-cache capacity",
                         false,
                     ),
                     Exit::MissingToken => yield engine_error(
-                        &request_id,
+                        request_id,
                         pb::ErrorCode::Internal,
                         "Mocker output signal is missing a token ID",
                         false,
                     ),
                     // The sidecar fails a stream that ends without a terminal.
                     Exit::Closed => yield engine_error(
-                        &request_id,
+                        request_id,
                         pb::ErrorCode::Internal,
                         "Mocker output channel closed before a terminal response",
                         false,
@@ -598,7 +638,7 @@ impl pb::inference_server::Inference for TrtllmMockerService {
                         // request; a `finished` after it reads as "request
                         // complete" and the decode leg never runs.
                         yield prefill_ready(
-                            &request_id,
+                            request_id,
                             prepared.prefill_ready(&config),
                             prepared.usage(generated, cached_tokens),
                         );
@@ -644,9 +684,19 @@ impl pb::control_server::Control for TrtllmMockerService {
         _request: Request<pb::GetLoadRequest>,
     ) -> Result<Response<pb::LoadInfo>, Status> {
         let metrics = self.engine.metrics_receiver().borrow().clone();
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| Status::internal(error.to_string()))?
+            .as_nanos() as u64;
+        let dp_size = self
+            .server_info
+            .parallelism
+            .as_ref()
+            .and_then(|parallelism| parallelism.data_parallel_size)
+            .unwrap_or(1);
         Ok(Response::new(pb::LoadInfo {
             instance_id: self.server_info.instance_id.clone(),
-            timestamp_unix_nanos: None,
+            timestamp_unix_nanos: Some(timestamp),
             running_requests: Some(metrics.running_requests as u32),
             queued_requests: Some(metrics.waiting_requests as u32),
             active_kv_sessions: (self.config.mode != ServerMode::Aggregated).then(|| {
@@ -661,7 +711,14 @@ impl pb::control_server::Control for TrtllmMockerService {
             waiting_tokens: None,
             prefill_batch_size: None,
             decode_batch_size: None,
-            ranks: Vec::new(),
+            ranks: (0..dp_size)
+                .map(|rank| pb::RankLoadInfo {
+                    data_parallel_rank: Some(rank),
+                    used_kv_blocks: Some(metrics.active_decode_blocks),
+                    total_kv_blocks: Some(metrics.total_blocks),
+                    ..Default::default()
+                })
+                .collect(),
             attributes: None,
         }))
     }
@@ -757,6 +814,13 @@ impl pb::control_server::Control for TrtllmMockerService {
     // KV events stay UNIMPLEMENTED on purpose: the real TensorRT-LLM OpenEngine
     // server does not implement them, and a mocker that did would let a test
     // pass here and fail against a real engine.
+    async fn shutdown(
+        &self,
+        _request: Request<pb::ShutdownRequest>,
+    ) -> Result<Response<pb::ShutdownResponse>, Status> {
+        Err(Status::unimplemented("engine shutdown is not implemented"))
+    }
+
     async fn get_kv_event_sources(
         &self,
         _request: Request<pb::GetKvEventSourcesRequest>,

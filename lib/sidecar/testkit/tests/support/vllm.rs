@@ -6,21 +6,23 @@ use tonic_v14 as tonic;
 
 use std::collections::HashMap;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use dynamo_backend_common::transport::DEFAULT_MAX_GRPC_MESSAGE_SIZE;
 use dynamo_backend_common::{BackendError, DisaggregationMode, PreprocessedRequest};
-use dynamo_llm::model_card::ModelDeploymentCard;
 use dynamo_mocker::common::protocols::EngineType;
+use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_sidecar_testkit::control::{Controller, Protocol, RequestHandle};
 use dynamo_sidecar_testkit::fixtures::Outputs;
 use dynamo_sidecar_testkit::server::TestServer;
-use dynamo_vllm_mocker::{MockerServerConfig, ServerMode, VllmMockerService};
-use dynamo_vllm_sidecar::VllmSidecarEngine;
-use dynamo_vllm_sidecar::proto::{
+use dynamo_vllm::VllmEngine;
+use dynamo_vllm::proto::{
     self as pb,
     control_server::{Control, ControlServer},
     inference_server::{Inference, InferenceServer},
 };
+use dynamo_vllm_mocker::{MockerServerConfig, ServerMode, VllmMockerService};
 use futures::stream::BoxStream;
 use tokio::sync::watch;
 use tokio_stream::wrappers::TcpListenerStream;
@@ -32,9 +34,12 @@ use tonic_health::pb::{
 };
 
 use super::{
-    FixtureConfig, GenerateOpening, HandoffFixture, ProcessFixture, SidecarFixture, WireFixture,
-    fast_engine_args, sidecar_command, wait_scheduler_idle,
+    DiscoveryFixture, FixtureConfig, GenerateOpening, HandoffFixture, ProcessFixture,
+    SidecarFixture, WireFixture, fast_engine_args, sidecar_command, wait_scheduler_idle,
 };
+
+/// vLLM's health service for whether it takes new requests (vLLM 0.34.0+).
+const READINESS_SERVICE: &str = "readiness";
 
 pub struct Fixture {
     config: FixtureConfig,
@@ -42,11 +47,55 @@ pub struct Fixture {
     pub server: TestServer,
     scripted: Arc<Mutex<HashMap<String, Vec<pb::GenerateResponse>>>>,
     served_model_name: Arc<Mutex<Option<String>>>,
+    reasoning_parser: Arc<Mutex<String>>,
     readiness: watch::Sender<Option<bool>>,
     health_received: watch::Receiver<bool>,
+    health: tonic_health::server::HealthReporter,
+    readiness_check_failures: Arc<AtomicUsize>,
 }
 
 impl Fixture {
+    /// Sets what `Watch` reports for overall health (`""`); `Check` follows
+    /// `set_health` instead.
+    pub async fn set_overall_serving(&self, is_serving: bool) {
+        let status = if is_serving {
+            tonic_health::ServingStatus::Serving
+        } else {
+            tonic_health::ServingStatus::NotServing
+        };
+        self.health.set_service_status("", status).await;
+    }
+
+    /// Sets what vLLM's `readiness` health service reports, which vLLM 0.34.0
+    /// withdraws while paused or asleep, for example.
+    pub async fn set_readiness(&self, is_ready: bool) {
+        let status = if is_ready {
+            tonic_health::ServingStatus::Serving
+        } else {
+            tonic_health::ServingStatus::NotServing
+        };
+        self.health
+            .set_service_status(READINESS_SERVICE, status)
+            .await;
+    }
+
+    /// Removes the `readiness` health service, as in vLLM before 0.34.0. An
+    /// open watch of it ends.
+    pub async fn remove_readiness(&self) {
+        let mut health = self.health.clone();
+        health.clear_service_status(READINESS_SERVICE).await;
+    }
+
+    /// Fails the next `count` `Check`s of the `readiness` health service with
+    /// UNAVAILABLE, as a transient error does. `Watch` is not affected.
+    pub fn fail_readiness_checks(&self, count: usize) {
+        self.readiness_check_failures.store(count, Ordering::SeqCst);
+    }
+
+    pub fn set_reasoning_parser(&self, parser: &str) {
+        *self.reasoning_parser.lock().unwrap() = parser.to_owned();
+    }
+
     pub fn respond(&self, request_id: &str, responses: Vec<pb::GenerateResponse>) {
         assert!(
             self.scripted
@@ -59,7 +108,7 @@ impl Fixture {
 }
 
 impl SidecarFixture for Fixture {
-    type Engine = VllmSidecarEngine;
+    type Engine = VllmEngine;
     type Protocol = Adapter;
     const GENERATE_OPENING: GenerateOpening = GenerateOpening::WaitsForHeaders;
 
@@ -82,11 +131,13 @@ impl SidecarFixture for Fixture {
         .unwrap();
         let scripted = Arc::new(Mutex::new(HashMap::new()));
         let served_model_name = Arc::new(Mutex::new(None));
+        let reasoning_parser = Arc::new(Mutex::new(String::new()));
         let controlled = ControlledService {
             inner: service.clone(),
             control,
             scripted: scripted.clone(),
             served_model_name: served_model_name.clone(),
+            reasoning_parser: reasoning_parser.clone(),
         };
         let control_service = controlled.clone();
         let health = tonic_health::server::HealthReporter::new();
@@ -96,16 +147,25 @@ impl SidecarFixture for Fixture {
         health
             .set_serving::<InferenceServer<ControlledService>>()
             .await;
+        health
+            .set_service_status(READINESS_SERVICE, tonic_health::ServingStatus::Serving)
+            .await;
         let (readiness, is_healthy) = watch::channel(Some(true));
         let (health_requested, health_received) = watch::channel(false);
+        let readiness_check_failures = Arc::new(AtomicUsize::new(0));
         let health_service = HealthServer::new(ControlledHealth {
-            inner: tonic_health::server::HealthService::from_health_reporter(health),
+            inner: tonic_health::server::HealthService::from_health_reporter(health.clone()),
             is_healthy,
             health_requested,
+            readiness_check_failures: readiness_check_failures.clone(),
         });
         let server = TestServer::start(move |listener, shutdown| async move {
             tonic::transport::Server::builder()
-                .add_service(InferenceServer::new(controlled))
+                .add_service(
+                    InferenceServer::new(controlled)
+                        .max_decoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE)
+                        .max_encoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE),
+                )
                 .add_service(ControlServer::new(control_service))
                 .add_service(health_service)
                 .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
@@ -122,32 +182,36 @@ impl SidecarFixture for Fixture {
             server,
             scripted,
             served_model_name,
+            reasoning_parser,
             readiness,
             health_received,
+            health,
+            readiness_check_failures,
         }
     }
 
     async fn engine(&self) -> Self::Engine {
-        let argv = vec![
+        let mut argv = vec![
             "dynamo-vllm-sidecar".into(),
             "--grpc-endpoint".into(),
             self.server.endpoint(),
             "--disaggregation-mode".into(),
             self.config.disaggregation_mode.to_string(),
-            "--grpc-connections".into(),
-            self.config.connections.to_string(),
             "--grpc-startup-deadline-secs".into(),
             "5".into(),
             "--grpc-connect-attempt-timeout-secs".into(),
             "1".into(),
         ];
-        tokio::task::spawn_blocking(move || VllmSidecarEngine::from_args(Some(argv)).unwrap().0)
+        argv.extend(self.config.grpc_args());
+        let args = <dynamo_vllm_sidecar::args::Args as clap::Parser>::try_parse_from(argv);
+        VllmEngine::connect(args.unwrap().engine_options())
             .await
             .unwrap()
+            .0
     }
 
     fn eof_error() -> BackendError {
-        BackendError::Unknown
+        BackendError::StreamIncomplete
     }
 
     fn native_model(request: &pb::GenerateRequest) -> Option<&str> {
@@ -191,20 +255,15 @@ impl WireFixture for Fixture {
         assert_eq!(native.temperature, request.sampling_options.temperature);
         assert_eq!(
             native.decoding.as_ref().unwrap().presence_penalty,
-            request
-                .sampling_options
-                .presence_penalty
-                .unwrap_or_default()
+            request.sampling_options.presence_penalty
         );
         assert_eq!(
             native.decoding.as_ref().unwrap().frequency_penalty,
-            request
-                .sampling_options
-                .frequency_penalty
-                .unwrap_or_default()
+            request.sampling_options.frequency_penalty
         );
         assert!(native.response.as_ref().unwrap().output_logprobs);
         assert!(native.response.as_ref().unwrap().prompt_logprobs);
+        assert_eq!(native.response.as_ref().unwrap().output_text, Some(false));
         let native_outputs: Vec<_> = handle
             .native_responses()
             .into_iter()
@@ -231,16 +290,7 @@ impl WireFixture for Fixture {
                 .collect::<Vec<_>>(),
             native_tokens
         );
-        assert_eq!(
-            outputs
-                .iter()
-                .filter_map(|output| output.text.as_deref())
-                .collect::<String>(),
-            native_outputs
-                .iter()
-                .map(|output| output.text.as_str())
-                .collect::<String>()
-        );
+        assert!(outputs.iter().all(|output| output.text.is_none()));
         assert_eq!(
             outputs
                 .iter()
@@ -278,20 +328,13 @@ impl WireFixture for Fixture {
         for (candidates, (native, index)) in alternatives.iter().zip(native_positions) {
             assert_eq!(
                 candidates.len(),
-                request.output_options.logprobs.unwrap() as usize + 1
+                request.output_options.logprobs.unwrap() as usize
             );
-            let expected = std::iter::once((
-                native.token_ids[index],
-                native.ranks[index],
-                f64::from(native.logprobs[index]),
-            ))
-            .chain(
-                native.candidate_tokens[index]
-                    .tokens
-                    .iter()
-                    .map(|token| (token.id, token.rank, f64::from(token.logprob))),
-            )
-            .collect::<Vec<_>>();
+            let expected = native.candidate_tokens[index]
+                .tokens
+                .iter()
+                .map(|token| (token.id, token.rank, f64::from(token.logprob)))
+                .collect::<Vec<_>>();
             assert_eq!(
                 candidates
                     .iter()
@@ -300,12 +343,13 @@ impl WireFixture for Fixture {
                 expected
             );
         }
+        // The first output carries them, before any frontend stop string.
         assert!(
-            outputs[..outputs.len() - 1]
+            outputs[1..]
                 .iter()
                 .all(|output| output.engine_data.is_none())
         );
-        let prompts = &outputs.last().unwrap().engine_data.as_ref().unwrap()["prompt_logprobs"];
+        let prompts = &outputs[0].engine_data.as_ref().unwrap()["prompt_logprobs"];
         let prompt_info = handle
             .native_responses()
             .into_iter()
@@ -345,6 +389,7 @@ struct ControlledService {
     control: Controller<Adapter>,
     scripted: Arc<Mutex<HashMap<String, Vec<pb::GenerateResponse>>>>,
     served_model_name: Arc<Mutex<Option<String>>>,
+    reasoning_parser: Arc<Mutex<String>>,
 }
 
 impl ControlledService {
@@ -400,6 +445,7 @@ macro_rules! delegate_control {
                 if let Some(name) = self.served_model_name.lock().unwrap().as_ref() {
                     response.get_mut().served_model_name.clone_from(name);
                 }
+                response.get_mut().reasoning_parser.clone_from(&self.reasoning_parser.lock().unwrap());
                 Ok(response)
             }
 
@@ -418,6 +464,7 @@ macro_rules! delegate_control {
 delegate_control! {
     get_server_info(pb::GetServerInfoRequest) -> pb::ServerInfo;
     abort(pb::AbortRequest) -> pb::AbortResponse;
+    shutdown(pb::ShutdownRequest) -> pb::ShutdownResponse;
     load_lora(pb::LoadLoraRequest) -> pb::LoadLoraResponse;
     unload_lora(pb::UnloadLoraRequest) -> pb::UnloadLoraResponse;
     list_loras(pb::ListLorasRequest) -> pb::ListLorasResponse;
@@ -435,12 +482,17 @@ delegate_control! {
     finish_weight_update(pb::FinishWeightUpdateRequest) -> pb::FinishWeightUpdateResponse;
     update_weight_version(pb::UpdateWeightVersionRequest) -> pb::UpdateWeightVersionResponse;
     get_weight_version(pb::GetWeightVersionRequest) -> pb::GetWeightVersionResponse;
+    reset_prefix_cache(pb::ResetPrefixCacheRequest) -> pb::ResetPrefixCacheResponse;
+    start_profile(pb::StartProfileRequest) -> pb::StartProfileResponse;
+    stop_profile(pb::StopProfileRequest) -> pb::StopProfileResponse;
 }
 
 struct ControlledHealth {
     inner: tonic_health::server::HealthService,
     is_healthy: watch::Receiver<Option<bool>>,
     health_requested: watch::Sender<bool>,
+    /// How many more `readiness` checks fail ([`Fixture::fail_readiness_checks`]).
+    readiness_check_failures: Arc<AtomicUsize>,
 }
 
 #[tonic::async_trait]
@@ -449,6 +501,16 @@ impl Health for ControlledHealth {
         &self,
         request: Request<HealthCheckRequest>,
     ) -> Result<Response<HealthCheckResponse>, Status> {
+        if request.get_ref().service == READINESS_SERVICE
+            && self
+                .readiness_check_failures
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+        {
+            return Err(Status::unavailable("injected readiness check failure"));
+        }
         if request.get_ref().service != InferenceServer::<ControlledService>::NAME {
             return self.inner.check(request).await;
         }
@@ -509,9 +571,13 @@ impl Protocol for Adapter {
     fn injected_error(message: &'static str) -> Self::Error {
         Status::unavailable(message)
     }
+
+    fn invalid_argument_error(message: &'static str) -> Self::Error {
+        Status::invalid_argument(message)
+    }
 }
 
-impl ProcessFixture for Fixture {
+impl DiscoveryFixture for Fixture {
     fn set_served_model_name(&self, name: &str) {
         *self.served_model_name.lock().unwrap() = Some(name.to_owned());
     }
@@ -533,12 +599,14 @@ impl ProcessFixture for Fixture {
     fn assert_unhealthy_startup(logs: &str) {
         assert!(logs.contains("did not become SERVING"), "{logs}");
     }
+}
 
+impl ProcessFixture for Fixture {
     fn endpoint(&self) -> String {
         self.server.endpoint()
     }
 
-    fn command() -> Command {
+    fn command(_model: &str) -> Command {
         let mut command = sidecar_command("dynamo-vllm-sidecar", "DYNAMO_VLLM_SIDECAR");
         command.env_remove("VLLM_HTTP_ENDPOINT");
         command
@@ -566,6 +634,7 @@ impl ProcessFixture for Fixture {
 }
 
 impl HandoffFixture for Fixture {
+    const KV_BLOCK_SIZE: u32 = 4;
     const HAS_BOOTSTRAP: bool = false;
 
     fn assert_handoff(
@@ -584,7 +653,12 @@ impl HandoffFixture for Fixture {
             .into_iter()
             .find_map(|response| response.outputs?.finish_info?.kv_transfer_params)
             .expect("native prefill handoff");
-        let mut forwarded = decode_wire.kv.unwrap().kv_transfer_params.unwrap();
+        let Some(pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams(
+            mut forwarded,
+        )) = decode_wire.kv.unwrap().kv_transfer_params_encoding
+        else {
+            panic!("missing decode kv_transfer_params");
+        };
         assert_eq!(
             forwarded.fields["mocker_request_id"].kind,
             Some(prost_types_v14::value::Kind::StringValue(id.to_string()))

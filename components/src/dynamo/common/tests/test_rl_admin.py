@@ -7,7 +7,9 @@ import asyncio
 
 import pytest
 
+from dynamo.common.lora.manager import runtime_lora_enabled
 from dynamo.common.rl import (
+    LoRALoadRequest,
     RLAdminValidationError,
     RLRouteRegistry,
     first_endpoint_response,
@@ -124,7 +126,14 @@ def test_first_endpoint_response_returns_first_chunk() -> None:
 def test_lora_load_request_validation() -> None:
     assert require_lora_load_request(
         {"lora_name": "adapter", "source": {"uri": "file:///tmp/adapter"}}
-    ) == ("adapter", "file:///tmp/adapter")
+    ) == LoRALoadRequest("adapter", "file:///tmp/adapter")
+    assert require_lora_load_request(
+        {
+            "lora_name": "adapter",
+            "source": {"uri": "file:///tmp/adapter"},
+            "load_inplace": True,
+        }
+    ) == LoRALoadRequest("adapter", "file:///tmp/adapter", load_inplace=True)
 
     try:
         require_lora_load_request({"lora_name": "adapter"})
@@ -154,12 +163,25 @@ def test_lora_unload_request_validation() -> None:
             raise AssertionError(f"expected validation error for lora_name={bad!r}")
 
 
+def test_runtime_adapter_names_are_reserved_for_new_loads() -> None:
+    runtime_name = "dyn-lora-0123456789abcdef0123456789abcdef"
+
+    with pytest.raises(RLAdminValidationError, match="reserved"):
+        require_lora_load_request(
+            {"lora_name": runtime_name, "source": {"uri": "file:///adapter"}}
+        )
+
+    with pytest.raises(RLAdminValidationError, match="reserved"):
+        require_lora_unload_request({"lora_name": runtime_name})
+
+
 def test_lora_load_request_rejects_non_string_fields() -> None:
     # lora_name / source.uri must be strings (no str() coercion of lists/dicts).
     for req in (
         {"lora_name": ["a"], "source": {"uri": "file:///x"}},
         {"lora_name": "a", "source": {"uri": {}}},
         {"lora_name": "a", "source": {"uri": ["file:///x"]}},
+        {"lora_name": "a", "source": {"uri": "file:///x"}, "load_inplace": "true"},
     ):
         try:
             require_lora_load_request(req)
@@ -167,3 +189,32 @@ def test_lora_load_request_rejects_non_string_fields() -> None:
             pass
         else:
             raise AssertionError(f"expected validation error for {req!r}")
+
+
+def test_lora_load_request_rejects_runtime_delimiter_when_enabled(monkeypatch) -> None:
+    request = {
+        "lora_name": "base|adapter",
+        "source": {"uri": "file:///tmp/adapter"},
+    }
+
+    monkeypatch.delenv("DYN_LORA_RUNTIME_LOAD_ENABLED", raising=False)
+    assert require_lora_load_request(request) == LoRALoadRequest(
+        "base|adapter", "file:///tmp/adapter"
+    )
+
+    monkeypatch.setenv("DYN_LORA_RUNTIME_LOAD_ENABLED", "true")
+    with pytest.raises(RLAdminValidationError, match="reserved"):
+        require_lora_load_request(request)
+
+
+@pytest.mark.parametrize("value", ["on", " true ", "false"])
+def test_lora_name_restriction_uses_runtime_enablement_parser(monkeypatch, value):
+    monkeypatch.setenv("DYN_LORA_RUNTIME_LOAD_ENABLED", value)
+    request = {"lora_name": "base|adapter", "source": {"uri": "file:///adapter"}}
+    if runtime_lora_enabled():
+        with pytest.raises(RLAdminValidationError, match="reserved"):
+            require_lora_load_request(request)
+    else:
+        assert require_lora_load_request(request) == LoRALoadRequest(
+            "base|adapter", "file:///adapter"
+        )

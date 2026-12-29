@@ -14,6 +14,7 @@ import (
 	goruntime "runtime"
 	"strings"
 
+	semver "github.com/Masterminds/semver/v3"
 	helmchart "helm.sh/helm/v3/pkg/chart"
 	"helm.sh/helm/v3/pkg/chart/loader"
 	"helm.sh/helm/v3/pkg/chartutil"
@@ -27,6 +28,20 @@ type Options struct {
 	ReleaseName string
 	Namespace   string
 	Values      map[string]any
+}
+
+// AppVersion returns the operator version used by the production Helm chart.
+func AppVersion() (string, error) {
+	// Read the chart's application version independently of Git tags and chart packaging versions.
+	chart, err := loader.Load(operatorChartDirectory())
+	if err != nil {
+		return "", fmt.Errorf("load operator Helm chart: %w", err)
+	}
+	version := chart.Metadata.AppVersion
+	if _, err := semver.NewVersion(version); err != nil {
+		return "", fmt.Errorf("operator Helm chart has invalid appVersion %q: %w", version, err)
+	}
+	return version, nil
 }
 
 // Render returns the Kubernetes objects produced by one operator chart template.

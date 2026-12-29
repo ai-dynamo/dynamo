@@ -47,24 +47,29 @@ type dgdSharedResourcesReconciler struct {
 
 func newDGDSharedResourcesReconciler(
 	kubeClient client.Client,
+	apiReader client.Reader,
 	recorder events.EventRecorder,
 	config *configv1alpha1.OperatorConfiguration,
 	runtimeConfig *commoncontroller.RuntimeConfig,
 	restConfig *rest.Config,
 	dockerSecretRetriever DockerSecretRetriever,
 	sshKeyManager *secret.SSHKeyManager,
-	rbacManager rbacManager,
 ) *dgdSharedResourcesReconciler {
 	syncer := newDGDResourceSyncer(kubeClient, recorder)
+	// Without an SSH manager, key reconciliation is disabled and needs no MPI configuration.
+	sharedName := ""
+	if sshKeyManager != nil {
+		sharedName = config.MPI.SSHSecretName
+	}
 	return &dgdSharedResourcesReconciler{
-		rbac:          newDGDRBACReconciler(config, rbacManager),
+		rbac:          newDGDRBACReconciler(config, kubeClient),
 		pvcs:          newDGDPVCReconciler(syncer),
 		discovery:     newDGDDiscoveryReconciler(syncer, config),
 		gmsClaims:     newDGDGMSResourceClaimsReconciler(syncer, runtimeConfig.Gate),
 		checkpoints:   newDGDCheckpointsReconciler(syncer, config, runtimeConfig, dockerSecretRetriever),
 		epp:           newDGDEPPReconciler(syncer, config, runtimeConfig, restConfig),
 		waitForLeader: newDGDWaitForLeaderReconciler(syncer),
-		sshKeys:       newDGDSSHKeysReconciler(sshKeyManager),
+		sshKeys:       newDGDSSHKeysReconciler(kubeClient, apiReader, sharedName, sshKeyManager),
 	}
 }
 

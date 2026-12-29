@@ -20,20 +20,25 @@ package validation
 import (
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 
+	semver "github.com/Masterminds/semver/v3"
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/checkpoint"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dra"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/epp"
+	dynamolpx "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/provideroverride"
+	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apivalidation "k8s.io/apimachinery/pkg/api/validation"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	k8sptr "k8s.io/utils/ptr"
@@ -41,37 +46,57 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 )
 
-// validatePodTemplateSpec checks LPX role templates beyond the admitted Pod schema.
-// template and fldPath are non-nil.
-func (v *sharedValidation) validatePodTemplateSpec(template *corev1.PodTemplateSpec, fldPath *field.Path, role string) field.ErrorList {
-	allErrs := apivalidation.ValidateAnnotations(template.Annotations, fldPath.Child("metadata", "annotations"))
-	return append(allErrs, v.validatePodSpec(&template.Spec, fldPath.Child("spec"), role)...)
+// validateEnvVars requires unique names and valid value/source combinations.
+// Only unchanged lists ratchet; semantic ordering never ratchets duplicate names.
+// fldPath must not be nil; nil oldEnv means there is no previously eligible list.
+func (v *sharedValidation) validateEnvVars(env, oldEnv []corev1.EnvVar, fldPath *field.Path, orderedEnvironment bool) field.ErrorList {
+	unchanged := apiequality.Semantic.DeepEqual(env, oldEnv)
+	if unchanged && !orderedEnvironment {
+		return nil
+	}
+
+	// Check each source independently; equal names in different layers are valid overrides.
+	var allErrs field.ErrorList
+	seen := make(map[string]bool, len(env))
+	for i, entry := range env {
+		if seen[entry.Name] {
+			allErrs = append(allErrs, field.Duplicate(fldPath.Index(i).Child("name"), entry.Name))
+		}
+		seen[entry.Name] = true
+		if !unchanged && entry.Value != "" && entry.ValueFrom != nil {
+			allErrs = append(allErrs, field.Forbidden(fldPath.Index(i).Child("valueFrom"), "may not be specified when value is non-empty"))
+		}
+	}
+	return allErrs
 }
 
-// validatePodSpec protects LPX-owned container names, addressing, and placement.
+// validatePodTemplateSpec checks LPX role templates beyond the admitted Pod schema.
+// template and fldPath are non-nil; hostsEngine is whether the role's Pods host the engine.
+func (v *sharedValidation) validatePodTemplateSpec(template *corev1.PodTemplateSpec, fldPath *field.Path, role string, hostsEngine bool) field.ErrorList {
+	allErrs := apivalidation.ValidateAnnotations(template.Annotations, fldPath.Child("metadata", "annotations"))
+	return append(allErrs, v.validatePodSpec(&template.Spec, fldPath.Child("spec"), role, hostsEngine)...)
+}
+
+// validatePodSpec requires an LPX runtime container and protects controller-owned addressing and placement.
 // spec and fldPath are non-nil; Kubernetes schema validation runs before this method.
-func (v *sharedValidation) validatePodSpec(spec *corev1.PodSpec, fldPath *field.Path, role string) field.ErrorList {
+// hostsEngine is whether the role's Pods host the engine, and so may run the Dynamo runtime sidecar.
+func (v *sharedValidation) validatePodSpec(spec *corev1.PodSpec, fldPath *field.Path, role string, hostsEngine bool) field.ErrorList {
 	var allErrs field.ErrorList
-	agent := role == nvidiacomv1beta1.ComponentRoleLPXAgent
 	if !hasContainerNamed(spec.Containers, consts.MainContainerName) {
 		allErrs = append(allErrs, field.Required(fldPath.Child("containers"), fmt.Sprintf("LPX %s component requires a %q runtime container", role, consts.MainContainerName)))
 	}
 
-	// Agent names are build-independent; conductor names depend on the compiled execution mode.
+	// Validate every container; only init containers of the role hosting the engine may be the runtime sidecar.
 	for _, group := range []struct {
-		name       string
-		containers []corev1.Container
+		name           string
+		containers     []corev1.Container
+		runtimeSidecar bool
 	}{
-		{"containers", spec.Containers},
-		{"initContainers", spec.InitContainers},
+		{"containers", spec.Containers, false},
+		{"initContainers", spec.InitContainers, hostsEngine},
 	} {
-		for index, container := range group.containers {
-			if strings.TrimSpace(container.Image) == "" {
-				allErrs = append(allErrs, field.Required(fldPath.Child(group.name).Index(index).Child("image"), "must specify a non-empty image"))
-			}
-			if agent && container.Name == nvidiacomv1beta1.ComponentRoleLPXAgent {
-				allErrs = append(allErrs, field.Forbidden(fldPath.Child(group.name).Index(index).Child("name"), fmt.Sprintf("LPX reserves %q for the materialized role container", container.Name)))
-			}
+		for index := range group.containers {
+			allErrs = append(allErrs, v.validateContainer(&group.containers[index], fldPath.Child(group.name).Index(index), group.runtimeSidecar)...)
 		}
 	}
 
@@ -89,7 +114,7 @@ func (v *sharedValidation) validatePodSpec(spec *corev1.PodSpec, fldPath *field.
 	if len(spec.TopologySpreadConstraints) != 0 {
 		allErrs = append(allErrs, field.Forbidden(fldPath.Child("topologySpreadConstraints"), "LPX owns role placement"))
 	}
-	if !agent {
+	if role != nvidiacomv1beta1.ComponentRoleLPXAgent {
 		return allErrs
 	}
 
@@ -108,6 +133,25 @@ func (v *sharedValidation) validatePodSpec(spec *corev1.PodSpec, fldPath *field.
 	}
 	if len(spec.ResourceClaims) != 0 {
 		allErrs = append(allErrs, field.Forbidden(fldPath.Child("resourceClaims"), "node-local LPX Agents cannot use ResourceClaims"))
+	}
+	return allErrs
+}
+
+// validateContainer requires an image, and restartPolicy Always on the Dynamo runtime sidecar.
+// container and fldPath are non-nil; runtimeSidecar is whether container is an init container of the role hosting the engine.
+func (v *sharedValidation) validateContainer(container *corev1.Container, fldPath *field.Path, runtimeSidecar bool) field.ErrorList {
+	var allErrs field.ErrorList
+	if strings.TrimSpace(container.Image) == "" {
+		allErrs = append(allErrs, field.Required(fldPath.Child("image"), "must specify a non-empty image"))
+	}
+
+	// The runtime sidecar must keep running beside the engine for the Pod's lifetime.
+	if runtimeSidecar && container.Name == consts.RuntimeContainerName && k8sptr.Deref(container.RestartPolicy, "") != corev1.ContainerRestartPolicyAlways {
+		allErrs = append(allErrs, field.Invalid(
+			fldPath.Child("restartPolicy"),
+			k8sptr.Deref(container.RestartPolicy, ""),
+			"must be Always for the LPX runtime init container",
+		))
 	}
 	return allErrs
 }
@@ -140,15 +184,20 @@ func (v *sharedValidation) warnf(format string, args ...any) {
 }
 
 type dynamoComponentDeploymentSharedSpecValidationOptions struct {
+	sourcePath                        *field.Path
 	grovePathway                      bool
 	validateInferencePoolAvailability bool
 	providerOverridesSupported        bool
 	workloadProvider                  string
+	backendFramework                  string
 	oldComponent                      *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec
+	groveUpdateStrategy               grovev1alpha1.UpdateStrategyType
+	groveStrategyChanged              bool
 }
 
 // validateDynamoComponentDeploymentSharedSpec validates spec. spec and fldPath must not be nil.
-// Options are supplied by the owning resource.
+// All served versions use this storage-version owner after conversion.
+// options.sourcePath must not be nil; it selects submitted-version diagnostics only.
 //
 //nolint:gocyclo // Shared validation reports the combined upstream and LPX contracts in one pass.
 func (v *sharedValidation) validateDynamoComponentDeploymentSharedSpec(
@@ -159,7 +208,7 @@ func (v *sharedValidation) validateDynamoComponentDeploymentSharedSpec(
 	allErrs := field.ErrorList{}
 
 	// Validate the provider-native fragment in this component context.
-	if spec.ProviderOverride != nil && spec.IsLPX() {
+	if spec.ProviderOverride != nil && spec.IsLPX() && provideroverride.WritesGroveTopology(spec.ProviderOverride.Target, spec.ProviderOverride.Value.Raw) {
 		allErrs = append(allErrs, field.Forbidden(fldPath.Child("providerOverride"), "LPX component does not support Grove topology overrides"))
 	} else if spec.ProviderOverride != nil {
 		allErrs = append(allErrs, v.validateProviderOverride(
@@ -170,8 +219,18 @@ func (v *sharedValidation) validateDynamoComponentDeploymentSharedSpec(
 				workloadProvider: options.workloadProvider,
 				scope:            provideroverride.ScopeComponent,
 				component:        spec,
+				updateStrategy:   options.groveUpdateStrategy,
 			},
 		)...)
+	}
+
+	// Retune is an explicit Planner-owned capability, not an inferred Pod recipe.
+	if spec.Retune != nil {
+		retunePath := fldPath.Child("retune")
+		if spec.ComponentType != nvidiacomv1beta1.ComponentTypePlanner {
+			allErrs = append(allErrs, field.Forbidden(retunePath, "may only be set when type is planner"))
+		}
+		allErrs = append(allErrs, v.validateRetuneSpec(spec.Retune, retunePath)...)
 	}
 
 	// Preserve the LPX role-template boundary after conversion from the alpha schema.
@@ -191,6 +250,57 @@ func (v *sharedValidation) validateDynamoComponentDeploymentSharedSpec(
 			fldPath.Child("minAvailable"),
 			"is currently supported only for Grove-backed DynamoGraphDeployment components",
 		))
+	}
+
+	// Warn when a deprecated minimum is introduced or changed, regardless of strategy.
+	if spec.MinAvailable != nil && options.grovePathway && (options.oldComponent == nil || !k8sptr.Equal(spec.MinAvailable, options.oldComponent.MinAvailable)) {
+		minimumPath := fldPath.Child("minAvailable")
+		if spec.IsLPX() && !dynamolpx.ServesEndpoint(spec) {
+			v.warnf("%s (%q) is deprecated; use %s, or remove this field when the component is the draft of a speculative pair, whose minimum belongs to the target component", minimumPath.String(), spec.ComponentName, groveNativeMinimumPath(spec, fldPath).String())
+		} else {
+			replacement := groveNativeMinimumPath(spec, fldPath)
+			v.warnf("%s (%q) is deprecated; use %s and migrate all component minima together without changing their effective values", minimumPath.String(), spec.ComponentName, replacement.String())
+		}
+	}
+
+	// Native availability has the same replica envelope as the deprecated typed field.
+	if spec.ProviderOverride != nil {
+		minimum, exists := provideroverride.GroveMinAvailable(spec.ProviderOverride.Value.Raw)
+		replicas := k8sptr.Deref(spec.Replicas, 1)
+		if exists && minimum > 0 && replicas > 0 && !(spec.IsLPX() && spec.Replicas == nil) && minimum > replicas {
+			minimumPath := groveNativeMinimumPath(spec, fldPath)
+			allErrs = append(allErrs, field.Invalid(minimumPath, minimum, "minAvailable must be less than or equal to replicas unless replicas is 0"))
+		}
+	}
+
+	// Explicit RollingRecreate budgets introduce outage risk beyond its established default.
+	warnForStrategy := options.groveUpdateStrategy == grovev1alpha1.CoherentStrategy
+	if options.groveUpdateStrategy == grovev1alpha1.RollingRecreateStrategy && spec.ProviderOverride != nil {
+		_, warnForStrategy = provideroverride.GroveMaxUnavailable(spec.ProviderOverride.Value.Raw)
+	}
+
+	// Warn for complete-component disruption only when admission knows the serving capacity.
+	if options.grovePathway && warnForStrategy && len(allErrs) == 0 && !(spec.IsLPX() && (spec.Replicas == nil || !dynamolpx.ServesEndpoint(spec))) {
+		replicas := k8sptr.Deref(spec.Replicas, 1)
+		minimum := provideroverride.EffectiveGroveMinAvailable(spec)
+		budget := provideroverride.EffectiveGroveMaxUnavailable(spec, options.groveUpdateStrategy)
+		old := options.oldComponent
+		relevantChange := old == nil || options.groveStrategyChanged
+		if old != nil {
+			oldBudget := provideroverride.EffectiveGroveMaxUnavailable(old, options.groveUpdateStrategy)
+			oldReplicas := k8sptr.Deref(old.Replicas, 1)
+			// Replica-only edits warn when they introduce full-component disruption risk.
+			replicaRiskIntroduced := oldReplicas != replicas && (oldReplicas <= 0 || oldBudget < oldReplicas)
+			relevantChange = relevantChange || replicaRiskIntroduced || oldBudget != budget ||
+				!apiequality.Semantic.DeepEqual(old.PodTemplate, spec.PodTemplate) || !apiequality.Semantic.DeepEqual(old.Roles, spec.Roles)
+		}
+		if relevantChange && replicas > 0 && budget >= replicas && minimum > 0 {
+			if options.groveUpdateStrategy == grovev1alpha1.CoherentStrategy {
+				v.warnf("%s (%q): Coherent updates may temporarily make this entire component unavailable (replicas=%d, minAvailable=%d, maxUnavailable=%d); provision spare serving capacity before updating", fldPath.String(), spec.ComponentName, replicas, minimum, budget)
+			} else {
+				v.warnf("%s (%q): RollingRecreate updates may temporarily make this entire component unavailable (replicas=%d, maxUnavailable=%d); provision spare serving capacity before updating", fldPath.String(), spec.ComponentName, replicas, budget)
+			}
+		}
 	}
 
 	// Validate the complete role schema against the enclosing component shape.
@@ -231,9 +341,13 @@ func (v *sharedValidation) validateDynamoComponentDeploymentSharedSpec(
 			))
 		}
 	}
-	// Validate the represented eppConfig once using the submitted API version's field path.
-	if spec.EPPConfig != nil && !v.hasRuntimeVersionSource(runtimeVersionSourceV1Alpha1) {
-		allErrs = append(allErrs, v.validateEPPConfig(spec.EPPConfig, fldPath.Child("eppConfig"))...)
+	// Conversion preserves the config-map reference for every source version.
+	if spec.EPPConfig != nil {
+		var oldConfig *nvidiacomv1beta1.EPPConfig
+		if options.oldComponent != nil {
+			oldConfig = options.oldComponent.EPPConfig
+		}
+		allErrs = append(allErrs, v.validateEPPConfig(spec.EPPConfig, oldConfig, options.sourcePath.Child("eppConfig"))...)
 	}
 
 	if spec.FrontendSidecar != nil {
@@ -265,25 +379,38 @@ func (v *sharedValidation) validateDynamoComponentDeploymentSharedSpec(
 		}
 	}
 
-	allErrs = append(allErrs, v.validateSharedExperimentalSpec(spec, fldPath, options.grovePathway)...)
+	// Validate the compilation cache against the backend framework rendering resolves.
+	if spec.CompilationCache != nil {
+		compilationCachePath := fldPath.Child("compilationCache")
+		backendFramework, err := dynamo.DetermineBackendFrameworkForComponent(spec, options.backendFramework)
+		if err != nil {
+			allErrs = append(allErrs, field.Forbidden(compilationCachePath, fmt.Sprintf("requires a resolvable backend framework: %v", err)))
+		} else {
+			allErrs = append(allErrs, v.validateCompilationCacheConfig(spec.CompilationCache, compilationCachePath, backendFramework)...)
+		}
+	}
 
-	// Validate runtime compatibility against the source-version fields.
-	if v.validatesRuntimeVersionFor(runtimeVersionSourceV1Beta1) && !spec.IsLPX() {
-		image, imagePath := runtimeVersionImageAndPath(spec, fldPath)
+	allErrs = append(allErrs, dynamo.ValidateComponentSidecarConfiguration(spec, fldPath)...)
+
+	allErrs = append(allErrs, v.validateSharedExperimentalSpec(spec, fldPath, options.sourcePath, options.grovePathway)...)
+
+	// Validate the converted runtime contract once, regardless of the submitted version.
+	if !v.ratchetRuntimeVersion && !spec.IsLPX() {
+		image, imagePath := runtimeVersionImageAndPath(spec, options.sourcePath, v.runtimeVersionSource)
 		if err := eppRuntimeCompatibilityError(
 			eppRuntimeContractV1Beta1(spec, image),
-			fldPath.Child("eppConfig"),
+			options.sourcePath.Child("eppConfig"),
 		); err != nil {
 			allErrs = append(allErrs, err)
 		}
 		if dynamo.HasRolePodTemplates(spec) {
-			allErrs = append(allErrs, v.validateRolePodTemplateRuntimeVersion(spec, fldPath)...)
+			allErrs = append(allErrs, v.validateRolePodTemplateRuntimeVersion(spec, options.sourcePath)...)
 		} else if image == "" {
 			allErrs = append(allErrs, field.Required(imagePath, "is required"))
 		} else if !v.toleratesMissingRuntimeVersionOverride(string(spec.ComponentType)) &&
 			runtimeVersionOverrideRequired(image, spec.RuntimeVersionOverride) {
 			allErrs = append(allErrs, field.Required(
-				fldPath.Child("runtimeVersionOverride"),
+				options.sourcePath.Child("runtimeVersionOverride"),
 				runtimeVersionOverrideRequiredMessage,
 			))
 		}
@@ -292,9 +419,75 @@ func (v *sharedValidation) validateDynamoComponentDeploymentSharedSpec(
 	return allErrs
 }
 
+// validateCompilationCacheConfig validates config against the backend framework
+// rendering resolves. config and fldPath must not be nil.
+func (v *sharedValidation) validateCompilationCacheConfig(
+	config *nvidiacomv1beta1.CompilationCacheConfig,
+	fldPath *field.Path,
+	backendFramework dynamo.BackendFramework,
+) field.ErrorList {
+	var allErrs field.ErrorList
+
+	if config.MountPath == "" && dynamo.DefaultCompilationCacheMountPoint(backendFramework) == "" {
+		allErrs = append(allErrs, field.Required(fldPath.Child("mountPath"), fmt.Sprintf("is required for backend framework %s (no default available)", backendFramework)))
+	}
+
+	if config.MountPath != "" && (backendFramework == dynamo.BackendFrameworkSGLang || backendFramework == dynamo.BackendFrameworkTRTLLM) {
+		v.warnf("%s: the operator mounts the PVC but sets no compilation cache environment for backend framework %s", fldPath.String(), backendFramework)
+	}
+
+	return allErrs
+}
+
+// validateRetuneSpec validates operator-owned wiring intent. spec and fldPath must not be nil.
+func (v *sharedValidation) validateRetuneSpec(spec *nvidiacomv1beta1.RetuneSpec, fldPath *field.Path) field.ErrorList {
+	var allErrs field.ErrorList
+	if spec.TraceStorage != nil {
+		allErrs = append(allErrs, v.validateRetuneTraceStorageSpec(spec.TraceStorage, fldPath.Child("traceStorage"))...)
+	} else if spec.Enabled {
+		allErrs = append(allErrs, field.Required(fldPath.Child("traceStorage"), "must reference the trace PVC when Retune is enabled"))
+	}
+
+	// Validate numeric inputs even when this optional feature is disabled.
+	if router := spec.Router; router != nil {
+		for _, setting := range []struct {
+			name  string
+			value *float64
+		}{
+			{"overlapScoreCredit", router.OverlapScoreCredit},
+			{"prefillLoadScale", router.PrefillLoadScale},
+			{"temperature", router.Temperature},
+		} {
+			if setting.value != nil && (math.IsNaN(*setting.value) || math.IsInf(*setting.value, 0) || *setting.value < 0) {
+				allErrs = append(allErrs, field.Invalid(fldPath.Child("router", setting.name), *setting.value, "must be finite and non-negative"))
+			}
+		}
+	}
+	return allErrs
+}
+
+// validateRetuneTraceStorageSpec validates a PVC reference without reading the cluster.
+// spec and fldPath must not be nil.
+func (v *sharedValidation) validateRetuneTraceStorageSpec(spec *nvidiacomv1beta1.RetuneTraceStorageSpec, fldPath *field.Path) field.ErrorList {
+	claimPath := fldPath.Child("claimName")
+	if spec.ClaimName == "" {
+		return field.ErrorList{field.Required(claimPath, "must specify the trace PVC name")}
+	}
+
+	// Missing or unbound claims remain ordinary workload scheduling concerns.
+	var allErrs field.ErrorList
+	for _, message := range apivalidation.NameIsDNSSubdomain(spec.ClaimName, false) {
+		allErrs = append(allErrs, field.Invalid(claimPath, spec.ClaimName, message))
+	}
+	return allErrs
+}
+
+// validateSharedExperimentalSpec validates converted experimental children for every served version.
+// spec, fldPath, and sourcePath must not be nil; sourcePath selects diagnostics only.
 func (v *sharedValidation) validateSharedExperimentalSpec(
 	spec *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec,
 	fldPath *field.Path,
+	sourcePath *field.Path,
 	grovePathway bool,
 ) field.ErrorList {
 	if spec.Experimental == nil {
@@ -303,6 +496,10 @@ func (v *sharedValidation) validateSharedExperimentalSpec(
 
 	allErrs := field.ErrorList{}
 	experimentalPath := fldPath.Child("experimental")
+	failoverPath := experimentalPath.Child("failover")
+	if v.runtimeVersionSource == runtimeVersionSourceV1Alpha1 {
+		failoverPath = sourcePath.Child("failover")
+	}
 	rolePodTemplates := dynamo.HasRolePodTemplates(spec)
 
 	// Reject layouts whose launch contract still requires operator-generated role commands.
@@ -323,6 +520,7 @@ func (v *sharedValidation) validateSharedExperimentalSpec(
 		spec.Experimental,
 		experimentalPath,
 		experimentalSpecValidationOptions{
+			failoverPath:     failoverPath,
 			componentType:    spec.ComponentType,
 			resources:        dynamo.GetMainContainerResources(spec),
 			containers:       podTemplateContainers(spec.PodTemplate),
@@ -402,6 +600,7 @@ type providerOverrideValidationOptions struct {
 	workloadProvider string
 	scope            provideroverride.Scope
 	component        *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec
+	updateStrategy   grovev1alpha1.UpdateStrategyType
 }
 
 // validateProviderOverride validates override. override and fldPath must not be nil.
@@ -488,6 +687,27 @@ func (v *sharedValidation) validateProviderOverride(
 			continue
 		}
 		allErrs = append(allErrs, field.Invalid(errPath, nil, valueErr.Detail))
+	}
+	// Availability belongs to a complete component, never one multinode member role.
+	if minimum, exists := provideroverride.GroveMinAvailable(override.Value.Raw); exists && options.scope != provideroverride.ScopeComponent {
+		allErrs = append(allErrs, field.Forbidden(valuePath.Child("spec", "minAvailable"), fmt.Sprintf("minAvailable (%d) belongs to the owning component", minimum)))
+	}
+
+	// Validate the budget in its authored component context before Grove admission.
+	if budget, exists := provideroverride.GroveMaxUnavailable(override.Value.Raw); exists && budget > 0 {
+		budgetPath := valuePath.Child("rollingUpdate", "maxUnavailable")
+		if options.scope != provideroverride.ScopeComponent {
+			allErrs = append(allErrs, field.Forbidden(valuePath.Child("rollingUpdate"), "member cliques use the owning component's rollingUpdate budget"))
+		} else {
+			minAvailable := provideroverride.EffectiveGroveMinAvailable(options.component)
+			if options.updateStrategy == grovev1alpha1.OnDeleteStrategy {
+				allErrs = append(allErrs, field.Forbidden(valuePath.Child("rollingUpdate"), "must not be set when the update strategy is OnDelete"))
+			}
+			// A budget survives scaling; Grove caps disruption to the live replicas.
+			if options.updateStrategy == grovev1alpha1.CoherentStrategy && budget < minAvailable {
+				allErrs = append(allErrs, field.Invalid(budgetPath, budget, fmt.Sprintf("must not be less than minAvailable (%d) under the Coherent update strategy", minAvailable)))
+			}
+		}
 	}
 	return allErrs
 }
@@ -599,11 +819,26 @@ func (v *sharedValidation) validateComponentRoleSpec(
 	options componentRoleSpecValidationOptions,
 ) field.ErrorList {
 	allErrs := field.ErrorList{}
+	lpx := options.component != nil && options.component.IsLPX()
+	hostsEngine := lpx && role.Name == dynamolpx.RuntimeSidecarRole(options.component)
+
+	// Only the LPX role whose Pods host the engine may run the Dynamo sidecar; reconciliation checks the build.
+	if lpx && role.PodTemplate != nil && !hostsEngine {
+		for i, container := range role.PodTemplate.Spec.InitContainers {
+			if container.Name != consts.RuntimeContainerName {
+				continue
+			}
+
+			// Point to the LPX role that may host the sidecar.
+			detail := "Dynamo sidecar mode in role pod templates is supported only on the LPX role that hosts the engine: the conductor role when the component declares one, otherwise the agent role"
+			allErrs = append(allErrs, field.Forbidden(fldPath.Child("podTemplate", "spec", "initContainers").Index(i).Child("name"), detail))
+		}
+	}
 
 	// LPX renders role templates directly and has no provider-override lowering.
-	if options.component != nil && options.component.IsLPX() {
+	if lpx {
 		if role.PodTemplate != nil {
-			allErrs = append(allErrs, v.validatePodTemplateSpec(role.PodTemplate, fldPath.Child("podTemplate"), role.Name)...)
+			allErrs = append(allErrs, v.validatePodTemplateSpec(role.PodTemplate, fldPath.Child("podTemplate"), role.Name, hostsEngine)...)
 		} else if role.Name == nvidiacomv1beta1.ComponentRoleLPXAgent {
 			allErrs = append(allErrs, field.Required(fldPath.Child("podTemplate"), "the LPX agent role requires a podTemplate"))
 		}
@@ -683,15 +918,27 @@ func (v *sharedValidation) validateComponentRoleSpec(
 	return allErrs
 }
 
-// validateEPPConfig validates deprecated Go-EPP config. config and fldPath must not be nil.
+// validateEPPConfig validates converted Go-EPP settings for every source version.
+// Beta updates ratchet unchanged configs; Alpha requests enforce their shape.
+// config and fldPath must not be nil.
+// oldConfig is nil on create or when the component previously had no EPP config.
 func (v *sharedValidation) validateEPPConfig(
 	config *nvidiacomv1beta1.EPPConfig,
+	oldConfig *nvidiacomv1beta1.EPPConfig,
 	fldPath *field.Path,
 ) field.ErrorList {
-	if config.ConfigMapRef == nil || config.ConfigMapRef.Name != "" {
+	if v.runtimeVersionSource == runtimeVersionSourceV1Beta1 && apiequality.Semantic.DeepEqual(config, oldConfig) {
 		return nil
 	}
-	return field.ErrorList{field.Required(fldPath.Child("configMapRef", "name"), "is required")}
+
+	allErrs := field.ErrorList{}
+	if (config.ConfigMapRef == nil) == (config.Config == nil) {
+		allErrs = append(allErrs, field.Forbidden(fldPath, "exactly one of configMapRef or config is required"))
+	}
+	if config.ConfigMapRef != nil && config.ConfigMapRef.Name == "" {
+		allErrs = append(allErrs, field.Required(fldPath.Child("configMapRef", "name"), "is required"))
+	}
+	return allErrs
 }
 
 // validateTopologyConstraint validates constraint. constraint, specConstraint, and fldPath must not be nil.
@@ -730,6 +977,7 @@ func (v *sharedValidation) validateTopologyConstraint(
 }
 
 type experimentalSpecValidationOptions struct {
+	failoverPath     *field.Path
 	componentType    nvidiacomv1beta1.ComponentType
 	resources        corev1.ResourceRequirements
 	containers       []corev1.Container
@@ -737,7 +985,7 @@ type experimentalSpecValidationOptions struct {
 	rolePodTemplates bool
 }
 
-// validateExperimentalSpec validates experimental. experimental and fldPath must not be nil.
+// validateExperimentalSpec validates experimental. experimental, fldPath, and options.failoverPath must not be nil.
 func (v *sharedValidation) validateExperimentalSpec(
 	experimental *nvidiacomv1beta1.ExperimentalSpec,
 	fldPath *field.Path,
@@ -753,13 +1001,18 @@ func (v *sharedValidation) validateExperimentalSpec(
 			options.containers,
 		)...)
 	}
-	if experimental.Failover != nil && !options.rolePodTemplates {
+	if experimental.Failover != nil {
+		// Role templates have no single component GPU allocation to validate.
+		var resources *corev1.ResourceRequirements
+		if !options.rolePodTemplates {
+			resources = &options.resources
+		}
 		allErrs = append(allErrs, v.validateFailoverSpec(
 			experimental.Failover,
-			fldPath.Child("failover"),
+			options.failoverPath,
 			experimental.GPUMemoryService,
 			options.componentType,
-			options.resources,
+			resources,
 		)...)
 	}
 	if experimental.Grove != nil {
@@ -777,6 +1030,9 @@ func (v *sharedValidation) validateExperimentalSpec(
 			options.componentType,
 		)...)
 	}
+	if experimental.Power != nil {
+		allErrs = append(allErrs, v.validatePowerSpec(experimental.Power, fldPath.Child("power"))...)
+	}
 
 	for _, err := range checkpoint.ValidateCheckpointCompatibility(experimental) {
 		allErrs = append(allErrs, field.Forbidden(
@@ -785,6 +1041,14 @@ func (v *sharedValidation) validateExperimentalSpec(
 		))
 	}
 	return allErrs
+}
+
+// validatePowerSpec validates the requested wattage. power and fldPath must not be nil.
+func (v *sharedValidation) validatePowerSpec(power *nvidiacomv1beta1.PowerSpec, fldPath *field.Path) field.ErrorList {
+	if power.LimitWattsPerGPU < 1 {
+		return field.ErrorList{field.Invalid(fldPath.Child("limitWattsPerGPU"), power.LimitWattsPerGPU, "must be greater than zero")}
+	}
+	return nil
 }
 
 // validateGPUMemoryServiceSpec validates gpuMemoryService. gpuMemoryService and fldPath must not be nil.
@@ -846,13 +1110,14 @@ func (v *sharedValidation) validateGPUMemoryServiceSpec(
 }
 
 // validateFailoverSpec validates failover. failover and fldPath must not be nil.
-// gms may be nil because failover validates that sibling relationship.
+// gms may be nil. Nil resources means role templates have no single component
+// GPU allocation; scalar, sibling-mode, and component-type checks still run.
 func (v *sharedValidation) validateFailoverSpec(
 	failover *nvidiacomv1beta1.FailoverSpec,
 	fldPath *field.Path,
 	gms *nvidiacomv1beta1.GPUMemoryServiceSpec,
 	componentType nvidiacomv1beta1.ComponentType,
-	resources corev1.ResourceRequirements,
+	resources *corev1.ResourceRequirements,
 ) field.ErrorList {
 	allErrs := field.ErrorList{}
 	failoverMode := effectiveGMSMode(failover.Mode)
@@ -869,18 +1134,28 @@ func (v *sharedValidation) validateFailoverSpec(
 		))
 	}
 
+	if failoverMode == nvidiacomv1beta1.GMSModeIntraPod && failover.NumShadows > 1 {
+		allErrs = append(allErrs, field.Invalid(
+			fldPath.Child("numShadows"),
+			failover.NumShadows,
+			`is invalid for mode="intraPod": intraPod uses a fixed 1 primary + 1 shadow sidecar; use failover.mode="interPod" to configure numShadows`,
+		))
+	}
+
 	if failoverMode == nvidiacomv1beta1.GMSModeInterPod {
-		gpuCount, err := dra.ExtractGPUCountFromResourceRequirements(resources)
-		if err != nil {
-			allErrs = append(allErrs, field.Forbidden(
-				fldPath,
-				fmt.Sprintf("failed to read main-container GPU limit: %v", err),
-			))
-		} else if gpuCount < 1 {
-			allErrs = append(allErrs, field.Forbidden(
-				fldPath,
-				"GMS failover requires at least 1 GPU in podTemplate.spec.containers[main].resources.limits.nvidia.com/gpu",
-			))
+		if resources != nil {
+			gpuCount, err := dra.ExtractGPUCountFromResourceRequirements(*resources)
+			if err != nil {
+				allErrs = append(allErrs, field.Forbidden(
+					fldPath,
+					fmt.Sprintf("failed to read main-container GPU limit: %v", err),
+				))
+			} else if gpuCount < 1 {
+				allErrs = append(allErrs, field.Forbidden(
+					fldPath,
+					"GMS failover requires at least 1 GPU in podTemplate.spec.containers[main].resources.limits.nvidia.com/gpu",
+				))
+			}
 		}
 
 		switch componentType {
@@ -968,16 +1243,17 @@ func (v *sharedValidation) validateComponentCheckpointJobConfig(
 }
 
 // validateDynamoComponentDeploymentSharedSpecUpdate validates a component update.
-// newComponent, oldComponent, and fldPath must not be nil; ownerKind.Kind must not be empty.
+// newComponent, oldComponent, fldPath, and sourcePath must not be nil; ownerKind.Kind must not be empty.
+// Converted component values own all shared update rules; sourcePath selects diagnostics only.
 //
 //nolint:gocyclo // Update validation reports the combined upstream and LPX contracts in one pass.
 func (v *sharedValidation) validateDynamoComponentDeploymentSharedSpecUpdate(
 	newComponent *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec,
 	oldComponent *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec,
 	fldPath *field.Path,
+	sourcePath *field.Path,
 	canModifyReplicas bool,
 	ownerKind schema.GroupKind,
-	validateGPUMemoryServiceNewState bool,
 ) field.ErrorList {
 	allErrs := field.ErrorList{}
 
@@ -988,6 +1264,21 @@ func (v *sharedValidation) validateDynamoComponentDeploymentSharedSpecUpdate(
 			oldComponent.ProviderOverride,
 			fldPath.Child("providerOverride"),
 		)...)
+	}
+
+	// Preserve the immutable effective minimum while allowing an explicit API-form migration.
+	oldHasMinimum := oldComponent.MinAvailable != nil
+	if oldComponent.ProviderOverride != nil {
+		_, nativeMinimum := provideroverride.GroveMinAvailable(oldComponent.ProviderOverride.Value.Raw)
+		oldHasMinimum = oldHasMinimum || nativeMinimum
+	}
+	newMinimum := provideroverride.EffectiveGroveMinAvailable(newComponent)
+	if (oldHasMinimum || ownerKind.Kind == nvidiacomv1beta1.DynamoGraphDeploymentGVK.Kind) && newMinimum != provideroverride.EffectiveGroveMinAvailable(oldComponent) {
+		minimumPath := fldPath.Child("minAvailable")
+		if newComponent.MinAvailable == nil && (newComponent.ProviderOverride != nil || oldComponent.ProviderOverride != nil) {
+			minimumPath = groveNativeMinimumPath(newComponent, fldPath)
+		}
+		allErrs = append(allErrs, field.Invalid(minimumPath, newMinimum, "minAvailable is immutable after creation"))
 	}
 
 	// Keep the component's multinode shape stable across updates. Permit
@@ -1057,13 +1348,7 @@ func (v *sharedValidation) validateDynamoComponentDeploymentSharedSpecUpdate(
 			newComponent.Experimental,
 			oldComponent.Experimental,
 			fldPath.Child("experimental"),
-			experimentalSpecUpdateValidationOptions{
-				ownerKind:                        ownerKind,
-				componentType:                    newComponent.ComponentType,
-				resources:                        dynamo.GetMainContainerResources(newComponent),
-				containers:                       podTemplateContainers(newComponent.PodTemplate),
-				validateGPUMemoryServiceNewState: validateGPUMemoryServiceNewState,
-			},
+			ownerKind,
 		)...)
 	} else if oldComponent.Experimental != nil {
 		oldGMS := gpuMemoryServiceForExperimental(oldComponent.Experimental)
@@ -1091,25 +1376,25 @@ func (v *sharedValidation) validateDynamoComponentDeploymentSharedSpecUpdate(
 		}
 	}
 
-	// Ratchet only complete, unchanged source-version runtime contract violations.
-	if v.hasRuntimeVersionSource(runtimeVersionSourceV1Beta1) && !newComponent.IsLPX() {
-		newImage, imagePath := runtimeVersionImageAndPath(newComponent, fldPath)
-		oldImage, _ := runtimeVersionImageAndPath(oldComponent, fldPath)
+	// Ratchet the complete converted inputs, including normalized component types.
+	if !newComponent.IsLPX() {
+		newImage, imagePath := runtimeVersionImageAndPath(newComponent, sourcePath, v.runtimeVersionSource)
+		oldImage, _ := runtimeVersionImageAndPath(oldComponent, sourcePath, v.runtimeVersionSource)
 		overrideChanged := newComponent.RuntimeVersionOverride != oldComponent.RuntimeVersionOverride
 
 		if dynamo.HasRolePodTemplates(newComponent) {
 			allErrs = append(allErrs, v.validateRolePodTemplateRuntimeVersionUpdate(
 				newComponent,
 				oldComponent,
-				fldPath,
+				sourcePath,
 			)...)
 		} else if newImage == "" && oldImage != "" {
 			allErrs = append(allErrs, field.Required(imagePath, "is required"))
 		} else if !v.toleratesMissingRuntimeVersionOverride(string(newComponent.ComponentType)) &&
 			runtimeVersionOverrideRequired(newImage, newComponent.RuntimeVersionOverride) &&
-			(newImage != oldImage || overrideChanged) {
+			(newImage != oldImage || overrideChanged || newComponent.ComponentType != oldComponent.ComponentType) {
 			allErrs = append(allErrs, field.Required(
-				fldPath.Child("runtimeVersionOverride"),
+				sourcePath.Child("runtimeVersionOverride"),
 				runtimeVersionOverrideRequiredMessage,
 			))
 		}
@@ -1118,7 +1403,7 @@ func (v *sharedValidation) validateDynamoComponentDeploymentSharedSpecUpdate(
 			eppRuntimeContractV1Beta1(newComponent, newImage),
 			eppRuntimeContractV1Beta1(oldComponent, oldImage),
 			apiequality.Semantic.DeepEqual(newComponent.EPPConfig, oldComponent.EPPConfig),
-			fldPath.Child("eppConfig"),
+			sourcePath.Child("eppConfig"),
 		); err != nil {
 			allErrs = append(allErrs, err)
 		}
@@ -1137,13 +1422,14 @@ func (v *sharedValidation) validateRolePodTemplateRuntimeVersionUpdate(
 
 	oldImages := make(map[string]string, len(oldComponent.Roles))
 	for i := range oldComponent.Roles {
-		oldImages[oldComponent.Roles[i].Name] = rolePodTemplateMainImage(&oldComponent.Roles[i])
+		oldImages[oldComponent.Roles[i].Name] = rolePodTemplateRuntimeImage(&oldComponent.Roles[i], dynamo.GetComponentDynamoSidecar(oldComponent) != nil)
 	}
 	for i := range newComponent.Roles {
 		role := &newComponent.Roles[i]
-		newImage := rolePodTemplateMainImage(role)
+		newImage := rolePodTemplateRuntimeImage(role, dynamo.GetComponentDynamoSidecar(newComponent) != nil)
 		if newImage != "" && runtimeVersionOverrideRequired(newImage, newComponent.RuntimeVersionOverride) &&
-			(newImage != oldImages[role.Name] || newComponent.RuntimeVersionOverride != oldComponent.RuntimeVersionOverride) {
+			(newImage != oldImages[role.Name] || newComponent.RuntimeVersionOverride != oldComponent.RuntimeVersionOverride ||
+				newComponent.ComponentType != oldComponent.ComponentType) {
 			return field.ErrorList{field.Required(
 				fldPath.Child("runtimeVersionOverride"),
 				runtimeVersionOverrideRequiredMessage,
@@ -1153,8 +1439,16 @@ func (v *sharedValidation) validateRolePodTemplateRuntimeVersionUpdate(
 	return nil
 }
 
-func rolePodTemplateMainImage(role *nvidiacomv1beta1.ComponentRoleSpec) string {
+func rolePodTemplateRuntimeImage(role *nvidiacomv1beta1.ComponentRoleSpec, sidecarMode bool) string {
 	if role == nil || role.PodTemplate == nil {
+		return ""
+	}
+	if sidecarMode {
+		for _, container := range role.PodTemplate.Spec.InitContainers {
+			if container.Name == consts.RuntimeContainerName {
+				return container.Image
+			}
+		}
 		return ""
 	}
 	index := mainContainerIndex(role.PodTemplate.Spec.Containers)
@@ -1172,7 +1466,7 @@ func (v *sharedValidation) validateRolePodTemplateRuntimeVersion(
 		return nil
 	}
 	for i := range component.Roles {
-		image := rolePodTemplateMainImage(&component.Roles[i])
+		image := rolePodTemplateRuntimeImage(&component.Roles[i], dynamo.GetComponentDynamoSidecar(component) != nil)
 		if image != "" && runtimeVersionOverrideRequired(image, component.RuntimeVersionOverride) {
 			return field.ErrorList{field.Required(
 				fldPath.Child("runtimeVersionOverride"),
@@ -1237,12 +1531,12 @@ func validateComponentRolesUpdate(
 		)...)
 	}
 	if len(newNames) != len(oldByName) {
-		allErrs = append(allErrs, field.Invalid(fldPath, newRoles, "role names are immutable after creation"))
+		allErrs = append(allErrs, field.Forbidden(fldPath, "role names are immutable after creation"))
 		return allErrs
 	}
 	for name := range oldByName {
 		if _, exists := newNames[name]; !exists {
-			allErrs = append(allErrs, field.Invalid(fldPath, newRoles, "role names are immutable after creation"))
+			allErrs = append(allErrs, field.Forbidden(fldPath, "role names are immutable after creation"))
 			break
 		}
 	}
@@ -1314,40 +1608,22 @@ func (v *sharedValidation) validateTopologyConstraintUpdate(
 	)}
 }
 
-type experimentalSpecUpdateValidationOptions struct {
-	ownerKind                        schema.GroupKind
-	componentType                    nvidiacomv1beta1.ComponentType
-	resources                        corev1.ResourceRequirements
-	containers                       []corev1.Container
-	validateGPUMemoryServiceNewState bool
-}
-
 // validateExperimentalSpecUpdate validates an experimental spec update.
-// newExperimental and fldPath must not be nil; oldExperimental may be nil for an addition and options.ownerKind.Kind must not be empty.
+// newExperimental and fldPath must not be nil; oldExperimental may be nil for an addition and ownerKind.Kind must not be empty.
 func (v *sharedValidation) validateExperimentalSpecUpdate(
 	newExperimental *nvidiacomv1beta1.ExperimentalSpec,
 	oldExperimental *nvidiacomv1beta1.ExperimentalSpec,
 	fldPath *field.Path,
-	options experimentalSpecUpdateValidationOptions,
+	ownerKind schema.GroupKind,
 ) field.ErrorList {
 	allErrs := field.ErrorList{}
 	newGMS := newExperimental.GPUMemoryService
-	if newGMS != nil && options.validateGPUMemoryServiceNewState {
-		allErrs = append(allErrs, v.validateGPUMemoryServiceSpec(
-			newGMS,
-			fldPath.Child("gpuMemoryService"),
-			options.componentType,
-			options.resources,
-			options.containers,
-		)...)
-	}
-
 	oldGMS := gpuMemoryServiceForExperimental(oldExperimental)
 	if isInterPodGMS(newGMS) != isInterPodGMS(oldGMS) {
 		allErrs = append(allErrs, field.Invalid(
 			fldPath.Child("gpuMemoryService", "mode"),
 			k8sptr.Deref(newGMS, nvidiacomv1beta1.GPUMemoryServiceSpec{}).Mode,
-			fmt.Sprintf("the inter-pod GMS layout cannot be toggled after creation; delete and recreate the %s", options.ownerKind.Kind),
+			fmt.Sprintf("the inter-pod GMS layout cannot be toggled after creation; delete and recreate the %s", ownerKind.Kind),
 		))
 	}
 
@@ -1357,7 +1633,7 @@ func (v *sharedValidation) validateExperimentalSpecUpdate(
 		allErrs = append(allErrs, field.Invalid(
 			fldPath.Child("failover"),
 			newFailover,
-			fmt.Sprintf("inter-pod GMS failover cannot be toggled after creation; delete and recreate the %s", options.ownerKind.Kind),
+			fmt.Sprintf("inter-pod GMS failover cannot be toggled after creation; delete and recreate the %s", ownerKind.Kind),
 		))
 	}
 	if isInterPodFailover(newFailover) && isInterPodFailover(oldFailover) &&
@@ -1365,7 +1641,7 @@ func (v *sharedValidation) validateExperimentalSpecUpdate(
 		allErrs = append(allErrs, field.Invalid(
 			fldPath.Child("failover", "numShadows"),
 			newFailover.NumShadows,
-			fmt.Sprintf("is immutable for inter-pod GMS failover; delete and recreate the %s to change it", options.ownerKind.Kind),
+			fmt.Sprintf("is immutable for inter-pod GMS failover; delete and recreate the %s to change it", ownerKind.Kind),
 		))
 	}
 
@@ -1375,13 +1651,13 @@ func (v *sharedValidation) validateExperimentalSpecUpdate(
 			newExperimental.Grove,
 			oldGrove,
 			fldPath.Child("grove"),
-			options.ownerKind,
+			ownerKind,
 		)...)
 	} else if oldGrove != nil && k8sptr.Deref(oldGrove.ForceScalingGroup, false) {
 		allErrs = append(allErrs, field.Invalid(
 			fldPath.Child("grove", "forceScalingGroup"),
 			nil,
-			fmt.Sprintf("cannot be toggled after creation; delete and recreate the %s to change it", options.ownerKind.Kind),
+			fmt.Sprintf("cannot be toggled after creation; delete and recreate the %s to change it", ownerKind.Kind),
 		))
 	}
 	return allErrs
@@ -1406,4 +1682,48 @@ func (v *sharedValidation) validateGroveSpecUpdate(
 		newForced,
 		fmt.Sprintf("cannot be toggled after creation; delete and recreate the %s to change it", ownerKind.Kind),
 	)}
+}
+
+// validateObjectMeta checks creation provenance, preserving unchanged legacy DCD origins.
+// objectMeta and fldPath are non-nil. A nil oldObjectMeta disables legacy-value ratcheting.
+func (v *sharedValidation) validateObjectMeta(objectMeta, oldObjectMeta *metav1.ObjectMeta, fldPath *field.Path) field.ErrorList {
+	var allErrs field.ErrorList
+	annotationsPath := fldPath.Child("annotations")
+	var oldOrigin string
+	var hasOldOrigin bool
+	if oldObjectMeta != nil {
+		oldOrigin, hasOldOrigin = oldObjectMeta.Annotations[consts.KubeAnnotationDynamoOperatorOriginVersion]
+	}
+	if value, exists := objectMeta.Annotations[consts.KubeAnnotationDynamoOperatorOriginVersion]; exists && (!hasOldOrigin || value != oldOrigin) {
+		if _, err := semver.NewVersion(value); err != nil {
+			allErrs = append(allErrs, field.Invalid(
+				annotationsPath.Key(consts.KubeAnnotationDynamoOperatorOriginVersion),
+				value,
+				"must be valid semver",
+			))
+		}
+	}
+	return allErrs
+}
+
+// validateObjectMetaUpdate preserves creation provenance, including legacy absence.
+// newObjectMeta, oldObjectMeta, and fldPath are non-nil.
+func (v *sharedValidation) validateObjectMetaUpdate(newObjectMeta, oldObjectMeta *metav1.ObjectMeta, fldPath *field.Path) field.ErrorList {
+	var allErrs field.ErrorList
+	annotationsPath := fldPath.Child("annotations")
+	newOrigin, newOriginExists := newObjectMeta.Annotations[consts.KubeAnnotationDynamoOperatorOriginVersion]
+	oldOrigin, oldOriginExists := oldObjectMeta.Annotations[consts.KubeAnnotationDynamoOperatorOriginVersion]
+	if newOriginExists != oldOriginExists || newOrigin != oldOrigin {
+		var invalidValue any
+		if newOriginExists {
+			invalidValue = newOrigin
+		}
+		allErrs = append(allErrs, field.Invalid(
+			annotationsPath.Key(consts.KubeAnnotationDynamoOperatorOriginVersion),
+			invalidValue,
+			apivalidation.FieldImmutableErrorMsg,
+		))
+	}
+
+	return allErrs
 }

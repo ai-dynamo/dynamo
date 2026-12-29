@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit tests for ``InstrumentedScheduler._compute_queued`` classification.
 
-Focus: correct handling of ``self.skipped_waiting`` and disaggregated-serving
+Focus: correct handling of ``self.kv_holding_waiting`` and disaggregated-serving
 request states. The production scheduler is heavy to construct (needs a real
 ``VllmConfig`` + ``KVCacheConfig`` + ``StructuredOutputManager``), so these
 tests invoke ``_compute_queued`` as an unbound method against a minimal stub
@@ -12,8 +12,12 @@ spinning up vLLM engine internals.
 
 from __future__ import annotations
 
+import dataclasses
+import enum
 import hashlib
+import inspect
 import json
+import logging
 import subprocess
 import sys
 import textwrap
@@ -21,13 +25,121 @@ import threading
 import time
 import uuid
 from collections import deque
-from dataclasses import replace
+from copy import deepcopy
+from dataclasses import asdict, replace
+from itertools import count
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call
 
 import pytest
+import torch
+import vllm.v1.core.kv_cache_utils as kv_cache_utils
+import zmq
 from vllm.config import CUDAGraphMode  # noqa: E402
-from vllm.v1.request import RequestStatus  # noqa: E402
+from vllm.sampling_params import SamplingParams
+from vllm.utils.hashing import sha256
+from vllm.v1.core import kv_cache_manager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+    SlidingWindowManager,
+)
+from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from vllm.v1.request import Request, RequestStatus  # noqa: E402
+
+try:
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, ManagerConfig
+
+    _HAS_KV_CACHE_GROUPS = True
+except ImportError:
+    # vLLM 0.33 (enterprise) and 0.34 (CPU/XPU); remove once they ship 0.35.
+    from vllm.v1.kv_cache_interface import (
+        FullAttentionSpec,
+        KVCacheGroupSpec,
+        SlidingWindowSpec,
+    )
+
+    _HAS_KV_CACHE_GROUPS = False
+
+
+def _make_full_attention_group(
+    layer_names: list[str],
+    *,
+    block_size: int = 16,
+    num_kv_heads: int = 1,
+    head_size: int = 8,
+    dtype=torch.bfloat16,
+):
+    if _HAS_KV_CACHE_GROUPS:
+        spec = AttentionSpec(
+            block_size=block_size,
+            num_kv_heads=num_kv_heads,
+            head_size=head_size,
+            dtype=dtype,
+        )
+        return KVCacheGroup(
+            kv_cache_specs={name: spec for name in layer_names},
+            manager_config=ManagerConfig(
+                FullAttentionManager, FullAttentionManager.Params()
+            ),
+            block_size=block_size,
+        )
+    return KVCacheGroupSpec(
+        layer_names=layer_names,
+        kv_cache_spec=FullAttentionSpec(
+            block_size=block_size,
+            num_kv_heads=num_kv_heads,
+            head_size=head_size,
+            dtype=dtype,
+        ),
+    )
+
+
+def _make_sliding_window_group(
+    layer_names: list[str],
+    *,
+    sliding_window: int,
+    block_size: int = 16,
+    num_kv_heads: int = 1,
+    head_size: int = 8,
+    dtype=torch.bfloat16,
+):
+    if _HAS_KV_CACHE_GROUPS:
+        spec = AttentionSpec(
+            block_size=block_size,
+            num_kv_heads=num_kv_heads,
+            head_size=head_size,
+            dtype=dtype,
+        )
+        return KVCacheGroup(
+            kv_cache_specs={name: spec for name in layer_names},
+            manager_config=ManagerConfig(
+                SlidingWindowManager,
+                SlidingWindowManager.Params(sliding_window=sliding_window),
+            ),
+            block_size=block_size,
+        )
+    return KVCacheGroupSpec(
+        layer_names=layer_names,
+        kv_cache_spec=SlidingWindowSpec(
+            block_size=block_size,
+            num_kv_heads=num_kv_heads,
+            head_size=head_size,
+            dtype=dtype,
+            sliding_window=sliding_window,
+        ),
+    )
+
+
+def _make_mamba_spec(*, block_size: int = 16, mamba_cache_mode: str = "align"):
+    # vLLM 0.33 (enterprise) and 0.34 (CPU/XPU) accept mamba_cache_mode on MambaSpec;
+    # remove once they ship 0.35.
+    extra = (
+        {"mamba_cache_mode": mamba_cache_mode}
+        if "mamba_cache_mode" in MambaSpec.__dataclass_fields__
+        else {}
+    )
+    return MambaSpec(block_size=block_size, shapes=(), dtypes=(), **extra)
 
 
 @pytest.fixture(autouse=True)
@@ -37,6 +149,7 @@ def _isolate_synthetic_content_env(monkeypatch):
     explicitly."""
     monkeypatch.delenv("DYN_BENCH_PREFILL_CONTENT", raising=False)
     monkeypatch.delenv("DYN_BENCH_POOL_TAG", raising=False)
+    monkeypatch.delenv("DYN_BENCH_CONTENT_SEED", raising=False)
     monkeypatch.delenv("DYN_BENCH_PREFILL_REAL_SEED", raising=False)
     monkeypatch.delenv("DYN_BENCH_GIANT_KV_THRESHOLD", raising=False)
     monkeypatch.delenv("DYN_BENCH_GIANT_KV_REPEATS", raising=False)
@@ -51,6 +164,7 @@ def _isolate_synthetic_content_env(monkeypatch):
 # not be resolvable and ``instrumented_scheduler`` will fail to load with
 # ``ModuleNotFoundError: No module named 'vllm.sampling_params'``.
 import dynamo.vllm.instrumented_scheduler as instrumented_scheduler_module  # noqa: E402
+from dynamo.common.forward_pass_metrics import decode  # noqa: E402
 from dynamo.vllm.benchmark_points import (  # noqa: E402
     BenchmarkPoints,
     PrefillPointCandidate,
@@ -67,13 +181,12 @@ from dynamo.vllm.instrumented_scheduler import (  # noqa: E402
 pytestmark = [
     pytest.mark.unit,
     pytest.mark.vllm,
+    pytest.mark.core,
     pytest.mark.gpu_0,
     pytest.mark.pre_merge,
 ]
 
-STRUCTURED_OUTPUT_WAITING_STATUS = getattr(
-    RequestStatus, "WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR", None
-) or getattr(RequestStatus, "WAITING_FOR_FSM")
+STRUCTURED_OUTPUT_WAITING_STATUS = RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
 
 
 def _benchmark_capacity(
@@ -101,6 +214,12 @@ def _install_test_capacity_preflight(stub, capacity=None):
     capacity = capacity or _benchmark_capacity()
     stub._bench_make_local_capacity = lambda: capacity
     stub._bench_synchronizer = None
+    if getattr(stub, "kv_cache_manager", None) is None:
+        # Keep a caller's manager: _bench_blocks_per_req reads its coordinator's
+        # managers, not the groups installed here.
+        stub.kv_cache_manager = SimpleNamespace(
+            kv_cache_config=SimpleNamespace(kv_cache_groups=[])
+        )
     # ``_bench_build_grid`` re-filters the decode capture list against the
     # negotiated request limit before generating the grid; stubs that don't
     # model captures still need the attribute to exist.
@@ -120,7 +239,7 @@ def _make_request(status, num_tokens: int, num_computed_tokens: int = 0):
     )
 
 
-def _run_compute_queued(waiting, skipped_waiting):
+def _run_compute_queued(waiting, kv_holding_waiting):
     """Invoke the real ``InstrumentedScheduler._compute_queued`` on a stub.
 
     Bypasses ``__init__`` (which needs full vLLM config) and populates only
@@ -128,7 +247,7 @@ def _run_compute_queued(waiting, skipped_waiting):
     """
     stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
     stub.waiting = waiting
-    stub.skipped_waiting = skipped_waiting
+    stub.kv_holding_waiting = kv_holding_waiting
     return InstrumentedScheduler._compute_queued(stub)
 
 
@@ -323,6 +442,178 @@ def test_benchmark_timing_stops_before_vllm_state_update(monkeypatch):
     assert stub._last_update_time == 20.0
 
 
+@pytest.mark.parametrize(
+    ("phase", "steady", "expected_basis", "expected_start", "expected_wall"),
+    [
+        ("prefill", False, "schedule_to_output", 19.0, 1.0),
+        ("decode", False, "schedule_to_output", 19.0, 1.0),
+        ("decode", True, "inter_output", 18.0, 2.0),
+    ],
+)
+@pytest.mark.parametrize("graph_observation", ["observed", "absent", "incomplete"])
+@pytest.mark.parametrize("skip_drafts", [None, False, True])
+def test_raw_benchmark_sample_observes_dispatch_and_actual_timing_branch(
+    monkeypatch,
+    phase,
+    steady,
+    expected_basis,
+    expected_start,
+    expected_wall,
+    graph_observation,
+    skip_drafts,
+):
+    point = BenchmarkPoint(
+        phase,
+        benchmark_id=7,
+        batch_size=4,
+        total_prefill_tokens=80,
+        expected_cudagraph_mode="FULL",
+        expected_capture_size=128,
+    )
+    stub = _benchmark_save_stub(point, [])
+    stub._bench_active = True
+    stub._bench_forward_index = 12
+    stub._bench_expected_fpms = 2 if steady else 1
+    if steady:
+        stub._bench_current_fpms.append({"wall_time": 0.5})
+    stub._schedule_times = deque([19.0])
+    stub._last_update_time = 18.0
+    scheduled = instrumented_scheduler_module.ScheduledRequestMetrics(
+        num_prefill_requests=4 if phase == "prefill" else 0,
+        sum_prefill_tokens=80 if phase == "prefill" else 0,
+        num_decode_requests=4 if phase == "decode" else 0,
+    )
+    stub._extract_scheduled = MagicMock(return_value=scheduled)
+    stub._compute_queued = MagicMock(return_value=None)
+    stub._cleanup_finished = MagicMock()
+    stub._fpm_worker_id = "worker"
+    model_output = SimpleNamespace()
+    if graph_observation == "observed":
+        model_output.cudagraph_stats = SimpleNamespace(
+            runtime_mode="NONE",
+            num_unpadded_tokens=80,
+            num_padded_tokens=80,
+            num_paddings=0,
+        )
+    elif graph_observation == "incomplete":
+        model_output.cudagraph_stats = SimpleNamespace(runtime_mode="FULL")
+    monkeypatch.setattr(
+        instrumented_scheduler_module.AsyncScheduler,
+        "update_from_output",
+        lambda *_: "parent-result",
+    )
+    monotonic = MagicMock(return_value=20.0)
+    monkeypatch.setattr(instrumented_scheduler_module.time, "monotonic", monotonic)
+
+    scheduler_output = SimpleNamespace(total_num_scheduled_tokens=80)
+    if skip_drafts is not None:
+        scheduler_output.skip_drafts = skip_drafts
+    result = stub.update_from_output(scheduler_output, model_output)
+
+    assert result == "parent-result"
+    raw = stub._bench_current_fpms[-1]
+    assert raw["wall_time"] == expected_wall
+    sample = raw["benchmark_sample"]
+    assert sample["sample_index"] == int(steady)
+    assert sample["forward_index"] == 12
+    assert sample["scheduler_skip_drafts"] is skip_drafts
+    assert sample["timing"] == {
+        "basis": expected_basis,
+        "start_monotonic": expected_start,
+        "end_monotonic": 20.0,
+    }
+    assert sample["cudagraph"] == {
+        "status": "observed" if graph_observation == "observed" else "unavailable",
+        "runtime_mode": "NONE" if graph_observation == "observed" else None,
+        "num_unpadded_tokens": 80 if graph_observation == "observed" else None,
+        "num_padded_tokens": 80 if graph_observation == "observed" else None,
+        "num_paddings": 0 if graph_observation == "observed" else None,
+    }
+    # Actual eager execution does not become the grid's expected FULL graph.
+    assert point.expected_cudagraph_mode == "FULL"
+    monotonic.assert_called_once_with()
+
+
+def test_power_window_step_interval_ignores_an_empty_step_reset(monkeypatch):
+    """An empty step clears _last_update_time; a window repeat is still timed
+    from the previous non-empty output, not from its schedule() call."""
+    point = BenchmarkPoint("decode", benchmark_id=3, batch_size=1)
+    stub = _benchmark_save_stub(point, [{"wall_time": 0.5}])
+    stub._bench_active = True
+    stub._bench_forward_index = 0
+    stub._fpm_worker_id = "worker"
+    stub._schedule_times = deque([21.0])
+    stub._extract_scheduled = MagicMock(
+        return_value=instrumented_scheduler_module.ScheduledRequestMetrics(
+            num_decode_requests=1
+        )
+    )
+    stub._compute_queued = MagicMock(return_value=None)
+    stub._cleanup_finished = MagicMock()
+    # The latency sample's last output arrived at 20.0; the window opened on it.
+    stub._last_update_time = 20.0
+    stub._bench_last_output_arrival = 20.0
+    stub._bench_power_window = instrumented_scheduler_module._BenchPowerWindow(
+        point=point,
+        gpus=[],
+        t0=20.0,
+        last_output=20.0,
+        deadline=30.0,
+        start=[],
+    )
+    latency_fpms = deepcopy(stub._bench_current_fpms)
+    monkeypatch.setattr(
+        instrumented_scheduler_module.AsyncScheduler,
+        "update_from_output",
+        lambda *_: None,
+    )
+    clock = {"now": 20.7}
+    monkeypatch.setattr(
+        instrumented_scheduler_module.time, "monotonic", lambda: clock["now"]
+    )
+
+    # An empty step between the latency output and the first repeat.
+    stub.update_from_output(SimpleNamespace(total_num_scheduled_tokens=0), object())
+    assert stub._last_update_time == 0.0
+    assert stub._bench_last_output_arrival == 20.0
+
+    clock["now"] = 21.5
+    stub.update_from_output(SimpleNamespace(total_num_scheduled_tokens=1), object())
+
+    # Output to output (1.5 s), not schedule to output (0.5 s).
+    assert stub._bench_power_window.step_wall_times_s == [1.5]
+    assert stub._bench_power_window.last_output == 21.5
+    assert stub._bench_last_output_arrival == 21.5
+    # The repeat ran through the real output path and is not an FPM sample:
+    # the point keeps only its latency sample.
+    assert stub._bench_current_fpms == latency_fpms
+
+
+def test_missing_schedule_timestamp_is_explicit_in_raw_sample(monkeypatch):
+    stub = _benchmark_save_stub(BenchmarkPoint("prefill", benchmark_id=1), [])
+    stub._bench_active = True
+    stub._schedule_times = deque()
+    stub._last_update_time = 0.0
+    stub._fpm_worker_id = "worker"
+    stub._extract_scheduled = MagicMock(
+        return_value=instrumented_scheduler_module.ScheduledRequestMetrics(
+            num_prefill_requests=1, sum_prefill_tokens=4
+        )
+    )
+    stub._compute_queued = MagicMock(return_value=None)
+    stub._cleanup_finished = MagicMock()
+    monkeypatch.setattr(
+        instrumented_scheduler_module.AsyncScheduler,
+        "update_from_output",
+        lambda *_: None,
+    )
+    monkeypatch.setattr(instrumented_scheduler_module.time, "monotonic", lambda: 20.0)
+    stub.update_from_output(SimpleNamespace(total_num_scheduled_tokens=4), object())
+    raw = stub._bench_current_fpms[0]
+    assert raw["wall_time"] == 0.0
+    assert raw["benchmark_sample"]["timing"]["start_monotonic"] is None
+
+
 # ---------------------------------------------------------------------------
 # self.waiting classification (existing behaviour — regression coverage)
 # ---------------------------------------------------------------------------
@@ -334,7 +625,7 @@ def test_waiting_new_requests_count_as_queued_prefill():
             _make_request(RequestStatus.WAITING, num_tokens=100),
             _make_request(RequestStatus.WAITING, num_tokens=200),
         ],
-        skipped_waiting=[],
+        kv_holding_waiting=[],
     )
     assert q.num_prefill_requests == 2
     assert q.sum_prefill_tokens == 300
@@ -352,7 +643,7 @@ def test_waiting_preempted_requests_count_as_queued_decode():
                 RequestStatus.PREEMPTED, num_tokens=256, num_computed_tokens=240
             ),
         ],
-        skipped_waiting=[],
+        kv_holding_waiting=[],
     )
     assert q.num_prefill_requests == 0
     assert q.sum_prefill_tokens == 0
@@ -362,18 +653,18 @@ def test_waiting_preempted_requests_count_as_queued_decode():
 
 
 # ---------------------------------------------------------------------------
-# self.skipped_waiting classification (the fix)
+# self.kv_holding_waiting classification
 # ---------------------------------------------------------------------------
 
 
-def test_skipped_waiting_for_remote_kvs_counts_as_queued_decode():
+def test_kv_holding_waiting_for_remote_kvs_counts_as_queued_decode():
     """Disagg decode-engine: request has KV being transferred; should count
     as queued decode, not queued prefill.
     """
 
     q = _run_compute_queued(
         waiting=[],
-        skipped_waiting=[
+        kv_holding_waiting=[
             _make_request(
                 RequestStatus.WAITING_FOR_REMOTE_KVS,
                 num_tokens=1000,
@@ -394,12 +685,12 @@ def test_skipped_waiting_for_remote_kvs_counts_as_queued_decode():
     assert q.sum_decode_kv_tokens == 1500
 
 
-def test_skipped_waiting_for_structured_output_counts_as_queued_prefill():
+def test_kv_holding_waiting_for_structured_output_counts_as_queued_prefill():
     """Structured-output grammar compile wait has no KV computed yet; prefill."""
 
     q = _run_compute_queued(
         waiting=[],
-        skipped_waiting=[
+        kv_holding_waiting=[
             _make_request(STRUCTURED_OUTPUT_WAITING_STATUS, num_tokens=128),
         ],
     )
@@ -409,10 +700,10 @@ def test_skipped_waiting_for_structured_output_counts_as_queued_prefill():
     assert q.sum_decode_kv_tokens == 0
 
 
-def test_skipped_waiting_for_streaming_req_counts_as_queued_prefill():
+def test_kv_holding_waiting_for_streaming_req_counts_as_queued_prefill():
     q = _run_compute_queued(
         waiting=[],
-        skipped_waiting=[
+        kv_holding_waiting=[
             _make_request(RequestStatus.WAITING_FOR_STREAMING_REQ, num_tokens=64),
         ],
     )
@@ -428,7 +719,7 @@ def test_skipped_waiting_for_streaming_req_counts_as_queued_prefill():
 
 def test_mixed_disagg_decode_engine_snapshot():
     """Realistic decode-engine snapshot: some local preempts in ``self.waiting``
-    plus many ``WAITING_FOR_REMOTE_KVS`` in ``self.skipped_waiting``.
+    plus many ``WAITING_FOR_REMOTE_KVS`` in ``self.kv_holding_waiting``.
     """
 
     q = _run_compute_queued(
@@ -437,7 +728,7 @@ def test_mixed_disagg_decode_engine_snapshot():
                 RequestStatus.PREEMPTED, num_tokens=800, num_computed_tokens=780
             ),
         ],
-        skipped_waiting=[
+        kv_holding_waiting=[
             _make_request(
                 RequestStatus.WAITING_FOR_REMOTE_KVS,
                 num_tokens=1024,
@@ -471,7 +762,7 @@ def test_mixed_prefill_engine_snapshot():
             _make_request(RequestStatus.WAITING, num_tokens=100),
             _make_request(RequestStatus.WAITING, num_tokens=200),
         ],
-        skipped_waiting=[
+        kv_holding_waiting=[
             _make_request(STRUCTURED_OUTPUT_WAITING_STATUS, num_tokens=300),
         ],
     )
@@ -481,13 +772,35 @@ def test_mixed_prefill_engine_snapshot():
 
 
 def test_empty_queues():
-    q = _run_compute_queued(waiting=[], skipped_waiting=[])
+    q = _run_compute_queued(waiting=[], kv_holding_waiting=[])
     assert q.num_prefill_requests == 0
     assert q.sum_prefill_tokens == 0
     assert q.num_decode_requests == 0
     assert q.sum_decode_kv_tokens == 0
     assert q.var_prefill_length == 0.0
     assert q.var_decode_kv_tokens == 0.0
+
+
+def test_kv_holding_waiting_counts_each_request_once():
+    stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
+    stub.waiting = [
+        _make_request(STRUCTURED_OUTPUT_WAITING_STATUS, num_tokens=128),
+    ]
+    stub.kv_holding_waiting = [
+        _make_request(RequestStatus.PREEMPTED, num_tokens=512, num_computed_tokens=480),
+        _make_request(
+            RequestStatus.WAITING_FOR_REMOTE_KVS,
+            num_tokens=1024,
+            num_computed_tokens=1024,
+        ),
+    ]
+
+    q = InstrumentedScheduler._compute_queued(stub)
+
+    assert q.num_prefill_requests == 1
+    assert q.sum_prefill_tokens == 128
+    assert q.num_decode_requests == 2
+    assert q.sum_decode_kv_tokens == 1504
 
 
 # ---------------------------------------------------------------------------
@@ -504,7 +817,7 @@ def test_variance_spans_both_queues():
         waiting=[
             _make_request(RequestStatus.WAITING, num_tokens=100),
         ],
-        skipped_waiting=[
+        kv_holding_waiting=[
             _make_request(STRUCTURED_OUTPUT_WAITING_STATUS, num_tokens=300),
         ],
     )
@@ -521,6 +834,39 @@ def test_dp_rank_prefers_data_parallel_index():
     """
     pc = SimpleNamespace(data_parallel_index=1, data_parallel_rank=0)
     assert InstrumentedScheduler._resolve_dp_rank(pc) == 1
+
+
+def test_external_dp_schedulers_publish_on_distinct_global_rank_ports(monkeypatch):
+    base_port = 20000  # The mocked publisher never binds a socket.
+    monkeypatch.setenv(instrumented_scheduler_module.ENV_FPM_PORT, str(base_port))
+    monkeypatch.setenv(instrumented_scheduler_module.ENV_FPM_WORKER_ID, "dp-worker")
+    monkeypatch.setattr(
+        instrumented_scheduler_module.AsyncScheduler, "__init__", lambda *a, **kw: None
+    )
+    publisher = MagicMock()
+    monkeypatch.setattr(instrumented_scheduler_module, "_FpmPublisherThread", publisher)
+
+    for rank in (0, 1):
+        config = SimpleNamespace(
+            parallel_config=SimpleNamespace(
+                data_parallel_index=rank,
+                data_parallel_rank=0,
+                data_parallel_size=2,
+            ),
+            additional_config={},
+        )
+        scheduler = InstrumentedScheduler(config, None, None, block_size=16)
+        assert scheduler._fpm_dp_rank == rank
+
+    assert publisher.call_args_list == [
+        call(
+            f"tcp://*:{base_port + rank}",
+            worker_id="dp-worker",
+            dp_rank=rank,
+            start_paused=False,
+        )
+        for rank in (0, 1)
+    ]
 
 
 def test_benchmark_synchronizer_aligns_point_and_shares_run_id():
@@ -752,6 +1098,7 @@ def _digest_stub(max_num_running_reqs: int):
     mirroring the activation-time filtering of the decode capture sizes."""
     stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
     stub._bench_config = BenchmarkConfig()
+    stub._bench_vocab_size = 0
     stub.block_size = 16
     stub._bench_hash_block_size = 16
     stub.cache_config = SimpleNamespace(block_size=16, enable_prefix_caching=True)
@@ -792,6 +1139,20 @@ def test_capacity_digest_ignores_request_limit_filtered_capture_sizes():
         ]
     )
     assert common.max_num_running_reqs == 128
+
+
+def test_capacity_digest_tracks_admission_cap():
+    stub = _digest_stub(max_num_running_reqs=128)
+    manager = SimpleNamespace(block_size=16)
+    stub.kv_cache_manager = SimpleNamespace(
+        coordinator=SimpleNamespace(single_type_managers=[manager])
+    )
+    manager.max_admission_blocks_per_request = 32
+    initial_digest = stub._bench_grid_invariants_digest()
+
+    manager.max_admission_blocks_per_request = 64
+
+    assert stub._bench_grid_invariants_digest() != initial_digest
 
 
 def test_benchmark_synchronizer_rejects_grid_mismatch_before_warmup():
@@ -1385,11 +1746,17 @@ def test_benchmark_synchronizer_gives_armed_rank_time_to_receive_go():
 
 
 def test_fpm_publisher_drops_benchmark_metrics_until_resumed():
+    """Keep benchmark frames out of the publisher until live serving resumes."""
     publisher = instrumented_scheduler_module._FpmPublisherThread.__new__(
         instrumented_scheduler_module._FpmPublisherThread
     )
     publisher._running = True
     publisher._publishing = threading.Event()
+    publisher._heartbeat_lock = threading.Lock()
+    publisher._heartbeat_state = (
+        instrumented_scheduler_module.QueuedRequestMetrics(),
+        False,
+    )
     publisher._queue = instrumented_scheduler_module.queue.Queue()
     metrics = instrumented_scheduler_module.ForwardPassMetrics()
 
@@ -1399,6 +1766,410 @@ def test_fpm_publisher_drops_benchmark_metrics_until_resumed():
     publisher.resume()
     publisher.publish(metrics)
     assert publisher._queue.get_nowait() is metrics
+
+
+def _recv_fpm_until(sub, predicate, timeout_s: float = 10.0):
+    """Decode FPM frames from ``sub`` until one matches ``predicate``."""
+    seen = []
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if not sub.poll(timeout=200):
+            continue
+        frame = decode(sub.recv_multipart()[2])
+        assert frame is not None
+        seen.append(frame)
+        if predicate(frame):
+            return frame, seen
+    pytest.fail(f"no matching FPM frame within {timeout_s}s; saw {seen!r}")
+
+
+@pytest.mark.timeout(60)
+def test_fpm_heartbeat_reports_latest_queued_snapshot(monkeypatch):
+    """A heartbeat sent during a long pass must not hide the waiting queue."""
+    publisher_cls = instrumented_scheduler_module._FpmPublisherThread
+    monkeypatch.setattr(publisher_cls, "HEARTBEAT_INTERVAL", 0.2)
+    queued = instrumented_scheduler_module.QueuedRequestMetrics(
+        num_prefill_requests=1, sum_prefill_tokens=30000
+    )
+    publisher = publisher_cls(
+        "tcp://127.0.0.1:*", worker_id="w", dp_rank=0, start_paused=True
+    )
+    sub = None
+    try:
+        sub = zmq.Context.instance().socket(zmq.SUB)
+        sub.setsockopt(zmq.SUBSCRIBE, b"")
+        sub.connect(publisher.endpoint)
+        publisher.resume()
+        publisher.set_heartbeat_state(queued, True)
+
+        busy, seen = _recv_fpm_until(sub, lambda f: f.queued_requests == queued)
+        for frame in seen:
+            assert frame.wall_time == 0.0
+            assert (
+                frame.scheduled_requests
+                == instrumented_scheduler_module.ScheduledRequestMetrics()
+            )
+        assert busy.worker_id == "w"
+        assert not busy.is_idle()
+
+        publisher.set_heartbeat_state(
+            instrumented_scheduler_module.QueuedRequestMetrics(), False
+        )
+        idle, _ = _recv_fpm_until(sub, lambda f: f.is_idle())
+        assert idle.wall_time == 0.0
+    finally:
+        publisher.shutdown()
+        if sub is not None:
+            sub.close(linger=0)
+
+
+@pytest.fixture
+def heartbeat_scheduler(monkeypatch):
+    """Drive real scheduler instrumentation and publisher frames with a fake clock."""
+    clock = {"now": 10.0}
+    monkeypatch.setattr(
+        instrumented_scheduler_module.time, "monotonic", lambda: clock["now"]
+    )
+    publisher_cls = instrumented_scheduler_module._FpmPublisherThread
+    publisher = publisher_cls.__new__(publisher_cls)
+    publisher._running = True
+    publisher._publishing = threading.Event()
+    publisher._heartbeat_lock = threading.Lock()
+    publisher._heartbeat_state = (
+        instrumented_scheduler_module.QueuedRequestMetrics(),
+        False,
+    )
+    publisher._queue = instrumented_scheduler_module.queue.Queue()
+    publisher._seq = count()
+    publisher._worker_id = "w"
+    publisher._dp_rank = 0
+    publisher._pub = MagicMock()
+    publisher.resume()
+
+    stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
+    stub.waiting = deque()
+    stub.kv_holding_waiting = deque()
+    stub.running = []
+    stub.requests = {}
+    stub.finished_req_ids = set()
+    stub.connector = None
+    stub.ec_connector = None
+    stub._bench_active = False
+    stub._bench_phase = _BenchPhase.IDLE
+    stub._schedule_times = deque()
+    stub._last_update_time = 0.0
+    stub._inflight_outputs = {}
+    stub._heartbeat_queued = instrumented_scheduler_module.QueuedRequestMetrics()
+    stub._heartbeat_snapshot_time = float("-inf")
+    stub._cleanup_finished = MagicMock()
+    stub._publisher = publisher
+    stub._extract_scheduled = (
+        lambda output: instrumented_scheduler_module.ScheduledRequestMetrics(
+            num_prefill_requests=int(output.total_num_scheduled_tokens > 0),
+            sum_prefill_tokens=output.total_num_scheduled_tokens,
+        )
+    )
+    stub._compute_queued = MagicMock(wraps=stub._compute_queued)
+    stub._fpm_worker_id = "w"
+    stub._fpm_dp_rank = 0
+    stub.dropped_streaming_updates = []
+
+    def parent_schedule(self, *_args):
+        """Dispatch one waiting request without constructing a vLLM engine."""
+        if self.waiting:
+            self.running.append(self.waiting.popleft())
+        return SimpleNamespace(total_num_scheduled_tokens=30000)
+
+    def parent_finish(self, _request_ids, _finished_status):
+        """Remove scheduler-visible requests while batches may still be in flight."""
+        aborted = list(self.waiting) + self.running
+        self.waiting.clear()
+        self.kv_holding_waiting.clear()
+        self.running.clear()
+        return aborted
+
+    monkeypatch.setattr(
+        instrumented_scheduler_module.AsyncScheduler, "schedule", parent_schedule
+    )
+    monkeypatch.setattr(
+        instrumented_scheduler_module.AsyncScheduler,
+        "update_from_output",
+        lambda *_: None,
+    )
+    monkeypatch.setattr(
+        instrumented_scheduler_module.AsyncScheduler, "finish_requests", parent_finish
+    )
+    monkeypatch.setattr(
+        instrumented_scheduler_module.AsyncScheduler,
+        "add_request",
+        lambda self, request: self.waiting.append(request),
+    )
+    monkeypatch.setattr(
+        instrumented_scheduler_module.AsyncScheduler,
+        "has_unfinished_requests",
+        lambda self: bool(self.running or self.waiting or self.kv_holding_waiting),
+    )
+    monkeypatch.setattr(
+        instrumented_scheduler_module.AsyncScheduler,
+        "get_request_counts",
+        lambda self: (
+            len(self.running),
+            len(self.waiting) + len(self.kv_holding_waiting),
+        ),
+    )
+
+    def heartbeat():
+        """Run the publisher through one timeout and decode every emitted frame."""
+        messages = []
+        while not publisher._queue.empty():
+            messages.append(publisher._queue.get_nowait())
+        steps = iter(messages + [instrumented_scheduler_module.queue.Empty, None])
+
+        def next_message(timeout):
+            """Advance the clock at the timeout without sleeping."""
+            item = next(steps)
+            if item is instrumented_scheduler_module.queue.Empty:
+                clock["now"] += publisher.HEARTBEAT_INTERVAL
+                raise instrumented_scheduler_module.queue.Empty
+            return item
+
+        sent_before = len(publisher._pub.send_multipart.call_args_list)
+        with monkeypatch.context() as patch:
+            patch.setattr(publisher._queue, "get", next_message)
+            publisher._run()
+        frames = [
+            decode(args.args[0][2])
+            for args in publisher._pub.send_multipart.call_args_list[sent_before:]
+        ]
+        assert all(frame is not None for frame in frames)
+        return frames
+
+    return stub, clock, heartbeat
+
+
+def test_long_pass_without_waiting_never_emits_idle(heartbeat_scheduler):
+    """One scheduled request must not produce false idle before its output."""
+    stub, _, heartbeat = heartbeat_scheduler
+    stub.add_request(_make_request(RequestStatus.WAITING, num_tokens=30000))
+    output = stub.schedule()
+    assert not stub.waiting
+    assert heartbeat() == []
+    assert heartbeat() == []
+
+    stub.running.clear()
+    stub.update_from_output(output, object())
+    frames = heartbeat()
+    assert frames[0].wall_time > 0
+    assert frames[-1].is_idle()
+
+
+def test_long_pass_reports_waiting_requests(heartbeat_scheduler):
+    """The first long pass reports queued work without a second per-step scan."""
+    stub, _, heartbeat = heartbeat_scheduler
+    for _ in range(2):
+        stub.add_request(_make_request(RequestStatus.WAITING, num_tokens=30000))
+    assert stub._compute_queued.call_count == 0
+    stub.schedule()
+    frames = heartbeat()
+    assert len(frames) == 1
+    assert not frames[0].is_idle()
+    assert frames[0].wall_time == 0
+    assert (
+        frames[0].scheduled_requests
+        == instrumented_scheduler_module.ScheduledRequestMetrics()
+    )
+    assert frames[0].queued_requests.num_prefill_requests == 1
+    assert frames[0].queued_requests.sum_prefill_tokens == 30000
+
+
+@pytest.mark.parametrize("out_of_order", [False, True])
+def test_async_batches_remain_busy_until_matching_outputs(
+    heartbeat_scheduler, out_of_order
+):
+    """Completing one batch, or a duplicate output, cannot drain another batch."""
+    stub, _, heartbeat = heartbeat_scheduler
+    stub.add_request(_make_request(RequestStatus.WAITING, num_tokens=30000))
+    first, second = stub.schedule(), stub.schedule()
+    if out_of_order:
+        first, second = second, first
+    stub.running.clear()
+    stub.update_from_output(first, object())
+    assert all(not frame.is_idle() for frame in heartbeat())
+    stub.update_from_output(first, object())
+    assert all(not frame.is_idle() for frame in heartbeat())
+    stub.update_from_output(second, object())
+    assert heartbeat()[-1].is_idle()
+
+
+def test_abort_does_not_forget_inflight_batch(heartbeat_scheduler):
+    """Removing all requests cannot report idle until the batch returns."""
+    stub, _, heartbeat = heartbeat_scheduler
+    stub.add_request(_make_request(RequestStatus.WAITING, num_tokens=30000))
+    output = stub.schedule()
+    stub.finish_requests(["r0"], RequestStatus.FINISHED_ABORTED)
+    assert not stub.waiting and not stub.running
+    assert heartbeat() == []
+    stub.update_from_output(output, object())
+    assert heartbeat()[-1].is_idle()
+
+
+@pytest.mark.parametrize("pending_work", ["retained_request", "kv_push", "ec_push"])
+def test_connector_work_prevents_idle_until_drained(heartbeat_scheduler, pending_work):
+    """Connector cleanup and pushes remain busy after the last batch returns."""
+    stub, _, heartbeat = heartbeat_scheduler
+    request = _make_request(RequestStatus.WAITING, num_tokens=30000)
+    stub.add_request(request)
+    output = stub.schedule()
+    stub.running.clear()
+
+    connector = SimpleNamespace(has_pending_push_work=lambda: False)
+    if pending_work == "retained_request":
+        request.status = RequestStatus.FINISHED_STOPPED
+        stub.requests["r0"] = request
+        stub.connector = connector
+    else:
+        connector.has_pending_push_work = lambda: True
+        if pending_work == "kv_push":
+            stub.connector = connector
+        else:
+            stub.ec_connector = connector
+
+    assert heartbeat() == []
+    stub.update_from_output(output, object())
+    assert not stub.waiting and not stub.running and not stub._inflight_outputs
+    frames = heartbeat()
+    assert len(frames) == 1
+    assert frames[0].wall_time > 0
+    assert not frames[0].is_idle()
+    assert heartbeat() == []
+
+    stub.requests.clear()
+    connector.has_pending_push_work = lambda: False
+    stub.update_from_output(SimpleNamespace(total_num_scheduled_tokens=0), object())
+    frames = heartbeat()
+    assert len(frames) == 1
+    assert frames[0].is_idle()
+    assert frames[0].wall_time == 0
+    assert (
+        frames[0].scheduled_requests
+        == instrumented_scheduler_module.ScheduledRequestMetrics()
+    )
+
+
+def test_failed_output_processing_keeps_heartbeat_busy(
+    heartbeat_scheduler, monkeypatch
+):
+    """A failed output update leaves completion uncertain after an abort."""
+    stub, _, heartbeat = heartbeat_scheduler
+    stub.add_request(_make_request(RequestStatus.WAITING, num_tokens=30000))
+    output = stub.schedule()
+    stub.finish_requests(["r0"], RequestStatus.FINISHED_ABORTED)
+
+    def fail_update(*_):
+        raise RuntimeError("output processing failed")
+
+    monkeypatch.setattr(
+        instrumented_scheduler_module.AsyncScheduler, "update_from_output", fail_update
+    )
+    with pytest.raises(RuntimeError, match="output processing failed"):
+        stub.update_from_output(output, object())
+    assert heartbeat() == []
+
+
+def test_waiting_abort_restores_idle_without_a_scheduled_batch(heartbeat_scheduler):
+    """A request aborted before dispatch leaves a genuinely drained scheduler."""
+    stub, _, heartbeat = heartbeat_scheduler
+    stub.add_request(_make_request(RequestStatus.WAITING, num_tokens=30000))
+    # No snapshot is required on arrival: an empty heartbeat is suppressed.
+    assert heartbeat() == []
+    stub.finish_requests(["r0"], RequestStatus.FINISHED_ABORTED)
+    assert heartbeat()[-1].is_idle()
+
+
+@pytest.mark.parametrize("queue_name", ["kv_holding_waiting", "async_kv_waiting"])
+def test_secondary_waiting_queue_prevents_idle(heartbeat_scheduler, queue_name):
+    """Supported vLLM secondary waiting queues contribute to heartbeats."""
+    stub, _, heartbeat = heartbeat_scheduler
+    setattr(
+        stub,
+        queue_name,
+        deque([_make_request(RequestStatus.WAITING, num_tokens=30000)]),
+    )
+    stub.schedule()
+    frames = heartbeat()
+    assert frames and all(not frame.is_idle() for frame in frames)
+    assert frames[-1].queued_requests.num_prefill_requests == 1
+
+
+def test_new_long_pass_refreshes_recent_empty_snapshot(heartbeat_scheduler):
+    """Waiting load is reported even just after a completed empty snapshot."""
+    stub, clock, heartbeat = heartbeat_scheduler
+    stub.add_request(_make_request(RequestStatus.WAITING, num_tokens=30000))
+    previous = stub.schedule()
+    stub.running.clear()
+    stub.update_from_output(previous, object())
+    clock["now"] += 0.1 * stub._publisher.HEARTBEAT_INTERVAL
+    for _ in range(2):
+        stub.add_request(_make_request(RequestStatus.WAITING, num_tokens=30000))
+    stub.schedule()
+    frames = heartbeat()
+    assert frames[-1].queued_requests.num_prefill_requests == 1
+    assert frames[-1].queued_requests.sum_prefill_tokens == 30000
+    assert not frames[-1].is_idle()
+
+
+def test_heartbeat_extra_scans_are_bounded_and_reuse_output_snapshot(
+    heartbeat_scheduler,
+):
+    """Ordinary scheduling does not scan waiting requests a second time per step."""
+    stub, clock, heartbeat = heartbeat_scheduler
+    stub.waiting.extend(
+        _make_request(RequestStatus.WAITING, num_tokens=30000) for _ in range(30)
+    )
+    outputs = [stub.schedule() for _ in range(10)]
+    assert stub._compute_queued.call_count == 1
+    # Even a reused snapshot cannot send false zero while requests remain.
+    assert all(not frame.is_idle() for frame in heartbeat())
+    stub.schedule()
+    assert stub._compute_queued.call_count == 2
+    stub.update_from_output(outputs[0], object())
+    assert stub._compute_queued.call_count == 3
+    clock["now"] += 0.5 * stub._publisher.HEARTBEAT_INTERVAL
+    stub.schedule()
+    assert stub._compute_queued.call_count == 3
+
+
+def test_benchmark_requests_never_reach_live_heartbeats(
+    heartbeat_scheduler, monkeypatch
+):
+    """Synthetic batches neither publish frames nor poison resumed activity."""
+    stub, _, heartbeat = heartbeat_scheduler
+    stub._bench_active = True
+    stub._bench_active_warmup = None
+    stub._bench_eager_warmup = None
+    stub._bench_synchronize_output = lambda _: None
+    stub._bench_should_record_scheduled = lambda _: False
+    stub._publish_or_record_metrics = MagicMock()
+    stub.waiting.append(_make_request(RequestStatus.WAITING, num_tokens=4096))
+    stub._publisher._publishing.clear()
+    output = stub.schedule()
+    stub.update_from_output(output, object())
+    stub.finish_requests(["r0"], RequestStatus.FINISHED_ABORTED)
+    assert stub._publisher._queue.empty()
+    assert not stub._inflight_outputs
+
+    # Exercise the real paused loop without burning a wall-clock interval.
+    def remain_paused(timeout):
+        stub._publisher._running = False
+        return False
+
+    with monkeypatch.context() as patch:
+        patch.setattr(stub._publisher._publishing, "wait", remain_paused)
+        assert heartbeat() == []
+    stub._publisher._running = True
+    stub._bench_active = False
+    stub._publisher.resume()
+    assert heartbeat()[-1].is_idle()
 
 
 def test_benchmark_fpm_uses_benchmark_id_and_is_not_published():
@@ -1502,7 +2273,7 @@ def test_dp_rank_multi_node_start_offset():
 
 def test_decode_variance_spans_both_queues():
     """Decode variance mixes local-preempted (``self.waiting``) and
-    remote-KV-waiting (``self.skipped_waiting``) into one accumulator.
+    remote-KV-waiting (``self.kv_holding_waiting``) into one accumulator.
     KV lengths 500 and 1500 → mean 1000, population variance 250000.
     """
 
@@ -1512,7 +2283,7 @@ def test_decode_variance_spans_both_queues():
                 RequestStatus.PREEMPTED, num_tokens=520, num_computed_tokens=500
             ),
         ],
-        skipped_waiting=[
+        kv_holding_waiting=[
             _make_request(
                 RequestStatus.WAITING_FOR_REMOTE_KVS,
                 num_tokens=1500,
@@ -2012,6 +2783,7 @@ def _explicit_grid_stub(mode="agg", points=None):
     stub._bench_prefill_capture_sizes = [8, 16]
     stub._bench_prefill_cudagraph_mode = "PIECEWISE"
     stub.num_lookahead_tokens = 0
+    stub.num_spec_tokens = 0
     stub._bench_skipped_points = []
     stub._bench_explicit_points = BenchmarkPoints.model_validate(
         points
@@ -2179,7 +2951,10 @@ def test_explicit_runtime_failure_is_not_silently_skipped():
 # ---------------------------------------------------------------------------
 
 
-def test_benchmark_hasher_uses_vllm_hash_granularity(monkeypatch, tmp_path):
+@pytest.mark.parametrize("hash_lookahead", [None, 0, 1, 3])
+def test_benchmark_hasher_uses_vllm_hash_granularity(
+    monkeypatch, tmp_path, hash_lookahead
+):
     parent_init_args = {}
 
     def fake_parent_init(self, **kwargs):
@@ -2233,6 +3008,8 @@ def test_benchmark_hasher_uses_vllm_hash_granularity(monkeypatch, tmp_path):
             "benchmark": {"output_path": str(tmp_path / "benchmark.json")}
         },
     )
+    if hash_lookahead is not None:
+        vllm_config.num_hash_lookahead_tokens = hash_lookahead
     scheduler = InstrumentedScheduler(
         vllm_config=vllm_config,
         kv_cache_config=object(),
@@ -2244,7 +3021,10 @@ def test_benchmark_hasher_uses_vllm_hash_granularity(monkeypatch, tmp_path):
     assert parent_init_args["hash_block_size"] == 16
     assert scheduler._bench_hash_block_size == 16
     assert scheduler._bench_block_hasher is block_hasher
-    block_hasher_factory.assert_called_once_with(16, caching_hash_fn)
+    expected_kwargs = (
+        {"num_hash_lookahead_tokens": hash_lookahead} if hash_lookahead else {}
+    )
+    block_hasher_factory.assert_called_once_with(16, caching_hash_fn, **expected_kwargs)
 
 
 def test_agg_resolves_piecewise_prefill_and_full_decode_capture_views(tmp_path):
@@ -2377,6 +3157,7 @@ def _prefill_grid_stub(
     stub._bench_prefill_capture_sizes = [8, 16]
     stub._bench_prefill_cudagraph_mode = "PIECEWISE"
     stub.num_lookahead_tokens = 0
+    stub.num_spec_tokens = 0
     _install_test_capacity_preflight(
         stub,
         _benchmark_capacity(
@@ -2703,6 +3484,7 @@ def test_agg_eager_warmups_stay_contiguous_with_their_phase():
     stub._bench_grid_built = False
     stub._bench_missing_phases = []
     stub._bench_grid_error = None
+    stub._bench_results = []
     stub._bench_feasible_max_decode_batch_size = 0
     stub._bench_config.mode = "agg"
     stub._bench_explicit_points = None
@@ -3032,6 +3814,7 @@ def test_prefill_kv_read_uses_fake_cache_and_measures_immediately():
     stub._bench_cache_fake_prefixes.assert_called_once_with(
         prefix_lengths=[16, 16, 8],
         cache_salts=seed_salts,
+        content_salts=stub._bench_cache_fake_prefixes.call_args.kwargs["content_salts"],
     )
     stub.kv_cache_manager.new_step_starts.assert_called_once_with()
     assert calls == [
@@ -3040,6 +3823,9 @@ def test_prefill_kv_read_uses_fake_cache_and_measures_immediately():
             "max_tokens": 1,
             "cache_salts": seed_salts,
             "expected_kv_read_tokens": [16, 16, 8],
+            "content_salts": stub._bench_cache_fake_prefixes.call_args.kwargs[
+                "content_salts"
+            ],
         }
     ]
     assert stub._bench_sync_pending is True
@@ -3058,6 +3844,7 @@ def _realseed_prefill_stub(point, monkeypatch, seq=0, drop=0, points=None):
     stub._bench_hash_block_size = 8
     stub._schedule_times = deque()
     stub._bench_skipped_points = []
+    stub._bench_results = []
     stub._bench_sync_pending = False
     stub.requests = {}
     stub.kv_cache_manager = SimpleNamespace(new_step_starts=MagicMock())
@@ -3139,7 +3926,7 @@ def test_prefill_real_seed_stages_warms_then_measures(monkeypatch):
         p[:8] for p in warm["prompt_token_ids_list"]
     ]
     assert any("rswarm" in s for s in stub._salts_requested)
-    assert any("__bench_rsm_" in s for s in stub._salts_requested)
+    assert any(":rsm:" in s for s in stub._salts_requested)
     assert (
         measured["prompt_token_ids_list"][0][16:]
         != warm["prompt_token_ids_list"][0][16:]
@@ -3442,8 +4229,8 @@ def test_prefill_real_seed_staging_content_is_measured_prefix(monkeypatch):
         stub._fpm_dp_rank = dp_rank
         stub._bench_block_hasher = None
         stub.add_request = MagicMock()
-        stub._bench_cached_kv_read_tokens = (
-            lambda req: 16 if len(req.prompt_token_ids) > 16 else 8
+        stub._bench_cached_kv_read_tokens = lambda req: (
+            16 if len(req.prompt_token_ids) > 16 else 8
         )
 
         InstrumentedScheduler._bench_step_prefill(stub)  # staging
@@ -3469,6 +4256,66 @@ def test_prefill_real_seed_switch_parsing(monkeypatch):
         assert InstrumentedScheduler._bench_realseed_on(stub) is True
     monkeypatch.setenv("DYN_BENCH_PREFILL_REAL_SEED", "off")
     assert InstrumentedScheduler._bench_realseed_on(stub) is False
+
+
+def _realseed_layout_stub(*specs):
+    stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
+    stub.kv_cache_manager = SimpleNamespace(
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[
+                SimpleNamespace(
+                    kv_cache_spec=type(spec, (), {})()
+                    if isinstance(spec, str)
+                    else spec
+                )
+                for spec in specs
+            ]
+        )
+    )
+    return stub
+
+
+@pytest.mark.parametrize("value", [None, "auto", "AUTO"])
+def test_prefill_real_seed_auto_follows_recurrent_state_layout(monkeypatch, value):
+    """Synthetic prefix blocks carry no recurrent state, so a hybrid layout
+    never hits them; auto seeds real KV there and keeps fake seeding for
+    attention-only layouts."""
+    if value is None:
+        monkeypatch.delenv("DYN_BENCH_PREFILL_REAL_SEED", raising=False)
+    else:
+        monkeypatch.setenv("DYN_BENCH_PREFILL_REAL_SEED", value)
+    state_subclass = type("GatedDeltaStateSpec", (MambaSpec,), {})
+    hybrid = _realseed_layout_stub("FullAttentionSpec", "MambaSpec")
+    hybrid_subclass = _realseed_layout_stub(
+        "FullAttentionSpec", state_subclass.__new__(state_subclass)
+    )
+    dense = _realseed_layout_stub("FullAttentionSpec", "SlidingWindowSpec")
+    assert InstrumentedScheduler._bench_realseed_on(hybrid) is True
+    assert InstrumentedScheduler._bench_realseed_on(hybrid_subclass) is True
+    assert InstrumentedScheduler._bench_realseed_on(dense) is False
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"), [("off", False), ("0", False), ("on", True)]
+)
+def test_prefill_real_seed_explicit_value_overrides_layout(
+    monkeypatch, value, expected
+):
+    monkeypatch.setenv("DYN_BENCH_PREFILL_REAL_SEED", value)
+    hybrid = _realseed_layout_stub("FullAttentionSpec", "MambaSpec")
+    dense = _realseed_layout_stub("FullAttentionSpec")
+    assert InstrumentedScheduler._bench_realseed_on(hybrid) is expected
+    assert InstrumentedScheduler._bench_realseed_on(dense) is expected
+
+
+@pytest.mark.parametrize(("value", "expected"), [("auto", False), ("on", True)])
+def test_prefill_real_seed_auto_stays_off_under_attention_dp(
+    monkeypatch, value, expected
+):
+    monkeypatch.setenv("DYN_BENCH_PREFILL_REAL_SEED", value)
+    hybrid = _realseed_layout_stub("FullAttentionSpec", "MambaSpec")
+    hybrid._bench_dp_size = 2
+    assert InstrumentedScheduler._bench_realseed_on(hybrid) is expected
 
 
 def test_seed_regime_for_prefill_rows():
@@ -3564,6 +4411,7 @@ def test_prefill_fake_cache_validation_miss_skips_measured_point():
         max_tokens=1,
         cache_salts=seed_salts,
         expected_kv_read_tokens=[16, 16, 8],
+        content_salts=stub._bench_cache_fake_prefixes.call_args.kwargs["content_salts"],
     )
 
 
@@ -3794,6 +4642,7 @@ def test_benchmark_output_marks_skipped_kv_point_invalid(tmp_path):
     )
     output_path = tmp_path / "benchmark.json"
     stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
+    stub._bench_vocab_size = 0
     stub._bench_config = BenchmarkConfig(output_path=str(output_path))
     stub._bench_expected_points = 1
     stub._bench_results = []
@@ -3843,6 +4692,7 @@ def test_benchmark_timing_excludes_engine_startup_and_sums_measured_groups(
 
     output_path = tmp_path / "benchmark.json"
     stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
+    stub._bench_vocab_size = 0
     stub._bench_config = BenchmarkConfig(output_path=str(output_path))
     stub._bench_start_monotonic = None
     stub._bench_started_at = None
@@ -3969,6 +4819,7 @@ def test_benchmark_output_marks_timeout_result_partial_and_usable(tmp_path):
     fpm = {"counter_id": 1, "dp_rank": 0, "wall_time": 0.25}
     output_path = tmp_path / "benchmark.json"
     stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
+    stub._bench_vocab_size = 0
     stub._bench_config = BenchmarkConfig(output_path=str(output_path), timeout=1)
     stub._bench_expected_points = 2
     stub._bench_results = [
@@ -4026,6 +4877,7 @@ def test_benchmark_output_marks_timeout_result_partial_and_usable(tmp_path):
 def test_benchmark_output_marks_requested_empty_phase_invalid(tmp_path):
     output_path = tmp_path / "benchmark.json"
     stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
+    stub._bench_vocab_size = 0
     stub._bench_config = BenchmarkConfig(mode="decode", output_path=str(output_path))
     stub._bench_expected_points = 0
     stub._bench_results = []
@@ -4055,6 +4907,7 @@ def _benchmark_save_stub(point: BenchmarkPoint, fpms: list[dict]):
         fpm.setdefault("dp_rank", 0)
         fpm.setdefault("wall_time", 0.01)
     stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
+    stub._bench_grid_digest = None
     stub._bench_current_point = point
     stub._bench_current_fpms = fpms
     stub._bench_expected_fpms = 1
@@ -4462,7 +5315,6 @@ def test_make_steady_step_builds_production_shaped_output():
     assert output.scheduled_new_reqs == []
     cached = output.scheduled_cached_reqs
     assert cached.req_ids == ["__bench_0", "__bench_1"]
-    assert cached.resumed_req_ids == set()
     assert cached.new_token_ids == []
     assert cached.num_computed_tokens == [63, 64]
     assert cached.num_output_tokens == [1, 1]
@@ -4518,7 +5370,12 @@ def test_save_records_only_the_steady_fpm():
 
     assert len(stub._bench_results) == 1
     # the kept sample is marked as a recorded steady step
-    assert stub._bench_results[0].fpms == [{**steady, "kvwarm_steady_sample": True}]
+    (fpm,) = stub._bench_results[0].fpms
+    assert {k: v for k, v in fpm.items() if k != "benchmark_measurement"} == {
+        **steady,
+        "kvwarm_steady_sample": True,
+    }
+    assert fpm["benchmark_measurement"]["estimate"]["raw_sample_indices"] == [1]
     assert stub._bench_skipped_points == []
 
 
@@ -4784,6 +5641,7 @@ def test_kvwarm_chain_tokens_are_deterministic_and_extend_monotonically():
 def test_synthetic_content_pool_windows_share_prefix_across_lengths(monkeypatch):
     monkeypatch.setenv("DYN_BENCH_PREFILL_CONTENT", "sharegpt")
     monkeypatch.delenv("DYN_BENCH_POOL_TAG", raising=False)
+    monkeypatch.delenv("DYN_BENCH_CONTENT_SEED", raising=False)
     stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
     stub._bench_vocab_size = 1_000
     stub._fpm_dp_rank = 0
@@ -4804,8 +5662,8 @@ def test_synthetic_content_chain_mode_routes_through_kvwarm_chains(monkeypatch):
     stub._bench_vocab_size = 1_000
     stub._fpm_dp_rank = 0
     seen = []
-    stub._kvwarm_chain_token_ids = (
-        lambda idx, depth: seen.append((idx, depth)) or [7] * depth
+    stub._kvwarm_chain_token_ids = lambda idx, depth: (
+        seen.append((idx, depth)) or [7] * depth
     )
     out = InstrumentedScheduler._bench_synthetic_token_ids(stub, "salt", 9)
     assert out == [7] * 9
@@ -4939,6 +5797,16 @@ def test_warmup_replica_with_failed_validation_is_discarded_not_skipped():
     assert stub._bench_results == []
     assert stub._bench_skipped_points == []
     assert stub._bench_current_point is None
+    record = stub._bench_warmup_evidence[0]
+    assert record.kind == "eager_shape"
+    assert record.status == "failed"
+    assert record.requested_shape["total_kv_read_tokens"] == 48
+    assert record.validation == {
+        "status": "failed",
+        "reason": "measured_decode_context_mismatch",
+        "scope": "attention_dp_group",
+        "failed_dp_rank": 0,
+    }
 
 
 def test_warmup_replica_injection_failure_is_discarded_not_skipped():
@@ -4959,6 +5827,7 @@ def test_warmup_replica_injection_failure_is_discarded_not_skipped():
     stub._bench_current_point = None
     stub._bench_current_fpms = []
     stub._bench_skipped_points = []
+    stub._bench_results = []
     stub.deferred_frees = deque()  # nothing fenced
     stub._bench_cleanup_requests = MagicMock()
     stub._bench_inject_fake_decode = MagicMock(
@@ -4971,6 +5840,12 @@ def test_warmup_replica_injection_failure_is_discarded_not_skipped():
     assert stub._bench_current_point is None
     assert stub._bench_skipped_points == []
     stub._bench_cleanup_requests.assert_called_once_with()
+    record = stub._bench_warmup_evidence[0]
+    assert record.status == "failed"
+    assert record.validation == {
+        "status": "not_performed",
+        "reason": "decode_injection_failed",
+    }
 
 
 def test_skip_point_exempts_warmup_replicas_on_every_path():
@@ -4992,6 +5867,7 @@ def test_skip_point_exempts_warmup_replicas_on_every_path():
     )
     stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
     stub._bench_skipped_points = []
+    stub._bench_results = []
 
     for reason in (
         "fake_prefix_cache_allocation_failed",
@@ -5005,6 +5881,66 @@ def test_skip_point_exempts_warmup_replicas_on_every_path():
     assert stub._bench_skipped_points == [
         SkippedBenchmarkPoint(point=real, reason="prefill_injection_failed")
     ]
+
+
+@pytest.mark.parametrize("injected", [0, 1])
+def test_global_warmup_records_completion_without_claiming_configured_steps(injected):
+    stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
+    stub._bench_config = BenchmarkConfig(warmup_iterations=5)
+    stub._bench_results = []
+    stub._bench_active_req_ids = set()
+    stub._bench_current_fpms = []
+    stub._bench_cleanup_requests = MagicMock()
+    stub.requests = {}
+
+    def inject(**_kwargs):
+        if injected:
+            stub._bench_active_req_ids.add("warmup")
+        return injected
+
+    stub._bench_inject_prefill = inject
+    stub._bench_step_warmup()
+    record = stub._bench_warmup_evidence[0]
+    assert record.requested_shape == {"prompt_lengths": [256], "max_tokens": 5}
+    if injected:
+        # One completed prefill can terminate on EOS; configured max_tokens=5
+        # is not evidence of five decode forwards having run.
+        scheduled = instrumented_scheduler_module.ScheduledRequestMetrics(
+            num_prefill_requests=1, sum_prefill_tokens=256
+        )
+        stub._bench_forward_index = 1
+        stub._bench_observe_warmup(scheduled)
+        stub._bench_step_warmup()
+        assert record.status == "completed"
+        assert record.observed_forward_count == 1
+        assert record.first_scheduled_requests.sum_prefill_tokens == 256
+        assert record.last_scheduled_requests.num_decode_requests == 0
+        assert record.forward_index_end == 1
+        assert record.validation == {"status": "not_performed", "reason": None}
+    else:
+        assert record.status == "failed"
+        assert record.observed_forward_count == 0
+        assert record.validation["reason"] == "warmup_injection_failed"
+
+
+def test_real_prefix_preparation_records_attempt_order(monkeypatch):
+    point = BenchmarkPoint(
+        "prefill", total_prefill_tokens=25, total_kv_read_tokens=40, batch_size=3
+    )
+    stub, _ = _realseed_prefill_stub(point, monkeypatch)
+    for _ in range(3):
+        stub._bench_step_prefill()
+        stub._bench_forward_index += 1
+    records = stub._bench_warmup_evidence
+    assert [record.kind for record in records] == [
+        "real_prefix_seed",
+        "real_prefix_shape",
+    ]
+    assert [
+        (record.forward_index_start, record.forward_index_end) for record in records
+    ] == [(0, 1), (1, 2)]
+    assert all(record.status == "completed" for record in records)
+    assert all(record.validation["status"] == "not_performed" for record in records)
 
 
 # ---------------------------------------------------------------------------
@@ -5044,6 +5980,1053 @@ def _kvwarm_gate_stub(*, state_groups=(), experts=8, ep=True, prefix=True):
     return stub
 
 
+def _kvwarm_native_gate_stub(*, experts=8, ep=False, prefix=False):
+    stub = _kvwarm_gate_stub(experts=experts, ep=ep, prefix=prefix)
+    stub.kv_cache_manager.kv_cache_config.kv_cache_groups = [
+        _make_full_attention_group(["0"]),
+        _make_sliding_window_group(["1"], sliding_window=512),
+        _make_sliding_window_group(["2"], sliding_window=4, block_size=4),
+    ]
+    return stub
+
+
+@pytest.mark.core
+@pytest.mark.parametrize("experts,ep,prefix", [(8, False, False), (8, True, True)])
+def test_kvwarm_sliding_window_uses_native_prefills_without_ep_or_prefix_cache(
+    experts, ep, prefix
+):
+    stub = _kvwarm_native_gate_stub(experts=experts, ep=ep, prefix=prefix)
+
+    assert stub._kvwarm_warm_eligible()
+    assert stub._kvwarm_native
+    assert stub._kvwarm_meta["initialization_strategy"] == "native_exact_context"
+
+
+@pytest.mark.core
+def test_kvwarm_native_skips_dense_attention_only_layouts():
+    # Dense attention-only models are content-insensitive: synthetic KV is
+    # correct by construction, so native prefill would add cost and no fidelity.
+    stub = _kvwarm_native_gate_stub(experts=0, ep=False, prefix=False)
+
+    assert not stub._kvwarm_warm_eligible()
+    assert not stub._kvwarm_native
+    assert stub._kvwarm_meta["skip_reason"] == "dense_model_content_insensitive"
+    assert "initialization_strategy" not in stub._kvwarm_meta
+
+
+@pytest.mark.core
+def test_kvwarm_native_reads_experts_from_the_text_config():
+    # Inkling's HF config: no top-level expert keys, text_config.n_routed_experts.
+    stub = _kvwarm_native_gate_stub(ep=False, prefix=False)
+    stub.vllm_config.model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(),
+        hf_text_config=SimpleNamespace(n_routed_experts=256),
+    )
+
+    assert stub._kvwarm_warm_eligible()
+    assert stub._kvwarm_native
+
+
+def _with_state_group(stub):
+    stub.kv_cache_manager.kv_cache_config.kv_cache_groups.append(
+        SimpleNamespace(kv_cache_spec=type("MambaSpec", (), {})())
+    )
+    return stub
+
+
+@pytest.mark.core
+@pytest.mark.parametrize("experts", [8, 0])
+def test_kvwarm_native_admits_recurrent_state_layouts(experts):
+    stub = _with_state_group(_kvwarm_native_gate_stub(experts=experts, ep=False))
+
+    assert stub._kvwarm_warm_eligible()
+    assert stub._kvwarm_native
+    assert stub._kvwarm_meta["initialization_strategy"] == "native_exact_context"
+
+
+@pytest.mark.core
+def test_kvwarm_native_admits_full_attention_plus_state_without_windows():
+    # GLM-5.3-Flash / Qwen3-Next shape: full (or MLA) attention + KDA/Mamba state.
+    stub = _kvwarm_gate_stub(experts=8, ep=False, prefix=False)
+    stub.kv_cache_manager.kv_cache_config.kv_cache_groups = [
+        _make_full_attention_group(["0"]),
+        SimpleNamespace(kv_cache_spec=type("MambaSpec", (), {})()),
+    ]
+
+    assert stub._kvwarm_warm_eligible()
+    assert stub._kvwarm_native
+
+
+@pytest.mark.core
+def test_kvwarm_random_kda_keeps_shared_chain_for_state_layouts():
+    stub = _with_state_group(_kvwarm_native_gate_stub(experts=8, ep=True, prefix=True))
+    stub._bench_random_kda = True
+
+    stub._kvwarm_warm_eligible()
+
+    assert not stub._kvwarm_native
+    assert "initialization_strategy" not in stub._kvwarm_meta
+
+
+@pytest.mark.core
+def test_kvwarm_native_wins_over_hybrid_live_state(caplog):
+    stub = _with_state_group(_kvwarm_native_gate_stub(experts=8, ep=True, prefix=True))
+    stub._bench_hybrid_live_state = True
+
+    with caplog.at_level(
+        logging.INFO, logger=instrumented_scheduler_module.logger.name
+    ):
+        assert stub._kvwarm_warm_eligible()
+
+    assert stub._kvwarm_native
+    assert any("live-state" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.core
+def test_kvwarm_native_rejects_unsupported_spec_with_state():
+    stub = _with_state_group(_kvwarm_native_gate_stub(experts=8, ep=True, prefix=True))
+    stub.kv_cache_manager.kv_cache_config.kv_cache_groups.append(
+        SimpleNamespace(kv_cache_spec=type("ChunkedLocalAttentionSpec", (), {})())
+    )
+
+    stub._kvwarm_warm_eligible()
+
+    assert not stub._kvwarm_native
+
+
+@pytest.mark.core
+def test_kvwarm_native_stage_prefills_exact_heterogeneous_contexts():
+    contexts = (513, 512)  # Admission lengths (ctx - 1) of contexts 514 and 513.
+    stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
+    stub._kvwarm_native = True
+    stub._kvwarm_seq = 0
+    stub._kvwarm_chain_ids = []
+    stub._kvwarm_chain_prompts = {}
+    stub._fpm_dp_rank = 0
+    stub._bench_block_hasher = None
+    stub._kvwarm_chain_token_ids = lambda index, depth: [index + 1] * depth
+    stub.add_request = MagicMock()
+    point = BenchmarkPoint(
+        point_type="decode",
+        benchmark_id=5,
+        batch_size=2,
+        total_kv_read_tokens=sum(contexts) + 2,
+    )
+
+    stub._kvwarm_start_stage(2, max(contexts), point=point)
+
+    requests = [call_.args[0] for call_ in stub.add_request.call_args_list]
+    assert [len(request.prompt_token_ids) for request in requests] == list(contexts)
+    assert [request.num_computed_tokens for request in requests] == [0, 0]
+    assert len({request.cache_salt for request in requests}) == 2
+    first_salts = {request.cache_salt for request in requests}
+    stub._kvwarm_chain_ids = []
+    stub._kvwarm_chain_prompts = {}
+    stub.add_request.reset_mock()
+
+    stub._kvwarm_start_stage(2, max(contexts), point=replace(point, benchmark_id=6))
+
+    assert first_salts.isdisjoint(
+        call_.args[0].cache_salt for call_ in stub.add_request.call_args_list
+    )
+
+
+@pytest.mark.core
+def test_kvwarm_native_plan_prices_one_fleet_and_rebuilds_each_point():
+    stub = _kvwarm_planner_stub(usable_blocks=4)
+    stub._kvwarm_native = True
+    points = [
+        BenchmarkPoint(
+            point_type="decode",
+            benchmark_id=index,
+            batch_size=2,
+            total_kv_read_tokens=2 * context,
+        )
+        for index, context in enumerate((31, 17, 2), start=1)
+    ]
+    stub._bench_grid = deque(points)
+
+    stub._kvwarm_prepare("decode")
+
+    assert not stub._kvwarm_plan_covers(points[0])  # Six blocks including repeats.
+    assert stub._kvwarm_plan_covers(points[1])  # Four native blocks, no shadows.
+    assert stub._kvwarm_plan_covers(points[2])
+    stub._bench_active_req_ids = set()
+    stub._bench_current_point = None
+    stub._bench_soft_timeout_elapsed = lambda: False
+    stub._bench_frees_pending = lambda: False
+    stub._kvwarm_shed_chains = MagicMock()
+    stub._kvwarm_start_stage = MagicMock()
+    stub._kvwarm_stage_batch = 2
+    stub._kvwarm_stage_point = points[1]
+    stub._kvwarm_chain_ids = []  # Previous point was promoted and retired.
+    stub._bench_grid = deque([points[2]])
+
+    assert stub._kvwarm_step_busy()
+    stub._kvwarm_start_stage.assert_called_once_with(2, 1, point=points[2])
+
+
+@pytest.mark.core
+@pytest.mark.parametrize("fail_first_warmup", [False, True])
+def test_kvwarm_native_grid_numbering_preserves_each_execution(
+    monkeypatch, fail_first_warmup
+):
+    monkeypatch.setenv("DYN_BENCH_KV_WARMUP", "on")
+    points = {
+        "schema_version": 1,
+        "prefill": [],
+        "decode": [
+            {"batch_size": batch, "total_kv_read_tokens": context}
+            for batch, context in ((1, 1), (2, 9), (1, 7), (20, 40), (2, 33), (1, 7))
+        ],
+    }
+    stubs = []
+    for rank, num_blocks in enumerate((64, 96)):
+        stub = _explicit_grid_stub("decode", points)
+        gate = _kvwarm_native_gate_stub()
+        stub.vllm_config = gate.vllm_config
+        stub._kvwarm_load_texts = gate._kvwarm_load_texts
+        stub._kvwarm_tokenizer = gate._kvwarm_tokenizer
+        stub._kvwarm_resolve_dataset = _kvwarm_no_dataset_resolution
+        stub.max_model_len = 64
+        stub.block_size = stub._bench_hash_block_size = 16
+        stub.cache_config = SimpleNamespace(enable_prefix_caching=False, block_size=16)
+        stub._bench_decode_capture_sizes = []
+        stub._bench_decode_cudagraph_mode = "NONE"
+        stub._bench_cudagraph_capture_sizes = []
+        stub._bench_vocab_size = 0
+        config = KVCacheConfig(
+            num_blocks=num_blocks,
+            kv_cache_tensors=[],
+            kv_cache_groups=list(gate.kv_cache_manager.kv_cache_config.kv_cache_groups),
+        )
+        stub.kv_cache_manager = kv_cache_manager.KVCacheManager(
+            config,
+            max_model_len=stub.max_model_len,
+            scheduler_block_size=16,
+            hash_block_size=16,
+            max_in_flight_tokens=16,
+            enable_caching=False,
+        )
+        # Exercise the real capacity/eligibility probe, preparation, numbering,
+        # and dispatch. Only dataset/tokenizer I/O and engine execution are doubles.
+        del stub._bench_make_local_capacity
+        stub._fpm_dp_rank = rank
+        stub._bench_active_req_ids = set()
+        stub._bench_current_point = None
+        stub._bench_results = []
+        stub._bench_drain_pending = False
+        stub._bench_phase = _BenchPhase.DECODE_SWEEP
+        stub._bench_start_timing = lambda: None
+        stub._bench_soft_timeout_elapsed = lambda: False
+        stub._bench_stop_at_timeout_boundary = lambda phase: False
+        stub._bench_inject_fake_decode = MagicMock(
+            side_effect=AssertionError("numbered native point fell back to fake decode")
+        )
+        stub._bench_block_hasher = None
+        stub._schedule_times = deque()
+        stub.deferred_frees = deque()
+        stub.requests = {}
+        stub.running = []
+        stub.finished_req_ids = set()
+        # Read on vLLM 0.33 (CPU, XPU, enterprise images); remove once they ship 0.34.
+        stub.use_v2_model_runner = True
+        stub.needs_kv_cache_zeroing = False
+        stub.connector = stub.ec_connector = None
+        stub.sched_step_seq = 0
+        stubs.append(stub)
+
+    common = instrumented_scheduler_module._BenchmarkCapacityEnvelope.common(
+        [stub._bench_make_local_capacity() for stub in stubs]
+    )
+    histories = []
+    for stub in stubs:
+        sync = MagicMock()
+        sync.negotiate_capacity.return_value = common
+        sync.stage_round.side_effect = lambda seq, batch, phase, ok: SimpleNamespace(
+            all_done=phase == "done", ok=ok
+        )
+        stub._bench_synchronizer = sync
+
+        def add_request(request, stub=stub):
+            stub.requests[request.request_id] = request
+            stub.running.append(request)
+
+        def finish_requests(req_ids, stub=stub):
+            for req_id in req_ids:
+                request = stub.requests.pop(req_id)
+                stub.kv_cache_manager.free(request)
+                if request in stub.running:
+                    stub.running.remove(request)
+
+        stub.add_request = add_request
+        stub._bench_finish_requests = finish_requests
+        stub._bench_build_grid()
+        grid = list(stub._bench_grid)
+        assert stub._kvwarm_meta["warm_eligible"]
+        assert stub._kvwarm_meta["initialization_strategy"] == "native_exact_context"
+        assert [(p.batch_size, p.total_kv_read_tokens) for p in grid] == [
+            (1, 1),
+            (2, 9),  # Eager replicas retain their original order.
+            (2, 33),
+            (2, 9),
+            (1, 7),
+            (1, 7),
+            (1, 1),
+            (20, 40),
+            (20, 40),  # Warmup and real point cannot fit repeated native writes.
+        ]
+        assert [p.benchmark_id for p in grid] == [7, 8, 1, 2, 3, 4, 5, 9, 6]
+        payload = json.dumps(
+            [asdict(point) for point in grid], sort_keys=True, separators=(",", ":")
+        ).encode()
+        assert stub._bench_grid_digest == hashlib.sha256(payload).hexdigest()
+        sync.synchronize_grid.assert_called_once_with(
+            grid_digest=stub._bench_grid_digest, expected_points=6, missing_phases=[]
+        )
+        seen_requests = set()
+        seen_salts = set()
+        history = []
+        for index, point in enumerate(grid):
+            if point.batch_size == 20:
+                # Planned fallbacks stay synthetic; this test only dispatches
+                # the eligible points (fallback execution has separate coverage).
+                assert not stub._kvwarm_plan_covers(point)
+                assert not stub._kvwarm_step_busy()
+                assert stub._bench_grid.popleft() is point
+                continue
+            # Start through the same state-machine entry as schedule(), without
+            # preassigning IDs or mocking coverage/the native stage start.
+            assert stub._bench_step() is None
+            assert stub._kvwarm_building, "numbered point must start a native stage"
+            assert stub._kvwarm_plan_covers(point)
+            assert len(stub._kvwarm_plan) == len(grid)
+            injected = [
+                max(1, length - 1)
+                for length in stub._bench_decode_context_lengths(
+                    point.total_kv_read_tokens, point.batch_size
+                )
+            ]
+            requests = [stub.requests[req_id] for req_id in stub._kvwarm_chain_ids]
+            assert [len(request.prompt_token_ids) for request in requests] == injected
+            assert all(request.num_computed_tokens == 0 for request in requests)
+            req_ids = {request.request_id for request in requests}
+            salts = {request.cache_salt for request in requests}
+            assert seen_requests.isdisjoint(req_ids)
+            assert seen_salts.isdisjoint(salts)
+            seen_requests.update(req_ids)
+            seen_salts.update(salts)
+            for request, length in zip(requests, injected):
+                assert stub.kv_cache_manager.allocate_slots(request, length) is not None
+                request.num_computed_tokens = length
+                request.append_output_token_ids(7)
+                request.status = RequestStatus.RUNNING
+            if fail_first_warmup and index == 0:
+                # A failed replica must not demote the later measured execution
+                # at identical coordinates, even though both began with ID zero.
+                requests[0].num_computed_tokens += 1
+                assert stub._bench_step() is None
+                assert not stub._kvwarm_plan_covers(point)
+                assert stub._kvwarm_plan_covers(grid[6])
+                assert stub._bench_grid.popleft() is point
+                continue
+            assert stub._bench_step() is None  # Park and settle the real prefill.
+            assert not stub._kvwarm_building
+            output = stub._bench_step()
+            assert output is not None
+            assert output.scheduled_new_reqs == []
+            assert output.scheduled_cached_reqs.num_computed_tokens == injected
+            assert set(output.scheduled_cached_reqs.req_ids) == req_ids
+            assert stub._kvwarm_seed_regime(stub._bench_current_point) == "real_kv"
+            history.append((point.benchmark_id, injected))
+            # Advance native state before retiring it: an independent repetition
+            # must receive fresh prefills, never these already-advanced requests.
+            for request in requests:
+                request.num_computed_tokens += 1
+                request.append_output_token_ids(7)
+            stub._bench_cleanup_requests()
+            stub._bench_current_point = None
+        assert not stub.requests
+        assert stub.kv_cache_manager.block_pool.get_num_free_blocks() == (
+            stub.kv_cache_manager.kv_cache_config.num_blocks - 1
+        )
+        assert stub._kvwarm_meta["points_fake_fallback"] == 0
+        assert stub._kvwarm_meta["capacity_fallbacks"] == [
+            {
+                "benchmark_id": benchmark_id,
+                "batch": 20,
+                "total_kv_read_tokens": 40,
+                "depth": 1,
+                "required_blocks": 80,
+                "usable_blocks": 63,
+            }
+            for benchmark_id in (9, 6)
+        ]
+        histories.append((history, sync.stage_round.call_args_list))
+    assert stubs[0]._bench_grid_digest == stubs[1]._bench_grid_digest
+    assert stubs[0]._kvwarm_plan == stubs[1]._kvwarm_plan
+    assert histories[0] == histories[1]
+
+
+def _kvwarm_native_resume_stub():
+    stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
+    stub._kvwarm_native = True
+    stub._kvwarm_chain_ids = ["chain-a", "chain-b"]
+    stub._kvwarm_chain_prompts = {"chain-a": [1] * 3, "chain-b": [2] * 4}
+    requests = [
+        SimpleNamespace(
+            request_id=req_id,
+            num_computed_tokens=length,
+            num_output_tokens=1,
+            num_output_placeholders=0,
+            all_token_ids=list(range(length + 1)),
+            is_finished=lambda: False,
+        )
+        for req_id, length in (("chain-a", 3), ("chain-b", 4))
+    ]
+    stub.requests = {request.request_id: request for request in requests}
+    stub.running = []
+    stub._bench_active_req_ids = set()
+    stub._bench_random_kda = False
+    stub._kvwarm_borrowed_ids = set()
+    blocks = MagicMock()
+    blocks.get_block_ids.return_value = ([11], [21])
+    kv = MagicMock()
+    kv.allocate_slots.return_value = blocks
+    kv.get_block_ids.side_effect = lambda req_id: (
+        ([1, 11], [2, 21]) if req_id == "chain-a" else ([3, 12], [4, 22])
+    )
+    kv.take_kv_cache_block_copies.return_value = ([(8, 9)], ["retained"])
+    kv.num_kv_cache_groups = 2
+    stub.kv_cache_manager = kv
+    stub.sched_step_seq = 10
+    stub._free_cow_retained_blocks = MagicMock()
+    stub.num_lookahead_tokens = 0
+    # Read on vLLM 0.33 (CPU, XPU, enterprise images); remove once they ship 0.34.
+    stub.use_v2_model_runner = True
+    stub.needs_kv_cache_zeroing = False
+    stub.finished_req_ids = set()
+    stub.connector = None
+    stub.ec_connector = None
+    return stub, requests
+
+
+@pytest.mark.core
+@pytest.mark.parametrize("with_state", [False, True])
+def test_kvwarm_native_resume_continues_private_requests_and_preserves_runner_state(
+    with_state,
+):
+    stub, requests = _kvwarm_native_resume_stub()
+    delta = ([11], [21])
+    if with_state:
+        # Second group is a Mamba/KDA state group holding one live state block
+        # per request; this decode step reuses it, so its delta is empty.
+        delta = ([11], [])
+        blocks = stub.kv_cache_manager.allocate_slots.return_value
+        blocks.get_block_ids.return_value = delta
+
+    output = stub._kvwarm_resume_native()
+
+    assert output.total_num_scheduled_tokens == 2
+    # Cached path only: runners rebuild request state just for new requests.
+    assert output.scheduled_new_reqs == []
+    assert stub.running == requests
+    assert all(stub.requests[request.request_id] is request for request in requests)
+    assert stub._bench_active_req_ids == {"chain-a", "chain-b"}
+    assert stub._kvwarm_chain_ids == []
+    assert stub._kvwarm_borrowed_ids == set()
+    cached = output.scheduled_cached_reqs
+    assert cached.num_computed_tokens == [3, 4]
+    # The runner keeps the parked tables and accepts only the appended delta.
+    assert cached.new_block_ids == [delta, delta]
+    assert output.kv_cache_block_copies == [(8, 9)]
+    stub._free_cow_retained_blocks.assert_called_once_with(["retained"], 11)
+    assert stub._kvwarm_native_resume_ids == set()
+
+
+def _kvwarm_native_build_stub():
+    stub = _kvwarm_planner_stub(usable_blocks=100)
+    stub._kvwarm_native = True
+    point = BenchmarkPoint(
+        point_type="decode", benchmark_id=1, batch_size=2, total_kv_read_tokens=9
+    )
+    next_point = replace(point, benchmark_id=2, total_kv_read_tokens=5)
+    stub._bench_grid = deque([point, next_point])
+    stub._kvwarm_prepare("decode")
+    stub._kvwarm_meta_init()["stages"] = []
+    stub._kvwarm_stage_point = point
+    stub._kvwarm_stage_batch = 2
+    stub._kvwarm_building = True
+    stub._kvwarm_stage_t0 = time.monotonic()
+    stub._kvwarm_chain_ids = ["chain-a", "chain-b"]
+    stub._kvwarm_chain_prompts = {"chain-a": [1] * 4, "chain-b": [2] * 3}
+    stub.requests = {
+        req_id: SimpleNamespace(
+            request_id=req_id,
+            num_computed_tokens=len(tokens),
+            num_output_placeholders=1,
+        )
+        for req_id, tokens in stub._kvwarm_chain_prompts.items()
+    }
+    stub.running = list(stub.requests.values())
+    stub._kvwarm_native_pool_shortfall = MagicMock(return_value=0)
+    stub._bench_active_req_ids = set()
+    stub._bench_current_point = None
+    stub._bench_soft_timeout_elapsed = lambda: False
+    stub._bench_frees_pending = lambda: False
+    stub._bench_finish_requests = MagicMock()
+    return stub, point, next_point
+
+
+@pytest.mark.core
+def test_kvwarm_native_parks_exact_contexts_until_all_async_outputs_drain():
+    stub, point, _ = _kvwarm_native_build_stub()
+    assert stub._kvwarm_step_busy()
+    assert stub.running == []
+    assert stub._kvwarm_building
+    assert not stub._kvwarm_covers(point, [4, 3])
+    stub._kvwarm_native_pool_shortfall.assert_not_called()
+
+    stub.requests["chain-a"].num_output_placeholders = 0
+    assert stub._kvwarm_step_busy()
+    assert stub._kvwarm_building
+    stub.requests["chain-b"].num_output_placeholders = 0
+    assert stub._kvwarm_step_busy()
+    assert not stub._kvwarm_building
+    assert stub._kvwarm_covers(point, [4, 3])
+    assert not stub._kvwarm_covers(point, [3, 3])
+    assert not stub._kvwarm_step_busy()
+
+
+@pytest.mark.core
+@pytest.mark.parametrize("failure", ["overshoot", "vanished", "capacity", "timeout"])
+def test_kvwarm_native_failure_releases_fleet_and_preserves_other_contexts(failure):
+    stub, point, next_point = _kvwarm_native_build_stub()
+    for request in stub.requests.values():
+        request.num_output_placeholders = 0
+    if failure == "overshoot":
+        stub.requests["chain-a"].num_computed_tokens += 1
+    elif failure == "vanished":
+        del stub.requests["chain-a"]
+    elif failure == "capacity":
+        stub._kvwarm_native_pool_shortfall.return_value = 1
+    else:
+        stub._bench_soft_timeout_elapsed = lambda: True
+
+    assert stub._kvwarm_step_busy()
+
+    stub._bench_finish_requests.assert_called_once_with(["chain-a", "chain-b"])
+    assert stub._kvwarm_chain_ids == []
+    assert not stub._kvwarm_plan_covers(point)
+    assert stub._kvwarm_plan_covers(next_point)
+    assert stub._kvwarm_meta_init()["stages"][0]["failed"]
+    assert stub._kvwarm_meta_init()["stages"][0]["benchmark_id"] == point.benchmark_id
+    assert not stub._kvwarm_step_busy()  # The failed context is not rebuilt.
+
+
+@pytest.mark.core
+def test_kvwarm_native_dp_waits_for_peers_and_demotes_only_the_failed_context():
+    stub, point, next_point = _kvwarm_native_build_stub()
+    for request in stub.requests.values():
+        request.num_output_placeholders = 0
+    sync = MagicMock()
+    stub._bench_synchronizer = sync
+    sync.stage_round.side_effect = [
+        SimpleNamespace(all_done=False),
+        SimpleNamespace(all_done=True, ok=False),
+        SimpleNamespace(all_done=False),
+    ]
+
+    assert stub._kvwarm_step_busy()  # Locally ready, still waiting for peer.
+    assert stub._kvwarm_plan_covers(point)
+    assert stub._kvwarm_stage_local[:2] == (2, True)
+    assert stub._kvwarm_step_busy()  # Peer failed; group demotes this point.
+    assert not stub._kvwarm_plan_covers(point)
+    assert stub._kvwarm_plan_covers(next_point)
+    assert stub._kvwarm_chain_ids == []
+    assert not stub._kvwarm_step_busy()
+    stub._bench_finish_requests.assert_called_once_with(["chain-a", "chain-b"])
+
+
+@pytest.mark.core
+def test_kvwarm_native_capacity_counts_resident_blocks_not_evicted_placeholders():
+    stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
+    stub._kvwarm_chain_ids = ["chain"]
+    stub._kvwarm_chain_prompts = {"chain": [1] * 8}
+    stub._kvwarm_native_required_blocks = lambda contexts: 4
+    group = SimpleNamespace(
+        req_to_blocks={
+            "chain": [SimpleNamespace(is_null=True)] * 20
+            + [SimpleNamespace(is_null=False)] * 2
+        }
+    )
+    stub.kv_cache_manager = SimpleNamespace(
+        coordinator=SimpleNamespace(single_type_managers=[group]),
+        block_pool=SimpleNamespace(get_num_free_blocks=lambda: 1),
+    )
+
+    assert stub._kvwarm_native_pool_shortfall() == 1
+
+
+@pytest.mark.core
+def test_kvwarm_native_capacity_uses_sliding_window_admission_caps():
+    stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
+    stub.max_model_len = 1024
+    stub.num_lookahead_tokens = 0
+    stub.kv_cache_manager = SimpleNamespace(
+        coordinator=SimpleNamespace(
+            single_type_managers=[
+                SimpleNamespace(block_size=16),
+                SimpleNamespace(block_size=4, max_admission_blocks_per_request=4),
+            ]
+        )
+    )
+
+    # 511 prefilled tokens + admission + three steady writes; the full
+    # group holds 33 blocks, while the native finite window needs only four.
+    assert stub._kvwarm_native_required_blocks([511]) == 37
+
+
+@pytest.mark.core
+@pytest.mark.parametrize(
+    "modes",
+    [("none",), ("align",), ("align", "align")],
+    ids=["none", "align", "two_align"],
+)
+def test_kvwarm_native_capacity_counts_mamba_state_blocks(modes):
+    stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
+    full = SimpleNamespace(block_size=16)
+    # Three state blocks per request and state group in every mode: align holds
+    # 2 + 0 speculative + 1 checkpoint; "none" (block size = max_model_len)
+    # holds 1 + 2 speculative.
+    states = [
+        (
+            SimpleNamespace(
+                block_size=16,
+                mamba_cache_mode="align",
+                num_speculative_blocks=0,
+                kv_cache_spec=SimpleNamespace(num_prefill_checkpoint_blocks=1),
+            )
+            if mode == "align"
+            else SimpleNamespace(
+                block_size=4096, mamba_cache_mode="none", num_speculative_blocks=2
+            )
+        )
+        for mode in modes
+    ]
+    stub.kv_cache_manager = SimpleNamespace(
+        coordinator=SimpleNamespace(single_type_managers=[full, *states])
+    )
+    stub.block_size = 16
+    stub.num_lookahead_tokens = 0
+    stub._kvwarm_giant_repeats = lambda: 3
+    stub._bench_capacity_limit = lambda name: 4096
+
+    # Per request: ceil((ctx + 1 + 3) / 16) full-attention blocks + 3 state
+    # blocks per state group. Each align group adds one block per stage: a
+    # prefill ending on a hash boundary inside a Mamba block registers its own
+    # partial tail, and the first decode's admission check asks that group for
+    # one block more than it allocates; the coordinator sums the asks.
+    state_blocks = 3 * len(modes)
+    expected = (3 + state_blocks) + (1 + state_blocks) + modes.count("align")
+    assert stub._kvwarm_native_required_blocks([31, 12]) == expected
+
+
+@pytest.mark.core
+@pytest.mark.parametrize("after_admission", [False, True])
+@pytest.mark.parametrize("allocation_raises", [False, True])
+def test_kvwarm_native_failed_resume_remains_owned_for_cleanup(
+    allocation_raises, after_admission
+):
+    stub, _ = _kvwarm_native_resume_stub()
+    if after_admission:
+        stub._kvwarm_resume_native()
+    stub.kv_cache_manager.allocate_slots.return_value = None
+    if allocation_raises:
+        stub.kv_cache_manager.allocate_slots.side_effect = RuntimeError(
+            "allocation failed"
+        )
+    stub._bench_finish_requests = MagicMock()
+    stub._schedule_times = deque()
+    with pytest.raises(RuntimeError, match="allocation failed"):
+        if after_admission:
+            stub._bench_make_steady_step()
+        else:
+            stub._kvwarm_resume_native()
+    assert stub._bench_active_req_ids == {"chain-a", "chain-b"}
+    stub.kv_cache_manager.block_pool.free_blocks.assert_called_once_with(["retained"])
+
+    stub._bench_cleanup_requests()
+
+    assert stub._bench_active_req_ids == set()
+    assert stub._kvwarm_native_resume_ids == set()
+    assert set(stub._bench_finish_requests.call_args.args[0]) == {"chain-a", "chain-b"}
+
+
+@pytest.mark.core
+@pytest.mark.parametrize("after_native", [False, True])
+def test_kvwarm_synthetic_fallback_releases_copies_after_failed_steady_allocation(
+    after_native,
+):
+    stub, requests = _kvwarm_native_resume_stub()
+    if after_native:
+        stub._kvwarm_resume_native()
+        stub._bench_finish_requests = MagicMock()
+        stub._schedule_times = deque()
+        stub._bench_cleanup_requests()
+    # The next fleet uses synthetic fallback, even on a native-capable layout.
+    stub.running = requests
+    stub._bench_active_req_ids = {request.request_id for request in requests}
+    stub._free_cow_retained_blocks.reset_mock()
+    blocks = stub.kv_cache_manager.allocate_slots.return_value
+    stub.kv_cache_manager.allocate_slots.side_effect = [blocks, None]
+    stub.kv_cache_manager.take_kv_cache_block_copies.return_value = (
+        [(31, 32)],
+        ["fallback-retained"],
+    )
+
+    assert stub._bench_make_steady_step() is None
+    stub.kv_cache_manager.block_pool.free_blocks.assert_called_once_with(
+        ["fallback-retained"]
+    )
+    stub._free_cow_retained_blocks.assert_not_called()
+    assert stub._bench_active_req_ids == {request.request_id for request in requests}
+
+
+@pytest.mark.core
+def test_kvwarm_native_decode_dispatch_uses_real_continuation_and_provenance():
+    stub, requests = _kvwarm_native_resume_stub()
+    point = BenchmarkPoint(
+        point_type="decode", benchmark_id=7, batch_size=2, total_kv_read_tokens=9
+    )
+    for request, context in zip(requests, (4, 3), strict=True):
+        request.num_computed_tokens = context
+        request.all_token_ids = list(range(context + 1))
+        stub._kvwarm_chain_prompts[request.request_id] = list(range(context))
+    stub._kvwarm_stage_point = point
+    stub._kvwarm_stage_batch = 2
+    stub._kvwarm_building = False
+    stub._kvwarm_plan = {stub._kvwarm_plan_key(point): 4}
+    stub._bench_grid = deque([point])
+    stub._bench_current_point = None
+    stub._bench_drain_pending = False
+    stub._bench_frees_pending = lambda: False
+    stub._bench_stop_at_timeout_boundary = lambda phase: False
+    stub.max_model_len = 8192
+
+    output = stub._bench_step_decode()
+
+    assert output.scheduled_new_reqs == []
+    assert output.scheduled_cached_reqs.num_computed_tokens == [4, 3]
+    assert stub._bench_admission_kv_tokens == 7
+    assert stub._bench_expected_fpms == 4  # Discard admission, measure three steps.
+    assert stub._kvwarm_seed_regime(stub._bench_current_point) == "real_kv"
+    assert stub._kvwarm_meta["points_real_kv"] == 1
+
+
+@pytest.mark.core
+def test_kvwarm_native_decode_records_stage_prompt_evidence():
+    stub, requests = _kvwarm_native_resume_stub()
+    point = BenchmarkPoint(
+        point_type="decode", benchmark_id=7, batch_size=2, total_kv_read_tokens=9
+    )
+    stage_prompts = []
+    for request, context in zip(requests, (4, 3), strict=True):
+        request.num_computed_tokens = context
+        request.all_token_ids = list(range(context + 1))
+        stage_prompts.append(list(range(10, 10 + context)))
+        stub._kvwarm_chain_prompts[request.request_id] = stage_prompts[-1]
+    stub._kvwarm_stage_point = point
+    stub._kvwarm_stage_batch = 2
+    stub._kvwarm_building = False
+    stub._kvwarm_plan = {stub._kvwarm_plan_key(point): 4}
+    stub._bench_grid = deque([point])
+    stub._bench_current_point = None
+    stub._bench_drain_pending = False
+    stub._bench_frees_pending = lambda: False
+    stub._bench_stop_at_timeout_boundary = lambda phase: False
+    stub.max_model_len = 8192
+
+    assert stub._bench_step_decode() is not None
+
+    # The stage prompts are the injected input. The admission token is a
+    # sampled continuation, which prompt evidence does not cover.
+    expected = InstrumentedScheduler.__new__(InstrumentedScheduler)
+    expected._bench_record_prompt_evidence(stage_prompts)
+    assert stub._bench_prompt_evidence == expected._bench_prompt_evidence
+    assert stub._bench_prompt_evidence["status"] == "recorded"
+    assert [row["num_tokens"] for row in stub._bench_prompt_evidence["requests"]] == [
+        4,
+        3,
+    ]
+
+
+def _kvwarm_uncovered_dispatch_stub(warm_eligible, skip_reason=None):
+    """Native-layout decode dispatch of a point no warm-up stage covers."""
+    stub, _ = _kvwarm_native_resume_stub()
+    point = BenchmarkPoint(
+        point_type="decode", benchmark_id=7, batch_size=2, total_kv_read_tokens=9
+    )
+    # The gate's verdict as ``_kvwarm_warm_eligible`` leaves it before dispatch.
+    stub._kvwarm_meta_init().update(
+        warm_eligible=warm_eligible, skip_reason=skip_reason
+    )
+    stub._kvwarm_eligible_cache = warm_eligible
+    stub._kvwarm_covers = lambda point, lengths: False
+    stub._bench_inject_fake_decode = MagicMock(
+        return_value=SimpleNamespace(total_num_scheduled_tokens=point.batch_size)
+    )
+    stub._bench_grid = deque([point])
+    stub._bench_current_point = None
+    stub._bench_drain_pending = False
+    stub._bench_frees_pending = lambda: False
+    stub._bench_stop_at_timeout_boundary = lambda phase: False
+    stub.max_model_len = 8192
+    return stub
+
+
+@pytest.mark.core
+def test_kvwarm_gate_skipped_decode_point_records_skip_regime(monkeypatch):
+    monkeypatch.setenv("DYN_BENCH_KV_WARMUP", "on")
+    stub = _kvwarm_uncovered_dispatch_stub(False, "dense_model_content_insensitive")
+
+    assert stub._bench_step_decode() is not None
+
+    point = stub._bench_current_point
+    stub._bench_inject_fake_decode.assert_called_once_with([4, 3])
+    assert "kvwarm_fake_fallback" not in point.sample_reasons
+    assert "kvwarm_real_kv" not in point.sample_reasons
+    assert stub._kvwarm_seed_regime(point) == "skip:dense_model_content_insensitive"
+    assert stub._kvwarm_meta["points_gate_skipped"] == 1
+    assert stub._kvwarm_meta["points_fake_fallback"] == 0
+
+
+@pytest.mark.core
+def test_kvwarm_eligible_capacity_fallback_still_records_fake_fallback(monkeypatch):
+    monkeypatch.setenv("DYN_BENCH_KV_WARMUP", "on")
+    stub = _kvwarm_uncovered_dispatch_stub(True)
+    # Capacity fallback: the planner zeroed the depth of a point the gate accepted.
+    stub._kvwarm_plan = {stub._kvwarm_plan_key(stub._bench_grid[0]): 0}
+
+    assert stub._bench_step_decode() is not None
+
+    point = stub._bench_current_point
+    stub._bench_inject_fake_decode.assert_called_once_with([4, 3])
+    assert "kvwarm_fake_fallback" in point.sample_reasons
+    assert stub._kvwarm_seed_regime(point) == "fake_fallback"
+    assert stub._kvwarm_meta["points_fake_fallback"] == 1
+    assert stub._kvwarm_meta["points_gate_skipped"] == 0
+
+
+@pytest.mark.core
+def test_kvwarm_group_skip_labels_decode_points_like_the_ineligible_rank(
+    monkeypatch,
+):
+    monkeypatch.setenv("DYN_BENCH_KV_WARMUP", "on")
+    # Attention-DP: rank 0's own gate failed and rank 1's passed; the
+    # negotiated envelope carries the group verdict to both.
+    ranks = [
+        _kvwarm_uncovered_dispatch_stub(False, "dataset_empty"),
+        _kvwarm_uncovered_dispatch_stub(True),
+    ]
+    points = []
+    for stub in ranks:
+        stub._bench_dp_size = 2
+        stub._bench_negotiated_capacity = SimpleNamespace(kvwarm_eligible=False)
+        stub._kvwarm_prepare("decode")
+
+        assert stub._bench_step_decode() is not None
+
+        points.append(stub._bench_current_point)
+        assert stub._kvwarm_meta["points_gate_skipped"] == 1
+        assert stub._kvwarm_meta["points_fake_fallback"] == 0
+    # Ranks compare whole points: the READY/RESULT digests and the rank merge.
+    assert points[0] == points[1]
+    assert ranks[0]._kvwarm_seed_regime(points[0]) == "skip:dataset_empty"
+    assert ranks[1]._kvwarm_seed_regime(points[1]) == "skip:peer_ineligible"
+
+
+@pytest.mark.core
+@pytest.mark.parametrize("context,repeats", [(124, 3), (125, 2), (126, 1)])
+def test_kvwarm_native_dp_dispatch_caps_repeats_by_negotiated_model_length(
+    context, repeats, monkeypatch
+):
+    monkeypatch.setenv("DYN_BENCH_KV_WARMUP", "on")
+    capacities = [_benchmark_capacity(max_model_len=limit) for limit in (128, 256)]
+    negotiated = instrumented_scheduler_module._BenchmarkCapacityEnvelope.common(
+        capacities
+    )
+    point = BenchmarkPoint(
+        point_type="decode",
+        benchmark_id=1,
+        batch_size=2,
+        total_kv_read_tokens=2 * context,
+    )
+    dispatches = []
+    for capacity in capacities:
+        stub, _ = _kvwarm_native_resume_stub()
+        stub.max_model_len = capacity.max_model_len
+        stub._bench_negotiated_capacity = negotiated
+        stub.requests = {}
+        for req_id in stub._kvwarm_chain_ids:
+            tokens = [1] * (context - 1)
+            request = Request(
+                request_id=req_id,
+                prompt_token_ids=tokens,
+                sampling_params=SamplingParams(max_tokens=8, ignore_eos=True),
+                pooling_params=None,
+            )
+            request.num_computed_tokens = len(tokens)
+            request.append_output_token_ids(17)
+            stub.requests[req_id] = request
+            stub._kvwarm_chain_prompts[req_id] = tokens
+        stub._kvwarm_stage_point = point
+        stub._kvwarm_stage_batch = point.batch_size
+        stub._kvwarm_building = False
+        stub._kvwarm_plan = {stub._kvwarm_plan_key(point): context - 1}
+        stub._bench_grid = deque([point])
+        stub._bench_current_point = None
+        stub._bench_drain_pending = False
+        stub._bench_point_deadline = 0.0
+        stub._bench_frees_pending = lambda: False
+        stub._bench_stop_at_timeout_boundary = lambda phase: False
+        stub._bench_save_current_point = MagicMock()
+        stub._bench_finish_requests = MagicMock()
+        stub._bench_transition_to_timeout_done = lambda: False
+        stub._schedule_times = deque()
+
+        forwards = []
+        # Drive admission, steady forwards, and entry into result collection
+        # with real vLLM Request and SchedulerOutput types, without GPU execution.
+        for _ in range(5):
+            output = stub._bench_step_decode()
+            if output is None:
+                stub._bench_save_current_point.assert_called_once_with()
+                assert stub._bench_drain_pending
+                break
+            stub._bench_save_current_point.assert_not_called()
+            assert output.total_num_scheduled_tokens == point.batch_size
+            forwards.append(output.scheduled_cached_reqs.num_computed_tokens)
+            for request in stub.running:
+                request.num_computed_tokens += 1
+                request.append_output_token_ids(17)
+            stub._bench_current_fpms.append({})
+        else:
+            pytest.fail("decode point did not reach result collection")
+        dispatches.append(forwards)
+
+    expected = [[context - 1 + step] * point.batch_size for step in range(1 + repeats)]
+    assert dispatches == [expected, expected]
+
+
+@pytest.mark.core
+def test_kvwarm_native_capacity_fallback_saves_available_steady_samples(monkeypatch):
+    monkeypatch.setenv("DYN_BENCH_KV_WARMUP", "on")
+    monkeypatch.setenv("DYN_BENCH_GIANT_KV_THRESHOLD", "0")
+    monkeypatch.setenv("DYN_BENCH_GIANT_KV_REPEATS", "3")
+    point = BenchmarkPoint(
+        point_type="decode", benchmark_id=1, batch_size=1, total_kv_read_tokens=14
+    )
+    stub = _benchmark_save_stub(point, [])
+    config = KVCacheConfig(
+        num_blocks=3,  # The null block leaves two usable blocks.
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            _make_full_attention_group(["0"]),
+            _make_sliding_window_group(["1"], sliding_window=512),
+        ],
+    )
+    stub.kv_cache_manager = kv_cache_manager.KVCacheManager(
+        config,
+        max_model_len=128,
+        scheduler_block_size=16,
+        hash_block_size=16,
+        max_in_flight_tokens=16,
+        enable_caching=False,
+    )
+    stub.max_model_len = 128
+    stub.num_lookahead_tokens = 0
+    stub.cache_config = SimpleNamespace(enable_prefix_caching=False, block_size=16)
+    stub.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(num_experts=8)),
+        parallel_config=SimpleNamespace(enable_expert_parallel=False),
+    )
+    stub._kvwarm_probe_content = lambda: None
+    stub._bench_random_kda = False
+    stub._bench_grid = deque([point])
+    stub._bench_active_req_ids = set()
+    stub._bench_current_point = None
+    stub._bench_drain_pending = False
+    stub.deferred_frees = deque()
+    stub._bench_stop_at_timeout_boundary = lambda phase: False
+    stub._bench_seq = 0
+    stub._bench_block_hasher = None
+    stub._bench_synthetic_token_ids = lambda salt, length: [1] * length
+    stub.requests = {}
+    stub.running = []
+    stub.finished_req_ids = set()
+    stub.connector = None
+    stub.ec_connector = None
+    # Read on vLLM 0.33 (CPU, XPU, enterprise images); remove once they ship 0.34.
+    stub.use_v2_model_runner = True
+    stub.needs_kv_cache_zeroing = False
+    stub.sched_step_seq = 0
+    stub._bench_point_deadline = 0.0
+    stub._schedule_times = deque()
+    stub._bench_transition_to_timeout_done = lambda: False
+
+    def finish_requests(req_ids):
+        for req_id in req_ids:
+            stub.kv_cache_manager.free(stub.requests.pop(req_id))
+        stub.running = []
+
+    stub._bench_finish_requests = finish_requests
+    stub._kvwarm_prepare("decode")
+    assert stub._kvwarm_native
+    assert not stub._kvwarm_plan_covers(point)
+
+    # Real CPU allocator and request bookkeeping; only worker outputs are
+    # supplied here. The final repeat crosses the 16-token block boundary.
+    for context in (13, 14, 15):
+        output = stub._bench_step_decode()
+        assert output is not None
+        contexts = (
+            [request.num_computed_tokens for request in output.scheduled_new_reqs]
+            if output.scheduled_new_reqs
+            else output.scheduled_cached_reqs.num_computed_tokens
+        )
+        assert contexts == [context]
+        for request in stub.running:
+            request.num_computed_tokens += 1
+            request.append_output_token_ids(7)
+        stub._bench_current_fpms.append(
+            {
+                "counter_id": point.benchmark_id,
+                "dp_rank": 0,
+                "wall_time": 1.0,
+                "scheduled_requests": {
+                    "num_decode_requests": 1,
+                    "sum_decode_kv_tokens": context,
+                },
+            }
+        )
+
+    assert stub._bench_expected_fpms == 4
+    assert stub.kv_cache_manager.block_pool.get_num_free_blocks() == 0
+    assert stub._bench_step_decode() is None
+    assert stub._bench_results == []
+    stub._bench_point_deadline = time.monotonic() - 1
+    assert stub._bench_step_decode() is None
+    assert len(stub._bench_results) == 1
+    result = stub._bench_results[0]
+    assert result.fpms[0]["kvwarm_giant_median_of"] == 2
+    assert stub._kvwarm_seed_regime(result.point) == "fake_fallback"
+    assert stub._bench_skipped_points == []
+    assert stub._bench_active_req_ids == set()
+    assert stub.requests == {}
+    assert stub.kv_cache_manager.block_pool.get_num_free_blocks() == 2
+
+
 def _kvwarm_sharegpt_file(tmp_path, bodies):
     """Write a ShareGPT-shaped dump whose conversations all land in the
     collection half of the hash split (``_kvwarm_load_texts`` keeps only
@@ -5068,17 +7051,42 @@ def _kvwarm_collection_bodies(count, length=80):
     return bodies
 
 
-def test_kvwarm_gate_rejects_recurrent_state_layers(monkeypatch):
+@pytest.mark.core
+def test_kvwarm_gate_rejects_state_layers_outside_native_layouts(monkeypatch):
+    # A chunked-local group keeps this hybrid off the native path, and shared
+    # chains cannot supply its recurrent state without random or live-state mode.
     monkeypatch.setenv("DYN_BENCH_KV_WARMUP", "on")
-    stub = _kvwarm_gate_stub(state_groups=("FullAttentionSpec", "MambaSpec"))
+    stub = _kvwarm_gate_stub(state_groups=("ChunkedLocalAttentionSpec", "MambaSpec"))
     assert InstrumentedScheduler._kvwarm_warm_eligible(stub) is False
+    assert not stub._kvwarm_native
     assert stub._kvwarm_meta["skip_reason"] == "hybrid_state_layers_unsupported"
 
 
-def test_kvwarm_gate_admits_pure_attention_moe_ep(monkeypatch):
+@pytest.mark.parametrize("ep", [True, False])
+def test_kvwarm_gate_admits_pure_attention_moe(monkeypatch, ep):
     monkeypatch.setenv("DYN_BENCH_KV_WARMUP", "on")
-    stub = _kvwarm_gate_stub(state_groups=("FullAttentionSpec",))
+    stub = _kvwarm_gate_stub(state_groups=("FullAttentionSpec",), ep=ep)
     assert InstrumentedScheduler._kvwarm_warm_eligible(stub) is True
+    assert stub._kvwarm_native is False
+    assert stub._kvwarm_meta["skip_reason"] is None
+
+
+@pytest.mark.parametrize(
+    "experts,prefix,reason",
+    [
+        (0, True, "dense_model_content_insensitive"),
+        (8, False, "prefix_caching_disabled"),
+    ],
+)
+def test_kvwarm_pure_tp_keeps_content_and_prefix_requirements(
+    monkeypatch, experts, prefix, reason
+):
+    monkeypatch.setenv("DYN_BENCH_KV_WARMUP", "on")
+    stub = _kvwarm_gate_stub(
+        state_groups=("FullAttentionSpec",), experts=experts, ep=False, prefix=prefix
+    )
+    assert InstrumentedScheduler._kvwarm_warm_eligible(stub) is False
+    assert stub._kvwarm_meta["skip_reason"] == reason
 
 
 def test_kvwarm_gate_disables_warmup_when_dataset_unavailable(monkeypatch):
@@ -5276,6 +7284,7 @@ def _kvwarm_planner_stub(usable_blocks, groups=1, block_size=16):
     stub._bench_synchronizer = None
     stub._bench_negotiated_capacity = None
     stub.max_model_len = 8192
+    stub.num_lookahead_tokens = 0
     stub.cache_config = SimpleNamespace(block_size=block_size)
     stub.kv_cache_manager = SimpleNamespace(
         coordinator=SimpleNamespace(
@@ -5718,7 +7727,7 @@ def test_kvwarm_shadow_registration_keeps_positional_table_for_sliding_window():
     sliding-window group keeps absolute positions (null placeholders included),
     so the shadow at ctx=152 forks table index 9, never the last ``cap`` entries."""
     stub, mgr, pool, chain = _shadow_stub(cow=True)
-    mgr._max_admission_blocks_per_request = 4
+    mgr.max_admission_blocks_per_request = 4
     mgr.kv_cache_spec = SimpleNamespace(participates_in_prefix_caching=True)
     table, zero_ids = InstrumentedScheduler._kvwarm_register_shadow(
         stub, "shadow", "chain", 152, 3
@@ -5736,8 +7745,9 @@ def test_kvwarm_shadow_registration_forks_circular_tail_table():
     stub, mgr, pool, chain = _shadow_stub(cow=True)
     mgr.req_to_blocks["chain"] = chain[:1]
     mgr.block_size = 4
-    mgr._max_admission_blocks_per_request = 1
+    mgr.max_admission_blocks_per_request = 1
     mgr.kv_cache_spec = SimpleNamespace(participates_in_prefix_caching=False)
+    assert stub._bench_blocks_per_req(152, apply_admission_cap=True) == 1
     table, zero_ids = InstrumentedScheduler._kvwarm_register_shadow(
         stub, "shadow", "chain", 152, 3
     )
@@ -5798,7 +7808,7 @@ def test_kvwarm_live_state_keeps_circular_kpool_geometry():
     chain = [_FakeBlock(0)]
     mgr = KpoolTailManager(chain, cow=True)
     mgr.block_size = 4
-    mgr._max_admission_blocks_per_request = 1
+    mgr.max_admission_blocks_per_request = 1
     mgr.kv_cache_spec = SimpleNamespace(participates_in_prefix_caching=False)
     pool = _FakePool()
     stub.kv_cache_manager = SimpleNamespace(
@@ -5816,6 +7826,57 @@ def test_kvwarm_live_state_keeps_circular_kpool_geometry():
     assert InstrumentedScheduler._kvwarm_shadow_tail_blocks_for(stub, 255, 3) == 1
     assert InstrumentedScheduler._kvwarm_shadow_pool_shortfall(stub, [255], 3) == 0
     assert InstrumentedScheduler._kvwarm_shadow_tail_blocks(stub, 3) == 2
+
+
+def _newer_vllm_shadow_stub(manager_cls, chain_len, cap=None):
+    """Shadow stub on newer vLLM: the manager has no kv_cache_spec, and its group,
+    found through kv_cache_group_id, names the manager class."""
+    stub, mgr, pool, chain = _shadow_stub(cow=True)
+    mgr.req_to_blocks["chain"] = chain[:chain_len]
+    mgr.kv_cache_group_id = 0
+    if cap is not None:
+        mgr.max_admission_blocks_per_request = cap
+    stub.kv_cache_manager.kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[
+            SimpleNamespace(
+                kv_cache_specs={"l0": object()},
+                manager_cls=manager_cls,
+                prefix_cacheable=False,
+            )
+        ]
+    )
+    return stub, mgr, pool, chain
+
+
+def test_kvwarm_shadow_registration_forks_the_ring_block_on_newer_vllm():
+    """CircularBufferManager claims one ring block per request and has no
+    admission cap. Walking positions at ctx 64 with headroom 2 would need 5
+    blocks of 16 tokens, so the shadow must fork the ring block instead."""
+    stub, mgr, pool, chain = _newer_vllm_shadow_stub(CircularBufferManager, 1)
+    table, zero_ids = InstrumentedScheduler._kvwarm_register_shadow(
+        stub, "shadow", "chain", 64, 2
+    )
+    assert table == ([1000],)
+    assert mgr.cows == [(0, 1000)]
+    assert zero_ids == []
+    assert stub._kvwarm_circular_table_manager(mgr)
+    assert InstrumentedScheduler._kvwarm_shadow_tail_blocks_for(stub, 64, 2) == 1
+    assert stub._bench_blocks_per_req(152, apply_admission_cap=True) == 1
+
+
+def test_kvwarm_bounded_replay_window_keeps_its_positional_table_on_newer_vllm():
+    """A bounded-replay sliding window is left out of prefix caching like a
+    ring, but its table stays positional: the shadow at ctx 40 shares blocks
+    0 and 1 and forks block 2."""
+    stub, mgr, pool, chain = _newer_vllm_shadow_stub(SlidingWindowManager, 4, cap=4)
+    assert not stub._kvwarm_circular_table_manager(mgr)
+    table, zero_ids = InstrumentedScheduler._kvwarm_register_shadow(
+        stub, "shadow", "chain", 40, 3
+    )
+    assert table == ([0, 1, 1000],)
+    assert mgr.cows == [(2, 1000)]
+    assert zero_ids == []
+    assert InstrumentedScheduler._kvwarm_shadow_tail_blocks_for(stub, 40, 3) == 1
 
 
 def test_kvwarm_plan_keeps_kimi_long_context_real_kv_coverage(monkeypatch):
@@ -5950,12 +8011,69 @@ def test_kvwarm_dp_filter_marks_decode_missing_when_nothing_is_covered(monkeypat
     assert stub._bench_missing_phases == ["decode"]
 
 
+@pytest.mark.core
+def test_kvwarm_dp_filter_rebases_native_plan_without_dropped_points(monkeypatch):
+    """Attention-DP removes the native points the plan cannot cover before
+    ``_bench_build_grid`` assigns public IDs, so only the remaining executions
+    keep plan entries, and a dropped point's capacity fallback has no ID."""
+    monkeypatch.setenv("DYN_BENCH_KV_WARMUP", "on")
+    monkeypatch.setenv("DYN_BENCH_GIANT_KV_REPEATS", "3")
+    stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
+    _install_test_capacity_preflight(
+        stub, _benchmark_capacity(usable_blocks_without_watermark=4)
+    )
+    stub._bench_config = BenchmarkConfig(mode="decode")
+    stub._bench_explicit_points = None
+    stub._bench_grid = deque()
+    stub._bench_grid_built = False
+    stub._bench_missing_phases = []
+    stub._bench_dp_size = 2
+    stub.num_lookahead_tokens = 0
+    stub._bench_blocks_per_req = lambda tokens, **_: -(-tokens // 16)
+    # No align-mode state group, so native stages need no extra headroom.
+    stub.kv_cache_manager.coordinator = SimpleNamespace(single_type_managers=[])
+    stub._kvwarm_warm_eligible = lambda: True
+    stub._kvwarm_native = True
+    points = [
+        BenchmarkPoint(
+            point_type="decode",
+            benchmark_id=0,
+            batch_size=2,
+            total_kv_read_tokens=2 * context,
+        )
+        for context in (31, 17, 2)
+    ]
+    stub._bench_generate_decode_grid = lambda: stub._bench_grid.extend(points)
+    stub._bench_eager_warmup_points = lambda: []
+
+    stub._bench_build_grid()
+
+    grid = list(stub._bench_grid)
+    # Context 31 needs six blocks with its repeated writes; the pool has four.
+    assert [(p.benchmark_id, p.total_kv_read_tokens) for p in grid] == [(1, 34), (2, 4)]
+    assert stub._bench_expected_points == 2
+    assert sorted(stub._kvwarm_plan) == [(1, 2, 34), (2, 2, 4)]
+    assert all(stub._kvwarm_plan_covers(point) for point in grid)
+    assert stub._kvwarm_meta["capacity_fallbacks"] == [
+        {
+            "benchmark_id": None,
+            "batch": 2,
+            "total_kv_read_tokens": 62,
+            "depth": 30,
+            "required_blocks": 6,
+            "usable_blocks": 4,
+        }
+    ]
+
+
 def test_giant_fake_off_by_batch_correction_requires_a_steady_sample():
     """The admission step also measures ``declared - batch``; only a recorded steady
     sample (``kvwarm_steady_sample``, set by both save paths) may be accepted at the
     measured coordinate. A giant fake point that reached its deadline with the
     admission FPM alone is a validation skip, not a decode measurement."""
-    stub = SimpleNamespace(_kvwarm_giant_threshold=lambda: 1000)
+    stub = SimpleNamespace(
+        _kvwarm_giant_threshold=lambda: 1000, _kvwarm_flag_on=lambda: True
+    )
     point = BenchmarkPoint(
         point_type="decode",
         benchmark_id=1,
@@ -6020,6 +8138,61 @@ def test_two_fpm_save_path_records_the_steady_sample_at_the_measured_coordinate(
     assert fpm["kvwarm_steady_sample"] is True
 
 
+def test_off_by_batch_correction_rekeys_every_rank_measurement(monkeypatch):
+    """Each rank keys its measurement evidence at the declared coordinate before
+    the group exchange. The merge rejects a point_key that differs from the group
+    point, so the correction must re-key every rank's evidence -- including the
+    copies a follower receives from the coordinator."""
+    monkeypatch.setenv("DYN_BENCH_GIANT_KV_THRESHOLD", "1000")
+    scheduled = {"num_decode_requests": 2, "sum_decode_kv_tokens": 1998}
+    key = instrumented_scheduler_module.benchmark_content_point_key
+    declared = key(dataclasses.asdict(_giant_fake_point()))
+    peer = {
+        "counter_id": 1,
+        "dp_rank": 0,
+        "wall_time": 0.02,
+        "scheduled_requests": dict(scheduled),
+        "kvwarm_steady_sample": True,
+        "benchmark_measurement": {"point_key": declared},
+    }
+    stub = _benchmark_save_stub(
+        _giant_fake_point(),
+        [
+            {"scheduled_requests": dict(scheduled), "dp_rank": 1, "wall_time": 0.5},
+            {"scheduled_requests": dict(scheduled), "dp_rank": 1, "wall_time": 0.02},
+        ],
+    )
+    stub._bench_expected_fpms = 2
+    stub._bench_dp_size = 2
+    stub._fpm_dp_rank = 1
+    stub._bench_deadline_monotonic = None
+    stub._bench_synchronizer = SimpleNamespace(
+        collect_result=lambda point, fpms, **_: (
+            instrumented_scheduler_module._BenchmarkGroupResult(
+                rank_results=json.loads(
+                    json.dumps(
+                        [{"dp_rank": 0, "fpms": [peer]}, {"dp_rank": 1, "fpms": fpms}]
+                    )
+                ),
+                stop_requested=False,
+            )
+        )
+    )
+
+    InstrumentedScheduler._bench_save_current_point(stub)
+
+    (group,) = stub._bench_iteration_groups
+    assert group["point"]["total_kv_read_tokens"] == 1998
+    measured = key(group["point"])
+    assert measured != declared
+    assert [
+        result["fpms"][0]["benchmark_measurement"]["point_key"]
+        for result in group["rank_results"]
+    ] == [measured, measured]
+    (fpm,) = stub._bench_results[0].fpms
+    assert fpm["benchmark_measurement"]["point_key"] == measured
+
+
 def test_two_fpm_save_path_skips_an_admission_only_giant_sample(monkeypatch):
     monkeypatch.setenv("DYN_BENCH_GIANT_KV_THRESHOLD", "1000")
     scheduled = {"num_decode_requests": 2, "sum_decode_kv_tokens": 1998}
@@ -6034,6 +8207,37 @@ def test_two_fpm_save_path_skips_an_admission_only_giant_sample(monkeypatch):
     assert [s.reason for s in stub._bench_skipped_points] == [
         "measured_decode_context_mismatch"
     ]
+
+
+@pytest.mark.core
+@pytest.mark.parametrize(
+    "warmup,reasons,accepted",
+    [
+        ("on", ["kvwarm_fake_fallback"], True),
+        ("on", [], True),
+        ("on", ["kvwarm_real_kv"], False),
+        ("off", [], False),
+    ],
+    ids=["fake_fallback", "gate_skipped", "real_kv", "legacy"],
+)
+def test_giant_off_by_batch_correction_accepts_every_synthetic_warmup_point(
+    monkeypatch, warmup, reasons, accepted
+):
+    """Gate-skipped points run the same synthetic injection and giant repeats as
+    fake fallbacks but carry no stamp; the correction still accepts them, and
+    still rejects real-KV and legacy points."""
+    monkeypatch.setenv("DYN_BENCH_KV_WARMUP", warmup)
+    monkeypatch.setenv("DYN_BENCH_GIANT_KV_THRESHOLD", "1000")
+    stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
+    point = replace(_giant_fake_point(), sample_reasons=reasons)
+    steady = {
+        "scheduled_requests": {"num_decode_requests": 2, "sum_decode_kv_tokens": 1998},
+        "kvwarm_steady_sample": True,
+    }
+
+    assert stub._bench_fpm_validation_failure(point, steady) == (
+        None if accepted else "measured_decode_context_mismatch"
+    )
 
 
 def test_kvwarm_shadow_registration_rejects_too_shallow_chain():
@@ -6832,9 +9036,7 @@ def test_random_kda_shadow_keeps_attention_prefix_but_owns_sparse_state(context)
     stub._bench_random_kda = True
     state_chain = [_FakeBlock(900)]  # a deep chain retains one current state
     kda = _FakeManager(state_chain)
-    kda.kv_cache_spec = instrumented_scheduler_module.MambaSpec(
-        block_size=16, shapes=(), dtypes=(), mamba_cache_mode="align"
-    )
+    kda.kv_cache_spec = _make_mamba_spec(block_size=16, mamba_cache_mode="align")
     pool.null_block = _FakeBlock(0)
     pool.null_block.is_null = True
     stub.kv_cache_manager.coordinator.single_type_managers.append(kda)
@@ -6852,12 +9054,1590 @@ def test_random_kda_shadow_keeps_attention_prefix_but_owns_sparse_state(context)
     assert set(table[0]).isdisjoint(zero_ids)
 
 
+def test_random_kda_state_manager_resolves_specs_through_group_binding():
+    """Newer vLLM managers carry kv_cache_group_id and no kv_cache_spec; the
+    random-state predicate must resolve them like the state-group detection."""
+    stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
+    stub._bench_random_kda = True
+    state = _make_mamba_spec(block_size=16, mamba_cache_mode="align")
+    groups = [
+        SimpleNamespace(kv_cache_specs={"mla": object()}, layer_names=["mla"]),
+        SimpleNamespace(kv_cache_specs={"kda": state}, layer_names=["kda"]),
+    ]
+    attention = SimpleNamespace(kv_cache_group_id=0, block_size=16)
+    kda = SimpleNamespace(kv_cache_group_id=1, block_size=16)
+    stub.kv_cache_manager = SimpleNamespace(
+        kv_cache_config=SimpleNamespace(kv_cache_groups=groups),
+        coordinator=SimpleNamespace(single_type_managers=[attention, kda]),
+    )
+    assert not stub._kvwarm_random_state_manager(attention)
+    assert stub._kvwarm_random_state_manager(kda)
+    assert stub._kvwarm_random_state_resolved()
+    # A state manager that cannot be bound to its group must not admit random mode.
+    kda.kv_cache_group_id = None
+    assert not stub._kvwarm_random_state_manager(kda)
+    assert not stub._kvwarm_random_state_resolved()
+
+
+@pytest.mark.parametrize(
+    "manager_name,base,reach,policy",
+    [
+        ("FullAttentionManager", None, 0, "full"),
+        ("RSWAManager", "full_base", 0, "full"),
+        ("SinkFullAttentionManager", "full_base", 0, "full"),
+        ("SlidingWindowManager", object, 127, "window"),
+        ("DFlashSlidingWindowManager", object, 127, "window"),
+        ("CircularBufferManager", object, 0, "other"),
+    ],
+)
+def test_kv_group_policy_reads_the_manager_policy_on_newer_vllm(
+    manager_name, base, reach, policy
+):
+    """Newer vLLM groups carry no kv_cache_spec; the policy comes from the
+    group's manager class (subclasses included) and its sliding-window reach."""
+    full = instrumented_scheduler_module.FullAttentionManager
+    if base is None:
+        manager_cls = full
+    else:
+        manager_cls = type(manager_name, (full if base == "full_base" else base,), {})
+    group = SimpleNamespace(
+        kv_cache_specs={"l0": object()},
+        manager_cls=manager_cls,
+        sliding_window_reach=reach,
+    )
+    assert instrumented_scheduler_module._kv_group_policy(group) == policy
+
+
 def test_random_kda_allows_hybrid_warm_chains_without_expert_parallelism(monkeypatch):
     monkeypatch.setenv("DYN_BENCH_KV_WARMUP", "on")
     stub = _kvwarm_gate_stub(state_groups=("FullAttentionSpec", "MambaSpec"), ep=False)
+    # The random-state gate counts vLLM's single-type managers, one per group.
+    stub.kv_cache_manager.coordinator = SimpleNamespace(
+        single_type_managers=[
+            SimpleNamespace(kv_cache_spec=group.kv_cache_spec)
+            for group in stub.kv_cache_manager.kv_cache_config.kv_cache_groups
+        ]
+    )
     stub._bench_random_kda = True
     assert stub._kvwarm_warm_eligible()
     assert stub._kvwarm_meta["skip_reason"] is None
+
+
+# --------------------------------------------------------------------------
+# Engine provenance (AIC-1950)
+# --------------------------------------------------------------------------
+
+
+class _ProvenanceBackend(enum.Enum):
+    """Stands in for vLLM's AttentionBackendEnum: a plain Enum whose value is
+    a class path, so json.dumps() raises on it and only ``.name`` is usable."""
+
+    FLASHINFER_MLA = "vllm.v1.attention.backends.mla.flashinfer.FlashInferMLA"
+
+
+class _ProvenanceQuantMode(enum.IntEnum):
+    """Stands in for KVQuantMode: an IntEnum that would silently serialise as
+    a bare integer."""
+
+    FP8_PER_TENSOR = 1
+
+
+class _ProvenanceDtype:
+    """Stands in for a torch dtype: not JSON-serialisable, str() is
+    ``torch.<name>``."""
+
+    def __str__(self) -> str:
+        return "torch.bfloat16"
+
+
+class _ProvenanceNumpyScalar:
+    """Stands in for a numpy/torch scalar: has ``.item()``, but str() would
+    produce a wrapper repr rather than the bare value."""
+
+    def __init__(self, value):
+        self._value = value
+
+    def item(self):
+        return self._value
+
+    def __str__(self) -> str:
+        return f"array({self._value})"
+
+
+@dataclasses.dataclass
+class _ProvenanceEplbConfig:
+    window_size: int = 100
+    num_redundant_experts: int = 0
+
+
+class MLAAttentionSpec(SimpleNamespace):
+    """The class name is the payload: the provenance block records
+    ``type(spec).__name__`` for every KV cache group."""
+
+
+class UniformTypeKVCacheSpecs(SimpleNamespace):
+    """Stands in for vLLM's wrapper spec: same class name as the real type,
+    so ``type(spec).__name__`` reports it accurately. Its own dtype/
+    head_size/num_kv_heads stay unset -- real values live in the wrapped
+    ``kv_cache_specs``."""
+
+
+class _ExplodingConfig:
+    """Any attribute read raises, which getattr(..., default) does not
+    swallow: exercises the capture_error path."""
+
+    def __getattr__(self, name):
+        raise RuntimeError("boom")
+
+
+def _provenance_vllm_config(
+    *,
+    with_indexer: bool = True,
+    with_layout: bool = True,
+):
+    hf_config = SimpleNamespace(model_type="deepseek_v32")
+    if with_indexer:
+        hf_config.index_topk = 2048
+        hf_config.index_n_heads = 64
+        hf_config.index_head_dim = 128
+    attention_config = SimpleNamespace(
+        backend=_ProvenanceBackend.FLASHINFER_MLA,
+        backend_per_kind={"mla_attention": _ProvenanceBackend.FLASHINFER_MLA},
+        mla_prefill_backend=None,
+        flash_attn_version=3,
+        use_trtllm_attention=None,
+        indexer_kv_dtype="auto",
+        resolve_indexer_kv_dtype=lambda default: default,
+    )
+    cache_config = SimpleNamespace(
+        cache_dtype="fp8_ds_mla",
+        block_size=64,
+        enable_prefix_caching=True,
+        num_gpu_blocks=1234,
+    )
+    spec = MLAAttentionSpec(
+        dtype=_ProvenanceDtype(),
+        head_size=576,
+        num_kv_heads=1,
+        block_size=64,
+        kv_quant_mode=_ProvenanceQuantMode.FP8_PER_TENSOR,
+    )
+    kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)],
+        kv_cache_layout="LBNHC" if with_layout else None,
+    )
+    model_config = SimpleNamespace(
+        dtype=_ProvenanceDtype(),
+        max_model_len=163840,
+        architectures=["DeepseekV32ForCausalLM"],
+        model="/weights/dsv32",
+        quantization="modelopt_fp4",
+        model_arch_config=SimpleNamespace(
+            quantization_config={"quant_method": "modelopt_fp4", "group_size": 16}
+        ),
+        hf_config=hf_config,
+    )
+    vllm_config = SimpleNamespace(
+        model_config=model_config,
+        cache_config=cache_config,
+        attention_config=attention_config,
+        scheduler_config=SimpleNamespace(
+            max_num_batched_tokens=8192,
+            max_num_seqs=256,
+            async_scheduling=True,
+            enable_chunked_prefill=True,
+            long_prefill_token_threshold=0,
+        ),
+        parallel_config=SimpleNamespace(
+            data_parallel_size=16,
+            data_parallel_rank=3,
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=2,
+            decode_context_parallel_size=1,
+            enable_expert_parallel=True,
+            enable_eplb=False,
+            all2all_backend="deepep_low_latency",
+            eplb_config=_ProvenanceEplbConfig(),
+        ),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+            cudagraph_capture_sizes=[8, 2, 1, 0],
+            max_cudagraph_capture_size=8,
+        ),
+        speculative_config=None,
+        quant_config=None,
+    )
+    return vllm_config, kv_cache_config
+
+
+def test_json_safe_coerces_enums_dtypes_and_dataclasses():
+    coerce = instrumented_scheduler_module._json_safe
+
+    assert coerce(_ProvenanceBackend.FLASHINFER_MLA) == "FLASHINFER_MLA"
+    assert coerce(_ProvenanceQuantMode.FP8_PER_TENSOR) == "FP8_PER_TENSOR"
+    assert coerce(_ProvenanceDtype()) == "bfloat16"
+    assert coerce(_ProvenanceEplbConfig()) == {
+        "window_size": 100,
+        "num_redundant_experts": 0,
+    }
+    assert coerce({"a": [1, _ProvenanceBackend.FLASHINFER_MLA]}) == {
+        "a": [1, "FLASHINFER_MLA"]
+    }
+    assert coerce(None) is None
+    assert coerce(True) is True
+    assert coerce(7) == 7
+    assert coerce("plain") == "plain"
+    json.dumps(coerce({"nested": _ProvenanceEplbConfig()}))
+    # Sets/frozensets: hash order is per-process and would break Task 2's
+    # cross-rank equality check, so they must come back sorted.
+    assert coerce({3, 1, 2}) == [1, 2, 3]
+    assert coerce(frozenset({"b", "a", "c"})) == ["a", "b", "c"]
+    # Mixed types aren't mutually comparable (int < str raises); falls back
+    # to sorting by str(), still deterministic.
+    assert coerce({1, "a"}) == [1, "a"]
+    # numpy/torch scalars: .item() before the str() fallback.
+    assert coerce(_ProvenanceNumpyScalar(42)) == 42
+
+
+@pytest.mark.parametrize("hash_lookahead", [None, 0, 3])
+def test_bench_capture_engine_records_requested_engine_facts(hash_lookahead):
+    vllm_config, kv_cache_config = _provenance_vllm_config()
+    if hash_lookahead is not None:
+        vllm_config.num_hash_lookahead_tokens = hash_lookahead
+
+    engine = instrumented_scheduler_module._bench_capture_engine(
+        vllm_config,
+        kv_cache_config,
+        cudagraph_mode="FULL_AND_PIECEWISE",
+        cudagraph_capture_sizes=[1, 2, 8],
+        # Deliberately different from the fixture's vllm_config.parallel_
+        # config.data_parallel_rank (3): proves data_parallel_rank in the
+        # emitted block comes from this parameter, not from re-reading
+        # parallel_config, which vLLM zeroes for dense-model DP children.
+        dp_rank=7,
+    )
+
+    assert engine["attention"] == {
+        "backend_requested": "FLASHINFER_MLA",
+        "backend_per_kind": {"mla_attention": "FLASHINFER_MLA"},
+        "mla_prefill_backend_requested": None,
+        "flash_attn_version": 3,
+        "use_trtllm_attention": None,
+        "indexer_kv_dtype": "fp8",
+        "indexer_kv_dtype_configured": "auto",
+        "backend_resolved": None,
+        "mla_prefill_backend_resolved": None,
+        "resolution": "pending_worker_probe",
+        "indexer": {
+            "index_topk": 2048,
+            "index_n_heads": 64,
+            "index_head_dim": 128,
+        },
+    }
+    assert engine["kv_cache"] == {
+        "cache_dtype": "fp8_ds_mla",
+        "block_size": 64,
+        "enable_prefix_caching": True,
+        "num_hash_lookahead_tokens": hash_lookahead or 0,
+        "kv_cache_layout": "LBNHC",
+        "groups": [
+            {
+                "type": "MLAAttentionSpec",
+                "dtype": "bfloat16",
+                "head_size": 576,
+                "num_kv_heads": 1,
+                "block_size": 64,
+                "kv_quant_mode": "FP8_PER_TENSOR",
+            }
+        ],
+    }
+    assert engine["quantization"] == {
+        "method": "modelopt_fp4",
+        "checkpoint_config": {"quant_method": "modelopt_fp4", "group_size": 16},
+        "quant_config_class": None,
+    }
+    assert engine["scheduler"] == {
+        "max_num_batched_tokens": 8192,
+        "max_num_seqs": 256,
+        "async_scheduling": True,
+        "enable_chunked_prefill": True,
+        "long_prefill_token_threshold": 0,
+    }
+    assert engine["model"] == {
+        "dtype": "bfloat16",
+        "model_type": "deepseek_v32",
+        "architectures": ["DeepseekV32ForCausalLM"],
+        "model": "/weights/dsv32",
+    }
+    assert engine["parallel"] == {
+        "data_parallel_size": 16,
+        "data_parallel_rank": 7,
+        "tensor_parallel_size": 1,
+        "pipeline_parallel_size": 1,
+        "prefill_context_parallel_size": 2,
+        "decode_context_parallel_size": 1,
+        "enable_expert_parallel": True,
+        "enable_eplb": False,
+        "all2all_backend": "deepep_low_latency",
+        "eplb_config": {"window_size": 100, "num_redundant_experts": 0},
+    }
+    assert engine["speculative"] is None
+    assert engine["graph"] == {
+        "cudagraph_mode": "FULL_AND_PIECEWISE",
+        "cudagraph_capture_sizes": [1, 2, 8],
+        "resolution": "pre_resolution",
+    }
+    assert engine["resolved"] is None
+    assert engine["resolution"] == "pending_worker_probe"
+    assert set(engine["versions"]) == {
+        "vllm",
+        "vllm_build_commit",
+        "dynamo",
+        "python",
+    }
+    assert isinstance(engine["versions"]["python"], str)
+    json.dumps(engine)
+
+
+@pytest.mark.parametrize("size", [None, 1, 2])
+def test_bench_capture_engine_preserves_observed_decode_context_parallel_size(size):
+    vllm_config, kv_cache_config = _provenance_vllm_config()
+    if size is None:
+        del vllm_config.parallel_config.decode_context_parallel_size
+    else:
+        vllm_config.parallel_config.decode_context_parallel_size = size
+    engine = instrumented_scheduler_module._bench_capture_engine(
+        vllm_config,
+        kv_cache_config,
+        cudagraph_mode="FULL_AND_PIECEWISE",
+        cudagraph_capture_sizes=[1, 2, 8],
+        dp_rank=7,
+    )
+    assert engine["parallel"]["decode_context_parallel_size"] == size
+
+
+def test_bench_capture_engine_omits_absent_optional_blocks():
+    """An unresolved kv_cache_layout is omitted, and a model without a sparse
+    indexer has no indexer topology."""
+    vllm_config, kv_cache_config = _provenance_vllm_config(
+        with_indexer=False, with_layout=False
+    )
+
+    engine = instrumented_scheduler_module._bench_capture_engine(
+        vllm_config,
+        kv_cache_config,
+        cudagraph_mode="FULL_AND_PIECEWISE",
+        cudagraph_capture_sizes=[1, 2, 8],
+        dp_rank=7,
+    )
+
+    assert "kv_cache_layout" not in engine["kv_cache"]
+    assert "indexer" not in engine["attention"]
+    assert engine["attention"]["indexer_kv_dtype"] is None
+
+
+def test_bench_capture_engine_fans_out_uniform_type_kv_cache_specs_wrapper():
+    """A group whose spec is vLLM's UniformTypeKVCacheSpecs wrapper has no
+    dtype/head_size/num_kv_heads of its own; fan out the wrapped specs into
+    a ``specs`` list instead of just recording nulls (M5)."""
+    vllm_config, kv_cache_config = _provenance_vllm_config()
+    wrapped_a = MLAAttentionSpec(
+        dtype=_ProvenanceDtype(),
+        head_size=576,
+        num_kv_heads=1,
+        block_size=64,
+        kv_quant_mode=_ProvenanceQuantMode.FP8_PER_TENSOR,
+    )
+    wrapped_b = MLAAttentionSpec(
+        dtype=_ProvenanceDtype(),
+        head_size=512,
+        num_kv_heads=2,
+        block_size=64,
+    )
+    wrapper = UniformTypeKVCacheSpecs(
+        block_size=64,
+        kv_cache_specs={"layer.0": wrapped_a, "layer.1": wrapped_b},
+    )
+    kv_cache_config.kv_cache_groups = [SimpleNamespace(kv_cache_spec=wrapper)]
+
+    engine = instrumented_scheduler_module._bench_capture_engine(
+        vllm_config,
+        kv_cache_config,
+        cudagraph_mode="FULL_AND_PIECEWISE",
+        cudagraph_capture_sizes=[1, 2, 8],
+        dp_rank=7,
+    )
+
+    assert engine["kv_cache"]["groups"] == [
+        {
+            "type": "UniformTypeKVCacheSpecs",
+            "dtype": None,
+            "head_size": None,
+            "num_kv_heads": None,
+            "block_size": 64,
+            "specs": [
+                {
+                    "type": "MLAAttentionSpec",
+                    "dtype": "bfloat16",
+                    "head_size": 576,
+                    "num_kv_heads": 1,
+                    "block_size": 64,
+                    "kv_quant_mode": "FP8_PER_TENSOR",
+                },
+                {
+                    "type": "MLAAttentionSpec",
+                    "dtype": "bfloat16",
+                    "head_size": 512,
+                    "num_kv_heads": 2,
+                    "block_size": 64,
+                },
+            ],
+        }
+    ]
+    json.dumps(engine)
+
+
+@pytest.mark.parametrize(
+    "window,chunk,non_causal",
+    [(None, None, False), (512, None, False), (None, 128, False), (None, None, True)],
+)
+def test_bench_capture_engine_records_full_attention_retention(
+    window, chunk, non_causal
+):
+    vllm_config, kv_cache_config = _provenance_vllm_config()
+    if _HAS_KV_CACHE_GROUPS:
+        spec = type("FullAttentionSpec", (SimpleNamespace,), {})(
+            block_size=16,
+            num_kv_heads=2,
+            head_size=32,
+            dtype=torch.bfloat16,
+            sliding_window=window,
+            attention_chunk_size=chunk,
+            non_causal=non_causal,
+        )
+    else:
+        spec = FullAttentionSpec(
+            block_size=16,
+            num_kv_heads=2,
+            head_size=32,
+            dtype=torch.bfloat16,
+            sliding_window=window,
+            attention_chunk_size=chunk,
+            non_causal=non_causal,
+        )
+    kv_cache_config.kv_cache_groups = [SimpleNamespace(kv_cache_spec=spec)]
+    engine = instrumented_scheduler_module._bench_capture_engine(
+        vllm_config,
+        kv_cache_config,
+        cudagraph_mode="NONE",
+        cudagraph_capture_sizes=[],
+        dp_rank=0,
+    )
+    observed = engine["kv_cache"]["groups"][0]
+    assert "capture_error" not in engine
+    assert observed["type"] == "FullAttentionSpec"
+    assert observed["sliding_window"] == window
+    assert observed["attention_chunk_size"] == chunk
+    assert observed["non_causal"] is non_causal
+    json.dumps(engine)
+
+
+def test_bench_capture_engine_preserves_absent_and_wrapped_retention():
+    vllm_config, kv_cache_config = _provenance_vllm_config()
+    if _HAS_KV_CACHE_GROUPS:
+        full = type("FullAttentionSpec", (SimpleNamespace,), {})(
+            block_size=16,
+            num_kv_heads=2,
+            head_size=32,
+            dtype=torch.bfloat16,
+            sliding_window=None,
+            attention_chunk_size=None,
+            non_causal=False,
+        )
+    else:
+        full = FullAttentionSpec(
+            block_size=16, num_kv_heads=2, head_size=32, dtype=torch.bfloat16
+        )
+    older = SimpleNamespace(block_size=16)
+    wrapper = UniformTypeKVCacheSpecs(
+        block_size=16, kv_cache_specs={"full": full, "older": older}
+    )
+    kv_cache_config.kv_cache_groups = [SimpleNamespace(kv_cache_spec=wrapper)]
+    engine = instrumented_scheduler_module._bench_capture_engine(
+        vllm_config,
+        kv_cache_config,
+        cudagraph_mode="NONE",
+        cudagraph_capture_sizes=[],
+        dp_rank=0,
+    )
+    observed = engine["kv_cache"]["groups"][0]
+    assert "capture_error" not in engine
+    assert observed["specs"][0]["sliding_window"] is None
+    assert observed["specs"][0]["attention_chunk_size"] is None
+    assert observed["specs"][0]["non_causal"] is False
+    for key in ("sliding_window", "attention_chunk_size", "non_causal"):
+        assert key not in observed
+        assert key not in observed["specs"][1]
+    json.dumps(engine)
+
+
+def test_bench_capture_engine_reports_failed_retention_observation():
+    class UnreadableSpec:
+        @property
+        def sliding_window(self):
+            raise RuntimeError("retention unavailable")
+
+    vllm_config, kv_cache_config = _provenance_vllm_config()
+    kv_cache_config.kv_cache_groups = [SimpleNamespace(kv_cache_spec=UnreadableSpec())]
+    engine = instrumented_scheduler_module._bench_capture_engine(
+        vllm_config,
+        kv_cache_config,
+        cudagraph_mode="NONE",
+        cudagraph_capture_sizes=[],
+        dp_rank=0,
+    )
+    assert engine["capture_error"] == "retention unavailable"
+    json.dumps(engine)
+
+
+def test_bench_capture_engine_records_capture_error_instead_of_raising():
+    engine = instrumented_scheduler_module._bench_capture_engine(
+        _ExplodingConfig(),
+        None,
+        cudagraph_mode="NONE",
+        cudagraph_capture_sizes=[],
+        dp_rank=None,
+    )
+
+    assert engine == {"capture_error": "boom"}
+
+
+def test_benchmark_output_includes_engine_and_observed_warmup(tmp_path):
+    output_path = tmp_path / "benchmark.json"
+    stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
+    stub._bench_vocab_size = 0
+    stub._bench_config = BenchmarkConfig(output_path=str(output_path))
+    stub._bench_expected_points = 0
+    stub._bench_results = []
+    stub._bench_skipped_points = []
+    stub._bench_missing_phases = []
+    stub.max_num_scheduled_tokens = 40
+    stub.max_num_running_reqs = 8
+    stub.max_model_len = 128
+    stub.block_size = 8
+    stub.cache_config = SimpleNamespace(num_gpu_blocks=64)
+    stub._bench_engine = {"versions": {"vllm": "0.28.0"}, "resolved": None}
+    stub._bench_begin_warmup("global", {"prompt_lengths": [256], "max_tokens": 5})
+    stub._bench_observe_warmup(
+        instrumented_scheduler_module.ScheduledRequestMetrics(
+            num_prefill_requests=1, sum_prefill_tokens=256
+        )
+    )
+    stub._bench_forward_index += 1
+    stub._bench_finish_warmup()
+
+    InstrumentedScheduler._bench_write_results(stub)
+
+    output = json.loads(output_path.read_text())
+    assert output["schema_version"] == 2
+    assert output["engine"] == {"versions": {"vllm": "0.28.0"}, "resolved": None}
+    warmup = output["warmup_evidence"]
+    assert warmup["status"] == "recorded"
+    assert len(warmup["records"]) == 1
+    record = warmup["records"][0]
+    assert record["observed_forward_count"] == 1
+    assert record["first_scheduled_requests"]["sum_prefill_tokens"] == 256
+    assert record["last_scheduled_requests"]["num_decode_requests"] == 0
+    assert record["forward_index_start"] == 0
+    assert record["forward_index_end"] == 1
+    assert record["validation"]["status"] == "not_performed"
+
+
+def test_benchmark_output_omits_engine_block_when_not_captured(tmp_path):
+    output_path = tmp_path / "benchmark.json"
+    stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
+    stub._bench_vocab_size = 0
+    stub._bench_config = BenchmarkConfig(output_path=str(output_path))
+    stub._bench_expected_points = 0
+    stub._bench_results = []
+    stub._bench_skipped_points = []
+    stub._bench_missing_phases = []
+    stub.max_num_scheduled_tokens = 40
+    stub.max_num_running_reqs = 8
+    stub.max_model_len = 128
+    stub.block_size = 8
+    stub.cache_config = SimpleNamespace(num_gpu_blocks=64)
+
+    InstrumentedScheduler._bench_write_results(stub)
+
+    assert "engine" not in json.loads(output_path.read_text())
+
+
+def test_bench_init_wires_engine_capture_into_written_results(tmp_path, monkeypatch):
+    """Drives the real ``_bench_init`` (not ``_bench_capture_engine`` called
+    directly) end to end into a real ``_bench_write_results``. The other
+    engine-provenance tests all call ``_bench_capture_engine`` directly or
+    hand-set ``stub._bench_engine``, so none of them would notice if the
+    ``_bench_init`` call site were ever deleted; this one would."""
+    monkeypatch.setenv("DYN_BENCH_CONTENT_SEED", "accepted-campaign-seed")
+    stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
+    stub._fpm_dp_rank = 7
+    stub.max_num_running_reqs = 8
+    stub._bench_hash_block_size = 16
+    stub.cache_config = SimpleNamespace(enable_prefix_caching=False, num_gpu_blocks=64)
+    stub.kv_cache_config = SimpleNamespace(kv_cache_groups=[])
+    output_path = tmp_path / "out.json"
+    vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1,
+            data_parallel_master_ip="127.0.0.1",
+        ),
+        additional_config={
+            "benchmark": {"mode": "agg", "output_path": str(output_path)}
+        },
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.NONE,
+            cudagraph_capture_sizes=[],
+            max_cudagraph_capture_size=0,
+        ),
+        speculative_config=None,
+    )
+
+    InstrumentedScheduler._bench_init(stub, vllm_config)
+
+    assert isinstance(stub._bench_engine, dict)
+    assert stub._bench_engine["graph"] == {
+        "cudagraph_mode": "NONE",
+        "cudagraph_capture_sizes": [],
+        "resolution": "pre_resolution",
+    }
+    # The I2 regression this test exists for: the rank in the capture must
+    # equal the same self._fpm_dp_rank the rest of the artifact uses, not a
+    # field vLLM may have zeroed on parallel_config.
+    assert stub._bench_engine["parallel"]["data_parallel_rank"] == 7
+    assert set(stub._bench_engine["versions"]) == {
+        "vllm",
+        "vllm_build_commit",
+        "dynamo",
+        "python",
+    }
+
+    stub.max_num_scheduled_tokens = 40
+    stub.max_model_len = 128
+    stub.block_size = 8
+
+    InstrumentedScheduler._bench_write_results(stub)
+
+    # _bench_init suffixes output_path with "_dp<rank>" for dp_rank > 0, so
+    # the actual artifact is not at the original tmp_path / "out.json".
+    with open(stub._bench_config.output_path) as f:
+        output = json.load(f)
+    assert output["engine"]["parallel"]["data_parallel_rank"] == 7
+    assert output["engine"]["parallel"]["data_parallel_rank"] == output["dp"]["rank"]
+    assert output["measurement_protocol"]["content_seed"] == "accepted-campaign-seed"
+    monkeypatch.setenv("DYN_BENCH_CONTENT_SEED", "changed-after-startup")
+    assert (
+        stub._bench_measurement_protocol()["content_seed"] == "accepted-campaign-seed"
+    )
+
+
+# ---------------------------------------------------------------------------
+# FPM port block vs. the kernel's ephemeral port range
+# ---------------------------------------------------------------------------
+
+
+def _capture_scheduler_warnings(monkeypatch) -> list:
+    """Collect logger.warning calls without depending on logging config."""
+    warnings: list = []
+    monkeypatch.setattr(
+        instrumented_scheduler_module.logger,
+        "warning",
+        lambda message, *args, **kwargs: warnings.append(str(message)),
+    )
+    return warnings
+
+
+def test_fpm_port_warning_fires_once_when_the_block_overlaps(tmp_path, monkeypatch):
+    range_file = tmp_path / "ip_local_port_range"
+    range_file.write_text("32768\t60999\n")
+    warnings = _capture_scheduler_warnings(monkeypatch)
+
+    message = instrumented_scheduler_module._warn_if_fpm_ports_ephemeral(
+        32760, 16, path=str(range_file)
+    )
+
+    assert message is not None
+    assert "32768" in message and "60999" in message
+    assert "DYN_FORWARDPASS_METRIC_PORT" in message
+    assert warnings == [message]
+
+
+def test_fpm_port_warning_silent_below_the_range(tmp_path, monkeypatch):
+    range_file = tmp_path / "ip_local_port_range"
+    range_file.write_text("32768 60999\n")
+    warnings = _capture_scheduler_warnings(monkeypatch)
+
+    message = instrumented_scheduler_module._warn_if_fpm_ports_ephemeral(
+        instrumented_scheduler_module.DEFAULT_FPM_PORT, 16, path=str(range_file)
+    )
+
+    assert message is None
+    assert warnings == []
+
+
+def test_fpm_port_warning_silent_without_the_proc_file(tmp_path, monkeypatch):
+    warnings = _capture_scheduler_warnings(monkeypatch)
+
+    message = instrumented_scheduler_module._warn_if_fpm_ports_ephemeral(
+        40000, 16, path=str(tmp_path / "absent")
+    )
+
+    assert message is None
+    assert warnings == []
+
+
+def test_fpm_port_warning_silent_on_garbage_proc_content(tmp_path, monkeypatch):
+    """A readable but unparseable file (corrupt mount, wrong file) must not
+    raise and must not warn -- same "cannot check" treatment as a missing
+    file."""
+    range_file = tmp_path / "ip_local_port_range"
+    range_file.write_text("not-a-port\tnumber\n")
+    warnings = _capture_scheduler_warnings(monkeypatch)
+
+    message = instrumented_scheduler_module._warn_if_fpm_ports_ephemeral(
+        40000, 16, path=str(range_file)
+    )
+
+    assert message is None
+    assert warnings == []
+
+
+def test_fpm_port_warning_scales_block_width_with_dp_size(tmp_path, monkeypatch):
+    """At dp_size <= 1 no _BenchmarkSynchronizer is ever constructed (see
+    _bench_init's ``if self._bench_dp_size > 1:`` gate), so the checked
+    block at dp_size=1 is just the lone publisher port [base_port,
+    base_port] -- not [base_port, base_port + 1]. A base_port one below the
+    ephemeral range's start must not warn at dp_size=1 (an off-by-one here
+    would warn at exactly this boundary), but the same base_port does warn
+    once dp_size is large enough for the real synchronizer port to reach
+    the range."""
+    range_file = tmp_path / "ip_local_port_range"
+    range_file.write_text("32768\t60999\n")
+    warnings = _capture_scheduler_warnings(monkeypatch)
+
+    silent = instrumented_scheduler_module._warn_if_fpm_ports_ephemeral(
+        32767, 1, path=str(range_file)
+    )
+
+    assert silent is None
+    assert warnings == []
+
+    message = instrumented_scheduler_module._warn_if_fpm_ports_ephemeral(
+        32767, 16, path=str(range_file)
+    )
+
+    assert message is not None
+    assert "32767-32783" in message
+    assert warnings == [message]
+
+
+def test_fpm_port_warning_survives_a_non_int_dp_size(tmp_path, monkeypatch):
+    """A malformed dp_size must not propagate past this function. Uses a
+    real, parseable range file so the failure is reached inside the
+    dp_size/block-arithmetic try (not short-circuited earlier by
+    _ephemeral_port_range returning None for a missing/garbage file) --
+    caught, debug-logged, and treated as "cannot evaluate": silent, not a
+    raise."""
+    range_file = tmp_path / "ip_local_port_range"
+    range_file.write_text("32768\t60999\n")
+    warnings = _capture_scheduler_warnings(monkeypatch)
+
+    message = instrumented_scheduler_module._warn_if_fpm_ports_ephemeral(
+        20380, "not-an-int", path=str(range_file)
+    )
+
+    assert message is None
+    assert warnings == []
+
+
+def test_ephemeral_port_range_reads_the_kernel_pair(tmp_path):
+    range_file = tmp_path / "ip_local_port_range"
+    range_file.write_text("32768\t60999\n")
+
+    assert instrumented_scheduler_module._ephemeral_port_range(str(range_file)) == (
+        32768,
+        60999,
+    )
+    assert (
+        instrumented_scheduler_module._ephemeral_port_range(str(tmp_path / "absent"))
+        is None
+    )
+
+
+# ---------------------------------------------------------------------------
+# Benchmark measurement protocol and reproducible subset content
+# ---------------------------------------------------------------------------
+
+
+def _measurement_injection_stub(seq: int, dp_rank: int = 0):
+    stub = _vocab_stub(4096, dp_rank=dp_rank)
+    stub._bench_seq = seq
+    stub._bench_grid_digest = f"grid-{seq}"
+    stub._bench_block_hasher = None
+    stub._bench_active_req_ids = set()
+    stub._bench_config = BenchmarkConfig()
+    stub.requests = {}
+    stub.running = []
+    stub.finished_req_ids = set()
+    stub.connector = None
+    stub.ec_connector = None
+    stub.add_request = MagicMock()
+    stub.kv_cache_manager = MagicMock()
+    stub.kv_cache_manager.num_kv_cache_groups = 1
+    stub.kv_cache_manager.use_eagle = False
+    stub.kv_cache_manager.take_new_block_ids.return_value = None
+    stub.kv_cache_manager.allocate_slots.return_value.get_block_ids.return_value = (
+        [0, 1],
+    )
+    return stub
+
+
+def _inject_measurement_prompts(stub, phase):
+    if phase == "prefill":
+        stub._bench_inject_prefill(prompt_lens=[32, 31], max_tokens=1)
+        return [
+            args.args[0].prompt_token_ids for args in stub.add_request.call_args_list
+        ]
+    output = stub._bench_inject_fake_decode(context_lengths=[16, 17])
+    return [request.prompt_token_ids for request in output.scheduled_new_reqs]
+
+
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+def test_measured_prompt_content_is_independent_of_grid_and_request_history(phase):
+    full_grid = _measurement_injection_stub(seq=500)
+    subset = _measurement_injection_stub(seq=1)
+    full_grid._bench_current_point = BenchmarkPoint(phase, benchmark_id=100)
+    subset._bench_current_point = BenchmarkPoint(phase, benchmark_id=1)
+
+    actual_full = _inject_measurement_prompts(full_grid, phase)
+    actual_subset = _inject_measurement_prompts(subset, phase)
+
+    # This checks real Request/NewRequestData content, not a proposed seed.
+    assert actual_full == actual_subset
+    assert full_grid._bench_prompt_evidence == subset._bench_prompt_evidence
+    assert actual_full[0] != actual_full[1]
+
+
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+def test_measured_prompt_content_changes_with_rank_or_explicit_seed(phase):
+    original = _measurement_injection_stub(seq=0)
+    other_rank = _measurement_injection_stub(seq=0, dp_rank=1)
+    other_seed = _measurement_injection_stub(seq=0)
+    other_seed._bench_content_seed = "campaign-second-draw"
+
+    actual = _inject_measurement_prompts(original, phase)
+    assert actual != _inject_measurement_prompts(other_rank, phase)
+    assert actual != _inject_measurement_prompts(other_seed, phase)
+
+
+def test_real_kv_chain_content_does_not_depend_on_grid_selection():
+    full_grid = _kvwarm_text_stub()
+    subset = _kvwarm_text_stub()
+    full_grid._bench_grid_digest = "full-grid"
+    subset._bench_grid_digest = "subset"
+
+    assert full_grid._kvwarm_chain_token_ids(1, 20) == subset._kvwarm_chain_token_ids(
+        1, 20
+    )
+    prefix = subset._kvwarm_chain_token_ids(1, 7)
+    assert prefix == full_grid._kvwarm_chain_token_ids(1, 20)[:7]
+    subset._fpm_dp_rank = 1
+    subset._kvwarm_token_cache = None
+    assert full_grid._kvwarm_chain_token_ids(1, 20) != subset._kvwarm_chain_token_ids(
+        1, 20
+    )
+
+
+def test_real_seed_measured_tail_is_independent_of_request_history(monkeypatch):
+    point = BenchmarkPoint(
+        "prefill", total_prefill_tokens=25, total_kv_read_tokens=40, batch_size=3
+    )
+    measured = []
+    for seq in (0, 500):
+        stub, calls = _realseed_prefill_stub(point, monkeypatch, seq=seq)
+        del stub._bench_synthetic_token_ids
+        stub._bench_vocab_size = 4096
+        stub._fpm_dp_rank = 0
+        stub._bench_step_prefill()  # stage
+        stub._bench_step_prefill()  # same-shape warmup
+        stub._bench_step_prefill()  # measurement
+        measured.append(calls[-1]["prompt_token_ids_list"])
+    assert measured[0] == measured[1]
+
+
+@pytest.fixture
+def realseed_prefix_cache(monkeypatch):
+    """Real vLLM request hashes/cache metadata; no model or KV tensors."""
+    # Not a module-level import: tests/report_pytest_markers.py collects this file
+    # with vLLM stubbed, and a stub for this module would satisfy the vLLM probe
+    # in test_vllm_dcp_kv_events.py.
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+
+    monkeypatch.setattr(kv_cache_utils, "NONE_HASH", sha256("test-root"), raising=False)
+
+    def build(point, *, drop=0, seq=0, block_size=32, hash_lookahead=0):
+        if (
+            hash_lookahead
+            and "num_hash_lookahead_tokens"
+            not in inspect.signature(kv_cache_utils.get_request_block_hasher).parameters
+        ):
+            pytest.skip("lookahead block hashing requires vLLM 0.33+")
+        hash_kwargs = (
+            {"num_hash_lookahead_tokens": hash_lookahead} if hash_lookahead else {}
+        )
+        stub, _ = _realseed_prefill_stub(point, monkeypatch, seq=seq, drop=drop)
+        del stub._bench_inject_prefill
+        del stub._bench_synthetic_token_ids
+        stub.block_size = block_size
+        stub._bench_hash_block_size = block_size
+        stub._bench_vocab_size = 4096
+        stub._bench_content_seed = "0"
+        stub._fpm_dp_rank = 0
+        stub.num_hash_lookahead_tokens = hash_lookahead
+        stub._bench_block_hasher = kv_cache_utils.get_request_block_hasher(
+            block_size, sha256, **hash_kwargs
+        )
+        kv_mgr_kwargs = dict(hash_kwargs)
+        # vLLM 0.33 (enterprise) and 0.34 (CPU/XPU) accept use_eagle; vLLM 0.35
+        # removed EAGLE block dropping (vllm-project/vllm#66234).
+        if "use_eagle" in inspect.signature(KVCacheManager.__init__).parameters:
+            kv_mgr_kwargs["use_eagle"] = bool(drop)
+        elif drop:
+            pytest.skip("EAGLE block dropping removed in vLLM 0.35+")
+        stub.kv_cache_manager = KVCacheManager(
+            KVCacheConfig(
+                num_blocks=2048,
+                kv_cache_tensors=[],
+                kv_cache_groups=[
+                    _make_full_attention_group(
+                        ["layer"],
+                        block_size=block_size,
+                        num_kv_heads=1,
+                        head_size=1,
+                        dtype=torch.bfloat16,
+                    )
+                ],
+            ),
+            max_model_len=4096,
+            scheduler_block_size=block_size,
+            hash_block_size=block_size,
+            enable_caching=True,
+            **kv_mgr_kwargs,
+        )
+        stub.add_request = lambda req: stub.requests.__setitem__(req.request_id, req)
+        stub._bench_results = []
+        stub._bench_iteration_groups = []
+        stub._bench_grid_digest = "test-grid"
+        stub._bench_synchronizer = None
+        stub._bench_dp_size = 1
+        stub._bench_soft_timeout_elapsed = lambda: False
+        return stub
+
+    return build
+
+
+def _complete_realseed_cache_shot(stub):
+    """Complete only CPU cache bookkeeping and save a synthetic FPM shape."""
+    manager = stub.kv_cache_manager
+    requests = list(stub.requests.values())
+    hits = []
+    for req in requests:
+        blocks, num_cached, _ = manager.get_computed_blocks(req)
+        hits.append(num_cached)
+        assert (
+            manager.allocate_slots(
+                req,
+                req.num_tokens - num_cached,
+                num_new_computed_tokens=num_cached,
+                new_computed_blocks=blocks,
+            )
+            is not None
+        )
+    for req in requests:
+        manager.free(req)
+    manager.new_step_starts()
+    stub.requests.clear()
+    stub._bench_active_req_ids.clear()
+    point = stub._bench_current_point
+    if point is not None:
+        stub._bench_current_fpms = [
+            {
+                "counter_id": point.benchmark_id,
+                "dp_rank": 0,
+                "wall_time": 0.01,
+                "scheduled_requests": {
+                    "num_prefill_requests": len(requests),
+                    "sum_prefill_tokens": sum(req.num_tokens for req in requests)
+                    - sum(hits),
+                    "sum_prefill_kv_tokens": sum(hits),
+                },
+            }
+        ]
+        stub._bench_save_current_point()
+    return requests, hits
+
+
+@pytest.mark.parametrize("num_spec_tokens", [0, 1, 3])
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [[1, 16]],
+        [[1, 16], [2, 0]],
+        [[1, 0]],
+        [[2, 16]],
+    ],
+)
+def test_prefill_grid_excludes_cached_single_token_speculative_admissions(
+    num_spec_tokens, rows
+):
+    grid = _prefill_grid_stub(block_size=16, num_gpu_blocks=2048)
+    grid.num_spec_tokens = num_spec_tokens
+    grid.num_hash_lookahead_tokens = 0
+    grid.kv_cache_manager.use_eagle = False
+    padded = num_spec_tokens > 0 and any(new == 1 and kv > 0 for new, kv in rows)
+
+    assert grid._bench_prefill_point_feasible(
+        sum(new for new, _ in rows),
+        len(rows),
+        sum(kv for _, kv in rows),
+        rows=rows,
+    ) == (not padded)
+    assert grid._bench_seed_prompt_len(16) == 16
+    assert grid._bench_seed_prompt_len(0) == 0
+
+
+@pytest.mark.parametrize(
+    ("drop", "hash_lookahead", "new_tokens", "kv_read_tokens"),
+    [(16, 0, 1, 16), (16, 0, 16, 64), (0, 1, 1, 16), (0, 3, 3, 64)],
+)
+def test_prefill_grid_rejects_eagle_points_without_a_measurable_tail(
+    drop, hash_lookahead, new_tokens, kv_read_tokens
+):
+    grid = _prefill_grid_stub(block_size=16, num_gpu_blocks=2048)
+    grid.max_model_len = 4096
+    grid.kv_cache_manager.use_eagle = bool(drop)
+    grid.num_hash_lookahead_tokens = hash_lookahead
+    _install_test_capacity_preflight(grid, _benchmark_capacity(max_model_len=4096))
+    assert not grid._bench_prefill_point_feasible(new_tokens, 1, kv_read_tokens)
+
+
+@pytest.mark.parametrize(
+    ("drop", "hash_lookahead", "new_tokens", "kv_read_tokens"),
+    [
+        (0, 0, 1, 16),
+        (0, 0, 16, 64),
+        (16, 0, 17, 16),
+        (16, 0, 32, 1024),
+        (0, 1, 2, 16),
+        (0, 1, 16, 64),
+        (0, 3, 4, 64),
+        (0, 3, 32, 1024),
+    ],
+)
+def test_prefill_seed_preserves_exact_kv_reads_at_eagle_block_boundary(
+    realseed_prefix_cache, kv_read_tokens, drop, hash_lookahead, new_tokens
+):
+    grid = _prefill_grid_stub(block_size=16, num_gpu_blocks=2048)
+    grid.max_model_len = 4096
+    grid.kv_cache_manager.use_eagle = bool(drop)
+    grid.num_hash_lookahead_tokens = hash_lookahead
+    _install_test_capacity_preflight(grid, _benchmark_capacity(max_model_len=4096))
+    assert grid._bench_prefill_point_feasible(new_tokens, 1, kv_read_tokens)
+
+    point = BenchmarkPoint(
+        "prefill",
+        total_prefill_tokens=new_tokens,
+        total_kv_read_tokens=kv_read_tokens,
+        batch_size=1,
+    )
+    scheduler = realseed_prefix_cache(
+        point, drop=drop, block_size=16, hash_lookahead=hash_lookahead
+    )
+    del scheduler._bench_eagle_cache_drop_tokens
+    scheduler._bench_realseed_stage_point(point, [kv_read_tokens], [new_tokens])
+    seeded, _ = _complete_realseed_cache_shot(scheduler)
+    seed_len = kv_read_tokens + drop + hash_lookahead
+    assert [request.num_tokens for request in seeded] == [seed_len]
+
+    shots = []
+    for _ in ("warm", "measure"):
+        assert scheduler._bench_realseed_pending_step()
+        requests, hits = _complete_realseed_cache_shot(scheduler)
+        assert hits == [kv_read_tokens]
+        assert requests[0].num_tokens - hits[0] == new_tokens
+        assert requests[0].prompt_token_ids[:seed_len] == seeded[0].prompt_token_ids
+        shots.append(requests[0].prompt_token_ids)
+
+    if hash_lookahead:
+        assert shots[0][seed_len:] != shots[1][seed_len:]
+
+    assert scheduler._bench_skipped_points == []
+    assert len(scheduler._bench_results) == 1
+
+
+@pytest.mark.parametrize("hash_lookahead", [0, 1, 3])
+def test_fake_prefix_lookahead_preserves_mixed_zero_and_cached_rows(
+    monkeypatch, realseed_prefix_cache, hash_lookahead
+):
+    point = BenchmarkPoint(
+        "prefill",
+        batch_size=2,
+        total_prefill_tokens=48,
+        total_kv_read_tokens=32,
+        rows=[[16, 0], [32, 32]],
+    )
+    scheduler = realseed_prefix_cache(
+        point, block_size=16, hash_lookahead=hash_lookahead
+    )
+    del scheduler._bench_cache_fake_prefixes
+    monkeypatch.setenv("DYN_BENCH_PREFILL_REAL_SEED", "off")
+    scheduler._bench_step_prefill()
+    requests, hits = _complete_realseed_cache_shot(scheduler)
+    assert hits == [0, 32]
+    assert [request.num_tokens - hit for request, hit in zip(requests, hits)] == [
+        16,
+        32,
+    ]
+    assert scheduler._bench_skipped_points == []
+    assert len(scheduler._bench_results) == 1
+
+
+@pytest.mark.parametrize("content", ["random", "zeros", "sharegpt"])
+@pytest.mark.parametrize("drop", [0, 32])
+def test_real_seed_aligned_zero_kv_repeats_keep_content_and_miss_cache(
+    monkeypatch, realseed_prefix_cache, content, drop
+):
+    """Block alignment can collapse several native points to the same KV=0 row."""
+    monkeypatch.setenv("DYN_BENCH_PREFILL_CONTENT", content)
+    point = BenchmarkPoint(
+        "prefill", total_prefill_tokens=8192, total_kv_read_tokens=0, batch_size=4
+    )
+    stub = realseed_prefix_cache(point, drop=drop)
+    if content == "zeros":
+        stub._bench_vocab_size = 1
+    elif content == "sharegpt":
+        stub._bench_prefill_pool = [7] * 4096
+    measured = []
+    evidence = []
+    salts = []
+    for benchmark_id in (11, 12, 13):
+        stub._bench_realseed_stage_point(
+            replace(point, benchmark_id=benchmark_id), [0] * 4, [2048] * 4
+        )
+        assert stub._bench_realseed_staged is False
+        assert stub._bench_realseed_pending_step()  # untimed shape warmup
+        warm, warm_hits = _complete_realseed_cache_shot(stub)
+        assert warm_hits == [0] * 4
+        assert stub._bench_realseed_pending_step()  # measured injection
+        assert stub._bench_realseed_ready is None
+        assert stub._bench_current_point is not None
+        evidence.append(stub._bench_prompt_evidence)
+        requests, hits = _complete_realseed_cache_shot(stub)
+        assert hits == [0] * 4
+        measured.append([req.prompt_token_ids for req in requests])
+        salts.extend(req.cache_salt for req in warm + requests)
+    assert stub._bench_skipped_points == []
+    assert [result.point.benchmark_id for result in stub._bench_results] == [11, 12, 13]
+    assert measured[0] == measured[1] == measured[2]
+    if content != "random":
+        expected = 0 if content == "zeros" else 7
+        assert all(set(prompt) == {expected} for prompt in measured[0])
+    assert evidence[0] == evidence[1] == evidence[2]
+    assert len(set(salts)) == 24  # warm and measured requests are all isolated
+
+
+@pytest.mark.parametrize("content", ["random", "zeros", "sharegpt"])
+@pytest.mark.parametrize(("drop", "hash_lookahead"), [(0, 0), (32, 0), (0, 1), (0, 3)])
+def test_real_seed_mixed_slots_isolate_zero_kv_and_reuse_seeded_prefix(
+    monkeypatch, realseed_prefix_cache, content, drop, hash_lookahead
+):
+    monkeypatch.setenv("DYN_BENCH_PREFILL_CONTENT", content)
+    new_tokens = [128, 32 + drop]
+    point = BenchmarkPoint(
+        "prefill",
+        total_prefill_tokens=sum(new_tokens),
+        total_kv_read_tokens=64,
+        batch_size=2,
+        rows=[[new_tokens[0], 0], [new_tokens[1], 64]],
+    )
+    stub = realseed_prefix_cache(point, drop=drop, hash_lookahead=hash_lookahead)
+    if content == "zeros":
+        stub._bench_vocab_size = 1
+    elif content == "sharegpt":
+        stub._bench_prefill_pool = [7] * 4096
+    prompts = []
+    zero_salts = []
+    for benchmark_id in (1, 2, 3):
+        stub._bench_realseed_stage_point(
+            replace(point, benchmark_id=benchmark_id), [0, 64], new_tokens
+        )
+        if benchmark_id == 1:
+            seeded, _ = _complete_realseed_cache_shot(stub)
+            assert len(seeded) == 1  # zero-KV slot never seeds an empty prompt
+        else:
+            assert not stub.requests  # reuse the existing real prefix
+        chain = stub._bench_rsc[2]
+        for stage in ("warm", "measure"):
+            assert stub._bench_realseed_pending_step()
+            requests, hits = _complete_realseed_cache_shot(stub)
+            assert hits == [0, 64]
+            assert requests[1].cache_salt == chain["salts"][1]
+            assert requests[0].cache_salt != chain["salts"][0]
+            zero_salts.append(requests[0].cache_salt)
+            if stage == "measure":
+                prompts.append([req.prompt_token_ids for req in requests])
+    assert stub._bench_skipped_points == []
+    assert [result.point.benchmark_id for result in stub._bench_results] == [1, 2, 3]
+    assert prompts[0] == prompts[1] == prompts[2]
+    if content != "random":
+        expected = 0 if content == "zeros" else 7
+        assert all(set(prompt) == {expected} for prompt in prompts[0])
+    assert len(set(zero_salts)) == 6
+
+
+def test_real_seed_mixed_slots_restage_evicted_positive_prefix(realseed_prefix_cache):
+    point = BenchmarkPoint(
+        "prefill",
+        benchmark_id=1,
+        total_prefill_tokens=160,
+        total_kv_read_tokens=64,
+        batch_size=2,
+        rows=[[128, 0], [32, 64]],
+    )
+    stub = realseed_prefix_cache(point)
+    stub._bench_realseed_stage_point(point, [0, 64], [128, 32])
+    _complete_realseed_cache_shot(stub)  # seed the positive-KV slot
+    assert stub._bench_realseed_pending_step()
+    warm, _ = _complete_realseed_cache_shot(stub)
+    assert stub.kv_cache_manager.reset_prefix_cache()
+
+    assert stub._bench_realseed_pending_step()  # miss: re-stage once
+    assert stub._bench_realseed_retried is True
+    assert stub._bench_results == []
+    assert stub._bench_skipped_points == []
+    seeded, _ = _complete_realseed_cache_shot(stub)
+    assert len(seeded) == 1
+    assert stub._bench_realseed_pending_step()
+    retried_warm, warm_hits = _complete_realseed_cache_shot(stub)
+    assert warm_hits == [0, 64]
+    assert [req.prompt_token_ids for req in warm] == [
+        req.prompt_token_ids for req in retried_warm
+    ]
+    assert warm[0].cache_salt != retried_warm[0].cache_salt
+    assert stub._bench_realseed_pending_step()
+    _, hits = _complete_realseed_cache_shot(stub)
+    assert hits == [0, 64]
+    assert stub._bench_realseed_retried is False
+    assert stub._bench_skipped_points == []
+    assert [result.point.benchmark_id for result in stub._bench_results] == [1]
+
+
+def test_benchmark_engine_versions_preserves_unavailable_metadata(monkeypatch):
+    class UnavailableMetadata:
+        def __getattr__(self, name):
+            raise RuntimeError("metadata unavailable")
+
+    def missing_package(name):
+        raise RuntimeError("package metadata unavailable")
+
+    monkeypatch.setattr(instrumented_scheduler_module, "vllm", UnavailableMetadata())
+    monkeypatch.setattr(
+        instrumented_scheduler_module, "vllm_envs", UnavailableMetadata()
+    )
+    monkeypatch.setattr(
+        instrumented_scheduler_module, "_package_version", missing_package
+    )
+    actual = instrumented_scheduler_module._bench_engine_versions()
+    assert actual["vllm"] is None
+    assert actual["vllm_build_commit"] is None
+    assert actual["dynamo"] is None
+    assert isinstance(actual["python"], str)
+
+
+def test_real_seed_eager_warmup_does_not_reuse_measured_tail(monkeypatch):
+    point = BenchmarkPoint(
+        "prefill", total_prefill_tokens=25, total_kv_read_tokens=40, batch_size=3
+    )
+    measured = []
+    for reasons in ([], [EAGER_WARMUP_REASON]):
+        stub, calls = _realseed_prefill_stub(
+            replace(point, sample_reasons=reasons), monkeypatch
+        )
+        del stub._bench_synthetic_token_ids
+        stub._bench_vocab_size = 4096
+        stub._fpm_dp_rank = 0
+        stub._bench_step_prefill()
+        stub._bench_step_prefill()
+        stub._bench_step_prefill()
+        measured.append(calls[-1]["prompt_token_ids_list"])
+    for normal, warmup, kv in zip(*measured, [16, 16, 8], strict=True):
+        assert normal[:kv] == warmup[:kv]
+        assert normal[kv:] != warmup[kv:]
+
+
+@pytest.mark.parametrize(
+    "walls,expected,method,indices",
+    [
+        ([0.01], 1, "single_step", [0]),
+        ([0.1, 0.03], 2, "last_step", [1]),
+        ([0.1, 0.03, 0.5, 0.02], 4, "adjacent_upper_median", [1, 2, 3]),
+    ],
+)
+def test_measurement_evidence_preserves_raw_steps_and_stalls(
+    walls, expected, method, indices
+):
+    point = BenchmarkPoint(
+        "decode", benchmark_id=7, total_kv_read_tokens=48, batch_size=3
+    )
+    fpms = [
+        {
+            "wall_time": wall,
+            "benchmark_sample": {
+                "sample_index": index,
+                "forward_index": 10 + index,
+                "timing": {
+                    "basis": "inter_output" if index else "schedule_to_output",
+                    "start_monotonic": 100.0 + index,
+                    "end_monotonic": 100.0 + index + wall,
+                },
+                "cudagraph": {
+                    "status": "observed",
+                    "runtime_mode": f"mode-{index}",
+                    "num_unpadded_tokens": 3,
+                    "num_padded_tokens": 4,
+                    "num_paddings": 1,
+                },
+            },
+            "scheduled_requests": {
+                "num_decode_requests": 3,
+                "sum_decode_kv_tokens": 48,
+            },
+        }
+        for index, wall in enumerate(walls)
+    ]
+    stub = _benchmark_save_stub(point, fpms)
+    stub._bench_grid_digest = "captured-grid"
+    stub._bench_expected_fpms = expected
+    stub._bench_record_prompt_evidence([[3, 4], [5, 6], [7, 8]])
+    stub._bench_save_current_point()
+
+    retained = stub._bench_results[0].fpms[0]
+    evidence = retained["benchmark_measurement"]
+    assert [sample["wall_time"] for sample in evidence["raw_fpms"]] == walls
+    assert evidence["estimate"] == {"method": method, "raw_sample_indices": indices}
+    assert evidence["expected_internal_samples"] == expected
+    assert evidence["preparation"]["grid_digest"] == "captured-grid"
+    assert all("benchmark_measurement" not in sample for sample in evidence["raw_fpms"])
+    assert "benchmark_sample" not in retained
+    # The steady-step marker belongs to the retained estimate, not to raw samples.
+    assert retained.get("kvwarm_steady_sample", False) is (method != "single_step")
+    assert all("kvwarm_steady_sample" not in sample for sample in evidence["raw_fpms"])
+    assert [
+        sample["benchmark_sample"]["sample_index"] for sample in evidence["raw_fpms"]
+    ] == list(range(len(walls)))
+    assert [
+        sample["benchmark_sample"]["cudagraph"]["runtime_mode"]
+        for sample in evidence["raw_fpms"]
+    ] == [f"mode-{index}" for index in range(len(walls))]
+    # Serialization must not recurse when the estimate was a raw sample.
+    assert json.loads(json.dumps(stub._bench_iteration_groups))[0]["complete"]
+    if expected == 4:
+        assert retained["wall_time"] == 0.03
+        assert 0.5 in [sample["wall_time"] for sample in evidence["raw_fpms"]]
+    # The raw snapshot must not alias later mutations of the retained sample.
+    retained["scheduled_requests"]["sum_decode_kv_tokens"] = 999
+    assert evidence["raw_fpms"][0]["scheduled_requests"]["sum_decode_kv_tokens"] == 48
+
+
+def test_prompt_evidence_does_not_claim_observed_decode_continuations():
+    stub = _measurement_injection_stub(seq=0)
+    output = stub._bench_inject_fake_decode(context_lengths=[16, 17])
+    # vLLM's async CPU placeholders are not actual consumed GPU token IDs.
+    for request in stub.requests.values():
+        request._all_token_ids.append(-1)
+    protocol = stub._bench_measurement_protocol()
+    assert protocol["input_evidence_scope"] == "injected_prompt_token_ids"
+    assert "sampled_continuation_token_ids" in protocol["unobserved"]
+    assert "kv_cache_tensors" in protocol["unobserved"]
+    assert stub._bench_prompt_evidence["status"] == "recorded"
+    assert [row["num_tokens"] for row in stub._bench_prompt_evidence["requests"]] == [
+        17,
+        18,
+    ]
+    assert [len(row.prompt_token_ids) for row in output.scheduled_new_reqs] == [17, 18]
+
+
+@pytest.mark.parametrize("different", ["seed", "content", "pool_tag", "hash_lookahead"])
+def test_grid_invariants_include_measurement_content_policy(different, monkeypatch):
+    first = _digest_stub(max_num_running_reqs=8)
+    first._bench_vocab_size = 4096
+    original = first._bench_grid_invariants_digest()
+    if different == "seed":
+        first._bench_content_seed = "second-content-draw"
+    elif different == "content":
+        monkeypatch.setenv("DYN_BENCH_PREFILL_CONTENT", "sharegpt")
+    elif different == "hash_lookahead":
+        first.num_hash_lookahead_tokens = 3
+    else:
+        monkeypatch.setenv("DYN_BENCH_POOL_TAG", "different-pool")
+    assert first._bench_grid_invariants_digest() != original
+
+
+def test_benchmark_content_key_ignores_grid_annotations_but_keeps_shape():
+    point = BenchmarkPoint(
+        "prefill", benchmark_id=9, total_prefill_tokens=32, batch_size=2
+    )
+    subset = replace(point, benchmark_id=1, sample_reasons=["explicit"])
+    key = instrumented_scheduler_module.benchmark_content_point_key
+    assert key(dataclasses.asdict(point)) == key(dataclasses.asdict(subset))
+    assert key(dataclasses.asdict(point)) != key(
+        dataclasses.asdict(replace(point, batch_size=4))
+    )
+    assert key(dataclasses.asdict(point)) != key(
+        dataclasses.asdict(replace(point, rows=[[1, 0], [31, 0]]))
+    )
+
+
+def test_fake_prefix_content_is_stable_and_matches_measured_request():
+    point = BenchmarkPoint(
+        "prefill", total_prefill_tokens=25, total_kv_read_tokens=40, batch_size=3
+    )
+    prompts = []
+    cache_salts = []
+    for seq in (0, 500):
+        stub = _measurement_injection_stub(seq)
+        stub._bench_grid = deque([point])
+        stub._bench_drain_pending = False
+        stub._bench_current_point = None
+        stub._bench_current_fpms = []
+        stub._bench_hash_block_size = 8
+        stub._bench_skipped_points = []
+        stub._schedule_times = deque()
+        stub._bench_cached_kv_read_tokens = MagicMock(side_effect=[16, 16, 8])
+        stub._bench_step_prefill()
+        seeds = [
+            args.args[0] for args in stub.kv_cache_manager.allocate_slots.call_args_list
+        ]
+        measured = [args.args[0] for args in stub.add_request.call_args_list]
+        assert len(seeds) == len(measured) == 3
+        for seed, request, kv in zip(seeds, measured, [16, 16, 8], strict=True):
+            assert seed.prompt_token_ids == request.prompt_token_ids[:kv]
+            assert seed.cache_salt == request.cache_salt
+        prompts.append([request.prompt_token_ids for request in measured])
+        cache_salts.append([request.cache_salt for request in measured])
+    assert prompts[0] == prompts[1]
+    assert cache_salts[0] != cache_salts[1], "allocation identities stay independent"
+
+
+def _record_benchmark_content_salts(stub) -> list[str]:
+    """Wrap the stub's real synthetic-prompt generator so every content salt
+    it receives is recorded, in call order."""
+    salts: list[str] = []
+    generate = stub._bench_synthetic_token_ids
+
+    def recording(salt, length):
+        salts.append(salt)
+        return generate(salt, length)
+
+    stub._bench_synthetic_token_ids = recording
+    return salts
+
+
+def _inject_benchmark_batch(stub, phase, lengths) -> None:
+    if phase == "prefill":
+        stub._bench_inject_prefill(prompt_lens=lengths, max_tokens=1)
+    else:
+        stub._bench_inject_fake_decode(context_lengths=lengths)
+
+
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+def test_benchmark_seed_digest_keeps_slot_salts_fixed_length(phase):
+    """Each slot's content salt carries one fixed-length digest of the batch
+    shape. Embedding the shape itself made every salt O(B) long, so seeding a
+    batch of B requests did O(B^2) work."""
+    salts_by_batch = {}
+    for batch in (4, 512):
+        lengths = [1] * batch
+        stub = _measurement_injection_stub(seq=0)
+        salts = _record_benchmark_content_salts(stub)
+
+        _inject_benchmark_batch(stub, phase, lengths)
+
+        shape = json.dumps(lengths, separators=(",", ":"))
+        digest = hashlib.sha256(shape.encode()).hexdigest()
+        assert salts == [f"{phase}:{digest}:slot{index}" for index in range(batch)]
+        salts_by_batch[batch] = salts
+    # The same slot in a batch 128 times larger has a salt of the same length.
+    assert len(salts_by_batch[512][3]) == len(salts_by_batch[4][3])
+
+
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+def test_benchmark_seed_digest_is_deterministic_per_shape_and_slot(phase):
+    def salts_for(lengths, seq):
+        stub = _measurement_injection_stub(seq=seq)
+        salts = _record_benchmark_content_salts(stub)
+        _inject_benchmark_batch(stub, phase, lengths)
+        return salts
+
+    first = salts_for([32, 31, 30], seq=0)
+
+    # The same shape after an unrelated request history: identical salts.
+    assert salts_for([32, 31, 30], seq=500) == first
+    # Every slot of a batch has its own salt.
+    assert len(set(first)) == 3
+    # A different shape changes every slot's salt, even where a length matches.
+    other = salts_for([30, 31, 32], seq=0)
+    assert all(mine != theirs for mine, theirs in zip(first, other, strict=True))
+
+
+def test_benchmark_seed_digest_leaves_explicit_prefill_salts_alone():
+    """Only the fallback salt carries the digest: explicit content salts (the
+    fake-prefix pairing) and cache salts reach the generator unchanged."""
+    stub = _measurement_injection_stub(seq=0)
+    salts = _record_benchmark_content_salts(stub)
+
+    stub._bench_inject_prefill(
+        prompt_lens=[8, 8],
+        max_tokens=1,
+        cache_salts=["cache-0", "cache-1"],
+        content_salts=["content-0", "content-1"],
+    )
+    stub._bench_inject_prefill(
+        prompt_lens=[8, 8], max_tokens=1, cache_salts=["cache-2", "cache-3"]
+    )
+
+    assert salts == ["content-0", "content-1", "cache-2", "cache-3"]
+
+
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+def test_benchmark_seed_digest_hashes_the_shape_once_per_batch(phase, monkeypatch):
+    """The batch shape is digested once per batch, not once per slot. The salts
+    come out the same either way, so count the SHA-256 calls over the shape."""
+    lengths = [1] * 64
+    shape_bytes = json.dumps(lengths, separators=(",", ":")).encode()
+    real_sha256 = hashlib.sha256
+    shape_hashes = []
+
+    def counting_sha256(data=b"", *args, **kwargs):
+        if data == shape_bytes:
+            shape_hashes.append(1)
+        return real_sha256(data, *args, **kwargs)
+
+    monkeypatch.setattr(hashlib, "sha256", counting_sha256)
+    _inject_benchmark_batch(_measurement_injection_stub(seq=0), phase, lengths)
+
+    assert len(shape_hashes) == 1, "the shape is digested once per batch"
 
 
 # ---------------------------------------------------------------------------
@@ -6979,6 +10759,7 @@ def test_scheduler_cls_resolution_installs_the_patch():
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.timeout(60)
 def test_fpm_utility_via_vllm_dispatch_retargets_active_and_heartbeat_ids():
     """Through vLLM's own utility dispatch, both FPM payload kinds carry the new id."""
     import queue
@@ -6990,15 +10771,16 @@ def test_fpm_utility_via_vllm_dispatch_retargets_active_and_heartbeat_ids():
     from dynamo.common.forward_pass_metrics import decode
 
     ctx = zmq.Context.instance()
-    sub = ctx.socket(zmq.SUB)
-    sub.setsockopt(zmq.SUBSCRIBE, b"")
-    port = sub.bind_to_random_port("tcp://127.0.0.1")
-    sub.unbind(sub.getsockopt(zmq.LAST_ENDPOINT))
+    # Keep publishing paused until the subscriber connects and the worker ID is set.
     publisher = instrumented_scheduler_module._FpmPublisherThread(
-        f"tcp://127.0.0.1:{port}", worker_id="", dp_rank=0
+        "tcp://127.0.0.1:*", worker_id="", dp_rank=0, start_paused=True
     )
-    sub.connect(f"tcp://127.0.0.1:{port}")
+    sub = None
     try:
+        sub = ctx.socket(zmq.SUB)
+        sub.setsockopt(zmq.SUBSCRIBE, b"")
+        sub.connect(publisher.endpoint)
+
         scheduler = object.__new__(InstrumentedScheduler)
         scheduler._fpm_worker_id = ""
         scheduler._fpm_dp_rank = 0
@@ -7012,6 +10794,7 @@ def test_fpm_utility_via_vllm_dispatch_retargets_active_and_heartbeat_ids():
             EngineCoreRequestType.UTILITY,
             (0, 7, FPM_UTILITY_NAME, ("8465209922961459",)),
         )
+        publisher.resume()
 
         _client, outputs = engine.output_queue.get_nowait()
         assert outputs.utility_output.failure_message is None
@@ -7029,4 +10812,904 @@ def test_fpm_utility_via_vllm_dispatch_retargets_active_and_heartbeat_ids():
         assert heartbeat.worker_id == "8465209922961459"
     finally:
         publisher.shutdown()
-        sub.close(linger=0)
+        if sub is not None:
+            sub.close(linger=0)
+
+
+# ---------------------------------------------------------------------------
+# Power window (--benchmark-power-window-s)
+# ---------------------------------------------------------------------------
+
+POWER_KEYS = {
+    "status",
+    "unavailable_reason",
+    "gpu_energy",
+    "window_s",
+    "window_iterations",
+    "kv_drift_tokens",
+    "step_wall_times_s",
+}
+
+
+def _unavailable(reason):
+    return {
+        "status": "unavailable",
+        "unavailable_reason": reason,
+        "gpu_energy": [],
+        "window_s": None,
+        "window_iterations": None,
+        "kv_drift_tokens": None,
+        "step_wall_times_s": None,
+    }
+
+
+def test_power_block_measures_the_counter_delta_in_wms():
+    block = instrumented_scheduler_module._bench_power_block(
+        [("GPU-a", 1_000), ("GPU-b", 5_000)],
+        [("GPU-a", 701_000), ("GPU-b", 655_000)],
+        window_s=1.25,
+        window_iterations=2,
+        kv_drift_tokens=320,
+        step_wall_times_s=[0.03, 0.031],
+        min_window_s=1.0,
+    )
+
+    # NVML counts mJ, which is W*ms: 700 J over 1.25 s is 560 W on GPU-a.
+    assert block == {
+        "status": "measured",
+        "unavailable_reason": None,
+        "gpu_energy": [
+            {"gpu_uuid": "GPU-a", "energy_wms": 700_000.0},
+            {"gpu_uuid": "GPU-b", "energy_wms": 650_000.0},
+        ],
+        "window_s": 1.25,
+        "window_iterations": 2,
+        "kv_drift_tokens": 320,
+        "step_wall_times_s": [0.03, 0.031],
+    }
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "window_s", "iterations", "reason"),
+    [
+        ([("GPU-a", 900)], [("GPU-a", 100)], 1.5, 3, "counter_wrap"),
+        ([("GPU-a", 900)], [("GPU-a", 900)], 1.5, 3, "counter_not_advancing"),
+        ([("GPU-a", 0)], [("GPU-a", 900)], 0.999, 3, "window_below_minimum"),
+        ([("GPU-a", 0)], [("GPU-a", 900)], float("nan"), 3, "window_below_minimum"),
+        ([("GPU-a", 0)], [("GPU-a", 900)], 1.5, 0, "window_below_minimum"),
+    ],
+)
+def test_power_block_reports_unavailable_without_zero_fill(
+    start, end, window_s, iterations, reason
+):
+    block = instrumented_scheduler_module._bench_power_block(
+        start,
+        end,
+        window_s=window_s,
+        window_iterations=iterations,
+        kv_drift_tokens=0,
+        step_wall_times_s=[0.03],
+        min_window_s=1.0,
+    )
+
+    assert set(block) == POWER_KEYS
+    assert block == _unavailable(reason)
+
+
+def _power_round(synchronizer, seq, want, ok):
+    """Run one blocking power round on a thread so both ranks can be driven."""
+    result = {}
+
+    def run():
+        try:
+            result["view"] = synchronizer.power_round(7, seq, want, ok)
+        except Exception as error:  # noqa: BLE001
+            result["error"] = error
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    return thread, result
+
+
+def test_power_round_gives_every_rank_the_group_view():
+    rank0, rank1 = _stage_pair()
+    try:
+        # One rank still below the minimum keeps every rank iterating.
+        t0, r0 = _power_round(rank0, 0, False, True)
+        t1, r1 = _power_round(rank1, 0, True, True)
+        assert _join(t0, r0) == _join(t1, r1) == (True, True)
+        # One rank that cannot run the next iteration stops the group.
+        t0, r0 = _power_round(rank0, 1, True, False)
+        t1, r1 = _power_round(rank1, 1, True, True)
+        assert _join(t0, r0) == _join(t1, r1) == (True, False)
+        # A rank at another round has left lockstep.
+        t0, r0 = _power_round(rank0, 2, False, True)
+        t1, r1 = _power_round(rank1, 3, False, True)
+        with pytest.raises(RuntimeError, match="not in lockstep"):
+            _join(t0, r0)
+        with pytest.raises(RuntimeError, match="not in lockstep"):
+            _join(t1, r1)
+    finally:
+        rank1.close()
+        rank0.close()
+
+
+class _PowerClock:
+    def __init__(self):
+        self.now = 100.0
+
+    def monotonic(self):
+        return self.now
+
+
+def _power_window_stub(monkeypatch, point, *, energy=None):
+    """Scheduler stub that has just recorded ``point``'s latency sample."""
+    clock = _PowerClock()
+    monkeypatch.setattr(instrumented_scheduler_module, "time", clock)
+    readings = iter(energy or [[("GPU-a", 1_000)], [("GPU-a", 801_000)]])
+
+    def read(gpus):
+        reading = next(readings)
+        if isinstance(reading, Exception):
+            raise reading
+        return reading
+
+    monkeypatch.setattr(instrumented_scheduler_module, "_bench_read_gpu_energy", read)
+    stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
+    stub._bench_config = BenchmarkConfig(power_window_s=1.0)
+    stub._bench_current_point = point
+    stub._bench_current_fpms = [{}]
+    stub._bench_expected_fpms = 1
+    stub._bench_synchronizer = None
+    stub._bench_power_gpus = [("GPU-a", object())]
+    stub._bench_power_gpu_reason = None
+    stub._bench_point_result_timeout_seconds = 8.0
+    stub._bench_last_output_arrival = 0.0
+    stub._bench_active_req_ids = {"r0", "r1"}
+    stub.requests = {
+        "r0": SimpleNamespace(num_computed_tokens=64),
+        "r1": SimpleNamespace(num_computed_tokens=64),
+    }
+    return stub, clock
+
+
+def _run_power_window(stub, clock, *, iteration_s, max_passes=100):
+    """Drive the window: an issued iteration completes ``iteration_s`` later."""
+    outputs = []
+    for _ in range(max_passes):
+        if not stub._bench_power_window_pending():
+            return outputs
+        output = stub._bench_power_window_step()
+        if output is not None:
+            outputs.append(output)
+            # Window iterations never become FPM samples.
+            assert not stub._bench_should_record_scheduled(
+                instrumented_scheduler_module.ScheduledRequestMetrics(
+                    num_decode_requests=2
+                )
+            )
+            # schedule() advances the issued requests (_update_after_schedule).
+            for request in stub.requests.values():
+                request.num_computed_tokens += 1
+            clock.now += iteration_s
+            stub._bench_power_step_completed(clock.now)
+    raise AssertionError("power window did not finish")
+
+
+def _decode_steps(stub, *, fail_after=None):
+    """Decode repeats whose slot allocation is ``step<n>``; the step output is
+    built only for allocations the group goes ahead with."""
+    allocated = []
+    built = []
+
+    def allocate(point):
+        if fail_after is not None and len(allocated) >= fail_after:
+            return None, "kv_capacity_exhausted"
+        allocated.append(f"step{len(allocated) + 1}")
+        return (allocated[-1], {}), None
+
+    def output(name, new_blocks):
+        built.append(name)
+        return name
+
+    stub._bench_power_decode_step = allocate
+    stub._bench_steady_step_output = output
+    return allocated, built
+
+
+def test_decode_power_window_repeats_until_the_minimum_and_records_drift(
+    monkeypatch,
+):
+    point = BenchmarkPoint(
+        point_type="decode", benchmark_id=5, total_kv_read_tokens=128, batch_size=2
+    )
+    stub, clock = _power_window_stub(monkeypatch, point)
+    allocated, built = _decode_steps(stub)
+
+    outputs = _run_power_window(stub, clock, iteration_s=0.3)
+
+    # Decided at 0.0, 0.3, 0.6 and 0.9 s; the round at 1.2 s stops the window.
+    assert outputs == ["step1", "step2", "step3", "step4"]
+    # The allocation made for the stopping round is dropped without building
+    # a step: no zeroing list, copy or connector metadata is consumed.
+    assert allocated == [*outputs, "step5"]
+    assert built == outputs
+    assert stub._bench_power_window is None
+    assert stub._bench_power_result == {
+        "status": "measured",
+        "unavailable_reason": None,
+        "gpu_energy": [{"gpu_uuid": "GPU-a", "energy_wms": 800_000.0}],
+        "window_s": pytest.approx(1.2),
+        "window_iterations": 4,
+        "kv_drift_tokens": 8,
+        # One output-to-output interval per completed repeat, in order.
+        "step_wall_times_s": pytest.approx([0.3, 0.3, 0.3, 0.3]),
+    }
+
+
+def test_power_window_first_interval_starts_at_the_latency_output(monkeypatch):
+    """The first repeat's interval runs from the latency sample's last output,
+    so it also covers the window's opening round and NVML start read."""
+    point = BenchmarkPoint(
+        point_type="decode", benchmark_id=6, total_kv_read_tokens=128, batch_size=2
+    )
+    stub, clock = _power_window_stub(monkeypatch, point)
+    stub._bench_last_output_arrival = clock.now - 0.5
+    _decode_steps(stub)
+
+    _run_power_window(stub, clock, iteration_s=0.3)
+
+    assert stub._bench_power_result["step_wall_times_s"] == pytest.approx(
+        [0.8, 0.3, 0.3, 0.3]
+    )
+
+
+def test_power_window_iteration_cap_reports_window_below_minimum(monkeypatch):
+    monkeypatch.setattr(
+        instrumented_scheduler_module, "FPM_POWER_MAX_WINDOW_ITERATIONS", 3
+    )
+    point = BenchmarkPoint(point_type="decode", total_kv_read_tokens=128, batch_size=2)
+    stub, clock = _power_window_stub(monkeypatch, point)
+    _decode_steps(stub)
+
+    outputs = _run_power_window(stub, clock, iteration_s=0.3)
+
+    assert len(outputs) == 3
+    assert stub._bench_power_result == _unavailable("window_below_minimum")
+
+
+def test_power_window_stops_when_a_repeat_cannot_be_built(monkeypatch):
+    point = BenchmarkPoint(point_type="decode", total_kv_read_tokens=128, batch_size=2)
+    stub, clock = _power_window_stub(monkeypatch, point)
+    _decode_steps(stub, fail_after=2)
+
+    outputs = _run_power_window(stub, clock, iteration_s=0.3)
+
+    assert len(outputs) == 2
+    assert stub._bench_power_result == _unavailable("kv_capacity_exhausted")
+
+
+def test_nvml_permission_error_maps_to_its_reason():
+    pynvml = pytest.importorskip("pynvml")
+    error = pynvml.NVMLError(pynvml.NVML_ERROR_NO_PERMISSION)
+    assert instrumented_scheduler_module._bench_nvml_reason(error) == (
+        "nvml_permission"
+    )
+
+
+def test_power_window_nvml_failure_keeps_the_group_iterating(monkeypatch):
+    """Runs without pynvml: the start-read failure is injected directly."""
+    point = BenchmarkPoint(point_type="decode", total_kv_read_tokens=128, batch_size=2)
+    stub, clock = _power_window_stub(
+        monkeypatch,
+        point,
+        energy=[
+            instrumented_scheduler_module._BenchPowerUnavailable("nvml_permission")
+        ],
+    )
+    _decode_steps(stub)
+
+    outputs = _run_power_window(stub, clock, iteration_s=0.3)
+
+    # The other ranks run the same iterations, so this one must too.
+    assert len(outputs) == 4
+    assert stub._bench_power_result == _unavailable("nvml_permission")
+
+
+def test_power_window_is_skipped_when_the_latency_sample_is_incomplete(monkeypatch):
+    point = BenchmarkPoint(point_type="decode", total_kv_read_tokens=128, batch_size=2)
+    stub, clock = _power_window_stub(monkeypatch, point)
+    stub._bench_expected_fpms = 2
+    _decode_steps(stub)
+
+    assert _run_power_window(stub, clock, iteration_s=0.3) == []
+    assert stub._bench_power_result == _unavailable("latency_sample_incomplete")
+
+
+def test_prefill_point_without_a_sample_at_its_deadline_joins_the_power_round(
+    monkeypatch,
+):
+    """A rank still waiting for its prefill FPM at the deadline must not save
+    (send ``result``) while its peers open the window (send ``power_round``)."""
+    point = BenchmarkPoint(
+        point_type="prefill", total_prefill_tokens=16, total_kv_read_tokens=0
+    )
+    stub, clock = _power_window_stub(monkeypatch, point)
+    stub._bench_current_fpms = []
+    stub._bench_drain_pending = False
+    stub._bench_point_deadline = clock.now
+    stub.deferred_frees = deque()
+    rounds = []
+    stub._bench_power_round = lambda point, seq, want, ok: rounds.append(ok) or (
+        want,
+        ok,
+    )
+    saved = []
+
+    def save():
+        saved.append(stub._bench_take_power_result())
+        stub._bench_current_point = None
+
+    stub._bench_save_current_point = save
+
+    # Requests are still alive: the rank joins the opening round first.
+    assert InstrumentedScheduler._bench_step_prefill(stub) is None
+    assert (rounds, saved) == ([False], [])
+    assert InstrumentedScheduler._bench_step_prefill(stub) is None
+    assert saved == [_unavailable("latency_sample_incomplete")]
+
+
+def _prefill_power_stub():
+    stub = _vocab_stub(vocab_size=1000)
+    stub._bench_hash_block_size = 16
+    stub.kv_cache_manager = None
+    return stub
+
+
+def test_prefill_power_repeat_keeps_prefix_and_salt_with_a_fresh_suffix(
+    monkeypatch,
+):
+    point = BenchmarkPoint(
+        point_type="prefill",
+        total_prefill_tokens=16,
+        total_kv_read_tokens=32,
+        batch_size=2,
+    )
+    stub = _prefill_power_stub()
+    latency_prompts = [
+        stub._bench_synthetic_token_ids(f"latency:slot{slot}", 24) for slot in (0, 1)
+    ]
+    window = SimpleNamespace(
+        dispatched=1, prompts=latency_prompts, salts=["seed-0", "seed-1"]
+    )
+    calls = []
+
+    def build(prompt_lens, max_tokens, **kwargs):
+        calls.append((prompt_lens, max_tokens, kwargs))
+        return ["req0", "req1"], kwargs["prompt_token_ids_list"]
+
+    stub._bench_build_prefill_requests = build
+
+    requests, cause = stub._bench_power_prefill_requests(point, window)
+    window.dispatched = 2
+    stub._bench_power_prefill_requests(point, window)
+
+    assert (requests, cause) == (["req0", "req1"], None)
+    (lens, max_tokens, first), (_, _, second) = calls
+    assert lens == [24, 24] and max_tokens == 1
+    assert first["cache_salts"] == second["cache_salts"] == ["seed-0", "seed-1"]
+    assert first["expected_kv_read_tokens"] == [16, 16]
+    for slot, latency in enumerate(latency_prompts):
+        repeat1 = first["prompt_token_ids_list"][slot]
+        repeat2 = second["prompt_token_ids_list"][slot]
+        assert repeat1[:16] == repeat2[:16] == latency[:16]
+        assert repeat1[16:] != latency[16:]
+        assert repeat1[16:] != repeat2[16:]
+
+
+def test_prefill_power_repeat_cache_miss_reports_prefill_cache_mismatch(
+    monkeypatch,
+):
+    point = BenchmarkPoint(
+        point_type="prefill",
+        total_prefill_tokens=16,
+        total_kv_read_tokens=32,
+        batch_size=2,
+    )
+    stub = _prefill_power_stub()
+    stub._bench_build_prefill_requests = lambda *args, **kwargs: None
+    window = SimpleNamespace(dispatched=0, prompts=[[1] * 24, [2] * 24], salts=None)
+
+    assert stub._bench_power_prefill_requests(point, window) == (
+        None,
+        "prefill_cache_mismatch",
+    )
+
+
+def _prefill_save_fpms():
+    return [
+        {
+            "scheduled_requests": {
+                "num_prefill_requests": 1,
+                "sum_prefill_tokens": 24,
+                "sum_prefill_kv_tokens": 0,
+            }
+        }
+    ]
+
+
+def test_power_block_rides_in_the_local_and_group_fpm_copies():
+    point = BenchmarkPoint(
+        point_type="prefill", total_prefill_tokens=24, total_kv_read_tokens=0
+    )
+    stub = _benchmark_save_stub(point, _prefill_save_fpms())
+    measured = {
+        "status": "measured",
+        "unavailable_reason": None,
+        "gpu_energy": [{"gpu_uuid": "GPU-a", "energy_wms": 5.0}],
+        "window_s": 1.1,
+        "window_iterations": 9,
+        "kv_drift_tokens": 0,
+        "step_wall_times_s": [0.1] * 9,
+    }
+    stub._bench_power_result = measured
+
+    InstrumentedScheduler._bench_save_current_point(stub)
+
+    local = stub._bench_results[0].fpms[0]
+    group = stub._bench_iteration_groups[0]["rank_results"][0]["fpms"][0]
+    assert local["power"] == group["power"] == measured
+    assert stub._bench_power_result is None
+    # Window time never reaches the latency of the point.
+    assert stub._bench_iteration_groups[0]["wall_time"] == 0.01
+
+
+def _power_artifact(tmp_path, *, power_window_s, power_result):
+    """Save one prefill point and write the rank artifact."""
+    point = BenchmarkPoint(
+        point_type="prefill", total_prefill_tokens=24, total_kv_read_tokens=0
+    )
+    output_path = tmp_path / "benchmark.json"
+    stub = _benchmark_save_stub(point, _prefill_save_fpms())
+    stub._bench_config = BenchmarkConfig(
+        output_path=str(output_path), power_window_s=power_window_s
+    )
+    stub._bench_power_result = power_result
+    stub._bench_vocab_size = 0
+    stub._bench_expected_points = 1
+    stub._bench_missing_phases = []
+    stub.max_num_scheduled_tokens = 40
+    stub.max_num_running_reqs = 8
+    stub.max_model_len = 128
+    stub.block_size = 8
+    stub.cache_config = SimpleNamespace(num_gpu_blocks=64)
+    InstrumentedScheduler._bench_save_current_point(stub)
+    InstrumentedScheduler._bench_write_results(stub)
+    output = json.loads(output_path.read_text())
+    local = output["results"][0]["fpms"][0]
+    group = output["iteration_groups"][0]["rank_results"][0]["fpms"][0]
+    return output, local, group
+
+
+def test_disabled_power_window_writes_schema_2_without_power(tmp_path):
+    output, local, group = _power_artifact(
+        tmp_path, power_window_s=0.0, power_result=None
+    )
+
+    assert output["schema_version"] == 2
+    assert "power" not in local and "power" not in group
+    assert "power_window_s" not in output["config"]
+
+
+def test_enabled_power_window_that_failed_writes_schema_3_unavailable(tmp_path):
+    output, local, group = _power_artifact(
+        tmp_path, power_window_s=1.0, power_result=_unavailable("nvml_error")
+    )
+
+    assert output["schema_version"] == 3
+    assert output["config"]["power_window_s"] == 1.0
+    assert local["power"] == group["power"] == _unavailable("nvml_error")
+
+
+def _dp_parallel(**overrides):
+    config = {
+        "world_size": 2,
+        "data_parallel_rank_local": 1,
+        "data_parallel_index": 1,
+        "assigned_physical_gpu_ids": None,
+        "distributed_executor_backend": "mp",
+        "data_parallel_backend": "mp",
+        "nnodes_within_dp": 1,
+    }
+    config.update(overrides)
+    return SimpleNamespace(**config)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "visible", "expected"),
+    [
+        # vLLM keeps the full CUDA_VISIBLE_DEVICES in every DP engine core and
+        # offsets the worker's local rank by dp_local_rank * world_size.
+        # Results are CUDA ordinals in this process, not NVML indices.
+        ({"data_parallel_rank_local": 0}, "4,5,6,7", [0, 1]),
+        ({}, "4,5,6,7", [2, 3]),
+        ({}, None, [2, 3]),
+        ({}, "", [2, 3]),
+        ({}, "GPU-a,GPU-b,GPU-c,GPU-d", [2, 3]),
+        ({"data_parallel_rank_local": None}, "4,5,6,7", [2, 3]),
+        # An assigned id names a CUDA_VISIBLE_DEVICES entry by value.
+        ({"assigned_physical_gpu_ids": [3, 2, 1, 0]}, "0,1,2,3", [1, 0]),
+        ({"assigned_physical_gpu_ids": [3, 2, 1, 0]}, "3,2,1,0", [2, 3]),
+        ({"assigned_physical_gpu_ids": [3, 2, 1, 0]}, None, [1, 0]),
+    ],
+)
+def test_power_window_reads_the_gpus_of_its_own_dp_rank(overrides, visible, expected):
+    parallel = _dp_parallel(**overrides)
+
+    assert (
+        instrumented_scheduler_module._bench_power_device_ids(parallel, visible)
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"distributed_executor_backend": "ray"},
+        {"distributed_executor_backend": "external_launcher"},
+        {"data_parallel_backend": "ray"},
+        {"nnodes_within_dp": 2},
+    ],
+)
+def test_power_window_has_no_gpu_mapping_without_a_local_layout(overrides):
+    with pytest.raises(
+        instrumented_scheduler_module._BenchPowerUnavailable,
+        match="gpu_mapping_unavailable",
+    ):
+        instrumented_scheduler_module._bench_power_device_ids(
+            _dp_parallel(**overrides), "0,1,2,3"
+        )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "visible"),
+    [
+        ({}, "0,1"),
+        ({"assigned_physical_gpu_ids": [0, 1]}, "0,1,2,3"),
+        # Assigned id 4 is not visible to this process.
+        ({"assigned_physical_gpu_ids": [0, 1, 2, 4]}, "0,1,2,3"),
+        # vLLM would match these through NVML indices.
+        ({"assigned_physical_gpu_ids": [0, 1, 2, 3]}, "GPU-a,GPU-b,GPU-c,GPU-d"),
+    ],
+)
+def test_power_window_gpu_mapping_rejects_an_unresolvable_layout(overrides, visible):
+    with pytest.raises(
+        instrumented_scheduler_module._BenchPowerUnavailable,
+        match="gpu_mapping_unavailable",
+    ):
+        instrumented_scheduler_module._bench_power_device_ids(
+            _dp_parallel(**overrides), visible
+        )
+
+
+def _fake_nvml(monkeypatch, accessible):
+    """pynvml stand-in that opens only ``accessible`` UUIDs, never by index."""
+    opened = []
+    shutdowns = []
+
+    def by_uuid(uuid_value):
+        if uuid_value not in accessible:
+            raise RuntimeError(f"no permission for {uuid_value}")
+        opened.append(uuid_value)
+        return f"handle-{uuid_value}"
+
+    def by_index(index):
+        raise AssertionError("GPUs must be opened by UUID, not NVML index")
+
+    fake = SimpleNamespace(
+        nvmlInit=lambda: None,
+        nvmlShutdown=lambda: shutdowns.append(True),
+        shutdowns=shutdowns,
+        nvmlDeviceGetHandleByUUID=by_uuid,
+        nvmlDeviceGetHandleByIndex=by_index,
+        NVMLError=type("NVMLError", (Exception,), {}),
+    )
+    monkeypatch.setattr(instrumented_scheduler_module, "pynvml", fake)
+    return opened
+
+
+def test_power_window_opens_the_gpu_cuda_reports_for_the_worker(monkeypatch):
+    # CUDA ordinal 0 is the B200 at NVML index 1; the H200 at NVML index 0 is
+    # inaccessible and must not be opened or scanned.
+    cuda_uuids = {0: "GPU-b200", 1: "GPU-h200"}
+    monkeypatch.setattr(
+        instrumented_scheduler_module, "_bench_cuda_device_uuid", cuda_uuids.__getitem__
+    )
+    opened = _fake_nvml(monkeypatch, accessible={"GPU-b200"})
+
+    gpus = instrumented_scheduler_module._bench_open_power_gpus([0])
+
+    assert gpus == [("GPU-b200", "handle-GPU-b200")]
+    assert opened == ["GPU-b200"]
+
+
+def test_power_window_without_a_cuda_identity_has_no_gpu_mapping(monkeypatch):
+    def no_driver(ordinal):
+        raise OSError("libcuda.so.1: cannot open shared object file")
+
+    monkeypatch.setattr(
+        instrumented_scheduler_module, "_bench_cuda_device_uuid", no_driver
+    )
+    opened = _fake_nvml(monkeypatch, accessible={"GPU-a"})
+
+    with pytest.raises(
+        instrumented_scheduler_module._BenchPowerUnavailable,
+        match="gpu_mapping_unavailable",
+    ):
+        instrumented_scheduler_module._bench_open_power_gpus([0])
+    assert opened == []
+
+
+def test_power_window_open_failure_releases_nvml(monkeypatch):
+    monkeypatch.setattr(
+        instrumented_scheduler_module, "_bench_cuda_device_uuid", {0: "GPU-a"}.get
+    )
+    _fake_nvml(monkeypatch, accessible=set())
+
+    with pytest.raises(instrumented_scheduler_module._BenchPowerUnavailable):
+        instrumented_scheduler_module._bench_open_power_gpus([0])
+    assert instrumented_scheduler_module.pynvml.shutdowns == [True]
+
+
+def test_benchmark_deactivation_releases_nvml(monkeypatch):
+    from dynamo.vllm import gc_policy
+
+    monkeypatch.setattr(gc_policy, "stop_gc_policy", lambda: None)
+    _fake_nvml(monkeypatch, accessible={"GPU-a"})
+    stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
+    stub._bench_synchronizer = None
+    stub._schedule_times = deque()
+    stub._kvwarm_release_heavy_state = lambda: None
+    stub._bench_power_gpus = [("GPU-a", "handle-GPU-a")]
+
+    stub._bench_deactivate(resume_publisher=False)
+
+    assert stub._bench_power_gpus is None
+    assert instrumented_scheduler_module.pynvml.shutdowns == [True]
+
+
+def test_power_window_uses_vllm_local_gpu_index_when_present():
+    """vLLM 0.33+ owns the worker-to-GPU rule; the 0.32.0 mirror is a fallback."""
+    parallel = _dp_parallel(
+        data_parallel_rank_local=0,
+        get_local_gpu_index=lambda local_rank: local_rank + 2,
+    )
+
+    assert instrumented_scheduler_module._bench_power_device_ids(
+        parallel, "4,5,6,7"
+    ) == [2, 3]
+    # A non-local layout stays unmapped: there the method returns the bare
+    # local rank, which names no GPU of this process.
+    with pytest.raises(
+        instrumented_scheduler_module._BenchPowerUnavailable,
+        match="gpu_mapping_unavailable",
+    ):
+        instrumented_scheduler_module._bench_power_device_ids(
+            _dp_parallel(
+                distributed_executor_backend="ray",
+                get_local_gpu_index=lambda local_rank: local_rank,
+            ),
+            "0,1",
+        )
+
+
+def test_decode_power_window_closes_a_repeat_past_its_deadline(monkeypatch):
+    """A repeat that never completes no longer spins the rank: past the
+    point's result timeout the window closes as window_step_timeout."""
+    point = BenchmarkPoint(point_type="decode", total_kv_read_tokens=128, batch_size=2)
+    stub, clock = _power_window_stub(monkeypatch, point)
+    _decode_steps(stub)
+
+    assert stub._bench_power_window_step() == "step1"
+    clock.now += 2.0
+    # The window has elapsed: the group stops and waits for step1.
+    assert stub._bench_power_window_step() is None
+    assert stub._bench_power_window.stopping
+    clock.now += 5.9
+    assert stub._bench_power_window_step() is None
+    assert stub._bench_power_window is not None
+
+    clock.now = 108.0  # 8 s after step1 was issued
+    assert stub._bench_power_window_step() is None
+    assert stub._bench_power_window is None
+    assert stub._bench_power_result == _unavailable("window_step_timeout")
+
+
+def test_overdue_rank_refuses_the_next_repeat_and_stops_the_group(monkeypatch):
+    """With dp > 1 the overdue rank tells its peers in the next round instead
+    of leaving them to time out in it."""
+    point = BenchmarkPoint(point_type="decode", total_kv_read_tokens=128, batch_size=2)
+    stub, clock = _power_window_stub(monkeypatch, point)
+    stub._bench_config = BenchmarkConfig(power_window_s=30.0)
+    _decode_steps(stub)
+    rounds = []
+
+    def group_round(point, seq, want, ok):
+        rounds.append((seq, want, ok))
+        return True, ok  # a peer still wants the window to go on
+
+    stub._bench_power_round = group_round
+
+    assert stub._bench_power_window_step() == "step1"
+    clock.now += 8.0
+    assert stub._bench_power_window_step() is None
+
+    # Opening, step1, the refusal, then the closing round.
+    assert rounds == [
+        (0, True, True),
+        (1, True, True),
+        (2, True, False),
+        (3, False, True),
+    ]
+    assert stub._bench_power_window is None
+    assert stub._bench_power_result == _unavailable("window_step_timeout")
+
+
+def test_prefill_power_window_retires_a_repeat_past_its_deadline(monkeypatch):
+    point = BenchmarkPoint(
+        point_type="prefill", total_prefill_tokens=16, total_kv_read_tokens=0
+    )
+    stub, clock = _power_window_stub(monkeypatch, point)
+    stub._bench_config = BenchmarkConfig(power_window_s=30.0)
+    stub.requests = {}
+    stub._bench_active_req_ids = set()
+    stub._bench_last_prefill = ([[1] * 16], None)
+    stub.deferred_frees = deque()
+    stub._bench_power_prefill_requests = lambda point, window: (
+        [SimpleNamespace(request_id=f"repeat{window.dispatched}")],
+        None,
+    )
+
+    def admit(requests):
+        for request in requests:
+            stub.requests[request.request_id] = request
+            stub._bench_active_req_ids.add(request.request_id)
+
+    stub._bench_admit_requests = admit
+    finished = []
+
+    def finish(req_ids):
+        finished.extend(req_ids)
+        for req_id in req_ids:
+            stub.requests.pop(req_id)
+
+    stub._bench_finish_requests = finish
+
+    stub._bench_power_window_step()
+    assert list(stub.requests) == ["repeat0"]
+    clock.now += 8.0
+    stub._bench_power_window_step()
+
+    assert finished == ["repeat0"] and stub.requests == {}
+    assert stub._bench_power_window is None
+    assert stub._bench_power_result == _unavailable("window_step_timeout")
+
+
+def test_prefill_power_window_prepares_the_next_repeat_while_one_runs(monkeypatch):
+    point = BenchmarkPoint(
+        point_type="prefill", total_prefill_tokens=16, total_kv_read_tokens=0
+    )
+    stub, clock = _power_window_stub(monkeypatch, point)
+    stub.requests = {}
+    stub._bench_active_req_ids = {"latency"}
+    stub._bench_last_prefill = ([[1] * 16], None)
+    stub._bench_seq = 0
+    stub.deferred_frees = deque(["fenced"])
+    prepared = []
+
+    def prepare(point, window):
+        prepared.append(window.dispatched)
+        return [SimpleNamespace(request_id=f"repeat{window.dispatched}")], None
+
+    stub._bench_power_prefill_requests = prepare
+    stub.add_request = lambda request: stub.requests.update(
+        {request.request_id: request}
+    )
+
+    # The window opens only after the latency sample's frees drained.
+    assert stub._bench_power_window_step() is None
+    assert stub._bench_power_window is None
+    stub.deferred_frees.clear()
+
+    stub._bench_power_window_step()
+    window = stub._bench_power_window
+    assert list(stub.requests) == ["repeat0"]
+    for repeat in range(1, 10):
+        # While repeat N runs, repeat N+1 is decided (or the stop); nothing
+        # else is admitted.
+        stub._bench_power_window_step()
+        assert prepared == list(range(repeat + 1)) or window.stopping
+        assert len(stub.requests) == 1
+        rounds = window.rounds
+        clock.now += 0.4
+        stub.requests.clear()
+        stub._bench_power_step_completed(clock.now)
+        stub._bench_power_window_step()
+        if stub._bench_power_window is None:
+            break
+        # Admitted right after the drain, without another round in between.
+        assert window.rounds == rounds
+        assert list(stub.requests) == [f"repeat{repeat}"]
+        # Finished repeats are pruned: only the one in flight stays tracked.
+        assert stub._bench_active_req_ids == {f"repeat{repeat}"}
+
+    # Each decision is taken one repeat ahead, while the previous repeat runs:
+    # repeats decided at 0.0, 0.0, 0.4 and 0.8 s; the decision at 1.2 s stops,
+    # and the window closes when the last repeat drains at 1.6 s.
+    result = stub._bench_power_result
+    assert result is not None and result["status"] == "measured"
+    assert result["window_iterations"] == 4
+    assert result["window_s"] == pytest.approx(1.6)
+
+
+def test_power_window_extends_a_kvwarm_shadow_past_its_headroom():
+    """A full-attention shadow outgrows its private tail through the KV-cache
+    manager, leaves the chain's shared prefix alone, and gives every block back."""
+    manager = kv_cache_manager.KVCacheManager(
+        KVCacheConfig(
+            num_blocks=32,
+            kv_cache_tensors=[],
+            kv_cache_groups=[_make_full_attention_group(["0"])],
+        ),
+        max_model_len=512,
+        scheduler_block_size=16,
+        hash_block_size=16,
+        max_in_flight_tokens=16,
+        enable_caching=False,
+    )
+    free_before = manager.block_pool.get_num_free_blocks()
+    chain = Request("chain", [1] * 160, SamplingParams(max_tokens=1), None)
+    assert manager.allocate_slots(chain, 160) is not None
+    stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
+    stub.kv_cache_manager = manager
+    stub.cache_config = SimpleNamespace(block_size=16)
+    stub._bench_random_kda = False
+    stub._bench_hybrid_live_state = False
+    InstrumentedScheduler._kvwarm_register_shadow(stub, "shadow", "chain", 40, 3)
+    stub._kvwarm_take_cow_copies()
+    shadow = Request("shadow", [1] * 41, SamplingParams(max_tokens=100), None)
+    shadow.status = RequestStatus.RUNNING
+    # Admission plus three steady steps used up the private tail.
+    shadow.num_computed_tokens = 44
+    stub.running = [shadow]
+    stub._bench_active_req_ids = {"shadow"}
+    stub._kvwarm_borrowed_ids = {"shadow"}
+    stub.num_lookahead_tokens = 0
+    table = manager.coordinator.single_type_managers[0].req_to_blocks["shadow"]
+    shared = list(table[:2])
+
+    for _ in range(40):
+        reqs, _new_blocks = stub._bench_allocate_steady_step(power_window=True)
+        assert reqs == [shadow]
+        shadow.num_computed_tokens += 1
+
+    table = manager.coordinator.single_type_managers[0].req_to_blocks["shadow"]
+    assert table[:2] == shared
+    assert len(table) == 6  # slots for 84 tokens
+    manager.free(shadow)
+    manager.free(chain)
+    assert manager.block_pool.get_num_free_blocks() == free_before
+
+
+def test_power_window_keeps_shadows_unextended_on_other_layouts():
+    point = BenchmarkPoint(point_type="decode", total_kv_read_tokens=64, batch_size=1)
+    stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
+    shadow = SimpleNamespace(request_id="shadow", is_finished=lambda: False)
+    stub.running = [shadow]
+    stub._bench_active_req_ids = {"shadow"}
+    stub._kvwarm_borrowed_ids = {"shadow"}
+    stub.kv_cache_manager = SimpleNamespace(
+        coordinator=SimpleNamespace(single_type_managers=[SimpleNamespace()])
+    )
+
+    assert stub._bench_power_decode_step(point) == (None, "kvwarm_shadow_headroom")

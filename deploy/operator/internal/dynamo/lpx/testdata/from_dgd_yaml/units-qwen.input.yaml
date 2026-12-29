@@ -1,0 +1,57 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: units-qwen
+  namespace: test
+spec:
+  components:
+  - name: lpu
+    type: lpx
+    replicas: 1
+    lpx:
+      buildId: units-qwen
+    roles:
+    - name: agent
+      podTemplate:
+        spec:
+          volumes:
+          - name: model-storage
+            persistentVolumeClaim:
+              claimName: model-storage
+          - name: openengine
+            emptyDir: {}
+          containers:
+          - name: main
+            image: example.invalid/quasar:test
+            volumeMounts:
+            - name: model-storage
+              mountPath: /nfs
+            - name: openengine
+              mountPath: /run/openengine
+            env:
+            - name: MODEL_PATH
+              value: $(LPX_MODEL_PATH)
+            resources:
+              limits:
+                lpu.nvidia.com/devices: '1'
+          initContainers:
+          - name: runtime
+            image: example.invalid/dynamo-sidecar:test
+            restartPolicy: Always
+            args:
+            - lpx
+            - --grpc-endpoint
+            - unix:///run/openengine/openengine.sock
+            - --model-path
+            - $(LPX_MODEL_PATH)/tokenizer
+            - --node-rank
+            - $(GROVE_PCLQ_POD_INDEX)
+            volumeMounts:
+            - name: model-storage
+              mountPath: /nfs
+              readOnly: true
+            - name: openengine
+              mountPath: /run/openengine

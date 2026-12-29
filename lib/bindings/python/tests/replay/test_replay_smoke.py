@@ -7,7 +7,8 @@ from pathlib import Path
 import pytest
 
 from dynamo.llm import KvRouterConfig
-from dynamo.mocker import MockEngineArgs, run_mocker_trace_replay
+from dynamo.mocker import run_mocker_trace_replay
+from dynamo.mocker.config import normalize_mocker_config
 from dynamo.replay import ReplayReport, run_synthetic_trace_replay, run_trace_replay
 from dynamo.replay.reporting import format_report_table, write_report_json
 
@@ -28,6 +29,7 @@ from .replay_utils import (
 )
 
 pytestmark = [
+    pytest.mark.core,
     pytest.mark.gpu_0,
     pytest.mark.parallel,
     pytest.mark.pre_merge,
@@ -223,12 +225,16 @@ def test_per_request_capture_records_queued_routes_and_dp_identity():
         8,
         2,
         4,
-        extra_engine_args=MockEngineArgs(
-            block_size=4,
-            num_gpu_blocks=64,
-            max_num_seqs=4,
-            speedup_ratio=1000.0,
-            dp_size=2,
+        extra_engine_args=normalize_mocker_config(
+            {
+                "dp_size": 2,
+                "engine": {
+                    "block_size": 4,
+                    "num_gpu_blocks": 64,
+                    "max_num_seqs": 4,
+                    "speedup_ratio": 1000.0,
+                },
+            }
         ),
         num_workers=1,
         replay_mode="offline",
@@ -251,11 +257,15 @@ def test_per_request_capture_records_queued_routes_and_dp_identity():
         8,
         8,
         4,
-        extra_engine_args=MockEngineArgs(
-            block_size=4,
-            num_gpu_blocks=6,
-            max_num_seqs=1,
-            speedup_ratio=1000.0,
+        extra_engine_args=normalize_mocker_config(
+            {
+                "engine": {
+                    "block_size": 4,
+                    "num_gpu_blocks": 6,
+                    "max_num_seqs": 1,
+                    "speedup_ratio": 1000.0,
+                }
+            }
         ),
         num_workers=2,
         replay_mode="offline",
@@ -616,7 +626,7 @@ def test_direct_agentic_dynamo_trace_rejects_replay_concurrency():
         / "pi_request_trace.jsonl.gz"
     )
 
-    with pytest.raises(Exception, match="not supported with replay_concurrency"):
+    with pytest.raises(Exception, match="does not support concurrency load"):
         run_trace_replay(
             trace_path,
             extra_engine_args=_vllm_args(),
@@ -846,15 +856,74 @@ def test_run_synthetic_trace_replay_supports_multiturn_workloads(tmp_path, repla
     )
 
 
+@pytest.mark.parametrize("accumulate_session_deltas", [False, True])
+@pytest.mark.parametrize("replay_concurrency", [None, 1])
+@pytest.mark.parametrize("serving_mode", ["agg", "disagg"])
+def test_run_synthetic_trace_replay_accumulates_session_turns(
+    serving_mode, replay_concurrency, accumulate_session_deltas
+):
+    if serving_mode == "disagg":
+        workers = {
+            "prefill_engine_args": _prefill_args(),
+            "decode_engine_args": _decode_args(),
+            "num_prefill_workers": 2,
+            "num_decode_workers": 2,
+        }
+    else:
+        workers = {"extra_engine_args": _vllm_args(), "num_workers": 2}
+    report = run_synthetic_trace_replay(
+        64,
+        8,
+        2,
+        **workers,
+        replay_mode="offline",
+        router_mode="kv_router",
+        replay_concurrency=replay_concurrency,
+        arrival_interval_ms=None if replay_concurrency else 1.0,
+        turns_per_session=3,
+        accumulate_session_deltas=accumulate_session_deltas,
+        capture_per_request=True,
+    )
+
+    # With accumulation, each later prompt carries the previous prompt and its
+    # 8 output tokens; without it, turns are independent.
+    turns: dict[str, dict[int, int]] = {}
+    for record in report.per_request:
+        session = turns.setdefault(record["session_id"], {})
+        session[record["turn_index"]] = record["input_length"]
+    lengths = [
+        [session[turn] for turn in sorted(session)] for session in turns.values()
+    ]
+    expected = [64, 136, 208] if accumulate_session_deltas else [64, 64, 64]
+    assert lengths == [expected, expected]
+    reused = report.summary["prefix_cache_reused_ratio"]
+    assert (reused > 0.0) is accumulate_session_deltas
+
+
+def test_run_synthetic_trace_replay_rejects_online_session_accumulation():
+    with pytest.raises(ValueError, match="accumulate_session_deltas"):
+        run_synthetic_trace_replay(
+            64,
+            8,
+            2,
+            extra_engine_args=_vllm_args(),
+            replay_mode="online",
+            arrival_interval_ms=1.0,
+            turns_per_session=3,
+            accumulate_session_deltas=True,
+        )
+
+
 @pytest.mark.parametrize(
-    ("input_tokens", "output_tokens", "expected_message"),
+    ("input_tokens", "output_tokens", "inter_turn_delay_ms", "expected_message"),
     [
-        (0, 2, "input_tokens must be at least 1"),
-        (2, 0, "output_tokens must be at least 1"),
+        (0, 2, 0.0, "isl must be positive"),
+        (2, 0, 0.0, "osl must be positive"),
+        (2, 2, float("nan"), "inter_turn_delay_ms must be a finite non-negative"),
     ],
 )
-def test_run_synthetic_trace_replay_workload_validates_zero_token_lengths(
-    input_tokens, output_tokens, expected_message
+def test_run_synthetic_trace_replay_validates_token_lengths_and_turn_delay(
+    input_tokens, output_tokens, inter_turn_delay_ms, expected_message
 ):
     with pytest.raises(Exception, match=expected_message):
         run_synthetic_trace_replay(
@@ -867,6 +936,31 @@ def test_run_synthetic_trace_replay_workload_validates_zero_token_lengths(
             router_mode="kv_router",
             arrival_interval_ms=1.0,
             turns_per_session=2,
+            inter_turn_delay_ms=inter_turn_delay_ms,
+        )
+
+
+@pytest.mark.parametrize("name", ["shared_prefix_ratio", "arrival_speedup_ratio"])
+def test_run_synthetic_trace_replay_rejects_a_non_finite_ratio(name):
+    with pytest.raises(ValueError, match=f"{name} must be a finite number"):
+        run_synthetic_trace_replay(
+            64,
+            2,
+            2,
+            extra_engine_args=_vllm_args(),
+            arrival_interval_ms=1.0,
+            **{name: float("nan")},
+        )
+
+
+def test_run_trace_replay_rejects_a_non_finite_trace_shared_prefix_ratio(tmp_path):
+    with pytest.raises(ValueError, match="trace_shared_prefix_ratio must be a finite"):
+        run_trace_replay(
+            _write_applied_compute_agentic_trace(tmp_path),
+            extra_engine_args=_vllm_args(),
+            replay_concurrency=2,
+            trace_format="applied_compute_agentic",
+            trace_shared_prefix_ratio=float("inf"),
         )
 
 
@@ -946,7 +1040,9 @@ def test_run_trace_replay_accepts_partial_extra_engine_args_json(tmp_path, repla
 
     report = run_trace_replay(
         trace_path,
-        extra_engine_args=MockEngineArgs(block_size=64, speedup_ratio=1000.0),
+        extra_engine_args=normalize_mocker_config(
+            {"engine": {"block_size": 64, "speedup_ratio": 1000.0}}
+        ),
         num_workers=1,
         replay_mode=replay_mode,
     )
@@ -1049,7 +1145,9 @@ def test_run_trace_replay_rejects_disagg_worker_counts_for_aggregated_mode(tmp_p
     ):
         run_trace_replay(
             trace_path,
-            extra_engine_args=MockEngineArgs(block_size=64, speedup_ratio=1000.0),
+            extra_engine_args=normalize_mocker_config(
+                {"engine": {"block_size": 64, "speedup_ratio": 1000.0}}
+            ),
             num_workers=1,
             num_prefill_workers=2,
             num_decode_workers=2,

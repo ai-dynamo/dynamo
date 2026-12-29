@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
+import sys
 
 import pytest
 
-from dynamo.replay.config import load_engine_args
 from dynamo.runtime import DistributedRuntime
 
 pytestmark = [
@@ -33,26 +34,67 @@ def _offline_ais(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _engine_args(worker_type: str | None = None):
-    from dynamo.mocker import MockEngineArgs
+    from dynamo.mocker.config import normalize_mocker_config
 
-    worker_options = {"worker_type": worker_type} if worker_type is not None else {}
-    return MockEngineArgs(
-        ais_perf_config={
-            "model": AIS_MODEL,
-            "system": AIS_SYSTEM,
-            "backend": "vllm",
-            "backend_version": AIS_BACKEND_VERSION,
-            "worker_type": worker_type or "aggregated",
-        },
-        block_size=64,
-        max_num_batched_tokens=4096,
-        max_num_seqs=128,
-        **worker_options,
+    return normalize_mocker_config(
+        {
+            "engine": {
+                "backend": "vllm",
+                "worker_type": worker_type or "aggregated",
+                "block_size": 64,
+                "max_num_batched_tokens": 4096,
+                "max_num_seqs": 128,
+                "timing_model": {
+                    "type": "external",
+                    "provider": "ais",
+                    "config": {
+                        "model": AIS_MODEL,
+                        "system": AIS_SYSTEM,
+                        "backend": "vllm",
+                        "backend_version": AIS_BACKEND_VERSION,
+                        "worker_type": worker_type or "aggregated",
+                    },
+                },
+            }
+        }
     )
 
 
+@pytest.mark.timeout(60)
+def test_ais_perf_config_does_not_require_component_distribution(monkeypatch, tmp_path):
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path))
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+
+class RuntimeOnly:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "dynamo.common" or fullname.startswith("dynamo.common."):
+            raise ModuleNotFoundError(fullname)
+
+sys.meta_path.insert(0, RuntimeOnly())
+from dynamo.llm import AisPerfConfig
+
+config = AisPerfConfig(config={
+    "model": "test-model", "system": "test-system", "backend": "vllm",
+    "worker_type": "prefill", "systems_paths": ["default"],
+})
+assert config.to_dict()["systems_paths"] == ["default"]
+""",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_real_ais_memory_estimates_gpu_blocks() -> None:
-    from aisimulate_core.sdk.memory import estimate_num_gpu_blocks
+    from aisim_core.sdk.memory import estimate_num_gpu_blocks
 
     blocks = estimate_num_gpu_blocks(
         model_path=AIS_MODEL,
@@ -70,31 +112,13 @@ def test_real_ais_memory_estimates_gpu_blocks() -> None:
 
 
 def test_default_ais_capacity_uses_queryable_version() -> None:
-    args = load_engine_args(
-        {
-            "ais_perf_config": {
-                "model": AIS_MODEL,
-                "system": AIS_SYSTEM,
-                "backend": "vllm",
-                "worker_type": "aggregated",
-                "backend_version": "current",
-            },
-            "block_size": 64,
-            "max_num_batched_tokens": 4096,
-            "max_num_seqs": 128,
-        }
-    )
-    assert args is not None
-    assert args.num_gpu_blocks > 0
-    from aisimulate_core.sdk import perf_database
-
-    assert args.ais_backend_version == perf_database.resolve_query_version(
-        AIS_SYSTEM, "vllm", "current"
-    )
+    args = _engine_args()
+    assert args["engine"]["num_gpu_blocks"] > 0
+    assert args["engine"]["timing_model"]["config"]["backend_version"] == "current"
 
 
 def test_aggregated_replay_uses_native_ais_engine() -> None:
-    from aisimulate_core.sdk.engine import compile_engine
+    from aisim_core.sdk.engine import compile_engine
 
     from dynamo.replay import run_synthetic_trace_replay
 
@@ -137,16 +161,16 @@ def test_disaggregated_replay_uses_native_ais_engine() -> None:
     "input_kind,policy",
     [("mapping", "off"), ("json", "balanced"), ("external_json", None)],
 )
+@pytest.mark.parametrize(
+    "roots", [["default"], ["default", "custom"], ["custom", "default"]]
+)
 def test_canonical_python_presets_survive_mocker_round_trip_and_replay(
-    input_kind, policy
+    input_kind, policy, roots, tmp_path
 ) -> None:
-    from aisimulate_core.sdk import ForwardPassPerfModelConfig
+    from aisim_core.sdk import ForwardPassPerfModelConfig
 
-    from dynamo._core import (
-        AisPerfConfig,
-        MockEngineArgs,
-        run_mocker_synthetic_trace_replay,
-    )
+    from dynamo._core import AisPerfConfig, run_mocker_synthetic_trace_replay
+    from dynamo.mocker.config import normalize_mocker_config
 
     # Load packaged model metadata/performance tables only, without model weights.
     payload = {
@@ -156,44 +180,260 @@ def test_canonical_python_presets_survive_mocker_round_trip_and_replay(
         "worker_type": "aggregated",
         "estimation_mode": "op_level",
         "transfer_policy": policy,
-        "systems_paths": ["default"],
+        "systems_paths": [
+            str(tmp_path) if root == "custom" else root for root in roots
+        ],
     }
-    expected = ForwardPassPerfModelConfig(**payload).to_dict()
-    assert AisPerfConfig(payload).to_dict() == expected
-    if input_kind == "mapping":
-        args = MockEngineArgs(ais_perf_config=payload, num_gpu_blocks=1000)
-    else:
-        timing = (
-            {"ais_perf_config": payload}
-            if input_kind == "json"
-            else {
-                "timing_model": {
-                    "type": "external",
-                    "provider": "aic",
-                    "config": payload,
-                }
-            }
-        )
-        args = MockEngineArgs.from_json(json.dumps({"num_gpu_blocks": 1000, **timing}))
-    assert args.ais_perf_config == expected
-    updated = args.with_overrides(num_gpu_blocks=1001)
-    assert updated.ais_perf_config == expected
-    restored = MockEngineArgs.from_json(
-        json.dumps(
-            {
-                "ais_perf_config": updated.ais_perf_config,
-                "num_gpu_blocks": updated.num_gpu_blocks,
-            }
-        )
+    expected = ForwardPassPerfModelConfig(**{**payload, "systems_paths": []}).to_dict(
+        resolve_systems_paths=False
     )
-    assert restored.ais_perf_config == expected
-    assert restored.num_gpu_blocks == 1001
+    expected["systems_paths"] = payload["systems_paths"]
+    assert AisPerfConfig(payload).to_dict() == expected
+    expected_launch = ForwardPassPerfModelConfig(**payload).to_dict()
+    expected_launch["systems_paths"] = list(expected_launch["systems_paths"])
+    raw = {
+        "engine": {
+            "num_gpu_blocks": 1000,
+            "timing_model": {
+                "type": "external",
+                "provider": "aic" if input_kind == "external_json" else "ais",
+                "config": payload,
+            },
+        }
+    }
+    args = normalize_mocker_config(raw if input_kind == "mapping" else json.dumps(raw))
+    assert args["engine"]["timing_model"]["config"] == expected_launch
+    args["engine"]["num_gpu_blocks"] = 1001
+    restored = normalize_mocker_config(json.dumps(args))
+    assert restored["engine"]["timing_model"]["config"] == expected_launch
+    assert restored["engine"]["num_gpu_blocks"] == 1001
     report = run_mocker_synthetic_trace_replay(
         128, 2, 1, extra_engine_args=restored, replay_concurrency=1
     ).summary
     assert report["num_requests"] == 1
     assert report["mean_ttft_ms"] > 0
     assert report["mean_tpot_ms"] > 0
+
+
+@pytest.mark.parametrize("normalize_first", [False, True])
+def test_explicit_default_replay_ignores_environment_override(
+    monkeypatch, tmp_path, normalize_first
+) -> None:
+    from aisim_core.sdk import ForwardPassPerfModelConfig
+
+    from dynamo._core import run_mocker_synthetic_trace_replay
+    from dynamo.mocker.config import normalize_mocker_config
+
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    payload = {
+        "model": AIS_MODEL,
+        "system": AIS_SYSTEM,
+        "backend": "vllm",
+        "backend_version": AIS_BACKEND_VERSION,
+        "worker_type": "aggregated",
+        "estimation_mode": "op_level",
+        "systems_paths": ["default"],
+    }
+    expected_roots = ForwardPassPerfModelConfig(**payload).to_dict()["systems_paths"]
+    raw = {
+        "engine": {
+            "num_gpu_blocks": 1000,
+            "timing_model": {"type": "external", "provider": "ais", "config": payload},
+        }
+    }
+    baseline = run_mocker_synthetic_trace_replay(
+        128, 2, 1, extra_engine_args=raw, replay_concurrency=1
+    ).summary
+    empty_root = tmp_path / "empty-environment-root"
+    empty_root.mkdir()
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(empty_root))
+    normalized = normalize_mocker_config(raw)
+    assert normalized["engine"]["timing_model"]["config"]["systems_paths"] == list(
+        expected_roots
+    )
+    report = run_mocker_synthetic_trace_replay(
+        128,
+        2,
+        1,
+        extra_engine_args=normalized if normalize_first else raw,
+        replay_concurrency=1,
+    ).summary
+    assert report["num_requests"] == 1
+    assert report["mean_ttft_ms"] == baseline["mean_ttft_ms"]
+    assert report["mean_tpot_ms"] == baseline["mean_tpot_ms"]
+    assert report["mean_tpot_ms"] > 0
+
+
+@pytest.fixture
+def mixed_root_replay(monkeypatch):
+    from aisim_core.data.default_systems import default_systems_path
+    from aisim_core.sdk import perf_database
+
+    for name in (
+        "AICONFIGURATOR_SYSTEMS_PATH",
+        "AISIM_DATASET",
+        "AISIM_DATA_LOCAL",
+        "AISIM_DATA_CATEGORIES",
+        "AISIM_DATA_CONFIGURATION",
+        "AISIM_OP_LATENCY_DATASET",
+        "AISIM_OP_LATENCY_LOCAL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    valid_local_root = default_systems_path()
+    previous = perf_database.explicit_systems_paths()
+    try:
+        perf_database.restore_systems_paths(None)
+        payload = {
+            "model": AIS_MODEL,
+            "system": AIS_SYSTEM,
+            "backend": "vllm",
+            "backend_version": AIS_BACKEND_VERSION,
+            "worker_type": "aggregated",
+            "estimation_mode": "op_level",
+            "fallback_policy": "deny",
+            "systems_paths": ["default", valid_local_root],
+        }
+        raw = {
+            "engine": {
+                "num_gpu_blocks": 1000,
+                "timing_model": {
+                    "type": "external",
+                    "provider": "ais",
+                    "config": payload,
+                },
+            }
+        }
+        yield raw, valid_local_root
+    finally:
+        perf_database.restore_systems_paths(previous)
+
+
+@pytest.mark.timeout(30)
+def test_native_replay_loads_full_pin_before_default(
+    mixed_root_replay, monkeypatch, tmp_path
+) -> None:
+    from aisim_core.data.default_systems import op_latency_pin
+    from aisim_core.data.ensure import MissingDataError
+    from aisim_core.data.fetch import Cache
+
+    from dynamo._core import run_mocker_synthetic_trace_replay
+    from dynamo.mocker.config import normalize_mocker_config
+
+    raw, local_root = mixed_root_replay
+    # Use the dataset behind the warm default, not the composed systems directory.
+    dataset = Cache().commit_root(*op_latency_pin())
+    monkeypatch.setenv("AISIM_DATA_LOCAL", str(tmp_path / "missing"))
+    with pytest.raises(MissingDataError):
+        normalize_mocker_config(raw)
+
+    monkeypatch.setenv("AISIM_DATA_LOCAL", str(dataset))
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "empty-cache"))
+    normalized = normalize_mocker_config(raw)
+    config = normalized["engine"]["timing_model"]["config"]
+    (selected,) = config["systems_paths"]
+    assert selected not in ("default", local_root)
+    assert config["backend_version"] not in (None, AIS_BACKEND_VERSION)
+    report = run_mocker_synthetic_trace_replay(
+        128, 2, 1, extra_engine_args=raw, replay_concurrency=1
+    ).summary
+    assert report["num_requests"] == 1
+    assert report["mean_tpot_ms"] > 0
+
+
+@pytest.mark.timeout(30)
+def test_native_replay_verifies_pinned_dataset_once(
+    mixed_root_replay, monkeypatch
+) -> None:
+    from aisim_core.data import ensure
+    from aisim_core.data.default_systems import op_latency_pin
+    from aisim_core.data.fetch import Cache
+
+    from dynamo._core import run_mocker_synthetic_trace_replay
+    from dynamo.mocker.config import normalize_mocker_config
+
+    raw, _ = mixed_root_replay
+    # Leave capacity to automatic estimation so all three consumers run.
+    del raw["engine"]["num_gpu_blocks"]
+    monkeypatch.setenv("AISIM_DATA_LOCAL", str(Cache().commit_root(*op_latency_pin())))
+    calls = []
+    original = ensure.ensure_data
+
+    def counting_ensure_data(*args, **kwargs):
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(ensure, "ensure_data", counting_ensure_data)
+
+    normalize_mocker_config(raw)
+    assert len(calls) == 1
+    calls.clear()
+    report = run_mocker_synthetic_trace_replay(
+        128, 2, 1, extra_engine_args=raw, replay_concurrency=1
+    ).summary
+    assert report["num_requests"] == 1
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("pin_env", "pin_value"),
+    [
+        ("AISIM_DATA_LOCAL", "missing"),
+        (
+            "AISIM_DATASET",
+            "ai-dynamo/aisim-data@03b404cad4ff213c7474aaa78838c178cf1bbe4a",
+        ),
+        ("AISIM_OP_LATENCY_LOCAL", "missing"),
+        (
+            "AISIM_OP_LATENCY_DATASET",
+            "ai-dynamo/aisim-data@03b404cad4ff213c7474aaa78838c178cf1bbe4a",
+        ),
+    ],
+)
+def test_explicit_dataset_pin_fails_native_replay_instead_of_falling_back(
+    mixed_root_replay, monkeypatch, tmp_path, pin_env, pin_value
+) -> None:
+    from aisim_core.data.ensure import MissingDataError
+
+    from dynamo._core import (
+        AisPerfConfig,
+        KvRouterConfig,
+        run_mocker_synthetic_trace_replay,
+    )
+    from dynamo.mocker.config import normalize_mocker_config
+
+    raw, valid_local_root = mixed_root_replay
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "empty-cache"))
+    router_kwargs = {
+        "router_mode": "kv_router",
+        "router_config": KvRouterConfig(router_prefill_load_model="ais"),
+        "ais_perf_config": AisPerfConfig(raw["engine"]["timing_model"]["config"]),
+    }
+
+    normalized = normalize_mocker_config(raw)
+    assert normalized["engine"]["timing_model"]["config"]["systems_paths"] == [
+        valid_local_root
+    ]
+    report = run_mocker_synthetic_trace_replay(
+        128, 2, 1, extra_engine_args=raw, replay_concurrency=1, **router_kwargs
+    ).summary
+    assert report["num_requests"] == 1
+    assert report["mean_tpot_ms"] > 0
+
+    value = str(tmp_path / "missing-dataset") if pin_value == "missing" else pin_value
+    monkeypatch.setenv(pin_env, value)
+
+    with pytest.raises(MissingDataError):
+        normalize_mocker_config(raw)
+    with pytest.raises(MissingDataError):
+        run_mocker_synthetic_trace_replay(
+            128, 2, 1, extra_engine_args=raw, replay_concurrency=1
+        )
+    # Use the non-AIS default engine so only the router can raise the pin error.
+    with pytest.raises(MissingDataError):
+        run_mocker_synthetic_trace_replay(
+            128, 2, 1, replay_concurrency=1, **router_kwargs
+        )
 
 
 @pytest.mark.asyncio
@@ -203,27 +443,34 @@ def test_canonical_python_presets_survive_mocker_round_trip_and_replay(
 async def test_live_mocker_file_normalizes_canonical_python_presets(
     tmp_path, num_gpu_blocks
 ) -> None:
-    from dynamo._core import EngineType, EntrypointArgs, MockEngineArgs, make_engine
+    from dynamo._core import EngineType, EntrypointArgs, make_engine
+    from dynamo.mocker.config import normalize_mocker_config
 
     payload = {
-        "ais_perf_config": {
-            "model": AIS_MODEL,
-            "system": AIS_SYSTEM,
-            "backend": "vllm",
-            "worker_type": "aggregated",
-            "estimation_mode": "op_level",
-            "transfer_policy": "balanced",
-            "systems_paths": ["default"],
+        "engine": {
+            "timing_model": {
+                "type": "external",
+                "provider": "ais",
+                "config": {
+                    "model": AIS_MODEL,
+                    "system": AIS_SYSTEM,
+                    "backend": "vllm",
+                    "worker_type": "aggregated",
+                    "estimation_mode": "op_level",
+                    "transfer_policy": "balanced",
+                    "systems_paths": ["default"],
+                },
+            }
         }
     }
     if num_gpu_blocks is not None:
-        payload["num_gpu_blocks"] = num_gpu_blocks
+        payload["engine"]["num_gpu_blocks"] = num_gpu_blocks
     path = tmp_path / "mocker.json"
     path.write_text(json.dumps(payload))
-    parsed = MockEngineArgs.from_json(path.read_text())
-    assert parsed.num_gpu_blocks == (
-        16384 if num_gpu_blocks is None else num_gpu_blocks
-    )
+    parsed = normalize_mocker_config(path.read_text())
+    assert parsed["engine"]["num_gpu_blocks"] > 0
+    if num_gpu_blocks is not None:
+        assert parsed["engine"]["num_gpu_blocks"] == num_gpu_blocks
     runtime = DistributedRuntime(
         asyncio.get_running_loop(), "mem", "tcp", event_plane="zmq"
     )

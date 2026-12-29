@@ -7,9 +7,16 @@ from typing import Any, AsyncGenerator, Dict, Optional
 import sglang as sgl
 
 from dynamo._core import Context
+from dynamo.common.utils import nvtx_utils as _nvtx
+from dynamo.llm.exceptions import InvalidArgument
 from dynamo.sglang.args import Config
 from dynamo.sglang.publisher import DynamoSglangPublisher
-from dynamo.sglang.request_handlers.llm.decode_handler import DecodeWorkerHandler
+from dynamo.sglang.request_handlers.llm.decode_handler import (
+    DecodeWorkerHandler,
+    _validate_stop_token_ids,
+)
+from dynamo.sglang.request_handlers.llm.mm_disagg_utils import reject_unconsumed_media
+from dynamo.sglang.thinking_budget import thinking_budget_requested
 
 
 class DiffusionWorkerHandler(DecodeWorkerHandler):
@@ -64,36 +71,57 @@ class DiffusionWorkerHandler(DecodeWorkerHandler):
         Yields:
             Response dicts with token_ids or OpenAI-formatted chunks.
         """
-        logging.debug(
-            f"Starting diffusion generation for request {context.id()}, "
-            f"input_tokens={len(request.get('token_ids', []))}"
-        )
+        if thinking_budget_requested(request):
+            raise InvalidArgument(
+                "thinking_token_budget is unsupported by diffusion language model workers"
+            )
 
-        # Get input parameters (tokens or text)
-        input_param = self._get_input_param(request)
+        nvtx_stages = _nvtx.handler_stages("aggregated", context.id())
+        try:
+            logging.debug(
+                f"Starting diffusion generation for request {context.id()}, "
+                f"input_tokens={len(request.get('token_ids', []))}"
+            )
 
-        # Build sampling parameters
-        sampling_params = self._build_sampling_params(request)
+            # The diffusion path never forwards media to the engine.
+            reject_unconsumed_media(request, consumes_media=False)
 
-        # Generate trace info if tracing is enabled
-        trace_header = context.trace_headers() if self.enable_trace else None
-        trace_id = context.id() if trace_header else None
+            # Get input parameters (tokens or text)
+            input_param = self._get_input_param(request)
+            _validate_stop_token_ids(self, request)
 
-        async_gen = await self.engine.async_generate(
-            **input_param,
-            sampling_params=sampling_params,
-            stream=True,  # Always stream for Dynamo
-            external_trace_header=trace_header,
-            rid=trace_id,
-        )
+            # Build sampling parameters
+            sampling_params = self._build_sampling_params(request)
 
-        # Process stream output (token-based or text-based)
-        if not self.use_sglang_tokenizer:
-            async for out in self._process_token_stream(async_gen, context):
-                yield out
-        else:
-            async for out in self._process_text_stream(async_gen, context):
-                yield out
+            # Generate trace info if tracing is enabled
+            trace_header = context.trace_headers() if self.enable_trace else None
+            trace_id = context.id() if trace_header else None
+
+            nvtx_stages.engine_start(trace_id)
+            async_gen = await self.engine.async_generate(
+                **input_param,
+                sampling_params=sampling_params,
+                stream=True,  # Always stream for Dynamo
+                external_trace_header=trace_header,
+                rid=trace_id,
+            )
+
+            # Process stream output (token-based or text-based)
+            if not self.use_sglang_tokenizer:
+                async for out in self._process_token_stream(
+                    async_gen,
+                    context,
+                    nvtx_stages=nvtx_stages,
+                    num_choices=sampling_params.get("n") or 1,
+                ):
+                    yield out
+            else:
+                async for out in self._process_text_stream(
+                    async_gen, context, nvtx_stages=nvtx_stages
+                ):
+                    yield out
+        finally:
+            nvtx_stages.close()
 
     def cleanup(self) -> None:
         super().cleanup()

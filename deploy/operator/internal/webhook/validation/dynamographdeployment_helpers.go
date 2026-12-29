@@ -29,6 +29,7 @@ import (
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dra"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
@@ -109,11 +110,7 @@ func hasV1Alpha1CompatibilityFields(dgd *nvidiacomv1alpha1.DynamoGraphDeployment
 			service.DynamoNamespace != nil ||
 			hasDeprecatedAutoscaling ||
 			len(service.VolumeMounts) > 0 ||
-			service.SharedMemory != nil ||
-			service.EPPConfig != nil ||
-			service.FrontendSidecar != nil ||
-			service.Failover != nil ||
-			(service.GPUMemoryService != nil && !service.GPUMemoryService.Enabled) {
+			service.FrontendSidecar != nil {
 			return true
 		}
 	}
@@ -156,7 +153,11 @@ func readGroveClusterTopology(ctx context.Context, mgr ctrl.Manager, name string
 // implements. Both the create-side and update-side metadata rules read this so
 // the set is stated once.
 func supportedWorkloadProviders() []string {
-	return []string{consts.WorkloadProviderComponent, consts.WorkloadProviderGrove}
+	return []string{
+		consts.WorkloadProviderComponent,
+		consts.WorkloadProviderGrove,
+		consts.WorkloadProviderDisaggregatedSet,
+	}
 }
 
 // isSupportedWorkloadProvider reports whether value names a workload program
@@ -177,6 +178,11 @@ func grovePathwayForDynamoGraphDeployment(
 		case consts.WorkloadProviderGrove:
 			return true, ""
 		case consts.WorkloadProviderComponent:
+			return false, fmt.Sprintf(
+				"requires the Grove pathway, but workload provider %q is selected",
+				provider,
+			)
+		case consts.WorkloadProviderDisaggregatedSet:
 			return false, fmt.Sprintf(
 				"requires the Grove pathway, but workload provider %q is selected",
 				provider,
@@ -212,6 +218,44 @@ func hasIntraPodFailover(spec *nvidiacomv1beta1.DynamoGraphDeploymentSpec) bool 
 		}
 	}
 	return false
+}
+
+// backendFrameworkChangeBlockers returns the reasons a component prevents a
+// change of the graph backend framework. Old and new state both count, so one
+// update cannot drop a blocking setting and change the framework together.
+// newComponent must not be nil. oldComponent is nil for a component the old
+// graph did not have.
+func backendFrameworkChangeBlockers(
+	newComponent *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec,
+	oldComponent *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec,
+) []string {
+	states := []*nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{newComponent}
+	if oldComponent != nil {
+		states = append(states, oldComponent)
+	}
+
+	var planner, multinode, checkpoint, failover bool
+	for _, component := range states {
+		planner = planner || component.ComponentType == nvidiacomv1beta1.ComponentTypePlanner
+		multinode = multinode || component.GetNumberOfNodes() > 1
+		checkpoint = checkpoint || dynamo.GetCheckpoint(component) != nil
+		failover = failover || failoverFor(component) != nil || gpuMemoryServiceFor(component) != nil
+	}
+
+	var blockers []string
+	if planner {
+		blockers = append(blockers, "is a planner")
+	}
+	if multinode {
+		blockers = append(blockers, "is multinode")
+	}
+	if checkpoint {
+		blockers = append(blockers, "has experimental.checkpoint enabled")
+	}
+	if failover {
+		blockers = append(blockers, "sets experimental.failover or experimental.gpuMemoryService")
+	}
+	return blockers
 }
 
 func componentsByName(
