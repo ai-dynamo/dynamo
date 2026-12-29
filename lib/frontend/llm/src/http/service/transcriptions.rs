@@ -25,11 +25,12 @@ use tracing::Instrument;
 
 use super::{
     RouteDoc,
+    disconnect::request_cancelled,
     metrics::process_response_and_observe_metrics,
     openai::{
-        ErrorMessage, ErrorResponse, check_model_serving_ready, check_ready, context_from_headers,
-        error_is_invalid_argument, extract_error_type_from_response, get_or_create_request_id,
-        payload_too_large_error,
+        ErrorMessage, ErrorResponse, cancelled_response, check_model_serving_ready, check_ready,
+        context_from_headers, error_is_invalid_argument, extract_error_type_from_response,
+        get_or_create_request_id, payload_too_large_error, request_error,
     },
     service_v2,
 };
@@ -287,30 +288,32 @@ async fn dispatch_audio_transcription(
         .manager()
         .get_transcriptions_engine(&model)
         .map_err(|error| {
-            let response = ErrorMessage::from_model_error(&error);
-            if !request_context.is_stopped() {
-                inflight.mark_error(extract_error_type_from_response(&response));
-            }
-            response
+            request_error(&mut inflight, request_context.as_ref(), || {
+                ErrorMessage::from_model_error(&error)
+            })
         })?;
     let mut response_collector = inflight.response_collector();
 
-    let stream = engine.generate(request).await.map_err(|error| {
-        let is_validation = error_is_invalid_argument(error.as_ref());
-        if request_was_rejected(error.as_ref()) {
-            state
-                .metrics_clone()
-                .inc_rejection(&metric_model, Endpoint::Transcriptions);
+    let mut transcription_error = |error: anyhow::Error, message: &str| {
+        if let Some(response) = cancelled_response(&mut inflight, request_context.as_ref()) {
+            return response;
         }
-        let response = ErrorMessage::from_anyhow(error, "Failed to transcribe audio");
-        inflight.mark_error(if request_context.is_stopped() {
-            ErrorType::Cancelled
-        } else if is_validation {
+        let is_validation = error_is_invalid_argument(error.as_ref());
+        let response = ErrorMessage::from_anyhow(error, message);
+        inflight.mark_error(if is_validation {
             ErrorType::Validation
         } else {
             extract_error_type_from_response(&response)
         });
         response
+    };
+    let stream = engine.generate(request).await.map_err(|error| {
+        if request_was_rejected(error.as_ref()) {
+            state
+                .metrics_clone()
+                .inc_rejection(&metric_model, Endpoint::Transcriptions);
+        }
+        transcription_error(error, "Failed to transcribe audio")
     })?;
     let mut http_queue_guard = Some(http_queue_guard);
     let stream = stream.inspect(move |response| {
@@ -323,24 +326,14 @@ async fn dispatch_audio_transcription(
     let response = NvAudioTranscriptionResponse::from_annotated_stream(stream)
         .await
         .map_err(|error| {
-            tracing::error!(request_id, %error, "Failed to fold transcription response");
-            let is_validation = error_is_invalid_argument(&error);
-            let response = ErrorMessage::from_anyhow(
+            transcription_error(
                 anyhow::Error::new(error),
                 "Failed to fold transcription response",
-            );
-            inflight.mark_error(if request_context.is_stopped() {
-                ErrorType::Cancelled
-            } else if is_validation {
-                ErrorType::Validation
-            } else {
-                extract_error_type_from_response(&response)
-            });
-            response
+            )
         })?;
 
     let response = (StatusCode::OK, Json(response)).into_response();
-    if !request_context.is_killed() {
+    if !request_cancelled(request_context.as_ref()) {
         inflight.mark_ok();
     }
     Ok(response)

@@ -33,9 +33,12 @@ use dynamo_preprocessor::parsing_options::apply_request_tool_call_parsing_option
 
 use super::{
     RouteDoc,
-    disconnect::{StreamErrorSignal, monitor_for_disconnects_with_activity_and_error_signal},
+    disconnect::{
+        StreamErrorSignal, monitor_for_disconnects_with_activity_and_error_signal,
+        request_cancelled,
+    },
     metrics::process_chat_response_and_observe_metrics as process_response_and_observe_metrics,
-    service_v2::{self, BackendErrorCheck},
+    service_v2,
 };
 use dynamo_discovery::types::Annotated;
 use dynamo_frontend_protocols::ValidateRequest;
@@ -65,7 +68,7 @@ use dynamo_model_card::request_template::{RequestTemplate, resolve_request_model
 use super::error::invalid_argument;
 use super::metadata::{attach_x_request_id, extract_metadata_from_http};
 use super::openai::{
-    get_or_create_request_id, mark_inflight_error, mark_response_error, warn_nvext_disabled,
+    cancelled_response, check_first_backend_event, get_or_create_request_id, warn_nvext_disabled,
 };
 use dynamo_error::http::{
     ClientErrorAction, SanitizedError, find_canonical_error_in_chain, http_action_for_error,
@@ -784,26 +787,30 @@ async fn anthropic_messages(
 
     let request_ctx = request.context();
     let engine_stream = engine.generate(request).await.map_err(|e| {
-        let mut mark_error = |error_type| {
-            mark_inflight_error(&mut inflight_guard, request_ctx.as_ref(), error_type);
-        };
         // Deadline is checked before overload so a chain carrying both markers
         // keeps the deadline outcome, matching the OpenAI surface: HTTP 429
         // (`rate_limit_error`) with a `Cancelled` metric label and no
         // rejection accounting.
-        if let Some(error) = dynamo_error::queue_deadline_error(e.as_ref()) {
+        let deadline = dynamo_error::queue_deadline_error(e.as_ref());
+        let rejected = deadline.is_none() && dynamo_error::request_was_rejected(e.as_ref());
+        if rejected {
+            state
+                .metrics_clone()
+                .inc_rejection(&model, dynamo_metrics::request::Endpoint::AnthropicMessages);
+        }
+        if let Some(response) = cancelled_response(&mut inflight_guard, request_ctx.as_ref()) {
+            return anthropic_backend_error_response(response);
+        }
+        if let Some(error) = deadline {
             dynamo_metrics::request::record_failure(error);
-            mark_error(ErrorType::Cancelled);
+            inflight_guard.mark_error(ErrorType::Cancelled);
             return anthropic_error_unrecorded(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limit_error",
                 dynamo_error::REQUEST_DEADLINE_EXCEEDED_MESSAGE,
             );
         }
-        let error = if dynamo_error::request_was_rejected(e.as_ref()) {
-            state
-                .metrics_clone()
-                .inc_rejection(&model, dynamo_metrics::request::Endpoint::AnthropicMessages);
+        let error = if rejected {
             AnthropicHandlerError::sanitized(
                 SanitizedError::Overloaded,
                 format!("{e:#}"),
@@ -818,7 +825,7 @@ async fn anthropic_messages(
         } else if let Some(error) = find_canonical_error_in_chain(e.as_ref())
             && let Some(response) = anthropic_semantic_error(error)
         {
-            mark_error(super::openai::metric_error_type_for_class(error.class()));
+            inflight_guard.mark_error(super::openai::metric_error_type_for_class(error.class()));
             return response;
         } else if dynamo_error::request_was_unavailable(e.as_ref()) {
             AnthropicHandlerError::sanitized(
@@ -833,8 +840,7 @@ async fn anthropic_messages(
                 ErrorType::Internal,
             )
         };
-        mark_error(error.metric_error_type.clone());
-        error.into_response()
+        error.into_marked_response(&mut inflight_guard)
     })?;
 
     let ctx = engine_stream.context();
@@ -1017,14 +1023,9 @@ async fn anthropic_messages(
     } else {
         // Non-streaming path: aggregate stream into single response
 
-        // Check first event for backend errors using the openai helper
-        let check = BackendErrorCheck::UntilFirstEvent;
-        let stream_with_check = super::openai::check_for_backend_error(engine_stream, check)
+        let stream_with_check = check_first_backend_event(engine_stream, &ctx, &mut inflight_guard)
             .await
-            .map_err(|error_response| {
-                mark_response_error(&mut inflight_guard, ctx.as_ref(), &error_response);
-                anthropic_backend_error_response(error_response)
-            })?;
+            .map_err(anthropic_backend_error_response)?;
 
         let mut http_queue_guard = Some(http_queue_guard);
         let stream = stream_with_check.inspect(move |response| {
@@ -1049,12 +1050,15 @@ async fn anthropic_messages(
             NvCreateChatCompletionResponse::from_annotated_stream(stream, aggregation_options)
                 .await
                 .map_err(|error| {
+                    if let Some(response) = cancelled_response(&mut inflight_guard, ctx.as_ref()) {
+                        return anthropic_backend_error_response(response);
+                    }
                     let error_type = if dynamo_error::request_was_cancelled(&error) {
                         dynamo_metrics::request::ErrorType::Cancelled
                     } else {
                         super::openai::metric_error_type_for_class(error.class())
                     };
-                    mark_inflight_error(&mut inflight_guard, ctx.as_ref(), error_type);
+                    inflight_guard.mark_error(error_type);
                     anthropic_non_streaming_aggregation_error(error)
                 })?;
 
@@ -1065,9 +1069,7 @@ async fn anthropic_messages(
         );
 
         inflight_guard.mark_ok();
-        // If the engine context was killed (client disconnect), the response was
-        // assembled but never delivered. Override to cancelled.
-        if ctx.is_killed() {
+        if request_cancelled(ctx.as_ref()) {
             inflight_guard.mark_error(ErrorType::Cancelled);
         }
 
@@ -1615,6 +1617,7 @@ pub(crate) fn unmatched_route_response(method: &Method, uri: &Uri) -> Response {
 
 #[cfg(test)]
 mod tests {
+    use super::service_v2::BackendErrorCheck;
     use super::*;
     use dynamo_frontend_protocols::nvext::parse_nvext;
 

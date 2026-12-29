@@ -281,13 +281,8 @@ async fn alias_request_routes_and_meters_under_primary_model(#[case] stop: bool)
 }
 
 #[rstest::rstest]
-#[case::live(false, MetricErrorType::Validation)]
-#[case::stopped(true, MetricErrorType::Cancelled)]
 #[tokio::test]
-async fn annotated_invalid_argument_returns_bad_request(
-    #[case] stop: bool,
-    #[case] expected: MetricErrorType,
-) {
+async fn annotated_invalid_argument_returns_bad_request(#[values(false, true)] stop: bool) {
     let service =
         TestService::start_with_engine(Arc::new(TestTranscriptionEngine { fail: true, stop }))
             .await;
@@ -301,7 +296,7 @@ async fn annotated_invalid_argument_returns_bad_request(
             &Endpoint::Transcriptions,
             &RequestType::Unary,
             &Status::Error,
-            &expected,
+            &MetricErrorType::Validation,
         ),
         1,
     );
@@ -370,7 +365,9 @@ async fn upload_too_large_for_the_request_plane_returns_payload_too_large() {
 #[case::empty(false)]
 #[case::after_item(true)]
 #[tokio::test]
+#[serial_test::serial(failure_metrics)]
 async fn client_disconnect_cancels_transcription(#[case] send_item: bool) {
+    let before = request_metrics::internal_failures();
     let engine = Arc::new(LongRunningTranscriptionEngine {
         send_item,
         ..Default::default()
@@ -395,5 +392,6 @@ async fn client_disconnect_cancels_transcription(#[case] send_item: bool) {
         RequestType::Unary,
     )
     .await;
+    assert_eq!(request_metrics::internal_failures(), before);
     service.shutdown().await;
 }

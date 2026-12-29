@@ -38,3 +38,21 @@ pub async fn assert_cancelled(
     );
     assert_eq!(metrics.get_inflight_count(model), 0);
 }
+
+/// Semantic failures are process-wide. Measure the same class as the
+/// DynamoRequestFailures alert, regardless of the worker's reason code.
+pub fn internal_failures() -> u64 {
+    use prometheus::core::Collector;
+    dynamo_metrics::request::DYNAM_FAILURES_TOTAL
+        .collect()
+        .iter()
+        .flat_map(|family| family.get_metric())
+        .filter(|metric| {
+            metric
+                .get_label()
+                .iter()
+                .any(|label| label.name() == "class" && label.value() == "Internal")
+        })
+        .map(|metric| metric.get_counter().value() as u64)
+        .sum()
+}

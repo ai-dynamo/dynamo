@@ -2852,11 +2852,14 @@ async fn test_anthropic_pre_commit_disconnect_is_metered_as_cancelled() {
     task.await.unwrap();
 }
 
-/// A non-streaming response assembled after the client hung up is never
-/// delivered, so it is metered as a cancellation, as chat and Responses do.
+/// A disconnected unary request must release its guard even if the worker
+/// never returns the first event.
+#[rstest::rstest]
+#[case::eof(OnKill::EndStream)]
+#[case::pending(OnKill::StayPending)]
 #[tokio::test]
-async fn test_anthropic_unary_disconnect_is_metered_as_cancelled() {
-    let engine = Arc::new(SilentEngine::new(OnKill::EndStream));
+async fn test_anthropic_unary_disconnect_is_metered_as_cancelled(#[case] on_kill: OnKill) {
+    let engine = Arc::new(SilentEngine::new(on_kill));
     let (port, metrics, cancel_token, task) =
         start_anthropic_first_event_service(engine.clone()).await;
 
@@ -2875,14 +2878,11 @@ async fn test_anthropic_unary_disconnect_is_metered_as_cancelled() {
     assert!(request_task.await.unwrap_err().is_cancelled());
     engine.wait_for_cancellation().await;
 
-    wait_for_counter(
+    request_metrics::assert_cancelled(
         &metrics,
         DELAYED_ERROR_MODEL,
-        &Endpoint::AnthropicMessages,
-        &RequestType::Unary,
-        &Status::Error,
-        &ErrorType::Cancelled,
-        1,
+        Endpoint::AnthropicMessages,
+        RequestType::Unary,
     )
     .await;
 
@@ -2952,11 +2952,6 @@ async fn assert_pre_commit_disconnect_is_recorded_once(on_kill: OnKill) {
         1,
     )
     .await;
-    // The request counter moves when the handler's guard drops; a second
-    // disconnect, if the handler produced one, is recorded by the connection
-    // monitor task after that. Give it a scheduling window so the assertions
-    // below can see it.
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
     assert_eq!(
         metrics.get_client_disconnect_count(),
@@ -3398,6 +3393,34 @@ async fn disconnect_audio_speech(
 
 #[tokio::test]
 async fn test_audio_speech_disconnect_before_first_chunk_cancels_engine() {
+    // Other HTTP tests in this binary intentionally increment the process-wide counter.
+    const CHILD: &str = "DYNAMO_SPEECH_FAILURE_COUNTER_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = timeout(
+            std::time::Duration::from_secs(15),
+            tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "test_audio_speech_disconnect_before_first_chunk_cancels_engine",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+            "isolated test failed: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let before = request_metrics::internal_failures();
     let metrics = disconnect_audio_speech("pcm", "b64_json", None).await;
     request_metrics::assert_cancelled(
         &metrics,
@@ -3406,6 +3429,11 @@ async fn test_audio_speech_disconnect_before_first_chunk_cancels_engine() {
         RequestType::Stream,
     )
     .await;
+    assert_eq!(
+        request_metrics::internal_failures(),
+        before,
+        "a hangup must not raise a backend failure"
+    );
 }
 
 #[rstest::rstest]
@@ -3670,8 +3698,8 @@ impl
 #[rstest::rstest]
 #[case::stream("wav", RequestType::Stream, false, ErrorType::Validation)]
 #[case::unary("mp3", RequestType::Unary, false, ErrorType::Validation)]
-#[case::stopped("mp3", RequestType::Unary, true, ErrorType::Cancelled)]
-#[case::stopped_stream("pcm", RequestType::Stream, true, ErrorType::Cancelled)]
+#[case::stopped("mp3", RequestType::Unary, true, ErrorType::Validation)]
+#[case::stopped_stream("pcm", RequestType::Stream, true, ErrorType::Validation)]
 #[tokio::test]
 async fn test_audio_speech_failed_status_metrics(
     #[case] format: &str,
@@ -4235,11 +4263,14 @@ impl AsyncEngine<SingleIn<NvCreateVideoRequest>, ManyOut<Annotated<NvVideosRespo
     }
 }
 
-/// The frontend owns the `seconds`, `nvext.fps`, and
-/// `nvext.num_inference_steps` lower bounds. A value below 1 returns a 400
-/// that states the rule. The engine does not see the request.
-#[tokio::test]
-async fn test_videos_non_positive_counts_return_400() {
+async fn start_video_service(
+    engine: dynamo_discovery::types::openai::videos::OpenAIVideosStreamingEngine,
+) -> (
+    u16,
+    Arc<Metrics>,
+    CancellationToken,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
     let (listener, port) = bind_random_port().await;
     let service = HttpService::builder().port(port).build().unwrap();
     service
@@ -4249,15 +4280,86 @@ async fn test_videos_non_positive_counts_return_400() {
     service
         .state_clone()
         .manager()
-        .add_videos_model(
-            "video-model",
-            card.mdcsum(),
-            Arc::new(UncalledVideosEngine {}),
-        )
+        .add_videos_model("video-model", card.mdcsum(), engine)
         .unwrap();
+    let metrics = service.state_clone().metrics_clone();
     let token = CancellationToken::new();
     let task = service.spawn_with_listener(token.clone(), listener).await;
     wait_for_service_ready(port).await;
+
+    (port, metrics, token, task)
+}
+
+struct EofVideosEngine {
+    kill: bool,
+}
+
+#[async_trait]
+impl AsyncEngine<SingleIn<NvCreateVideoRequest>, ManyOut<Annotated<NvVideosResponse>>, Error>
+    for EofVideosEngine
+{
+    async fn generate(
+        &self,
+        request: SingleIn<NvCreateVideoRequest>,
+    ) -> Result<ManyOut<Annotated<NvVideosResponse>>, Error> {
+        let ctx = request.context();
+        let producer = ctx.clone();
+        let kill = self.kill;
+        let stream = futures::stream::poll_fn(move |_| {
+            if kill {
+                producer.kill();
+            } else {
+                producer.stop_generating();
+            }
+            std::task::Poll::Ready(None)
+        });
+        Ok(ResponseStream::new(Box::pin(stream), ctx))
+    }
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn test_mjpeg_eof_in_the_same_poll_as_stop_or_kill(#[values(false, true)] kill: bool) {
+    let (port, metrics, token, task) =
+        start_video_service(Arc::new(EofVideosEngine { kill })).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://localhost:{port}/v1/videos/stream"))
+        .json(&serde_json::json!({"model": "video-model", "prompt": "cat"}))
+        .timeout(std::time::Duration::from_secs(5))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.bytes().await.unwrap().is_empty());
+    if kill {
+        request_metrics::assert_cancelled(
+            &metrics,
+            "video-model",
+            Endpoint::Videos,
+            RequestType::Stream,
+        )
+        .await;
+    } else {
+        compare_counter(
+            &metrics,
+            "video-model",
+            &Endpoint::Videos,
+            &RequestType::Stream,
+            &Status::Success,
+            &ErrorType::None,
+            1,
+        );
+        assert_eq!(metrics.get_inflight_count("video-model"), 0);
+    }
+    stop_http_service(token, task).await;
+}
+
+/// The frontend owns the `seconds`, `nvext.fps`, and
+/// `nvext.num_inference_steps` lower bounds. A value below 1 returns a 400
+/// that states the rule. The engine does not see the request.
+#[tokio::test]
+async fn test_videos_non_positive_counts_return_400() {
+    let (port, _, token, task) = start_video_service(Arc::new(UncalledVideosEngine {})).await;
 
     for (body, rule) in [
         (

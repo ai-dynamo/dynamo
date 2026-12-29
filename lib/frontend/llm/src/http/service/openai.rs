@@ -45,6 +45,7 @@ use super::{
     disconnect::{
         StreamErrorSignal, monitor_for_disconnects_with_activity_and_error_signal,
         monitor_for_disconnects_with_error_signal, monitor_for_responses_disconnects,
+        request_cancelled,
     },
     error::invalid_argument,
     metadata::{attach_x_request_id, extract_metadata_from_http},
@@ -547,26 +548,30 @@ pub(super) fn extract_error_type_from_response(response: &ErrorResponse) -> Erro
         .unwrap_or_else(|| classify_error_for_metrics(response.0))
 }
 
-/// A detached worker can return an error while unwinding after a stop or kill.
-/// Keep cancellation in the metrics without changing the HTTP response.
-pub(super) fn mark_inflight_error(
+/// Rendering the original error can increment `failures_total` even if no
+/// response is delivered. Use the unrecorded 499 for a closed connection.
+pub(super) fn cancelled_response(
     guard: &mut InflightGuard,
     ctx: &dyn AsyncEngineContext,
-    error_type: ErrorType,
-) {
-    guard.mark_error(if ctx.is_stopped() {
-        ErrorType::Cancelled
-    } else {
-        error_type
-    });
+) -> Option<ErrorResponse> {
+    if !request_cancelled(ctx) {
+        return None;
+    }
+    guard.mark_error(ErrorType::Cancelled);
+    Some(ErrorMessage::client_disconnected())
 }
 
-pub(super) fn mark_response_error(
+pub(super) fn request_error(
     guard: &mut InflightGuard,
     ctx: &dyn AsyncEngineContext,
-    response: &ErrorResponse,
-) {
-    mark_inflight_error(guard, ctx, extract_error_type_from_response(response));
+    render: impl FnOnce() -> ErrorResponse,
+) -> ErrorResponse {
+    if let Some(response) = cancelled_response(guard, ctx) {
+        return response;
+    }
+    let response = render();
+    guard.mark_error(extract_error_type_from_response(&response));
+    response
 }
 
 fn responses_conversion_error_response(error: anyhow::Error) -> ErrorResponse {
@@ -1817,10 +1822,9 @@ async fn completions_single(
                 .metrics_clone()
                 .inc_rejection(&model, dynamo_metrics::request::Endpoint::Completions);
         }
-        let err_response =
-            engine_error_response(e, runtime_lora.is_some(), "Failed to generate completions");
-        mark_response_error(&mut inflight_guard, request_ctx.as_ref(), &err_response);
-        err_response
+        request_error(&mut inflight_guard, request_ctx.as_ref(), || {
+            engine_error_response(e, runtime_lora.is_some(), "Failed to generate completions")
+        })
     })?;
     drop(nvtx_generate);
 
@@ -1928,13 +1932,7 @@ async fn completions_single(
         // Preserve typed backend errors before the completions aggregator turns
         // them into strings. In particular, Python ValueError/TypeError arrives
         // as Backend(InvalidArgument) and must remain an HTTP 400.
-        let stream = check_for_backend_error(stream, BackendErrorCheck::UntilFirstEvent)
-            .await
-            .map_err(|error_response| {
-                tracing::error!(request_id, "Backend error detected: {:?}", error_response);
-                mark_response_error(&mut inflight_guard, ctx.as_ref(), &error_response);
-                error_response
-            })?;
+        let stream = check_first_backend_event(stream, &ctx, &mut inflight_guard).await?;
 
         // Spans the whole fold, so it includes worker time.
         let _nvtx_aggregate =
@@ -1942,18 +1940,16 @@ async fn completions_single(
         let response = NvCreateCompletionResponse::from_annotated_stream(stream, parsing_options)
             .await
             .map_err(|e| {
-                let err_response = non_streaming_aggregation_error_response(
-                    e,
-                    &format!("Failed to fold completions stream for {request_id}"),
-                );
-                mark_response_error(&mut inflight_guard, ctx.as_ref(), &err_response);
-                err_response
+                request_error(&mut inflight_guard, ctx.as_ref(), || {
+                    non_streaming_aggregation_error_response(
+                        e,
+                        &format!("Failed to fold completions stream for {request_id}"),
+                    )
+                })
             })?;
 
         inflight_guard.mark_ok();
-        // If the engine context was killed (client disconnect), the response was
-        // assembled but never delivered. Override to cancelled.
-        if ctx.is_killed() {
+        if request_cancelled(ctx.as_ref()) {
             inflight_guard.mark_error(ErrorType::Cancelled);
         }
         Ok(Json(response).into_response())
@@ -2177,10 +2173,9 @@ async fn completions_batch(
                     .metrics_clone()
                     .inc_rejection(&model, dynamo_metrics::request::Endpoint::Completions);
             }
-            let err_response =
-                engine_error_response(e, runtime_lora.is_some(), "Failed to generate completions");
-            mark_response_error(&mut inflight_guard, parent_ctx.as_ref(), &err_response);
-            err_response
+            request_error(&mut inflight_guard, parent_ctx.as_ref(), || {
+                engine_error_response(e, runtime_lora.is_some(), "Failed to generate completions")
+            })
         })?;
         drop(nvtx_generate);
 
@@ -2319,18 +2314,16 @@ async fn completions_batch(
         let response = NvCreateCompletionResponse::from_annotated_stream(stream, parsing_options)
             .await
             .map_err(|e| {
-                let err_response = non_streaming_aggregation_error_response(
-                    e,
-                    &format!("Failed to fold completions stream for {request_id}"),
-                );
-                mark_response_error(&mut inflight_guard, ctx.as_ref(), &err_response);
-                err_response
+                request_error(&mut inflight_guard, ctx.as_ref(), || {
+                    non_streaming_aggregation_error_response(
+                        e,
+                        &format!("Failed to fold completions stream for {request_id}"),
+                    )
+                })
             })?;
 
         inflight_guard.mark_ok();
-        // If the engine context was killed (client disconnect), the response was
-        // assembled but never delivered. Override to cancelled.
-        if ctx.is_killed() {
+        if request_cancelled(ctx.as_ref()) {
             inflight_guard.mark_error(ErrorType::Cancelled);
         }
         Ok(Json(response).into_response())
@@ -3871,6 +3864,27 @@ where
     result
 }
 
+/// Check the first event before aggregating a unary response or sending audio.
+pub(super) async fn check_first_backend_event<T>(
+    stream: impl futures::Stream<Item = Annotated<T>> + Send + 'static,
+    ctx: &Arc<dyn AsyncEngineContext>,
+    guard: &mut InflightGuard,
+) -> Result<BackendResponseStream<T>, ErrorResponse>
+where
+    T: serde::Serialize + Send + 'static,
+{
+    until_client_disconnects(
+        check_for_backend_error_info(stream, BackendErrorCheck::UntilFirstEvent),
+        ctx,
+    )
+    .await
+    .inspect_err(|response| {
+        log_pre_commit_error(guard.request_id(), response);
+        guard.mark_error(extract_error_type_from_response(response));
+    })
+}
+
+#[cfg(test)]
 pub(super) async fn check_for_backend_error<T>(
     stream: impl futures::Stream<Item = Annotated<T>> + Send + 'static,
     check: BackendErrorCheck,
@@ -3886,28 +3900,20 @@ where
 /// Abandon `check` if the client disconnects before it resolves, and discard a
 /// result that resolved after the disconnect.
 ///
-/// Route handlers run in a detached `tokio::spawn`, so a handler outlives the
-/// connection that asked for it. Without this, a disconnect during the
-/// pre-commit wait is recorded twice: once when the armed connection handle
-/// drops, and again when the finished response — built for a client that is
-/// already gone — is dropped unpolled with its stream handle armed. Ending the
-/// wait keeps it inside the lifetime of its connection.
-///
-/// The kill also wins when `check` resolves in the same poll. A backend that
-/// ends or fails its stream once its context is killed resolves the check
-/// right then, and that result is a response for a closed connection: an `Ok`
-/// would arm a stream handle nobody polls, and an `Err` would meter a client
-/// hangup as whatever the backend said on its way out. So a result is
-/// returned only while the connection is still open.
+/// A detached handler must release its guard even if a killed backend never
+/// sends an event. A backend that *does* wake up can return an error or EOF in
+/// that same poll. Check the context again before recording any failure.
 pub(super) async fn until_client_disconnects<T>(
     check: impl std::future::Future<Output = Result<T, BackendErrorInfo>>,
     ctx: &Arc<dyn AsyncEngineContext>,
 ) -> Result<T, ErrorResponse> {
     let result = tokio::select! {
+        // Give a worker woken by the kill its final poll before dropping it.
+        biased;
         result = check => result,
         () = ctx.killed() => return Err(ErrorMessage::client_disconnected()),
     };
-    if ctx.is_killed() {
+    if request_cancelled(ctx.as_ref()) {
         return Err(ErrorMessage::client_disconnected());
     }
     result.map_err(|error| backend_error_response(error, true))
@@ -3943,7 +3949,7 @@ fn non_streaming_aggregation_error_response(
 
 /// Convert a `BackendErrorInfo` from `extract_backend_error_if_present` into the
 /// wire `ErrorResponse`. Shared between the non-streaming preflight
-/// (`check_for_backend_error`) and the streaming preflight so both paths speak
+/// (`check_first_backend_event`) and the streaming preflight so both paths speak
 /// the same sanitization + status contract to the client.
 ///
 /// The streaming counterpart of [`ErrorMessage::from_http_error`], and it must
@@ -4945,10 +4951,9 @@ async fn chat_completions(
                 .metrics_clone()
                 .inc_rejection(&model, dynamo_metrics::request::Endpoint::ChatCompletions);
         }
-        let err_response =
-            engine_error_response(e, runtime_lora.is_some(), "Failed to generate completions");
-        mark_response_error(&mut inflight_guard, request_ctx.as_ref(), &err_response);
-        err_response
+        request_error(&mut inflight_guard, request_ctx.as_ref(), || {
+            engine_error_response(e, runtime_lora.is_some(), "Failed to generate completions")
+        })
     })?;
     drop(nvtx_generate);
 
@@ -5168,7 +5173,7 @@ async fn chat_completions(
             }
             if let Some(outcome) = terminal_outcome_for_stream_error(&monitor_error_signal) {
                 terminal.finish(outcome);
-            } else if ctx.is_stopped() || ctx.is_killed() {
+            } else if request_cancelled(ctx.as_ref()) {
                 terminal.finish(TerminalOutcome::Cancelled);
             } else {
                 terminal.finish(TerminalOutcome::Success);
@@ -5198,13 +5203,7 @@ async fn chat_completions(
         });
 
         // Check first event for backend errors before aggregating (non-streaming only)
-        let stream = check_for_backend_error(stream, BackendErrorCheck::UntilFirstEvent)
-            .await
-            .map_err(|error_response| {
-                tracing::error!(request_id, "Backend error detected: {:?}", error_response);
-                mark_response_error(&mut inflight_guard, ctx.as_ref(), &error_response);
-                error_response
-            })?;
+        let stream = check_first_backend_event(stream, &ctx, &mut inflight_guard).await?;
 
         // Spans the whole fold, so it includes worker time; the per-token frontend
         // cost on this path is not separable from the wait for the next token.
@@ -5213,34 +5212,32 @@ async fn chat_completions(
             NvCreateChatCompletionResponse::from_annotated_stream(stream, parsing_options.clone())
                 .await
                 .map_err(|e| {
-                    let err_response = non_streaming_aggregation_error_response(
-                        e,
-                        "Failed to parse chat completion response",
-                    );
-                    mark_response_error(&mut inflight_guard, ctx.as_ref(), &err_response);
-                    err_response
+                    request_error(&mut inflight_guard, ctx.as_ref(), || {
+                        non_streaming_aggregation_error_response(
+                            e,
+                            "Failed to parse chat completion response",
+                        )
+                    })
                 })?;
 
         custom_tools
             .project_response(&mut response)
             .map_err(|error| {
-                let response = ErrorMessage::from_anyhow(error, "Invalid custom tool output");
-                mark_response_error(&mut inflight_guard, ctx.as_ref(), &response);
-                response
+                request_error(&mut inflight_guard, ctx.as_ref(), || {
+                    ErrorMessage::from_anyhow(error, "Invalid custom tool output")
+                })
             })?;
 
         if let Some(allowlist) = allowed_tools {
             allowlist.validate_response(&response).map_err(|error| {
-                let response = ErrorMessage::from_anyhow(error, "Invalid tool call output");
-                mark_response_error(&mut inflight_guard, ctx.as_ref(), &response);
-                response
+                request_error(&mut inflight_guard, ctx.as_ref(), || {
+                    ErrorMessage::from_anyhow(error, "Invalid tool call output")
+                })
             })?;
         }
 
         inflight_guard.mark_ok();
-        // If the engine context was killed (client disconnect), the response was
-        // assembled but never delivered. Override to cancelled.
-        if ctx.is_killed() {
+        if request_cancelled(ctx.as_ref()) {
             inflight_guard.mark_error(ErrorType::Cancelled);
             terminal.finish(TerminalOutcome::Cancelled);
         } else {
@@ -5892,9 +5889,9 @@ async fn responses(
                 .metrics_clone()
                 .inc_rejection(&model, dynamo_metrics::request::Endpoint::Responses);
         }
-        let err_response = ErrorMessage::from_anyhow(e, "Failed to generate completions");
-        mark_response_error(&mut inflight_guard, request_ctx.as_ref(), &err_response);
-        err_response
+        request_error(&mut inflight_guard, request_ctx.as_ref(), || {
+            ErrorMessage::from_anyhow(e, "Failed to generate completions")
+        })
     })?;
 
     // Capture the context to cancel the stream if the client disconnects
@@ -6056,45 +6053,36 @@ async fn responses(
         });
 
         // Check first event for backend errors before aggregating (non-streaming only)
-        let stream = check_for_backend_error(stream, BackendErrorCheck::UntilFirstEvent)
-            .await
-            .map_err(|error_response| {
-                tracing::error!(request_id, "Backend error detected: {:?}", error_response);
-                mark_response_error(&mut inflight_guard, ctx.as_ref(), &error_response);
-                error_response
-            })?;
+        let stream = check_first_backend_event(stream, &ctx, &mut inflight_guard).await?;
 
         let response =
             NvCreateChatCompletionResponse::from_annotated_stream(stream, parsing_options.clone())
                 .await
                 .map_err(|e| {
-                    let err_response = non_streaming_aggregation_error_response(
-                        e,
-                        "Failed to fold responses stream",
-                    );
-                    mark_response_error(&mut inflight_guard, ctx.as_ref(), &err_response);
-                    err_response
+                    request_error(&mut inflight_guard, ctx.as_ref(), || {
+                        non_streaming_aggregation_error_response(
+                            e,
+                            "Failed to fold responses stream",
+                        )
+                    })
                 })?;
 
         // Convert NvCreateChatCompletionResponse --> NvResponse
         let response: NvResponse =
             chat_completion_to_response(response, &response_params, responses_ctx.as_ref())
                 .map_err(|e| {
-                    tracing::error!(
-                        request_id,
-                        "Failed to convert NvCreateChatCompletionResponse to NvResponse: {:?}",
-                        e
-                    );
-                    let err_response =
-                        ErrorMessage::internal_server_error("Failed to convert internal response");
-                    mark_response_error(&mut inflight_guard, ctx.as_ref(), &err_response);
-                    err_response
+                    request_error(&mut inflight_guard, ctx.as_ref(), || {
+                        tracing::error!(
+                            request_id,
+                            "Failed to convert NvCreateChatCompletionResponse to NvResponse: {:?}",
+                            e
+                        );
+                        ErrorMessage::internal_server_error("Failed to convert internal response")
+                    })
                 })?;
 
         inflight_guard.mark_ok();
-        // If the engine context was killed (client disconnect), the response was
-        // assembled but never delivered. Override to cancelled.
-        if ctx.is_killed() {
+        if request_cancelled(ctx.as_ref()) {
             inflight_guard.mark_error(ErrorType::Cancelled);
         }
 
@@ -7146,29 +7134,30 @@ async fn video_stream(
         Some(Ok::<Bytes, std::convert::Infallible>(Bytes::from(chunk)))
     });
 
-    // Arm the stream handle and monitor for client disconnects or context cancellation.
-    // inflight.mark_ok() is deferred until the stream ends naturally. If the stream is
-    // dropped early (client disconnect), the armed stream_handle signals the connection
-    // monitor, which cancels the engine context.
+    // A dropped body or a kill during the final poll is a cancellation.
+    inflight.mark_error(ErrorType::Cancelled);
     stream_handle.arm();
     let monitored_stream = async_stream::stream! {
         tokio::pin!(mjpeg_stream);
+        let killed = ctx.killed();
+        tokio::pin!(killed);
         loop {
             tokio::select! {
                 frame = mjpeg_stream.next() => {
                     match frame {
                         Some(item) => yield item,
                         None => {
-                            // Stream ended naturally: mark inflight OK and disarm the handle.
-                            inflight.mark_ok();
+                            if !request_cancelled(ctx.as_ref()) {
+                                inflight.mark_ok();
+                            }
                             stream_handle.disarm();
                             break;
                         }
                     }
                 }
-                _ = ctx.stopped() => {
-                    tracing::trace!("Context stopped; breaking MJPEG stream");
-                    inflight.mark_error(ErrorType::Cancelled);
+                _ = &mut killed => {
+                    tracing::trace!("Context killed; breaking MJPEG stream");
+                    stream_handle.disarm();
                     break;
                 }
             }
@@ -7339,6 +7328,16 @@ async fn handler_audio_speech(
     response
 }
 
+// After the first audio chunk, a worker error can win the biased select
+// in the same poll as ctx.stopped(). Match the stop branch in that case.
+fn mark_speech_stream_error(inflight: &mut InflightGuard, ctx: &dyn AsyncEngineContext) {
+    inflight.mark_error(if ctx.is_stopped() || ctx.is_client_disconnected() {
+        ErrorType::Cancelled
+    } else {
+        ErrorType::Internal
+    });
+}
+
 async fn audio_speech(
     state: Arc<service_v2::State>,
     request: Context<NvCreateAudioSpeechRequest>,
@@ -7374,16 +7373,12 @@ async fn audio_speech(
                 .metrics_clone()
                 .inc_rejection(&metric_model, dynamo_metrics::request::Endpoint::Audios);
         }
-        let err_response = ErrorMessage::from_anyhow(e, "Failed to generate audio");
-        mark_response_error(&mut inflight, ctx.as_ref(), &err_response);
-        err_response
+        request_error(&mut inflight, ctx.as_ref(), || {
+            ErrorMessage::from_anyhow(e, "Failed to generate audio")
+        })
     })?;
 
-    let stream = check_for_backend_error(stream, BackendErrorCheck::UntilFirstEvent)
-        .await
-        .inspect_err(|error_response| {
-            mark_response_error(&mut inflight, ctx.as_ref(), error_response);
-        })?;
+    let stream = check_first_backend_event(stream, &ctx, &mut inflight).await?;
 
     let mut http_queue_guard = Some(http_queue_guard);
     let stream = stream.inspect(move |response| {
@@ -7397,26 +7392,28 @@ async fn audio_speech(
     if streams_audio_chunks {
         let mut stream = Box::pin(stream);
         let first_response = loop {
-            let Some(annotated) = stream.next().await else {
-                let err_response = ErrorMessage::internal_server_error(
-                    "Audio stream ended without producing data",
-                );
-                mark_response_error(&mut inflight, ctx.as_ref(), &err_response);
-                return Err(err_response);
+            let item = stream.next().await;
+            if request_cancelled(ctx.as_ref()) {
+                return Err(ErrorMessage::client_disconnected());
+            }
+            let Some(annotated) = item else {
+                return Err(request_error(&mut inflight, ctx.as_ref(), || {
+                    ErrorMessage::internal_server_error("Audio stream ended without producing data")
+                }));
             };
             let annotated = annotated.ok().map_err(|e| {
-                let err_response = ErrorMessage::internal_server_error_with_details(
-                    "Audio stream failed before producing data",
-                    e.to_string(),
-                );
-                mark_response_error(&mut inflight, ctx.as_ref(), &err_response);
-                err_response
+                request_error(&mut inflight, ctx.as_ref(), || {
+                    ErrorMessage::internal_server_error_with_details(
+                        "Audio stream failed before producing data",
+                        e.to_string(),
+                    )
+                })
             })?;
             let Some(response) = annotated.data else {
                 continue;
             };
             if response.status == "failed" {
-                mark_inflight_error(&mut inflight, ctx.as_ref(), ErrorType::Validation);
+                inflight.mark_error(ErrorType::Validation);
                 return Ok((StatusCode::BAD_REQUEST, Json(response)).into_response());
             }
             if !response.data.is_empty() {
@@ -7430,18 +7427,14 @@ async fn audio_speech(
             .map(|audio| audio_content_type(&audio.output_format))
             .unwrap_or("audio/wav");
         let first_chunks = decode_audio_chunks(&first_response).map_err(|e| {
-            let err_response = ErrorMessage::internal_server_error_with_details(
-                "Failed to decode audio stream",
-                e,
-            );
-            mark_response_error(&mut inflight, ctx.as_ref(), &err_response);
-            err_response
+            request_error(&mut inflight, ctx.as_ref(), || {
+                ErrorMessage::internal_server_error_with_details("Failed to decode audio stream", e)
+            })
         })?;
         if first_chunks.is_empty() {
-            let err_response =
-                ErrorMessage::internal_server_error("Audio response did not contain data");
-            mark_response_error(&mut inflight, ctx.as_ref(), &err_response);
-            return Err(err_response);
+            return Err(request_error(&mut inflight, ctx.as_ref(), || {
+                ErrorMessage::internal_server_error("Audio response did not contain data")
+            }));
         }
 
         stream_handle.arm();
@@ -7459,7 +7452,7 @@ async fn audio_speech(
                     item = stream.next() => {
                         let Some(annotated) = item else {
                             // A ready EOF can win the select even after a disconnect.
-                            if !ctx.is_killed() {
+                            if !request_cancelled(ctx.as_ref()) {
                                 inflight.mark_ok();
                             }
                             stream_handle.disarm();
@@ -7468,7 +7461,7 @@ async fn audio_speech(
                         let annotated = match annotated.ok() {
                             Ok(annotated) => annotated,
                             Err(e) => {
-                                mark_inflight_error(&mut inflight, ctx.as_ref(), ErrorType::Internal);
+                                mark_speech_stream_error(&mut inflight, ctx.as_ref());
                                 stream_handle.disarm();
                                 yield Err(std::io::Error::other(e.to_string()));
                                 break;
@@ -7478,7 +7471,7 @@ async fn audio_speech(
                             continue;
                         };
                         if response.status == "failed" {
-                            mark_inflight_error(&mut inflight, ctx.as_ref(), ErrorType::Internal);
+                            mark_speech_stream_error(&mut inflight, ctx.as_ref());
                             stream_handle.disarm();
                             yield Err(std::io::Error::other(
                                 response.error.unwrap_or_else(|| "Audio generation failed".to_string())
@@ -7492,7 +7485,7 @@ async fn audio_speech(
                                 }
                             }
                             Err(e) => {
-                                mark_inflight_error(&mut inflight, ctx.as_ref(), ErrorType::Internal);
+                                mark_speech_stream_error(&mut inflight, ctx.as_ref());
                                 stream_handle.disarm();
                                 yield Err(std::io::Error::other(e));
                                 break;
@@ -7522,15 +7515,16 @@ async fn audio_speech(
     let response = NvAudioSpeechResponse::from_annotated_stream(stream)
         .await
         .map_err(|e| {
-            let err_response =
-                ErrorMessage::from_anyhow(anyhow::Error::new(e), "Failed to fold audio stream");
-            mark_response_error(&mut inflight, ctx.as_ref(), &err_response);
-            err_response
+            request_error(&mut inflight, ctx.as_ref(), || {
+                ErrorMessage::from_anyhow(anyhow::Error::new(e), "Failed to fold audio stream")
+            })
         })?;
 
     if response.status == "failed" {
         let response = (StatusCode::BAD_REQUEST, Json(response)).into_response();
-        mark_inflight_error(&mut inflight, ctx.as_ref(), ErrorType::Validation);
+        if !request_cancelled(ctx.as_ref()) {
+            inflight.mark_error(ErrorType::Validation);
+        }
         return Ok(response);
     }
 
@@ -7541,18 +7535,17 @@ async fn audio_speech(
             .map(|audio| audio_content_type(&audio.output_format))
             .unwrap_or("audio/wav");
         let chunks = decode_audio_chunks(&response).map_err(|e| {
-            let err_response = ErrorMessage::internal_server_error_with_details(
-                "Failed to decode audio response",
-                e,
-            );
-            mark_response_error(&mut inflight, ctx.as_ref(), &err_response);
-            err_response
+            request_error(&mut inflight, ctx.as_ref(), || {
+                ErrorMessage::internal_server_error_with_details(
+                    "Failed to decode audio response",
+                    e,
+                )
+            })
         })?;
         if chunks.is_empty() {
-            let err_response =
-                ErrorMessage::internal_server_error("Audio response did not contain data");
-            mark_response_error(&mut inflight, ctx.as_ref(), &err_response);
-            return Err(err_response);
+            return Err(request_error(&mut inflight, ctx.as_ref(), || {
+                ErrorMessage::internal_server_error("Audio response did not contain data")
+            }));
         }
 
         let content_length = chunks.iter().map(Bytes::len).sum();
@@ -7565,19 +7558,19 @@ async fn audio_speech(
             .header("content-length", content_length.to_string())
             .body(Body::from(audio_bytes))
             .map_err(|e| {
-                let err_response = ErrorMessage::internal_server_error_with_details(
-                    "Failed to build audio response",
-                    e.to_string(),
-                );
-                mark_response_error(&mut inflight, ctx.as_ref(), &err_response);
-                err_response
+                request_error(&mut inflight, ctx.as_ref(), || {
+                    ErrorMessage::internal_server_error_with_details(
+                        "Failed to build audio response",
+                        e.to_string(),
+                    )
+                })
             })?
     } else {
         Json(response).into_response()
     };
 
     // A graceful stop can still deliver a complete response. A kill cannot.
-    if !ctx.is_killed() {
+    if !request_cancelled(ctx.as_ref()) {
         inflight.mark_ok();
     }
     Ok(response)

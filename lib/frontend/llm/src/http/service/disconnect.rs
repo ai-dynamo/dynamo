@@ -37,6 +37,12 @@ use dynamo_runtime::error::{DynamoError, ErrorClass};
 
 use dynamo_runtime::config::environment_names::llm::DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS as BACKEND_STREAM_TIMEOUT_ENV;
 
+/// A soft stop also accompanies real worker errors. A disconnect, on the
+/// other hand, is visible even while a kill is propagating through a batch.
+pub(super) fn request_cancelled(ctx: &dyn AsyncEngineContext) -> bool {
+    ctx.is_killed() || ctx.is_client_disconnected()
+}
+
 /// Read the transport inactivity timeout. Unset and zero disable it.
 pub(super) fn backend_stream_inactivity() -> Option<Duration> {
     std::env::var(BACKEND_STREAM_TIMEOUT_ENV)
@@ -567,6 +573,10 @@ fn monitor_for_disconnects_with_timeout_error_and_keep_alive(
                         None => {
                             if let Some(error_type) = inflight_guard.signaled_error_type() {
                                 inflight_guard.mark_error(error_type);
+                            } else if request_cancelled(context.as_ref()) {
+                                // The producer can kill the context in the poll that returns EOF.
+                                stream_handle.disarm();
+                                break;
                             } else {
                                 inflight_guard.mark_ok();
                             }
@@ -582,7 +592,8 @@ fn monitor_for_disconnects_with_timeout_error_and_keep_alive(
                     }
                 }
                 _ = &mut killed => {
-                    // Client disconnects kill the context; graceful stops keep draining.
+                    // The producer can also kill the context with the client still connected.
+                    stream_handle.disarm();
                     inflight_guard.mark_error(ErrorType::Cancelled);
                     // Token counts (input_tokens, output_tokens) are recorded on
                     // the enclosing span by ResponseMetricCollector::Drop.
@@ -657,6 +668,7 @@ mod tests {
         killed_polls: AtomicUsize,
         killed: std::sync::atomic::AtomicBool,
         track_kill: bool,
+        parent: Option<std::sync::Weak<Controller>>,
     }
 
     impl MockContext {
@@ -680,6 +692,10 @@ mod tests {
         fn stop(&self) {}
         fn stop_generating(&self) {}
         fn kill(&self) {
+            if let Some(parent) = &self.parent {
+                // A batch sibling can report an error as soon as this child wakes.
+                assert!(parent.upgrade().unwrap().is_client_disconnected());
+            }
             if self.track_kill {
                 self.killed.store(true, std::sync::atomic::Ordering::SeqCst);
             }
@@ -866,6 +882,36 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn killed_sse_eof_in_the_same_poll_is_cancelled() {
+        let model = "killed-eof";
+        let (metrics, guard, _, handle) = setup_test(model, "req-killed-eof");
+        let context = Arc::new(Controller::default());
+        let producer = context.clone();
+        let source = futures::stream::poll_fn(move |_| {
+            producer.kill();
+            std::task::Poll::Ready(None)
+        });
+        let monitored = monitor_for_disconnects_with_timeout(source, context, guard, handle, None);
+        let body = tokio::time::timeout(Duration::from_secs(2), collect_sse_body(monitored))
+            .await
+            .expect("killed stream must end");
+        assert!(body.is_empty(), "a kill must not emit [DONE]");
+
+        let count = |status, error| {
+            metrics.get_request_counter(
+                model,
+                &Endpoint::ChatCompletions,
+                &RequestType::Stream,
+                &status,
+                &error,
+            )
+        };
+        assert_eq!(count(Status::Error, ErrorType::Cancelled), 1);
+        assert_eq!(count(Status::Success, ErrorType::None), 0);
+        assert_eq!(metrics.get_inflight_count(model), 0);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn test_graceful_stop_delivers_delayed_terminal_event() {
         for timeout in [None, Some(Duration::from_secs(2))] {
@@ -922,7 +968,9 @@ mod tests {
     async fn test_kill_terminates_pending_stream_before_or_after_stop() {
         for stop_first in [false, true] {
             let model = "killed-stream";
-            let (metrics, guard, _, handle) = setup_test(model, "req-kill");
+            let (metrics, guard, _, _) = setup_test(model, "req-kill");
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            let handle = ConnectionHandle::create_disabled(tx);
             let context = Arc::new(Controller::default());
             let mut monitored = Box::pin(monitor_for_disconnects_with_timeout(
                 hanging_stream(),
@@ -945,6 +993,10 @@ mod tests {
                 "kill must not emit a success sentinel"
             );
             drop(monitored);
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(ConnectionStatus::ClosedGracefully)
+            ));
             assert_eq!(metrics.get_inflight_count(model), 0);
             assert_eq!(
                 metrics.get_request_counter(
@@ -1430,27 +1482,34 @@ mod tests {
         }
     }
 
-    async fn wait_for_kill(context: &Arc<MockContext>) {
-        for _ in 0..100 {
-            if context.is_killed() {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
-    }
-
     #[tokio::test]
-    async fn armed_handle_drop_kills_generate_context() {
-        let context = Arc::new(MockContext::with_kill_tracking());
-        let engine_context: Arc<dyn AsyncEngineContext> = context.clone();
-        let (connection_handle, stream_handle) =
-            create_connection_monitor(engine_context, None, generate_cancellation_labels()).await;
-
-        drop(connection_handle);
-        drop(stream_handle);
-
-        wait_for_kill(&context).await;
+    async fn armed_drop_publishes_disconnect_before_the_next_poll() {
+        let context = Arc::new(Controller::default());
+        let metrics = Arc::new(Metrics::new());
+        let child = Arc::new(MockContext {
+            parent: Some(Arc::downgrade(&context)),
+            ..MockContext::with_kill_tracking()
+        });
+        context.link_child(child.clone());
+        let (connection, mut stream) = create_connection_monitor(
+            context.clone(),
+            Some(metrics.clone()),
+            generate_cancellation_labels(),
+        )
+        .await;
+        // Both handles can be armed while the handler hands off the body.
+        stream.arm();
+        drop(connection);
+        // A detached task can read buffered data and EOF before yielding.
+        assert!(context.is_client_disconnected());
         assert!(context.is_killed());
+        assert!(child.is_killed());
+        drop(stream);
+        assert_eq!(metrics.get_client_disconnect_count(), 1);
+        assert_eq!(
+            metrics.get_cancellation_count(&generate_cancellation_labels()),
+            1
+        );
     }
 
     #[tokio::test]
@@ -1464,9 +1523,6 @@ mod tests {
         drop(connection_handle);
         drop(stream_handle);
 
-        for _ in 0..100 {
-            tokio::task::yield_now().await;
-        }
         assert!(!context.is_killed());
     }
 
