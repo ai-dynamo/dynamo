@@ -25,12 +25,27 @@ pub fn http_header_capture_active() -> bool {
 }
 
 /// Collect the allowlisted request headers (case-insensitive, comma-joined on
-/// repeats). `None` unless payload capture is active and the allowlist is non-empty.
-pub fn capture_http_headers(headers: &HeaderMap) -> Option<BTreeMap<String, String>> {
-    if !http_header_capture_active() {
+/// repeats). `None` unless this request's payload is captured and the
+/// allowlist is non-empty.
+pub fn capture_http_headers(
+    request_id: &str,
+    headers: &HeaderMap,
+) -> Option<BTreeMap<String, String>> {
+    if !super::config::capture_enabled() {
         return None;
     }
-    capture_http_headers_with_list(headers, &super::policy().http_header_capture_list)
+    capture_http_headers_with_policy(super::policy(), request_id, headers)
+}
+
+fn capture_http_headers_with_policy(
+    policy: &super::RequestTracePolicy,
+    request_id: &str,
+    headers: &HeaderMap,
+) -> Option<BTreeMap<String, String>> {
+    if policy.http_header_capture_list.is_empty() || !policy.should_capture_payload(request_id) {
+        return None;
+    }
+    capture_http_headers_with_list(headers, &policy.http_header_capture_list)
 }
 
 fn capture_http_headers_with_list(
@@ -58,10 +73,34 @@ fn capture_http_headers_with_list(
 
 const DROP_UNSPECIFIED: &str = "unspecified";
 
+pub(super) fn serialize_trace_request<S: serde::Serializer>(
+    request: &Option<Arc<NvCreateChatCompletionRequest>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::Serialize;
+
+    #[derive(Serialize)]
+    struct TraceRequest<'a> {
+        #[serde(flatten)]
+        request: &'a NvCreateChatCompletionRequest,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stop_token_ids: Option<&'a serde_json::Value>,
+    }
+
+    request
+        .as_deref()
+        .map(|request| TraceRequest {
+            request,
+            stop_token_ids: request.unsupported_fields.get("stop_token_ids"),
+        })
+        .serialize(serializer)
+}
+
 pub struct RequestPayloadHandle {
     requested_streaming: bool,
     request_id: String,
     model: String,
+    response_model_override: Option<String>,
     event_time: SystemTime,
     request: Arc<NvCreateChatCompletionRequest>,
     http_request_headers: Option<Arc<BTreeMap<String, String>>>,
@@ -76,11 +115,20 @@ impl RequestPayloadHandle {
         &self.request_id
     }
 
+    fn apply_response_model_override(
+        &self,
+        response: &mut Option<Arc<NvCreateChatCompletionResponse>>,
+    ) {
+        if let (Some(response), Some(model)) = (response.as_mut(), &self.response_model_override) {
+            Arc::make_mut(response).inner.model = model.clone();
+        }
+    }
+
     /// Consume the handle to publish one request payload record.
     /// Pass a `drop_reason` for a missing or partial response.
     pub fn emit(
         self,
-        response: Option<Arc<NvCreateChatCompletionResponse>>,
+        mut response: Option<Arc<NvCreateChatCompletionResponse>>,
         drop_reason: Option<String>,
     ) {
         let payload_complete = response.is_some() && drop_reason.is_none();
@@ -89,6 +137,7 @@ impl RequestPayloadHandle {
             (false, Some(reason)) => Some(reason),
             (false, None) => Some(DROP_UNSPECIFIED.to_string()),
         };
+        self.apply_response_model_override(&mut response);
         super::record::emit_request_payload(
             super::RequestTracePayload {
                 request_id: self.request_id,
@@ -110,16 +159,45 @@ pub fn create_handle(
     request_id: &str,
     http_request_headers: Option<Arc<BTreeMap<String, String>>>,
 ) -> Option<RequestPayloadHandle> {
+    create_handle_with_model_override(req, request_id, http_request_headers, None)
+}
+
+pub fn create_handle_with_model_override(
+    req: &NvCreateChatCompletionRequest,
+    request_id: &str,
+    http_request_headers: Option<Arc<BTreeMap<String, String>>>,
+    model_override: Option<&str>,
+) -> Option<RequestPayloadHandle> {
     let policy = super::policy();
     // `capture_enabled()` is `policy.enabled && CAPTURE_ACTIVE`: it additionally
     // requires request trace initialization, so a stale payload handle cannot be
     // created before/after the request trace lifecycle.
+    create_handle_with_policy(
+        policy,
+        super::config::capture_enabled(),
+        req,
+        request_id,
+        http_request_headers,
+        model_override,
+    )
+}
+
+fn create_handle_with_policy(
+    policy: &super::RequestTracePolicy,
+    capture_enabled: bool,
+    req: &NvCreateChatCompletionRequest,
+    request_id: &str,
+    http_request_headers: Option<Arc<BTreeMap<String, String>>>,
+    model_override: Option<&str>,
+) -> Option<RequestPayloadHandle> {
+    // Decided before the request is cloned, so a request outside the sample costs one hash.
     create_handle_with_config(
         req,
         request_id,
-        super::config::capture_enabled(),
-        policy.emit_request_payload_records(),
+        capture_enabled,
+        policy.should_capture_payload(request_id),
         http_request_headers,
+        model_override,
     )
 }
 
@@ -135,13 +213,19 @@ fn create_handle_with_config(
     enabled: bool,
     emit_request_payload: bool,
     http_request_headers: Option<Arc<BTreeMap<String, String>>>,
+    model_override: Option<&str>,
 ) -> Option<RequestPayloadHandle> {
     if !enabled || !emit_request_payload {
         return None;
     }
     let requested_streaming = req.inner.stream.unwrap_or(false);
-    let model = req.inner.model.clone();
+    let response_model_override = model_override.map(str::to_string);
+    let model = response_model_override
+        .as_deref()
+        .unwrap_or(&req.inner.model)
+        .to_string();
     let mut trace_request = req.clone();
+    trace_request.inner.model = model.clone();
     if let Some(nvext) = trace_request.nvext.as_mut() {
         // Upload destinations contain capabilities and signed header values.
         nvext.metadata_upload = None;
@@ -151,6 +235,7 @@ fn create_handle_with_config(
         requested_streaming,
         request_id: request_id.to_string(),
         model,
+        response_model_override,
         // Snapshot ingress fields without upload capabilities, before stream/
         // usage overrides, and stamp arrival time on the producing thread.
         event_time: SystemTime::now(),
@@ -195,7 +280,7 @@ mod tests {
     #[test]
     fn request_payload_records_emit_even_when_store_is_false() {
         let request = create_test_request("test-model", false);
-        let handle = create_handle_with_config(&request, "test-id", true, true, None);
+        let handle = create_handle_with_config(&request, "test-id", true, true, None, None);
 
         assert!(
             handle.is_some(),
@@ -203,15 +288,100 @@ mod tests {
         );
     }
 
+    fn payload_policy(ratio: &str, header_capture_list: &str) -> super::super::RequestTracePolicy {
+        use dynamo_runtime::config::environment_names::llm::request_trace as env;
+        let mut policy = None;
+        temp_env::with_vars(
+            [
+                (env::DYN_REQUEST_TRACE_RECORDS, Some("request_payload")),
+                (env::DYN_REQUEST_TRACE_PAYLOAD_SAMPLE_RATIO, Some(ratio)),
+                (
+                    env::DYN_REQUEST_TRACE_HTTP_HEADER_CAPTURE_LIST,
+                    Some(header_capture_list),
+                ),
+            ],
+            || policy = Some(super::super::config::load_policy_from_env_for_test()),
+        );
+        policy.unwrap()
+    }
+
     #[test]
-    fn request_payload_omits_upload_capabilities_without_changing_request() {
+    #[serial_test::serial]
+    fn sample_ratio_gates_payload_handle_and_headers() {
+        let policy = payload_policy("0.5", "x-request-id");
+        let request = create_test_request("test-model", false);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-request-id", "client-id".parse().unwrap());
+
+        let ids: Vec<String> = (0..64).map(|i| format!("sample-{i}")).collect();
+        let (kept, dropped): (Vec<&String>, Vec<&String>) =
+            ids.iter().partition(|id| policy.should_capture_payload(id));
+        assert!(!kept.is_empty() && !dropped.is_empty());
+
+        for id in &kept {
+            assert!(create_handle_with_policy(&policy, true, &request, id, None, None).is_some());
+            assert!(capture_http_headers_with_policy(&policy, id, &headers).is_some());
+        }
+        for id in &dropped {
+            assert!(create_handle_with_policy(&policy, true, &request, id, None, None).is_none());
+            assert!(capture_http_headers_with_policy(&policy, id, &headers).is_none());
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn zero_sample_ratio_skips_headers_and_handle() {
+        let policy = payload_policy("0", "x-request-id");
+        let request = create_test_request("test-model", false);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-request-id", "client-id".parse().unwrap());
+
+        assert!(capture_http_headers_with_policy(&policy, "any-id", &headers).is_none());
+        assert!(create_handle_with_policy(&policy, true, &request, "any-id", None, None).is_none());
+    }
+
+    #[test]
+    fn request_payload_preserves_stop_ids_and_omits_upload_capabilities() {
         let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
             "model": "test", "messages": [{"role": "user", "content": "hello"}],
+            "stop": [576], "stop_token_ids": [7],
             "nvext": {"extra_fields": ["timing"], "metadata_upload": {"kind": "generation_artifact", "contents": [], "mode": "object_store", "destination": {"kind": "presigned_http_put", "url": "https://storage.example/object?sig=secret", "required_headers": {"x-token": "private-token"}, "expires_at": "2030-01-01T00:00:00Z", "max_bytes": 1024, "object_id": "object-1"}}}
         })).unwrap();
-        let handle = create_handle_with_config(&request, "test-id", true, true, None).unwrap();
+        let handle =
+            create_handle_with_config(&request, "test-id", true, true, None, None).unwrap();
         assert!(request.nvext.as_ref().unwrap().metadata_upload.is_some());
-        let trace = serde_json::to_string(&handle.request).unwrap();
+        let payload = super::super::RequestTracePayload {
+            request_id: "test-id".into(),
+            endpoint: "openai.chat_completion".into(),
+            model: "test".into(),
+            request: Some(handle.request.clone()),
+            response: None,
+            http_request_headers: None,
+            payload_complete: false,
+            payload_drop_reason: Some("test".into()),
+        };
+        let trace = serde_json::to_string(&payload).unwrap();
+        let captured: serde_json::Value = serde_json::from_str(&trace).unwrap();
+        assert_eq!(captured["request"]["stop"], serde_json::json!([576]));
+        assert_eq!(
+            captured["request"]["stop_token_ids"],
+            serde_json::json!([7])
+        );
+        assert!(
+            serde_json::to_value(&request)
+                .unwrap()
+                .get("stop_token_ids")
+                .is_none()
+        );
+        let restored: super::super::RequestTracePayload = serde_json::from_str(&trace).unwrap();
+        assert_eq!(
+            restored
+                .request
+                .unwrap()
+                .unsupported_fields
+                .get("stop_token_ids"),
+            Some(&serde_json::json!([7]))
+        );
         assert!(!trace.contains("metadata_upload"));
         assert!(!trace.contains("secret"));
         assert!(!trace.contains("private-token"));
@@ -224,12 +394,51 @@ mod tests {
     #[test]
     fn request_payload_records_disabled_skips_store_true_payloads() {
         let request = create_test_request("test-model", true);
-        let handle = create_handle_with_config(&request, "test-id", true, false, None);
+        let handle = create_handle_with_config(&request, "test-id", true, false, None, None);
 
         assert!(
             handle.is_none(),
             "request_payload records disabled should skip payloads even with store=true"
         );
+    }
+
+    #[test]
+    fn request_payload_model_override_is_applied_after_capture_gate() {
+        let request = create_test_request("base|secret-source", true);
+        let handle = create_handle_with_config(&request, "test-id", true, true, None, Some("base"))
+            .expect("payload handle");
+
+        assert_eq!(handle.model, "base");
+        assert_eq!(handle.request.inner.model, "base");
+        assert_eq!(request.inner.model, "base|secret-source");
+    }
+
+    #[test]
+    fn response_model_override_is_applied_only_for_sanitized_runtime_payloads() {
+        let runtime_request = create_test_request("base|secret-source", true);
+        let runtime_handle = create_handle_with_config(
+            &runtime_request,
+            "runtime-id",
+            true,
+            true,
+            None,
+            Some("base"),
+        )
+        .expect("runtime payload handle");
+        let mut runtime_response = Some(Arc::new(create_test_response("ok")));
+        runtime_handle.apply_response_model_override(&mut runtime_response);
+        assert_eq!(runtime_response.unwrap().inner.model, "base");
+
+        let ordinary_request = create_test_request("served-alias", true);
+        let ordinary_handle =
+            create_handle_with_config(&ordinary_request, "ordinary-id", true, true, None, None)
+                .expect("ordinary payload handle");
+        let mut ordinary_response = Some(Arc::new(create_test_response("ok")));
+        Arc::make_mut(ordinary_response.as_mut().unwrap())
+            .inner
+            .model = "canonical".to_string();
+        ordinary_handle.apply_response_model_override(&mut ordinary_response);
+        assert_eq!(ordinary_response.unwrap().inner.model, "canonical");
     }
 
     #[test]
@@ -316,6 +525,7 @@ mod tests {
                 requested_streaming: streaming,
                 request_id: request_id.to_string(),
                 model: model.to_string(),
+                response_model_override: None,
                 event_time: SystemTime::now(),
                 request: Arc::new(create_test_request(model, true)),
                 http_request_headers: None,

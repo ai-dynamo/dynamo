@@ -19,6 +19,7 @@ use dynamo_slot_tracker::host::{
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
+use crate::lora_demand::LoraDemandLease;
 use dynamo_frontend_protocols::request_state::migration::PrefillBookingRelease;
 
 const LEASE_QUIET: u8 = 0;
@@ -79,17 +80,20 @@ struct RequestLeaseRecord {
     clock: LeaseClock,
     booking: SchedulerBookingDescriptor,
     approximate_lru: Option<ApproximateRequestLease>,
+    demand: Mutex<Option<LoraDemandLease>>,
 }
 
 impl RequestLeaseRecord {
     fn new(
         booking: SchedulerBookingDescriptor,
         approximate_lru: Option<ApproximateRequestLease>,
+        demand: Option<LoraDemandLease>,
     ) -> Self {
         Self {
             clock: LeaseClock::new(),
             booking,
             approximate_lru,
+            demand: Mutex::new(demand),
         }
     }
 }
@@ -167,6 +171,9 @@ impl RequestLeaseManagerInner {
                 active.current_by_request.remove(&record.booking.request_id);
             }
         }
+        drop(active);
+        // Release before any awaited scheduler cleanup, even while the owner still lives.
+        drop(record.demand.lock().take());
     }
 
     /// The scheduler cleanup, or `None` (logged) for an event that arrives
@@ -297,12 +304,22 @@ impl RequestLeaseManager {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn register_local(
         &self,
         booking: SchedulerBookingDescriptor,
         approximate_lru: Option<ApproximateRequestLease>,
     ) -> RequestAttemptLease {
-        let record = Arc::new(RequestLeaseRecord::new(booking, approximate_lru));
+        self.register_local_with_demand(booking, approximate_lru, None)
+    }
+
+    pub(crate) fn register_local_with_demand(
+        &self,
+        booking: SchedulerBookingDescriptor,
+        approximate_lru: Option<ApproximateRequestLease>,
+        demand: Option<LoraDemandLease>,
+    ) -> RequestAttemptLease {
+        let record = Arc::new(RequestLeaseRecord::new(booking, approximate_lru, demand));
         self.inner.insert(Arc::clone(&record), false);
         RequestAttemptLease {
             manager: self.clone(),
@@ -310,12 +327,13 @@ impl RequestLeaseManager {
         }
     }
 
-    pub(crate) fn register_detached(
+    pub(crate) fn register_detached_with_demand(
         &self,
         booking: SchedulerBookingDescriptor,
         approximate_lru: Option<ApproximateRequestLease>,
+        demand: Option<LoraDemandLease>,
     ) -> DetachedRequestLeaseEnrollment {
-        let record = Arc::new(RequestLeaseRecord::new(booking, approximate_lru));
+        let record = Arc::new(RequestLeaseRecord::new(booking, approximate_lru, demand));
         self.inner.insert(Arc::clone(&record), true);
         DetachedRequestLeaseEnrollment {
             manager: self.clone(),
@@ -339,8 +357,10 @@ impl RequestLeaseManager {
     }
 
     fn register_remote(&self, booking: SchedulerBookingDescriptor) {
-        self.inner
-            .insert(Arc::new(RequestLeaseRecord::new(booking, None)), false);
+        self.inner.insert(
+            Arc::new(RequestLeaseRecord::new(booking, None, None)),
+            false,
+        );
     }
 
     fn touch_booking(&self, booking: &SchedulerBookingDescriptor) {
@@ -586,6 +606,42 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn demand_releases_on_claim_even_while_lease_owner_is_alive() {
+        use crate::lora_demand::LoraDemand;
+        use dynamo_lora::LoadEstimator;
+        use dynamo_router_protocol::{attempt::AttemptIdMinter, worker::WorkerWithDpRank};
+
+        let demand = LoraDemand::new(Arc::new(LoadEstimator::new()));
+        let manager = RequestLeaseManager::new(CancellationToken::new());
+        let ids = AttemptIdMinter::new();
+        let booking = |attempt_id| SchedulerBookingDescriptor {
+            request_id: "same-request".into(),
+            worker: WorkerWithDpRank::new(0, 0),
+            attempt_id,
+        };
+        let first = manager.register_local_with_demand(
+            booking(ids.mint()),
+            None,
+            Some(demand.begin("adapter".into())),
+        );
+        assert!(!first.record.clock.reap());
+        manager.inner.reap();
+        assert!(demand.estimator.get_inflight_counts().is_empty());
+        let retry = manager.register_local_with_demand(
+            booking(ids.mint()),
+            None,
+            Some(demand.begin("adapter".into())),
+        );
+        drop(first);
+        assert_eq!(demand.estimator.get_inflight_counts()["adapter"], 1);
+        assert_eq!(demand.estimator.get_raw_arrival_counts()["adapter"], 2);
+        manager.enqueue_completion(&retry.record);
+        assert!(demand.estimator.get_inflight_counts().is_empty());
+        drop(retry);
+        assert!(demand.estimator.get_inflight_counts().is_empty());
+    }
+
+    #[tokio::test]
     async fn replica_observer_forwards_live_callbacks_without_retaining_manager() {
         use dynamo_router_protocol::worker::WorkerWithDpRank;
 
@@ -605,7 +661,6 @@ mod tests {
                 expected_output_tokens: None,
                 prefill_load_hint: None,
                 worker,
-                lora_name: None,
             })
             .await
             .unwrap();
@@ -674,7 +729,6 @@ mod tests {
             expected_output_tokens: None,
             prefill_load_hint: None,
             worker,
-            lora_name: None,
         };
         let scheduler = router.selection.scheduler();
         let attempt_id = scheduler

@@ -1214,7 +1214,7 @@ func (r *dgdCheckpointsReconciler) buildCheckpointJobPodTemplate(
 	if targetContainerName == consts.MainContainerName && dynamo.GetComponentDynamoSidecar(componentForJob) == nil {
 		engineContainers = []string{consts.MainContainerName}
 	}
-	if err := dynamo.FinalizePodEnvironment(&podTemplate.Spec, environment, backendFramework, engineContainers, func() (int64, error) { return 0, nil }); err != nil {
+	if err := dynamo.FinalizePodEnvironment(&podTemplate.Spec, environment, backendFramework, dynamoDeployment.Annotations, engineContainers, func() (int64, error) { return 0, nil }); err != nil {
 		return corev1.PodTemplateSpec{}, err
 	}
 	return podTemplate, nil

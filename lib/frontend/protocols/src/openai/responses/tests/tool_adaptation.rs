@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 use super::super::*;
+use dynamo_model_card_types::parser_family::ConfiguredParsers;
 use dynamo_renderer::{ChatTemplate, ContextMixins, OAIPromptFormatter, PromptFormatter};
 use serde_json::{Value, json};
 
@@ -74,6 +75,56 @@ fn allowed_tools_keep_declared_catalog_in_legacy_prompt() {
         rendered.contains("beta"),
         "declared tool missing from prompt: {rendered}"
     );
+}
+
+/// Python processors receive the declared catalog as `chat_template_tools`
+/// while `tools` stays limited to the allowed functions.
+#[test]
+fn allowed_tools_keep_declared_catalog_for_python_processors() {
+    let mut get_time = func("get_time");
+    get_time["description"] = json!("Default city is Oslo.");
+    let tools = json!([func("get_weather"), get_time]);
+    let names = |value: &Value| -> Vec<String> {
+        value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["function"]["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    for mode in ["auto", "required"] {
+        let req: NvCreateResponse = serde_json::from_value(json!({"model":"m","input":"hi",
+            "tools":tools,
+            "tool_choice":{"type":"allowed_tools","mode":mode,"tools":[{"type":"function","name":"get_weather"}]}}))
+        .unwrap();
+        let chat: NvCreateChatCompletionRequest = req.try_into().unwrap();
+        let python = chat
+            .python_chat_processor_request_json(Default::default())
+            .unwrap();
+        assert_eq!(names(&python["tools"]), vec!["get_weather"]);
+        assert_eq!(python["tool_choice"], mode);
+        let catalog = &python["chat_template_tools"];
+        assert_eq!(names(catalog), vec!["get_weather", "get_time"]);
+        assert_eq!(
+            catalog[1]["function"]["description"],
+            "Default city is Oslo."
+        );
+        assert_eq!(
+            catalog[1]["function"]["parameters"]["properties"]["q"]["type"],
+            "string"
+        );
+        assert!(python.get("responses_native_tools").is_none());
+        let wire = serde_json::to_value(&chat).unwrap();
+        assert!(wire.get("chat_template_tools").is_none());
+    }
+
+    let unrestricted: NvCreateResponse =
+        serde_json::from_value(json!({"model":"m","input":"hi","tools":tools})).unwrap();
+    let chat: NvCreateChatCompletionRequest = unrestricted.try_into().unwrap();
+    let python = chat
+        .python_chat_processor_request_json(Default::default())
+        .unwrap();
+    assert!(python.get("chat_template_tools").is_none());
 }
 
 #[test]
@@ -184,7 +235,7 @@ fn legacy_history_coalescing_ignores_phases() {
 /// Freeform input remains byte-exact even when it happens to spell JSON.
 #[tokio::test]
 async fn custom_input_is_byte_exact_for_json_looking_payloads() {
-    use dynamo_runtime::protocols::annotated::Annotated;
+    use dynamo_error::annotated::Annotated;
     let req: NvCreateResponse = serde_json::from_value(json!({"model":"m","input":"hi",
         "tools":[{"type":"custom","name":"run","description":"d"}]}))
     .unwrap();
@@ -232,7 +283,7 @@ async fn custom_input_is_byte_exact_for_json_looking_payloads() {
 /// Unary and streaming expose the same interleaved reasoning/message order.
 #[tokio::test]
 async fn unary_and_streaming_preserve_interleaved_reasoning_order() {
-    use dynamo_runtime::protocols::annotated::Annotated;
+    use dynamo_error::annotated::Annotated;
     use futures::StreamExt;
     const TURN: &str = concat!(
         "<|start|>assistant to=self<|message|>R1<|eom|>",
@@ -349,6 +400,12 @@ fn allowed_tools_keep_declared_native_namespace_members() {
     let req: NvCreateResponse = serde_json::from_value(json!({"model":"m","input":"hi",
         "tools":[{"type":"namespace","name":"web","description":"Web","defer_loading":true,"tools":[func("alpha"),func("beta")]}],
         "tool_choice":{"type":"allowed_tools","mode":"auto","tools":[{"type":"function","name":"alpha","namespace":"web"}]}})).unwrap();
+    let chat: NvCreateChatCompletionRequest = req.clone().try_into().unwrap();
+    let python = chat
+        .python_chat_processor_request_json(Default::default())
+        .unwrap();
+    assert!(python.get("responses_native_tools").is_some());
+    assert!(python.get("chat_template_tools").is_none());
     for template in [TEMPLATE, "{{ tools | tojson }}"] {
         let f = formatter(template);
         let mut chat: NvCreateChatCompletionRequest = req.clone().try_into().unwrap();
@@ -453,7 +510,7 @@ fn python_history_defaults_to_legacy_coalescing_before_model_selection() {
             "model-independent conversion must retain legacy history"
         );
         let python = phased
-            .python_chat_processor_request_json(&Default::default())
+            .python_chat_processor_request_json(Default::default())
             .unwrap();
         assert_eq!(
             python["messages"],
@@ -461,12 +518,11 @@ fn python_history_defaults_to_legacy_coalescing_before_model_selection() {
         );
         assert!(python.get("responses_history_phases").is_none());
         for (tool, reasoning) in [(Some("muse_spark_open"), None), (None, Some("muse_spark"))] {
-            let config = dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig {
-                tool_call_parser: tool.map(str::to_owned),
-                reasoning_parser: reasoning.map(str::to_owned),
-                ..Default::default()
+            let config = ConfiguredParsers {
+                tool_call_parser: tool,
+                reasoning_parser: reasoning,
             };
-            let spark = phased.python_chat_processor_request_json(&config).unwrap();
+            let spark = phased.python_chat_processor_request_json(config).unwrap();
             assert_eq!(
                 spark["responses_history_phases"],
                 json!([null, "commentary", null])
@@ -488,12 +544,12 @@ fn python_history_defaults_to_legacy_coalescing_before_model_selection() {
         // Even a previously selected phase view cannot leak to another model.
         let mut reused = phased;
         reused.normalize_responses_history_phases(true);
-        let other = dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig {
-            reasoning_parser: Some("qwen3".into()),
+        let other = ConfiguredParsers {
+            reasoning_parser: Some("qwen3"),
             ..Default::default()
         };
         assert_eq!(
-            reused.python_chat_processor_request_json(&other).unwrap()["messages"],
+            reused.python_chat_processor_request_json(other).unwrap()["messages"],
             python["messages"]
         );
     }

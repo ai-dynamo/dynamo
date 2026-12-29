@@ -3,10 +3,11 @@
 
 use std::collections::HashSet;
 
+use crate::AdmittedBooking;
 use anyhow::Result;
 use dynamo_kv_hashing::multimodal::BlockExtraInfo;
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
-use dynamo_scheduler::host::{BookingHandle, RoutingConstraints};
+use dynamo_scheduler::host::RoutingConstraints;
 
 use super::{PrefillError, PrefillRouter};
 
@@ -20,7 +21,7 @@ use super::{PrefillError, PrefillRouter};
 pub struct PrefillReservation {
     worker: WorkerWithDpRank,
     dp_rank: Option<u32>,
-    booking: Option<BookingHandle>,
+    booking: Option<AdmittedBooking>,
 }
 
 impl PrefillReservation {
@@ -357,6 +358,7 @@ mod tests {
             router: shared.clone(),
             prefill_router_mode: mode,
             encoder_result_requires_prefill: false,
+            owns_request_classifier: false,
         })));
         worker_runtimes.push(router_runtime);
         (shared, prefill, worker_runtimes, workers)
@@ -404,7 +406,7 @@ mod tests {
                 Some(WorkerType::Prefill),
                 "prefill",
                 Some(format!("prefill-reservation-{label}")),
-                false,
+                0,
                 None,
                 None,
             )
@@ -422,6 +424,7 @@ mod tests {
             router: Arc::new(router),
             prefill_router_mode: RouterMode::KV,
             encoder_result_requires_prefill: false,
+            owns_request_classifier: false,
         });
         (binding, chooser)
     }
@@ -663,6 +666,7 @@ mod tests {
                     request_context,
                     output,
                     Some(prefill_context.clone()),
+                    None,
                 )
                 .await
                 .expect_err("decode routing must refuse the unknown class");

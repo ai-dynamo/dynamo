@@ -3,43 +3,37 @@
 
 //! Versioned WAN contract for DC-local Relay pool publications.
 
-pub mod v1 {
+pub(crate) mod v1 {
     #![allow(clippy::all)]
     tonic::include_proto!("dynamo.kvrelay.v1");
 }
 
 /// Compact transport encodings and validation shared by producers and consumers.
-pub mod wire;
+pub(crate) mod wire;
 
 mod errors;
-pub use errors::{RELAY_ERROR_REASON_HEADER, relay_error_reason};
-
-pub use v1::{
-    AdapterReadiness, BaseModelTarget, CkfFormat, DigestIdentity, DynamoEndpointId, FilterUpdate,
-    FilterUpdateKind, IdentitySource, IndexerDomainId, KvPoolCatalogSnapshot, KvPoolCatalogUpdate,
-    KvPoolDescriptor, KvPoolId, KvPoolLoadEntry, KvPoolLoadUpdate, KvQueryHashFormat,
-    KvQuerySemantics, LoraModelTarget, ModelRegistration, ModelTarget, ProducerIdentity,
-    RelayErrorReason, RelayIdentity, RelayInfo, RelayInfoRequest, ServingReadinessState,
-    ServingReadinessUpdate, SubscribeKvPoolLoadRequest, SubscribeKvPoolRequest,
-    SubscribeServingReadinessRequest, TopologyEntry, TopologyMember, WatchKvPoolCatalogRequest,
-    WorkerRole, kv_event_relay_client::KvEventRelayClient,
-};
-pub use v1::{
-    DataStatus, LoadView, ModelDeploymentStatus, ModelServingLoad, PoolDeploymentStatus,
-    PoolServingLoad, RequestLifecycleStats, ServingLoadUpdate, SubscribeServingLoadRequest,
-    TokenLoadStats,
-};
 
 pub use v1::kv_event_relay_server::{KvEventRelay, KvEventRelayServer};
-pub use wire::{
-    ProducerKey, WireIdentityError, validate_ckf_format, validate_contract_marker,
-    validate_endpoint_id, validate_model_registration, validate_pool_descriptor, validate_pool_id,
-    validate_producer_identity, validate_protocol_envelope, validate_query_semantics,
-    validate_topology_entry, validate_worker_roles,
+pub use v1::{
+    BaseModelTarget, CkfFormat, DataStatus, DigestIdentity, DynamoEndpointId, FilterUpdate,
+    IndexerDomainId, KvPoolCatalogSnapshot, KvPoolCatalogUpdate, KvPoolDescriptor, KvPoolId,
+    KvPoolLoadEntry, KvPoolLoadUpdate, KvQueryHashFormat, KvQuerySemantics, LoadView,
+    LoraModelTarget, ModelDeploymentStatus, ModelRegistration, ModelServingLoad, ModelTarget,
+    PoolDeploymentStatus, PoolServingLoad, ProducerIdentity, RelayIdentity, RelayInfo,
+    RelayInfoRequest, RequestLifecycleStats, ServingLoadUpdate, ServingReadinessState,
+    ServingReadinessUpdate, SubscribeKvPoolLoadRequest, SubscribeKvPoolRequest,
+    SubscribeServingLoadRequest, SubscribeServingReadinessRequest, TokenLoadStats, TopologyEntry,
+    TopologyMember, WatchKvPoolCatalogRequest, WorkerRole,
+    kv_event_relay_client::KvEventRelayClient, model_target,
 };
+pub(crate) use wire::validate_pool_id;
 pub use wire::{
-    validate_model_serving_load, validate_pool_serving_load, validate_serving_load_update,
+    ProducerKey, WireIdentityError, validate_model_registration, validate_model_serving_load,
+    validate_pool_descriptor, validate_pool_serving_load, validate_protocol_envelope,
+    validate_serving_load_update, validate_topology_entry,
 };
+
+pub(crate) use v1::{AdapterReadiness, FilterUpdateKind, IdentitySource, RelayErrorReason};
 
 /// Compatibility major; additive v1 changes do not increment this value.
 pub const RELAY_PROTOCOL_VERSION: u32 = 1;
@@ -49,7 +43,7 @@ pub const RELAY_CONTRACT_MARKER: u32 = 0x4B56_5231;
 pub const POOL_IDENTITY_VERSION: u32 = 1;
 
 /// Descriptor set used by the WAN reflection service.
-pub const FILE_DESCRIPTOR_SET: &[u8] =
+pub(crate) const FILE_DESCRIPTOR_SET: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/relay_descriptor.bin"));
 
 #[cfg(test)]
@@ -57,6 +51,7 @@ mod tests {
     use bytes::Bytes;
     use prost::Message as _;
 
+    use super::wire::{validate_contract_marker, validate_query_semantics, validate_worker_roles};
     use super::*;
 
     fn relay_identity() -> RelayIdentity {

@@ -81,10 +81,10 @@ pub use selection::input::{
 };
 pub use selection::types::REQUEST_BODY_LIMIT_BYTES;
 pub use selection::{
-    CatalogReconciler, DEFAULT_MODEL_NAME, HostCache, HostEligibility, HostLoad, HostReplication,
-    HostTelemetry, KvEventIngress, KvIndexSource, ModelLoadInspection, ModelLoadResponse,
-    OutputBlockRequest, OverlapScoresRequest, PotentialLoadsRequest, PromptRequest, PromptView,
-    ReadyResponse, ReservationRequest, ReservationResponse, SelectAndReserveRequest, SelectRequest,
+    CatalogReconciler, DEFAULT_MODEL_NAME, HostCache, HostLoad, HostReplication, HostTelemetry,
+    KvEventIngress, KvIndexSource, ModelLoadInspection, ModelLoadResponse, OutputBlockRequest,
+    OverlapScoresRequest, PotentialLoadsRequest, PromptRequest, PromptView, ReadyResponse,
+    ReservationRequest, ReservationResponse, SelectAndReserveRequest, SelectRequest,
     SelectResponse, SelectionCacheConfig, SelectionCore, SelectionError, SelectionHost,
     SelectionInputTrigger, SelectionPartition, SelectionScheduler, SelectionSessionContext,
     SelectionWorkerConfig, SelectionWorkerLoad, WorkerCatalogRecord, WorkerCatalogSource,
@@ -101,9 +101,9 @@ pub use tracking_hash::{
     KEY_SIZE, TrackingHashAlgorithm, TrackingHashConfig, TrackingHashContext, TrackingHashScope,
 };
 pub use types::{
-    AccountingAttribution, AdmissionAttempt, AdmittedSchedulingResponse,
-    AdvisorySchedulingResponse, AdvisoryWorkerLoad, KvSchedulerError, NonMaxOverlapSelection,
-    NonMaxOverlapSelectionObserver, OverloadedWorkerProvider, RejectThresholdsProvider,
-    ScheduleMode, ScheduleRequest, SchedulingContext, SchedulingRequest, SchedulingResponse,
-    TierOverlapBlocks, WorkerAvailabilityProvider, WorkerIdSet, WorkerSelectionPolicyFactory,
+    AdmissionAttempt, AdmittedSchedulingResponse, AdvisorySchedulingResponse, AdvisoryWorkerLoad,
+    KvSchedulerError, NonMaxOverlapSelection, NonMaxOverlapSelectionObserver,
+    OverloadedWorkerProvider, RejectThresholdsProvider, ScheduleMode, ScheduleRequest,
+    SchedulingContext, SchedulingRequest, SchedulingResponse, TierOverlapBlocks,
+    WorkerAvailabilityProvider, WorkerIdSet, WorkerSelectionPolicyFactory,
 };

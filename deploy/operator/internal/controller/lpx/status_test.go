@@ -397,3 +397,42 @@ func TestPipelineRequestDiagnosticMessageLimit(t *testing.T) {
 		})
 	}
 }
+
+func TestReadyTransitionTimeIsTheTimeOfTheFinalStatusChange(t *testing.T) {
+	ctx := context.Background()
+	child := &v1alpha1.LPXGraphDeployment{}
+	child.Name, child.Namespace, child.Generation = "graph", "default", 3
+	r := &graphReconciler{Client: newLPXTestClient(t, child)}
+	refused := "the plan returns to fabric pod \"a\""
+
+	t.Log("An earlier pass reported a refused plan")
+	setReadyCondition(child, v1beta1.DGDStateFailed, refused)
+	meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).LastTransitionTime = metav1.NewTime(time.Unix(1000, 0))
+	require.NoError(t, r.updateStatus(ctx, child, &v1alpha1.LPXGraphDeploymentStatus{}))
+	reported := child.ResourceVersion
+
+	t.Log("The readiness step of the next pass finds each role ready, and the placement refuses the same plan")
+	previous := child.Status.DeepCopy()
+	setReadyCondition(child, v1beta1.DGDStateSuccessful, "ready")
+	setReadyCondition(child, v1beta1.DGDStateFailed, refused)
+	require.NoError(t, r.updateStatus(ctx, child, previous))
+	require.Equal(t, reported, child.ResourceVersion, "a pass with the same final condition writes no status")
+	require.Equal(t, previous.Conditions, child.Status.Conditions)
+
+	t.Log("A different message is a write that keeps the transition time: the status did not change")
+	setReadyCondition(child, v1beta1.DGDStateSuccessful, "ready")
+	setReadyCondition(child, v1beta1.DGDStateFailed, "another refusal")
+	require.NoError(t, r.updateStatus(ctx, child, previous))
+	require.NotEqual(t, reported, child.ResourceVersion)
+	ready := meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition)
+	require.Equal(t, "another refusal", ready.Message)
+	require.True(t, ready.LastTransitionTime.Equal(&previous.Conditions[0].LastTransitionTime))
+
+	t.Log("A final status that changes gets a new transition time")
+	previous = child.Status.DeepCopy()
+	setReadyCondition(child, v1beta1.DGDStateSuccessful, "ready")
+	require.NoError(t, r.updateStatus(ctx, child, previous))
+	ready = meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition)
+	require.Equal(t, metav1.ConditionTrue, ready.Status)
+	require.False(t, ready.LastTransitionTime.Equal(&previous.Conditions[0].LastTransitionTime))
+}

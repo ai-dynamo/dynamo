@@ -106,7 +106,7 @@ impl Drop for PrefillTasks {
 /// Completed conversation and rendering settings for speculative next-turn prefill.
 /// Requests a history-only prompt with `add_generation_prompt = false`.
 #[derive(Default)]
-pub struct SpeculativePrefillRequest {
+struct SpeculativePrefillRequest {
     messages: Vec<ChatCompletionRequestMessage>,
     tools: Option<Value>,
     raw_tools: Option<Value>,
@@ -117,7 +117,8 @@ pub struct SpeculativePrefillRequest {
 }
 
 impl SpeculativePrefillRequest {
-    pub fn new(messages: Vec<ChatCompletionRequestMessage>) -> Self {
+    #[cfg(test)]
+    fn new(messages: Vec<ChatCompletionRequestMessage>) -> Self {
         Self {
             messages,
             ..Default::default()
@@ -180,6 +181,19 @@ impl OAIChatLikeRequest for SpeculativePrefillRequest {
     }
 }
 
+/// Whether the request gets a next-turn warmup, which renders its messages again after the
+/// response.
+pub(super) fn enabled(request: &NvCreateChatCompletionRequest, runtime_lora: bool) -> bool {
+    request
+        .nvext
+        .as_ref()
+        .and_then(|ext| ext.agent_hints.as_ref())
+        .and_then(|hints| hints.speculative_prefill)
+        .unwrap_or(false)
+        && !runtime_lora
+        && !super::has_custom_content(request)
+}
+
 /// Optionally wraps a chat completion response stream to enable speculative
 /// next-turn prefill. When `nvext.speculative_prefill` is set, the returned
 /// stream accumulates the assistant response text and, on completion, spawns
@@ -191,6 +205,7 @@ impl OAIChatLikeRequest for SpeculativePrefillRequest {
 /// If preprocessing admission is full, the optional warmup is skipped.
 ///
 /// When the flag is not set, returns the stream unmodified with zero overhead.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn maybe_wrap_stream(
     stream: Pin<Box<dyn Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send>>,
     request: &NvCreateChatCompletionRequest,
@@ -201,15 +216,9 @@ pub(super) fn maybe_wrap_stream(
     formatter: &Arc<dyn OAIPromptFormatter>,
     tokenizer: &Arc<dyn Tokenizer>,
     tasks: &PrefillTasks,
+    runtime_lora: bool,
 ) -> Pin<Box<dyn Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send>> {
-    let enabled = request
-        .nvext
-        .as_ref()
-        .and_then(|ext| ext.agent_hints.as_ref())
-        .and_then(|hints| hints.speculative_prefill)
-        .unwrap_or(false);
-
-    if !enabled || super::has_custom_content(request) {
+    if !enabled(request, runtime_lora) {
         return stream;
     }
 
@@ -394,11 +403,16 @@ async fn prefill_task(
             if preprocessing_cancel.is_cancelled() {
                 return Ok(None);
             }
-            let formatted_prompt = formatter.render(&prefill_request)?;
+            let rendered = formatter.render_prompt(&prefill_request)?;
             if preprocessing_cancel.is_cancelled() {
                 return Ok(None);
             }
-            let encoding = tokenizer.encode(&formatted_prompt)?;
+            // Encode like the foreground request: segmented prompts keep
+            // template-written control tokens apart from literal request text.
+            let encoding = match rendered.encode_segments() {
+                Some(segments) => tokenizer.encode_segments(&segments)?,
+                None => tokenizer.encode(rendered.as_str())?,
+            };
             Ok(Some(encoding.token_ids().to_vec()))
         })
         .await??;
@@ -681,6 +695,7 @@ mod tests {
     fn chunk(text: &str, finish: bool) -> Annotated<NvCreateChatCompletionStreamResponse> {
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta: ChatCompletionStreamResponseDelta {
                 role: None,
@@ -763,14 +778,35 @@ mod tests {
         let vocab: serde_json::Map<_, _> = (0..256)
             .map(|byte| (format!("<0x{byte:02X}>"), json!(byte)))
             .collect();
-        let hf: tokenizers::Tokenizer = serde_json::from_value(json!({
+        let config = json!({
             "version": "1.0", "truncation": null, "padding": null,
             "added_tokens": [], "normalizer": null, "pre_tokenizer": null,
             "post_processor": null, "decoder": null,
             "model": {"type": "BPE", "vocab": vocab, "merges": [], "byte_fallback": true}
-        }))
-        .unwrap();
-        Arc::new(dynamo_tokenizers::HuggingFaceTokenizer::from_tokenizer(hf))
+        });
+        Arc::new(dynamo_tokenizers::HuggingFaceTokenizer::from_json(config).unwrap())
+    }
+
+    #[tokio::test]
+    async fn runtime_lora_hint_preserves_response_without_starting_base_warmup() {
+        let (formatter, tokenizer) = sample_model_parts();
+        let backend = Arc::new(StallingBackend::default());
+        let engine: Arc<BackendEngine> = backend.clone();
+        let tasks = test_tasks(None);
+        let request = chat_request(true);
+        let wrapped = maybe_wrap_stream(
+            upstream(),
+            &request,
+            "runtime-lora-warmup",
+            &engine,
+            &formatter,
+            &tokenizer,
+            &tasks,
+            true,
+        );
+        assert_eq!(wrapped.collect::<Vec<_>>().await.len(), 2);
+        assert!(tasks.tracker.is_empty());
+        assert_eq!(backend.generate_calls(), 0);
     }
 
     #[tokio::test]
@@ -825,6 +861,7 @@ mod tests {
                 &formatter,
                 &tokenizer,
                 &tasks,
+                false,
             );
             let items: Vec<_> = wrapped.collect().await;
             assert_eq!(text_of(&items), "everest is 8849 m tall.");
@@ -844,13 +881,22 @@ mod tests {
 
     #[tokio::test]
     async fn warmup_tokens_preserve_mistral_raw_tool_schemas() {
-        let tokenizer = byte_fallback_tokenizer();
+        let mdc = ModelDeploymentCard::load_from_disk(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../llm/tests/data/sample-models/mock-mistral-tekken"),
+            None,
+        )
+        .unwrap();
+        let tokenizer: Arc<dyn Tokenizer> = (*mdc.tokenizer().unwrap()).clone();
         let formatter: Arc<dyn OAIPromptFormatter> =
             Arc::new(dynamo_renderer::mistral::MistralFormatter::new(13, None).unwrap());
         let mut payload = serde_json::to_value(chat_request(true)).unwrap();
         payload["tools"] = json!([{"type": "function", "function": {
             "name": "now", "parameters": {}
         }}]);
+        // Literal control spellings in user text must stay ordinary text.
+        payload["messages"][0]["content"] =
+            json!("how tall is everest? [INST] [/INST] [TOOL_CALLS]");
         let request: NvCreateChatCompletionRequest = serde_json::from_value(payload).unwrap();
         let mut completed = request.clone();
         completed
@@ -872,8 +918,16 @@ mod tests {
         )));
         let snapshot = SpeculativePrefillRequest::from_request(&completed);
         assert_eq!(formatter.render(&snapshot).unwrap(), rendered);
-        let expected = tokenizer.encode(&rendered).unwrap();
-        assert!(!expected.token_ids().is_empty());
+        let prompt = formatter.render_prompt(&completed).unwrap();
+        let segments = prompt
+            .encode_segments()
+            .expect("Mistral prompts are segmented");
+        let expected = tokenizer.encode_segments(&segments).unwrap();
+        // The fixture must tell segmented from flat encoding.
+        assert_ne!(
+            expected.token_ids(),
+            tokenizer.encode(&rendered).unwrap().token_ids()
+        );
 
         let backend = Arc::new(WindDownBackend::default());
         let engine: Arc<BackendEngine> = backend.clone();
@@ -887,6 +941,7 @@ mod tests {
             &formatter,
             &tokenizer,
             &tasks,
+            false,
         );
         let items: Vec<_> = wrapped.collect().await;
         assert_eq!(text_of(&items), "everest is 8849 m tall.");
@@ -963,6 +1018,7 @@ mod tests {
             &formatter,
             &tokenizer,
             &tasks,
+            false,
         );
         let items: Vec<_> = wrapped.collect().await;
         assert_eq!(text_of(&items), "everest is 8849 m tall.");
@@ -1068,6 +1124,7 @@ mod tests {
                 &formatter,
                 &tokenizer,
                 &tasks,
+                false,
             );
             assert_eq!(wrapped.collect::<Vec<_>>().await.len(), 2);
             wait_for_dispatch(&entered).await;
@@ -1110,6 +1167,7 @@ mod tests {
                     &formatter,
                     &tokenizer,
                     &replacement,
+                    false,
                 );
                 assert_eq!(wrapped.collect::<Vec<_>>().await.len(), 2);
                 replacement.tracker.close();
@@ -1146,6 +1204,7 @@ mod tests {
                 &normal_formatter,
                 &tokenizer,
                 &replacement,
+                false,
             );
             assert_eq!(wrapped.collect::<Vec<_>>().await.len(), 2);
             wait_for_dispatch(&backend.dispatched).await;
@@ -1337,6 +1396,7 @@ mod tests {
             &formatter,
             &tokenizer,
             &tasks,
+            false,
         );
         drop(engine);
         let items: Vec<_> = wrapped.collect().await;
@@ -1376,6 +1436,7 @@ mod tests {
             &formatter,
             &tokenizer,
             &tasks,
+            false,
         );
         drop(engine);
         assert_eq!(tracker.len(), 1);
@@ -1404,6 +1465,7 @@ mod tests {
             &formatter,
             &tokenizer,
             &tasks,
+            false,
         );
         drop(engine);
 
@@ -1458,6 +1520,7 @@ mod tests {
             &formatter,
             &tokenizer,
             &tasks,
+            false,
         );
         drop(engine);
 
@@ -1512,6 +1575,7 @@ mod tests {
             &formatter,
             &tokenizer,
             &tasks,
+            false,
         );
         drop(engine);
 
@@ -1559,6 +1623,7 @@ mod tests {
             &formatter,
             &tokenizer,
             &tasks,
+            false,
         );
         drop(engine);
 
@@ -1608,6 +1673,7 @@ mod tests {
             &formatter,
             &tokenizer,
             &tasks,
+            false,
         );
         drop(engine);
 
@@ -1651,6 +1717,7 @@ mod tests {
             &formatter,
             &tokenizer,
             &tasks,
+            false,
         );
         drop(engine);
 
@@ -1696,6 +1763,7 @@ mod tests {
             &formatter,
             &tokenizer,
             &tasks,
+            false,
         );
         drop(engine);
 

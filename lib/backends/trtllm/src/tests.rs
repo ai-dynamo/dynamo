@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use prost_types_v14 as prost_types;
+use tonic_v14 as tonic;
+
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
@@ -304,7 +307,7 @@ impl pb::control_server::Control for FakeTrtllm {
         }
         if let Some(node) = self.node_metadata.lock().await.as_ref() {
             fields.extend(
-                dynamo_backend_common::transport::json_to_struct(
+                dynamo_backend_common::transport::json_to_struct_v14(
                     json!({"trtllm_node": node}),
                     "test",
                 )
@@ -917,6 +920,29 @@ async fn visible_stop_token_is_returned_and_hidden_stop_token_is_not() {
     let terminal = outputs.last().unwrap();
     assert_eq!(terminal.finish_reason, Some(FinishReason::Stop));
     assert_eq!(terminal.stop_reason, Some(StopReason::Int(42)));
+}
+
+#[tokio::test]
+async fn oversized_encode_is_rejected_before_dispatch() {
+    let server = FakeServer::start(FakeTrtllm::default()).await;
+    let endpoint = GrpcEndpoint::parse(&server.endpoint, "--grpc-endpoint").unwrap();
+    let mut config = transport(1);
+    config.max_message_size_bytes = NonZeroUsize::new(4096).unwrap();
+    let client = TrtllmClient::connect(&endpoint, config).await.unwrap();
+
+    // This server has no Encoder service. Dispatch would return Unimplemented.
+    let request = pb::EncodeRequest {
+        input: Some(pb::encode_request::Input::TokenIds(pb::TokenIds {
+            ids: vec![1; 4096],
+        })),
+        ..Default::default()
+    };
+    let error = client.encode(request).await.unwrap_err();
+    assert_eq!(
+        error.error_type(),
+        ErrorType::Backend(dynamo_backend_common::BackendError::InvalidArgument)
+    );
+    assert!(error.to_string().contains("exceeds the 4096-byte limit"));
 }
 
 #[tokio::test]

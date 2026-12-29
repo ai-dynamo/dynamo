@@ -10,7 +10,7 @@
 //! settle the ledger. Every path that can release a held head reports `true` so the caller can
 //! wake the queue, and a path that cannot reports `false` so it does not.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::time::Duration;
 
 use dynamo_kv_router::plugins::experimental::dispatch_gate::DispatchDecision;
@@ -28,23 +28,24 @@ enum ProgramStatus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ProgramLifecycle {
+enum ProgramLifecycle {
     Active,
     Paused,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct Program {
+struct Program {
     status: ProgramStatus,
-    pub(crate) lifecycle: ProgramLifecycle,
-    pub(crate) assigned_worker: Option<WorkerWithDpRank>,
+    lifecycle: ProgramLifecycle,
+    assigned_worker: Option<WorkerWithDpRank>,
     token_total: usize,
+    /// Live token counts while reasoning, or a late reply-end signal while idle.
     request_progress: Option<RequestProgress>,
     /// The charge currently reflected in [`State::normal_usage`] for this program. Kept on the
     /// program rather than re-read from `request_progress` so concurrent output-token growth
     /// never causes [`State::subtract_charge`] to underflow another program's usage.
     booked_charge: Option<(WorkerWithDpRank, usize)>,
-    pub(crate) step_count: usize,
+    step_count: usize,
     marked_for_pause: bool,
     acting_since: Option<Instant>,
 }
@@ -71,11 +72,12 @@ enum RequestPhase {
     Dispatched,
 }
 
-pub(crate) struct RequestState {
-    session_id: String,
+pub(crate) struct RequestState<M> {
+    pub(crate) session_id: String,
     input_tokens: usize,
-    progress: RequestProgress,
-    session_final: bool,
+    pub(crate) progress: RequestProgress,
+    pub(crate) session_final: bool,
+    pub(crate) meta: M,
     pinned_worker: Option<WorkerWithDpRank>,
     phase: RequestPhase,
     /// When the request entered the ledger; the forced-dispatch timeout counts from here.
@@ -135,9 +137,21 @@ struct PauseCandidates {
     reasoning: Vec<(usize, String)>,
 }
 
-pub(crate) struct State {
+pub(crate) struct AdmissionOptions {
+    pub(crate) use_resume_ceiling_for_new: bool,
+    pub(crate) allow_alpha_exception: bool,
+    pub(crate) allow_timeout_force: bool,
+}
+
+pub(crate) enum ResumePolicy {
+    Greedy,
+    Ranked,
+}
+
+pub(crate) struct State<M = ()> {
     config: ThunderAgentConfig,
-    pub(crate) programs: HashMap<String, Program>,
+    resume_policy: ResumePolicy,
+    programs: HashMap<String, Program>,
     paused_programs: HashSet<String>,
     marked_for_pause: usize,
     /// Each rank's charge: the sum of [`Program::booked_charge`] over its active programs, kept
@@ -145,7 +159,7 @@ pub(crate) struct State {
     normal_usage: HashMap<WorkerWithDpRank, usize>,
     /// The active programs on each rank, so a rank over its threshold visits only its own.
     active_by_worker: HashMap<WorkerWithDpRank, HashSet<String>>,
-    pub(crate) requests: HashMap<String, RequestState>,
+    pub(crate) requests: HashMap<String, RequestState<M>>,
     /// The dispatched request of each session with a turn in flight: one turn at a time.
     in_flight: HashMap<String, String>,
     /// Queued requests per session, so retention and eviction skip sessions with work waiting.
@@ -172,9 +186,21 @@ struct RoomCache {
 }
 
 impl State {
-    pub(crate) fn new(config: ThunderAgentConfig) -> Self {
+    /// Records a classified request. The gate decides when it goes.
+    pub(crate) fn register(
+        &mut self,
+        request: RequestRegistration,
+        now: Instant,
+    ) -> Result<(), ThunderAgentError> {
+        self.register_with_meta(request, now, || ()).map(|_| ())
+    }
+}
+
+impl<M> State<M> {
+    pub(crate) fn new(config: ThunderAgentConfig, resume_policy: ResumePolicy) -> Self {
         Self {
             config,
+            resume_policy,
             programs: HashMap::new(),
             paused_programs: HashSet::new(),
             marked_for_pause: 0,
@@ -190,12 +216,13 @@ impl State {
         }
     }
 
-    /// Records a classified request. The gate decides when it goes.
-    pub(crate) fn register(
+    /// Start policy accounting only after the request passes registration checks.
+    pub(crate) fn register_with_meta(
         &mut self,
         request: RequestRegistration,
         now: Instant,
-    ) -> Result<(), ThunderAgentError> {
+        make_meta: impl FnOnce() -> M,
+    ) -> Result<&M, ThunderAgentError> {
         let RequestRegistration {
             request_id,
             session_id,
@@ -204,30 +231,32 @@ impl State {
             session_final,
             pinned_worker,
         } = request;
-        if self.requests.contains_key(&request_id) {
-            return Err(ThunderAgentError::DuplicateRequestId(request_id));
-        }
-        if self.requests.len() >= self.config.max_tracked_requests {
+        let at_limit = self.requests.len() >= self.config.max_tracked_requests;
+        let entry = match self.requests.entry(request_id) {
+            Entry::Occupied(entry) => {
+                return Err(ThunderAgentError::DuplicateRequestId(entry.key().clone()));
+            }
+            Entry::Vacant(entry) => entry,
+        };
+        if at_limit {
             return Err(ThunderAgentError::RequestLimitExceeded {
                 limit: self.config.max_tracked_requests,
             });
         }
         *self.queued.entry(session_id.clone()).or_default() += 1;
-        self.requests.insert(
-            request_id,
-            RequestState {
-                session_id,
-                input_tokens,
-                progress,
-                session_final,
-                pinned_worker,
-                phase: RequestPhase::Queued,
-                registered_at: now,
-                prior_program: None,
-                began_program: false,
-            },
-        );
-        Ok(())
+        let state = entry.insert(RequestState {
+            meta: make_meta(),
+            session_id,
+            input_tokens,
+            progress,
+            session_final,
+            pinned_worker,
+            phase: RequestPhase::Queued,
+            registered_at: now,
+            prior_program: None,
+            began_program: false,
+        });
+        Ok(&state.meta)
     }
 
     /// Whether the queue head `request_id` may dispatch now, and where it should go. Settles
@@ -240,8 +269,31 @@ impl State {
         capacities: &WorkerCapacitySnapshot,
         now: Instant,
     ) -> DispatchDecision {
+        self.check_with_policy(
+            request_id,
+            capacities,
+            now,
+            AdmissionOptions {
+                use_resume_ceiling_for_new: false,
+                allow_alpha_exception: false,
+                allow_timeout_force: true,
+            },
+        )
+    }
+
+    /// Policy-parameterized check shared with Duru: optionally overrides the new-program
+    /// ceiling (so initial admissions share resume headroom when established programs wait),
+    /// optionally permits an alpha admission exception when normal capacity fails, and
+    /// controls whether `resume_timeout_seconds` forces admission.
+    pub(crate) fn check_with_policy(
+        &mut self,
+        request_id: &str,
+        capacities: &WorkerCapacitySnapshot,
+        now: Instant,
+        options: AdmissionOptions,
+    ) -> DispatchDecision {
         self.expire_retained_programs(now);
-        let go = |target| DispatchDecision::Go { target };
+        let go = DispatchDecision::go;
         let Some(request) = self.requests.get(request_id) else {
             // Not classified here (no session, or registered before the limit): untracked.
             return go(None);
@@ -261,14 +313,19 @@ impl State {
                 .filter(|worker| capacities.is_live(*worker)));
         }
         let forced_at = request.registered_at + self.config.resume_timeout();
-        let forced = now >= forced_at;
+        let forced_by_timeout = options.allow_timeout_force && now >= forced_at;
+        let forced = forced_by_timeout || options.allow_alpha_exception;
         let input_tokens = request.input_tokens;
         let request_pin = request.pinned_worker;
         // A hold wakes at the next retention expiry: room can come from one with no turn
         // starting or ending.
         let next_expiry = self.next_retention_expiry;
         let hold = || DispatchDecision::Hold {
-            until: Some(next_expiry.map_or(forced_at, |expiry| expiry.min(forced_at))),
+            until: if options.allow_timeout_force {
+                Some(next_expiry.map_or(forced_at, |expiry| expiry.min(forced_at)))
+            } else {
+                next_expiry
+            },
         };
 
         if let Some(program) = program
@@ -310,14 +367,16 @@ impl State {
             // A new program fits wherever its first turn fits.
             None => (self.request_cost(input_tokens), false),
         };
-        let ceiling = if resume {
+        let use_resume_ceiling = resume || options.use_resume_ceiling_for_new;
+        let ceiling = if use_resume_ceiling {
             (self.config.pause_threshold - self.config.resume_hysteresis).max(0.0)
         } else {
             1.0
         };
         let pinned_worker = request_pin;
         // Most held heads are refused here, from one cached number, without a rank walk.
-        let may_fit = pinned_worker.is_some() || required <= self.largest_room(capacities, resume);
+        let may_fit = pinned_worker.is_some()
+            || required <= self.largest_room(capacities, use_resume_ceiling);
         if may_fit
             && let Some(worker) = self.fit_worker(
                 required,
@@ -330,12 +389,84 @@ impl State {
             return go(Some(worker));
         }
         if forced {
-            // Waited long enough: dispatch onto the pin, else the rank with the most room once
-            // acting programs' tokens have decayed.
+            // Waited long enough or authorized by alpha exception: dispatch onto the pin,
+            // else the rank with the most room once acting programs' tokens have decayed.
             let target = pinned_worker.or_else(|| self.most_decayed_room(capacities, now));
             return go(target);
         }
         hold()
+    }
+
+    pub(crate) fn next_retention_expiry(&self) -> Option<Instant> {
+        self.next_retention_expiry
+    }
+
+    pub(crate) fn in_flight_requests(&self) -> impl ExactSizeIterator<Item = &RequestState<M>> {
+        self.in_flight.values().map(|id| &self.requests[id])
+    }
+
+    pub(crate) fn in_flight_for_session(&self, session: &str) -> Option<&RequestState<M>> {
+        self.requests.get(self.in_flight.get(session)?)
+    }
+
+    pub(crate) fn has_queued_requests(&self) -> bool {
+        !self.queued.is_empty()
+    }
+
+    /// True when `request_id` does not compete in the new/paused admission queue (untracked,
+    /// already dispatched, final turn, or continuing turn of an already-active program).
+    pub(crate) fn is_immediate_admission(&self, request_id: &str) -> bool {
+        let Some(request) = self.requests.get(request_id) else {
+            return true;
+        };
+        if request.phase == RequestPhase::Dispatched {
+            return true;
+        }
+        if self.in_flight.contains_key(&request.session_id) {
+            return false;
+        }
+        if request.session_final {
+            return true;
+        }
+        self.programs
+            .get(&request.session_id)
+            .is_some_and(|program| program.lifecycle == ProgramLifecycle::Active)
+    }
+
+    /// All waiting candidates. Only the host can determine which one heads a keyed lane.
+    /// The flag marks paused turns that could resume on an empty live rank.
+    pub(crate) fn queued_admissions(
+        &self,
+        capacities: &WorkerCapacitySnapshot,
+    ) -> impl Iterator<Item = (&str, &RequestState<M>, Instant, bool)> {
+        let ceiling = (self.config.pause_threshold - self.config.resume_hysteresis).max(0.0);
+        let mut largest = None;
+        self.requests.iter().filter_map(move |(id, req)| {
+            let program = self.programs.get(&req.session_id);
+            if req.phase != RequestPhase::Queued
+                || req.session_final
+                || self.in_flight.contains_key(&req.session_id)
+                || program.is_some_and(|p| p.lifecycle == ProgramLifecycle::Active)
+            {
+                return None;
+            }
+            let can_resume = program.is_some_and(|p| {
+                let capacity = match req.pinned_worker {
+                    Some(pin) => capacities.capacity(pin).filter(|_| capacities.is_live(pin)),
+                    None => *largest.get_or_insert_with(|| {
+                        capacities
+                            .iter()
+                            .filter(|(worker, _)| capacities.is_live(*worker))
+                            .map(|(_, tokens)| tokens)
+                            .max()
+                    }),
+                };
+                capacity.is_some_and(|tokens| {
+                    self.buffered_program_tokens(p) <= scale_tokens(tokens, ceiling)
+                })
+            });
+            Some((id.as_str(), req, req.registered_at, can_resume))
+        })
     }
 
     /// The host took `request_id` out of the queue for `target`. Commits the admission the last
@@ -457,7 +588,10 @@ impl State {
         let expired = self.expire_retained_programs(now);
         let cleared = self.clear_removed_workers(capacities);
         let mut usage = self.normal_usage.clone();
-        let resumed = self.greedy_resume(capacities, &mut usage);
+        let resumed = match self.resume_policy {
+            ResumePolicy::Greedy => self.greedy_resume(capacities, &mut usage),
+            ResumePolicy::Ranked => false,
+        };
         let paused = self.pause_until_safe(capacities, &mut usage);
         expired || cleared || resumed || paused
     }
@@ -505,12 +639,16 @@ impl State {
         if request.session_final && request.began_program {
             self.remove_program(&session_id);
         } else if completed && request.phase == RequestPhase::Dispatched {
+            let has_short_retention = self
+                .config
+                .non_tool_retention_seconds
+                .is_some_and(|seconds| seconds < self.config.session_retention_seconds);
             let pause = self
                 .update_program(&session_id, |program| {
                     program.status = ProgramStatus::Acting;
                     program.token_total =
                         context_tokens.unwrap_or_else(|| request.progress.context_tokens());
-                    program.request_progress = None;
+                    program.request_progress = has_short_retention.then_some(request.progress);
                     program.acting_since = Some(now);
                     std::mem::take(&mut program.marked_for_pause)
                 })
@@ -526,7 +664,7 @@ impl State {
                 }
             }
         }
-        self.schedule_retention_expiry(&session_id);
+        self.schedule_retention_expiry(&session_id, now);
         true
     }
 
@@ -706,7 +844,7 @@ impl State {
         let mut normal_usage = HashMap::<WorkerWithDpRank, usize>::new();
         for program in self.programs.values() {
             let live = program_charge(&self.config, program);
-            if program.request_progress.is_none() {
+            if program.status == ProgramStatus::Acting || program.request_progress.is_none() {
                 debug_assert_eq!(program.booked_charge, live);
             } else if let Some((booked_worker, booked_tokens)) = program.booked_charge {
                 debug_assert!(
@@ -1047,16 +1185,30 @@ impl State {
         !removed.is_empty()
     }
 
-    /// The idle program's retention deadline, when it is one retention can expire.
-    fn retention_deadline(&self, session_id: &str, program: &Program) -> Option<Instant> {
-        // The status test is a field read; the request test is two map lookups.
-        if program.status != ProgramStatus::Acting || self.session_has_request(session_id) {
-            return None;
+    /// Resolve the deadline for an idle program and clear progress when the
+    /// reply can no longer qualify for shorter retention.
+    fn resolve_retention_deadline(
+        config: &ThunderAgentConfig,
+        program: &mut Program,
+        now: Instant,
+    ) -> Option<Instant> {
+        let acting_since = program.acting_since?;
+        if let (Some(retention), Some(progress)) =
+            (config.non_tool_retention(), &program.request_progress)
+        {
+            let short_deadline = acting_since + retention;
+            match progress.reply_single_choice_stop() {
+                Some(true) => return Some(short_deadline),
+                // The frontend can publish after Completed. Check again at the short deadline,
+                // then fall back to the normal deadline if the reply is still unknown.
+                None if now < short_deadline => return Some(short_deadline),
+                _ => program.request_progress = None,
+            }
         }
-        Some(program.acting_since? + self.config.session_retention())
+        Some(acting_since + config.session_retention())
     }
 
-    fn expire_retained_programs(&mut self, now: Instant) -> bool {
+    pub(crate) fn expire_retained_programs(&mut self, now: Instant) -> bool {
         if self
             .next_retention_expiry
             .is_none_or(|deadline| now < deadline)
@@ -1066,8 +1218,12 @@ impl State {
 
         let mut expired = Vec::new();
         let mut next_expiry = None;
-        for (session_id, program) in &self.programs {
-            let Some(deadline) = self.retention_deadline(session_id, program) else {
+        for (session_id, program) in &mut self.programs {
+            if self.in_flight.contains_key(session_id) || self.queued.contains_key(session_id) {
+                continue;
+            }
+            let Some(deadline) = Self::resolve_retention_deadline(&self.config, program, now)
+            else {
                 continue;
             };
             if now >= deadline {
@@ -1084,11 +1240,14 @@ impl State {
         !expired.is_empty()
     }
 
-    fn schedule_retention_expiry(&mut self, session_id: &str) {
+    fn schedule_retention_expiry(&mut self, session_id: &str, now: Instant) {
+        if self.session_has_request(session_id) {
+            return;
+        }
         let Some(deadline) = self
             .programs
-            .get(session_id)
-            .and_then(|program| self.retention_deadline(session_id, program))
+            .get_mut(session_id)
+            .and_then(|program| Self::resolve_retention_deadline(&self.config, program, now))
         else {
             return;
         };
@@ -1154,6 +1313,9 @@ fn indexed_worker(program: &Program) -> Option<WorkerWithDpRank> {
 }
 
 fn current_token_total(program: &Program) -> usize {
+    if program.status == ProgramStatus::Acting {
+        return program.token_total;
+    }
     program
         .request_progress
         .as_ref()
@@ -1200,7 +1362,7 @@ mod tests {
     }
 
     fn state(config: ThunderAgentConfig) -> State {
-        State::new(config)
+        State::new(config, ResumePolicy::Greedy)
     }
 
     fn capacities(values: &[(u64, usize)]) -> WorkerCapacitySnapshot {
@@ -1264,10 +1426,6 @@ mod tests {
         updater
     }
 
-    fn go(target: Option<WorkerWithDpRank>) -> DispatchDecision {
-        DispatchDecision::Go { target }
-    }
-
     fn complete(
         state: &mut State,
         request_id: &str,
@@ -1301,9 +1459,15 @@ mod tests {
         let caps = capacities(&[(1, 1_000), (2, 1_000)]);
         let now = Instant::now();
         register(&mut state, "a1", "a", 200, now);
-        assert_eq!(state.check("a1", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("a1", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         // Asking again changes nothing.
-        assert_eq!(state.check("a1", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("a1", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         assert!(state.programs.is_empty());
 
         // Taking room for a new program frees nothing a held head could use.
@@ -1325,7 +1489,37 @@ mod tests {
 
         // The next new session lands on the other rank.
         register(&mut state, "b1", "b", 200, now);
-        assert_eq!(state.check("b1", &caps, now), go(Some(worker(2))));
+        assert_eq!(
+            state.check("b1", &caps, now),
+            DispatchDecision::go(Some(worker(2)))
+        );
+    }
+
+    #[test]
+    fn new_request_uses_cached_resume_room_when_a_paused_program_waits() {
+        let mut state = state(config());
+        let now = Instant::now();
+        let cards = capacities(&[(1, 1000), (2, 900)]);
+        // With the 100-token buffer, this needs 900 tokens. Only the ordinary ceiling fits.
+        register(&mut state, "r", "s", 800, now);
+        assert!(matches!(
+            state.check_with_policy(
+                "r",
+                &cards,
+                now,
+                AdmissionOptions {
+                    use_resume_ceiling_for_new: true,
+                    allow_alpha_exception: false,
+                    allow_timeout_force: true,
+                }
+            ),
+            DispatchDecision::Hold { .. }
+        ));
+        assert!(state.room_cache.is_some());
+        assert!(matches!(
+            state.check("r", &cards, now),
+            DispatchDecision::Go { .. }
+        ));
     }
 
     #[test]
@@ -1334,7 +1528,10 @@ mod tests {
         let caps = capacities(&[(1, 400)]);
         let now = Instant::now();
         register(&mut state, "a1", "a", 200, now);
-        assert_eq!(state.check("a1", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("a1", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         state.dispatched("a1", Some(worker(1)), &caps, now);
 
         // A second turn of the same session waits for the first with no timer: its terminal
@@ -1354,7 +1551,10 @@ mod tests {
         );
 
         complete(&mut state, "a1", worker(1), 220, &caps, now);
-        assert_eq!(state.check("a2", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("a2", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         // Still no room for b: a holds 320 of 400.
         assert!(matches!(
             state.check("b1", &caps, now),
@@ -1363,7 +1563,10 @@ mod tests {
 
         // Past the timeout b goes anyway, onto the rank with the most decayed room.
         let later = now + Duration::from_secs(60);
-        assert_eq!(state.check("b1", &caps, later), go(Some(worker(1))));
+        assert_eq!(
+            state.check("b1", &caps, later),
+            DispatchDecision::go(Some(worker(1)))
+        );
     }
 
     #[test]
@@ -1393,11 +1596,101 @@ mod tests {
 
         // With no event in between, the check itself settles the expired program, once, and
         // sizes room without it.
-        assert_eq!(state.check("b1", &caps, expiry), go(Some(worker(1))));
+        assert_eq!(
+            state.check("b1", &caps, expiry),
+            DispatchDecision::go(Some(worker(1)))
+        );
         assert!(!state.programs.contains_key("a"));
         assert!(state.normal_usage.is_empty());
         state.dispatched("b1", Some(worker(1)), &caps, expiry);
         assert_eq!(state.normal_usage[&worker(1)], 300);
+    }
+
+    #[test]
+    fn short_retention_keeps_a_program_with_a_queued_turn() {
+        let mut state = state(ThunderAgentConfig {
+            session_retention_seconds: 30.0,
+            non_tool_retention_seconds: Some(5.0),
+            ..config()
+        });
+        let caps = capacities(&[(1, 400)]);
+        let now = Instant::now();
+        let progress = register_with_updater(&mut state, "a1", "a", 200, now);
+        state.dispatched("a1", Some(worker(1)), &caps, now);
+        register(&mut state, "a2", "a", 200, now);
+        complete(&mut state, "a1", worker(1), 220, &caps, now);
+        progress.record_single_choice_stop();
+        progress.update_context_tokens(350);
+
+        let short_deadline = now + Duration::from_secs(5);
+        register(&mut state, "b1", "b", 200, short_deadline);
+        assert!(matches!(
+            state.check("b1", &caps, short_deadline),
+            DispatchDecision::Hold { .. }
+        ));
+        assert_eq!(
+            state.check("a2", &caps, short_deadline),
+            DispatchDecision::go(Some(worker(1)))
+        );
+        assert_eq!(current_token_total(&state.programs["a"]), 220);
+        assert_eq!(state.normal_usage[&worker(1)], 320);
+    }
+
+    #[test]
+    fn equal_retention_does_not_keep_idle_request_progress() {
+        let mut state = state(ThunderAgentConfig {
+            session_retention_seconds: 30.0,
+            non_tool_retention_seconds: Some(30.0),
+            ..config()
+        });
+        let caps = capacities(&[(1, 400)]);
+        let now = Instant::now();
+        let progress = register_with_updater(&mut state, "a1", "a", 200, now);
+        state.dispatched("a1", Some(worker(1)), &caps, now);
+        progress.record_single_choice_stop();
+        complete(&mut state, "a1", worker(1), 200, &caps, now);
+
+        assert!(state.programs["a"].request_progress.is_none());
+        assert_eq!(
+            state.next_retention_expiry,
+            Some(now + Duration::from_secs(30))
+        );
+    }
+
+    #[test]
+    fn unknown_reply_at_short_deadline_keeps_its_regular_retention() {
+        let mut state = state(ThunderAgentConfig {
+            session_retention_seconds: 30.0,
+            non_tool_retention_seconds: Some(5.0),
+            ..config()
+        });
+        let caps = capacities(&[(1, 1_000)]);
+        let now = Instant::now();
+        let a = register_with_updater(&mut state, "a1", "a", 200, now);
+        state.dispatched("a1", Some(worker(1)), &caps, now);
+        complete(&mut state, "a1", worker(1), 200, &caps, now);
+
+        let b_completed_at = now + Duration::from_secs(2);
+        let b = register_with_updater(&mut state, "b1", "b", 200, b_completed_at);
+        state.dispatched("b1", Some(worker(1)), &caps, b_completed_at);
+        b.record_single_choice_stop();
+        complete(&mut state, "b1", worker(1), 200, &caps, b_completed_at);
+        register(&mut state, "c1", "c", 500, b_completed_at);
+
+        let b_deadline = now + Duration::from_secs(7);
+        assert_eq!(
+            state.check("c1", &caps, now + Duration::from_secs(5)),
+            DispatchDecision::Hold {
+                until: Some(b_deadline)
+            }
+        );
+        a.record_single_choice_stop();
+        assert_eq!(
+            state.check("c1", &caps, b_deadline),
+            DispatchDecision::go(Some(worker(1)))
+        );
+        assert!(state.programs.contains_key("a"));
+        assert!(!state.programs.contains_key("b"));
     }
 
     #[test]
@@ -1460,7 +1753,10 @@ mod tests {
         state.dispatched("a1", Some(worker(1)), &caps, now);
         complete(&mut state, "a1", worker(1), 400, &caps, now);
         register(&mut state, "b1", "b", 300, now);
-        assert_eq!(state.check("b1", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("b1", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         state.dispatched("b1", Some(worker(1)), &caps, now);
         // b's context grows past the threshold: 500 + 100 + 400 + 100 = 1,100 > 900.
         complete(&mut state, "b1", worker(1), 500, &caps, now);
@@ -1478,7 +1774,10 @@ mod tests {
                 now,
             )
             .unwrap();
-        assert_eq!(state.check("b2", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("b2", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         state.dispatched("b2", Some(worker(1)), &caps, now);
         complete(&mut state, "b2", worker(1), 1, &caps, now);
         assert!(!state.programs.contains_key("b"));
@@ -1487,7 +1786,10 @@ mod tests {
 
         // a's next turn goes where it was resumed.
         register(&mut state, "a2", "a", 420, now);
-        assert_eq!(state.check("a2", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("a2", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
     }
 
     #[test]
@@ -1515,7 +1817,10 @@ mod tests {
         assert_eq!(state.programs["a"].step_count, 1);
 
         register(&mut state, "a3", "a", 300, now);
-        assert_eq!(state.check("a3", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("a3", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         state.dispatched("a3", Some(worker(1)), &caps, now);
         assert_eq!(state.programs["a"].step_count, 2);
         state.on_event(
@@ -1566,7 +1871,7 @@ mod tests {
         // Past the timeout the pin is honored regardless.
         assert_eq!(
             state.check("a2", &caps, now + Duration::from_secs(60)),
-            go(Some(worker(1)))
+            DispatchDecision::go(Some(worker(1)))
         );
     }
 
@@ -1576,7 +1881,7 @@ mod tests {
         let caps = WorkerCapacitySnapshot::default();
         let now = Instant::now();
         register(&mut state, "a1", "a", 200, now);
-        assert_eq!(state.check("a1", &caps, now), go(None));
+        assert_eq!(state.check("a1", &caps, now), DispatchDecision::go(None));
         state.dispatched("a1", None, &caps, now);
         assert_eq!(state.programs["a"].assigned_worker, None);
         assert!(state.normal_usage.is_empty());
@@ -1598,7 +1903,10 @@ mod tests {
 
         // b is in flight and cannot be evicted; a is idle and goes.
         register(&mut state, "c1", "c", 100, now);
-        assert_eq!(state.check("c1", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("c1", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         state.dispatched("c1", Some(worker(1)), &caps, now);
         assert!(!state.programs.contains_key("a"));
         assert!(state.programs.contains_key("c"));
@@ -1628,14 +1936,20 @@ mod tests {
         let now = Instant::now();
 
         let a_progress = register_with_updater(&mut state, "a1", "a", 598, now);
-        assert_eq!(state.check("a1", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("a1", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         state.dispatched("a1", Some(worker(1)), &caps, now);
         a_progress.update_context_tokens(600);
         complete(&mut state, "a1", worker(1), 600, &caps, now);
         assert_eq!(state.normal_usage[&worker(1)], 600);
 
         let b_progress = register_with_updater(&mut state, "b1", "b", 100, now);
-        assert_eq!(state.check("b1", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("b1", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         state.dispatched("b1", Some(worker(1)), &caps, now);
         assert_eq!(state.normal_usage[&worker(1)], 700);
         b_progress.update_context_tokens(900);
@@ -1659,12 +1973,18 @@ mod tests {
                 now,
             )
             .unwrap();
-        assert_eq!(state.check("b2", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("b2", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
         state.dispatched("b2", Some(worker(1)), &caps, now);
         complete(&mut state, "b2", worker(1), 1, &caps, now);
 
         assert_eq!(state.programs["a"].lifecycle, ProgramLifecycle::Active);
-        assert_eq!(state.check("a2", &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.check("a2", &caps, now),
+            DispatchDecision::go(Some(worker(1)))
+        );
     }
 
     #[test]

@@ -900,6 +900,25 @@ class NativePlannerBase:
     async def _collect_traffic(self) -> Optional[TrafficObservation]:
         return await self.environment.collect_traffic()
 
+    async def _refresh_live_signals(self, engine: EngineProtocol) -> None:
+        """Bring the frontend series of the ``burst_scaling`` options up to
+        date and hand them to the engine. Nothing to do while every option
+        that reads them is off. A failure leaves the series as they were:
+        they turn stale and the options stand down."""
+        attach = getattr(engine, "attach_live_signals", None)
+        refresh = getattr(self.environment, "refresh_live_signals", None)
+        if attach is None or refresh is None:
+            return
+        if not self.config.burst_scaling.enabled:
+            attach(None)
+            return
+        try:
+            attach(await refresh())
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Burst-scaling signal refresh failed")
+
     async def _collect_kv_hit_rate_observation(
         self, duration_s: float
     ) -> Optional[TrafficObservation]:
@@ -933,32 +952,30 @@ class NativePlannerBase:
         self.prometheus_metrics.observed_input_sequence_tokens.set(m.isl)
         self.prometheus_metrics.observed_output_sequence_tokens.set(m.osl)
 
-    def _emit_per_engine_fpm(
-        self,
-        prefill_stats: Optional[dict] = None,
-        decode_stats: Optional[dict] = None,
-    ) -> None:
+    def _emit_per_engine_fpm(self, observations: FpmObservations) -> None:
+        def labels_for(worker_id: str, dp_rank: int) -> dict[str, str]:
+            if observations.has_discovery_worker_ids:
+                worker_id = format(int(worker_id), "x")
+            return {"worker_id": worker_id, "dp_rank": str(dp_rank)}
+
         pm = self.prometheus_metrics
         pm.engine_queued_prefill_tokens.clear()
         pm.engine_queued_decode_kv_tokens.clear()
         pm.engine_inflight_decode_kv_tokens.clear()
 
-        if prefill_stats:
-            for (wid, dp), fpm in prefill_stats.items():
-                labels = dict(worker_id=wid, dp_rank=str(dp))
-                pm.engine_queued_prefill_tokens.labels(**labels).set(
-                    fpm.queued_requests.sum_prefill_tokens
-                )
+        for (wid, dp), fpm in (observations.prefill or {}).items():
+            pm.engine_queued_prefill_tokens.labels(**labels_for(wid, dp)).set(
+                fpm.queued_requests.sum_prefill_tokens
+            )
 
-        if decode_stats:
-            for (wid, dp), fpm in decode_stats.items():
-                labels = dict(worker_id=wid, dp_rank=str(dp))
-                pm.engine_queued_decode_kv_tokens.labels(**labels).set(
-                    fpm.queued_requests.sum_decode_kv_tokens
-                )
-                pm.engine_inflight_decode_kv_tokens.labels(**labels).set(
-                    fpm.scheduled_requests.sum_decode_kv_tokens
-                )
+        for (wid, dp), fpm in (observations.decode or {}).items():
+            labels = labels_for(wid, dp)
+            pm.engine_queued_decode_kv_tokens.labels(**labels).set(
+                fpm.queued_requests.sum_decode_kv_tokens
+            )
+            pm.engine_inflight_decode_kv_tokens.labels(**labels).set(
+                fpm.scheduled_requests.sum_decode_kv_tokens
+            )
 
     async def _collect_worker_counts(self) -> WorkerCounts:
         state = self.environment.deployment_state()
@@ -1052,10 +1069,7 @@ class NativePlannerBase:
         if tick_input.traffic is not None:
             self._emit_observed_traffic_metrics()
         if tick_input.fpm_observations is not None and self.prometheus_port != 0:
-            self._emit_per_engine_fpm(
-                tick_input.fpm_observations.prefill,
-                tick_input.fpm_observations.decode,
-            )
+            self._emit_per_engine_fpm(tick_input.fpm_observations)
 
     async def _apply_effects(self, effects: PlannerEffects) -> None:
         pass
@@ -1383,6 +1397,7 @@ class NativePlannerBase:
     ) -> ScheduledTick:
         """Execute one complete environment-to-scaling planner tick."""
         await self._refresh_and_update_capabilities()
+        await self._refresh_live_signals(engine)
         tick_input = await self._observe_tick(engine, tick)
         self._publish_observation_metrics(tick_input)
         self._publish_inventory_and_gpu_hours(tick_input)

@@ -6,43 +6,45 @@ use std::{
     sync::Arc,
 };
 
-use dynamo_lora::policy::{LoadGuard, RequestPolicy, Stage};
-use dynamo_lora::{LoadEstimator, LoraFilter};
+use dynamo_lora::LoraFilter;
+use dynamo_lora::policy::{RequestPolicy, Stage};
 use dynamo_runtime::pipeline::{Error, RouterMode};
-use dynamo_scheduler::host::{KvSchedulerError, RoutingConstraints, SchedulingRequest};
+use dynamo_scheduler::host::{KvSchedulerError, RequestEligibilityRefresh, RoutingConstraints};
 use dynamo_worker_selection::host::HostedWorkerPicker;
 
 use crate::{
     hosted_request,
-    routing_policy::{
-        CandidateSelection, ExecutionRequirements, ExecutionStage, HostedCandidatePolicy,
-        KvAdmissionPolicy,
-    },
+    lora_demand::{LoraDemand, LoraDemandLease},
 };
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
 use dynamo_state_sync::runtime_configs::RuntimeConfigWatch;
 
-fn policy(request: &PreprocessedRequest) -> RequestPolicy {
+pub(crate) fn request_policy(request: &PreprocessedRequest) -> RequestPolicy {
     let version = request.routing.as_ref().and_then(|routing| {
-        routing.lora_resolution_version.or_else(|| {
-            (routing.base_model_name.is_some() || routing.lora_source_uri.is_some()).then_some(0)
+        routing.runtime_lora.lora_resolution_version.or_else(|| {
+            (routing.runtime_lora.base_model_name.is_some()
+                || routing.runtime_lora.lora_source_uri.is_some())
+            .then_some(0)
         })
     });
     RequestPolicy::new(version)
 }
 
-pub(crate) fn execution_requirements(request: &PreprocessedRequest) -> ExecutionRequirements {
-    let policy = policy(request);
-    ExecutionRequirements {
-        allows_replay: policy.allows_replay(),
-        policy_required: policy.requires_candidate_policy(),
-        accounting_attribution: if policy.tracks_legacy_load() {
-            dynamo_scheduler::host::AccountingAttribution::UseRoutingName
-        } else {
-            dynamo_scheduler::host::AccountingAttribution::Exclude
-        },
-    }
+pub(crate) fn allows_replay(request: &PreprocessedRequest) -> bool {
+    request_policy(request).allows_replay()
+}
+
+pub(crate) fn requires_policy(request: &PreprocessedRequest) -> bool {
+    request_policy(request).requires_candidate_policy()
+}
+
+pub(crate) fn counts_demand(request: &PreprocessedRequest) -> bool {
+    request
+        .routing
+        .as_ref()
+        .is_some_and(|routing| routing.lora_name.is_some())
+        && request_policy(request).tracks_legacy_load()
 }
 
 pub(crate) fn check_candidate_policy(
@@ -50,15 +52,15 @@ pub(crate) fn check_candidate_policy(
     installed: bool,
 ) -> Result<(), Error> {
     if let Some(routing) = request.routing.as_ref()
-        && policy(request).requires_candidate_policy()
+        && request_policy(request).requires_candidate_policy()
     {
         let valid = match (
-            routing.base_model_name.as_deref(),
-            routing.lora_source_uri.as_ref(),
+            routing.runtime_lora.base_model_name.as_deref(),
+            routing.runtime_lora.lora_source_uri.as_ref(),
             routing.lora_name.as_deref(),
         ) {
             (Some(base), Some(source), Some(key)) => {
-                routing.lora_resolution_version
+                routing.runtime_lora.lora_resolution_version
                     == Some(dynamo_lora::runtime::RUNTIME_LORA_PROTOCOL_VERSION)
                     && dynamo_lora::runtime::validate_runtime_lora_identity(
                         &request.model,
@@ -78,7 +80,7 @@ pub(crate) fn check_candidate_policy(
                 .into());
         }
     }
-    policy(request).check_capability(
+    request_policy(request).check_capability(
         installed,
         request
             .routing
@@ -88,79 +90,93 @@ pub(crate) fn check_candidate_policy(
     Ok(())
 }
 
-pub(crate) fn check_stage(
-    request: &PreprocessedRequest,
-    stage: ExecutionStage,
-) -> Result<(), Error> {
-    policy(request).check_stage(match stage {
-        ExecutionStage::Prefill => Stage::Prefill,
-        ExecutionStage::Encoder => Stage::Encoder,
-    })?;
+pub(crate) fn check_stage(request: &PreprocessedRequest, stage: Stage) -> Result<(), Error> {
+    request_policy(request).check_stage(stage)?;
     Ok(())
 }
 
 pub struct LoraHostedPolicy {
     filter: Arc<LoraFilter>,
-    estimator: Arc<LoadEstimator>,
+    demand: Arc<LoraDemand>,
     picker: HostedWorkerPicker,
     runtime_configs: Option<RuntimeConfigWatch>,
 }
 
 pub struct LoraKvPolicy {
     filter: Arc<LoraFilter>,
+    demand: Option<Arc<LoraDemand>>,
     runtime_enabled: bool,
 }
 
+pub(crate) struct LoraCandidateSelection {
+    pub(crate) worker: u64,
+    pub(crate) fallback: HashSet<u64>,
+    pub(crate) lease: Option<LoraDemandLease>,
+}
+
 impl LoraKvPolicy {
-    pub fn kv(filter: Arc<LoraFilter>) -> Arc<dyn KvAdmissionPolicy> {
+    pub fn kv(filter: Arc<LoraFilter>, demand: Option<Arc<LoraDemand>>) -> Arc<Self> {
         Arc::new(Self {
             filter,
+            demand,
             runtime_enabled: dynamo_runtime::config::env_is_truthy(
-                dynamo_runtime::config::environment_names::llm::DYN_LORA_RUNTIME_LOAD_ENABLED,
+                dynamo_lora::config::env::DYN_LORA_RUNTIME_LOAD_ENABLED,
             ),
         })
+    }
+
+    pub(crate) fn begin_demand(
+        &self,
+        name: String,
+        policy: Option<RequestPolicy>,
+    ) -> Option<LoraDemandLease> {
+        let demand = self.demand.as_ref()?;
+        policy
+            .map_or_else(
+                || self.filter.is_registered(&name),
+                RequestPolicy::tracks_legacy_load,
+            )
+            .then(|| demand.begin(name))
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn demand(&self) -> Option<&Arc<LoraDemand>> {
+        self.demand.as_ref()
     }
 }
 
 impl LoraHostedPolicy {
     pub fn hosted(
         filter: Arc<LoraFilter>,
-        estimator: Arc<LoadEstimator>,
+        demand: Arc<LoraDemand>,
         mode: RouterMode,
         runtime_configs: Option<RuntimeConfigWatch>,
-    ) -> Result<Arc<dyn HostedCandidatePolicy>, Error> {
+    ) -> Result<Arc<Self>, Error> {
         if !matches!(mode, RouterMode::RoundRobin | RouterMode::Random) {
             anyhow::bail!("LoRA filtering is unsupported with {mode:?} routing");
         }
         let picker = crate::hosted_picker(mode)?;
         Ok(Arc::new(Self {
             filter,
-            estimator,
+            demand,
             picker,
             runtime_configs,
         }))
     }
-}
-
-impl HostedCandidatePolicy for LoraHostedPolicy {
-    fn select(
+    pub(crate) fn select(
         &self,
         request: &PreprocessedRequest,
         pin: Option<u64>,
         live: &dyn Fn() -> Vec<u64>,
         free: &dyn Fn() -> Vec<u64>,
-    ) -> Result<Option<CandidateSelection>, Error> {
-        let policy = policy(request);
+    ) -> Result<Option<LoraCandidateSelection>, Error> {
+        let policy = request_policy(request);
         let routing = request.routing.as_ref();
         let name = routing.and_then(|routing| routing.lora_name.as_deref());
         policy.check_capability(self.runtime_configs.is_some(), name)?;
         let Some(name) = name else {
             return Ok(None);
         };
-        let lease = policy.tracks_legacy_load().then(|| {
-            Box::new(LoadGuard::new(self.estimator.clone(), name.into()))
-                as crate::routing_policy::AttemptLease
-        });
         let live = live();
         let configs = self
             .runtime_configs
@@ -217,7 +233,8 @@ impl HostedCandidatePolicy for LoraHostedPolicy {
                 .select(&candidates, None, &hosted_request(request))
                 .map_err(KvSchedulerError::from)?,
         };
-        Ok(Some(CandidateSelection {
+        let lease = counts_demand(request).then(|| self.demand.begin(name.into()));
+        Ok(Some(LoraCandidateSelection {
             worker,
             fallback: match pin {
                 Some(_) => HashSet::from([worker]),
@@ -227,14 +244,14 @@ impl HostedCandidatePolicy for LoraHostedPolicy {
         }))
     }
 
-    fn check_selected(
+    pub(crate) fn check_selected(
         &self,
         request: &PreprocessedRequest,
         worker: u64,
         pin: Option<u64>,
         live: &dyn Fn() -> Vec<u64>,
     ) -> Result<(), Error> {
-        let policy = policy(request);
+        let policy = request_policy(request);
         policy.check_affinity(worker, pin)?;
         if policy.requires_candidate_policy() {
             let routing = request
@@ -259,8 +276,8 @@ impl HostedCandidatePolicy for LoraHostedPolicy {
     }
 }
 
-impl KvAdmissionPolicy for LoraKvPolicy {
-    fn restrict(
+impl LoraKvPolicy {
+    pub(crate) fn restrict(
         &self,
         request: &PreprocessedRequest,
         workers: &HashMap<u64, ModelRuntimeConfig>,
@@ -269,14 +286,14 @@ impl KvAdmissionPolicy for LoraKvPolicy {
         constraints: &RoutingConstraints,
         pins: &[u64],
     ) -> Result<Option<HashSet<u64>>, Error> {
-        policy(request).check_capability(
+        request_policy(request).check_capability(
             self.runtime_enabled,
             request
                 .routing
                 .as_ref()
                 .and_then(|routing| routing.lora_name.as_deref()),
         )?;
-        Ok(policy(request).restrict_workers(
+        Ok(request_policy(request).restrict_workers(
             &self.filter,
             request
                 .routing
@@ -290,37 +307,39 @@ impl KvAdmissionPolicy for LoraKvPolicy {
         )?)
     }
 
-    fn refresh_admission(
+    pub(crate) fn eligibility_refresh(
         &self,
-        request: &SchedulingRequest,
-        available: Option<Arc<HashSet<u64>>>,
-        workers: &RuntimeConfigWatch,
-    ) -> Option<Arc<HashSet<u64>>> {
-        let Some(name) = request.lora_name.as_deref() else {
-            return available;
-        };
-        let candidates = match (&request.allowed_worker_ids, available.as_ref()) {
-            (Some(allowed), _) => allowed
-                .iter()
-                .filter(|id| available.as_ref().is_none_or(|live| live.contains(*id)))
-                .copied()
-                .collect::<Vec<_>>(),
-            (None, Some(available)) => available.iter().copied().collect(),
-            (None, None) => workers.borrow().keys().copied().collect(),
-        };
-        Some(Arc::new(
-            self.filter
-                .filter_worker_ids_for_lora_with_pin(
-                    Some(name),
-                    &candidates,
-                    request.pinned_worker.map(|worker| worker.worker_id),
-                )
-                .into_iter()
-                .collect(),
-        ))
+        policy: RequestPolicy,
+        name: Option<String>,
+        allowed: Option<Arc<HashSet<u64>>>,
+        pin: Option<u64>,
+        workers: RuntimeConfigWatch,
+    ) -> Option<RequestEligibilityRefresh> {
+        if policy.requires_candidate_policy() {
+            return None;
+        }
+        let name = name?;
+        let filter = self.filter.clone();
+        Some(Arc::new(move |available| {
+            let candidates = match (&allowed, available.as_ref()) {
+                (Some(allowed), _) => allowed
+                    .iter()
+                    .filter(|id| available.as_ref().is_none_or(|live| live.contains(*id)))
+                    .copied()
+                    .collect::<Vec<_>>(),
+                (None, Some(available)) => available.iter().copied().collect(),
+                (None, None) => workers.borrow().keys().copied().collect(),
+            };
+            Some(Arc::new(
+                filter
+                    .filter_worker_ids_for_lora_with_pin(Some(&name), &candidates, pin)
+                    .into_iter()
+                    .collect(),
+            ))
+        }))
     }
 
-    fn check_current(
+    pub(crate) fn check_current(
         &self,
         request: &PreprocessedRequest,
         worker: u64,
@@ -329,14 +348,20 @@ impl KvAdmissionPolicy for LoraKvPolicy {
         allowed: Option<HashSet<u64>>,
         constraints: &RoutingConstraints,
     ) -> Result<(), Error> {
-        policy(request).check_capability(
+        request_policy(request).check_capability(
             self.runtime_enabled,
             request
                 .routing
                 .as_ref()
                 .and_then(|routing| routing.lora_name.as_deref()),
         )?;
-        policy(request).check_worker_eligible(worker, Some(workers), live, allowed, constraints)?;
+        request_policy(request).check_worker_eligible(
+            worker,
+            Some(workers),
+            live,
+            allowed,
+            constraints,
+        )?;
         Ok(())
     }
 }
@@ -344,22 +369,59 @@ impl KvAdmissionPolicy for LoraKvPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dynamo_lora::{LoraRoutingTable, LoraStateTracker};
+    use dynamo_frontend_protocols::worker::{lora::RuntimeLoraHints, preprocessor::RoutingHints};
+    use dynamo_lora::{LoadEstimator, LoraRoutingTable, LoraStateTracker};
+
+    #[test]
+    fn kv_demand_uses_registration_or_typed_policy_without_prefix_guessing() {
+        use dynamo_router_protocol::worker::WorkerWithDpRank;
+
+        let alias = "dyn-lora-registered-legacy-alias";
+        let tracker = LoraStateTracker::new();
+        tracker.handle_mdc_addition(
+            WorkerWithDpRank::new(1, 0),
+            &dynamo_lora::LoraInfo {
+                name: alias.into(),
+                max_gpu_lora_count: Some(4),
+            },
+        );
+        let estimator = Arc::new(LoadEstimator::new());
+        let policy = LoraKvPolicy::kv(
+            Arc::new(LoraFilter::new(LoraRoutingTable::new(), tracker)),
+            Some(LoraDemand::new(estimator.clone())),
+        );
+        assert!(policy.begin_demand("unknown".into(), None).is_none());
+        assert!(
+            policy
+                .begin_demand(alias.into(), Some(RequestPolicy::new(Some(2))))
+                .is_none()
+        );
+        assert!(estimator.get_raw_arrival_counts().is_empty());
+        let public = policy.begin_demand(alias.into(), None).unwrap();
+        let typed = policy
+            .begin_demand(alias.into(), Some(RequestPolicy::new(None)))
+            .unwrap();
+        assert_eq!(estimator.get_raw_arrival_counts()[alias], 2);
+        assert_eq!(estimator.get_inflight_counts()[alias], 2);
+        drop((public, typed));
+        assert!(estimator.get_inflight_counts().is_empty());
+    }
 
     #[test]
     fn kv_policy_rejects_runtime_requests_when_runtime_loading_is_disabled() {
-        use dynamo_frontend_protocols::worker::preprocessor::RoutingHints;
-
         temp_env::with_vars(
             [
                 ("DYN_LORA_ENABLED", Some("true")),
                 ("DYN_LORA_RUNTIME_LOAD_ENABLED", Some("false")),
             ],
             || {
-                let policy = LoraKvPolicy::kv(Arc::new(LoraFilter::new(
-                    LoraRoutingTable::new(),
-                    LoraStateTracker::new(),
-                )));
+                let policy = LoraKvPolicy::kv(
+                    Arc::new(LoraFilter::new(
+                        LoraRoutingTable::new(),
+                        LoraStateTracker::new(),
+                    )),
+                    None,
+                );
                 let mut request = PreprocessedRequest::builder()
                     .model("base".to_string())
                     .token_ids(vec![1])
@@ -373,11 +435,13 @@ mod tests {
                         "base",
                         "custom:///opaque",
                     )),
-                    base_model_name: Some("base".into()),
-                    lora_source_uri: Some(dynamo_lora::runtime::RuntimeLoraSourceUri::new(
-                        "custom:///opaque".into(),
-                    )),
-                    lora_resolution_version: Some(2),
+                    runtime_lora: RuntimeLoraHints {
+                        base_model_name: Some("base".into()),
+                        lora_source_uri: Some(dynamo_lora::runtime::RuntimeLoraSourceUri::new(
+                            "custom:///opaque".into(),
+                        )),
+                        lora_resolution_version: Some(2),
+                    },
                     ..Default::default()
                 });
                 let mut config = ModelRuntimeConfig::default();
@@ -427,10 +491,7 @@ mod tests {
     }
 
     #[test]
-    fn accounting_uses_typed_runtime_metadata_not_adapter_name() {
-        use dynamo_frontend_protocols::worker::preprocessor::RoutingHints;
-        use dynamo_scheduler::host::AccountingAttribution;
-
+    fn demand_uses_typed_runtime_metadata_not_adapter_name() {
         let mut request = PreprocessedRequest::builder()
             .model("base".to_string())
             .token_ids(vec![1])
@@ -443,30 +504,25 @@ mod tests {
             lora_name: Some("dyn-lora-legacy-alias".into()),
             ..Default::default()
         });
-        assert_eq!(
-            execution_requirements(&request).accounting_attribution,
-            AccountingAttribution::UseRoutingName
-        );
+        assert!(counts_demand(&request));
         request.routing = Some(RoutingHints {
             lora_name: Some("runtime-key".into()),
-            base_model_name: Some("base".into()),
-            lora_source_uri: Some(dynamo_lora::runtime::RuntimeLoraSourceUri::new(
-                "custom:///opaque|reference".into(),
-            )),
-            lora_resolution_version: Some(dynamo_lora::runtime::RUNTIME_LORA_PROTOCOL_VERSION),
+            runtime_lora: RuntimeLoraHints {
+                base_model_name: Some("base".into()),
+                lora_source_uri: Some(dynamo_lora::runtime::RuntimeLoraSourceUri::new(
+                    "custom:///opaque|reference".into(),
+                )),
+                lora_resolution_version: Some(dynamo_lora::runtime::RUNTIME_LORA_PROTOCOL_VERSION),
+            },
             ..Default::default()
         });
-        assert_eq!(
-            execution_requirements(&request).accounting_attribution,
-            AccountingAttribution::Exclude
-        );
+        assert!(!counts_demand(&request));
+        request.routing = None;
+        assert!(!counts_demand(&request));
     }
 
     #[test]
     fn partial_runtime_metadata_is_rejected_and_never_replayed() {
-        use dynamo_frontend_protocols::worker::preprocessor::RoutingHints;
-        use dynamo_scheduler::host::AccountingAttribution;
-
         let mut request = PreprocessedRequest::builder()
             .model("base".to_string())
             .token_ids(vec![1])
@@ -480,30 +536,29 @@ mod tests {
                 "base",
                 "custom:///opaque",
             )),
-            base_model_name: Some("base".into()),
-            lora_source_uri: Some(dynamo_lora::runtime::RuntimeLoraSourceUri::new(
-                "custom:///opaque".into(),
-            )),
-            lora_resolution_version: Some(dynamo_lora::runtime::RUNTIME_LORA_PROTOCOL_VERSION),
+            runtime_lora: RuntimeLoraHints {
+                base_model_name: Some("base".into()),
+                lora_source_uri: Some(dynamo_lora::runtime::RuntimeLoraSourceUri::new(
+                    "custom:///opaque".into(),
+                )),
+                lora_resolution_version: Some(dynamo_lora::runtime::RUNTIME_LORA_PROTOCOL_VERSION),
+            },
             ..Default::default()
         };
         for missing in 0..3 {
             let mut routing = complete.clone();
             match missing {
-                0 => routing.base_model_name = None,
-                1 => routing.lora_source_uri = None,
-                _ => routing.lora_resolution_version = None,
+                0 => routing.runtime_lora.base_model_name = None,
+                1 => routing.runtime_lora.lora_source_uri = None,
+                _ => routing.runtime_lora.lora_resolution_version = None,
             }
             request.routing = Some(routing);
-            let requirements = execution_requirements(&request);
-            assert!(!requirements.allows_replay);
-            assert_eq!(
-                requirements.accounting_attribution,
-                AccountingAttribution::Exclude
-            );
+            assert!(!allows_replay(&request));
+            assert!(requires_policy(&request));
+            assert!(!counts_demand(&request));
             assert!(check_candidate_policy(&request, true).is_err());
-            assert!(check_stage(&request, ExecutionStage::Prefill).is_err());
-            assert!(check_stage(&request, ExecutionStage::Encoder).is_err());
+            assert!(check_stage(&request, Stage::Prefill).is_err());
+            assert!(check_stage(&request, Stage::Encoder).is_err());
         }
         request.routing = Some(complete.clone());
         assert!(check_candidate_policy(&request, true).is_ok());
@@ -531,13 +586,18 @@ mod tests {
         request.model = "wrong-base".into();
         assert!(check_candidate_policy(&request, true).is_err());
         request.model = "base".into();
-        request.routing.as_mut().unwrap().lora_resolution_version = Some(u16::MAX);
+        request
+            .routing
+            .as_mut()
+            .unwrap()
+            .runtime_lora
+            .lora_resolution_version = Some(u16::MAX);
         assert!(check_candidate_policy(&request, true).is_err());
         request.routing = Some(RoutingHints {
             lora_name: Some("legacy-adapter".into()),
             ..Default::default()
         });
-        assert!(execution_requirements(&request).allows_replay);
+        assert!(allows_replay(&request));
         assert!(check_candidate_policy(&request, true).is_ok());
     }
 
@@ -548,7 +608,7 @@ mod tests {
                 LoraRoutingTable::new(),
                 LoraStateTracker::new(),
             )),
-            Arc::new(LoadEstimator::new()),
+            LoraDemand::new(Arc::new(LoadEstimator::new())),
             RouterMode::RoundRobin,
             None,
         )
@@ -574,8 +634,6 @@ mod tests {
 
     #[test]
     fn selected_runtime_worker_remains_eligible_after_scale_up() {
-        use dynamo_frontend_protocols::worker::preprocessor::RoutingHints;
-
         let mut config = ModelRuntimeConfig::default();
         config.taints.insert("dynamo.runtime-lora/v2".into());
         config
@@ -594,7 +652,7 @@ mod tests {
         ));
         let policy = LoraHostedPolicy::hosted(
             filter.clone(),
-            Arc::new(LoadEstimator::new()),
+            LoraDemand::new(Arc::new(LoadEstimator::new())),
             RouterMode::RoundRobin,
             Some(rx),
         )
@@ -613,11 +671,13 @@ mod tests {
             .unwrap();
         request.routing = Some(RoutingHints {
             lora_name: Some(name),
-            base_model_name: Some("base".into()),
-            lora_source_uri: Some(dynamo_lora::runtime::RuntimeLoraSourceUri::new(
-                "custom:///opaque".into(),
-            )),
-            lora_resolution_version: Some(dynamo_lora::runtime::RUNTIME_LORA_PROTOCOL_VERSION),
+            runtime_lora: RuntimeLoraHints {
+                base_model_name: Some("base".into()),
+                lora_source_uri: Some(dynamo_lora::runtime::RuntimeLoraSourceUri::new(
+                    "custom:///opaque".into(),
+                )),
+                lora_resolution_version: Some(dynamo_lora::runtime::RUNTIME_LORA_PROTOCOL_VERSION),
+            },
             ..Default::default()
         });
         let selection = policy
@@ -634,6 +694,7 @@ mod tests {
         );
         let kv_policy = LoraKvPolicy {
             filter,
+            demand: None,
             runtime_enabled: true,
         };
         assert!(
@@ -685,58 +746,93 @@ mod tests {
 
     #[test]
     fn kv_admission_intersects_live_and_allowed_workers_on_each_refresh() {
-        use dynamo_router_protocol::worker::WorkerWithDpRank;
-        use dynamo_scheduler::host::ScheduleMode;
-        let policy = LoraKvPolicy::kv(Arc::new(LoraFilter::new(
-            LoraRoutingTable::new(),
-            LoraStateTracker::new(),
-        )));
-        let (_tx, workers) = tokio::sync::watch::channel(Default::default());
-        let mut request = SchedulingRequest {
-            mode: ScheduleMode::QueryOnly {
-                request_id: Some("test".into()),
-            },
-            token_seq: None,
-            isl_tokens: 0,
-            lora_name: Some("adapter".into()),
-            accounting_attribution: Default::default(),
-            caller_hints: Default::default(),
-            affinity_target: None,
-            pinned_worker: Some(WorkerWithDpRank::new(2, 0)),
-            allowed_worker_ids: Some(HashSet::from([1, 2])),
-            routing_constraints: Default::default(),
-            router_config_override: None,
-            track_prefill_tokens: false,
-            policy_class: None,
-            session_context: None,
-            overlap: Default::default(),
-            kv_transfer_candidates: None,
-            retain_kv_transfer_chain: false,
-            shared_cache_hits: None,
-            worker_loads: Default::default(),
-            resp_tx: None,
-        };
-        let available = Some(Arc::new(HashSet::from([2, 3])));
-        assert_eq!(
-            *policy
-                .refresh_admission(&request, available.clone(), &workers)
-                .unwrap(),
-            HashSet::from([2])
+        let policy = LoraKvPolicy::kv(
+            Arc::new(LoraFilter::new(
+                LoraRoutingTable::new(),
+                LoraStateTracker::new(),
+            )),
+            None,
         );
-        request.lora_name = None;
-        assert!(Arc::ptr_eq(
-            policy
-                .refresh_admission(&request, available.clone(), &workers)
-                .as_ref()
-                .unwrap(),
-            available.as_ref().unwrap()
-        ));
-        request.lora_name = Some("adapter".into());
+        assert!(policy.demand().is_none());
+        let (_tx, workers) = tokio::sync::watch::channel(Default::default());
         assert!(
             policy
-                .refresh_admission(&request, Some(Arc::new(HashSet::new())), &workers)
-                .unwrap()
-                .is_empty()
+                .eligibility_refresh(
+                    RequestPolicy::new(Some(2)),
+                    Some("adapter".into()),
+                    None,
+                    None,
+                    workers.clone()
+                )
+                .is_none()
         );
+        let refresh = policy
+            .eligibility_refresh(
+                RequestPolicy::new(None),
+                Some("adapter".into()),
+                Some(Arc::new(HashSet::from([1, 2]))),
+                Some(2),
+                workers.clone(),
+            )
+            .unwrap();
+        let available = Some(Arc::new(HashSet::from([2, 3])));
+        assert_eq!(*refresh(available).unwrap(), HashSet::from([2]));
+        assert!(refresh(Some(Arc::new(HashSet::new()))).unwrap().is_empty());
+        assert!(
+            policy
+                .eligibility_refresh(RequestPolicy::new(None), None, None, None, workers.clone())
+                .is_none()
+        );
+        let narrowed = policy
+            .eligibility_refresh(
+                RequestPolicy::new(None),
+                Some("adapter".into()),
+                Some(Arc::new(HashSet::from([1]))),
+                Some(2),
+                workers,
+            )
+            .unwrap();
+        assert_eq!(
+            *narrowed(Some(Arc::new(HashSet::from([1, 2])))).unwrap(),
+            HashSet::from([1])
+        );
+    }
+
+    #[test]
+    fn kv_eligibility_refresh_observes_new_routing_allocations() {
+        use dynamo_lora::routing::table::LoraReplicaConfig;
+        use dynamo_router_protocol::worker::WorkerWithDpRank;
+
+        let routing = LoraRoutingTable::new();
+        let policy = LoraKvPolicy::kv(
+            Arc::new(LoraFilter::new(routing.clone(), LoraStateTracker::new())),
+            None,
+        );
+        let (_tx, workers) = tokio::sync::watch::channel(Default::default());
+        let refresh = policy
+            .eligibility_refresh(
+                RequestPolicy::new(None),
+                Some("adapter".into()),
+                None,
+                None,
+                workers,
+            )
+            .unwrap();
+        for worker in [1, 2] {
+            routing.update_allocation(
+                "adapter".into(),
+                LoraReplicaConfig {
+                    lora_name: "adapter".into(),
+                    replica_factor: 1,
+                    replica_set: vec![WorkerWithDpRank::new(worker, 0)],
+                    updated_at: std::time::Instant::now(),
+                    is_active: true,
+                },
+            );
+            assert_eq!(
+                *refresh(Some(Arc::new(HashSet::from([1, 2])))).unwrap(),
+                HashSet::from([worker])
+            );
+        }
     }
 }

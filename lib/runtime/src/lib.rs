@@ -1,21 +1,15 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Dynamo
-
-#![allow(dead_code)]
-#![allow(unused_imports)]
-
-use std::{
-    collections::HashMap,
-    sync::{Arc, OnceLock, Weak},
-};
+//! Dynamo runtime composition and compatibility exports.
+//!
+//! Local engines and operator graphs live in `dynamo_pipeline`. Distributed request, response and event protocols live in `dynamo_planes`, which uses `dynamo_transports` for network I/O.
+//! This crate binds the two through endpoint handlers and routers, and owns discovery, health and shutdown.
+//! The public `engine`, `pipeline` and `transports` paths remain available to existing callers.
 
 pub use anyhow::{
     Context as ErrorContext, Error, Ok as OK, Result, anyhow as error, bail as raise,
 };
-
-use async_once_cell::OnceCell;
 
 pub mod config;
 pub use config::RuntimeConfig;
@@ -23,7 +17,7 @@ pub use config::RuntimeConfig;
 pub mod component;
 pub mod compute;
 pub mod discovery;
-pub mod engine;
+pub use dynamo_pipeline::engine;
 pub mod engine_routes;
 /// The semantic error contract, owned by `dynamo-error`; every path under
 /// `dynamo_runtime::error` resolves unchanged.
@@ -46,14 +40,15 @@ pub mod protocols;
 mod routing_policy;
 pub mod runnable;
 pub mod runtime;
-pub mod service;
-pub mod slug;
+pub use dynamo_transports::slug;
 pub mod storage;
 pub mod system_health;
 pub mod telemetry;
 #[cfg(test)]
-mod test_utils;
-pub mod tls_utils;
+use dynamo_transports::test_utils;
+
+pub use dynamo_transports::env_config;
+pub use dynamo_transports::tls_utils;
 pub mod traits;
 pub mod transports;
 pub mod utils;
@@ -66,8 +61,5 @@ pub use runtime::Runtime;
 pub use system_health::{HealthCheckTarget, SystemHealth};
 pub use tokio_util::sync::CancellationToken;
 pub use worker::Worker;
-
-use component::Endpoint;
-use utils::GracefulShutdownTracker;
 
 use config::HealthStatus;

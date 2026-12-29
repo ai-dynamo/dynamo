@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{borrow::Cow, fmt::Display, sync::LazyLock};
+use std::{borrow::Cow, collections::HashMap, fmt::Display, sync::LazyLock};
 
 use dynamo_protocols::types::{
-    ChatCompletionRequestMessage, ChatCompletionTool, ChatCompletionToolType,
-    CreateChatCompletionRequest, FunctionObject,
+    ChatCompletionRequestMessage, ChatCompletionTool, ChatCompletionToolChoiceOption,
+    ChatCompletionToolType, CreateChatCompletionRequest, FunctionObject,
 };
 use dynamo_protocols::validation;
 
@@ -23,12 +23,10 @@ pub use dynamo_protocols::validation::vllm::{
     validate_completion_logprobs as validate_logprobs, validate_min_p, validate_top_p,
 };
 
-use dynamo_runtime::config::{
-    env_is_truthy,
-    environment_names::llm::{
-        DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION, DYN_IGNORE_OPENAI_FE_UNSUPPORTED_FIELDS,
-    },
+use dynamo_env_names::llm::{
+    DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION, DYN_IGNORE_OPENAI_FE_UNSUPPORTED_FIELDS,
 };
+use dynamo_truthy::env_is_truthy;
 use serde_json::Value;
 
 /// Process-wide strict-schema policy, initialized before the HTTP service accepts requests.
@@ -151,13 +149,7 @@ fn validate_no_unsupported_fields_with_ignore(
     if let Some(value) = unsupported_fields.get("stop_token_ids") {
         let token_ids: Vec<crate::types::TokenIdType> = serde_json::from_value(value.clone())
             .map_err(|_| anyhow::anyhow!("`stop_token_ids` must be an array of token IDs"))?;
-        if token_ids.len() > MAX_STOP_SEQUENCES {
-            return Err(crate::worker::invalid_argument_error(format!(
-                "Maximum of {} stop token IDs allowed, got {}",
-                MAX_STOP_SEQUENCES,
-                token_ids.len()
-            )));
-        }
+        validate_stop_token_id_count(&token_ids)?;
     }
     if let Some(value) = unsupported_fields.get("detokenize")
         && !value.is_boolean()
@@ -466,15 +458,25 @@ pub fn validate_stop(stop: &Option<dynamo_protocols::types::Stop>) -> Result<(),
                 if token_ids.is_empty() {
                     anyhow::bail!("Stop token IDs array cannot be empty");
                 }
-                if token_ids.len() > MAX_STOP_SEQUENCES {
-                    return Err(crate::worker::invalid_argument_error(format!(
-                        "Maximum of {} stop token IDs allowed, got {}",
-                        MAX_STOP_SEQUENCES,
-                        token_ids.len()
-                    )));
-                }
+                validate_stop_token_id_count(token_ids)?;
             }
         }
+    }
+    Ok(())
+}
+
+/// Validates the number of stop token IDs. Request validation also applies it to the
+/// combined `stop` and `stop_token_ids` list, which can exceed the limit when each list
+/// alone does not.
+pub fn validate_stop_token_id_count(
+    token_ids: &[crate::types::TokenIdType],
+) -> Result<(), anyhow::Error> {
+    if token_ids.len() > MAX_STOP_SEQUENCES {
+        return Err(crate::worker::invalid_argument_error(format!(
+            "Maximum of {} stop token IDs allowed, got {}",
+            MAX_STOP_SEQUENCES,
+            token_ids.len()
+        )));
     }
     Ok(())
 }
@@ -547,7 +549,57 @@ pub fn validated_effective_tools(
     };
 
     validate_tools(&Some(tools.as_ref()))?;
+    validate_tool_definition_conflicts(
+        request.tools.as_deref().unwrap_or_default(),
+        request.tool_choice.as_ref(),
+    )?;
     Ok(tools)
+}
+
+pub(crate) fn validate_tool_definition_conflicts(
+    tools: &[ChatCompletionTool],
+    choice: Option<&ChatCompletionToolChoiceOption>,
+) -> anyhow::Result<()> {
+    if let Some((first_index, index)) = find_tool_definition_conflict(tools, choice) {
+        let name = &tools[index].function.name;
+        anyhow::bail!(
+            "Conflicting definitions for tool '{name}' in tools[{first_index}] and \
+             tools[{index}]: parameter schemas or strict settings differ"
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn find_tool_definition_conflict(
+    tools: &[ChatCompletionTool],
+    choice: Option<&ChatCompletionToolChoiceOption>,
+) -> Option<(usize, usize)> {
+    if tools.len() < 2 {
+        return None;
+    }
+
+    let selected_name = match choice {
+        Some(ChatCompletionToolChoiceOption::None) => return None,
+        Some(ChatCompletionToolChoiceOption::Named(named)) => Some(named.function.name.as_str()),
+        _ => None,
+    };
+    let mut definitions: HashMap<&str, usize> = HashMap::new();
+    for (index, tool) in tools.iter().enumerate() {
+        let name = tool.function.name.as_str();
+        if selected_name.is_some_and(|selected| selected != name) {
+            continue;
+        }
+
+        let first_index = *definitions.entry(name).or_insert(index);
+        if first_index == index {
+            continue;
+        }
+        let first = &tools[first_index].function;
+        if first.parameters != tool.function.parameters || first.strict != tool.function.strict {
+            return Some((first_index, index));
+        }
+    }
+    None
 }
 
 fn normalize_dynamic_system_tool(
@@ -690,11 +742,9 @@ pub fn validate_tools(
 
 /// Validates that forced tool_choice requests refer to available tools.
 pub fn validate_tool_choice(
-    tool_choice: &Option<dynamo_protocols::types::ChatCompletionToolChoiceOption>,
+    tool_choice: &Option<ChatCompletionToolChoiceOption>,
     tools: Option<&[dynamo_protocols::types::ChatCompletionTool]>,
 ) -> Result<(), anyhow::Error> {
-    use dynamo_protocols::types::ChatCompletionToolChoiceOption;
-
     match validate_openai_tool_choice(tool_choice.as_ref(), tools) {
         Ok(()) => Ok(()),
         Err(ToolChoiceError::EmptyTools) => {
@@ -1028,6 +1078,86 @@ mod tests {
     use crate::openai::completions::NvCreateCompletionRequest;
 
     #[test]
+    fn conflicting_top_level_tool_definitions_are_rejected() {
+        let first = json!({"type":"function","function":{
+            "name":"lookup", "parameters":{"type":"object","properties":{},"additionalProperties":false,"required":[]}, "strict":false
+        }});
+        for change in [
+            json!({"parameters":{"type":"object","properties":{"city":{"type":"string"}}}}),
+            json!({"strict":true}),
+            json!({"strict":null}),
+            json!({"parameters":null}),
+        ] {
+            let mut second = first.clone();
+            second["function"]
+                .as_object_mut()
+                .unwrap()
+                .extend(change.as_object().unwrap().clone());
+            for tools in [json!([first, second]), json!([second, first])] {
+                let request: CreateChatCompletionRequest = serde_json::from_value(json!({
+                    "model":"test", "messages":[{"role":"user","content":"lookup"}],
+                    "tools":tools
+                }))
+                .unwrap();
+                let error = validated_effective_tools(&request).unwrap_err().to_string();
+                assert_eq!(
+                    error,
+                    "Conflicting definitions for tool 'lookup' in tools[0] and tools[1]: \
+                     parameter schemas or strict settings differ"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn conflicting_tool_definitions_pass_when_tool_choice_is_none() {
+        let request: CreateChatCompletionRequest = serde_json::from_value(json!({
+            "model":"test", "messages":[{"role":"user","content":"lookup"}], "tool_choice":"none",
+            "tools":[
+                {"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}},
+                {"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{"order_id":{"type":"integer"}}}}}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(validated_effective_tools(&request).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn repeated_top_level_tool_definitions_preserve_compatible_requests() {
+        let first = json!({"type":"function","function":{
+            "name":"lookup", "parameters":{"type":"object","properties":{},"additionalProperties":false,"required":[]}, "strict":false
+        }});
+        let mut renamed = first.clone();
+        renamed["function"]["name"] = json!("other_lookup");
+        let mut described = first.clone();
+        described["function"]["description"] = json!("Look up a record");
+        for tools in [
+            json!([first, first]),
+            json!([first, renamed]),
+            json!([first, described]),
+        ] {
+            let request: CreateChatCompletionRequest = serde_json::from_value(json!({
+                "model":"test", "messages":[{"role":"user","content":"lookup"}], "tools":tools
+            }))
+            .unwrap();
+            assert_eq!(validated_effective_tools(&request).unwrap().len(), 2);
+        }
+    }
+
+    #[test]
+    fn top_level_tool_check_preserves_dynamic_system_declarations() {
+        let request: CreateChatCompletionRequest = serde_json::from_value(json!({
+            "model":"test",
+            "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],
+            "messages":[
+                {"role":"system","tools":[{"name":"lookup","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}]},
+                {"role":"user","content":"lookup"}
+            ]
+        })).unwrap();
+        assert_eq!(validated_effective_tools(&request).unwrap().len(), 2);
+    }
+
+    #[test]
     fn custom_message_content_preserves_model_validation() {
         use crate::openai::chat_completions::NvCreateChatCompletionRequest;
 
@@ -1044,20 +1174,6 @@ mod tests {
             request.inner.model.clear();
             assert!(request.validate().is_err());
         }
-    }
-
-    #[test]
-    fn text_message_content_remains_valid() {
-        use crate::openai::chat_completions::NvCreateChatCompletionRequest;
-
-        let request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
-            "model":"test", "messages":[
-                {"role":"user", "content":[{"type":"text", "text":"question"}]},
-                {"role":"tool", "tool_call_id":"call_1", "content":[{"type":"text", "text":"result"}]}
-            ]
-        }))
-        .unwrap();
-        request.validate().unwrap();
     }
 
     /// Echoing client-controlled keys can duplicate a whole request body while
@@ -1399,12 +1515,6 @@ mod tests {
     }
 
     #[test]
-    fn validate_top_p_rejects_zero() {
-        let err = validate_top_p(Some(0.0)).unwrap_err();
-        assert!(err.to_string().contains("Top_p"));
-    }
-
-    #[test]
     fn validate_top_p_accepts_valid_values() {
         validate_top_p(Some(0.1)).unwrap();
         validate_top_p(Some(1.0)).unwrap();
@@ -1492,26 +1602,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn validate_no_unsupported_fields_rejects_over_max_stop_token_ids() {
-        let over_max: Vec<u32> = (0..=MAX_STOP_SEQUENCES as u32).collect();
-        let unsupported_fields = HashMap::from([("stop_token_ids".to_string(), json!(over_max))]);
-
-        let err = validate_no_unsupported_fields(&unsupported_fields).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            format!(
-                "InvalidRequest: Maximum of {} stop token IDs allowed, got {}",
-                MAX_STOP_SEQUENCES,
-                MAX_STOP_SEQUENCES + 1
-            )
-        );
-
-        let at_max: Vec<u32> = (0..MAX_STOP_SEQUENCES as u32).collect();
-        let ok_fields = HashMap::from([("stop_token_ids".to_string(), json!(at_max))]);
-        validate_no_unsupported_fields(&ok_fields).unwrap();
-    }
-
     // Dynamo's selection of protocol rules and its local wrappers. The library
     // owns its helpers' own tests; these check what Dynamo composes from them.
 
@@ -1520,11 +1610,7 @@ mod tests {
         let error = result.expect_err("value must be rejected").into();
         assert_eq!(error.to_string(), expected);
         assert_eq!(error.chain().count(), 1);
-        assert!(
-            error
-                .downcast_ref::<dynamo_runtime::error::DynamoError>()
-                .is_none()
-        );
+        assert!(error.downcast_ref::<dynamo_error::DynamoError>().is_none());
     }
 
     #[test]

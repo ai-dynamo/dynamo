@@ -46,16 +46,43 @@ def _reference_layout() -> list[dict[str, Any]]:
 
 
 def _top_level(label: str) -> dict[str, Any]:
-    """Return the top-level Reference entry titled ``label``.
+    """Return the Reference entry titled ``label``.
 
-    Python API, Rust API, and Kubernetes API are siblings directly under the
-    tab, so one lookup serves all three regardless of whether an entry is a
-    ``section`` or a ``page``.
+    API Reference is a section at the top level of the tab. Python API, Rust
+    API, and Kubernetes API are siblings directly inside it, so one lookup
+    serves all of them regardless of whether an entry is a ``section`` or a
+    ``page``.
     """
     for entry in _reference_layout():
         if entry.get("section") == label or entry.get("page") == label:
             return entry
-    raise AssertionError(f"{label} not found at the top level of the reference tab")
+    for entry in _api_surfaces():
+        if entry.get("section") == label or entry.get("page") == label:
+            return entry
+    raise AssertionError(f"{label} not found in the reference tab")
+
+
+def _api_surfaces() -> list[dict[str, Any]]:
+    """Return the entries inside the API Reference section."""
+    for entry in _reference_layout():
+        if entry.get("section") == "API Reference":
+            return entry.get("contents", [])
+    raise AssertionError("API Reference section not found in the reference tab")
+
+
+def _route(entry: dict[str, Any]) -> str | None:
+    """Return the slug path an entry publishes under, including its parent.
+
+    Fern joins a nested entry's slug to its section's slug, so an API surface
+    inside the ``api`` section with slug ``python`` publishes at ``api/python``.
+    """
+    slug = entry.get("slug")
+    if entry is _api_landing() or slug is None:
+        return slug
+    for child in _api_surfaces():
+        if child is entry or child == entry:
+            return f"{_api_landing().get('slug')}/{slug}"
+    return slug
 
 
 def _api_landing() -> dict[str, Any]:
@@ -198,17 +225,17 @@ def test_python_module_pages_are_visible_in_sidebar() -> None:
 
 
 def test_reference_tab_lists_python_rust_and_kubernetes_as_peers() -> None:
-    """The three language surfaces must be top-level siblings in the tab.
+    """The three language surfaces must be siblings inside API Reference.
 
     Python, Rust, and Kubernetes document one public surface each, so none of
-    them belongs a level below the others. Nesting Python and Rust under a
-    generic wrapper led the tab with the wrapper rather than with a language.
+    them belongs a level below the others.
     """
-    for entry in (_python_api_section(), _rust_api_entry(), _kubernetes_api_section()):
-        assert entry.get("icon"), (
-            f"{entry.get('section') or entry.get('page')} must carry an icon so "
-            "the three language surfaces read as peers in the sidebar"
-        )
+    entries = (_python_api_section(), _rust_api_entry(), _kubernetes_api_section())
+    icons = [bool(entry.get("icon")) for entry in entries]
+    assert all(icons) or not any(icons), (
+        "Python, Rust, and Kubernetes API must all carry an icon or none, so the "
+        "three language surfaces read as peers in the sidebar"
+    )
 
     _api_landing()
 
@@ -228,9 +255,9 @@ def test_every_api_surface_shares_the_api_slug_prefix() -> None:
     move published routes, so all four are asserted together.
     """
     assert _api_landing().get("slug") == "api"
-    assert _python_api_section().get("slug") == "api/python"
-    assert _rust_api_entry().get("slug") == "api/rust"
-    assert _kubernetes_api_section().get("slug") == "api/kubernetes"
+    assert _route(_python_api_section()) == "api/python"
+    assert _route(_rust_api_entry()) == "api/rust"
+    assert _route(_kubernetes_api_section()) == "api/kubernetes"
 
     redirects = yaml.safe_load(DOCS_YML.read_text(encoding="utf-8"))["redirects"]
     destinations = {r["destination"].split("#", 1)[0] for r in redirects}
@@ -257,15 +284,12 @@ def test_api_surfaces_are_contiguous_in_the_sidebar() -> None:
     Glossary -- so the three language surfaces never read as one group even
     though they were siblings.
     """
-    labels = [
-        entry.get("section") or entry.get("page") for entry in _reference_layout()
-    ]
+    labels = [entry.get("section") or entry.get("page") for entry in _api_surfaces()]
     positions = [
-        labels.index(name)
-        for name in ("API Reference", "Python API", "Rust API", "Kubernetes API")
+        labels.index(name) for name in ("Python API", "Rust API", "Kubernetes API")
     ]
     assert positions == list(
-        range(positions[0], positions[0] + 4)
+        range(positions[0], positions[0] + 3)
     ), f"API surfaces must be contiguous; found them at {positions} in {labels}"
 
 

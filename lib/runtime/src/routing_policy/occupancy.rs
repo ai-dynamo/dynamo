@@ -11,7 +11,6 @@ use std::{
 
 use dashmap::{DashMap, mapref::entry::Entry};
 
-use super::{RouteCandidate, RouteContext, RouteDecision, device_aware};
 use crate::{component::Endpoint, traits::DistributedRuntimeProvider};
 
 /// The result of an atomic load-aware selection and reservation.
@@ -79,33 +78,6 @@ impl RoutingOccupancyState {
         Some(worker_id)
     }
 
-    /// Preview a device-aware pick against the live load view, without admitting it.
-    pub(crate) fn peek_device_aware(
-        &self,
-        candidates: &[RouteCandidate],
-        context: RouteContext,
-    ) -> Option<RouteDecision> {
-        device_aware::select(candidates, context, |id| self.load(id))
-    }
-
-    /// Pick a device-aware worker and, unless it holds every embedding the request needs,
-    /// book it under the admission lock.
-    pub(crate) fn select_and_admit_device_aware(
-        &self,
-        candidates: &[RouteCandidate],
-        context: RouteContext,
-    ) -> Option<(RouteDecision, Option<Arc<AtomicU64>>)> {
-        let _admission = self.admission_lock.lock();
-        let decision = device_aware::select(candidates, context, |id| self.load(id))?;
-        let counter = match decision.admission {
-            super::AdmissionKind::None => None,
-            super::AdmissionKind::Occupancy => {
-                Some(self.increment_locked(decision.target.worker_id))
-            }
-        };
-        Some((decision, counter))
-    }
-
     /// Atomically run host-owned selection against the live load view and reserve its result.
     pub fn select_and_reserve_with<E>(
         self: &Arc<Self>,
@@ -153,6 +125,7 @@ impl RoutingOccupancyState {
         self.decrement_locked(worker_id, counter);
     }
 
+    #[cfg(test)]
     pub(crate) fn decrement(&self, worker_id: u64) {
         let _admission = self.admission_lock.lock();
         let counter = self.counts.get(&worker_id).map(|entry| entry.clone());

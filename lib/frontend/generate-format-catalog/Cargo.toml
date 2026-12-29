@@ -23,6 +23,7 @@ dynamo-metrics = { workspace = true }
 dynamo-discovery = { workspace = true }
 dynamo-frontend-protocols = { workspace = true }
 dynamo-model-card = { workspace = true }
+dynamo-router-protocol = { workspace = true }
 dynamo-sglang = { workspace = true, features = ["testkit"] }
 dynamo-runtime = { workspace = true }
 axum = { workspace = true }

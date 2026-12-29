@@ -7,13 +7,13 @@ use serde::{Deserialize, Serialize};
 use super::common::EncodedMediaData;
 use super::rdma::DecodedMediaData;
 use dynamo_model_card::media_config::MediaDecoder;
-pub mod image;
+pub(super) mod image;
 #[cfg(feature = "media-ffmpeg")]
-pub mod video;
+pub(super) mod video;
 
-pub use image::ImageMetadata;
+pub(super) use image::ImageMetadata;
 #[cfg(feature = "media-ffmpeg")]
-pub use video::VideoMetadata;
+pub(super) use video::VideoMetadata;
 
 #[async_trait::async_trait]
 pub trait Decoder: Clone + Send + 'static {
@@ -52,7 +52,7 @@ pub(crate) fn warn_if_unavailable_backends(decoder: &MediaDecoder) {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub enum DecodedMediaMetadata {
+pub(crate) enum DecodedMediaMetadata {
     Image(ImageMetadata),
     #[cfg(feature = "media-ffmpeg")]
     Video(VideoMetadata),
