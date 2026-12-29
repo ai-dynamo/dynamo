@@ -412,7 +412,6 @@ def _worker_dgd_spec(
 
 
 def _two_decode_dgd_spec(replicas=1, gpu=1):
-    """Build a DGD with two components typed as decode."""
     components = [
         component
         for name in ("worker-a", "worker-b")
