@@ -989,7 +989,15 @@ class TestReasoningParserMetadata:
             "chat_template_kwargs": {"reasoning_effort": "high"}
         }
 
-    def test_parser_grammar_ends_reasoning(self):
+    @pytest.mark.parametrize(
+        "guided_decoding, engine_ended",
+        [
+            ({"grammar": "start: TEXT"}, True),
+            ({"json": {"type": "object"}}, False),
+            ({"choice": ["yes", "no"]}, False),
+        ],
+    )
+    def test_parser_grammar_ends_reasoning(self, guided_decoding, engine_ended):
         from dynamo.frontend.vllm_processor import _build_reasoning_parser_metadata
 
         class FakeReasoningParser:
@@ -1002,13 +1010,20 @@ class TestReasoningParserMetadata:
         request = prepost_module.ChatCompletionRequest(
             model="m", messages=[{"role": "user", "content": "hi"}]
         )
+        request.structured_outputs = StructuredOutputsParams(grammar="start: TEXT")
         request._grammar_from_parser = True
 
         metadata = _build_reasoning_parser_metadata(
-            FakeReasoningParser, object(), {}, request, [1, 2, 3]
+            FakeReasoningParser,
+            object(),
+            {},
+            request,
+            [1, 2, 3],
+            guided_decoding=guided_decoding,
+            backend_defers_grammar=True,
         )
 
-        assert metadata.engine_reasoning_ended is True
+        assert metadata.engine_reasoning_ended is engine_ended
         assert metadata.response_reasoning_ended is False
 
     @staticmethod

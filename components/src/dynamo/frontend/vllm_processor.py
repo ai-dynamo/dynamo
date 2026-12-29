@@ -53,6 +53,7 @@ from dynamo.vllm.errors import vllm_client_error_to_public_error
 from .prepost import (
     StreamingPostProcessor,
     _glm_prompt_reasoning_open,
+    _guided_decoding_from_structured_outputs,
     is_gemma4_parser_pair,
     preprocess_chat_request,
 )
@@ -643,9 +644,16 @@ def _build_reasoning_parser_metadata(
     # include_reasoning controls response projection, not whether the model may
     # emit reasoning tags. The engine still needs its vLLM scheduling hint, while
     # the response parser must remain active until the generated tags are parsed.
+    # A parser's constraint covers its own reasoning, but only while it is the
+    # constraint being sent: a caller's constraint can replace it.
+    parser_constraint_sent = getattr(
+        request_for_sampling, "_grammar_from_parser", False
+    ) and guided_decoding == _guided_decoding_from_structured_outputs(
+        request_for_sampling.structured_outputs
+    )
     engine_reasoning_ended = (
         True
-        if getattr(request_for_sampling, "_grammar_from_parser", False)
+        if parser_constraint_sent
         or (
             not getattr(request_for_sampling, "include_reasoning", True)
             and not (bare_json and backend_defers_grammar)
