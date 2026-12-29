@@ -193,35 +193,37 @@ def test_compute_kv_bytes_reads_local_config_json_without_transformers(
     assert kv_cache.compute_kv_bytes_per_token(str(tmp_path)) == 256
 
 
-_GEMMA_LIKE_TEXT_CONFIG = {
+@pytest.fixture
+def gemma_like_text_config():
     # hidden_size // num_attention_heads is 224, but the heads are 256 wide.
-    "num_hidden_layers": 42,
-    "num_key_value_heads": 8,
-    "num_attention_heads": 16,
-    "hidden_size": 3584,
-    "head_dim": 256,
-    "torch_dtype": "bfloat16",
-}
+    return {
+        "num_hidden_layers": 42,
+        "num_key_value_heads": 8,
+        "num_attention_heads": 16,
+        "hidden_size": 3584,
+        "head_dim": 256,
+        "torch_dtype": "bfloat16",
+    }
 
 
 def test_compute_kv_bytes_uses_explicit_head_dim_from_config_json(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, gemma_like_text_config
 ):
-    (tmp_path / "config.json").write_text(json.dumps(_GEMMA_LIKE_TEXT_CONFIG))
+    (tmp_path / "config.json").write_text(json.dumps(gemma_like_text_config))
     monkeypatch.setitem(sys.modules, "transformers", None)
 
     assert kv_cache.compute_kv_bytes_per_token(str(tmp_path)) == 42 * 2 * 8 * 256 * 2
 
 
 def test_compute_kv_bytes_uses_explicit_head_dim_in_multimodal_text_config(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, gemma_like_text_config
 ):
     (tmp_path / "config.json").write_text(
         json.dumps(
             {
                 "model_type": "gemma3",
                 "vision_config": {"hidden_size": 1152, "head_dim": 72},
-                "text_config": _GEMMA_LIKE_TEXT_CONFIG,
+                "text_config": gemma_like_text_config,
             }
         )
     )
@@ -231,10 +233,10 @@ def test_compute_kv_bytes_uses_explicit_head_dim_in_multimodal_text_config(
 
 
 def test_compute_kv_bytes_uses_explicit_head_dim_from_transformers_config(
-    monkeypatch,
+    monkeypatch, gemma_like_text_config
 ):
     def from_pretrained(model_path, **kwargs):
-        return SimpleNamespace(**_GEMMA_LIKE_TEXT_CONFIG)
+        return SimpleNamespace(**gemma_like_text_config)
 
     monkeypatch.setitem(
         sys.modules, "transformers", _fake_transformers(from_pretrained)
