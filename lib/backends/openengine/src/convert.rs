@@ -215,10 +215,12 @@ pub(super) fn request(
         .as_ref()
         .and_then(|extra| extra.get("sampling_options"))
     {
-        if extra_sampling.get("allowed_token_ids").is_some() {
-            return Err(invalid_argument(
-                "allowed_token_ids is not supported by the OpenEngine plugin",
-            ));
+        for field in ["allowed_token_ids", "logprob_token_ids"] {
+            if extra_sampling.get(field).is_some() {
+                return Err(invalid_argument(format!(
+                    "{field} is not supported by the OpenEngine plugin"
+                )));
+            }
         }
         if extra_sampling
             .get("bad_words_token_ids")

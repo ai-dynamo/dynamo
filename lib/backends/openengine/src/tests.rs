@@ -573,6 +573,8 @@ async fn unsupported_token_restrictions_are_rejected() {
     for (field, value, reject) in [
         ("allowed_token_ids", json!([7]), true),
         ("allowed_token_ids", json!([]), true),
+        ("logprob_token_ids", json!([7]), true),
+        ("logprob_token_ids", json!([]), true),
         ("bad_words_token_ids", json!([[7, 8]]), true),
         ("bad_words_token_ids", json!([]), false),
     ] {
