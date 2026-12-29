@@ -40,6 +40,7 @@ from .cache_info import configure_kv_event_block_size
 from .capacity import per_rank_kv_blocks
 from .constants import DisaggregationMode
 from .dp_topology import get_dp_range_for_worker
+from .engine_fpm import uses_instrumented_scheduler
 from .handlers import (
     BaseWorkerHandler,
     DecodeWorkerHandler,
@@ -55,7 +56,6 @@ from .health_check import (
 from .instrumented_scheduler import (
     ENV_FPM_BENCHMARK_OUTPUT_PATH,
     ENV_FPM_WORKER_ID,
-    InstrumentedScheduler,
     benchmark_content_point_key,
 )
 from .multimodal_handlers import EncodeWorkerHandler
@@ -140,18 +140,6 @@ FPM_SET_WORKER_ID_METHOD_NAME = "set_fpm_worker_id"
 FPM_SET_WORKER_ID_TIMEOUT_SECONDS = 30.0
 
 
-def _snapshot_uses_instrumented_scheduler(vllm_config: VllmConfig) -> bool:
-    """Whether the snapshot's EngineCore runs an InstrumentedScheduler.
-
-    False only for a user-supplied ``--scheduler-cls``, which has no FPM publisher.
-    Resolution errors propagate: the EngineCore already resolved the same class.
-    """
-    scheduler_cls = vllm_config.scheduler_config.get_scheduler_cls()
-    return isinstance(scheduler_cls, type) and issubclass(
-        scheduler_cls, InstrumentedScheduler
-    )
-
-
 # Must outlast the executor's TP-worker shutdown (5 s, then SIGTERM and 4 s more)
 # plus EngineCore's own teardown. vLLM uses the same value on ROCm.
 _ENGINE_CLEANUP_WINDOW_S = 15.0
@@ -174,7 +162,7 @@ async def _sync_fpm_worker_id(
 
     Raises on failure: a replica publishing an empty id is invisible to the planner.
     """
-    if not _snapshot_uses_instrumented_scheduler(vllm_config):
+    if not uses_instrumented_scheduler(vllm_config):
         return
 
     try:
@@ -2677,7 +2665,9 @@ class WorkerFactory:
 
         # A sleeping shadow has no discovery card; relay only after it is elected.
         # Snapshot restore already elected and synchronized the child's worker ID.
-        fpm_relays = self.setup_fpm_relay(config, generate_endpoint, vllm_config)
+        fpm_relays = self.setup_fpm_relay(
+            config, generate_endpoint, vllm_config, factory
+        )
         if fpm_relays:
             handler.fpm_relays = fpm_relays
 
@@ -2947,7 +2937,9 @@ class WorkerFactory:
 
         # A sleeping shadow has no discovery card; relay only after it is elected.
         # Snapshot restore already elected and synchronized the child's worker ID.
-        fpm_relays = self.setup_fpm_relay(config, generate_endpoint, vllm_config)
+        fpm_relays = self.setup_fpm_relay(
+            config, generate_endpoint, vllm_config, factory
+        )
         if fpm_relays:
             handler.fpm_relays = fpm_relays
 

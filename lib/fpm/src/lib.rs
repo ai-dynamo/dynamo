@@ -457,6 +457,14 @@ fn serialize_fpm(
 /// numbers its iterations.
 type RankFrame = (ForwardPassSnapshot, Option<u64>);
 
+/// What a producer tells the task of one DP rank.
+enum RankInput {
+    Frame(RankFrame),
+    /// The engine stopped stepping the rank and left this heartbeat to repeat,
+    /// or resumed it (`None`).
+    Idle(Option<ForwardPassSnapshot>),
+}
+
 #[derive(Clone)]
 struct PendingFpm {
     snapshot: ForwardPassSnapshot,
@@ -487,7 +495,7 @@ enum DirectPayload {
 /// Live FPM sink that forwards snapshots to the `FpmDirectPublisher`'s
 /// internal serialization pipeline via an mpsc channel.
 struct LiveFpmSink {
-    tx: mpsc::UnboundedSender<RankFrame>,
+    tx: mpsc::UnboundedSender<RankInput>,
 }
 
 impl FpmSink for LiveFpmSink {
@@ -501,19 +509,22 @@ impl FpmSink for LiveFpmSink {
         iteration_id: Option<u64>,
     ) -> Result<()> {
         self.tx
-            .send((snapshot, iteration_id))
+            .send(RankInput::Frame((snapshot, iteration_id)))
             .map_err(|_| anyhow::anyhow!("FPM publisher channel closed"))
     }
 }
 
-/// Direct FPM publisher for the mocker engine.
+/// Direct FPM publisher for producers in the worker process.
 ///
 /// Unlike [`FpmEventRelay`] (which bridges raw ZMQ from a forked vLLM child
 /// process), this publishes [`ForwardPassSnapshot`] data directly to the
-/// event plane from in-process mocker schedulers.
+/// event plane, for example from in-process mocker schedulers.
 pub struct FpmDirectPublisher {
     cancel: CancellationToken,
     idle_heartbeat_enabled: Arc<AtomicBool>,
+    first_rank: u32,
+    /// Weak, so that a rank still ends with its [`FpmPublisher`].
+    ranks: Vec<mpsc::WeakUnboundedSender<RankInput>>,
 }
 
 impl FpmDirectPublisher {
@@ -531,7 +542,30 @@ impl FpmDirectPublisher {
         worker_id: String,
         dp_size: u32,
     ) -> Result<(Self, Vec<FpmPublisher>)> {
-        let mut sampler = Sampler::new(PublishPolicy::from_env(), 0, dp_size as usize);
+        Self::start(endpoint, worker_id, 0, dp_size, false).await
+    }
+
+    /// Like [`Self::new`], for the DP ranks `first_rank..first_rank + dp_size`
+    /// of an engine that reports when it stops and resumes stepping a rank. A
+    /// rank gets heartbeats only while [`Self::set_idle`] says it is idle, so
+    /// none is sent during a long forward pass.
+    pub async fn for_engine(
+        endpoint: Endpoint,
+        worker_id: String,
+        first_rank: u32,
+        dp_size: u32,
+    ) -> Result<(Self, Vec<FpmPublisher>)> {
+        Self::start(endpoint, worker_id, first_rank, dp_size, true).await
+    }
+
+    async fn start(
+        endpoint: Endpoint,
+        worker_id: String,
+        first_rank: u32,
+        dp_size: u32,
+        engine_reports_idle: bool,
+    ) -> Result<(Self, Vec<FpmPublisher>)> {
+        let mut sampler = Sampler::new(PublishPolicy::from_env(), first_rank, dp_size as usize);
         let component = endpoint.component();
         let rt = component.drt().runtime().secondary();
         let cancel = CancellationToken::new();
@@ -601,14 +635,17 @@ impl FpmDirectPublisher {
         // heartbeats (zeroed snapshot, wall_time=0.0) when the scheduler is
         // idle, matching the Python `_FpmPublisherThread` contract. After
         // `disable_idle_heartbeat` only a rank that the engine leaves out gets
-        // them.
+        // them. With `engine_reports_idle` only an idle rank gets them, and
+        // they repeat the snapshot that `set_idle` left.
         let idle_heartbeat_enabled = Arc::new(AtomicBool::new(true));
         let started = tokio::time::Instant::now();
         // When the newest frame of any rank was forwarded, in ms since `started`.
         let newest_frame_ms = Arc::new(AtomicU64::new(0));
         let mut fpm_publishers = Vec::with_capacity(dp_size as usize);
-        for dp_rank in 0..dp_size {
+        let mut ranks = Vec::with_capacity(dp_size as usize);
+        for dp_rank in first_rank..first_rank + dp_size {
             let (fpm_tx, mut fpm_rx) = mpsc::unbounded_channel();
+            ranks.push(fpm_tx.downgrade());
             let sink = Arc::new(LiveFpmSink { tx: fpm_tx }) as Arc<dyn FpmSink>;
             fpm_publishers.push(FpmPublisher::new(Some(sink)));
 
@@ -620,6 +657,7 @@ impl FpmDirectPublisher {
             rt.spawn(async move {
                 let mut counter: i64 = 0;
                 let mut own_frame = Duration::ZERO;
+                let mut idle: Option<ForwardPassSnapshot> = None;
                 let heartbeat_sleep = tokio::time::sleep(IDLE_HEARTBEAT_INTERVAL);
                 tokio::pin!(heartbeat_sleep);
 
@@ -629,7 +667,14 @@ impl FpmDirectPublisher {
                         _ = cancel_ser.cancelled() => break,
                         result = fpm_rx.recv() => {
                             match result {
-                                Some(frame) => {
+                                Some(RankInput::Idle(state)) => {
+                                    // The timer keeps running from the last frame, so that
+                                    // frame stays the newest one for a full interval.
+                                    idle = state;
+                                    continue;
+                                }
+                                Some(RankInput::Frame(frame)) => {
+                                    idle = None;
                                     // Active pass — reset the heartbeat timer.
                                     heartbeat_sleep
                                         .as_mut()
@@ -646,14 +691,19 @@ impl FpmDirectPublisher {
                             heartbeat_sleep
                                 .as_mut()
                                 .reset(tokio::time::Instant::now() + IDLE_HEARTBEAT_INTERVAL);
-                            let newest_frame =
-                                Duration::from_millis(newest_frame_ms.load(Ordering::Relaxed));
-                            if !idle_heartbeat_enabled.load(Ordering::Relaxed)
-                                && !left_out(own_frame, newest_frame, started.elapsed())
-                            {
+                            let heartbeat = if engine_reports_idle {
+                                idle.clone()
+                            } else {
+                                let newest_frame =
+                                    Duration::from_millis(newest_frame_ms.load(Ordering::Relaxed));
+                                (idle_heartbeat_enabled.load(Ordering::Relaxed)
+                                    || left_out(own_frame, newest_frame, started.elapsed()))
+                                .then(ForwardPassSnapshot::default)
+                            };
+                            let Some(snapshot) = heartbeat else {
                                 continue;
-                            }
-                            (ForwardPassSnapshot::default(), None)
+                            };
+                            (snapshot, None)
                         }
                     };
 
@@ -677,6 +727,8 @@ impl FpmDirectPublisher {
             Self {
                 cancel,
                 idle_heartbeat_enabled,
+                first_rank,
+                ranks,
             },
             fpm_publishers,
         ))
@@ -689,6 +741,20 @@ impl FpmDirectPublisher {
         if self.idle_heartbeat_enabled.swap(false, Ordering::Relaxed) {
             tracing::info!("FPM direct publisher: idle heartbeat disabled");
         }
+    }
+
+    /// Record that the engine stopped stepping `dp_rank` (`Some`) or resumed it
+    /// (`None`), for a publisher made by [`Self::for_engine`]. While the rank is
+    /// idle and gets no frame, `heartbeat` is sent once per interval. Its
+    /// `wall_time_secs` must be 0. A frame ends the idle state too.
+    pub fn set_idle(&self, dp_rank: u32, heartbeat: Option<ForwardPassSnapshot>) -> Result<()> {
+        dp_rank
+            .checked_sub(self.first_rank)
+            .and_then(|index| self.ranks.get(index as usize))
+            .ok_or_else(|| anyhow::anyhow!("DP rank {dp_rank} is not published here"))?
+            .upgrade()
+            .and_then(|rank| rank.send(RankInput::Idle(heartbeat)).ok())
+            .ok_or_else(|| anyhow::anyhow!("FPM publisher channel closed"))
     }
 
     pub fn shutdown(&self) {

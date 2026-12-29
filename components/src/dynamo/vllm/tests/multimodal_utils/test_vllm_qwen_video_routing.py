@@ -287,6 +287,7 @@ def test_skips_video_contract_when_pruning_api_is_unavailable():
     [
         ((1216, 4096), "legacy_ceil"),
         ((1120, 3776), "round_ties_even"),
+        ((1088, 3744), "padded_frames"),
         ((999, 999), None),
     ],
 )

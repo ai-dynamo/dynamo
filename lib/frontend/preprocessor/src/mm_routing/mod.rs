@@ -34,6 +34,9 @@ pub(crate) enum QwenVideoPlaceholderTarget {
 pub(crate) enum QwenVideoResizeMode {
     LegacyCeil,
     RoundTiesEven,
+    /// Transformers 5.27 and later size an odd clip as if its last frame were
+    /// repeated, which is how they have always padded it.
+    PaddedFrames,
 }
 
 /// How the worker hashes a block that intersects a video expansion but has no

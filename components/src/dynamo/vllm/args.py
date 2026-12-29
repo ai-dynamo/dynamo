@@ -12,6 +12,7 @@ from typing import Any, Dict, Optional
 from vllm.distributed.kv_events import KVEventsConfig
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.utils.argparse_utils import FlexibleArgumentParser
+from vllm.v1.metrics.stats import SchedulerStats
 
 from dynamo.common.config_dump import register_encoder
 from dynamo.common.configuration.groups.router_args import (
@@ -76,6 +77,10 @@ class Config(DynamoRuntimeConfig, DynamoVllmConfig):
 
     # rest vLLM args
     engine_args: AsyncEngineArgs
+
+    # Whether forward pass metrics come from vLLM's own stats where it can give
+    # them. Set by update_engine_config_with_dynamo.
+    engine_fpm: bool = False
 
     @property
     def model_source_path(self) -> str:
@@ -403,11 +408,49 @@ def _unsupported_fpm_trace_role(dynamo_config: Config) -> Optional[str]:
         return "classify"
     if dynamo_config.transcription_worker:
         return "transcription"
-    if dynamo_config.headless:
+    # The leader publishes for a headless node, whose workers may have to time
+    # the iterations for it.
+    if dynamo_config.headless and not _engine_reports_fpm(dynamo_config):
         return "headless"
     if dynamo_config.disaggregation_mode == DisaggregationMode.ENCODE:
         return "multimodal encode"
     return None
+
+
+def _engine_reports_fpm(dynamo_config: Config) -> bool:
+    """Whether vLLM's own stats can replace InstrumentedScheduler.
+
+    They need vLLM 0.36, and the self-benchmark needs the scheduler.
+    """
+    return (
+        dynamo_config.benchmark_mode is None
+        and "engine_idle" in SchedulerStats.__dataclass_fields__
+    )
+
+
+def fpm_scheduler_cls(existing_cls: Any) -> Any:
+    """Return the scheduler class that makes vLLM publish forward pass metrics.
+
+    A class that the user chose is kept, and then there are no metrics.
+    """
+    if existing_cls is None:
+        logger.info(
+            "Forward pass metrics enabled: scheduler_cls set to InstrumentedScheduler "
+            f"(port={envs.DYN_FORWARDPASS_METRIC_PORT})"
+        )
+        return "dynamo.vllm.instrumented_scheduler.InstrumentedScheduler"
+    fpm_source = (
+        "DYN_FORWARDPASS_METRIC_PORT is set"
+        if envs.is_set("DYN_FORWARDPASS_METRIC_PORT")
+        else "--fpm-trace/DYN_FPM_TRACE is enabled"
+    )
+    logger.warning(
+        f"{fpm_source} but scheduler_cls "
+        f"is already '{existing_cls}'. InstrumentedScheduler will NOT "
+        f"be injected. To use forward pass metrics, either remove "
+        f"--scheduler-cls or subclass InstrumentedScheduler."
+    )
+    return existing_cls
 
 
 def _forward_pass_metrics_enabled(dynamo_config: Config) -> bool:
@@ -488,28 +531,16 @@ def update_engine_config_with_dynamo(
     )
 
     fpm_enabled = _forward_pass_metrics_enabled(dynamo_config)
-    if fpm_enabled:
-        existing_cls = getattr(engine_config, "scheduler_cls", None)
-        if existing_cls is None:
-            defaults[
-                "scheduler_cls"
-            ] = "dynamo.vllm.instrumented_scheduler.InstrumentedScheduler"
-            logger.info(
-                "Forward pass metrics enabled: scheduler_cls set to InstrumentedScheduler "
-                f"(port={envs.DYN_FORWARDPASS_METRIC_PORT})"
-            )
-        else:
-            fpm_source = (
-                "DYN_FORWARDPASS_METRIC_PORT is set"
-                if envs.is_set("DYN_FORWARDPASS_METRIC_PORT")
-                else "--fpm-trace/DYN_FPM_TRACE is enabled"
-            )
-            logger.warning(
-                f"{fpm_source} but scheduler_cls "
-                f"is already '{existing_cls}'. InstrumentedScheduler will NOT "
-                f"be injected. To use forward pass metrics, either remove "
-                f"--scheduler-cls or subclass InstrumentedScheduler."
-            )
+    dynamo_config.engine_fpm = fpm_enabled and _engine_reports_fpm(dynamo_config)
+    if dynamo_config.engine_fpm:
+        # setup_vllm_engine turns the reports on for the engine it creates. A
+        # headless node does not run it.
+        if dynamo_config.headless:
+            defaults["enable_logging_iteration_details"] = True
+    elif fpm_enabled:
+        defaults["scheduler_cls"] = fpm_scheduler_cls(
+            getattr(engine_config, "scheduler_cls", None)
+        )
 
     if dynamo_config.benchmark_mode is not None:
         # vLLM attaches the observed dispatch to ModelRunnerOutput without GPU

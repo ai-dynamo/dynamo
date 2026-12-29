@@ -170,7 +170,7 @@ Load-based scaling has the following known limitations. Throughput-based scaling
 
 **Requires ForwardPassMetrics (FPM).** Load-based scaling uses per-engine per-iteration metrics delivered via the Dynamo event plane (ForwardPassMetrics). The KV Router is **not** required for load-based scaling. FPM availability by backend:
 
-- **vLLM** — supported. Automatically enabled when the engine uses `InstrumentedScheduler` and `DYN_FORWARDPASS_METRIC_PORT` is set.
+- **vLLM** — supported. Enabled when `DYN_FORWARDPASS_METRIC_PORT` is set. Dynamo publishes vLLM's own iteration stats with vLLM 0.36 or later, and injects `InstrumentedScheduler` where vLLM does not report them.
 - **TensorRT-LLM** — supported, including attention-DP. Enabled with `--fpm-trace`, `DYN_FORWARDPASS_METRIC_PORT` or `--publish-metrics`, each of which also turns on the engine's `enable_iter_perf_stats`; `--publish-kv-events` does not enable it. Dynamo publishes one FPM channel per attention-DP rank and disables FPM emission if the runtime schema is missing required fields.
 - **SGLang** — supported. Enabled when `DYN_FORWARDPASS_METRIC_PORT` is set; requires the upstream FPM module, available starting with SGLang v0.5.13. Not available with attention context parallelism (effective `attn_cp_size` greater than 1 after SGLang resolves the model and flags); such a worker starts without FPM, so load-based scaling has no data from it. See the [SGLang FPM section](../backends/observability.mdx#forward-pass-metrics-fpm).
 

@@ -101,6 +101,7 @@ from .embedding_worker_processes import (
     is_embedding_process_child,
     start_embedding_parent_watchdog,
 )
+from .engine_fpm import select_fpm_source
 from .engine_generate import (
     publish_engine_generate_capability,
     publish_json_multimodal_capability,
@@ -800,16 +801,23 @@ def setup_fpm_relay(
     config: Config,
     generate_endpoint: Endpoint,
     vllm_config: VllmConfig,
+    stat_logger: Optional[StatLoggerFactory] = None,
 ) -> Optional[list]:
     """
-    Set up forward pass metrics relays for the event plane.
+    Start publishing forward pass metrics to the event plane.
 
-    Subscribe to the worker's EngineCore ZMQ sockets. Numbered passes can
-    be sampled across the ranks before publication to the event plane.
+    They come from vLLM's own stats if setup_vllm_engine() chose that source,
+    else from the ZMQ sockets of InstrumentedScheduler in the worker's
+    EngineCores. Numbered passes can be sampled across the ranks before
+    publication to the event plane.
 
     Returns:
-        List of FpmEventRelay instances, or None if FPM is not enabled.
+        List of publishers to keep alive, or None if FPM is not enabled.
     """
+    if stat_logger is not None and stat_logger.fpm is not None:
+        worker_id = str(generate_endpoint.connection_id())
+        return [stat_logger.fpm.start(generate_endpoint, worker_id)]
+
     if not (envs.is_set("DYN_FORWARDPASS_METRIC_PORT") or config.fpm_trace):
         return None
 
@@ -931,6 +939,9 @@ def setup_vllm_engine(
     configure_engine_reasoning_parser_for_structured_outputs(config, vllm_config)
     disable_hybrid_kv_cache_manager_for_incompatible_pd_connector(vllm_config)
     default_sampling_params = vllm_config.model_config.get_diff_sampling_param()
+
+    if config.engine_fpm and stat_logger is not None:
+        stat_logger.fpm = select_fpm_source(vllm_config)
 
     # Pass runtime-only worker identity to InstrumentedScheduler via the
     # environment so it does not perturb vLLM's config hash.

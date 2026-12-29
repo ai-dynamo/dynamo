@@ -364,12 +364,13 @@ impl FpmEventRelay {
 // ---------------------------------------------------------------------------
 
 /// Direct Forward Pass Metrics publisher for in-process producers such as
-/// the TRT-LLM adapter. The underlying Rust `FpmDirectPublisher` owns per-DP
+/// the TRT-LLM adapter and vLLM's stat loggers. The underlying Rust `FpmDirectPublisher` owns per-DP
 /// serialization tasks (each with its own 1s idle heartbeat timer) and a
 /// single event-plane publisher task. Python callers do not need to manage
 /// heartbeat — the Rust side emits a zeroed snapshot when no data arrives
 /// for `IDLE_HEARTBEAT_INTERVAL` (matches vLLM's `HEARTBEAT_INTERVAL = 1.0`),
-/// until `disable_idle_heartbeat` is called.
+/// until `disable_idle_heartbeat` is called. A publisher made by `for_engine`
+/// sends heartbeats only for the ranks that `set_idle` marks.
 #[pyclass]
 pub(crate) struct FpmDirectPublisher {
     // Owns the CancellationToken that drives Drop-based shutdown of all
@@ -378,6 +379,7 @@ pub(crate) struct FpmDirectPublisher {
     // pass does not delete it as "dead", which would leak every spawned task.
     inner: dynamo_fpm::FpmDirectPublisher,
     publishers: Vec<FpmPublisher>,
+    first_rank: u32,
 }
 
 #[pymethods]
@@ -403,7 +405,43 @@ impl FpmDirectPublisher {
                 ))
             })
             .map_err(to_pyerr)?;
-        Ok(Self { inner, publishers })
+        Ok(Self {
+            inner,
+            publishers,
+            first_rank: 0,
+        })
+    }
+
+    /// Construct a publisher for the DP ranks
+    /// `first_rank..first_rank + dp_size` of an engine that reports when it
+    /// stops and resumes stepping a rank. A rank gets heartbeats only while
+    /// `set_idle` says it is idle, so none is sent during a long forward pass.
+    #[staticmethod]
+    #[pyo3(signature = (endpoint, worker_id, *, first_rank, dp_size))]
+    fn for_engine(
+        py: Python<'_>,
+        endpoint: Endpoint,
+        worker_id: String,
+        first_rank: u32,
+        dp_size: u32,
+    ) -> PyResult<Self> {
+        let rt = endpoint.inner.component().drt().runtime().secondary();
+        // Don't hold the GIL while blocking on the runtime; its tasks may need it.
+        let (inner, publishers) = py
+            .detach(move || {
+                rt.block_on(dynamo_fpm::FpmDirectPublisher::for_engine(
+                    endpoint.inner,
+                    worker_id,
+                    first_rank,
+                    dp_size,
+                ))
+            })
+            .map_err(to_pyerr)?;
+        Ok(Self {
+            inner,
+            publishers,
+            first_rank,
+        })
     }
 
     /// Publish one iteration's FPM snapshot for the given DP rank.
@@ -414,11 +452,8 @@ impl FpmDirectPublisher {
     /// transposition would silently corrupt every published snapshot.
     /// Forcing kwargs at the boundary is a zero-cost guard.
     ///
-    /// Variance fields (`var_prefill_length`, `var_decode_kv_tokens`,
-    /// `var_queued_prefill_length`, `var_queued_decode_kv_tokens`) are
-    /// defaulted to 0.0 per the MVP scope — the active planner does not
-    /// consume them on origin/main. A follow-up PR can add Welford-based
-    /// variance computation in TRT-LLM's PyExecutor and a new overload here.
+    /// The variance fields default to 0.0 for an engine that does not report
+    /// them, such as TRT-LLM. The planner does not read them.
     ///
     /// `iteration_id` is the id of the engine iteration that the snapshot
     /// reports, for an engine that numbers them: the snapshots of one
@@ -437,6 +472,10 @@ impl FpmDirectPublisher {
         queued_sum_decode_kv_tokens,
         wall_time_secs,
         iteration_id=None,
+        scheduled_var_prefill_length=0.0,
+        scheduled_var_decode_kv_tokens=0.0,
+        queued_var_prefill_length=0.0,
+        queued_var_decode_kv_tokens=0.0,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn publish(
@@ -453,32 +492,40 @@ impl FpmDirectPublisher {
         queued_sum_decode_kv_tokens: u64,
         wall_time_secs: f64,
         iteration_id: Option<u64>,
+        scheduled_var_prefill_length: f64,
+        scheduled_var_decode_kv_tokens: f64,
+        queued_var_prefill_length: f64,
+        queued_var_decode_kv_tokens: f64,
     ) -> PyResult<()> {
-        let idx = dp_rank as usize;
-        if idx >= self.publishers.len() {
-            return Err(PyRuntimeError::new_err(format!(
-                "dp_rank {dp_rank} out of range; FpmDirectPublisher was constructed with dp_size={}",
-                self.publishers.len()
-            )));
-        }
+        let publisher = dp_rank
+            .checked_sub(self.first_rank)
+            .and_then(|index| self.publishers.get(index as usize))
+            .ok_or_else(|| {
+                PyRuntimeError::new_err(format!(
+                    "dp_rank {dp_rank} out of range; FpmDirectPublisher was constructed with \
+                     first_rank={} and dp_size={}",
+                    self.first_rank,
+                    self.publishers.len()
+                ))
+            })?;
         let snapshot = ForwardPassSnapshot {
             num_prefill_requests: scheduled_num_prefill_requests,
             sum_prefill_tokens: scheduled_sum_prefill_tokens,
-            var_prefill_length: 0.0,
+            var_prefill_length: scheduled_var_prefill_length,
             sum_prefill_kv_tokens: scheduled_sum_prefill_kv_tokens,
             num_decode_requests: scheduled_num_decode_requests,
             sum_decode_kv_tokens: scheduled_sum_decode_kv_tokens,
-            var_decode_kv_tokens: 0.0,
+            var_decode_kv_tokens: scheduled_var_decode_kv_tokens,
             num_queued_prefill: queued_num_prefill_requests,
             sum_queued_prefill_tokens: queued_sum_prefill_tokens,
-            var_queued_prefill_length: 0.0,
+            var_queued_prefill_length: queued_var_prefill_length,
             num_queued_decode: queued_num_decode_requests,
             sum_queued_decode_kv_tokens: queued_sum_decode_kv_tokens,
-            var_queued_decode_kv_tokens: 0.0,
+            var_queued_decode_kv_tokens: queued_var_decode_kv_tokens,
             wall_time_secs,
             ..Default::default()
         };
-        self.publishers[idx]
+        publisher
             .publish_with_iteration_id(snapshot, iteration_id)
             .map_err(to_pyerr)
     }
@@ -488,6 +535,49 @@ impl FpmDirectPublisher {
     /// not for it.
     fn disable_idle_heartbeat(&self) {
         self.inner.disable_idle_heartbeat();
+    }
+
+    /// Mark a DP rank of a `for_engine` publisher as idle: a heartbeat with
+    /// the given waiting queue is sent once per interval until `clear_idle` or
+    /// `publish` is called for the rank.
+    #[pyo3(signature = (
+        *,
+        dp_rank,
+        queued_num_prefill_requests=0,
+        queued_sum_prefill_tokens=0,
+        queued_var_prefill_length=0.0,
+        queued_num_decode_requests=0,
+        queued_sum_decode_kv_tokens=0,
+        queued_var_decode_kv_tokens=0.0,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn set_idle(
+        &self,
+        dp_rank: u32,
+        queued_num_prefill_requests: u32,
+        queued_sum_prefill_tokens: u64,
+        queued_var_prefill_length: f64,
+        queued_num_decode_requests: u32,
+        queued_sum_decode_kv_tokens: u64,
+        queued_var_decode_kv_tokens: f64,
+    ) -> PyResult<()> {
+        let heartbeat = ForwardPassSnapshot {
+            num_queued_prefill: queued_num_prefill_requests,
+            sum_queued_prefill_tokens: queued_sum_prefill_tokens,
+            var_queued_prefill_length: queued_var_prefill_length,
+            num_queued_decode: queued_num_decode_requests,
+            sum_queued_decode_kv_tokens: queued_sum_decode_kv_tokens,
+            var_queued_decode_kv_tokens: queued_var_decode_kv_tokens,
+            ..Default::default()
+        };
+        self.inner
+            .set_idle(dp_rank, Some(heartbeat))
+            .map_err(to_pyerr)
+    }
+
+    /// Stop the heartbeats of a DP rank that the engine steps again.
+    fn clear_idle(&self, dp_rank: u32) -> PyResult<()> {
+        self.inner.set_idle(dp_rank, None).map_err(to_pyerr)
     }
 
     /// Shut down the publisher and its per-rank serialization tasks.

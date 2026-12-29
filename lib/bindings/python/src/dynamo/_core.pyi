@@ -1572,13 +1572,14 @@ class FpmEventRelay:
 class FpmDirectPublisher:
     """
     Direct Forward Pass Metrics publisher used by in-process producers such
-    as the TRT-LLM adapter. The underlying Rust publisher owns per-DP-rank
+    as the TRT-LLM adapter and vLLM's stat loggers. The underlying Rust publisher owns per-DP-rank
     serialization tasks (each with its own 1s idle heartbeat timer) and a
     single event-plane publisher task. Python callers do not manage
     heartbeat: when ``publish`` is not called for ``IDLE_HEARTBEAT_INTERVAL``
     (1.0s, matching vLLM's ``HEARTBEAT_INTERVAL``), the Rust side emits a
     zeroed snapshot on that rank's channel, until ``disable_idle_heartbeat``
-    is called.
+    is called. A publisher made by ``for_engine`` sends heartbeats only for the
+    ranks that ``set_idle`` marks.
     """
 
     def __init__(
@@ -1598,6 +1599,19 @@ class FpmDirectPublisher:
         """
         ...
 
+    @staticmethod
+    def for_engine(
+        endpoint: Endpoint, worker_id: str, *, first_rank: int, dp_size: int
+    ) -> FpmDirectPublisher:
+        """
+        Create a publisher for the DP ranks in
+        ``range(first_rank, first_rank + dp_size)`` of an engine that reports
+        when it stops and resumes stepping a rank. A rank gets heartbeats only
+        while ``set_idle`` says it is idle, so none is sent during a long
+        forward pass.
+        """
+        ...
+
     def publish(
         self,
         *,
@@ -1613,6 +1627,10 @@ class FpmDirectPublisher:
         queued_sum_decode_kv_tokens: int,
         wall_time_secs: float,
         iteration_id: int | None = None,
+        scheduled_var_prefill_length: float = 0.0,
+        scheduled_var_decode_kv_tokens: float = 0.0,
+        queued_var_prefill_length: float = 0.0,
+        queued_var_decode_kv_tokens: float = 0.0,
     ) -> None:
         """
         Publish one iteration's FPM snapshot for the given DP rank.
@@ -1622,10 +1640,8 @@ class FpmDirectPublisher:
         vs ``*_decode_*``) cannot be distinguished by the type system, so
         a transposition would silently corrupt every published snapshot.
 
-        Variance fields (var_prefill_length, var_decode_kv_tokens,
-        var_queued_prefill_length, var_queued_decode_kv_tokens) are defaulted
-        to 0.0 per the MVP scope; a follow-up PR can add Welford-based
-        variance computation.
+        The variance fields default to 0.0 for an engine that does not report
+        them, such as TRT-LLM.
 
         ``iteration_id`` is the id of the engine iteration that the snapshot
         reports, for an engine that numbers them: the snapshots of one
@@ -1642,6 +1658,28 @@ class FpmDirectPublisher:
         engine left that rank out because it has no work. This cannot be
         turned back.
         """
+        ...
+
+    def set_idle(
+        self,
+        *,
+        dp_rank: int,
+        queued_num_prefill_requests: int = 0,
+        queued_sum_prefill_tokens: int = 0,
+        queued_var_prefill_length: float = 0.0,
+        queued_num_decode_requests: int = 0,
+        queued_sum_decode_kv_tokens: int = 0,
+        queued_var_decode_kv_tokens: float = 0.0,
+    ) -> None:
+        """
+        Mark a DP rank of a ``for_engine`` publisher as idle: a heartbeat with
+        the given waiting queue is sent once per second until ``clear_idle``
+        or ``publish`` is called for the rank.
+        """
+        ...
+
+    def clear_idle(self, dp_rank: int) -> None:
+        """Stop the heartbeats of a DP rank that the engine steps again."""
         ...
 
     def shutdown(self) -> None:

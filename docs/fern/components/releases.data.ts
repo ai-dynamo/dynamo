@@ -78,7 +78,7 @@ export const CURRENT_WHEEL = "1.8.0";
 export const MAIN_TOT: BackendPins = {
   sglang: "1.0.0",
   trtllm: "1.4.0rc5",
-  vllm: "0.35.0",
+  vllm: "0.36.0",
   nixlSglang: "1.5.2",
   nixlTrtllm: "1.5.2",
   nixlVllm: "1.5.2",

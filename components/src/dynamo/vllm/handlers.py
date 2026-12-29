@@ -169,6 +169,21 @@ def _build_tok_params_accepts_default(cls: type[Any]) -> bool:
     return accepted
 
 
+def _build_chat_params(chat_request: Any, default_template: Optional[str]) -> Any:
+    """Return ``chat_request``'s chat params with ``default_template`` applied.
+
+    vLLM up to 0.35 (enterprise, CPU and XPU images) applies the default itself;
+    remove that branch once they ship 0.36.
+    """
+    build = chat_request.build_chat_params
+    if "default_template" in inspect.signature(build).parameters:
+        return build(default_template, "auto")
+    chat_params = build()
+    if chat_params.chat_template is not None:
+        return chat_params
+    return replace(chat_params, chat_template=default_template)
+
+
 # Marker set by the Rust conditional-disagg bypass path. When present on a
 # DECODE-mode worker, the request runs as local prefill+decode instead of
 # expecting KV-transfer metadata from an upstream prefill worker.
@@ -4853,8 +4868,8 @@ class EmbeddingWorkerHandler:
             )
             # ``--custom-jinja-template``, or None for the model's own, as with
             # ``vllm serve`` without ``--chat-template``. vLLM caches the load.
-            chat_params = chat_request.build_chat_params(
-                load_chat_template(self.config.custom_jinja_template), "auto"
+            chat_params = _build_chat_params(
+                chat_request, load_chat_template(self.config.custom_jinja_template)
             ).with_defaults(
                 {"tokenize": is_mistral_tokenizer(renderer.tokenizer)},
                 default_media_io_kwargs=(

@@ -49,6 +49,13 @@ OVERRIDE_ARGS=()
 if [ "${VLLM_OMNI_TARGET_DEVICE}" = "xpu" ]; then
   freeze_installed "${VLLM_OMNI_PROTECTED_OVERRIDES_FILE}" > "${PROTECTED_OVERRIDES}"
   OVERRIDE_ARGS=(--overrides "${PROTECTED_OVERRIDES}")
+elif [ "${VLLM_OMNI_TARGET_DEVICE}" = "cuda" ]; then
+  # vLLM-Omni 0.36.0rc1 still declares the transformers range of vLLM 0.35
+  # (<5.26), and vllm-openai:v0.36.0 installs 5.27.0. Keep the installed version.
+  # TODO: remove once vLLM-Omni accepts it.
+  echo "transformers==$(python3 -c 'import importlib.metadata as md; print(md.version("transformers"))')" \
+    > "${PROTECTED_OVERRIDES}"
+  OVERRIDE_ARGS=(--overrides "${PROTECTED_OVERRIDES}")
 fi
 
 export VLLM_OMNI_TARGET_DEVICE
@@ -83,6 +90,7 @@ for name, cap in (
   uv pip install --system \
     --prerelease=allow \
     --constraints "${PROTECTED_CONSTRAINTS}" \
+    "${OVERRIDE_ARGS[@]}" \
     "${OMNI_SPEC}" "${otel_packages[@]}"
 else
   uv pip install \
