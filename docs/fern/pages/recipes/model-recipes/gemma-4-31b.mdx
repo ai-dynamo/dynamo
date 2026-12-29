@@ -400,6 +400,7 @@ JOB=$(kubectl patch --local --type=strategic \
 Remove any completed `gemma4-31b-bench` Job before creating the next one.
 
 ```bash
+kubectl delete job gemma4-31b-bench -n "${NAMESPACE}" --ignore-not-found
 JOB=$(kubectl create -n "${NAMESPACE}" -f recipes/gemma4-31b/perf/perf.yaml -o name)
 ```
 
