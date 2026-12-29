@@ -5,12 +5,15 @@
 
 package controller
 
-import "github.com/ai-dynamo/dynamo/deploy/operator/internal/common"
+import (
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/common"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+)
 
 const (
-	KubeAnnotationDeploymentStrategy                    = "nvidia.com/deployment-strategy"
-	KubeAnnotationDeploymentRollingUpdateMaxSurge       = "nvidia.com/deployment-rolling-update-max-surge"
-	KubeAnnotationDeploymentRollingUpdateMaxUnavailable = "nvidia.com/deployment-rolling-update-max-unavailable"
+	KubeAnnotationDeploymentStrategy                    = consts.KubeAnnotationDeploymentStrategy
+	KubeAnnotationDeploymentRollingUpdateMaxSurge       = consts.KubeAnnotationDeploymentRollingUpdateMaxSurge
+	KubeAnnotationDeploymentRollingUpdateMaxUnavailable = consts.KubeAnnotationDeploymentRollingUpdateMaxUnavailable
 )
 
 // deploymentStrategyFromAnnotations returns the effective strategy shared by

@@ -791,3 +791,158 @@ func TestComputeBetaDGDWorkersSpecHash_BackendFrameworkChangeCreatesRollout(t *t
 	changedFrontend.Spec.BackendFramework = currentDCDs["frontend"].Spec.BackendFramework
 	assert.Equal(t, currentDCDs["frontend"].Spec, changedFrontend.Spec)
 }
+
+func TestComputeBetaDGDWorkersSpecHash_RolloutStrategyAnnotationsPreserveGeneration(t *testing.T) {
+	t.Log("Build a 1.9.0-origin Deployment-backed DGD with baseline rollout strategy annotations")
+	dgd := betaDGDWithRuntimeVersion(t, "worker:1.8.0", "")
+	dgd.Annotations = map[string]string{
+		commonconsts.KubeAnnotationDynamoOperatorOriginVersion: "1.9.0",
+	}
+	dgd.Spec.Components[0].PodTemplate.Annotations = map[string]string{
+		"example.com/keep": "yes",
+	}
+	withoutControlsHash := mustComputeBetaDGDWorkersSpecHash(t, dgd)
+
+	baseline := dgd.DeepCopy()
+	baseline.Spec.Components[0].PodTemplate.Annotations[commonconsts.KubeAnnotationDeploymentStrategy] = "RollingUpdate"
+	baseline.Spec.Components[0].PodTemplate.Annotations[commonconsts.KubeAnnotationDeploymentRollingUpdateMaxSurge] = "0"
+	baseline.Spec.Components[0].PodTemplate.Annotations[commonconsts.KubeAnnotationDeploymentRollingUpdateMaxUnavailable] = "1"
+	baselineOriginal := baseline.DeepCopy()
+	baselineHash := mustComputeBetaDGDWorkersSpecHash(t, baseline)
+	require.Equal(t, withoutControlsHash, baselineHash, "adding rollout strategy annotations must not create a new worker generation")
+	require.Equal(t, baselineOriginal, baseline, "hashing must not mutate input DGD")
+
+	cases := []struct {
+		name  string
+		key   string
+		value string
+	}{
+		{name: "max-unavailable 1 -> 2", key: commonconsts.KubeAnnotationDeploymentRollingUpdateMaxUnavailable, value: "2"},
+		{name: "max-surge 0 -> 1", key: commonconsts.KubeAnnotationDeploymentRollingUpdateMaxSurge, value: "1"},
+		{name: "RollingUpdate -> Recreate", key: commonconsts.KubeAnnotationDeploymentStrategy, value: "Recreate"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			edited := baseline.DeepCopy()
+			edited.Spec.Components[0].PodTemplate.Annotations[tc.key] = tc.value
+			require.Equal(t, baselineHash, mustComputeBetaDGDWorkersSpecHash(t, edited))
+
+			dcds, err := GenerateDynamoComponentsDeployments(edited, nil, nil, RollingUpdateContext{NewWorkerHash: baselineHash})
+			require.NoError(t, err)
+			require.Equal(t, tc.value, GetDCDKubeAnnotations(dcds["worker"])[tc.key], "child DCD must still carry the revised rollout control")
+		})
+	}
+
+	t.Log("Removing all rollout controls restores the same generation")
+	cleared := baseline.DeepCopy()
+	StripDeploymentStrategyAnnotations(cleared.Spec.Components[0].PodTemplate.Annotations)
+	require.Equal(t, baselineHash, mustComputeBetaDGDWorkersSpecHash(t, cleared))
+
+	t.Log("Graph-wide spec.annotations rollout controls also preserve worker generation")
+	graphWide := dgd.DeepCopy()
+	graphWide.Spec.Annotations = map[string]string{
+		commonconsts.KubeAnnotationDeploymentStrategy:                    "Recreate",
+		commonconsts.KubeAnnotationDeploymentRollingUpdateMaxSurge:       "1",
+		commonconsts.KubeAnnotationDeploymentRollingUpdateMaxUnavailable: "2",
+	}
+	require.Equal(t, baselineHash, mustComputeBetaDGDWorkersSpecHash(t, graphWide))
+
+	t.Log("Converted v1alpha1 service rollout controls preserve worker generation for 1.9.0 origins")
+	alpha := baseDGD(map[string]*v1alpha1.DynamoComponentDeploymentSharedSpec{
+		"worker": {
+			ComponentType: commonconsts.ComponentTypeWorker,
+			Annotations: map[string]string{
+				commonconsts.KubeAnnotationDeploymentStrategy:                    "RollingUpdate",
+				commonconsts.KubeAnnotationDeploymentRollingUpdateMaxSurge:       "0",
+				commonconsts.KubeAnnotationDeploymentRollingUpdateMaxUnavailable: "1",
+			},
+		},
+	})
+	alpha.Annotations = map[string]string{
+		commonconsts.KubeAnnotationDynamoOperatorOriginVersion: "1.9.0",
+	}
+	alphaConverted1 := rawBetaDGD(t, alpha)
+	alpha.Spec.Services["worker"].Annotations[commonconsts.KubeAnnotationDeploymentRollingUpdateMaxUnavailable] = "2"
+	alphaConverted2 := rawBetaDGD(t, alpha)
+	require.Equal(t, mustComputeBetaDGDWorkersSpecHash(t, alphaConverted1), mustComputeBetaDGDWorkersSpecHash(t, alphaConverted2))
+
+	t.Log("Role pod templates also exclude rollout controls from worker generation hash")
+	multinode := betaDGD(t, baseDGD(map[string]*v1alpha1.DynamoComponentDeploymentSharedSpec{
+		"worker": {
+			ComponentType: commonconsts.ComponentTypeWorker,
+			Multinode:     &v1alpha1.MultinodeSpec{NodeCount: 2},
+		},
+	}))
+	multinode.Annotations = map[string]string{
+		commonconsts.KubeAnnotationDynamoOperatorOriginVersion: "1.9.0",
+	}
+	multinode.Spec.Components[0].PodTemplate = nil
+	multinode.Spec.Components[0].Roles = []v1beta1.ComponentRoleSpec{
+		{Name: v1beta1.ComponentRoleLeader, PodTemplate: &corev1.PodTemplateSpec{
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: commonconsts.MainContainerName, Image: "leader:1.8.0"}}},
+		}},
+		{Name: v1beta1.ComponentRoleWorker, PodTemplate: &corev1.PodTemplateSpec{
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: commonconsts.MainContainerName, Image: "worker:1.8.0"}}},
+		}},
+	}
+	multinodeEdited := multinode.DeepCopy()
+	multinodeEdited.Spec.Components[0].Roles[0].PodTemplate.Annotations = map[string]string{
+		commonconsts.KubeAnnotationDeploymentStrategy: "Recreate",
+	}
+	require.Equal(t, mustComputeBetaDGDWorkersSpecHash(t, multinode), mustComputeBetaDGDWorkersSpecHash(t, multinodeEdited))
+
+	t.Log("A 1.9.0-origin DGD with nil annotations and one with only rollout strategy annotations share the exact same hash")
+	emptyDGD := betaDGDWithRuntimeVersion(t, "worker:1.8.0", "")
+	emptyDGD.Annotations = map[string]string{
+		commonconsts.KubeAnnotationDynamoOperatorOriginVersion: "1.9.0",
+	}
+	emptyDGD.Spec.Components[0].PodTemplate.Annotations = nil
+	onlyStrategyDGD := emptyDGD.DeepCopy()
+	onlyStrategyDGD.Spec.Components[0].PodTemplate.Annotations = map[string]string{
+		commonconsts.KubeAnnotationDeploymentStrategy:                    "RollingUpdate",
+		commonconsts.KubeAnnotationDeploymentRollingUpdateMaxSurge:       "0",
+		commonconsts.KubeAnnotationDeploymentRollingUpdateMaxUnavailable: "1",
+	}
+	require.Equal(t, mustComputeBetaDGDWorkersSpecHash(t, emptyDGD), mustComputeBetaDGDWorkersSpecHash(t, onlyStrategyDGD))
+
+	t.Log("Grove pod clique templates also omit rollout strategy annotations for 1.9.0 origins")
+	pcsBefore, err := GenerateGrovePodCliqueSet(t.Context(), dgd, nil, &configv1alpha1.OperatorConfiguration{}, &controller_common.RuntimeConfig{}, nil, &mockSecretsRetriever{}, nil, nil, false, nil)
+	require.NoError(t, err)
+	pcsAfter, err := GenerateGrovePodCliqueSet(t.Context(), baseline, nil, &configv1alpha1.OperatorConfiguration{}, &controller_common.RuntimeConfig{}, nil, &mockSecretsRetriever{}, nil, nil, false, nil)
+	require.NoError(t, err)
+	require.Equal(t, pcsBefore.Spec.Template, pcsAfter.Spec.Template)
+	for _, key := range commonconsts.KubeDeploymentStrategyAnnotationKeys() {
+		require.NotContains(t, pcsAfter.Spec.Template.Cliques[0].Annotations, key)
+	}
+
+	t.Log("Unrelated pod-template annotations and image edits still create a new worker generation")
+	otherAnnotation := baseline.DeepCopy()
+	otherAnnotation.Spec.Components[0].PodTemplate.Annotations["example.com/keep"] = "changed"
+	require.NotEqual(t, baselineHash, mustComputeBetaDGDWorkersSpecHash(t, otherAnnotation))
+
+	imageUpdate := baseline.DeepCopy()
+	imageUpdate.Spec.Components[0].PodTemplate.Spec.Containers[0].Image = "worker:1.9.0"
+	require.NotEqual(t, baselineHash, mustComputeBetaDGDWorkersSpecHash(t, imageUpdate))
+}
+
+func TestComputeBetaDGDWorkersSpecHash_RolloutStrategyUpgradeCompatibility(t *testing.T) {
+	t.Log("Legacy DGDs without a 1.9.0 origin retain their exact pre-upgrade hashes so an operator upgrade does not roll workers")
+	legacy := betaDGDWithRuntimeVersion(t, "worker:1.8.0", "")
+	legacy.Spec.Components[0].PodTemplate.Annotations = map[string]string{
+		commonconsts.KubeAnnotationDeploymentStrategy:                    "RollingUpdate",
+		commonconsts.KubeAnnotationDeploymentRollingUpdateMaxSurge:       "0",
+		commonconsts.KubeAnnotationDeploymentRollingUpdateMaxUnavailable: "1",
+	}
+	require.Equal(t, "2de734a6", mustComputeBetaDGDWorkersSpecHash(t, legacy))
+
+	pre190 := legacy.DeepCopy()
+	pre190.Annotations = map[string]string{
+		commonconsts.KubeAnnotationDynamoOperatorOriginVersion: "1.8.0",
+	}
+	pre190Hash := mustComputeBetaDGDWorkersSpecHash(t, pre190)
+
+	pre190WithoutControls := pre190.DeepCopy()
+	pre190WithoutControls.Spec.Components[0].PodTemplate.Annotations = nil
+	require.NotEqual(t, mustComputeBetaDGDWorkersSpecHash(t, pre190WithoutControls), pre190Hash,
+		"1.8.0-origin DGD keeps rollout annotations in its worker hash across operator upgrade")
+}

@@ -82,9 +82,14 @@ func ComputeDGDWorkersSpecHash(dgd *v1beta1.DynamoGraphDeployment) (string, erro
 			if compatibility.OrderedEnvironmentVariables.Enabled(dgd.Annotations) && !spec.IsLPX() {
 				spec.Env = workerHashGeneralEnvironment(&spec)
 			}
+			annotations := GetDCDKubeAnnotations(dcd)
+			if compatibility.RolloutStrategyAnnotationsInPlace.Enabled(dgd.Annotations) {
+				StripDeploymentStrategyAnnotations(annotations)
+				stripWorkerHashDeploymentStrategyAnnotations(&spec)
+			}
 			workerDCDs[componentName] = workerTemplate{
 				Labels:              GetDCDKubeLabels(dcd),
-				Annotations:         GetDCDKubeAnnotations(dcd),
+				Annotations:         annotations,
 				RuntimeVersion:      resolvedRuntimeVersionForHash(&dcd.Spec.DynamoComponentDeploymentSharedSpec),
 				RoleRuntimeVersions: resolvedRoleRuntimeVersionsForHash(&dcd.Spec.DynamoComponentDeploymentSharedSpec),
 				Spec:                spec,
@@ -99,6 +104,15 @@ func ComputeDGDWorkersSpecHash(dgd *v1beta1.DynamoGraphDeployment) (string, erro
 
 	hash := sha256.Sum256(data)
 	return hex.EncodeToString(hash[:])[:8], nil
+}
+
+func stripWorkerHashDeploymentStrategyAnnotations(spec *v1beta1.DynamoComponentDeploymentSpec) {
+	for _, template := range ComponentPodTemplates(&spec.DynamoComponentDeploymentSharedSpec) {
+		StripDeploymentStrategyAnnotations(template.Annotations)
+		if len(template.Annotations) == 0 {
+			template.Annotations = nil
+		}
+	}
 }
 
 func workerHashSpec(dcd *v1beta1.DynamoComponentDeployment) v1beta1.DynamoComponentDeploymentSpec {

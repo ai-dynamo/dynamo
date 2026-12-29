@@ -324,6 +324,31 @@ func GetDCDKubeAnnotationsForComponent(
 	return annotations
 }
 
+// StripDeploymentStrategyAnnotations removes deployment rollout strategy
+// annotations from annotations in place.
+func StripDeploymentStrategyAnnotations(annotations map[string]string) {
+	for _, key := range commonconsts.KubeDeploymentStrategyAnnotationKeys() {
+		delete(annotations, key)
+	}
+}
+
+// DCDOriginAnnotations returns the authoritative origin-version annotation map
+// for a DCD and its selected role component. Standalone DCDs use their own
+// immutable metadata; graph-owned DCDs use the DGD origin propagated onto the
+// selected pod template.
+func DCDOriginAnnotations(
+	dcd *v1beta1.DynamoComponentDeployment,
+	component *v1beta1.DynamoComponentDeploymentSharedSpec,
+) map[string]string {
+	if dcd == nil {
+		return nil
+	}
+	if dcd.GetGraphDeploymentController() == nil {
+		return dcd.Annotations
+	}
+	return GetPodTemplateAnnotations(component)
+}
+
 // GetGPUMemoryService returns the component GPU memory service config from the
 // v1beta1 experimental block.
 func GetGPUMemoryService(component *v1beta1.DynamoComponentDeploymentSharedSpec) *v1beta1.GPUMemoryServiceSpec {

@@ -65,6 +65,12 @@ const (
 	// Grove replica when any of its containers restarts.
 	KubeAnnotationGroveRecreateGroupOnPodRestart = "nvidia.com/grove-recreate-group-on-pod-restart"
 
+	// Deployment rollout strategy annotations configure Kubernetes Deployment
+	// and managed DGD worker rolling updates without changing pod template identity.
+	KubeAnnotationDeploymentStrategy                    = "nvidia.com/deployment-strategy"
+	KubeAnnotationDeploymentRollingUpdateMaxSurge       = "nvidia.com/deployment-rolling-update-max-surge"
+	KubeAnnotationDeploymentRollingUpdateMaxUnavailable = "nvidia.com/deployment-rolling-update-max-unavailable"
+
 	// KubeAnnotationIstioSidecarInject is the standard Istio annotation that
 	// controls whether the mutating webhook injects an istio-proxy sidecar into
 	// a pod. Setting it to "false" opts the pod out of sidecar injection even
@@ -347,6 +353,16 @@ func KubeTopologySourceAnnotationKeys() []string {
 	return []string{
 		KubeAnnotationTopologyLabelKey,
 		KubeAnnotationTopologyClusterTopologyName,
+	}
+}
+
+// KubeDeploymentStrategyAnnotationKeys returns annotations that configure
+// deployment rollout strategy rather than pod template identity.
+func KubeDeploymentStrategyAnnotationKeys() []string {
+	return []string{
+		KubeAnnotationDeploymentStrategy,
+		KubeAnnotationDeploymentRollingUpdateMaxSurge,
+		KubeAnnotationDeploymentRollingUpdateMaxUnavailable,
 	}
 }
 
