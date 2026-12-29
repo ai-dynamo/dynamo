@@ -794,12 +794,22 @@ async fn server_info_is_probed_with_load_ranks_but_no_publishers() {
 }
 
 #[tokio::test]
-async fn stale_load_clears_while_metadata_keeps_the_worker_alive() {
+async fn stale_load_withdraws_worker_with_ready_health() {
+    assert_stale_load_withdraws_worker(false).await;
+}
+
+#[tokio::test]
+async fn stale_load_withdraws_worker_without_health() {
+    assert_stale_load_withdraws_worker(true).await;
+}
+
+async fn assert_stale_load_withdraws_worker(health_unimplemented: bool) {
     use dynamo_backend_common::SnapshotPublisher;
     use dynamo_backend_common::metrics::{ComponentGauges, EngineMetrics, TestHierarchy};
 
     let mock = Mock {
-        health_unimplemented: true,
+        health_unimplemented,
+        healthy: Arc::new(AtomicBool::new(true)),
         telemetry: true,
         full_kv_cache: true,
         ..Default::default()
@@ -808,7 +818,11 @@ async fn stale_load_clears_while_metadata_keeps_the_worker_alive() {
     let engine = OpenEngine::new(endpoint, GrpcTransportConfig::default());
     engine.start(0).await.unwrap();
     mock.server_info_succeeded.notified().await;
-    assert!(engine.readiness().is_none());
+    let ready = engine.readiness();
+    assert_eq!(
+        ready.as_ref().map(|ready| *ready.borrow()),
+        (!health_unimplemented).then_some(true)
+    );
 
     let bindings = telemetry::metrics(&engine, engine.connected().unwrap()).unwrap();
     let metrics = EngineMetrics::from_hierarchy(TestHierarchy::new());
@@ -819,54 +833,61 @@ async fn stale_load_clears_while_metadata_keeps_the_worker_alive() {
     )))
     .unwrap();
     let registry = metrics.hierarchy().get_metrics_registry();
-    let wait_for_usage = |expected: f32| async move {
-        timeout(Duration::from_secs(5), async {
-            loop {
-                let scrape = registry.prometheus_expfmt_combined().unwrap();
-                if scrape.lines().any(|line| {
-                    line.starts_with("dynamo_component_gpu_cache_usage_percent{")
-                        && line
-                            .split_whitespace()
-                            .last()
-                            .and_then(|value| value.parse::<f32>().ok())
-                            == Some(expected)
-                }) {
-                    break;
-                }
-                sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("expected KV usage is published");
+    let full_cache_is_published = || {
+        registry
+            .prometheus_expfmt_combined()
+            .unwrap()
+            .lines()
+            .any(|line| {
+                line.starts_with("dynamo_component_gpu_cache_usage_percent{")
+                    && line
+                        .split_whitespace()
+                        .last()
+                        .and_then(|value| value.parse::<f32>().ok())
+                        == Some(1.0)
+            })
     };
-    wait_for_usage(1.0).await;
+    timeout(Duration::from_secs(5), async {
+        while !full_cache_is_published() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("full KV cache usage is published");
     mock.load_unavailable.store(true, Ordering::Relaxed);
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(20)).await;
     tokio::time::resume();
-    timeout(
-        Duration::from_secs(5),
-        mock.server_info_succeeded.notified(),
-    )
-    .await
-    .expect("GetServerInfo stays healthy");
-    wait_for_usage(1.0).await;
+    if health_unimplemented {
+        for _ in 0..2 {
+            timeout(
+                Duration::from_secs(5),
+                mock.server_info_succeeded.notified(),
+            )
+            .await
+            .expect("GetServerInfo stays healthy");
+        }
+    }
+    assert!(!engine.lost.is_cancelled());
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(11)).await;
     tokio::time::resume();
-    wait_for_usage(0.0).await;
-    assert!(!engine.lost.is_cancelled());
-
-    mock.load_unavailable.store(false, Ordering::Relaxed);
-    wait_for_usage(1.0).await;
+    timeout(Duration::from_secs(5), engine.engine_lost())
+        .await
+        .expect("stale load withdraws the worker");
+    assert_eq!(
+        ready.as_ref().map(|ready| *ready.borrow()),
+        (!health_unimplemented).then_some(true)
+    );
+    assert!(
+        full_cache_is_published(),
+        "the poller did not publish a zero snapshot"
+    );
     engine.cleanup().await.unwrap();
 }
 
 #[tokio::test]
 async fn successful_load_and_generation_prevent_false_liveness_withdrawal() {
-    use dynamo_backend_common::SnapshotPublisher;
-    use dynamo_backend_common::metrics::{ComponentGauges, EngineMetrics, TestHierarchy};
-
     async fn elapse(seconds: u64) {
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(seconds)).await;
@@ -922,14 +943,6 @@ async fn successful_load_and_generation_prevent_false_liveness_withdrawal() {
     );
     generate(&engine).await;
 
-    let bindings = telemetry::metrics(&engine, engine.connected().unwrap()).unwrap();
-    let metrics = EngineMetrics::from_hierarchy(TestHierarchy::new());
-    let gauges = ComponentGauges::new(&metrics, &bindings.dp_ranks).unwrap();
-    bindings.on_publisher_ready.unwrap()(Arc::new(SnapshotPublisher::new(
-        Arc::new(gauges),
-        Default::default(),
-    )))
-    .unwrap();
     mock.load_unavailable.store(true, Ordering::Relaxed);
     for _ in 0..2 {
         elapse(20).await;

@@ -284,7 +284,7 @@ pub(super) fn metrics(
     }
     let pool = state.pool.clone();
     let shutdown = engine.shutdown.clone();
-    let lost = state.readiness.is_some().then(|| engine.lost.clone());
+    let lost = engine.lost.clone();
     let last_contact = state.last_contact.clone();
     let tasks = Arc::clone(&engine.tasks);
     Ok(MetricsBindings {
@@ -317,20 +317,6 @@ pub async fn poll_load<F, S>(
     publisher: Arc<SnapshotPublisher>,
     shutdown: CancellationToken,
     lost: CancellationToken,
-    sample: impl FnMut() -> F,
-) where
-    F: Future<Output = Result<S, DynamoError>>,
-    S: IntoIterator<Item = ComponentSnapshot>,
-{
-    poll_load_inner(policy, publisher, shutdown, Some(lost), &[], sample).await;
-}
-
-async fn poll_load_inner<F, S>(
-    policy: LoadPollPolicy,
-    publisher: Arc<SnapshotPublisher>,
-    shutdown: CancellationToken,
-    lost: Option<CancellationToken>,
-    ranks_to_clear: &[u32],
     mut sample: impl FnMut() -> F,
 ) where
     F: Future<Output = Result<S, DynamoError>>,
@@ -338,33 +324,21 @@ async fn poll_load_inner<F, S>(
 {
     let mut ticks = interval(policy.interval);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut stale_at = Some(Instant::now() + policy.staleness_limit);
+    let mut stale_at = Instant::now() + policy.staleness_limit;
     let mut warned = false;
     loop {
         let result = tokio::select! {
             biased;
             _ = shutdown.cancelled() => return,
-            _ = async {
-                if let Some(deadline) = stale_at {
-                    tokio::time::sleep_until(deadline).await;
-                }
-            }, if stale_at.is_some() => {
-                if let Some(lost) = &lost {
-                    lost.cancel();
-                    return;
-                }
-                for &dp_rank in ranks_to_clear {
-                    // Omitting kv_used_blocks leaves the router's overload latch unchanged.
-                    publisher.publish(dp_rank, ComponentSnapshot { dp_rank, ..Default::default() });
-                }
-                stale_at = None;
-                continue;
+            _ = tokio::time::sleep_until(stale_at) => {
+                lost.cancel();
+                return;
             }
             result = async { ticks.tick().await; sample().await } => result,
         };
         match result {
             Ok(snapshots) => {
-                stale_at = Some(Instant::now() + policy.staleness_limit);
+                stale_at = Instant::now() + policy.staleness_limit;
                 warned = false;
                 for snapshot in snapshots {
                     publisher.publish(snapshot.dp_rank, snapshot);
@@ -395,10 +369,10 @@ async fn poll_generic_load(
     publisher: Arc<SnapshotPublisher>,
     ranks: Vec<u32>,
     shutdown: CancellationToken,
-    lost: Option<CancellationToken>,
+    lost: CancellationToken,
     last_contact: Arc<LastContact>,
 ) {
-    poll_load_inner(
+    poll_load(
         LoadPollPolicy {
             interval: Duration::from_millis(100),
             staleness_limit: STALENESS_LIMIT,
@@ -407,7 +381,6 @@ async fn poll_generic_load(
         publisher,
         shutdown,
         lost,
-        &ranks,
         || async {
             let sample = load(&pool, &last_contact)
                 .await?
