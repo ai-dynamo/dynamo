@@ -104,12 +104,19 @@ article:has(.dynamo-welcome)::before {
 }
 
 /* Turn Fern's generated title and subtitle into the first half of the hero. */
-article:has(.dynamo-welcome) > header {
+article:has(.dynamo-welcome) > header,
+article:has(.dynamo-welcome) > header:has(> astro-island > .fern-breadcrumbs-sticky-scope) {
+  display: block;
   margin: 0;
   /* The extra top padding reserves the space the mark below occupies, since
      the mark is taken out of the flow to sit above the heading. */
   padding: calc(clamp(3rem, 6vh, 4.5rem) + 92px + 1.45rem) 1rem 0;
   text-align: center;
+}
+
+/* Position the mark against the article, not Fern's inline image wrapper. */
+article:has(.dynamo-welcome) span.relative:has(.dynamo-welcome__mark) {
+  position: static;
 }
 
 /* The Dynamo mark, rendered as an <img> from the page MDX. It cannot be a
@@ -124,6 +131,7 @@ article:has(.dynamo-welcome) .dynamo-welcome__mark {
   transform: translateX(-50%);
   display: block;
   width: 92px;
+  max-width: none;
   height: 92px;
   margin: 0;
   border: 1px solid rgba(118, 185, 0, 0.4);
@@ -141,7 +149,9 @@ article:has(.dynamo-welcome) .dynamo-welcome__mark {
   box-shadow: 0 18px 46px rgba(0, 0, 0, 0.42);
 }
 
-article:has(.dynamo-welcome) > header .fern-breadcrumb {
+article:has(.dynamo-welcome) > header .fern-breadcrumbs-row,
+article:has(.dynamo-welcome) > header .fern-breadcrumb,
+article:has(.dynamo-welcome) > header .fern-breadcrumbs-sticky-scope::after {
   display: none;
 }
 
@@ -1424,7 +1434,8 @@ article:has(.dynamo-welcome) > header .fern-page-subtitle p {
     padding-inline: 0.75rem;
   }
 
-  article:has(.dynamo-welcome) > header {
+  article:has(.dynamo-welcome) > header,
+  article:has(.dynamo-welcome) > header:has(> astro-island > .fern-breadcrumbs-sticky-scope) {
     padding-top: calc(2.75rem + 60px + 1rem);
   }
 
@@ -2191,17 +2202,6 @@ article:has(.dynamo-community-page) { margin-bottom: 0; }
 
   article:has(.dynamo-welcome) {
     padding-inline: 0.75rem;
-  }
-
-  article:has(.dynamo-welcome) > header {
-    padding-top: 2.75rem;
-  }
-
-  article:has(.dynamo-welcome) > header::before {
-    width: 60px;
-    height: 60px;
-    margin-bottom: 1rem;
-    border-radius: 14px;
   }
 
   article:has(.dynamo-welcome) > header .fern-page-heading {
