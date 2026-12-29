@@ -367,7 +367,6 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 0, "a redirect was followed");
     }
 
-    /// An [`HttpEngine`] with the controller's own client, on `app`.
     async fn engine_for(app: axum::Router) -> HttpEngine {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -396,10 +395,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_order_keeps_its_cause() {
-        // Bound and dropped, so nothing listens on the port.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        drop(listener);
+        // Bound but not listening: refuses connections, and no one else can
+        // take the port.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let base = format!("http://{}", socket.local_addr().unwrap());
         match engine_at(&base).apply(&retry_order()).await {
             Err(ApplyError::NoAnswer(why)) => assert!(why.contains("refused"), "{why}"),
             other => panic!("expected no answer, got {other:?}"),
