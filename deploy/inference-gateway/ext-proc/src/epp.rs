@@ -19,7 +19,7 @@ use dynamo_discovery::ModelManager;
 use dynamo_frontend_protocols::nvext::{NvExt, NvExtProvider, routing_constraints_to_kv};
 use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
 use dynamo_frontend_protocols::types::openai::completions::NvCreateCompletionRequest;
-use dynamo_kv_router::config::try_kv_router_config_from_dynamo_env;
+use dynamo_kv_router::config::{KvRouterConfig, try_kv_router_config_from_dynamo_env};
 use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_preprocessor::OpenAIPreprocessor;
 use dynamo_protocols::types::Prompt;
@@ -221,6 +221,49 @@ fn cache_namespace_from_request<R: NvExtProvider>(
     resolve_cache_namespace(headers, nvext_cache_salt, top_level_cache_salt)
 }
 
+/// Marks a request as a retry. Any value but an empty one or `0` counts.
+const HEADER_RETRY_ATTEMPT: &str = "x-dynamo-retry-attempt";
+
+/// Envoy's attempt counter, `1` on a first attempt. Envoy does not run ext_proc again for its own
+/// retries, so the EPP sees a higher count only from a proxy in front of the gateway.
+const HEADER_ENVOY_ATTEMPT_COUNT: &str = "x-envoy-attempt-count";
+
+/// The policy class that retries queue under, in a policy that defines it.
+const RETRY_POLICY_CLASS: &str = "retry";
+
+/// Whether the model's policy defines [`RETRY_POLICY_CLASS`]. Where it does not, naming the class
+/// would fail the request as unknown.
+fn has_retry_class(config: &KvRouterConfig, model_name: &str) -> Result<bool> {
+    let profile = config.policy_profile(Some(model_name))?;
+    Ok(profile
+        .resolve_class_index_strict(RETRY_POLICY_CLASS)
+        .is_some())
+}
+
+/// The policy class a request queues under, or `None` for the router's default class. A class
+/// named in the headers wins, as on the Frontend. That name is the caller's own claim, so a
+/// gateway that has to enforce classes sets the header itself.
+fn policy_class_from_headers(
+    headers: &[(String, String)],
+    has_retry_class: bool,
+) -> Result<Option<String>, PickError> {
+    let named = requested_policy_class(headers)?;
+    Ok(named
+        .or_else(|| (has_retry_class && is_retry(headers)).then(|| RETRY_POLICY_CLASS.to_string())))
+}
+
+fn is_retry(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(name, value)| {
+        let value = value.trim();
+        if name.eq_ignore_ascii_case(HEADER_RETRY_ATTEMPT) {
+            !matches!(value, "" | "0")
+        } else {
+            name.eq_ignore_ascii_case(HEADER_ENVOY_ATTEMPT_COUNT)
+                && value.parse::<u32>().is_ok_and(|attempt| attempt > 1)
+        }
+    })
+}
+
 /// Name of the inference-serving HTTP port on a Dynamo worker pod.
 const DYNAMO_CONTAINER_PORT_NAME: &str = "http";
 
@@ -237,6 +280,7 @@ pub struct Router {
     worker_index: Arc<RwLock<WorkerEndpointIndex>>,
     pod_store_ready: Arc<AtomicBool>,
     served_model: String,
+    has_retry_class: bool,
 }
 
 /// Remove and release a booking once. Both response lifecycle callbacks use
@@ -287,6 +331,7 @@ impl Router {
         // TODO(epp-multi-replica): Provide authoritative admission across EPP
         // replicas; replica-sync alone does not close the selection-to-booking race.
         kv_router_config.skip_initial_worker_wait = true;
+        let has_retry_class = has_retry_class(&kv_router_config, &model_name)?;
 
         let component_handle = drt.namespace(actual_namespace)?.component(component)?;
         let endpoint = component_handle.endpoint("generate");
@@ -369,6 +414,7 @@ impl Router {
             worker_index,
             pod_store_ready,
             served_model: model_name,
+            has_retry_class,
         })
     }
 
@@ -1678,7 +1724,7 @@ impl EndpointPicker for Router {
                 PickError::InvalidRequest(e.to_string())
             }
         })?;
-        let policy_class = requested_policy_class(&req.headers)?;
+        let policy_class = policy_class_from_headers(&req.headers, self.has_retry_class)?;
         let reservation_id = Uuid::new_v4().to_string();
         let select_started = Instant::now();
 
@@ -3362,6 +3408,40 @@ mod tests {
         }
     }
 
+    fn header_pairs(headers: &[(&str, &str)]) -> Vec<(String, String)> {
+        headers
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_retry_marker_selects_the_retry_class() {
+        let class = |headers: &[(&str, &str)], has_retry_class| {
+            policy_class_from_headers(&header_pairs(headers), has_retry_class).unwrap()
+        };
+        for (headers, expected) in [
+            (&[][..], None),
+            (&[("x-dynamo-retry-attempt", "")], None),
+            (&[("x-dynamo-retry-attempt", "0")], None),
+            (&[("X-Dynamo-Retry-Attempt", " 1 ")], Some("retry")),
+            // Envoy counts the first attempt too.
+            (&[("x-envoy-attempt-count", "1")], None),
+            (&[("x-envoy-attempt-count", "2")], Some("retry")),
+            // The class the caller names wins.
+            (
+                &[
+                    ("x-dynamo-retry-attempt", "1"),
+                    ("x-dynamo-meta-policy-class", "batch"),
+                ],
+                Some("batch"),
+            ),
+        ] {
+            assert_eq!(class(headers, true).as_deref(), expected, "{headers:?}");
+        }
+        assert_eq!(class(&[("x-dynamo-retry-attempt", "1")], false), None);
+    }
+
     /// A [`Router`] over real decode and prefill routers with one worker each, discovered in
     /// process instead of from a cluster.
     struct LocalPools {
@@ -3372,11 +3452,11 @@ mod tests {
 
     impl LocalPools {
         async fn start(policy: &str, with_prefill: bool) -> Self {
-            use dynamo_kv_router::config::KvRouterConfig;
             use dynamo_runtime::discovery::DiscoverySpec;
             use dynamo_runtime::distributed::DistributedConfig;
 
             const BLOCK_SIZE: u32 = 16;
+            const MAX_BATCHED_TOKENS: u64 = 72;
             let policy_file = tempfile::NamedTempFile::new().unwrap();
             std::fs::write(policy_file.path(), policy).unwrap();
 
@@ -3407,6 +3487,7 @@ mod tests {
             .unwrap();
             card.set_name("test-model");
             card.kv_cache_block_size = BLOCK_SIZE;
+            card.runtime_config.max_num_batched_tokens = Some(MAX_BATCHED_TOKENS);
             for (component, role) in [("decode", decode_role), ("prefill", WorkerType::Prefill)] {
                 if role == WorkerType::Prefill && !with_prefill {
                     continue;
@@ -3433,6 +3514,7 @@ mod tests {
                 router_policy_config: Some(policy_file.path().display().to_string()),
                 ..Default::default()
             };
+            let has_retry_class = has_retry_class(&config, "test-model").unwrap();
             let model_manager = Arc::new(ModelManager::new());
             let decode_router = model_manager
                 .managed_kv_router_for_with_worker_role(
@@ -3482,6 +3564,7 @@ mod tests {
                 worker_index: Arc::new(RwLock::new(worker_index)),
                 pod_store_ready: Arc::new(AtomicBool::new(true)),
                 served_model: "test-model".to_string(),
+                has_retry_class,
             };
             let pools = Self {
                 router,
@@ -3525,10 +3608,10 @@ mod tests {
         }
 
         /// Picks for one chat request and returns the routing mode it was sent with.
-        async fn pick(&self) -> Result<String, PickError> {
+        async fn pick(&self, headers: &[(&str, &str)]) -> Result<String, PickError> {
             let request = RequestInfo {
                 request_id: "req".to_string(),
-                headers: vec![],
+                headers: header_pairs(headers),
                 body: r#"{"model":"test-model","messages":[{"role":"user","content":"hello"}]}"#
                     .into(),
                 model: "test-model".to_string(),
@@ -3564,19 +3647,22 @@ mod tests {
         // The decode worker is idle, so falling back to aggregated routing would succeed.
         let pools = LocalPools::start(&policy, true).await;
         let held = pools.hold_prefill().await;
-        let by_prefill = refusal(pools.pick().await);
+        let by_prefill = refusal(pools.pick(&[]).await);
         held.release().await.unwrap();
         assert_eq!(
-            pools.pick().await.expect("the refused pick booked nothing"),
+            pools
+                .pick(&[])
+                .await
+                .expect("the refused pick booked nothing"),
             "disaggregated"
         );
 
         let pools = LocalPools::start(&policy, false).await;
         assert_eq!(
-            pools.pick().await.expect("the worker is idle"),
+            pools.pick(&[]).await.expect("the worker is idle"),
             "aggregated"
         );
-        let by_decode = refusal(pools.pick().await);
+        let by_decode = refusal(pools.pick(&[]).await);
 
         [by_prefill, by_decode]
     }
@@ -3591,6 +3677,32 @@ mod tests {
 
     /// Whether an expired budget counts as overload or as an expired deadline is the router's
     /// choice, so this only checks that the EPP follows it alike on both hops.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_shedding_sample_refuses_retries_first() {
+        let retry = [("x-dynamo-retry-attempt", "1")];
+        let sample = include_str!("../../../../examples/router/policy-class-shedding.yaml");
+        let refused = |picked: Result<String, PickError>| {
+            matches!(
+                picked,
+                Err(PickError::Rejected(RouterRejection::QueueRejected))
+            )
+        };
+
+        // The held prompt takes 64 of the worker's 72 batched tokens: over the 70% limit of
+        // `retry`, under the 95% limit of `first_attempt`.
+        let pools = LocalPools::start(sample, true).await;
+        let _held = pools.hold_prefill().await;
+        assert!(refused(pools.pick(&retry).await));
+        assert_eq!(pools.pick(&[]).await.unwrap(), "disaggregated");
+        // That first attempt's own prompt takes the worker past 95%.
+        assert!(refused(pools.pick(&[]).await));
+
+        // A policy without a `retry` class serves a retry like any other request.
+        let pools =
+            LocalPools::start("policy_classes:\n  - name: only\n    quantum: 1\n", false).await;
+        assert_eq!(pools.pick(&retry).await.unwrap(), "aggregated");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_expired_queue_budget_on_either_hop_fails_the_pick() {
         let [by_prefill, by_decode] =
