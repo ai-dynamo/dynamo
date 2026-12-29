@@ -58,6 +58,8 @@ def set_nested(d: Dict[str, Any], keys: List[str], value: Any) -> None:
 def parse_dynamic_flags(remaining: List[str]) -> dict:
     """Parse ``--trtllm.a.b.c value`` flags into a nested dict.
 
+    The ``--trtllm.a.b.c=value`` form is accepted too, as with any argparse flag.
+
     Returns the nested dict built from all ``--trtllm.*`` flags.
     Raises ``SystemExit`` if a flag has no value or if unknown flags remain.
     """
@@ -69,23 +71,30 @@ def parse_dynamic_flags(remaining: List[str]) -> dict:
             logging.error("Unrecognized argument: %s", arg)
             sys.exit(1)
 
-        dotted_key = arg[len(DYNAMIC_FLAG_PREFIX) :]
+        # Accept both "--trtllm.a.b value" and "--trtllm.a.b=value".
+        dotted_key, has_inline_value, inline_value = arg[
+            len(DYNAMIC_FLAG_PREFIX) :
+        ].partition("=")
         keys = dotted_key.split(".")
         if not all(keys):
             logging.error("Invalid dynamic flag (empty key segment): %s", arg)
             sys.exit(1)
 
         i += 1
-        if i >= len(remaining) or remaining[i].startswith("--"):
-            logging.error("Dynamic flag %s requires a value", arg)
-            sys.exit(1)
+        if has_inline_value:
+            raw_value = inline_value
+        else:
+            if i >= len(remaining) or remaining[i].startswith("--"):
+                logging.error("Dynamic flag %s requires a value", arg)
+                sys.exit(1)
+            raw_value = remaining[i]
+            i += 1
 
-        value = infer_type(remaining[i])
+        value = infer_type(raw_value)
         try:
             set_nested(result, keys, value)
         except ValueError as e:
             logging.error("%s", e)
             sys.exit(1)
-        i += 1
 
     return result
