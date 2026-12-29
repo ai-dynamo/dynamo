@@ -24,6 +24,7 @@ import yaml
 
 from deploy.utils.dynamo_deployment import DynamoDeploymentClient
 from dynamo.profiler.profile_sla import run_profile
+from dynamo.profiler.utils.config import get_component_dict, get_main_container_dict
 from dynamo.profiler.utils.config_modifiers import CONFIG_MODIFIERS
 from dynamo.profiler.utils.defaults import DYNAMO_RUN_DEFAULT_PORT
 from dynamo.profiler.utils.dgdr_v1beta1_types import (
@@ -424,16 +425,31 @@ class TestThoroughMocked:
 
     @pytest.mark.pre_merge
     @pytest.mark.gpu_0
-    def test_thorough_planner_thorough_sweep(self, tmp_path, monkeypatch):
-        """Case 7b: thorough search + thorough interpolation, fully mocked."""
+    @pytest.mark.parametrize("backend", ["trtllm", "vllm"])
+    def test_thorough_planner_thorough_sweep(self, tmp_path, monkeypatch, backend):
+        """Case 7b: thorough search and interpolation through the frontend Service."""
         dgdr = _load_dgdr(CONFIGS_DIR / "7b_thorough_planner_thorough_sweep.yaml")
-        # The Pod may listen on a different port from the operator-managed Service.
-        monkeypatch.setattr(
-            CONFIG_MODIFIERS["trtllm"],
-            "get_port",
-            lambda config: DYNAMO_RUN_DEFAULT_PORT + 1,
-        )
+        dgdr.backend = BackendType(backend)
+        dgdr.features.planner.backend = backend
         ops = _make_ops(tmp_path)
+
+        if backend == "vllm":
+            # Only the Pod listener changes. The Service still exposes its default port.
+            pod_port = DYNAMO_RUN_DEFAULT_PORT + 1
+            modifier = CONFIG_MODIFIERS[backend]
+            load_template = modifier.load_default_config
+
+            def custom_frontend(mode="disagg"):
+                config = load_template(mode)
+                frontend = get_component_dict(config, "Frontend")
+                assert frontend is not None
+                container = get_main_container_dict(frontend)
+                assert container is not None
+                container["args"].append(f"--http-port={pod_port}")
+                container["ports"] = [{"name": "http", "containerPort": pod_port}]
+                return config
+
+            monkeypatch.setattr(modifier, "load_default_config", custom_frontend)
 
         def mock_profile_prefill(work_dir, *args, **kwargs):
             _save_dummy_npz(ops.output_dir)
@@ -456,12 +472,12 @@ class TestThoroughMocked:
             ),
             patch(
                 "dynamo.profiler.interpolation.pick_decode_component",
-                return_value="TRTLLMWorker",
+                return_value=_DECODE_SVC_NAMES[backend],
             ),
         ]
 
-        with _patch_kv_cache_log("trtllm"):
-            all_patches = _THOROUGH_PATCHES + interp_patches
+        with _patch_kv_cache_log(backend):
+            all_patches = _make_thorough_patches(backend) + interp_patches
             for p in all_patches:
                 p.start()
             try:
@@ -490,6 +506,19 @@ class TestThoroughMocked:
         )
         assert prefill_npz.exists(), "Prefill interpolation data should be saved"
         assert decode_npz.exists(), "Decode interpolation data should be saved"
+
+        if backend == "vllm":
+            for pattern in (
+                "prefill_*",
+                "decode_*",
+                "selected_prefill_interpolation",
+                "selected_decode_interpolation",
+            ):
+                configs = list(Path(ops.output_dir).glob(f"{pattern}/config.yaml"))
+                assert configs, pattern
+                for path in configs:
+                    config = yaml.safe_load(path.read_text())
+                    assert modifier.get_port(config) == pod_port
 
 
 # ---------------------------------------------------------------------------
