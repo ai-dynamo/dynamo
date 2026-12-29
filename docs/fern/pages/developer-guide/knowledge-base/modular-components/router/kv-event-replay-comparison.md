@@ -1,7 +1,7 @@
 ---
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-title: KV Event Replay — Dynamo vs vLLM
+title: "KV Event Replay: Dynamo vs vLLM"
 subtitle: How the two systems handle gap detection, replay, and recovery for KV cache events
 ---
 

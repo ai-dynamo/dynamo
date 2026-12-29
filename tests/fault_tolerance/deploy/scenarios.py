@@ -636,19 +636,39 @@ class TerminateProcessFailure(Failure):
     ) -> list[str]:
         """Execute process termination failure injection."""
         service_pod_dict = deployment.get_pods(self.service_names)
+        # A targeted service with no pods gets no fault, and the scenario would
+        # pass as a fault-free run. Check every service before any kill.
+        services_without_pods = [
+            name for name in self.service_names if not service_pod_dict.get(name)
+        ]
+        if services_without_pods:
+            raise RuntimeError(
+                f"No pods found for {services_without_pods}; nothing to "
+                f"terminate for {self.process_name!r}"
+            )
         pod_names: list[str] = []
         for service_name, pods in service_pod_dict.items():
             for pod in pods:
                 # Log diagnostics before termination
                 self._log_pod_diagnostics(pod, "BEFORE PROCESS TERMINATION")
 
-                processes = deployment.get_processes(pod)
+                processes = [
+                    process
+                    for process in deployment.get_processes(pod)
+                    if self.process_name in process.command
+                ]
+                # A scenario that kills nothing must fail, not pass as a
+                # fault-free run.
+                if not processes:
+                    raise RuntimeError(
+                        f"No process matching {self.process_name!r} in "
+                        f"{service_name} pod {pod.name}; nothing to terminate"
+                    )
                 for process in processes:
-                    if self.process_name in process.command:
-                        logger.info(
-                            f"Terminating {service_name} pod {pod} Pid {process.pid} Command {process.command}"
-                        )
-                        process.kill(self.signal)
+                    logger.info(
+                        f"Terminating {service_name} pod {pod} Pid {process.pid} Command {process.command}"
+                    )
+                    process.kill(self.signal)
 
                 # Wait for pod to recover after process termination
                 logger.info(
@@ -968,14 +988,17 @@ def _create_backend_failures(backend, deploy_type="disagg"):
             )
         ]
     elif backend == "trtllm":
+        # TRT-LLM runs each engine rank as an MPI child of the worker; no
+        # process is named TRTLLM::EngineCore.
+        trtllm_rank = "mpi4py.futures.server"
         failures["trtllm_decode_engine_core"] = [
             TerminateProcessFailure(
-                30, [worker_service], "SIGKILL", process_name="TRTLLM::EngineCore"
+                30, [worker_service], "SIGKILL", process_name=trtllm_rank
             )
         ]
         failures["trtllm_prefill_engine_core"] = [
             TerminateProcessFailure(
-                30, [prefill_worker], "SIGKILL", process_name="TRTLLM::EngineCore"
+                30, [prefill_worker], "SIGKILL", process_name=trtllm_rank
             )
         ]
 

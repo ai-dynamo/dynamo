@@ -10,12 +10,12 @@ subtitle: Full Kubernetes CRD + operator-config API reference, generated from th
 > [!WARNING]
 > **Auto-generated from source.** This page is regenerated from the Dynamo operator CRDs by `docs/fern/scripts/gen_kubernetes_api.py` and covers **every** type across all three API packages: the deprecated `nvidia.com/v1alpha1` surface, the supported `nvidia.com/v1beta1` surface, and the operator's own `operator.config.dynamo.nvidia.com/v1alpha1` configuration. The trimmed [DGD](dynamo-graph-deployment.mdx), [DGDR](dynamo-graph-deployment-request.mdx), and [DCD](dynamo-component-deployment.mdx) references cover only user-facing `v1beta1` fields. To edit the surface, change the Go types under `deploy/operator/api/` and let CI regenerate this page.
 
-Dynamo publishes 4 Kubernetes API packages with 229 typed CRD and config sections.
+Dynamo publishes 4 Kubernetes API packages with 233 typed CRD and config sections.
 
 <CardGroup cols={3}>
-<Card title="nvidia.com/v1alpha1" href="#nvidia-com-v1alpha1">74 types</Card>
+<Card title="nvidia.com/v1alpha1" href="#nvidia-com-v1alpha1">75 types</Card>
 <Card title="nvidia.com/v1beta1" href="#nvidia-com-v1beta1">81 types</Card>
-<Card title="nvidia.com/v1beta2" href="#nvidia-com-v1beta2">42 types</Card>
+<Card title="nvidia.com/v1beta2" href="#nvidia-com-v1beta2">45 types</Card>
 <Card title="operator.config.dynamo.nvidia.com/v1alpha1" href="#operator-config-dynamo-nvidia-com-v1alpha1">32 types</Card>
 </CardGroup>
 
@@ -1417,6 +1417,30 @@ See [DynamoPoolRelayStatus](#dynamopoolrelaystatus).
 </ParamField>
 </Accordion>
 
+<Accordion id="dynamopoolrelayglobaldiscovery" title="DynamoPoolRelayGlobalDiscovery">
+DynamoPoolRelayGlobalDiscovery says where the pool registers and where Global
+Routers send its requests.
+
+
+**Kind:** `type`
+**Appears in:** [DynamoPoolRelaySpec](#dynamopoolrelayspec)
+
+<ParamField path="url" type="string" required={true}>
+URL is the root of the Global Discovery Service: an absolute HTTP(S) URL with a host and no user information, such as credentials, made only of the characters that RFC 3986 allows in a URL.
+**Validation:** MaxLength: 512  Pattern: `^[-A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%]+$`  Required: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="region" type="string" required={true}>
+Region is the region that the pool registers in, in the format of the topology.kubernetes.io/region label value. The Global Discovery Service lists the pool in this region.
+**Validation:** MaxLength: 63  MinLength: 1  Pattern: `^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$`  Required: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="frontends" type="string array">
+Frontends are the HTTP(S) URLs that Global Routers send the pool's requests to, each absolute, with a host and no user information, made only of the characters that RFC 3986 allows in a URL, and with no comma. Only a Global Discovery Service that takes pools from registrations, rather than from MCS, needs them.
+**Validation:** MaxItems: 16  items:MaxLength: 512  items:Pattern: `^[-A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%]+$`  Optional: \&#123;\&#125;
+</ParamField>
+</Accordion>
+
 <Accordion id="dynamopoolrelayspec" title="DynamoPoolRelaySpec">
 DynamoPoolRelaySpec configures Relay Pods for the DGD with the same name and namespace.
 
@@ -1425,12 +1449,12 @@ DynamoPoolRelaySpec configures Relay Pods for the DGD with the same name and nam
 **Appears in:** [DynamoPoolRelay](#dynamopoolrelay)
 
 <ParamField path="clusterId" type="string" required={true}>
-ClusterID is the Relay's stable logical cluster ID across restarts.
-**Validation:** MaxLength: 128  MinLength: 1  Pattern: `^[^[:space:]\p\{Z\}\x85\x1c-\x1f](.*[^[:space:]\p\{Z\}\x85\x1c-\x1f])?$`  Required: \&#123;\&#125;
+ClusterID is the Relay's stable logical cluster ID across restarts. It is a DNS-1123 subdomain, the format of a cluster's ID in its ClusterSet (KEP-2149). With globalDiscovery, it names the pool.
+**Validation:** MaxLength: 128  MinLength: 1  Pattern: `^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`  Required: \&#123;\&#125;
 </ParamField>
 
 <ParamField path="podTemplate" type="PodTemplateSpec" required={true}>
-PodTemplate configures Relay Pods. Its main container needs an image with dynamo.pool_relay and --sources-file support from the operator's revision. The controller sets the main command, listener probes, source volume, service account, and Relay identity and discovery environment variables. Reserved env names: DYN_NAMESPACE, DYN_DISCOVERY_BACKEND, DYN_KUBE_DISCOVERY_MODE, DYN_SYSTEM_PORT, DYN_TCP_RESPONSE_STREAM_HOST, DYN_TCP_RESPONSE_STREAM_PORT, DYN_CLUSTER_ID, DYN_RELAY_BIND, DYN_RELAY_CONNECTION_REVISION, DYN_RELAY_NAMESPACES, DYN_RELAY_WATCH_ALL, DYN_RELAY_ENDPOINT_PREFIXES, POD_NAME, POD_NAMESPACE, and POD_UID. The main container cannot use envFrom because it could override those values.
+PodTemplate configures Relay Pods. Its main container needs an image with dynamo.pool_relay and --sources-file support from the operator's revision. The controller sets the main command, listener probes, source volume, service account, and Relay env, with registration env only under globalDiscovery. The main container cannot use envFrom or set those names; the "Deploy the Pool Relay" guide lists them.
 See [PodTemplateSpec](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#podtemplatespec-v1-core).
 **Validation:** Required: \&#123;\&#125;
 </ParamField>
@@ -1438,6 +1462,12 @@ See [PodTemplateSpec](https://kubernetes.io/docs/reference/generated/kubernetes-
 <ParamField path="replicas" type="integer" default="2">
 Replicas sets the number of active Relay Pods. Each watches the DGD.
 **Validation:** Minimum: 1  Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="globalDiscovery" type="DynamoPoolRelayGlobalDiscovery">
+GlobalDiscovery registers the pool as `<clusterId>/<namespace>/<name>` with a Global Discovery Service, so that Global Routers send it requests. Unset, the operator sets no registration env. Set, it reserves the env names that the "Deploy the Pool Relay" guide lists.
+See [DynamoPoolRelayGlobalDiscovery](#dynamopoolrelayglobaldiscovery).
+**Validation:** Optional: \&#123;\&#125;
 </ParamField>
 </Accordion>
 
@@ -4875,6 +4905,43 @@ Package v1beta2 contains API Schema definitions for the nvidia.com v1beta2 API g
 <Card title="DynamoGraphDeploymentRun" href="#dynamographdeploymentrun" />
 </CardGroup>
 
+<Accordion id="aisimdatacachepvcsource" title="AISimDataCachePVCSource">
+AISimDataCachePVCSource names a PersistentVolumeClaim, in the Request namespace, that holds the
+AISimulate data cache. The Run Job mounts the whole claim into the AISimulate container only, at
+/var/cache/aisim, and sets AISIM_DATA_CACHE to that path. The container runs as UID 1000 and the
+pod sets no fsGroup, so UID 1000 must be able to read the claim, and to write it unless ReadOnly
+is set. When the claim does not exist or cannot be mounted, the Run's pod stays Pending and the
+Run does not finish; the pod's events say why.
+
+
+**Kind:** `type`
+**Appears in:** [AISimDataCacheSpec](#aisimdatacachespec)
+
+<ParamField path="claimName" type="string" required={true}>
+ClaimName is the PersistentVolumeClaim that holds the cache.
+**Validation:** MaxLength: 253  MinLength: 1  Pattern: `^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`  Required: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="readOnly" type="boolean">
+ReadOnly mounts the claim read-only and sets AISIM_DATA_OFFLINE=1, so AISimulate downloads no operation data and fails when the cache lacks operation data it needs. A model whose configuration is not bundled with AISimulate still needs Hugging Face Hub access to fetch that configuration. The claim must already hold the operation data that the operator's configured planner image composes; seed it with that same image. When false, the default, AISimulate reads what the cache holds, downloads only what it lacks, and writes the result back for later Runs.
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
+</Accordion>
+
+<Accordion id="aisimdatacachespec" title="AISimDataCacheSpec">
+AISimDataCacheSpec names where the AISimulate data cache lives.
+
+
+**Kind:** `type`
+**Appears in:** [AISimSpec](#aisimspec)
+
+<ParamField path="persistentVolumeClaim" type="AISimDataCachePVCSource" required={true}>
+PersistentVolumeClaim holds the cache.
+See [AISimDataCachePVCSource](#aisimdatacachepvcsource).
+**Validation:** Required: \&#123;\&#125;
+</ParamField>
+</Accordion>
+
 <Accordion id="aisimrunstatus" title="AISimRunStatus">
 AISimRunStatus reports the exact public recommendation input used for this execution.
 
@@ -4901,6 +4968,18 @@ planner image.
 InputOverrides is an RFC 7386 JSON Merge Patch over the input lowered from the typed fields. It uses the upstream AISimulate JSON contract, including snake_case names. Values here take precedence, and null deletes a lowered field. The exact `{"$null":true}` alias is valid only as an object-field value outside arrays; all other uses of $null are rejected on every write. Use the alias with client-side kubectl apply, which removes native nulls; kubectl create and server-side apply preserve them. A null document supplies no overrides. The dgdr_run member must remain an object, and its operator-owned transport, identity, and runtime fields name, max_candidates, snapshot_dir, runtime_image, runtime_version_override, derive_runtime_images, num_gpus_per_node, and namespace are operator-owned. Request and Run admission rejects them, and the Run controller enforces its values while lowering the immutable snapshot. A typed spec.workload.trace is an underlay like the other typed fields: it supplies the default traffic.source (type trace, format dynamo and the mounted trace file in paths) and the recorded-arrival traffic.load. Overrides can replace those values, including traffic.source.type, format, and paths, and null deletes the named field or parent object; the Run controller does not restore it. The typed PersistentVolumeClaim source alone decides the Run Job's trace mount and its claim dependency, so overriding a native path adds no volume mount. The operator runs the AISimulate version from its configured planner image; Requests and Runs cannot select a different image or version. Request and Run creation validate the merged input against the bundled AISimulate input schema. Request spec changes require the same validation; Run specs are immutable. Unchanged specs remain metadata-updatable after a bundled schema change.
 See [RawExtension](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#rawextension-runtime-pkg).
 **Validation:** Type: object  Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="huggingFaceToken" type="SecretKeyReference">
+HuggingFaceToken names a Secret key, in the Request namespace, that holds a Hugging Face token. The Run Job exposes it to the AISimulate container only, as HF_TOKEN. AISimulate sends it when it downloads the operation data and the model configuration from Hugging Face, which raises the Hub rate limits and allows gated models. The Secret and key must exist: until they do, the AISimulate container does not start, and the Run stays in phase Running with condition reason ContainerWaiting and CreateContainerConfigError in its message. It is not part of the AISimulate input.
+See [SecretKeyReference](#secretkeyreference).
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="dataCache" type="AISimDataCacheSpec">
+DataCache names a persistent AISimulate data cache. When omitted, every Run downloads the operation data into the container's own file system. It is not part of the AISimulate input.
+See [AISimDataCacheSpec](#aisimdatacachespec).
+**Validation:** Optional: \&#123;\&#125;
 </ParamField>
 </Accordion>
 
@@ -5820,6 +5899,24 @@ Completed is the number of finished rounds.
 <ParamField path="total" type="integer" required={true}>
 Total is the number of planned rounds.
 **Validation:** Required: \&#123;\&#125;
+</ParamField>
+</Accordion>
+
+<Accordion id="secretkeyreference" title="SecretKeyReference">
+SecretKeyReference names one key of a Secret in the Request namespace.
+
+
+**Kind:** `type`
+**Appears in:** [AISimSpec](#aisimspec)
+
+<ParamField path="name" type="string" required={true}>
+Name is the Secret name.
+**Validation:** MaxLength: 253  MinLength: 1  Pattern: `^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`  Required: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="key" type="string" required={true}>
+Key is the key within the Secret. It must not be "." or start with "..".
+**Validation:** MaxLength: 253  MinLength: 1  Pattern: `^[-._a-zA-Z0-9]+$`  Required: \&#123;\&#125;
 </ParamField>
 </Accordion>
 
@@ -7021,9 +7118,9 @@ This filter follows the operator's namespace naming contract. A separate deploym
 | `DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS` | Endpoints whose health status is used for readiness | `["generate"]` | `string` (JSON array) |
 | `DYN_SYSTEM_PORT` | Port for the system HTTP server (health, metrics) | `9090` | `int` |
 | `DYN_HEALTH_CHECK_ENABLED` | Disables the legacy health check mechanism in favor of the system server | `false` | `string` (boolean) |
-| `NIXL_TELEMETRY_ENABLE` | Enables or disables NIXL telemetry collection. Case-insensitive options: `y`, `1`, `yes`, `on`, `true`, `enable`, `n`, `0`, `no`, `off`, `false`, `disable`. Unrecognized values fail SGLang admission or worker validation. Use `y` to opt in to SGLang operator rank port declarations. | `n` | `string` |
-| `NIXL_TELEMETRY_EXPORTER` | Telemetry exporter format for NIXL metrics | `prometheus` | `string` |
-| `NIXL_TELEMETRY_PROMETHEUS_PORT` | Port for NIXL Prometheus metrics endpoint | `19090` | `int` |
+| `NIXL_TELEMETRY_ENABLE` | Set to `y` to enable transfer telemetry. When unset, the engine decides whether to collect statistics. | Unset for workloads created by operator 1.9.0 or later. Earlier or unknown origins default to `n` where the engine and runtime share a container. | `string` |
+| `NIXL_TELEMETRY_EXPORTER` | Set to `prometheus` to expose transfer metrics. | Unset | `string` |
+| `NIXL_TELEMETRY_PROMETHEUS_PORT` | Set to `19090` to avoid a conflict between the NIXL fallback port and `DYN_SYSTEM_PORT` (both `9090`). | Unset | `int` |
 | `DYN_NAMESPACE_WORKER_SUFFIX` | Hash suffix appended to worker namespace for rolling updates | — | `string` | Only set during rolling update transitions |
 
 #### Planner Components
@@ -7099,9 +7196,13 @@ Default container ports are configured based on component type:
 - **Port**: 9090 (system)
 - **Protocol**: TCP
 - **Name**: `system`
-- **Port**: 19090 (NIXL)
-- **Protocol**: TCP
-- **Name**: `nixl`
+
+For workloads created by operator 1.9.0 or later, configure NIXL telemetry on the engine
+container. To use the `dynamo-worker` PodMonitor, declare TCP port `nixl` at the exporter
+port and any additional SGLang rank ports (`nixl-1`, `nixl-2`, and so on).
+Where the engine and runtime share a container, earlier or unknown operator origins
+retain the defaults `n`, `prometheus`, and `19090`, including the `nixl` port and
+the existing SGLang rank port behavior.
 
 #### Planner Components
 - **Port**: 9085

@@ -16,14 +16,18 @@ than running the report. The downloaded report works offline without a server.
 
 Run `python build_leaderboards.py` to regenerate the six standalone pages:
 `index.html`, `aggregated.html`, `disaggregated.html`, `latency.html`,
-`datasets.html` and `traces.html`. They work offline. Every page is as wide as
-its window.
+`datasets.html` and `traces.html`. They work offline. The content of a page is
+a centered column, at most 1,240 px wide; a narrower window stacks what stands
+side by side.
 
-Every page has a line with a link to the dashboards of the
-[Dynamo Hub](https://ai-dynamo.org/#dashboards), above its top bar. The line
-shows only when the page is served from `ai-dynamo.org` or one of its
-subdomains; opened from a checkout or any other address, the page has no such
-line.
+Every page opens with the header of the
+[Dynamo Hub](https://ai-dynamo.org/#dashboards) and, under it, the link "All
+dashboards" back to the hub's dashboards, wherever the page is served from.
+The links to the hub are absolute addresses, as the hub copies the pages from
+this directory. The button in the header switches between a light and a dark
+theme; the browser keeps the choice under the hub's key, `hubTheme`. A printed
+page is light and has no header, and its folded tables are open, except the
+two wide tables of the Latency & SLO tab.
 
 `datasets.html` is written when `inputs/engines.json` and the arrival series
 of the Traces tab are present. Without them the other pages are complete and
@@ -31,7 +35,7 @@ none links a Datasets tab. A build removes from its output a page it does not
 write, such as `datasets.html` without those inputs, and `--check` fails while
 one is there.
 
-## Goodput per GPU against goodput
+## Goodput per GPU against good rate
 
 `index.html` has this chart for each topology over all its traces.
 `aggregated.html` and `disaggregated.html` have it for the traces of the
@@ -44,7 +48,8 @@ nothing else.
 - **Vertical axis:** `goodput_per_gpu` over the highest `goodput_per_gpu` among
   the planners that completed the trace, × 100. The best planner counts whether
   the legend shows or hides it.
-- **Small dots:** one per planner and trace.
+- **Small dots:** one per planner and trace, on `aggregated.html` and
+  `disaggregated.html`. `index.html` shows the large dots alone.
 - **Large dots:** each planner's mean of both values over the traces shown.
   Only the traces that every planner completed are shown, as in the ranks. A
   trace on which no planner has a goodput per GPU above zero is left out, and
@@ -57,28 +62,34 @@ nothing else.
   plot is drawn this way too, with "All traces in view" selected: pending
   results can leave one trace that every planner completed.
 - **Pareto front:** a large dot is on the front when no other large dot shown
-  is at least as good on both axes and better on one. The line starts at the
-  vertical axis and steps down at each dot of the front to the level of the
-  next, ending on the horizontal axis. A planner hidden in the legend is not
-  part of the front.
+  is at least as good on both axes and better on one. The dots of the front
+  are ringed, and a line joins them, stepping down from each to the level of
+  the next; a front of one dot has its ring and no line. A planner hidden in
+  the legend is not part of the front.
+- **Axes:** each ends at 100 and starts at a grid line under the lowest value
+  shown; on `index.html`, under the lowest large dot.
 
 A table gives the large dots in numbers and marks those on the front; for one
 trace it adds goodput in req/s and goodput per GPU. On a topology tab it is
-beside the chart from a window about 1,160 px wide; in a narrower window and on
+beside the chart from a window about 1,120 px wide; in a narrower window and on
 the Overview it is below the chart. Pointing at a dot, or moving the keyboard
 focus to a large one, shows its values; a click on a dot opens nothing. Where
 small dots are close, the one whose center is nearest to the pointer answers.
 Each large dot has a label beside it; a label more than 6 px from its dot, or
-nearer to another large dot, is tied to its own by a line. The
+nearer to another large dot, is tied to its own by a line. In a window of
+640 px or less a label stays in the chart only where it stands beside its own
+dot, clear of every large dot and of the labels already kept; the buttons
+above the chart and the table name every planner. The
 chart is drawn at the width of its place on the page and again when that width
 changes; a printed page gets it 660 px wide.
 
 ## Datasets tab
 
 `datasets.html` shows what every planner is given: one panel per dataset and
-one card per trace. A card has the trace's load over time, its target SLA, the
-engine of each worker pool and the GPU limits. The trace ID links to the trace
-in `traces.html`. No result of any planner is on this page.
+one card per trace. A card has the trace's load over time and its SLO; the
+engine of each worker pool and the GPU limits are folded under "Engine and
+GPUs", and open on a printed page. The trace ID links to the trace in
+`traces.html`. No result of any planner is on this page.
 
 The load is the arrival series of `inputs/arrivals.json`, the one the Traces
 tab draws: requests per second in each time bucket. The mean rate is all
@@ -89,11 +100,12 @@ and not counted, which matters for the four Mooncake Synthetic traces
 at most and rounded to the smaller one, so the three Qwen-Bailian datasets, a few seconds
 short of two hours, show 2 h.
 
-The guide at the top explains the trace IDs and the load chart and states the
+A line under the title spells out a trace ID. The guide folded at the end of
+the page explains the trace IDs and the load chart and states the
 GPU policy. A setting with one value on every trace and worker pool (today the
 model, the router, the system, the backend, the engine arguments and the
-runtime settings) is stated once in the guide; a card lists the others: GPUs
-per worker, TP, Attention DP and MoE TP / EP.
+runtime settings) is stated once, in a panel after the datasets; a card lists
+the others: GPUs per worker, TP, Attention DP and MoE TP / EP.
 
 The filters (topology, regime, and a search by trace ID or dataset) are kept
 with the browser's history entry, so going back from a trace in `traces.html`
@@ -130,10 +142,13 @@ settings; `leaderboards.json` carries them under `engines`.
 ## Traces tab
 
 `traces.html` shows one trace at a time: a leaderboard of the six planners on
-that trace, ranked by goodput per GPU, with good rate, goodput, GPU hours,
-average GPUs, mean/P95/P99 TTFT, mean ITL, P95 end-to-end latency, oscillations
-and scale events; and the behavior of each planner over the time of the trace.
-Its numbers are the saved results; its two series inputs never enter a score.
+that trace, ranked by goodput per GPU, and the behavior of each planner over
+the time of the trace. The leaderboard is a row of bars per planner: goodput
+per GPU, good rate, average GPUs, and mean TTFT and mean ITL against their
+objectives. Its table, folded under "All numbers", adds goodput, GPU hours,
+P95/P99 TTFT, P95 end-to-end latency, oscillations and scale events.
+The tab's numbers are the saved results; its two series inputs never enter a
+score.
 
 The charts share one time axis that can be zoomed and moved. Scroll over a
 chart to zoom around the pointer. Drag to pick a period or, in "Drag to move"
@@ -214,9 +229,10 @@ in `static-latency.json` for execution resource estimates.
 There are 360 main outcomes. Paid JEV is excluded.
 
 The leaderboard names three entries after Dynamo. `PLANNERS` in
-`build_leaderboards.py` holds the names and `PLANNER_NOTES` a footnote for each
-and for KEDA and Reactive, which every page shows below its tables, with a mark
-(†, ‡, §, ¶, ‖) by the planner's name:
+`build_leaderboards.py` holds the names and `PLANNER_NOTES` a note for each
+and for KEDA and Reactive, which every page with results shows in its
+Planners block, with a mark (†, ‡, §, ¶, ‖) by the planner's name, and repeats
+in the folded reading notes:
 
 | Leaderboard name | What it is | Planner key | Label in saved runs |
 | --- | --- | --- | --- |
@@ -331,57 +347,70 @@ Run `python -m pytest -q test_leaderboards.py` for evidence and ranking checks,
 a build writes and removes, `python -m pytest -q test_publish_latest.py`
 for publication, and `python -m pytest -q test_readme_standings.py` for the
 standings of the Planner Gym README.
-`CHROME_ENDPOINT=http://127.0.0.1:9222 node check_browser.mjs` checks the six
-tabs in Chrome and writes `browser-validation.json`. The receipt records the
-SHA-256 of every page it checked. It is written only when all six pass and
-none changed during the run, so a receipt whose digests differ from the pages
-beside it belongs to an earlier build. `test_leaderboards.py` fails on such a
-receipt: run the browser check again after every build, and commit the receipt
-with the pages. The Dynamo Hub copies the pages only when the receipt matches
-them. A report with pending results is checked against the traces and planners
-it holds. The check covers:
+`CHROME_ENDPOINT=http://127.0.0.1:9222 node check_browser.mjs` opens the six
+pages in Chrome, checks them and writes `browser-validation.json`. The receipt
+records the SHA-256 of every page it checked. It is written only when all six
+pass and none changed during the run, so a receipt whose digests differ from
+the pages beside it belongs to an earlier build. `test_leaderboards.py` fails
+on such a receipt: run the browser check again after every build, and commit
+the receipt with the pages. The Dynamo Hub copies the pages only when the
+receipt matches them. A report with pending results is checked against the
+traces and planners it holds. The check covers:
 
-- every tab: the navigation, the link to the Dynamo Hub (hidden here; shown,
-  it is the first line of the page and fits 360 px; never printed), the
-  planner notes, where the GPU allowance is stated, no sideways scroll at 360,
-  390 and 650 px, and content that fills a 2,560 px window with its charts
-  drawn again at that width;
-- Aggregated and Disaggregated: the rank calculations, the filters and the
-  dialogs;
+- every tab: the header of the Dynamo Hub, the way back to its dashboards and
+  the six tabs, which fit a 360 px phone and are not printed; the title and
+  the date of the build; that the page loads nothing from a file or from the
+  network, opens with nothing unfolded and links only to its tabs and to
+  downloads saved beside it; the "How to read" button and the skip link; the
+  theme button, with the page and its charts drawn again in the other theme
+  and the choice kept for the next visit; in both themes, no sideways scroll
+  at 360, 390 and 650 px and a column of 1,240 px in the middle of a 2,560 px
+  window; and no exception or console error;
+- every tab with results: each planner note once outside the folded notes and
+  again in them, its mark on every row of that planner in a chart or a table,
+  and where the GPU allowance is stated;
+- Overview: the tiles, and the rank chart of each topology with its table,
+  against the report;
+- Aggregated and Disaggregated: the rank chart and its table in each regime
+  view, the heatmap cell by cell with its filter and search, and the dialogs
+  a cell and a trace ID open;
 - Overview, Aggregated and Disaggregated: the chart of goodput per GPU against
-  goodput. The script works out the dots, the means, the front and the table
-  again from the saved metrics and measures what is drawn against them: for
-  each regime view, for each of the 30 traces of a topology at 390 and
-  1,280 px, with planners hidden, and at 390, 1,024, 1,280 and 2,560 px, where
-  it also checks whether the table is beside or below the chart. In each of
-  these states every large dot has a white outline, a part that no other
-  covers and at least 1.5 times the radius of a small dot; no label lies on a
-  large dot or on another label or more than 100 px from its own dot; and no line from a
-  label passes through another label. It also checks that the small dot
-  nearest to the pointer answers, and that a planner level with another on
-  one axis and behind it on the other is off the front;
-- Latency & SLO: that both matrices are there with 360 cells in all, and
-  that a Diagnose button opens its dialog;
+  good rate. The script works out the dots, the means, the front and the
+  table again from the saved metrics and measures what is drawn against them:
+  at 390, 1,024, 1,280 and 2,560 px, and on the two topology tabs for each
+  regime view, for each of the 30 traces alone at 390 and 1,280 px and with
+  planners hidden. On those two tabs it also checks that the dot nearest to
+  the pointer answers, and that a planner level with another on one axis and
+  behind it on the other is off the front;
+- Latency & SLO: the results by flag as chart, table and count, the SLO
+  limits, the two heatmaps and their tables cell by cell, and that the cell,
+  the name under the chart and the table button of a red result open its
+  saved diagnosis;
 - Datasets: every trace card against the report (load, targets, engines and
   GPUs), the filters, their return from the Traces tab, and that a setting or
   a latency target stays on one line from 320 px up;
-- Traces: the per-trace tables and charts with their zoom and move controls
-  (wheel, drag, touch, keys and buttons).
+- Traces: for every trace the bars, the table and the charts against the
+  report, the lines against the saved telemetry, and the zoom and move
+  controls (wheel, drag, touch, keys and buttons).
 
-A run takes about 15 seconds. Both scripts hide the scrollbars through
-DevTools, so the content is as wide as the window in any Chrome. Both need
-Node 22 or newer, for its global `WebSocket`.
+A run takes about half a minute.
+
+Both scripts of this directory that drive Chrome, `check_browser.mjs` and
+`capture_figures.mjs`, need Node 22 or newer, for its global `WebSocket`.
 
 `CHROME_ENDPOINT=http://127.0.0.1:9222 node capture_figures.mjs` captures the
 figures of the Planner Gym README from the saved pages, into
 `../../docs/images/leaderboard/`. Each figure is a region of one page with
-numbered marks that the README explains. The pages follow the window width,
-so the script fixes it: 1,280 px, captured at twice that resolution. Run it
-after publishing results.
+numbered marks that the README explains. A page is laid out for the width of
+its window and colored by its theme, so the script fixes both: a window of
+1,280 px, captured at twice that resolution with the scrollbars hidden, and
+the light theme. It writes the nine figures together or none, and prints the
+red result that the two figures of the Latency & SLO tab show. Run it after
+publishing results.
 
 On Linux, start the headless Chrome for `capture_figures.mjs` with software GL
 (`--use-angle=swiftshader` and `--enable-unsafe-swiftshader`) and without
 `--disable-gpu`. Otherwise the dialog backdrop of `diagnosis.png` is not
 blurred. Run `check_browser.mjs` on a Chrome started without the software GL
-flags: with them its per-trace chart check can exceed the 15 s limit of the
-script.
+flags: with them a check of the per-trace charts can exceed the time limit of
+the script.

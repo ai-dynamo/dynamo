@@ -154,6 +154,7 @@ from dynamo.common.forward_pass_metrics import (
     encode,
 )
 from dynamo.runtime.logging import configure_dynamo_logging
+from dynamo.vllm.benchmark_additional_config import get_benchmark_config
 from dynamo.vllm.benchmark_points import (
     BENCHMARK_MODES,
     FPM_POWER_MIN_WINDOW_S,
@@ -370,6 +371,18 @@ def _kv_manager_checkpoint_blocks(manager: Any) -> int:
         return getattr(spec, "num_prefill_checkpoint_blocks", 0)
     params = getattr(getattr(manager, "manager_config", None), "params", None)
     return getattr(params, "num_prefill_checkpoint_blocks", 0)
+
+
+def _kv_manager_mamba_cache_mode(manager: Any) -> str | None:
+    """Resolve Mamba prefix-caching mode across vLLM 0.34 (mamba_cache_mode) and 0.35+ (manager_config.params)."""
+    mode = getattr(manager, "mamba_cache_mode", None)
+    if mode is not None or getattr(manager, "kv_cache_spec", None) is not None:
+        return mode
+    params = getattr(getattr(manager, "manager_config", None), "params", None)
+    caching = getattr(params, "enable_prefix_caching", None)
+    if isinstance(caching, bool):
+        return "align" if caching else "none"
+    return None
 
 
 def _bench_engine_kv_cache_spec(spec: Any) -> dict[str, Any]:
@@ -3276,7 +3289,7 @@ class InstrumentedScheduler(AsyncScheduler):
 
     def _bench_init(self, vllm_config: "VllmConfig") -> None:
         """Parse benchmark config and initialise state machine."""
-        bench_cfg = vllm_config.additional_config.get("benchmark")
+        bench_cfg = get_benchmark_config(vllm_config.additional_config)
         if not bench_cfg:
             self._bench_active = False
             return
@@ -3642,7 +3655,7 @@ class InstrumentedScheduler(AsyncScheduler):
                     ),
                     "block_size": getattr(manager, "block_size", None),
                     "admission_cap": self._kvwarm_admission_cap(manager),
-                    "mamba_cache_mode": getattr(manager, "mamba_cache_mode", None),
+                    "mamba_cache_mode": _kv_manager_mamba_cache_mode(manager),
                     "num_prefill_checkpoint_blocks": _kv_manager_checkpoint_blocks(
                         manager
                     ),
@@ -4444,7 +4457,7 @@ class InstrumentedScheduler(AsyncScheduler):
                 # same cap used by vLLM's full-sequence admission check.
                 blocks = min(blocks, admission_cap)
 
-            mamba_cache_mode = getattr(manager, "mamba_cache_mode", None)
+            mamba_cache_mode = _kv_manager_mamba_cache_mode(manager)
             speculative_blocks = getattr(manager, "num_speculative_blocks", 0)
             if not isinstance(speculative_blocks, int):
                 speculative_blocks = 0
@@ -6604,7 +6617,8 @@ class InstrumentedScheduler(AsyncScheduler):
         if texts is not None:
             return texts
         path = self._kvwarm_resolve_dataset()
-        data = json.loads(open(path, encoding="utf-8").read())
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
         texts = []
         for item in data:
             convs = item.get("conversations") or []
@@ -7120,7 +7134,7 @@ class InstrumentedScheduler(AsyncScheduler):
             ),
         )
         align_headroom = sum(
-            getattr(manager, "mamba_cache_mode", None) == "align"
+            _kv_manager_mamba_cache_mode(manager) == "align"
             for manager in self.kv_cache_manager.coordinator.single_type_managers
         )
         return align_headroom + sum(

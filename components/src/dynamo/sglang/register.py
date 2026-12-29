@@ -44,6 +44,7 @@ from dynamo.llm import (
 )
 from dynamo.sglang._compat import (
     filter_supported_async_generate_kwargs,
+    sglang_mm_routing_mode,
     sglang_request_token_limit,
     sglang_uses_mla_backend,
     supports_disagg_prefill_cancel_anytime,
@@ -268,8 +269,19 @@ async def _register_model_with_runtime_config(
         True if registration succeeded, False otherwise.
     """
     runtime_config = await get_runtime_config(engine, server_args, dynamo_args)
+    canonical_block_ids = (
+        engine is not None
+        and dynamo_args.use_kv_events
+        and sglang_mm_routing_mode(engine, server_args).request_cache_scope
+    )
     if runtime_config is not None and forwards_kv_hints:
-        publish_kvcr_hint_capabilities(runtime_config, engine, server_args, worker_type)
+        publish_kvcr_hint_capabilities(
+            runtime_config,
+            engine,
+            server_args,
+            worker_type,
+            canonical_block_ids=canonical_block_ids,
+        )
         if inventory_sources(engine):
             runtime_config.kv_event_source_mode = "state_agent_v2"
 
@@ -345,12 +357,25 @@ async def _register_model_with_runtime_config(
         getattr(dynamo_args, "router_advertisement", None)
     )
     try:
+        model_path = dynamo_args.model_source_uri or _register_model_source_path(
+            engine, server_args
+        )
+        indexer_identity = None
+        if canonical_block_ids:
+            # Keep the model identity when replacing the default semantics.
+            # Metadata downloads can give identical models different temp paths.
+            indexer_identity = {
+                "semantics": {
+                    "model_source": dynamo_args.model_source_uri
+                    or server_args.model_path,
+                    "kv_event_block_id_scheme": "dynamo-canonical-v1",
+                }
+            }
         await register_model(
             input_type,
             output_type,
             endpoint,
-            dynamo_args.model_source_uri
-            or _register_model_source_path(engine, server_args),
+            model_path,
             server_args.served_model_name,
             kv_cache_block_size=kv_cache_block_size,
             runtime_config=runtime_config,
@@ -367,6 +392,7 @@ async def _register_model_with_runtime_config(
             ignore_weights=use_modelexpress_remote_instance(server_args),
             max_gpu_lora_count=max_gpu_lora_count,
             model_aliases=aliases or None,
+            indexer_identity=indexer_identity,
         )
         logging.info("Successfully registered LLM with runtime config")
         return True

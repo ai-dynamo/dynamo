@@ -72,7 +72,7 @@ jobs:
       framework: vllm
       target: runtime
       runtime_variant: enterprise
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       platform: 'linux/amd64,linux/arm64'
       builder_name: b-${{ github.run_id }}-${{ github.run_attempt }}
       inline_compliance: true
@@ -117,7 +117,7 @@ jobs:
       amd_runner_labels: '["gpu-1","amd64","runner-version-v1","gpu-generic","us-west-2"]'
       target_tag_plain: ${{ needs.vllm-build.outputs.target_tag_plain }}
       image_tag_suffix: '-enterprise'
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       platform: '["amd64", "arm64"]' # arm64 for CPU tests, single GPU tests are skipped
       run_cpu_only_tests: true
       cpu_only_test_markers: '(pre_merge or post_merge) and vllm and gpu_0'
@@ -139,7 +139,7 @@ jobs:
       amd_runner_labels: '["gpu-2","amd64","runner-version-v1","gpu-generic","us-west-2"]'
       target_tag_plain: ${{ needs.vllm-build.outputs.target_tag_plain }}
       image_tag_suffix: '-enterprise'
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       platform: '["amd64"]' # No ARM GPUs available
       run_sanity_check: false
       gpu_test_markers: (pre_merge or post_merge) and vllm and gpu_2 and not sidecar
@@ -158,7 +158,7 @@ jobs:
       amd_runner_labels: '["gpu-4","amd64","runner-version-v1","gpu-generic","us-west-2"]'
       target_tag_plain: ${{ needs.vllm-build.outputs.target_tag_plain }}
       image_tag_suffix: '-enterprise'
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       platform: '["amd64"]' # No ARM GPUs available
       run_sanity_check: false
       gpu_test_markers: (pre_merge or post_merge) and vllm and gpu_4
@@ -216,7 +216,7 @@ jobs:
     uses: $/.github/workflows/shared-copy.yml
     with:
       target_tag_plain: ${{ format('{0}-enterprise', needs.vllm-build.outputs.target_tag_plain) }}
-      cuda_version: '["13.0"]'
+      cuda_version: '["13.2"]'
       copy_timeout_minutes: 20
     secrets: inherit
 

@@ -6,6 +6,10 @@ sidebar-title: KV-Aware Routing
 description: Route requests across workers based on KV cache overlap
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 KV-aware routing places multiple workers behind the frontend and routes each request to the worker most likely to already hold its KV cache, eliminating redundant prefill computation. It is the local equivalent of the routing you configure in the [Kubernetes KV Routing guide](../../kubernetes/kv-aware-routing/dynamo-frontend.md) — same router, driven by CLI flags instead of a DynamoGraphDeployment.
 
 For how routing decisions are made, see [Routing Concepts](../../developer-guide/knowledge-base/modular-components/router/routing-concepts.md) and the [Router Guide](../../developer-guide/knowledge-base/modular-components/router/router-guide.md).

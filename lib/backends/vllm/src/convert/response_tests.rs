@@ -83,6 +83,7 @@ fn early_prompt_frames_retain_exact_native_metadata() {
                 },
                 pb::CandidateTokenInfo::default(),
             ],
+            ..Default::default()
         };
         let expected = has_prompt_logprobs.then(|| json!({"prompt_logprobs": [null, {"22": {"logprob": -0.25, "rank": 1}, "23": {"logprob": -0.75, "rank": 2}}, {"33": {"logprob": -0.5, "rank": 2}}]}));
         let first = state
@@ -155,6 +156,7 @@ fn prompt_logprob_arrays_allow_only_complete_rows_or_unscored_single_tokens() {
                             pb::CandidateTokenInfo::default();
                             if arrays & 4 == 0 { 0 } else { count }
                         ],
+                        ..Default::default()
                     }),
                     outputs: None,
                 });
@@ -205,6 +207,7 @@ fn negative_infinity_logprobs_are_normalized() {
             },
             pb::CandidateTokenInfo::default(),
         ],
+        ..Default::default()
     });
     let output = response.outputs.as_mut().unwrap();
     output.logprobs[0] = f32::NEG_INFINITY;
@@ -310,6 +313,7 @@ fn malformed_responses_return_typed_protocol_errors() {
                 logprobs: vec![0.0; 3],
                 ranks: vec![0; 3],
                 candidate_tokens: vec![],
+                ..Default::default()
             })
         }),
     ];
@@ -766,4 +770,71 @@ fn terminal_reasons_are_preserved() {
             .expect("terminal output");
         assert_eq!(result.finish_reason, Some(expected));
     }
+    let mut repetition = terminal_response(FinishReason::Stop);
+    repetition
+        .outputs
+        .as_mut()
+        .unwrap()
+        .finish_info
+        .as_mut()
+        .unwrap()
+        .finish_reason = pb::finish_info::FinishReason::Repetition as i32;
+    let result = ResponseState::new(&minimal_request(), DisaggregationMode::Aggregated)
+        .convert(repetition)
+        .unwrap()
+        .expect("repetition terminal");
+    assert_eq!(result.finish_reason, Some(FinishReason::Stop));
+}
+
+#[test]
+fn proto_0_7_prompt_cache_counts_and_lossless_finish_json() {
+    let mut state = ResponseState::new(&minimal_request(), DisaggregationMode::Aggregated);
+    let prompt_frame = pb::GenerateResponse {
+        prompt_info: Some(pb::PromptInfo {
+            num_prompt_tokens: 3,
+            num_cached_tokens: Some(2),
+            ..Default::default()
+        }),
+        outputs: None,
+    };
+    assert!(state.convert(prompt_frame).unwrap().is_none());
+    assert_eq!(state.prompt_cached_tokens(), Some(2));
+
+    let huge = (1u64 << 63) + 7;
+    let mut terminal = sequence_response(true, false, None);
+    let finish = terminal
+        .outputs
+        .as_mut()
+        .unwrap()
+        .finish_info
+        .as_mut()
+        .unwrap();
+    finish.kv_transfer_params_json = Some(format!(r#"{{"block_hash":{huge}}}"#));
+    let output = state.convert(terminal).unwrap().expect("terminal output");
+    assert_eq!(
+        output
+            .completion_usage
+            .and_then(|u| u.prompt_tokens_details)
+            .and_then(|d| d.cached_tokens),
+        Some(2)
+    );
+    assert_eq!(
+        output.disaggregated_params.as_deref(),
+        Some(&json!({"block_hash": huge}))
+    );
+
+    let mut bad_json = sequence_response(true, false, None);
+    bad_json
+        .outputs
+        .as_mut()
+        .unwrap()
+        .finish_info
+        .as_mut()
+        .unwrap()
+        .kv_transfer_params_json = Some("not-json".to_string());
+    assert!(
+        ResponseState::new(&minimal_request(), DisaggregationMode::Aggregated)
+            .convert(bad_json)
+            .is_err()
+    );
 }

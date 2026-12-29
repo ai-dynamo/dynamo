@@ -5,44 +5,29 @@
 //!
 //! Hosts [`dynamo_trtllm::TrtllmEngine`] in a Dynamo worker beside an
 //! out-of-process TensorRT-LLM engine: it parses the sidecar's command line
-//! into [`dynamo_trtllm::TrtllmEngineOptions`]. Once the shared sidecar runner
-//! has started probes and connected the runtime, it asks the engine which node
-//! this is, then serves inference on a leader or relays node-local telemetry
-//! on a follower.
-
-use std::sync::Arc;
+//! into [`dynamo_trtllm::TrtllmEngineOptions`], and builds with the `trtllm`
+//! plugin's factory, with those settings as its parameters. Once the shared
+//! sidecar runner has started probes and connected the runtime, the factory
+//! asks the engine which node this is: a leader serves inference, and a
+//! follower relays node-local telemetry.
 
 use clap::Parser;
-use dynamo_backend_common::Worker;
 use dynamo_sidecar_common::SidecarStartupError;
-use dynamo_trtllm::TrtllmNode;
+use dynamo_trtllm::plugin::{self, TrtllmParameters};
 
 use args::Args;
 
 pub mod args;
 
-/// Discover the local engine role before constructing an inference worker.
+/// Parse the command line, then build and host what the `trtllm` plugin builds for this node.
 pub fn run(argv: Vec<String>) -> anyhow::Result<()> {
     let args = Args::try_parse_from(argv).map_err(SidecarStartupError::from)?;
     let options = args.engine_options().map_err(SidecarStartupError::from)?;
     options.validate().map_err(SidecarStartupError::from)?;
-    let runtime_config = options.worker.runtime.clone();
-    let bootstrap = async move {
-        TrtllmNode::connect(options)
-            .await
-            .map_err(|error| SidecarStartupError::from(error).into())
-    };
-    dynamo_sidecar_common::run_with_drt(
-        runtime_config,
-        bootstrap,
-        move |drt, node, shutdown| async move {
-            match node {
-                TrtllmNode::Follower(follower) => follower.relay(drt, shutdown).await,
-                TrtllmNode::Leader(engine, config) => Worker::new(Arc::new(engine), config)
-                    .run_with_drt(drt, shutdown)
-                    .await
-                    .map_err(Into::into),
-            }
-        },
-    )
+    let factory = plugin::engine_factory(TrtllmParameters::from_options(&options));
+    dynamo_sidecar_common::run_engine(dynamo_sidecar_common::engine_bootstrap(
+        factory,
+        options.endpoint.as_str(),
+        options.worker,
+    ))
 }

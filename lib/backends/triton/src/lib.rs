@@ -13,6 +13,7 @@ mod discovery;
 mod engine;
 mod grpc;
 mod http;
+pub mod plugin;
 mod pooling;
 
 pub use discovery::connect;

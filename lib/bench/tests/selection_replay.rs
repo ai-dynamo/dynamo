@@ -559,6 +559,22 @@ fn output_blocks_chain_after_the_prompt() {
 }
 
 #[test]
+fn an_output_block_on_a_full_cache_evicts_before_it_is_stored() {
+    let caches = KvCaches::new(1, 1, 2, 1);
+    let (_, _, held) = prefill(&caches, 0, &[1, 2]);
+    caches.release(0, &held);
+    let (_, _, mut held) = prefill(&caches, 0, &[1]);
+    let mut events = Vec::new();
+    caches.decode_block(0, Some(1), (42, 0), &mut held, |published| {
+        events = published
+    });
+    assert_eq!(removed(&events[0]), vec![2]);
+    let (sequence, _) = decode_block_hashes(1, 42, 0);
+    assert_eq!(stored(&events[1]), (Some(1), vec![sequence]));
+    assert_eq!(caches.stats().over_capacity, 0);
+}
+
+#[test]
 fn runs_within_a_trace_block_are_cached_and_evicted_together() {
     // Two blocks per trace block. A prompt ending mid trace block caches a short
     // run; a longer prompt reuses it and stores the rest of that trace block, then
@@ -589,4 +605,45 @@ fn runs_within_a_trace_block_are_cached_and_evicted_together() {
     let output = decode_block_hashes(3, 7, 0).0;
     assert_eq!(removed(&events[0]), vec![5, output, 4, 3]);
     assert_eq!(stored(&events[1]), (None, vec![7, 8, 9, 10]));
+}
+
+#[test]
+fn a_prefill_evicts_for_all_its_runs_and_overflows_only_what_does_not_fit() {
+    let caches = KvCaches::new(1, 1, 8, 2);
+    let (_, _, held) = prefill(&caches, 0, &[1, 2, 3, 4, 5, 6]);
+    caches.release(0, &held);
+    // A running request pins [1, 2]: only [5, 6] and [3, 4] can go.
+    prefill(&caches, 0, &[1, 2]);
+    // Four runs with two blocks free: both go, three runs fit, the fourth does not.
+    let (events, _, held) = prefill(&caches, 0, &[21, 22, 23, 24, 25, 26, 27, 28]);
+    assert_eq!(removed(&events[0]), vec![6, 5, 4, 3]);
+    assert_eq!(
+        stored(&events[1]),
+        (None, vec![21, 22, 23, 24, 25, 26, 27, 28])
+    );
+    assert_eq!(caches.stats().over_capacity, 2);
+    caches.release(0, &held);
+
+    // A cached prompt stores nothing, so it evicts nothing, even over capacity.
+    let (events, cached, _) = prefill(&caches, 0, &[1, 2]);
+    assert_eq!((events.len(), cached), (0, 2));
+    // The next stored run evicts down to the capacity. [3, 4] left the cache with
+    // its eviction; the pinned run is still a hit.
+    let (events, cached, _) = prefill(&caches, 0, &[1, 2, 3, 4]);
+    assert_eq!(cached, 2);
+    assert_eq!(removed(&events[0]), vec![28, 27, 26, 25]);
+    assert_eq!(stored(&events[1]), (Some(2), vec![3, 4]));
+    assert_eq!(caches.stats().evicted_blocks, 8);
+
+    // The last eviction left a free node holding [27, 28]'s old hashes. Cache
+    // [27, 28] in another node, then evict while that node is still free: only the
+    // pass's own victims leave the map, so [27, 28] stays a hit.
+    let (events, cached, held) = prefill(&caches, 0, &[27, 28]);
+    assert_eq!(cached, 0);
+    assert_eq!(removed(&events[0]), vec![24, 23]);
+    caches.release(0, &held);
+    let (events, _, _) = prefill(&caches, 0, &[31, 32]);
+    assert_eq!(removed(&events[0]), vec![22, 21]);
+    let (events, cached, _) = prefill(&caches, 0, &[27, 28]);
+    assert_eq!((events.len(), cached), (0, 2));
 }

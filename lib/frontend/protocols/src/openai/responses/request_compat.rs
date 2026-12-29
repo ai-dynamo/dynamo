@@ -7,7 +7,21 @@ use serde_json::Value;
 
 use super::ResponsesConversionError;
 
+/// Wire positions retained when compatibility normalization moves tools out of input.
+#[derive(Debug)]
+pub struct ResponseToolIndices {
+    pub(super) input: Vec<usize>,
+    pub(super) hoisted_tools: Vec<(usize, usize)>,
+    pub(super) top_level_tools: usize,
+}
+
 pub fn normalize_input(body: &mut Value) -> Result<(), ResponsesConversionError> {
+    normalize_input_with_tool_indices(body).map(|_| ())
+}
+
+pub fn normalize_input_with_tool_indices(
+    body: &mut Value,
+) -> Result<Option<ResponseToolIndices>, ResponsesConversionError> {
     if let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) {
         for item in items {
             if item.get("type").and_then(Value::as_str) == Some("custom_tool_call_output") {
@@ -18,15 +32,17 @@ pub fn normalize_input(body: &mut Value) -> Result<(), ResponsesConversionError>
     hoist_additional_tools(body)
 }
 
-fn hoist_additional_tools(body: &mut Value) -> Result<(), ResponsesConversionError> {
+fn hoist_additional_tools(
+    body: &mut Value,
+) -> Result<Option<ResponseToolIndices>, ResponsesConversionError> {
     let Some(items) = body.get("input").and_then(Value::as_array) else {
-        return Ok(());
+        return Ok(None);
     };
     if !items
         .iter()
         .any(|item| item.get("type").and_then(Value::as_str) == Some("additional_tools"))
     {
-        return Ok(());
+        return Ok(None);
     }
     if body
         .get("tools")
@@ -52,19 +68,28 @@ fn hoist_additional_tools(body: &mut Value) -> Result<(), ResponsesConversionErr
         _ => Vec::new(),
     };
     let mut input = Vec::with_capacity(items.len());
-    for mut item in items {
+    let mut indices = ResponseToolIndices {
+        input: Vec::with_capacity(items.len()),
+        hoisted_tools: Vec::new(),
+        top_level_tools: tools.len(),
+    };
+    for (index, mut item) in items.into_iter().enumerate() {
         if item.get("type").and_then(Value::as_str) == Some("additional_tools") {
             let Value::Array(additional) = item["tools"].take() else {
                 unreachable!("additional tools array was validated");
             };
+            indices
+                .hoisted_tools
+                .extend((0..additional.len()).map(|tool| (index, tool)));
             tools.extend(additional);
         } else {
+            indices.input.push(index);
             input.push(item);
         }
     }
     body["input"] = Value::Array(input);
     body["tools"] = Value::Array(tools);
-    Ok(())
+    Ok(Some(indices))
 }
 
 /// Routing hint only; this does not authenticate a session or reconstruct history.

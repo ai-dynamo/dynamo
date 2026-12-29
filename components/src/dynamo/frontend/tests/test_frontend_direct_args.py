@@ -6,6 +6,7 @@ import argparse
 import pytest
 
 from dynamo.frontend.frontend_args import FrontendArgGroup, FrontendConfig
+from dynamo.llm import EngineType, EntrypointArgs
 
 pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
 
@@ -18,6 +19,7 @@ def clear_direct_environment(monkeypatch: pytest.MonkeyPatch) -> None:
         "DYN_ENGINE_URLS",
         "DYN_INTERACTIVE",
         "DYN_KSERVE_GRPC_SERVER",
+        "DYN_MODEL_NAME",
         "DYN_ROUTER_MODE",
         "DYN_ROUTER_LOAD_AWARE",
         "DYN_ROUTER_POLICY_CONFIG",
@@ -78,9 +80,41 @@ def test_direct_mode_has_no_shared_indexer(flag: str) -> None:
         )
 
 
-@pytest.mark.parametrize("router_mode", [[], ["--router-mode", "random"]])
-def test_policy_scheduler_accepts_round_robin_and_random(
-    router_mode: list[str],
+def test_direct_backend_is_not_checked_by_the_parser() -> None:
+    # The linked engine plugins are checked when the frontend starts, not here.
+    config = parse_frontend_config(
+        ["--direct", "--engine-url", "http://a:30001", "--direct-backend", "toy"]
+    )
+    assert config.direct_backend == "toy"
+
+
+def test_an_unknown_direct_backend_fails_when_the_entrypoint_args_are_built() -> None:
+    # The frontend builds these before make_engine, so a mistyped engine type fails
+    # before any model is fetched.
+    urls = ["http://a:30001"]
+    with pytest.raises(
+        ValueError,
+        match=r'--direct-backend: unknown engine type "toy"; available: .*sglang',
+    ):
+        EntrypointArgs(EngineType.Dynamic, direct_backend="toy", engine_urls=urls)
+    EntrypointArgs(EngineType.Dynamic, direct_backend="sglang", engine_urls=urls)
+    EntrypointArgs(
+        EngineType.Dynamic,
+        direct_backend="policy-scheduler",
+        engine_urls=["grpc://a:50051"],
+    )
+
+
+@pytest.mark.parametrize(
+    ("router_mode", "expected"),
+    [
+        ([], "round-robin"),
+        (["--router-mode", "random"], "random"),
+        (["--router-mode", "least-loaded"], "least-loaded"),
+    ],
+)
+def test_policy_scheduler_accepts_supported_router_modes(
+    router_mode: list[str], expected: str
 ) -> None:
     config = parse_frontend_config(
         [
@@ -93,13 +127,13 @@ def test_policy_scheduler_accepts_round_robin_and_random(
         ]
     )
     assert config.direct_backend == "policy-scheduler"
-    assert config.router_mode in ("round-robin", "random")
+    assert config.router_mode == expected
 
 
 def test_policy_scheduler_rejects_other_router_modes() -> None:
     with pytest.raises(
         ValueError,
-        match="policy-scheduler supports --router-mode round-robin or random",
+        match="policy-scheduler supports --router-mode round-robin, random, or least-loaded",
     ):
         parse_frontend_config(
             [
@@ -112,3 +146,33 @@ def test_policy_scheduler_rejects_other_router_modes() -> None:
                 "kv",
             ]
         )
+
+
+def test_policy_scheduler_rejects_a_model_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Each replica is served under the name its scheduler reports, so the flag would be
+    # ignored. Refusing it tells the operator.
+    policy_scheduler = [
+        "--direct",
+        "--direct-backend",
+        "policy-scheduler",
+        "--engine-url",
+        "grpc://a:50051",
+    ]
+    rejected = (
+        "policy-scheduler serves each replica under the model name its scheduler "
+        r"reports, so it cannot be combined with --model-name \(or DYN_MODEL_NAME\)"
+    )
+    with pytest.raises(ValueError, match=rejected):
+        parse_frontend_config([*policy_scheduler, "--model-name", "robot-policy"])
+    # The variable fills the same setting, so the message names it for an operator who
+    # passed no flag.
+    monkeypatch.setenv("DYN_MODEL_NAME", "robot-policy")
+    with pytest.raises(ValueError, match=rejected):
+        parse_frontend_config(policy_scheduler)
+    monkeypatch.delenv("DYN_MODEL_NAME")
+    # Other direct backends keep accepting it.
+    parse_frontend_config(
+        ["--direct", "--engine-url", "http://a:30001", "--model-name", "qwen"]
+    )

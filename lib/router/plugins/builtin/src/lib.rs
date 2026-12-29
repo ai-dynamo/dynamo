@@ -10,6 +10,7 @@
 //! dynamo-kv-router.
 
 mod default;
+mod duru;
 mod output_length;
 pub mod router_modes;
 mod sticky_min_load;
@@ -52,6 +53,7 @@ pub fn register(registry: &mut RouterPluginRegistry) -> Result<(), RouterPluginR
     sticky_min_load::register(registry)?;
     two_tier_cost_fn::register(registry)?;
     thunderagent::register(registry)?;
+    duru::register(registry)?;
     output_length::register(registry)?;
     Ok(())
 }
@@ -264,6 +266,7 @@ worker_selection:
             router_modes::RANDOM,
             router_modes::ROUND_ROBIN,
             router_modes::LEAST_LOADED,
+            router_modes::DEVICE_AWARE_WEIGHTED,
         ] {
             let (_config, resolved) = resolve(&format!(
                 r#"
