@@ -52,6 +52,13 @@ def _profile_decode_helper(
     attention_dp_size,
 ):
     """interpolate ITL - Active_KV_Cache - Decode_Context_Length"""
+    if interpolation_granularity <= 0:
+        error_message = (
+            "interpolation_granularity must be a positive integer, "
+            f"got {interpolation_granularity}"
+        )
+        logger.error(error_message)
+        raise ValueError(error_message)
     x_kv_usage = []
     y_context_length = []
     z_itl = []

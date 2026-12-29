@@ -96,3 +96,82 @@ def test_profile_prefill_helper_step_clamping(
     )
 
     assert sampled == expected_isls
+
+
+@pytest.mark.parametrize("interpolation_granularity", [0, -1, -8])
+def test_profile_prefill_helper_rejects_non_positive_granularity(
+    tmp_path,
+    interpolation_granularity,
+):
+    sampled = []
+
+    def fake_get_ttft(isl: int) -> float:
+        sampled.append(isl)
+        return 10.0
+
+    with pytest.raises(
+        ValueError,
+        match="interpolation_granularity must be a positive integer",
+    ):
+        profile_prefill._profile_prefill_helper(
+            work_dir=str(tmp_path),
+            num_gpus=1,
+            max_context_length=16384,
+            interpolation_granularity=interpolation_granularity,
+            get_ttft=fake_get_ttft,
+        )
+
+    assert sampled == []
+
+
+@pytest.mark.parametrize("mode", ["prefill", "decode"])
+@pytest.mark.parametrize("interpolation_granularity", [0, -1])
+def test_cli_rejects_non_positive_interpolation_granularity(
+    mode,
+    interpolation_granularity,
+    monkeypatch,
+    tmp_path,
+    capsys,
+):
+    argv = [
+        "profile_endpoint",
+        "--mode",
+        mode,
+        "--model_name",
+        "test-model",
+        "--url",
+        "http://test-endpoint",
+        "--num_gpus",
+        "1",
+        "--max_kv_tokens",
+        "10000",
+        "--work_dir",
+        str(tmp_path / "unused"),
+        "--interpolation_granularity",
+        str(interpolation_granularity),
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+
+    logger = logging.getLogger("__main__")
+    with (
+        patch(
+            "dynamo.profiler.utils.profile_prefill.profile_prefill",
+            autospec=True,
+        ) as mock_profile_prefill,
+        patch(
+            "dynamo.profiler.utils.profile_decode.profile_decode",
+            autospec=True,
+        ) as mock_profile_decode,
+        patch.object(logger, "handlers", []),
+        patch.object(logger, "level", logger.level),
+        pytest.raises(SystemExit) as exc_info,
+    ):
+        runpy.run_module("dynamo.profiler.profile_endpoint", run_name="__main__")
+
+    assert exc_info.value.code == 2
+    assert "--interpolation_granularity must be a positive integer" in (
+        capsys.readouterr().err
+    )
+    mock_profile_prefill.assert_not_called()
+    mock_profile_decode.assert_not_called()
+    assert not (tmp_path / "unused").exists()

@@ -135,3 +135,32 @@ def test_profile_decode_helper_small_context_range(tmp_path, monkeypatch):
     )
 
     assert sampled == [100, 101, 102, 103]
+
+
+@pytest.mark.parametrize("interpolation_granularity", [0, -1, -6])
+def test_profile_decode_helper_rejects_non_positive_granularity(
+    tmp_path,
+    interpolation_granularity,
+):
+    sampled = []
+
+    def fake_get_itl_and_thpt_per_gpu(isl, _osl, _num_request):
+        sampled.append(isl)
+        return 5.0, 125.0
+
+    with pytest.raises(
+        ValueError,
+        match="interpolation_granularity must be a positive integer",
+    ):
+        profile_decode._profile_decode_helper(
+            work_dir=str(tmp_path),
+            num_gpus=1,
+            max_kv_tokens=100_000,
+            max_context_length=16384,
+            interpolation_granularity=interpolation_granularity,
+            get_itl_and_thpt_per_gpu=fake_get_itl_and_thpt_per_gpu,
+            attention_dp_size=1,
+        )
+
+    assert sampled == []
+    assert not (tmp_path / "raw_data.npz").exists()

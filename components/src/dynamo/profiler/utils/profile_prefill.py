@@ -28,6 +28,13 @@ def _profile_prefill_helper(
     get_ttft: Callable[[int], Optional[float]],
     attention_dp_size: int = 1,
 ):
+    if interpolation_granularity <= 0:
+        error_message = (
+            "interpolation_granularity must be a positive integer, "
+            f"got {interpolation_granularity}"
+        )
+        logger.error(error_message)
+        raise ValueError(error_message)
     prefill_isl = []
     prefill_ttft = []
     prefill_thpt_per_gpu = []
