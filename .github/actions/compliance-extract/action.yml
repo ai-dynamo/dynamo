@@ -164,24 +164,14 @@ runs:
         # part of BuildKit's cache key, so this never invalidates the fast path.
         # Only forward the credentials when S3 sccache is actually configured
         # (bucket set) — a bucket-less caller's build has no use for them.
-        SECRET_ARGS=""
+        source "${{ github.action_path }}/../../scripts/buildkit_secrets.sh"
+        SECRET_ARGS_LIST=()
         if [ -n "${SCCACHE_BUCKET:-}" ]; then
-          TOKEN_FILE="${AWS_WEB_IDENTITY_TOKEN_FILE:-}"
-          if [ -n "$TOKEN_FILE" ] && [ -f "$TOKEN_FILE" ] && [ -n "${AWS_ROLE_ARN:-}" ]; then
-            SECRET_ARGS+=" --secret id=aws-web-identity-token,src=${TOKEN_FILE}"
-            SECRET_ARGS+=" --secret id=aws-role-arn,env=AWS_ROLE_ARN"
-          else
-            echo "::warning::IRSA web identity token not available; a cache-missed extract rebuild will run without sccache credentials"
-          fi
+          add_irsa_secret_args SECRET_ARGS_LIST "IRSA web identity token not available; a cache-missed extract rebuild will run without sccache credentials"
         fi
-        if [ -n "${PIP_INDEX_URL:-}" ] \
-          && [ -n "${UV_DEFAULT_INDEX:-}" ] \
-          && [ -n "${NETRC:-}" ] \
-          && [ -f "${NETRC}" ]; then
-          SECRET_ARGS+=" --secret id=pip-index-url,env=PIP_INDEX_URL"
-          SECRET_ARGS+=" --secret id=uv-default-index,env=UV_DEFAULT_INDEX"
-          SECRET_ARGS+=" --secret id=pypi-netrc,src=${NETRC}"
-        fi
+        add_pypi_secret_args SECRET_ARGS_LIST
+        # The build below expands $SECRET_ARGS unquoted.
+        SECRET_ARGS="${SECRET_ARGS_LIST[*]}"
         # Forward the freshly-built ECR EPP image the build used, so the epp
         # stage (pre_frontend COPY --from=epp) cache-hits instead of resolving
         # the rendered default upstream staging tag, which gets GC'd. Empty for
@@ -384,24 +374,14 @@ runs:
         # build-args match the build so this shares the warm cache (same reason
         # as the compliance_artifact extract above). Same IRSA secrets too, so a
         # cache-missed stage rebuild can still authenticate sccache (see above).
-        SECRET_ARGS=""
+        source "${{ github.action_path }}/../../scripts/buildkit_secrets.sh"
+        SECRET_ARGS_LIST=()
         if [ -n "${SCCACHE_BUCKET:-}" ]; then
-          TOKEN_FILE="${AWS_WEB_IDENTITY_TOKEN_FILE:-}"
-          if [ -n "$TOKEN_FILE" ] && [ -f "$TOKEN_FILE" ] && [ -n "${AWS_ROLE_ARN:-}" ]; then
-            SECRET_ARGS+=" --secret id=aws-web-identity-token,src=${TOKEN_FILE}"
-            SECRET_ARGS+=" --secret id=aws-role-arn,env=AWS_ROLE_ARN"
-          else
-            echo "::warning::IRSA web identity token not available; a cache-missed extract rebuild will run without sccache credentials"
-          fi
+          add_irsa_secret_args SECRET_ARGS_LIST "IRSA web identity token not available; a cache-missed extract rebuild will run without sccache credentials"
         fi
-        if [ -n "${PIP_INDEX_URL:-}" ] \
-          && [ -n "${UV_DEFAULT_INDEX:-}" ] \
-          && [ -n "${NETRC:-}" ] \
-          && [ -f "${NETRC}" ]; then
-          SECRET_ARGS+=" --secret id=pip-index-url,env=PIP_INDEX_URL"
-          SECRET_ARGS+=" --secret id=uv-default-index,env=UV_DEFAULT_INDEX"
-          SECRET_ARGS+=" --secret id=pypi-netrc,src=${NETRC}"
-        fi
+        add_pypi_secret_args SECRET_ARGS_LIST
+        # The build below expands $SECRET_ARGS unquoted.
+        SECRET_ARGS="${SECRET_ARGS_LIST[*]}"
         # Same EPP image forwarding as the compliance_artifact extract: this
         # target also descends pre_frontend -> epp, so without it the epp stage
         # resolves the GC'd default staging tag. Empty for non-frontend targets.

@@ -415,11 +415,9 @@ jobs:
           # If IRSA is unavailable, sccache will fail to start inside the
           # container and the build proceeds without cache (never with a
           # stale one) -- same fallback as the wheel_builder Rust steps.
+          source "${GITHUB_WORKSPACE}/.github/scripts/buildkit_secrets.sh"
           SCCACHE_MAKE_ARGS=""
-          if [ -n "${SCCACHE_S3_BUCKET:-}" ] \
-              && [ -n "${AWS_WEB_IDENTITY_TOKEN_FILE:-}" ] \
-              && [ -f "${AWS_WEB_IDENTITY_TOKEN_FILE}" ] \
-              && [ -n "${AWS_ROLE_ARN:-}" ]; then
+          if [ -n "${SCCACHE_S3_BUCKET:-}" ] && irsa_credentials_available; then
             SCCACHE_MAKE_ARGS="USE_SCCACHE=true SCCACHE_BUCKET=${SCCACHE_S3_BUCKET} SCCACHE_REGION=${AWS_DEFAULT_REGION}"
           else
             echo "::warning::sccache prerequisites missing (bucket or IRSA token); EPP Rust build will run without sccache"
@@ -662,15 +660,9 @@ jobs:
             TEST_TARGET="test_planner"
           fi
 
+          source "${GITHUB_WORKSPACE}/.github/scripts/buildkit_secrets.sh"
           PYPI_SECRET_ARGS=()
-          if [ -n "${PIP_INDEX_URL:-}" ] \
-            && [ -n "${UV_DEFAULT_INDEX:-}" ] \
-            && [ -n "${NETRC:-}" ] \
-            && [ -f "${NETRC}" ]; then
-            PYPI_SECRET_ARGS+=(--secret id=pip-index-url,env=PIP_INDEX_URL)
-            PYPI_SECRET_ARGS+=(--secret id=uv-default-index,env=UV_DEFAULT_INDEX)
-            PYPI_SECRET_ARGS+=(--secret "id=pypi-netrc,src=${NETRC}")
-          fi
+          add_pypi_secret_args PYPI_SECRET_ARGS
 
           TEST_TAG_ARGS=(-t "${TEST_IMAGE_URI}")
           if [ -n "$TEST_EXTRA_TAGS" ]; then

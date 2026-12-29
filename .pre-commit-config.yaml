@@ -241,6 +241,12 @@ repos:
       language: python
       pass_filenames: false
       files: ^(\.github/actions/compliance-extract/|\.pre-commit-config\.yaml$)
+    - id: buildkit-secrets-selftest
+      name: Test BuildKit secret selection
+      entry: python3 .github/scripts/test_buildkit_secrets.py
+      language: python
+      pass_filenames: false
+      files: ^(\.github/scripts/(buildkit_secrets\.sh|test_buildkit_secrets\.py)$|\.pre-commit-config\.yaml$)
     - id: check-action-pins-selftest
       name: Self-test the action-pin matcher
       entry: python3 scripts/check_action_pins.py --test
