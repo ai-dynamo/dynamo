@@ -281,9 +281,10 @@ impl Directory {
             let file = match OpenOptions::new().write(true).open(&path) {
                 Ok(f) => f,
                 Err(err) if err.kind() == ErrorKind::NotFound => {
-                    // `delete` disowns a file before it removes it, so a file we still own
-                    // was removed by someone else.
-                    if self.owned_files.lock().contains(&path) {
+                    // We disown a file before removing it and own it only once it exists. So a
+                    // file that is owned and missing under this lock was removed by someone else.
+                    let owned_files = self.owned_files.lock();
+                    if owned_files.contains(&path) && matches!(path.try_exists(), Ok(false)) {
                         return Some(path);
                     }
                     continue;
@@ -948,6 +949,11 @@ mod tests {
         let keys: Vec<Key> = (0..200).map(|i| Key::new(format!("worker-{i}"))).collect();
         for _ in 0..5 {
             for key in &keys {
+                bucket.insert(key, "value".into(), 0).await.unwrap();
+            }
+            for key in &keys {
+                bucket.delete(key).await.unwrap();
+                // Registering again at once must not look like a lost key either.
                 bucket.insert(key, "value".into(), 0).await.unwrap();
             }
             for key in &keys {
