@@ -22,7 +22,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::Result;
 use futures::future::join_all;
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::MissedTickBehavior;
 use tracing::{Instrument, debug, error, info, info_span, warn};
 
@@ -296,6 +296,7 @@ impl Controller {
             forming_note: None,
             forming_reminder: Reminder::after(started, remind_every),
             wakes: JoinSet::new(),
+            wake_handles: BTreeMap::new(),
         };
 
         tokio::pin!(shutdown);
@@ -537,6 +538,9 @@ struct Runner {
     forming_note: Option<Vec<u32>>,
     forming_reminder: Reminder,
     wakes: JoinSet<()>,
+    /// A wake can outlive its incident. Keep the latest handle per rank,
+    /// bounded by the original world size since membership only shrinks.
+    wake_handles: BTreeMap<u32, AbortHandle>,
 }
 
 impl Runner {
@@ -714,10 +718,23 @@ impl Runner {
                 episode.note(why, now);
                 ControlFlow::Continue(Phase::Deciding(episode))
             }
-            Decision::Wake(ranks) => {
+            Decision::Wake(due) => {
                 episode.alarm_if_stalled(now, stall_grace, &unreachable);
-                self.wake(&ranks, &episode, now);
+                let ranks = self.wake(&due);
                 episode.incident.record_wakes(&ranks, now);
+                if ranks.is_empty() {
+                    episode.note(format!("wakes to ranks {due:?} still in flight"), now);
+                } else if self.settings.dry_run {
+                    info!(phase = "wake", ranks = ?ranks, elapsed = %episode.elapsed(now), "dry run: would wake idle survivors");
+                } else {
+                    info!(
+                        phase = "wake",
+                        ranks = ?ranks,
+                        elapsed = %episode.elapsed(now),
+                        "waking idle survivors so they notice the fault"
+                    );
+                    self.emit(Event::Woke(ranks));
+                }
                 ControlFlow::Continue(Phase::Deciding(episode))
             }
             Decision::Cleared => {
@@ -757,23 +774,26 @@ impl Runner {
         }
     }
 
-    fn wake(&mut self, ranks: &[u32], episode: &Episode, now: Instant) {
-        if self.settings.dry_run {
-            info!(phase = "wake", ranks = ?ranks, elapsed = %episode.elapsed(now), "dry run: would wake idle survivors");
-            return;
-        }
-        info!(
-            phase = "wake",
-            ranks = ?ranks,
-            elapsed = %episode.elapsed(now),
-            "waking idle survivors so they notice the fault"
-        );
-        for &rank in ranks {
+    /// Returns the ranks woken, or that would be woken in a dry run.
+    fn wake(&mut self, due: &[u32]) -> Vec<u32> {
+        let mut ranks = Vec::new();
+        for &rank in due {
             let Some(member) = self.members.get(&rank) else {
                 continue;
             };
+            if self
+                .wake_handles
+                .get(&rank)
+                .is_some_and(|task| !task.is_finished())
+            {
+                continue;
+            }
+            ranks.push(rank);
+            if self.settings.dry_run {
+                continue;
+            }
             let engine = member.engine.clone();
-            self.wakes.spawn(
+            let handle = self.wakes.spawn(
                 async move {
                     if let Err(error) = engine.wake().await {
                         warn!(rank, error = %format!("{error:#}"), "wake request failed");
@@ -781,8 +801,9 @@ impl Runner {
                 }
                 .in_current_span(),
             );
+            self.wake_handles.insert(rank, handle);
         }
-        self.emit(Event::Woke(ranks.to_vec()));
+        ranks
     }
 
     async fn start_round(
