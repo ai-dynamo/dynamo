@@ -819,22 +819,16 @@ jobs:
               copy_image "${SOURCE}" "${TARGET}" "dynamo-sidecar:${NGC_VERSION_TAG}" || true
             fi
 
-            # ---- Global discovery MCS image. Under "all", skip it when absent: older
-            # release branches never build it. An explicit selection still requires it. ----
+            # ---- Global discovery MCS image. Under "all", skip it only when the
+            # checked-out post-merge-ci.yml has no global-discovery-mcs job (older
+            # release branches); otherwise a missing image is a failed copy. An
+            # explicit selection always requires it. ----
             if want global-discovery-mcs; then
               echo ""
               echo "=== Global Discovery MCS Image ==="
               SOURCE="${ECR_REGISTRY}/${ECR_REPOSITORY}:${COMMIT_SHA}-global-discovery-mcs"
-              MCS_SKIP=false
-              if [ "${SUBSET}" = "all" ] && ! crane manifest "${SOURCE}" >/dev/null 2>"${RUNNER_TEMP}/mcs-manifest.err"; then
-                if grep -qE "MANIFEST_UNKNOWN|NAME_UNKNOWN" "${RUNNER_TEMP}/mcs-manifest.err"; then
-                  MCS_SKIP=true
-                else
-                  echo "::warning::could not probe ${COMMIT_SHA}-global-discovery-mcs ($(cat "${RUNNER_TEMP}/mcs-manifest.err")); attempting the copy"
-                fi
-              fi
-              if [ "${MCS_SKIP}" = "true" ]; then
-                echo "skip global-discovery-mcs: not built for ${COMMIT_SHA}"
+              if [ "${SUBSET}" = "all" ] && ! grep -q "^  global-discovery-mcs:" "${GITHUB_WORKSPACE}/.github/workflows/post-merge-ci.yml"; then
+                echo "skip global-discovery-mcs: post-merge-ci.yml at ${COMMIT_SHA} does not build it"
               else
                 TARGET="${NGC_REGISTRY}/${NGC_ORG}/ai-dynamo/global-discovery-mcs:${NGC_VERSION_TAG}"
                 copy_image "${SOURCE}" "${TARGET}" "global-discovery-mcs:${NGC_VERSION_TAG}" || true
