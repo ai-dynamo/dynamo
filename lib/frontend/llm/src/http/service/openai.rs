@@ -58,7 +58,7 @@ use super::{
     service_v2::{self, BackendErrorCheck},
 };
 use dynamo_discovery::types::Annotated;
-use dynamo_discovery::{CommittedCatalog, WorkerSet, lora::catalog};
+use dynamo_discovery::{CommittedCatalog, Model, WorkerSet, lora::catalog};
 use dynamo_frontend_protocols::ValidateRequest;
 use dynamo_frontend_protocols::agents::{
     agent_context_header_values_for_session,
@@ -6242,6 +6242,7 @@ pub(crate) fn model_not_ready_message(model_name: &str) -> String {
 /// for this specific model has a complete set of workers — every worker's
 /// `needs` DNF is satisfied by the worker types currently present in that
 /// namespace.
+/// Uses the same discovery counts as ordinary engine selection.
 ///
 /// Returns `503 Service Unavailable` with a structured body when the model
 /// isn't ready to serve. Models absent from the committed catalog, including
@@ -6256,7 +6257,7 @@ pub(crate) fn check_model_serving_ready(
         // canonical 404. The readiness gate has nothing to say.
         return Ok(());
     };
-    if model.has_ready_workers() {
+    if model.has_request_ready_workers() {
         return Ok(());
     }
     Err(ErrorMessage::service_unavailable_with_body(
@@ -6287,14 +6288,13 @@ pub(super) async fn list_models_openai(
         .unwrap()
         .as_secs();
 
-    // Build context_length lookup from model deployment cards
-    let cards = state.manager().get_model_cards();
-    let card_map: HashMap<String, u32> = cards
-        .iter()
-        .map(|c| (c.display_name.clone(), c.effective_context_length()))
+    let catalog = state.manager().catalog_snapshot();
+    let card_map: HashMap<&str, u32> = catalog
+        .model_cards()
+        .map(|card| (card.display_name.as_str(), card.effective_context_length()))
         .collect();
 
-    // Env var overrides (take precedence over MDC values)
+    // Env var overrides take precedence over MDC values.
     let cw_override: Option<u64> = std::env::var("DYN_CONTEXT_WINDOW")
         .ok()
         .and_then(|v| v.parse().ok());
@@ -6302,30 +6302,25 @@ pub(super) async fn list_models_openai(
         .ok()
         .and_then(|v| v.parse().ok());
 
-    let mut data = Vec::new();
-
-    // Only list models whose worker set is complete in at least one namespace.
-    // A registered-but-broken deployment (e.g. decode-only with no prefill peer)
-    // is hidden until a peer joins.
-    let models: HashSet<String> = state.manager().serving_ready_display_names();
-    for model_name in models {
-        // Alias entries have no card of their own (keyed by the primary's
-        // display_name); fall back to the primary's context length.
-        let context_window = cw_override.or_else(|| {
-            card_map
-                .get(&model_name)
-                .or_else(|| card_map.get(&state.manager().resolve_canonical_name(&model_name)))
-                .map(|&cl| cl as u64)
-        });
-        data.push(ModelListing {
-            id: model_name.clone(),
-            object: "model",
-            created,
-            owned_by: "nvidia".to_string(),
-            context_window,
-            max_output_tokens: mot_override,
-        });
-    }
+    let data = state
+        .serving_ready_models(&catalog)
+        .map(|name| {
+            let context_window = cw_override.or_else(|| {
+                card_map
+                    .get(name)
+                    .or_else(|| card_map.get(catalog.canonical_name(name)))
+                    .map(|&length| length as u64)
+            });
+            ModelListing {
+                id: name.to_owned(),
+                object: "model",
+                created,
+                owned_by: "nvidia".to_string(),
+                context_window,
+                max_output_tokens: mot_override,
+            }
+        })
+        .collect();
 
     let out = ListModelOpenAI {
         object: "list",
@@ -6560,44 +6555,53 @@ pub(super) async fn get_model_openai(
 ) -> Result<Response, ErrorResponse> {
     let model_id = model_id.strip_prefix('/').unwrap_or(&model_id);
 
-    // The retrieve route (`/v1/models/{*model_id}`) is a catch-all, so model
-    // IDs can contain '/' — and may even end in '/ready'. We therefore
-    // dispatch by precedence: an *exact* model match always wins, and only when
-    // there is no such model do we treat a trailing `/ready` as the
-    // per-model readiness sub-resource (Mechanism 4). This means a model
-    // literally named `foo/ready` is still retrievable and never shadowed.
-    //
-    // Exact match is resolved against every committed model, not just the
-    // displayable ones, so a committed-but-not-yet-ready `foo/ready` still
-    // wins over the readiness sub-resource of a sibling `foo`.
-    // `get_model_retrieve` applies the readiness gate itself (503 if not ready).
-    if state.manager().get_committed_model(model_id).is_some() {
-        check_ready(&state)?;
-        return get_model_retrieve(&state, model_id);
+    let catalog = state.manager().catalog_snapshot();
+    match find_model_resource(&catalog, model_id)? {
+        ModelResource::Metadata(model) => {
+            check_model_metadata_ready(&state, &catalog, model_id, model)?;
+            Ok(get_model_retrieve(&catalog, model_id))
+        }
+        ModelResource::Readiness(model) => Ok(get_model_readiness(&state, &catalog, model)),
     }
-
-    // Readiness sub-resource. Resolves against all committed models (above
-    // exact check failed, so `model_id` is not itself a committed model);
-    // the whole point of this endpoint is to diagnose committed models that
-    // are not yet ready, so it must find them too.
-    if let Some(base) = model_id.strip_suffix("/ready")
-        && state.manager().get_committed_model(base).is_some()
-    {
-        return get_model_readiness(&state, base);
-    }
-
-    check_ready(&state)?;
-    Err(ErrorMessage::model_not_found())
 }
 
-/// `GET /v1/models/{model}` — the OpenAI retrieve-model object. Reports the
-/// model only if it is ready to serve (mirrors the `list_models_openai` filter).
-fn get_model_retrieve(
-    state: &Arc<service_v2::State>,
-    model_id: &str,
-) -> Result<Response, ErrorResponse> {
-    check_model_serving_ready(state, model_id)?;
+pub(super) enum ModelResource<'a> {
+    Metadata(&'a Model),
+    Readiness(&'a Model),
+}
 
+pub(super) fn find_model_resource<'a>(
+    catalog: &'a CommittedCatalog,
+    model_id: &str,
+) -> Result<ModelResource<'a>, ErrorResponse> {
+    // A literal model named `foo/ready` shadows the readiness subresource for `foo`.
+    if let Some(model) = catalog.get_model_exact(model_id) {
+        return Ok(ModelResource::Metadata(model));
+    }
+    model_id
+        .strip_suffix("/ready")
+        .and_then(|name| catalog.get_model_exact(name))
+        .map(ModelResource::Readiness)
+        .ok_or_else(ErrorMessage::model_not_found)
+}
+
+pub(super) fn check_model_metadata_ready(
+    state: &Arc<service_v2::State>,
+    catalog: &CommittedCatalog,
+    model_id: &str,
+    model: &Model,
+) -> Result<(), ErrorResponse> {
+    check_ready(state)?;
+    if state.is_model_serving_ready(catalog, model_id, model) {
+        return Ok(());
+    }
+    Err(ErrorMessage::service_unavailable_with_body(
+        model_not_ready_message(model_id),
+    ))
+}
+
+/// Build the OpenAI retrieve-model object after the shared model readiness gate.
+fn get_model_retrieve(catalog: &CommittedCatalog, model_id: &str) -> Response {
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -6606,10 +6610,9 @@ fn get_model_retrieve(
     // Alias entries have no card of their own (cards are keyed by the primary's
     // display_name); fall back to the primary so an alias reports the same
     // context_window that `GET /v1/models` lists for it.
-    let canonical_model = state.manager().resolve_canonical_name(model_id);
-    let cards = state.manager().get_model_cards();
-    let context_length = cards
-        .iter()
+    let canonical_model = catalog.canonical_name(model_id);
+    let context_length = catalog
+        .model_cards()
         .find(|c| c.display_name == model_id || c.display_name == canonical_model)
         .map(|c| c.effective_context_length() as u64);
     let context_window: Option<u64> = std::env::var("DYN_CONTEXT_WINDOW")
@@ -6620,7 +6623,7 @@ fn get_model_retrieve(
         .ok()
         .and_then(|v| v.parse().ok());
 
-    Ok(Json(ModelListing {
+    Json(ModelListing {
         id: model_id.to_string(),
         object: "model",
         created,
@@ -6628,7 +6631,7 @@ fn get_model_retrieve(
         context_window,
         max_output_tokens,
     })
-    .into_response())
+    .into_response()
 }
 
 /// `GET /v1/models/{model}/ready` — model-specific HTTP serving readiness.
@@ -6638,35 +6641,17 @@ fn get_model_retrieve(
 /// account for local frontend serving state. Unknown models remain 404.
 /// No inference request is dispatched by this check.
 pub(super) fn get_model_readiness(
-    state: &Arc<service_v2::State>,
-    model_id: &str,
-) -> Result<Response, ErrorResponse> {
-    let model = state
-        .manager()
-        .get_committed_model(model_id)
-        .ok_or_else(ErrorMessage::model_not_found)?;
-    let mut readiness = model.namespace_readiness();
-    if readiness.ready {
-        let serving_reason = if !state.is_ready() {
-            Some(format!("frontend is {}", state.service_stage()))
-        } else if !model.is_ready_to_serve() {
-            Some("model has no usable serving engine".to_string())
-        } else if !state.model_http_routes_ready(&model) {
-            Some("model HTTP inference routes are not ready".to_string())
-        } else {
-            None
-        };
-        if let Some(reason) = serving_reason {
-            readiness.ready = false;
-            readiness.reason = Some(reason);
-        }
-    }
+    state: &service_v2::State,
+    catalog: &CommittedCatalog,
+    model: &Model,
+) -> Response {
+    let readiness = state.model_readiness(catalog, model);
     let status = if readiness.ready {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-    Ok((status, Json(readiness)).into_response())
+    (status, Json(readiness)).into_response()
 }
 
 /// Create an Axum [`Router`] for the OpenAI API Responses endpoints
