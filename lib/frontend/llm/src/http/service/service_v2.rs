@@ -25,7 +25,8 @@ use crate::frontend_input::{
     spawn_admin_listener, spawn_admin_on_listener, spawn_rl_listener, system_trace_layer,
 };
 use crate::grpc::service::kserve::{
-    is_kserve_model_ready, is_named_kserve_model_ready, kserve_model_readiness,
+    has_kserve_ready_model, is_kserve_model_ready, is_named_kserve_model_ready,
+    kserve_model_readiness,
 };
 use anyhow::Result;
 use derive_builder::Builder;
@@ -883,6 +884,16 @@ impl State {
             readiness.reason = Some(format!("frontend is {}", self.service_stage()));
         }
         readiness
+    }
+
+    pub(super) fn has_any_serving_ready_model(&self) -> bool {
+        let catalog = self.manager().catalog_snapshot();
+        match &self.model_readiness_policy {
+            ModelReadinessPolicy::Http => self.serving_ready_models(&catalog).next().is_some(),
+            ModelReadinessPolicy::Kserve(template) => {
+                has_kserve_ready_model(&catalog, template.as_ref())
+            }
+        }
     }
 
     pub fn start_draining(&self) {
@@ -1752,7 +1763,12 @@ impl HttpServiceConfigBuilder {
 
         // System routes (health, metrics, route extensions, models) — debug-level spans
         let mut system_routes = vec![
-            (embedded_system.docs, embedded_system.router),
+            (embedded_system.docs, {
+                let state = state.clone();
+                embedded_system
+                    .router
+                    .with_state(Arc::new(move || state.has_any_serving_ready_model()))
+            }),
             if anthropic_endpoints_enabled {
                 super::anthropic::anthropic_models_router(
                     state.clone(),
@@ -2918,6 +2934,23 @@ mod tests {
         });
         let client = reqwest::Client::new();
         let base = format!("http://127.0.0.1:{port}");
+        let health_path = crate::frontend_input::health::configured_health_path();
+        let require_model = format!("{health_path}?require_model=true");
+        control
+            .enable_model_endpoint(EndpointType::Chat, false)
+            .unwrap();
+        assert_eq!(
+            get_status(port, &require_model).await,
+            reqwest::StatusCode::SERVICE_UNAVAILABLE
+        );
+        control
+            .enable_model_endpoint(EndpointType::Chat, true)
+            .unwrap();
+        assert_eq!(
+            get_status(port, &require_model).await,
+            reqwest::StatusCode::OK
+        );
+
         let listing: serde_json::Value = client
             .get(format!("{base}/v1/models"))
             .send()
@@ -3123,19 +3156,36 @@ mod tests {
             let (service, port, handle) =
                 spawn_derived_route_readiness_service(responses, anthropic).await;
             let path = "/v1/models/derived-chat/ready";
+            let health_path = crate::frontend_input::health::configured_health_path();
+            let health = format!("{health_path}?require_model=true");
+            let lifecycle_only = format!("{health_path}?require_model=false");
+
             assert_eq!(get_status(port, path).await, reqwest::StatusCode::OK);
+            assert_eq!(get_status(port, &health).await, reqwest::StatusCode::OK);
+
             service.enable_model_endpoint(endpoint, false).unwrap();
-            assert_eq!(
-                get_status(port, path).await,
-                if configured {
-                    reqwest::StatusCode::SERVICE_UNAVAILABLE
-                } else {
-                    reqwest::StatusCode::OK
-                }
-            );
+            let expected = if configured {
+                reqwest::StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                reqwest::StatusCode::OK
+            };
             assert!(service.model_endpoint_enabled(EndpointType::Chat));
+            assert_eq!(get_status(port, path).await, expected);
+            assert_eq!(get_status(port, &health).await, expected);
+            assert_eq!(
+                get_status(port, &lifecycle_only).await,
+                reqwest::StatusCode::OK
+            );
+
             service.enable_model_endpoint(endpoint, true).unwrap();
             assert_eq!(get_status(port, path).await, reqwest::StatusCode::OK);
+            assert_eq!(get_status(port, &health).await, reqwest::StatusCode::OK);
+
+            service.state().start_draining();
+            assert_eq!(
+                get_status(port, &health).await,
+                reqwest::StatusCode::SERVICE_UNAVAILABLE
+            );
             handle.abort();
         }
     }
