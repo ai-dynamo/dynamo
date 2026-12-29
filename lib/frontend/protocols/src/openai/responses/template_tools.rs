@@ -685,6 +685,12 @@ impl NvCreateChatCompletionRequest {
                     "tool_choice": native["tool_choice"],
                     "messages": native["messages"],
                 });
+            } else if context.selected_tools.is_some()
+                && let Some(catalog) = self.declared_template_tools()
+            {
+                // `allowed_tools` narrows `tools`; Python processors render the
+                // declared catalog from the key Chat Completions also uses.
+                value["chat_template_tools"] = catalog;
             }
             let history = if parsers.preserves_response_message_phases() {
                 context.phase_history.as_ref()
