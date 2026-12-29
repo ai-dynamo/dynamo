@@ -465,7 +465,7 @@ async def async_main():
     # start `dynamo.frontend` first. If the frontend inherits DYN_SYSTEM_PORT, it can
     # bind that port before the worker, causing port conflicts and/or scraping the
     # wrong metrics endpoint.
-    os.environ.pop("DYN_SYSTEM_PORT", None)
+    inherited_system_port = os.environ.pop("DYN_SYSTEM_PORT", None)
     config, vllm_flags, processor_flags, chat_processor_provider = parse_args()
     dump_config(config.dump_config_to, config)
     max_seq_info = (
@@ -477,12 +477,10 @@ async def async_main():
         f"Request migration {'enabled' if config.migration_limit > 0 else 'disabled'} "
         f"(limit: {config.migration_limit}{max_seq_info})"
     )
-    # Warn if DYN_SYSTEM_PORT is set (frontend doesn't use system metrics server)
-    if os.environ.get("DYN_SYSTEM_PORT"):
+    if inherited_system_port:
         logger.warning(
             "=" * 80 + "\n"
             "WARNING: DYN_SYSTEM_PORT is set but NOT used by the frontend!\n"
-            "The frontend does not expose a system metrics server.\n"
             "Only backend workers should set DYN_SYSTEM_PORT.\n"
             "Use --http-port to configure the frontend HTTP API port.\n" + "=" * 80
         )

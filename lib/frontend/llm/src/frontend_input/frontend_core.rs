@@ -47,14 +47,13 @@ use super::router_policy;
 use super::worker_metrics;
 
 static HTTP_SVC_METRICS_PATH_ENV: &str = "DYN_HTTP_SVC_METRICS_PATH";
-static HTTP_SVC_HEALTH_PATH_ENV: &str = "DYN_HTTP_SVC_HEALTH_PATH";
 static HTTP_SVC_LIVE_PATH_ENV: &str = "DYN_HTTP_SVC_LIVE_PATH";
 
 /// Assembled system routes (`/health`, `/live`, `/metrics`, plus extensions)
 /// ready to be served by the host or embedded onto an HTTP input's listener.
 pub(crate) struct SystemRoutes {
     pub(crate) docs: Vec<RouteDoc>,
-    pub(crate) router: Router,
+    pub(crate) router: Router<health::ModelReadiness>,
 }
 
 /// Host-driven two-phase lifecycle handle shared with every frontend input.
@@ -379,21 +378,23 @@ impl FrontendHandle {
         extensions: &[FrontendRouteExtension],
     ) -> anyhow::Result<SystemRoutes> {
         let observer = self.lifecycle.observer();
+        let (metrics_docs, metrics_router) = metrics_reg::router(
+            self.registry.clone(),
+            std::env::var(HTTP_SVC_METRICS_PATH_ENV).ok(),
+            self.runtime_metrics.clone(),
+        );
+        let (live_docs, live_router) = health::live_check_router(
+            self.cancel_token.clone(),
+            std::env::var(HTTP_SVC_LIVE_PATH_ENV).ok(),
+        );
         let mut parts = vec![
-            metrics_reg::router(
-                self.registry.clone(),
-                std::env::var(HTTP_SVC_METRICS_PATH_ENV).ok(),
-                self.runtime_metrics.clone(),
-            ),
+            (metrics_docs, metrics_router.with_state(())),
             health::health_check_router(
                 observer.clone(),
                 self.discovery.clone(),
-                std::env::var(HTTP_SVC_HEALTH_PATH_ENV).ok(),
+                Some(health::configured_health_path()),
             ),
-            health::live_check_router(
-                self.cancel_token.clone(),
-                std::env::var(HTTP_SVC_LIVE_PATH_ENV).ok(),
-            ),
+            (live_docs, live_router.with_state(())),
         ];
         for extension in extensions {
             let context = FrontendExtensionContext::new(
@@ -401,7 +402,8 @@ impl FrontendHandle {
                 observer.clone(),
                 self.cancel_token.clone(),
             );
-            parts.push(extension(context)?.into_parts());
+            let (docs, router) = extension(context)?.into_parts();
+            parts.push((docs, router.with_state(())));
         }
         let mut docs = Vec::new();
         let mut seen = HashSet::new();
@@ -532,7 +534,16 @@ pub(crate) fn spawn_admin_listener(
 ) -> anyhow::Result<()> {
     let listener = dynamo_http_server::server::bind_listener(addr)
         .map_err(|e| anyhow::anyhow!("Failed to bind admin listener on {addr}: {e}"))?;
-    tracing::info!(address = %addr, "Admin listener started");
+    spawn_admin_on_listener(admin_router, listener, tls, cancel_token)
+}
+
+pub(crate) fn spawn_admin_on_listener(
+    admin_router: Router,
+    listener: tokio::net::TcpListener,
+    tls: Option<TlsAcceptor>,
+    cancel_token: &CancellationToken,
+) -> anyhow::Result<()> {
+    tracing::info!(address = %listener.local_addr()?, "Admin listener started");
     let admin_cancel = cancel_token.child_token();
     tokio::spawn(dynamo_http_server::server::serve(
         listener,
