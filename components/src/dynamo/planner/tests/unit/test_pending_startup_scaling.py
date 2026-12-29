@@ -625,7 +625,7 @@ async def test_builtin_pipeline_invalidates_startup_repeat_between_load_ticks(
             assert effects.scale_to.num_decode == 4
             assert effects.scale_to.num_prefill is None
         if second == 6 and inventory_changes:
-            assert effects.diagnostics.load_decision_reason_decode == "scale_cooldown"
+            assert effects.diagnostics.load_decision_reason == "scale_cooldown"
         tick = effects.next_tick
 
 
