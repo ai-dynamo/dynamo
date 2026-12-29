@@ -82,7 +82,7 @@ def _counts(ready=1, pending=1, prefill=1):
     )
 
 
-def _obs(ready=1, kv=0, prefill=1, decode_requests=0, prefill_queue=0):
+def _obs(ready=1, kv=0, prefill=1, decode_requests=0, prefill_queue=0, wall_time=0.0):
     return FpmObservations(
         prefill={
             (f"p{i}", 0): ForwardPassMetrics(
@@ -94,6 +94,7 @@ def _obs(ready=1, kv=0, prefill=1, decode_requests=0, prefill_queue=0):
         decode={
             (f"d{i}", 0): ForwardPassMetrics(
                 worker_id=f"d{i}",
+                wall_time=wall_time,
                 scheduled_requests=ScheduledRequestMetrics(
                     num_decode_requests=decode_requests, sum_decode_kv_tokens=kv
                 ),
@@ -662,9 +663,7 @@ async def test_builtin_pipeline_repeats_sla_decode_reduction_without_ttft():
     adapter = OrchestratorEngineAdapter(config, caps, clock=VirtualClock())
     adapter.install_regressions(agg=regression)
     counts = _counts(ready=4, pending=1, prefill=0)
-    obs = _obs(ready=4, kv=100, prefill=0, decode_requests=1)
-    for fpm in obs.decode.values():
-        fpm.wall_time = 0.0025
+    obs = _obs(ready=4, kv=100, prefill=0, decode_requests=1, wall_time=0.0025)
     tick = adapter.initial_tick(start_s=0.0)
 
     for index in range(3):
