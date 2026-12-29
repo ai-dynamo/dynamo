@@ -3995,6 +3995,39 @@ mod tests {
         handle.abort();
     }
 
+    #[tokio::test]
+    async fn test_rerank_malformed_content_type_returns_json_error() {
+        let (port, state, handle) = spawn_service(|builder| builder).await;
+        state.flags.set(&EndpointType::Rerank, true);
+
+        for content_type in [
+            "application/json; charset",
+            "application/json, text/plain+json",
+        ] {
+            let resp = reqwest::Client::new()
+                .post(format!("http://localhost:{port}/v1/rerank"))
+                .header("content-type", content_type)
+                .body(r#"{"model":"model","query":"q","documents":["d"]}"#)
+                .send()
+                .await
+                .expect("request failed");
+
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "{content_type}"
+            );
+            let body: serde_json::Value = resp.json().await.expect("body must be JSON");
+            assert_eq!(body["code"], 415);
+            assert_eq!(
+                body["message"],
+                "Expected request with Content-Type application/json"
+            );
+        }
+
+        handle.abort();
+    }
+
     /// Verifies that an unknown response ID returns a JSON `404 Not Found` response.
     #[tokio::test]
     async fn test_unknown_response_id_returns_json_404() {

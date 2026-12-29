@@ -4,18 +4,12 @@
 pub use dynamo_runtime::config::env_config::http_body_limit as get_body_limit;
 
 pub fn is_json_content_type(content_type: &str) -> bool {
-    let media_type = content_type.split(';').next().unwrap_or_default().trim();
-    let Some((media_type, subtype)) = media_type.split_once('/') else {
-        return false;
-    };
-
-    media_type.eq_ignore_ascii_case("application")
-        && (subtype.eq_ignore_ascii_case("json")
-            || subtype
-                .to_ascii_lowercase()
-                .rsplit_once('+')
-                .is_some_and(|(_, suffix)| suffix == "json"))
+    content_type.parse::<mime::Mime>().is_ok_and(|mime| {
+        mime.type_() == mime::APPLICATION
+            && (mime.subtype() == mime::JSON || mime.suffix() == Some(mime::JSON))
+    })
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -29,5 +23,7 @@ mod tests {
         assert!(!is_json_content_type("text/plain"));
         assert!(!is_json_content_type("application/json-patch"));
         assert!(!is_json_content_type("application"));
+        assert!(!is_json_content_type("application/json; charset"));
+        assert!(!is_json_content_type("application/json, text/plain+json"));
     }
 }

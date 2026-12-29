@@ -17,6 +17,7 @@ anyhow = { workspace = true }
 axum = { workspace = true }
 http-body = "1"
 hyper-util = { version = "0.1.17", features = ["server-auto", "service", "tokio"] }
+mime = "0.3"
 tokio-rustls = { workspace = true }
 tower = { workspace = true }
 parking_lot = { workspace = true }

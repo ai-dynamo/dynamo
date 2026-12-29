@@ -2460,6 +2460,7 @@ dependencies = [
  "futures",
  "http-body 1.0.1",
  "hyper-util",
+ "mime",
  "parking_lot",
  "prometheus",
  "tokio",
