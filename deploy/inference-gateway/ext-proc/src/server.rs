@@ -249,7 +249,7 @@ enum Outcome {
     StreamError,
     /// The EPP evicted the request.
     Evicted,
-    /// A buffered request or unary response body exceeded its limit.
+    /// A buffered request body exceeded its limit.
     BodyTooLarge,
 }
 
@@ -504,19 +504,13 @@ fn log_stream_summary(ctx: &RequestContext) {
 pub struct ExtProcServer<P: EndpointPicker> {
     picker: Arc<P>,
     max_request_body_bytes: usize,
-    max_response_body_bytes: usize,
 }
-
-/// Default per-stream limit on buffered request and unary response body
-/// bytes. Matches the Dynamo frontend's default HTTP body limit (45 MiB).
-pub const DEFAULT_MAX_BODY_BYTES: NonZeroUsize = NonZeroUsize::new(45 * 1024 * 1024).unwrap();
 
 impl<P: EndpointPicker> ExtProcServer<P> {
     pub fn new(picker: Arc<P>) -> Self {
         Self {
             picker,
-            max_request_body_bytes: DEFAULT_MAX_BODY_BYTES.get(),
-            max_response_body_bytes: DEFAULT_MAX_BODY_BYTES.get(),
+            max_request_body_bytes: dynamo_runtime::config::env_config::http_body_limit(),
         }
     }
 
@@ -524,13 +518,6 @@ impl<P: EndpointPicker> ExtProcServer<P> {
     /// answered with 413 and never routed.
     pub fn with_max_request_body_bytes(mut self, max: NonZeroUsize) -> Self {
         self.max_request_body_bytes = max.get();
-        self
-    }
-
-    /// Largest unary (non-SSE) response body, in bytes, a stream may buffer
-    /// before the stream ends with `RESOURCE_EXHAUSTED`.
-    pub fn with_max_response_body_bytes(mut self, max: NonZeroUsize) -> Self {
-        self.max_response_body_bytes = max.get();
         self
     }
 
@@ -921,7 +908,6 @@ impl<P: EndpointPicker> ExternalProcessor for ExtProcServer<P> {
         let mut inbound = request.into_inner();
         let picker = self.picker.clone();
         let max_request_body_bytes = self.max_request_body_bytes;
-        let max_response_body_bytes = self.max_response_body_bytes;
 
         let (tx, rx) = mpsc::channel::<Result<ProcessingResponse, Status>>(32);
         let output_stream = ReceiverStream::new(rx);
@@ -1143,18 +1129,6 @@ impl<P: EndpointPicker> ExternalProcessor for ExtProcServer<P> {
                             if ctx.model_server_streaming {
                                 ExtProcServer::<P>::handle_response_body(&mut ctx, body);
                             } else {
-                                // The upstream chose this size: a server error, not a 413.
-                                // Returning `Ok` keeps the post-loop booking release.
-                                if resp_body_buf.len() + body.body.len() > max_response_body_bytes {
-                                    resp_body_buf = Vec::new();
-                                    ctx.trace.outcome = Some(Outcome::BodyTooLarge);
-                                    let _ = tx
-                                        .send(Err(Status::resource_exhausted(format!(
-                                            "response body exceeds {max_response_body_bytes} bytes"
-                                        ))))
-                                        .await;
-                                    return Ok(());
-                                }
                                 resp_body_buf.extend_from_slice(&body.body);
                                 if body.end_of_stream {
                                     let full_body = std::mem::take(&mut resp_body_buf);
@@ -2329,47 +2303,6 @@ mod tests {
             routed_to.iter().any(|value| value == "1.2.3.4:80"),
             "header response carries the picked endpoint: {routed_to:?}"
         );
-    }
-
-    /// A unary response body past its limit ends the stream with
-    /// RESOURCE_EXHAUSTED, and the routed request's booking is still freed.
-    #[tokio::test]
-    async fn test_unary_response_body_over_limit_ends_stream_and_frees_booking() {
-        let t = Arc::new(Tracker::agg());
-        let server = ExtProcServer::new(t.clone())
-            .with_max_response_body_bytes(NonZeroUsize::new(4).unwrap());
-        let mut c = connect_server(server).await;
-
-        let mut requests = stream();
-        for request in &mut requests[3..] {
-            request.request = Some(ProcReq::ResponseBody(HttpBody {
-                body: b"{\"a\"".to_vec(),
-                end_of_stream: false,
-            }));
-        }
-
-        let mut responses = c
-            .process(tokio_stream::iter(requests))
-            .await
-            .unwrap()
-            .into_inner();
-        let status = loop {
-            match responses.message().await {
-                Ok(Some(_)) => continue,
-                Ok(None) => panic!("the stream must end with an error"),
-                Err(status) => break status,
-            }
-        };
-        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
-
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while t.free.load(Ordering::SeqCst) == 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the booking is freed");
-        assert_eq!(t.free.load(Ordering::SeqCst), 1);
     }
 
     /// A shed `PickError::Overloaded` maps to a retryable 503 (not a 4xx), so

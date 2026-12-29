@@ -134,12 +134,13 @@ Gateway topology.
   Includes active prompt-side prefill tokens in worker load accounting.
 </ParamField>
 
-<ParamField path="DYN_EPP_MAX_REQUEST_BODY_BYTES" type="integer" default="47185920">
-  The largest request body, in bytes, the EPP buffers for one request. A request whose body exceeds it gets HTTP 413 and is never routed. The default, 45 MiB, matches the Frontend's default HTTP body limit. A value of `0` or one that does not parse uses the default.
-</ParamField>
-
-<ParamField path="DYN_EPP_MAX_RESPONSE_BODY_BYTES" type="integer" default="47185920">
-  The largest non-streaming response body, in bytes, the EPP buffers for one request. A response whose body exceeds it ends the ext_proc stream with a gRPC `RESOURCE_EXHAUSTED` error, and the gateway handles it according to its [failure mode](#endpoint-picker-failure-mode). Streamed (SSE) responses are not buffered and are not affected. A value of `0` or one that does not parse uses the default.
+<ParamField path="DYN_HTTP_BODY_LIMIT_MB" type="integer" default="64">
+  The maximum request body size, in MiB, the EPP buffers for one request. A body that exceeds
+  this limit gets HTTP 413 and is never routed. This setting overrides `DYN_MAX_REQUEST_SIZE_MB`.
+  Without a valid HTTP override, the EPP uses the shared limit, or 64 MiB if the shared limit is
+  unset or invalid. A value of `0` allows only empty bodies. Set the same values on the EPP and
+  frontend. See [Frontend Configuration](frontend-configuration.mdx#http-and-networking) and
+  [Runtime Configuration](runtime-configuration.mdx#communication-planes).
 </ParamField>
 
 The following settings add diagnostics for tracing latency through the EPP. The metrics they control are in [Endpoint Picker Metrics](../observability/metrics-catalog.mdx#endpoint-picker-metrics).
