@@ -1246,19 +1246,21 @@ impl Running {
     }
 
     pub async fn next_event(&mut self) -> Event {
-        let next = tokio::time::timeout(Duration::from_secs(10), self.events.recv())
-            .await
-            .expect("timed out waiting for a controller event");
-        match next {
-            Some(event) => event,
-            None => panic!("the controller ended: {:?}", (&mut self.task).await),
-        }
+        self.next_matching(Some).await
     }
 
     /// Waits for the first event `pick` returns something for.
     pub async fn next_matching<T>(&mut self, mut pick: impl FnMut(Event) -> Option<T>) -> T {
+        // StillForming reminders must not extend the wait for a match.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
-            if let Some(found) = pick(self.next_event().await) {
+            let next = tokio::time::timeout_at(deadline, self.events.recv())
+                .await
+                .expect("timed out waiting for a controller event");
+            let Some(event) = next else {
+                panic!("the controller ended: {:?}", (&mut self.task).await);
+            };
+            if let Some(found) = pick(event) {
                 return found;
             }
         }
@@ -1273,14 +1275,18 @@ impl Running {
     /// Waits for the next recovery; returns the rounds sent on the way.
     pub async fn recovered(&mut self) -> (Vec<RoundRecord>, Recovery) {
         let mut rounds = Vec::new();
-        loop {
-            match self.next_event().await {
-                Event::RoundSent(record) => rounds.push(record),
-                Event::Recovered(recovery) => return (rounds, recovery),
+        let recovery = self
+            .next_matching(|event| match event {
+                Event::RoundSent(record) => {
+                    rounds.push(record);
+                    None
+                }
+                Event::Recovered(recovery) => Some(recovery),
                 Event::WouldEscalate(reason) => panic!("would escalate: {reason}"),
-                _ => {}
-            }
-        }
+                _ => None,
+            })
+            .await;
+        (rounds, recovery)
     }
 
     /// Waits until the fault clears without any round.
