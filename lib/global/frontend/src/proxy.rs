@@ -23,7 +23,7 @@ use dynamo_global_router::affinity::tenant_id;
 use dynamo_global_router::{
     InFlightTracker, Pool, PoolSelector, RoutingRequest, SelectionCoreSelector,
 };
-use dynamo_runtime::config::environment_names::llm::DYN_HTTP_BODY_LIMIT_MB;
+use dynamo_runtime::config::env_config::http_body_limit;
 use dynamo_runtime::metrics::prometheus_names::frontend_service::error_type;
 use futures::StreamExt;
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -40,9 +40,6 @@ use url::Url;
 use crate::PoolSnapshot;
 use crate::metrics::{FailoverReason, Metrics};
 
-/// The request body limit when `DYN_HTTP_BODY_LIMIT_MB` is unset, as for
-/// Dynamo's HTTP service: enough for 500k-token prompts.
-const DEFAULT_BODY_LIMIT_MB: usize = 45;
 /// How long open requests may run after shutdown starts.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 
@@ -137,7 +134,7 @@ fn build_router(proxy: Proxy) -> Router {
         .route("/health", get(health))
         .route("/live", get(|| async { Json(json!({"status": "live"})) }))
         .fallback(|| async { error(StatusCode::NOT_FOUND, "no such route".to_owned()) })
-        .layer(DefaultBodyLimit::max(body_limit()))
+        .layer(DefaultBodyLimit::max(http_body_limit()))
         .with_state(proxy)
 }
 
@@ -209,15 +206,6 @@ async fn serve_connection(stream: TcpStream, app: Router, graceful: Cancellation
         connection.as_mut().graceful_shutdown();
         let _ = connection.await;
     }
-}
-
-fn body_limit() -> usize {
-    std::env::var(DYN_HTTP_BODY_LIMIT_MB)
-        .ok()
-        .and_then(|mb| mb.parse::<usize>().ok())
-        .unwrap_or(DEFAULT_BODY_LIMIT_MB)
-        * 1024
-        * 1024
 }
 
 /// The one field read from a request.

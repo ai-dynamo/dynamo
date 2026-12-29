@@ -15,6 +15,7 @@ use dynamo_router_protocol::session::SessionContext;
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 use dynamo_session_affinity::WorkerAffinityTarget;
 use dynamo_slot_tracker::WorkerLoadProjection;
+use dynamo_slot_tracker::host::{DecodeProgress, PartialDecodeProgress};
 use parking_lot::Mutex;
 
 use crate::inputs::{ResidentBlockSource, WorkerCopyInput, WorkerLoadInput};
@@ -42,10 +43,13 @@ pub use crate::conditional_disagg::{ConditionalDisaggPolicy, make_conditional_di
 
 /// A live lookup lent by the scheduler for one selection. Pickers reach it through
 /// `experimental::decode_progress`; the returned summary belongs to this frontend.
-pub type DecodeProgressSource<'a> = dyn Fn(
-        dynamo_router_protocol::worker::WorkerWithDpRank,
-    ) -> Option<dynamo_slot_tracker::host::DecodeProgress>
-    + 'a;
+pub trait DecodeProgressSource {
+    /// Read progress only when every active request has finished prefill and is observed.
+    fn complete(&self, worker: WorkerWithDpRank) -> Option<DecodeProgress>;
+
+    /// Read the observed subset and the number of active requests without an observation.
+    fn partial(&self, worker: WorkerWithDpRank) -> Option<PartialDecodeProgress>;
+}
 
 mod sealed {
     /// Keeps the host traits implementable only here, so a method can be added to one.
@@ -99,7 +103,7 @@ pub trait WorkerSelectionRequestHostExt<'a>: sealed::Sealed + Sized {
 
     /// Lend a live worker lookup to pickers declaring the experimental decode-progress input.
     /// The lookup is called only when the picker reads a candidate's progress.
-    fn with_decode_progress(self, progress: Option<&'a DecodeProgressSource<'a>>) -> Self;
+    fn with_decode_progress(self, progress: Option<&'a dyn DecodeProgressSource>) -> Self;
 }
 
 /// How the kernel runs a [`WorkerSelectionPolicy`] a plugin built: selection over candidate

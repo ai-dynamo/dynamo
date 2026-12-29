@@ -293,10 +293,13 @@ class AisSession:
                 "AIS FPM interpolation does not support speculative verification queries"
             )
         if diagnostics.get("readiness") != "ready":
-            raise ValueError(
+            message = (
                 "AIS static latency queries require a ready estimator; "
                 "cold fpm_regression must receive observations before use"
             )
+            if warning := diagnostics.get("last_warning"):
+                message += f". {warning}"
+            raise ValueError(message)
 
     def _estimate(self, scheduled: dict[str, int]) -> float:
         result = self._estimator.estimate_forward_pass_time_ms(

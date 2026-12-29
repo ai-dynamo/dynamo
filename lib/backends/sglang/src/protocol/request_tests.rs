@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::*;
 use dynamo_backend_common::engine::RoutingHints;
@@ -359,6 +360,15 @@ fn logprob_requests_preserve_selected_only_and_prompt_opt_in() {
 
 #[test]
 fn unsupported_sampling_controls_are_rejected() {
+    for enabled in [false, true] {
+        let mut request = request();
+        request.sampling_options.watermarking = Some(enabled);
+        assert_invalid(
+            build(&request, DisaggregationMode::Aggregated).unwrap_err(),
+            "watermarking",
+        );
+    }
+
     for (options, label) in [
         (
             SamplingOptions {
@@ -491,7 +501,7 @@ fn items(
 #[test]
 fn media_maps_to_sglang_fields_in_request_order() {
     let mut request = request();
-    request.multi_modal_data = Some(HashMap::from([
+    request.multi_modal_data = Some(Arc::new(HashMap::from([
         (
             "image_url".to_string(),
             vec![
@@ -507,7 +517,7 @@ fn media_maps_to_sglang_fields_in_request_order() {
             "audio_url".to_string(),
             vec![url("https://example.com/a.wav")],
         ),
-    ]));
+    ])));
     let mapped = build(&request, DisaggregationMode::Aggregated).unwrap();
     assert_eq!(
         mapped.image_data,
@@ -548,7 +558,7 @@ fn unsupported_media_is_refused() {
         ),
     ] {
         let mut request = request();
-        request.multi_modal_data = Some(HashMap::from([(key.to_string(), vec![item])]));
+        request.multi_modal_data = Some(Arc::new(HashMap::from([(key.to_string(), vec![item])])));
         let error = build(&request, DisaggregationMode::Aggregated).unwrap_err();
         assert!(
             error
@@ -573,10 +583,10 @@ const VIDEOS: [&str; 2] = ["https://example.com/v1.mp4", "https://example.com/v2
 
 fn media_request(kwargs: Value) -> PreprocessedRequest {
     let mut request = request();
-    request.multi_modal_data = Some(HashMap::from([
+    request.multi_modal_data = Some(Arc::new(HashMap::from([
         ("image_url".to_string(), vec![url(IMAGE)]),
         ("video_url".to_string(), VIDEOS.map(url).to_vec()),
-    ]));
+    ])));
     request.media_io_kwargs = Some(kwargs);
     request
 }
@@ -650,7 +660,10 @@ fn video_sampling_leaves_text_and_image_requests_unchanged() {
     assert_eq!(build(&text, DisaggregationMode::Aggregated).unwrap(), plain);
 
     let mut image = request();
-    image.multi_modal_data = Some(HashMap::from([("image_url".to_string(), vec![url(IMAGE)])]));
+    image.multi_modal_data = Some(Arc::new(HashMap::from([(
+        "image_url".to_string(),
+        vec![url(IMAGE)],
+    )])));
     image.media_io_kwargs = Some(json!({"video": {"fps": 1}}));
     let mapped = build(&image, DisaggregationMode::Aggregated).unwrap();
     assert_eq!(mapped.image_data, many(&[IMAGE]));
@@ -1189,13 +1202,13 @@ fn the_prompt_codec_writes_the_message_prost_writes() {
 fn encoder_result_becomes_the_handoff_without_source_media() {
     let mut req = request();
     req.token_ids = vec![31, 151655, 32, 151655, 33].into();
-    req.multi_modal_data = Some(HashMap::from([(
+    req.multi_modal_data = Some(Arc::new(HashMap::from([(
         "image_url".into(),
         vec![
             url("https://example.test/a.png"),
             url("https://example.test/b.png"),
         ],
-    )]));
+    )])));
     req.extra_args = Some(json!({"mm_hashes": ["ff", "02"]}));
     let parts = json!([{"modality": "image", "items": 2}]);
     req.encoder_result = Some(json!({

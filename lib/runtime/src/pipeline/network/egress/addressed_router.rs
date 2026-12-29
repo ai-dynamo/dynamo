@@ -80,8 +80,9 @@ fn is_migration_sensitive(err: &DynamoError) -> bool {
 /// Public for a [`StreamingDispatch`] that reaches its workers another way and
 /// must report such a failure as the request plane does.
 ///
-/// A typed [`ErrorClass::InvalidRequest`] or [`ErrorClass::NotImplemented`]
-/// refusal from the worker's prologue is returned as the worker's own error.
+/// A typed [`ErrorClass::InvalidRequest`], [`ErrorClass::NotImplemented`] or
+/// [`ErrorClass::PayloadTooLarge`] refusal from the worker's prologue is returned
+/// as the worker's own error.
 /// The worker is reachable and refused the request itself, so a
 /// [`ErrorType::CannotConnect`] ancestor would make fault detection quarantine
 /// a healthy worker and make migration resend a request every worker would
@@ -119,7 +120,7 @@ pub fn pre_stream_failure_error(error: StreamPrologueError) -> DynamoError {
 fn is_worker_request_rejection(class: ErrorClass) -> bool {
     matches!(
         class,
-        ErrorClass::InvalidRequest | ErrorClass::NotImplemented
+        ErrorClass::InvalidRequest | ErrorClass::NotImplemented | ErrorClass::PayloadTooLarge
     )
 }
 
@@ -811,7 +812,7 @@ impl AddressedPushRouter {
         context: &context::Context<()>,
         address: String,
         instance: Option<&Instance>,
-        request: Option<&T>,
+        request: Option<T>,
         input_stream: Option<crate::engine::DataStream<T>>,
         prologue_wait: PrologueWait,
     ) -> Result<ManyOut<U>, Error>
@@ -899,9 +900,13 @@ impl AddressedPushRouter {
             context,
             recv_registered.connection_info.clone(),
             send_registered.as_ref().map(|r| r.connection_info.clone()),
-            request,
+            request.as_ref(),
             payload_codec,
         )?;
+        // The frame carries the payload from here on, so don't hold a second copy through the
+        // send and the wait for the worker's prologue. Memory a worker reads later is kept by
+        // the first-response guard, not by this request.
+        drop(request);
         REQUEST_PLANE_QUEUE_SECONDS.observe(queue_start.elapsed().as_secs_f64());
 
         let tx_start = Instant::now();
@@ -1100,31 +1105,35 @@ impl AddressedPushRouter {
     }
 }
 
-/// Map a worker rejection ACK to the corresponding typed error. `None` for
-/// normal responses, including the empty "queued" ACK.
+/// Only an empty ACK means the worker will open a response stream.
 fn detect_worker_rejection_response(res_bytes: &[u8]) -> Option<DynamoError> {
-    const OVERLOAD_PREFIX: &[u8] = b"Server overloaded:";
-    let unavailable_prefix = crate::pipeline::network::ACK_UNAVAILABLE_PREFIX.as_bytes();
+    use crate::pipeline::network::ACK_REQUEST_TOO_LARGE_PREFIX;
 
-    let error_type = if res_bytes.starts_with(OVERLOAD_PREFIX) {
-        // This ACK came from the one worker addressed by this dispatch. It says
-        // nothing about capacity elsewhere in the eligible pool, so preserve
-        // worker scope for migration instead of reporting pool exhaustion.
-        ErrorType::WorkerOverloaded
-    } else if res_bytes.starts_with(unavailable_prefix) {
-        // Same scope: the addressed server is up but has no handler for this
-        // instance, or is closing its worker pool. Other instances may still
-        // serve the endpoint, so this stays migratable.
-        ErrorType::WorkerUnavailable
-    } else {
+    if res_bytes.is_empty() {
         return None;
-    };
+    }
+    // Bound diagnostic text from unrecognized workers.
+    let detail = String::from_utf8_lossy(&res_bytes[..res_bytes.len().min(256)]).into_owned();
+    if res_bytes.starts_with(ACK_REQUEST_TOO_LARGE_PREFIX.as_bytes())
+        // Compatibility with v1.8 and older workers during v1.9 rolling upgrades.
+        // TODO(v1.11): Remove when v1.8 falls outside the N-2 compatibility window.
+        || res_bytes.starts_with(b"Read error: message too large:")
+    {
+        return Some(super::tcp_client::max_message_size_error(
+            std::io::Error::other(detail),
+        ));
+    }
 
-    let msg = String::from_utf8_lossy(res_bytes).into_owned();
+    // A rejection describes only the addressed worker. Other workers may still serve it.
+    let error_type = if res_bytes.starts_with(b"Server overloaded:") {
+        ErrorType::WorkerOverloaded
+    } else {
+        ErrorType::WorkerUnavailable
+    };
     Some(
         DynamoError::builder()
             .error_type(error_type)
-            .message(msg)
+            .message(detail)
             .build(),
     )
 }
@@ -1132,6 +1141,7 @@ fn detect_worker_rejection_response(res_bytes: &[u8]) -> Option<DynamoError> {
 #[cfg(test)]
 mod rejection_detection_tests {
     use super::*;
+    use crate::pipeline::network::ACK_REQUEST_TOO_LARGE_PREFIX;
 
     #[test]
     fn overload_payload_maps_to_worker_overloaded() {
@@ -1148,10 +1158,70 @@ mod rejection_detection_tests {
     }
 
     #[test]
-    fn empty_ack_is_not_overload() {
-        // The success-path ACK is empty; misreading it as overload breaks every request.
+    fn only_empty_ack_is_success() {
         assert!(detect_worker_rejection_response(b"").is_none());
-        assert!(detect_worker_rejection_response(br#"{"data":"chunk"}"#).is_none());
+        for reply in [
+            b"Unknown endpoint: x".as_slice(),
+            b"Invalid endpoint path",
+            b"Read error: bad record",
+            br#"{"data":"chunk"}"#,
+            b"\xff",
+        ] {
+            let err = detect_worker_rejection_response(reply).unwrap();
+            assert_eq!(err.error_type(), ErrorType::WorkerUnavailable);
+        }
+    }
+
+    #[test]
+    fn current_and_legacy_size_rejections_are_payload_too_large() {
+        for prefix in [ACK_REQUEST_TOO_LARGE_PREFIX, "Read error:"] {
+            let reply = format!("{prefix} message too large: 7315 bytes (max: 4096 bytes)");
+            let err = detect_worker_rejection_response(reply.as_bytes()).unwrap();
+            assert_eq!(err.error_type(), ErrorType::PayloadTooLarge);
+            assert_eq!(
+                err.public_message(),
+                Some(crate::pipeline::network::egress::tcp_client::MAX_MESSAGE_SIZE_USER_MESSAGE)
+            );
+            assert!(
+                anyhow::Error::new(err)
+                    .chain()
+                    .any(|cause| cause.to_string().contains("7315"))
+            );
+        }
+    }
+
+    /// The ACK parser shipped in v1.7 and v1.8, without its comments.
+    /// It accepts any reply without a known prefix as success.
+    fn released_detect_worker_rejection_response(res_bytes: &[u8]) -> Option<DynamoError> {
+        const OVERLOAD_PREFIX: &[u8] = b"Server overloaded:";
+        let unavailable_prefix = crate::pipeline::network::ACK_UNAVAILABLE_PREFIX.as_bytes();
+
+        let error_type = if res_bytes.starts_with(OVERLOAD_PREFIX) {
+            ErrorType::WorkerOverloaded
+        } else if res_bytes.starts_with(unavailable_prefix) {
+            ErrorType::WorkerUnavailable
+        } else {
+            return None;
+        };
+
+        let msg = String::from_utf8_lossy(res_bytes).into_owned();
+        Some(
+            DynamoError::builder()
+                .error_type(error_type)
+                .message(msg)
+                .build(),
+        )
+    }
+
+    /// An older frontend must see a size rejection as an overload, not a successful
+    /// ACK, or it waits for a response stream the worker never opens. Overload also
+    /// keeps it from quarantining the healthy worker, as unavailable would.
+    #[test]
+    fn released_parser_does_not_mistake_size_rejection_for_success() {
+        let reply = format!("{ACK_REQUEST_TOO_LARGE_PREFIX} message too large: 7315 bytes");
+        let err = released_detect_worker_rejection_response(reply.as_bytes())
+            .expect("an older frontend must detect the rejection");
+        assert_eq!(err.error_type(), ErrorType::WorkerOverloaded);
     }
 
     #[test]
@@ -1199,7 +1269,7 @@ where
                         &context,
                         address,
                         instance_info.as_ref(),
-                        Some(&request),
+                        Some(request),
                         None,
                         PrologueWait::Retained { acked },
                     )
@@ -1216,7 +1286,7 @@ where
             &context,
             address,
             instance_info.as_ref(),
-            Some(&request),
+            Some(request),
             None,
             prologue_wait,
         )
@@ -1779,6 +1849,13 @@ mod tests {
 
     #[tokio::test]
     async fn first_response_guard_defers_cancellation_until_prologue() {
+        #[derive(Serialize)]
+        struct SignalsDrop {
+            value: u64,
+            #[serde(skip)]
+            _dropped: DropSignal,
+        }
+
         struct CapturingClient(tokio::sync::mpsc::Sender<ConnectionInfo>);
 
         #[async_trait::async_trait]
@@ -1845,8 +1922,14 @@ mod tests {
                             AddressedPushRouter::new(client, server).unwrap()
                         };
                         let (guard_dropped_tx, mut guard_dropped_rx) = oneshot::channel();
-                        let mut request =
-                            Context::new(AddressedRequest::new(1_u64, "worker".into()));
+                        let (request_dropped_tx, mut request_dropped_rx) = oneshot::channel();
+                        let mut request = Context::new(AddressedRequest::new(
+                            SignalsDrop {
+                                value: 1,
+                                _dropped: DropSignal(Some(request_dropped_tx)),
+                            },
+                            "worker".into(),
+                        ));
                         attach_first_response_guard(
                             &mut request,
                             Arc::new(DropSignal(Some(guard_dropped_tx))),
@@ -1858,6 +1941,9 @@ mod tests {
                             Ok::<_, anyhow::Error>(response)
                         });
                         let connection_info = connection_rx.recv().await.unwrap();
+                        // The frame is sent: the typed request is gone, the guard is not.
+                        assert_eq!(request_dropped_rx.try_recv(), Ok(()));
+                        assert_eq!(guard_dropped_rx.try_recv(), Err(TryRecvError::Empty));
                         let worker_context = Context::with_id_and_metadata(
                             (),
                             context.id().to_string(),

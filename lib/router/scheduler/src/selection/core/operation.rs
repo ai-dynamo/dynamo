@@ -62,14 +62,19 @@ pub enum SelectionAdmission {
     /// Queue admission with a booking the caller owns: its booking handle is
     /// returned armed in [`Selected::booking`].
     Lease { request_id: String },
-    /// Skip queue admission and report the chosen worker's load.
+    /// Skip queue admission and report the chosen worker's load. The caller may route
+    /// to that worker, so the picker may update its state.
     Advisory { request_id: Option<String> },
+    /// Skip queue admission and preview a worker without updating picker state.
+    Preview { request_id: Option<String> },
 }
 
 impl SelectionAdmission {
     pub fn request_id(&self) -> Option<&str> {
         match self {
-            Self::Query { request_id } | Self::Advisory { request_id } => request_id.as_deref(),
+            Self::Query { request_id }
+            | Self::Advisory { request_id }
+            | Self::Preview { request_id } => request_id.as_deref(),
             Self::Book { selection_id }
             | Self::Lease {
                 request_id: selection_id,

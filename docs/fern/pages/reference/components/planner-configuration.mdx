@@ -126,6 +126,12 @@ When `optimization_target` is `throughput`, `latency`, or `load`, the Planner fo
   config, or a list of configs with one `worker_type` each (`prefill`, `decode`, or
   `aggregated`). Available since v1.8.
 
+  For offline deployments with a Hugging Face model ID, [prepare the AISim model cache](mocker-cli-reference.mdx#offline-model-preparation)
+  before starting the SLA Planner. Without the model configuration, the Planner
+  cannot initialize the performance model in `op_level` mode with
+  `fallback_policy: deny`. In `auto` mode, the Planner can fall back to regression
+  and may need varied traffic before it can estimate latency and capacity.
+
   ```yaml
   ais_perf_model:
     - worker_type: prefill

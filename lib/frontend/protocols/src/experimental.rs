@@ -9,4 +9,4 @@
 //! the stable API types. Import each API by name, so that a dependence on it is visible where
 //! it is used.
 
-pub mod actions;
+pub mod frames;

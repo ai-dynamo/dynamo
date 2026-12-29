@@ -560,7 +560,9 @@ impl SharedTcpServer {
         engine_sem: Arc<Semaphore>,
         queue_capacity: usize,
     ) -> Result<()> {
-        use crate::pipeline::network::codec::{TcpResponseMessage, ZeroCopyTcpDecoder};
+        use crate::pipeline::network::codec::{
+            MessageTooLarge, TcpResponseMessage, ZeroCopyTcpDecoder,
+        };
 
         // Create zero-copy decoder with optimized buffer size
         let mut decoder = ZeroCopyTcpDecoder::new();
@@ -586,12 +588,22 @@ impl SharedTcpServer {
                 }
                 Err(e) => {
                     tracing::warn!("Failed to read TCP request: {e}");
-                    // Send error response
-                    let error_response =
-                        TcpResponseMessage::new(Bytes::from(format!("Read error: {}", e)));
-                    if let Ok(encoded) = error_response.encode() {
-                        let _ = response_tx.send(encoded);
+                    if let Some(size) = e
+                        .get_ref()
+                        .and_then(|cause| cause.downcast_ref::<MessageTooLarge>())
+                    {
+                        decoder.drain_frame(&mut read_half, size.total_len).await?;
+                        let prefix = crate::pipeline::network::ACK_REQUEST_TOO_LARGE_PREFIX;
+                        if !send_response(TcpResponseMessage::new(Bytes::from(format!(
+                            "{prefix} {e}"
+                        )))) {
+                            break;
+                        }
+                        continue;
                     }
+                    send_response(TcpResponseMessage::new(Bytes::from(format!(
+                        "Read error: {e}"
+                    ))));
                     return Err(e.into());
                 }
             };
@@ -634,8 +646,6 @@ impl SharedTcpServer {
                 Some(h) => h,
                 None => {
                     tracing::warn!("No handler found for endpoint: {endpoint_path}");
-                    // The client only treats this prefix as a rejection; any other reply is
-                    // read as a success ACK and it waits for a response stream that never opens.
                     let error_response = TcpResponseMessage::new(Bytes::from(format!(
                         "{} unknown endpoint {endpoint_path}",
                         crate::pipeline::network::ACK_UNAVAILABLE_PREFIX
@@ -820,6 +830,7 @@ mod tests {
     use crate::tls_utils::test_certs::self_signed_pair;
     use async_trait::async_trait;
     use std::time::Duration;
+    use tokio::io::AsyncReadExt;
 
     /// Mock handler that simulates slow request processing for testing
     struct SlowMockHandler {
@@ -936,6 +947,100 @@ mod tests {
             .expect("unregister_endpoint should succeed");
 
         tracing::info!("Test passed: unregister_endpoint properly waited for inflight TCP request");
+    }
+
+    fn raw_connection(read_half: BoxRead) -> tokio::io::DuplexStream {
+        let (client_r, server_w) = tokio::io::duplex(1024);
+        let (work_tx, _work_rx) = tokio::sync::mpsc::channel(1);
+        let _conn = tokio::spawn(SharedTcpServer::handle_connection(
+            read_half,
+            Box::new(server_w),
+            Arc::new(DashMap::new()),
+            work_tx,
+            Arc::new(Semaphore::new(1)),
+            1,
+        ));
+        client_r
+    }
+
+    async fn read_reply(client_r: &mut tokio::io::DuplexStream) -> Bytes {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let len = client_r.read_u32().await.unwrap() as usize;
+            let mut data = vec![0u8; len];
+            client_r.read_exact(&mut data).await.unwrap();
+            Bytes::from(data)
+        })
+        .await
+        .expect("worker should reply")
+    }
+
+    /// Frame header: endpoint path, `{}` headers, then the declared payload length.
+    fn request_frame(path: &[u8], payload_len: u32) -> Vec<u8> {
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&(path.len() as u16).to_be_bytes());
+        frame.extend_from_slice(path);
+        frame.extend_from_slice(&2u16.to_be_bytes());
+        frame.extend_from_slice(b"{}");
+        frame.extend_from_slice(&payload_len.to_be_bytes());
+        frame
+    }
+
+    #[tokio::test]
+    async fn large_rejection_preserves_pipelined_requests() {
+        use crate::pipeline::network::{ACK_REQUEST_TOO_LARGE_PREFIX, ACK_UNAVAILABLE_PREFIX};
+
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::large_rejection_preserves_pipelined_requests"
+            ),
+            &[("DYN_TCP_MAX_MESSAGE_SIZE", "4096")],
+        ) {
+            return;
+        }
+
+        let payload_len = 4 * 1024 * 1024;
+        let requests = std::io::Cursor::new(request_frame(b"before", 0))
+            .chain(std::io::Cursor::new(request_frame(b"large", payload_len)))
+            .chain(tokio::io::repeat(0).take(u64::from(payload_len)))
+            .chain(std::io::Cursor::new(request_frame(b"after", 0)));
+        let mut replies = raw_connection(Box::new(requests));
+        // No handlers are registered, so both small frames reach endpoint lookup.
+        assert_eq!(
+            read_reply(&mut replies).await,
+            format!("{ACK_UNAVAILABLE_PREFIX} unknown endpoint before")
+        );
+        assert!(
+            read_reply(&mut replies)
+                .await
+                .starts_with(ACK_REQUEST_TOO_LARGE_PREFIX.as_bytes())
+        );
+        assert_eq!(
+            read_reply(&mut replies).await,
+            format!("{ACK_UNAVAILABLE_PREFIX} unknown endpoint after")
+        );
+    }
+
+    /// Fails every read with `InvalidData`, as a TLS record error does.
+    struct InvalidDataReader;
+
+    impl tokio::io::AsyncRead for InvalidDataReader {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "bad record",
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn other_invalid_data_read_errors_are_not_reported_as_too_large() {
+        let reply = read_reply(&mut raw_connection(Box::new(InvalidDataReader))).await;
+        assert_eq!(&reply[..], b"Read error: bad record");
     }
 
     async fn send_ack(client: &TcpRequestClient, address: &str) -> Bytes {

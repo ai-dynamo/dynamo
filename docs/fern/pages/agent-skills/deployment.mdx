@@ -20,9 +20,11 @@ endpoint," or "My prefill pods are restarting after a rolling update. Find out w
 
 | Skill | Use for |
 | --- | --- |
-| [`dynamo-deploy-recipe`](https://github.com/ai-dynamo/dynamo/tree/main/skills/dynamo-deploy-recipe) | Deploy an assigned DynamoGraphDeployment and verify it with an OpenAI-compatible smoke test. |
+| [`dynamo-deploy-recipe`](https://github.com/ai-dynamo/dynamo/tree/main/skills/dynamo-deploy-recipe) | Deploy an assigned DynamoGraphDeployment (DGD) or start from a standalone DGD YAML file or recipe path. Verify the endpoint with an OpenAI-compatible smoke test. |
+| [`dynamo-find-serving-recipe`](https://github.com/ai-dynamo/dynamo/tree/main/skills/dynamo-find-serving-recipe) | Find a serving configuration for your model, hardware, GPU budget, and workload. Record the source and evidence before deployment. |
 | [`dynamo-interconnect-check`](https://github.com/ai-dynamo/dynamo/tree/main/skills/dynamo-interconnect-check) | Validate NIXL, Unified Communication X (UCX), and NVIDIA Collective Communications Library (NCCL) readiness for disaggregated serving over remote direct memory access (RDMA) or NVLink. |
-| [`dynamo-router-starter`](https://github.com/ai-dynamo/dynamo/tree/main/skills/dynamo-router-starter) | Start or patch round-robin, KV-aware, least-loaded, or device-aware routing and run endpoint checks. |
-| [`dynamo-troubleshoot`](https://github.com/ai-dynamo/dynamo/tree/main/skills/dynamo-troubleshoot) | Diagnose failed or unhealthy deployments, pods, model caches, workers, endpoints, or benchmark jobs. |
+| [`dynamo-profile-with-nsight-operator`](https://github.com/ai-dynamo/dynamo/tree/main/skills/dynamo-profile-with-nsight-operator) | Profile the frontend, router, or workers on Kubernetes with Nsight Systems through Nsight Operator. Verify a report for every profiled pod. |
+| [`dynamo-router-starter`](https://github.com/ai-dynamo/dynamo/tree/main/skills/dynamo-router-starter) | Start or patch round-robin, KV-aware, least-loaded, or `device-aware-weighted` routing and run endpoint checks. |
+| [`dynamo-troubleshoot`](https://github.com/ai-dynamo/dynamo/tree/main/skills/dynamo-troubleshoot) | Collect read-only evidence to diagnose failed or unhealthy deployments, pods, model caches, workers, endpoints, or benchmark jobs. |
 
 </SearchableTable>

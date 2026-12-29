@@ -10,6 +10,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
+use common::shell_quote::shell_quote;
 use common::{FakeWorld, Timing, ms, wait_until};
 use dynamo_ft_controller::round::{FileRoundStore, RoundStore};
 use tokio::io::{AsyncBufReadExt, BufReader, Lines};
@@ -107,8 +108,8 @@ async fn recovers_then_escalates_with_exit_code_3() {
         "3s".to_string(),
         "--escalate-cmd".to_string(),
         format!(
-            "printf '%s|%s' {{world}} {{reason}} > '{}'",
-            marker.display()
+            "printf '%s|%s' {{world}} \"$FT_CONTROLLER_REASON\" > {}",
+            shell_quote(&marker)
         ),
     ]);
     let (mut child, mut lines) = spawn(&args, &log);
@@ -254,6 +255,10 @@ fn bad_arguments_exit_with_code_2() {
         (
             &["--recovery-deadline", "1000000000y"][..],
             "--recovery-deadline",
+        ),
+        (
+            &["--escalate-cmd", "notify {reason}"][..],
+            "FT_CONTROLLER_REASON",
         ),
     ] {
         let output = std::process::Command::new(BINARY)

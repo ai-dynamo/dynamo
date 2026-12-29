@@ -568,4 +568,37 @@ mod tests {
             Args::try_parse_from([&complete[..], &["--session-idle-secs=0"]].concat()).is_err()
         );
     }
+
+    #[test]
+    fn the_store_timeout_defaults_to_at_least_the_request_timeout() {
+        let store_timeout = |extra: &[&str]| {
+            let base = [
+                "global-frontend",
+                "--pool=east/dynamo/blue=qwen@http://blue:8000",
+            ];
+            Args::try_parse_from([&base[..], extra].concat())
+                .unwrap()
+                .affinity
+                .store_timeout_ms()
+        };
+        assert_eq!(store_timeout(&[]).unwrap(), 2_000);
+        // A request timeout set above the default before the store timeout
+        // existed keeps starting.
+        assert_eq!(
+            store_timeout(&["--affinity-timeout-ms=5000"]).unwrap(),
+            5_000
+        );
+        assert_eq!(
+            store_timeout(&["--affinity-store-timeout-ms=300"]).unwrap(),
+            300
+        );
+        // Only an explicit store timeout can be shorter than a request waits.
+        assert!(
+            store_timeout(&[
+                "--affinity-timeout-ms=500",
+                "--affinity-store-timeout-ms=300"
+            ])
+            .is_err()
+        );
+    }
 }
