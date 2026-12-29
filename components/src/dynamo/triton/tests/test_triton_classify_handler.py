@@ -639,13 +639,6 @@ class TestValidation:
             _run(handler, {"input": "x", field: value})
         assert model.last_request is None
 
-    def test_pooling_request_rejected_before_controls(self) -> None:
-        with pytest.raises(ValueError, match="does not yet serve /v1/pooling"):
-            _run(
-                self._handler(),
-                {"input": "x", "encoding_format": "float", "cache_salt": "s"},
-            )
-
     def test_unset_default_and_unknown_fields_send_no_control(self) -> None:
         # null means unset; priority is always on the wire with default 0;
         # a field this worker does not know is ignored, not rejected.

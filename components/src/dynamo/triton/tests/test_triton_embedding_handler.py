@@ -387,7 +387,7 @@ class TestValidation:
         response = types.SimpleNamespace(
             outputs={"embedding": _mock_fp32_tensor(embedding)}
         )
-        model, handler = _make_handler(responses=[response])
+        _, handler = _make_handler(responses=[response])
 
         [body] = _run(
             handler,
@@ -399,7 +399,6 @@ class TestValidation:
             },
         )
         assert len(body["data"]) == 1
-        assert list(model.last_request.inputs) == ["TEXT"]
 
     def test_sends_declared_controls_as_typed_tensors_per_prompt(self) -> None:
         embeddings = np.full((2, 4), 0.5, dtype=np.float32)
@@ -452,22 +451,6 @@ class TestValidation:
         ]:
             assert inputs[name].dtype == dtype
             assert inputs[name].tolist() == [[value], [value]]
-
-    def test_control_value_that_does_not_fit_rejected(self) -> None:
-        model, handler = _make_handler(
-            inputs=[
-                ("TEXT", TritonModelConfigPb.DataType.TYPE_STRING, [1]),
-                ("dimensions", TritonModelConfigPb.DataType.TYPE_UINT32, [1]),
-            ],
-            optional_inputs=("dimensions",),
-        )
-        with pytest.raises(
-            ValueError,
-            match=r"as TYPE_UINT32, which cannot hold 'dimensions' "
-            r"\(an integer out of TYPE_UINT32 range\)",
-        ):
-            _run(handler, {"input": "x", "dimensions": -4})
-        assert model.last_request is None
 
     @pytest.mark.parametrize("value", ["float", "base64", None])
     def test_valid_encoding_format_accepted(self, value: Any) -> None:

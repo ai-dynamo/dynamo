@@ -423,9 +423,10 @@ class DynamoTritonArgGroup(DynamoArgGroup):
             default=None,
             help=(
                 "Explicit input tensor name for --task classify. Omit to "
-                "auto-detect the sole TYPE_STRING input in the model's "
-                "config.pbtxt; required when the model declares more than "
-                "one BYTES input."
+                "auto-detect the text input in the model's config.pbtxt: "
+                "the sole TYPE_STRING input or, when there are several, the "
+                "sole required one (the optional ones are request controls). "
+                "Required when neither rule finds exactly one input."
             ),
         )
         add_argument(
@@ -447,9 +448,10 @@ class DynamoTritonArgGroup(DynamoArgGroup):
             default=None,
             help=(
                 "Explicit input tensor name for --task embeddings. Omit to "
-                "auto-detect the sole TYPE_STRING input in the model's "
-                "config.pbtxt; required when the model declares more than "
-                "one BYTES input."
+                "auto-detect the text input in the model's config.pbtxt: "
+                "the sole TYPE_STRING input or, when there are several, the "
+                "sole required one (the optional ones are request controls). "
+                "Required when neither rule finds exactly one input."
             ),
         )
         add_argument(
