@@ -80,7 +80,6 @@ targets:
   - tp1
   - nvfp4
   - fp8-kv-cache
-  - kv-aware-routing
   - mtp-speculative-decoding
   - cpu-kv-offload
   workload:
@@ -94,7 +93,7 @@ targets:
     patch: recipes/gemma4-31b/trtllm/agg-gb300-agentic/perf-patch.yaml
   expected_performance:
     available: true
-    summary: 1,404.48 output tok/s/GPU, 51.03 user output tok/s p50, TTFT p50 4,202.52 ms at concurrency 272 over 8 TP1 workers (3,411 valid, 130 context rejections)
+    summary: 1,404.48 output tok/s/GPU, 51.03 user output tok/s p50, TTFT p50 4,202.52 ms at concurrency 272 over 8 TP1 workers without worker KV events (3,411 valid, 130 context rejections)
 - id: agg-h200-agentic
   recommended: true
   hardware:

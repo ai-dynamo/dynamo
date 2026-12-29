@@ -11,7 +11,7 @@ import { RecipeStyles } from "@/components/RecipeStyles";
 
 The community GB300 recipe runs TensorRT-LLM 1.4.0rc5 on eight GPUs with Dynamo 1.8.0. It uses the NVFP4 checkpoint, FP8 KV cache and multi-token prediction (MTP) with three draft tokens. The [agentic replay](#expected-performance) met both median targets at concurrency 272 on valid responses.
 
-The B200, GB200 and H200 open-source recipes use TensorRT-LLM. B200 and GB200 use NVFP4 with FP8 KV cache and MTP. H200 uses BF16. All targets use KV-aware routing and CPU KV-cache offload.
+The B200, GB200 and H200 open-source recipes use TensorRT-LLM. B200 and GB200 use NVFP4 with FP8 KV cache and MTP. H200 uses BF16. All targets use CPU KV-cache offload. On GB300 the frontend uses the KV router, and workers reuse cached prefixes locally without publishing cache events.
 
 The **H200 Certified** target serves the BF16 checkpoint on vLLM with the same shape as the open-source H200 target. It uses only [Dynamo Enterprise Support](../../enterprise/overview.mdx) images pinned to release 1.8.0, and NIM Factory certified it.
 
@@ -51,7 +51,7 @@ Select a GPU to see its deployment commands. Run them from the repository root.
 <span><b>Checkpoint</b> nvidia/Gemma-4-31B-IT-NVFP4 + google/gemma-4-31B-it-assistant</span>
 <span><b>Precision</b> NVFP4 weights + FP8 KV cache</span>
 <span><b>GPUs</b> 8x GB300, 8 TP1 workers</span>
-<span><b>Routing</b> KV-aware</span>
+<span><b>Routing</b> KV router without worker events</span>
 <span><b>Context</b> 262,144 tokens</span>
 </div>
 <div className="dynamo-target-picker-summary" data-sku="h200">
@@ -431,7 +431,7 @@ Measured on the 15% agentic trace subset. System throughput is per-GPU output to
 </table>
 </div>
 
-The GB300 row shows the confirmation run. AIPerf recorded 3,411 valid responses and 130 HTTP 400 rejections above the 262,144-token context limit. The uncapped replay met both targets on valid responses, with median time to first token below 5 seconds and median generation of at least 50 tokens/s/user. See [both runs and the higher load](https://github.com/ai-dynamo/dynamo/blob/main/recipes/gemma4-31b/perf/README.md#gb300-tensorrt-llm-results) for request counts and the measured deployment layout.
+The GB300 row shows the confirmation run without worker KV events. AIPerf recorded 3,411 valid responses and 130 HTTP 400 rejections above the 262,144-token context limit. The uncapped replay met both targets on valid responses, with median time to first token below 5 seconds and median generation of at least 50 tokens/s/user. With worker KV events enabled at the same concurrency, median TTFT rose to 6,473.60 ms. See [the replay results and routing comparison](https://github.com/ai-dynamo/dynamo/blob/main/recipes/gemma4-31b/perf/README.md#gb300-tensorrt-llm-results) for request counts and the measured deployment layout.
 
 The H200 Certified row comes from NIM Factory release candidate `01MA1GVX79WM0F7BZC2J4PBKVG` on the 1.8.0-rc.9 vLLM runtime image. The run capped input at the 262,144-token context length; 1 of 3,541 requests failed.
 
@@ -448,7 +448,7 @@ The B200 and GB200 targets serve the model on TensorRT-LLM with KV-aware routing
 <tr><th>Framework</th><td data-highlight-sku="b200">TensorRT-LLM</td><td data-highlight-sku="gb200">TensorRT-LLM</td><td data-highlight-sku="gb300">TensorRT-LLM</td><td data-highlight-sku="h200">TensorRT-LLM</td><td data-highlight-sku="h200-certified">vLLM</td></tr>
 <tr><th>Precision</th><td data-highlight-sku="b200">NVFP4 + FP8 KV</td><td data-highlight-sku="gb200">NVFP4 + FP8 KV</td><td data-highlight-sku="gb300">NVFP4 + FP8 KV</td><td data-highlight-sku="h200">BF16 + 16-bit KV</td><td data-highlight-sku="h200-certified">BF16 + 16-bit KV</td></tr>
 <tr><th>Parallelism</th><td data-highlight-sku="b200">TP1</td><td data-highlight-sku="gb200">TP1</td><td data-highlight-sku="gb300">TP1</td><td data-highlight-sku="h200">TP4</td><td data-highlight-sku="h200-certified">TP4</td></tr>
-<tr><th>Routing</th><td data-highlight-sku="b200">KV-aware</td><td data-highlight-sku="gb200">KV-aware</td><td data-highlight-sku="gb300">KV-aware</td><td data-highlight-sku="h200">KV-aware</td><td data-highlight-sku="h200-certified">KV-aware</td></tr>
+<tr><th>Routing</th><td data-highlight-sku="b200">KV-aware</td><td data-highlight-sku="gb200">KV-aware</td><td data-highlight-sku="gb300">KV router without worker events</td><td data-highlight-sku="h200">KV-aware</td><td data-highlight-sku="h200-certified">KV-aware</td></tr>
 <tr><th>Speculative decoding</th><td data-highlight-sku="b200">EAGLE-style MTP</td><td data-highlight-sku="gb200">EAGLE-style MTP</td><td data-highlight-sku="gb300">MTP (3 draft tokens)</td><td data-highlight-sku="h200">Not enabled; not yet verified</td><td data-highlight-sku="h200-certified">Not enabled</td></tr>
 <tr><th>Context length</th><td data-highlight-sku="b200">256K</td><td data-highlight-sku="gb200">256K</td><td data-highlight-sku="gb300">256K</td><td data-highlight-sku="h200">256K</td><td data-highlight-sku="h200-certified">256K</td></tr>
 <tr><th>KV cache offloading</th><td data-highlight-sku="b200">TensorRT-LLM managed</td><td data-highlight-sku="gb200">TensorRT-LLM managed</td><td data-highlight-sku="gb300">128 GiB CPU per worker</td><td data-highlight-sku="h200">TensorRT-LLM managed</td><td data-highlight-sku="h200-certified">256 GiB CPU per worker</td></tr>
