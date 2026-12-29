@@ -59,7 +59,12 @@ pub(super) fn terminal(
 }
 
 pub(super) fn configure_selection(selected: &mut SystemOneExecutionSelection) {
-    selected.backend = ScoringBackend::Vllm;
+    let dynamo_discovery::DecisionEngine::DynamoFrontend { backend, .. } = &mut selected.engine
+    else {
+        panic!("expected frontend scoring engine");
+    };
+    *backend = ScoringBackend::Vllm;
+    selected.capabilities = ScoringBackend::Vllm.decision_capabilities();
     selected.card.runtime_config.max_num_seqs = Some(1);
     selected.card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated);
     selected
@@ -74,6 +79,68 @@ pub(super) fn configure_selection(selected: &mut SystemOneExecutionSelection) {
         .runtime_config
         .runtime_data
         .insert("vllm_causal_decision_v1".into(), true.into());
+}
+
+#[test]
+#[serial_test::serial]
+fn readiness_requires_public_generate_only_for_a_matching_format() {
+    use super::super::super::service_v2::{
+        HttpService, SGLANG_ENABLE_GENERATE_ENV, VLLM_ENABLE_INFERENCE_V1_GENERATE_ENV,
+    };
+    use dynamo_model_card::{endpoint_type::EndpointType, frontend_config::FrontendApiConfig};
+
+    dynamo_generate_format::test_formats::install();
+    for vllm_generate in [None, Some("1")] {
+        temp_env::with_vars(
+            [
+                (dynamo_generate_format::FORMAT_ENV, None),
+                (SGLANG_ENABLE_GENERATE_ENV, Some("1")),
+                (VLLM_ENABLE_INFERENCE_V1_GENERATE_ENV, vllm_generate),
+            ],
+            || {
+                let mut config = FrontendApiConfig::default();
+                config.set_systemone_enabled(true);
+                let service = HttpService::builder()
+                    .frontend_api_config(config)
+                    .build()
+                    .unwrap();
+                let state = service.state_clone();
+                let mut selected = selection(TestEngine::new(EngineBehavior::Success));
+                configure_selection(&mut selected);
+                let mut workers = dynamo_discovery::WorkerSet::new(
+                    "worker".into(),
+                    "worker".into(),
+                    selected.card,
+                );
+                let dynamo_discovery::DecisionEngine::DynamoFrontend {
+                    engine,
+                    preprocessor,
+                    ..
+                } = selected.engine
+                else {
+                    panic!("expected frontend decision engine");
+                };
+                workers.set_generate_engine(engine);
+                workers.set_systemone_preprocessor(preprocessor);
+                assert!(workers.has_decision_engine() && workers.live_worker_count() > 0);
+                assert!(
+                    state
+                        .manager()
+                        .add_worker_set("test-model", "worker", workers)
+                );
+
+                let model = state.manager().get_model("test-model").unwrap();
+                assert!(state.model_http_routes_ready(&model));
+                service
+                    .enable_model_endpoint(EndpointType::Generate, false)
+                    .unwrap();
+                assert_eq!(
+                    state.model_http_routes_ready(&model),
+                    vllm_generate.is_none()
+                );
+            },
+        );
+    }
 }
 
 #[tokio::test]
@@ -103,8 +170,16 @@ async fn mixed_profiles_route_the_whole_request_before_admission() {
         assert_eq!(selected.card.systemone_backend(), Some(backend));
         let mut workers =
             dynamo_discovery::WorkerSet::new(namespace.into(), namespace.into(), selected.card);
-        workers.set_generate_engine(selected.engine);
-        workers.set_systemone_preprocessor(selected.preprocessor);
+        let dynamo_discovery::DecisionEngine::DynamoFrontend {
+            engine: selected_engine,
+            preprocessor,
+            ..
+        } = selected.engine
+        else {
+            panic!("expected frontend decision engine");
+        };
+        workers.set_generate_engine(selected_engine);
+        workers.set_systemone_preprocessor(preprocessor);
         let (members, receiver) = tokio::sync::watch::channel(vec![41]);
         workers.set_instance_watcher(receiver);
         assert!(
@@ -158,11 +233,13 @@ async fn mixed_profiles_route_the_whole_request_before_admission() {
             if expected == dynamo_error::http::overload_status_code() {
                 let selected = state
                     .manager()
-                    .get_systemone_execution_selection("public-model", candidates)
+                    .get_systemone_execution_selection("public-model", |caps| {
+                        candidates <= caps.max_candidates
+                    })
                     .unwrap();
                 assert_eq!(selected.canonical_model, "test-model");
                 assert_eq!(
-                    selected.backend,
+                    selected.execution().scoring_backend().unwrap(),
                     if sglang_live {
                         ScoringBackend::Sglang
                     } else {
@@ -201,8 +278,16 @@ async fn candidate_limit_is_reported_and_rejected_before_admission() {
     configure_selection(&mut selected);
     let mut workers =
         dynamo_discovery::WorkerSet::new("worker".into(), "worker".into(), selected.card);
-    workers.set_generate_engine(selected.engine);
-    workers.set_systemone_preprocessor(selected.preprocessor);
+    let dynamo_discovery::DecisionEngine::DynamoFrontend {
+        engine: selected_engine,
+        preprocessor,
+        ..
+    } = selected.engine
+    else {
+        panic!("expected frontend decision engine");
+    };
+    workers.set_generate_engine(selected_engine);
+    workers.set_systemone_preprocessor(preprocessor);
     let (_members, receiver) = tokio::sync::watch::channel(vec![41]);
     workers.set_instance_watcher(receiver);
     assert!(
@@ -212,7 +297,7 @@ async fn candidate_limit_is_reported_and_rejected_before_admission() {
     );
     let capabilities = state
         .manager()
-        .get_systemone_execution_selection("test-model", 2)
+        .get_systemone_execution_selection("test-model", |caps| caps.max_candidates >= 2)
         .unwrap()
         .decision_capabilities();
     assert_eq!(capabilities.max_candidates, 26);
@@ -277,7 +362,7 @@ async fn run_causal(
     let branches = (0..3).map(prepared_branch).collect();
     let response = dispatch(
         selected,
-        branches,
+        PreparedDecision::DynamoFrontend(branches),
         "request".into(),
         Context::new(()).context(),
         Arc::new(Semaphore::new(3))

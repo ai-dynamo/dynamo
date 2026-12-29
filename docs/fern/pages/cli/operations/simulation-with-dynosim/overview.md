@@ -44,13 +44,7 @@ not required.
 
 ## Workflow
 
-```mermaid
-flowchart LR
-    W["Workload trace or synthetic workload"] --> R["aisimulate predict"]
-    R --> S["aisimulate recommend"]
-    S --> C["Candidate configs"]
-    C --> G["Real-GPU validation"]
-```
+![A workload trace or synthetic workload goes into aisimulate predict, which runs one configuration to check the workload shape and engine configuration. aisimulate recommend then searches parallelism, worker split, router settings, SLO constraints and GPU budget, and returns a shortlist of candidate configurations. You validate the shortlist with AIPerf on real GPUs before production rollout.](../../../../assets/img/simulation-dynosim-workflow.svg)
 
 Start with `aisimulate predict --stack dynamo` to verify the workload shape and engine configuration.
 Use `aisimulate recommend --stack dynamo` to search the design space. Launch live Mocker workers

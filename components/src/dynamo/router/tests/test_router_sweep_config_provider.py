@@ -360,16 +360,15 @@ def test_public_router_ais_load_model_reaches_runtime_config() -> None:
     assert hook_config["router_config"]["router_prefill_load_model"] == "ais"
     from aisim_core.sdk import ForwardPassPerfModelConfig
 
-    assert (
-        hook_config["ais_perf_config"]
-        == ForwardPassPerfModelConfig(
-            backend="vllm",
-            system="h200_sxm",
-            model="example/model",
-            backend_version="0.11.0",
-            worker_type="aggregated",
-        ).to_dict()
-    )
+    expected = ForwardPassPerfModelConfig(
+        backend="vllm",
+        system="h200_sxm",
+        model="example/model",
+        backend_version="0.11.0",
+        worker_type="aggregated",
+    ).to_dict(resolve_systems_paths=False)
+    expected["systems_paths"] = []
+    assert hook_config["ais_perf_config"] == expected
 
 
 @pytest.mark.parametrize("nested_path", [None, "matching", "conflicting"])

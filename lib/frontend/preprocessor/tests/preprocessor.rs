@@ -58,6 +58,71 @@ fn inkling_model_type_selects_native_formatter_with_compact_tools() {
     assert_eq!(declaration, serde_json::to_string(&tools).unwrap());
 }
 
+/// Qwen/Qwen2-Audio-7B-Instruct's template joins `message['content']` with `+`,
+/// so an audio-plus-text list must arrive as one string with an audio span per clip.
+#[test]
+fn qwen2_audio_model_type_renders_audio_placeholders() {
+    const TEMPLATE: &str = "{% for message in messages %}{% if loop.first and messages[0]['role'] != 'system' %}{{ '<|im_start|>system\\nYou are a helpful assistant.<|im_end|>\\n' }}{% endif %}{{'<|im_start|>' + message['role'] + '\\n' + message['content'] + '<|im_end|>' + '\\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\\n' }}{% endif %}";
+    const SYSTEM: &str = "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n";
+    const PROMPT: &str = "Transcribe the speech. Output only the spoken words.";
+
+    let model_dir = tempfile::tempdir().unwrap();
+    let source = std::path::Path::new("../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct");
+    for filename in [
+        "config.json",
+        "generation_config.json",
+        "tokenizer_config.json",
+        "tokenizer.json",
+    ] {
+        std::fs::copy(source.join(filename), model_dir.path().join(filename)).unwrap();
+    }
+    for (filename, key, value) in [
+        ("config.json", "model_type", "qwen2_audio"),
+        ("tokenizer_config.json", "chat_template", TEMPLATE),
+    ] {
+        let path = model_dir.path().join(filename);
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        json[key] = serde_json::json!(value);
+        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+    }
+
+    let mdc = ModelDeploymentCard::load_from_disk(model_dir.path(), None).unwrap();
+    let PromptFormatter::OAI(formatter) = prompt_formatter_from_mdc(&mdc).unwrap();
+    let render = |content: serde_json::Value| {
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "Qwen/Qwen2-Audio-7B-Instruct",
+            "messages": [{"role": "user", "content": content}],
+        }))
+        .unwrap();
+        formatter.render(&request).unwrap()
+    };
+    let audio = |n: u32| {
+        serde_json::json!({
+            "type": "audio_url",
+            "audio_url": {"url": format!("http://127.0.0.1:18080/speech{n}.wav")}
+        })
+    };
+    let text = serde_json::json!({"type": "text", "text": PROMPT});
+
+    assert_eq!(
+        render(serde_json::json!([audio(1), text])),
+        format!(
+            "{SYSTEM}<|im_start|>user\nAudio 1: <|audio_bos|><|AUDIO|><|audio_eos|>\n{PROMPT}<|im_end|>\n<|im_start|>assistant\n"
+        )
+    );
+    assert_eq!(
+        render(serde_json::json!([audio(1), audio(2), text])),
+        format!(
+            "{SYSTEM}<|im_start|>user\nAudio 1: <|audio_bos|><|AUDIO|><|audio_eos|>\nAudio 2: <|audio_bos|><|AUDIO|><|audio_eos|>\n{PROMPT}<|im_end|>\n<|im_start|>assistant\n"
+        )
+    );
+    assert_eq!(
+        render(serde_json::json!(PROMPT)),
+        format!("{SYSTEM}<|im_start|>user\n{PROMPT}<|im_end|>\n<|im_start|>assistant\n")
+    );
+}
+
 /// Gets the HF_TOKEN environment variable if it exists and is not empty.
 ///
 /// These tests require a Hugging Face token to be set in the environment variable `HF_TOKEN`.

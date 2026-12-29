@@ -21,6 +21,7 @@
  */
 
 import { RELEASES, RELEASE_STATS } from "./releases.data";
+import { VersionedLink } from "./VersionedLink";
 
 const RH_CSS = `
 .dynref-rh-header {
@@ -150,7 +151,7 @@ export function ReleaseHeader(props: { version: string }) {
       label: "Breaking changes",
       value: stats.breaking,
       amber: true,
-      href: `/dynamo/dev/reference/releases/deprecations#${versionAnchor}`,
+      href: `/dynamo/reference/releases/deprecations#${versionAnchor}`,
     });
     tiles.push({
       label: "Known issues",
@@ -158,7 +159,7 @@ export function ReleaseHeader(props: { version: string }) {
       amber: true,
       href:
         stats.knownIssues > 0
-          ? `/dynamo/dev/reference/releases/known-issues#${versionAnchor}`
+          ? `/dynamo/reference/releases/known-issues#${versionAnchor}`
           : undefined,
     });
   }
@@ -182,9 +183,9 @@ export function ReleaseHeader(props: { version: string }) {
                 GitHub &#8599;
               </a>
             )}
-            <a className="dynref-rh-link" href="/dynamo/dev/reference/release-artifacts">
+            <VersionedLink className="dynref-rh-link" href="/dynamo/reference/release-artifacts">
               Artifacts
-            </a>
+            </VersionedLink>
           </div>
         </div>
 
@@ -200,9 +201,9 @@ export function ReleaseHeader(props: { version: string }) {
               </>
             );
             return tile.href ? (
-              <a className="dynref-rh-tile" href={tile.href} key={tile.label}>
+              <VersionedLink className="dynref-rh-tile" href={tile.href} key={tile.label}>
                 {body}
-              </a>
+              </VersionedLink>
             ) : (
               <div className="dynref-rh-tile" key={tile.label}>
                 {body}

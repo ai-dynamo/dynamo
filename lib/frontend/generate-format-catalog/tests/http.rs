@@ -58,6 +58,7 @@ async fn respond(
     mut headers: HeaderMap,
 ) -> Response {
     let mut card = dynamo_model_card::model_card::ModelDeploymentCard::with_name_only("test-model");
+    card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated);
     card.runtime_config
         .runtime_data
         .insert(format.capability().into(), Value::Bool(true));
@@ -389,6 +390,7 @@ async fn overlapping_public_ids_have_independent_cancellation_contexts() {
     let format = sglang();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut card = dynamo_model_card::model_card::ModelDeploymentCard::with_name_only("test-model");
+    card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated);
     card.runtime_config
         .runtime_data
         .insert(format.capability().into(), Value::Bool(true));
@@ -538,6 +540,7 @@ async fn concurrent_requests_sharing_a_client_id_get_their_own_output() {
         let state = state();
         let mut card =
             dynamo_model_card::model_card::ModelDeploymentCard::with_name_only("test-model");
+        card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated);
         card.runtime_config
             .runtime_data
             .insert(format.capability().into(), Value::Bool(true));

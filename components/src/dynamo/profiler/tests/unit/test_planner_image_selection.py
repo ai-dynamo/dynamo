@@ -200,6 +200,21 @@ def test_add_planner_to_config_uses_planner_image_and_entrypoint():
     assert "scalingAdapter" not in planner
 
 
+def test_injected_planner_reads_the_optional_hf_token_secret():
+    """AISim in the planner can download data from Hugging Face."""
+    image = "nvcr.io/nvidia/ai-dynamo/dynamo-planner:1.2.3"
+    dgdr = _make_dgdr(image)
+    config = _base_dgd_config(image)
+    add_planner_to_config(dgdr, config)
+
+    result = assemble_final_config(dgdr, ProfilerOperationalConfig(), config)
+
+    planner = _main_container(_component_map(result)["Planner"])
+    assert planner["envFrom"] == [
+        {"secretRef": {"name": "hf-token-secret", "optional": True}}
+    ]
+
+
 def test_assemble_final_config_applies_runtime_version_override():
     image = "nvcr.io/nvidia/ai-dynamo/dynamo-planner:custom"
     dgdr = _make_dgdr(image, runtime_version_override="1.2.3")

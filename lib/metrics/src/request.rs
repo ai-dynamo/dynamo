@@ -1545,17 +1545,37 @@ impl Metrics {
         input_tokens: usize,
         candidate_ids: usize,
     ) {
-        for (histogram, count) in [
-            (&self.systemone.questions, questions),
-            (&self.systemone.input_tokens, input_tokens),
-            (&self.systemone.candidate_ids, candidate_ids),
-        ] {
-            histogram.with_label_values(&[model]).observe(count as f64);
-        }
+        self.observe_systemone_admission(model, questions);
+        self.observe_systemone_tokens(model, input_tokens, Some(candidate_ids));
+    }
+
+    pub fn observe_systemone_admission(&self, model: &str, questions: usize) {
+        self.systemone
+            .questions
+            .with_label_values(&[model])
+            .observe(questions as f64);
         self.systemone
             .admitted_branches
             .with_label_values(&[model])
             .inc_by(questions as u64);
+    }
+
+    pub fn observe_systemone_tokens(
+        &self,
+        model: &str,
+        input_tokens: usize,
+        candidate_ids: Option<usize>,
+    ) {
+        self.systemone
+            .input_tokens
+            .with_label_values(&[model])
+            .observe(input_tokens as f64);
+        if let Some(candidate_ids) = candidate_ids {
+            self.systemone
+                .candidate_ids
+                .with_label_values(&[model])
+                .observe(candidate_ids as f64);
+        }
     }
 
     pub fn observe_systemone_branch(&self, model: &str, cached_tokens: usize) {
@@ -4348,6 +4368,28 @@ mod tests {
             collector.decode_worker_type.as_deref(),
             Some("decode-first")
         );
+    }
+
+    #[test]
+    fn systemone_token_metrics_distinguish_unknown_from_zero_candidates() {
+        for (candidate_ids, expected_count, expected_sum) in
+            [(None, 0, 0.0), (Some(0), 1, 0.0), (Some(3), 1, 3.0)]
+        {
+            let metrics = Metrics::new();
+            metrics.observe_systemone_tokens("served-model", 12, candidate_ids);
+            let input = metrics
+                .systemone
+                .input_tokens
+                .with_label_values(&["served-model"]);
+            assert_eq!(input.get_sample_count(), 1);
+            assert_eq!(input.get_sample_sum(), 12.0);
+            let candidates = metrics
+                .systemone
+                .candidate_ids
+                .with_label_values(&["served-model"]);
+            assert_eq!(candidates.get_sample_count(), expected_count);
+            assert_eq!(candidates.get_sample_sum(), expected_sum);
+        }
     }
 
     #[test]

@@ -1,0 +1,337 @@
+{
+  "schema_version": 1,
+  "description": "Reactive settings for each case, merged into backend.autoscalers[0].config by scripts/prepare_comparison.py after the pool bounds of the resource policy. An empty mapping keeps the adapter's defaults. Each mapping was selected for its case by goodput per GPU on that case (in-sample) on AISimulate 0.15.0.dev202611230000000114.",
+  "cases": {
+    "A-HT-L01": {
+      "agg_queue_down": 1,
+      "agg_queue_up": 1,
+      "poll_interval_s": 1.0
+    },
+    "A-HT-L02": {
+      "agg_queue_down": 1,
+      "agg_queue_up": 1
+    },
+    "A-HT-L03": {
+      "agg_queue_down": 0,
+      "agg_queue_up": 4,
+      "poll_interval_s": 300.0
+    },
+    "A-HT-L04": {
+      "agg_queue_down": 0,
+      "agg_queue_up": 2
+    },
+    "A-HT-L05": {
+      "agg_queue_down": 1,
+      "agg_queue_up": 1,
+      "poll_interval_s": 600.0
+    },
+    "A-HT-S01": {
+      "agg_queue_down": 1,
+      "agg_queue_up": 1,
+      "poll_interval_s": 3.0
+    },
+    "A-HT-S02": {
+      "agg_queue_down": 1,
+      "agg_queue_up": 1,
+      "poll_interval_s": 600.0
+    },
+    "A-HT-S03": {
+      "agg_queue_down": 0,
+      "agg_queue_up": 6,
+      "poll_interval_s": 300.0
+    },
+    "A-HT-S04": {
+      "agg_queue_down": 1,
+      "agg_queue_up": 6,
+      "poll_interval_s": 5.0
+    },
+    "A-HT-S05": {
+      "agg_queue_down": 0,
+      "agg_queue_up": 3,
+      "poll_interval_s": 60.0
+    },
+    "A-HT-S06": {
+      "agg_queue_down": 0,
+      "agg_queue_up": 4
+    },
+    "A-HT-S07": {
+      "agg_queue_down": 0,
+      "agg_queue_up": 8,
+      "poll_interval_s": 2.0
+    },
+    "A-HT-S08": {
+      "agg_queue_down": 0,
+      "agg_queue_up": 1000000000
+    },
+    "A-HT-S09": {
+      "agg_queue_down": 0,
+      "agg_queue_up": 6,
+      "poll_interval_s": 5.0
+    },
+    "A-HT-S10": {
+      "agg_queue_down": 1,
+      "agg_queue_up": 3,
+      "poll_interval_s": 5.0
+    },
+    "A-LC-L01": {
+      "agg_queue_down": 1,
+      "agg_queue_up": 1,
+      "poll_interval_s": 1.0,
+      "step": 4
+    },
+    "A-LC-L02": {
+      "agg_queue_down": 1,
+      "agg_queue_up": 4,
+      "poll_interval_s": 5.0
+    },
+    "A-LC-L03": {
+      "agg_queue_down": 0,
+      "agg_queue_up": 2,
+      "poll_interval_s": 60.0
+    },
+    "A-LC-L04": {
+      "agg_queue_down": 1,
+      "agg_queue_up": 1,
+      "poll_interval_s": 120.0
+    },
+    "A-LC-L05": {
+      "agg_queue_down": 0,
+      "agg_queue_up": 1000000000
+    },
+    "A-LC-S01": {
+      "agg_queue_down": 0,
+      "agg_queue_up": 1000000000
+    },
+    "A-LC-S02": {
+      "agg_queue_down": 1,
+      "agg_queue_up": 1,
+      "poll_interval_s": 1.0
+    },
+    "A-LC-S03": {
+      "agg_queue_down": 0,
+      "agg_queue_up": 2,
+      "poll_interval_s": 300.0
+    },
+    "A-LC-S04": {
+      "agg_queue_down": 1,
+      "agg_queue_up": 1,
+      "poll_interval_s": 60.0,
+      "step": 4
+    },
+    "A-LC-S05": {
+      "agg_queue_down": 0,
+      "agg_queue_up": 1000000000
+    },
+    "A-LC-S06": {
+      "agg_queue_down": 0,
+      "agg_queue_up": 1,
+      "poll_interval_s": 300.0
+    },
+    "A-LC-S07": {
+      "agg_queue_down": 0,
+      "agg_queue_up": 1000000000
+    },
+    "A-LC-S08": {
+      "agg_queue_down": 0,
+      "agg_queue_up": 1000000000
+    },
+    "A-LC-S09": {
+      "agg_queue_down": 0,
+      "agg_queue_up": 1000000000
+    },
+    "A-LC-S10": {
+      "agg_queue_down": 1000000000,
+      "agg_queue_up": 1000000000,
+      "step": 32
+    },
+    "D-HT-L01": {
+      "decode_kv_down": 0.0,
+      "decode_kv_up": 1.0,
+      "poll_interval_s": 5.0,
+      "prefill_queue_down": 1,
+      "prefill_queue_up": 2
+    },
+    "D-HT-L02": {
+      "decode_kv_down": 0.03,
+      "decode_kv_up": 0.3,
+      "prefill_queue_down": 1,
+      "prefill_queue_up": 64
+    },
+    "D-HT-L03": {
+      "decode_kv_down": 0.0,
+      "decode_kv_up": 1.0,
+      "poll_interval_s": 5.0,
+      "prefill_queue_down": 1,
+      "prefill_queue_up": 2
+    },
+    "D-HT-L04": {
+      "prefill_queue_down": 1,
+      "prefill_queue_up": 96
+    },
+    "D-HT-L05": {
+      "prefill_queue_down": 0,
+      "prefill_queue_up": 1000000000
+    },
+    "D-HT-S01": {
+      "decode_kv_down": 0.0,
+      "decode_kv_up": 1.0,
+      "poll_interval_s": 2.0,
+      "prefill_queue_down": 1,
+      "prefill_queue_up": 16
+    },
+    "D-HT-S02": {
+      "decode_kv_down": 0.0,
+      "decode_kv_up": 1.0,
+      "poll_interval_s": 5.0,
+      "prefill_queue_down": 1,
+      "prefill_queue_up": 12
+    },
+    "D-HT-S03": {
+      "decode_kv_down": 0.0,
+      "decode_kv_up": 1.0,
+      "prefill_queue_down": 0,
+      "prefill_queue_up": 64
+    },
+    "D-HT-S04": {
+      "decode_kv_down": 0.0,
+      "decode_kv_up": 1.0,
+      "poll_interval_s": 5.0,
+      "prefill_queue_down": 1,
+      "prefill_queue_up": 64
+    },
+    "D-HT-S05": {
+      "decode_kv_down": 0.0,
+      "decode_kv_up": 1.0,
+      "poll_interval_s": 60.0,
+      "prefill_queue_down": 1,
+      "prefill_queue_up": 16
+    },
+    "D-HT-S06": {
+      "decode_kv_down": 0.0,
+      "decode_kv_up": 1.0,
+      "prefill_queue_down": 0,
+      "prefill_queue_up": 8
+    },
+    "D-HT-S07": {
+      "decode_kv_down": 0.0,
+      "decode_kv_up": 1.0,
+      "prefill_queue_down": 1,
+      "prefill_queue_up": 32,
+      "step": 2
+    },
+    "D-HT-S08": {
+      "decode_kv_down": 0.0,
+      "decode_kv_up": 1.0,
+      "prefill_queue_down": 0,
+      "prefill_queue_up": 1000000000
+    },
+    "D-HT-S09": {
+      "decode_kv_down": 0.0,
+      "decode_kv_up": 1.0,
+      "poll_interval_s": 5.0,
+      "prefill_queue_down": 1,
+      "prefill_queue_up": 24
+    },
+    "D-HT-S10": {
+      "prefill_queue_down": 1,
+      "prefill_queue_up": 128
+    },
+    "D-LC-L01": {
+      "decode_kv_down": 0.0001,
+      "decode_kv_up": 0.0005,
+      "prefill_queue_down": 0,
+      "prefill_queue_up": 1000000000
+    },
+    "D-LC-L02": {
+      "decode_kv_down": 0.0,
+      "decode_kv_up": 1.0,
+      "poll_interval_s": 5.0,
+      "prefill_queue_down": 1,
+      "prefill_queue_up": 2
+    },
+    "D-LC-L03": {
+      "decode_kv_down": 0.001,
+      "decode_kv_up": 0.005,
+      "prefill_queue_down": 0,
+      "prefill_queue_up": 1000000000
+    },
+    "D-LC-L04": {
+      "decode_kv_down": 0.001,
+      "decode_kv_up": 0.01,
+      "prefill_queue_down": 0,
+      "prefill_queue_up": 1000000000
+    },
+    "D-LC-L05": {
+      "decode_kv_down": 0.001,
+      "decode_kv_up": 0.01,
+      "poll_interval_s": 5.0,
+      "prefill_queue_down": 0,
+      "prefill_queue_up": 1000000000
+    },
+    "D-LC-S01": {
+      "decode_kv_down": 0.0003,
+      "decode_kv_up": 0.001,
+      "prefill_queue_down": 1,
+      "prefill_queue_up": 16
+    },
+    "D-LC-S02": {
+      "decode_kv_down": 0.0,
+      "decode_kv_up": 1.0,
+      "prefill_queue_down": 0,
+      "prefill_queue_up": 8
+    },
+    "D-LC-S03": {
+      "decode_kv_down": 0.0003,
+      "decode_kv_up": 0.001,
+      "prefill_queue_down": 1,
+      "prefill_queue_up": 16
+    },
+    "D-LC-S04": {
+      "decode_kv_down": 0.0001,
+      "decode_kv_up": 0.0005,
+      "prefill_queue_down": 0,
+      "prefill_queue_up": 1000000000
+    },
+    "D-LC-S05": {
+      "decode_kv_down": 0.0,
+      "decode_kv_up": 0.003,
+      "poll_interval_s": 5.0,
+      "prefill_queue_down": 0,
+      "prefill_queue_up": 1000000000
+    },
+    "D-LC-S06": {
+      "decode_kv_down": 0.001,
+      "decode_kv_up": 0.005,
+      "poll_interval_s": 5.0,
+      "prefill_queue_down": 0,
+      "prefill_queue_up": 1000000000
+    },
+    "D-LC-S07": {
+      "decode_kv_down": 0.001,
+      "decode_kv_up": 0.005,
+      "prefill_queue_down": 1,
+      "prefill_queue_up": 16
+    },
+    "D-LC-S08": {
+      "decode_kv_down": 0.0,
+      "decode_kv_up": 1.0,
+      "poll_interval_s": 2.0,
+      "prefill_queue_down": 1,
+      "prefill_queue_up": 8
+    },
+    "D-LC-S09": {
+      "decode_kv_down": 0.03,
+      "decode_kv_up": 0.3,
+      "poll_interval_s": 5.0,
+      "prefill_queue_down": 1,
+      "prefill_queue_up": 4
+    },
+    "D-LC-S10": {
+      "decode_kv_down": 0.0,
+      "decode_kv_up": 1.0,
+      "poll_interval_s": 2.0,
+      "prefill_queue_down": 1,
+      "prefill_queue_up": 8
+    }
+  }
+}

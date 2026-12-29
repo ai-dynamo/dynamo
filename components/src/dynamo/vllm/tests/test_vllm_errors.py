@@ -8,6 +8,7 @@ import asyncio
 import pytest
 from vllm.v1.engine.exceptions import EngineGenerateError
 
+from dynamo.llm import exceptions as dynamo_exceptions
 from dynamo.llm.exceptions import InvalidArgument
 from dynamo.vllm.errors import (
     _translate_vllm_client_errors,
@@ -86,6 +87,48 @@ async def test_generator_preserves_other_failures(error_cls):
     assert rejected.value is error
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("vllm_error", "dynamo_error"),
+    [
+        ("QueueOverflowError", "WorkerOverloaded"),
+        ("MaxQueuedTokensError", "WorkerOverloaded"),
+        ("EngineFaultedError", "WorkerUnavailable"),
+    ],
+)
+async def test_generator_busy_and_faulted_errors_are_worker_scoped(
+    vllm_error, dynamo_error
+):
+    from vllm import exceptions as vllm_exceptions
+
+    error = getattr(vllm_exceptions, vllm_error)()
+
+    async def engine_output():
+        raise error
+        yield
+
+    with pytest.raises(getattr(dynamo_exceptions, dynamo_error)) as rejected:
+        await anext(_translate_vllm_client_errors(engine_output()))
+
+    assert rejected.value.__cause__ is error
+    assert str(rejected.value) == error.message
+
+
+@pytest.mark.asyncio
+async def test_generator_preserves_other_graceful_http_errors():
+    from vllm.exceptions import ProfilerAlreadyActiveError
+
+    error = ProfilerAlreadyActiveError()
+
+    async def engine_output():
+        raise error
+        yield
+
+    with pytest.raises(ProfilerAlreadyActiveError) as rejected:
+        await anext(_translate_vllm_client_errors(engine_output()))
+    assert rejected.value is error
+
+
 @pytest.mark.parametrize(
     "mapper_name",
     ["vllm_client_error_to_http_error", "vllm_client_error_to_public_error"],
@@ -102,6 +145,12 @@ async def test_generator_preserves_other_failures(error_cls):
             "Grammar error: Unsatisfiable schema: required property "
             "'/private/client_schema_secret' is unsatisfiable",
             "Invalid JSON schema: a required property is unsatisfiable",
+        ),
+        (
+            "Failed to transform json schema into a grammar: "
+            "[07:13:49] /private/source tree/compiler.cc:123: "
+            "[07:13:49] C:\\source tree\\compiler.cc:456: enum array must not be empty",
+            "Invalid JSON schema: enum array must not be empty",
         ),
     ],
 )
@@ -154,6 +203,7 @@ def test_unknown_synthetic_worker_error_remains_private(diagnostic):
         "number of text tokens.",
         "At most 2 audio(s) may be provided in one prompt. "
         "Set `--limit-mm-per-prompt` to increase this limit. (parameter=audio)",
+        "[12:34:56] :123: abc:456: invalid request",
     ],
 )
 def test_public_mapper_preserves_messages_without_known_compiler_location(
@@ -183,6 +233,10 @@ def test_public_mapper_preserves_messages_without_known_compiler_location(
         "is longer than the maximum model length of 64. private_model_secret",
         "Future wrapper: [07:13:49] /private/compiler.cc:123: At most 1 video(s) "
         "may be provided in one prompt. private_video_secret",
+        "[07:13:49] /private/source tree/compiler.cc:123: unknown compiler reason",
+        r"[07:13:49] C:\private\source tree\compiler.cc:123: unknown compiler reason",
+        "[07:13:49] /private/compiler.cc:123: Unsupported type "
+        + "[07:13:49] /incomplete " * 4096,
     ],
 )
 def test_known_compiler_log_format_is_private_for_any_400_class(error_name, diagnostic):
@@ -200,7 +254,7 @@ def test_known_compiler_log_format_is_private_for_any_400_class(error_name, diag
 
     assert isinstance(worker_error, HttpError)
     assert worker_error.code == 400
-    assert worker_error.message == diagnostic
+    assert worker_error.message == HttpError(400, diagnostic).message
     assert isinstance(public_error, InvalidArgument)
     assert str(public_error) == "Invalid structured-output constraint"
 
@@ -296,19 +350,35 @@ def test_wrapped_server_failure_is_not_reported_as_a_cache_miss():
     assert uuid_image_cache_miss_error(error, request) is None
 
 
+def _uuid_request(*slots):
+    return {
+        "multi_modal_data": {"image_url": [dict(slot) for slot, _ in slots]},
+        "multi_modal_uuids": {"image_url": [uuid for _, uuid in slots]},
+    }
+
+
+_CACHED_A = ({"UuidOnly": "SECRET-A"}, "SECRET-A")
+_CACHED_B = ({"UuidOnly": "SECRET-B"}, "SECRET-B")
+_CACHED_C = ({"UuidOnly": "SECRET-C"}, "SECRET-C")
+_URL = ({"Url": "https://example.com/image?token=SECRET"}, "url-image")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("wrapped", [False, True], ids=["direct", "wrapped"])
-@pytest.mark.parametrize("uuid_matches", [True, False], ids=["matching", "mismatched"])
+@pytest.mark.parametrize(
+    "message,slots,translates",
+    [
+        ("image at index 0", (_CACHED_A,), True),
+        ("image at index 0", (({"UuidOnly": "SECRET-A"}, "other-image"),), False),
+        ("image at index 0, 1", (_CACHED_A, _CACHED_B), True),
+        ("image at index 0, 1", (_CACHED_A, _URL), False),
+    ],
+    ids=["matching", "mismatched", "multi-image", "multi-image-partial"],
+)
 async def test_generator_translates_only_aligned_uuid_cache_misses(
-    wrapped, uuid_matches
+    wrapped, message, slots, translates
 ):
-    request = {
-        "multi_modal_data": {"image_url": [{"UuidOnly": "SECRET-UUID"}]},
-        "multi_modal_uuids": {
-            "image_url": ["SECRET-UUID" if uuid_matches else "other-image"]
-        },
-    }
-    cause = ValueError("Cache miss for image at index 0 but data is not provided.")
+    cause = ValueError(f"Cache miss for {message} but data is not provided.")
     error = EngineGenerateError() if wrapped else cause
     if wrapped:
         error.__cause__ = cause
@@ -317,9 +387,9 @@ async def test_generator_translates_only_aligned_uuid_cache_misses(
         yield {"token_ids": [1]}
         raise error
 
-    stream = _translate_vllm_client_errors(engine_output(), request)
+    stream = _translate_vllm_client_errors(engine_output(), _uuid_request(*slots))
     assert await anext(stream) == {"token_ids": [1]}
-    if uuid_matches:
+    if translates:
         with pytest.raises(InvalidArgument, match="Resend.*same UUID") as rejected:
             await anext(stream)
         assert rejected.value.__cause__ is error
@@ -328,3 +398,72 @@ async def test_generator_translates_only_aligned_uuid_cache_misses(
         with pytest.raises(type(error)) as rejected:
             await anext(stream)
         assert rejected.value is error
+
+
+@pytest.mark.parametrize(
+    "message,slots,wrapped",
+    [
+        ("image at index 0, 1", (_CACHED_A, _CACHED_B), False),
+        ("image at index 0, 1", (_CACHED_A, _CACHED_B), True),
+        ("image at index 0, 1, 2", (_CACHED_A, _CACHED_B, _CACHED_C), False),
+        ("image at index 0, 2", (_CACHED_A, _URL, _CACHED_C), False),
+        ("vision_chunk at index 0, 1", (_CACHED_A, _CACHED_B), False),
+        ("image at index 0, 1; video at index 0", (_CACHED_A, _CACHED_B), False),
+        ("video at index 0; image at index 1", (_URL, _CACHED_B), False),
+    ],
+    ids=[
+        "two-images",
+        "two-images-wrapped",
+        "three-images",
+        "non-adjacent",
+        "vision-chunks",
+        "images-then-video",
+        "video-then-image",
+    ],
+)
+def test_multi_item_cache_miss_identifies_aligned_uuid_only_slots(
+    message, slots, wrapped
+):
+    cause = ValueError(f"Cache miss for {message} but data is not provided.")
+    error = EngineGenerateError() if wrapped else cause
+    if wrapped:
+        error.__cause__ = cause
+    translated = uuid_image_cache_miss_error(error, _uuid_request(*slots))
+    assert isinstance(translated, InvalidArgument)
+    assert "Resend the request" in str(translated)
+    assert "SECRET" not in str(translated)
+
+
+@pytest.mark.parametrize(
+    "message,slots",
+    [
+        ("image at index 0, 1", (_CACHED_A, _URL)),
+        ("image at index 0, 1", (_CACHED_A, ({"UuidOnly": "SECRET-B"}, "other"))),
+        ("image at index 0, 2", (_CACHED_A, _CACHED_B)),
+        ("image at index 0, 1; video at index 0", (_URL, _CACHED_B)),
+        ("video at index 0", (_CACHED_A,)),
+        ("video at index 0, 1; audio at index 0", (_CACHED_A, _CACHED_B)),
+        ("image at index 0,1", (_CACHED_A, _CACHED_B)),
+        ("image at index 0, 1;video at index 0", (_CACHED_A, _CACHED_B)),
+        ("image at index 0, 1; see /private/cache", (_CACHED_A, _CACHED_B)),
+        ("image at index 0, x", (_CACHED_A, _CACHED_B)),
+    ],
+    ids=[
+        "one-url-backed",
+        "one-different-uuid",
+        "one-out-of-range",
+        "mixed-with-url-backed-image",
+        "video-only",
+        "no-image-item",
+        "unknown-index-separator",
+        "unknown-item-separator",
+        "unknown-item",
+        "non-numeric-index",
+    ],
+)
+def test_multi_item_errors_are_not_reported_as_uuid_cache_misses(message, slots):
+    cause = ValueError(f"Cache miss for {message} but data is not provided.")
+    wrapped = EngineGenerateError()
+    wrapped.__cause__ = cause
+    for error in (cause, wrapped):
+        assert uuid_image_cache_miss_error(error, _uuid_request(*slots)) is None

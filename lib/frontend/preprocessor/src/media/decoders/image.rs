@@ -27,12 +27,12 @@ static LIBJPEG_TURBO_UNAVAILABLE_WARNING: Once = Once::new();
 
 #[allow(clippy::upper_case_acronyms)]
 #[derive(Serialize, Deserialize, Clone, Copy, Debug)]
-pub enum ImageLayout {
+pub(crate) enum ImageLayout {
     HWC,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug)]
-pub struct ImageMetadata {
+pub(crate) struct ImageMetadata {
     pub(crate) format: Option<ImageFormat>,
     pub(crate) color_type: ColorType,
     pub(crate) layout: ImageLayout,
@@ -94,14 +94,8 @@ fn oriented(
     bytes: &[u8],
     limits: &ImageDecoderLimits,
 ) -> Result<DecodedImage> {
-    let orientation = match image.source_format {
-        ImageFormat::WebP => webp_exif(bytes).and_then(Orientation::from_exif_chunk),
-        format => ImageReader::with_format(Cursor::new(bytes), format)
-            .into_decoder()
-            .and_then(|mut decoder| decoder.orientation())
-            .ok(),
-    }
-    .unwrap_or(Orientation::NoTransforms);
+    let orientation =
+        exif_orientation(bytes, image.source_format).unwrap_or(Orientation::NoTransforms);
     if orientation == Orientation::NoTransforms {
         return Ok(image);
     }
@@ -138,26 +132,48 @@ fn oriented(
     )
 }
 
+/// The orientation that `bytes` declare in EXIF, `NoTransforms` without one. Errs when the EXIF
+/// data can't be read, as when `bytes` are a prefix that ends inside it.
+pub(crate) fn exif_orientation(bytes: &[u8], format: ImageFormat) -> Result<Orientation> {
+    Ok(match format {
+        ImageFormat::WebP => webp_exif(bytes)?
+            .and_then(Orientation::from_exif_chunk)
+            .unwrap_or(Orientation::NoTransforms),
+        format => ImageReader::with_format(Cursor::new(bytes), format)
+            .into_decoder()?
+            .orientation()?,
+    })
+}
+
 // The EXIF chunk that image-webp records, read without its allocation of the declared size (up to
 // 4 GiB). The scan bound is image-webp's: the end of the VP8X chunk plus the RIFF size minus 12.
-fn webp_exif(bytes: &[u8]) -> Option<&[u8]> {
+// Errs when `bytes` end inside that chunk.
+fn webp_exif(bytes: &[u8]) -> Result<Option<&[u8]>> {
     let le32 = |at: usize| {
         let b = bytes.get(at..at + 4)?;
         Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
     };
     if bytes.get(12..16) != Some(b"VP8X".as_slice()) {
-        return None;
+        return Ok(None);
     }
-    let mut offset = 20 + le32(16)?.next_multiple_of(2);
-    let end = offset + le32(4)?.saturating_sub(12);
+    let (Some(vp8x_size), Some(riff_size)) = (le32(16), le32(4)) else {
+        return Ok(None);
+    };
+    let mut offset = 20 + vp8x_size.next_multiple_of(2);
+    let end = offset + riff_size.saturating_sub(12);
     while offset < end {
-        let size = le32(offset + 4)?;
+        let Some(size) = le32(offset + 4) else {
+            return Ok(None);
+        };
         if bytes.get(offset..offset + 4) == Some(b"EXIF".as_slice()) {
-            return bytes.get(offset + 8..offset + 8 + size);
+            return bytes
+                .get(offset + 8..offset + 8 + size)
+                .map(Some)
+                .context("image ends inside its WebP EXIF chunk");
         }
         offset += 8 + size.next_multiple_of(2);
     }
-    None
+    Ok(None)
 }
 
 fn ensure_fallback_allowed(
@@ -340,9 +356,9 @@ mod tests {
         past_riff[20] &= !0x08;
         let mut oversized = stored.clone();
         oversized[exif + 4..exif + 8].copy_from_slice(&(1u32 << 30).to_le_bytes());
-        assert_eq!(webp_exif(&stored), Some(EXIF_ROTATE_90));
-        assert_eq!(webp_exif(&past_riff), None);
-        assert_eq!(webp_exif(&oversized), None);
+        assert_eq!(webp_exif(&stored).unwrap(), Some(EXIF_ROTATE_90));
+        assert_eq!(webp_exif(&past_riff).unwrap(), None);
+        assert!(webp_exif(&oversized).is_err());
     }
 
     #[test]

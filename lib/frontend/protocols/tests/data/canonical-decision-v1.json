@@ -1,0 +1,34 @@
+{
+  "request": {
+    "type": "worker_canonical_decision_v1",
+    "request": {
+      "dialect": "OpenAi",
+      "model": "decision-model",
+      "input": "evidence",
+      "questions": [
+        {
+          "ordinal": 0,
+          "id": null,
+          "kind": "Choice",
+          "instructions": "Choose the meaning of true.",
+          "candidates": [
+            {"value": true, "description": "Boolean", "label": null},
+            {"value": "true", "description": "String", "label": null}
+          ]
+        }
+      ],
+      "temperature": 1.0,
+      "prompt_format_version": 1,
+      "chat_template_kwargs": {},
+      "safety_identifier": null
+    },
+    "max_input_tokens": 1024
+  },
+  "response": {
+    "type": "worker_canonical_decision_v1",
+    "outcomes": [
+      {"ordinal": 0, "outcome": {"Answer": {"probabilities": [0.75, 0.25], "label_mass": null}}}
+    ],
+    "usage": {"input_tokens": 12, "output_tokens": 7, "cached_tokens": 0, "reasoning_tokens": 2}
+  }
+}

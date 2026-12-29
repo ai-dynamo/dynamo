@@ -24,7 +24,6 @@ use dynamo_runtime::pipeline::{
 
 mod common;
 use common::engines::{AsyncGenerator, LlmdbaEngine as LambdaEngine};
-use common::mock;
 
 /// The [`super::engine::ResponseStream`] is annotated with the following types.
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -204,71 +203,6 @@ async fn test_service_source_node_sink() {
     }
 
     assert_eq!(counter, 20);
-}
-
-// Put the post process on node 0, but the preprocessor and the compute on node1
-// Node 0:
-// [frontend] ---------------------------> [segment_sink]
-// [frontend] <----- [post processor] ---- [segment_sink]
-//
-// Node 1:
-// [segment_source] ---- [preprocessor] ---> [backend]
-// [segment_source] <----------------------- [backend]
-#[tokio::test]
-#[ignore = "Blocked by AsyncEngineStream trait missing Sync supertrait"]
-#[expect(unused_variables)]
-async fn test_disaggregated_service() {
-    println!("Running test_disaggregated_service");
-
-    // Node 0
-    let frontend = ServiceFrontend::<SingleIn<String>, ManyOut<Annotated<String>>>::new();
-    let postprocessor = make_postprocessor();
-    let end_node_0 = SegmentSink::<SingleIn<String>, ManyOut<Annotated<String>>>::new();
-    let node0_service = frontend
-        .link(end_node_0.clone())
-        .unwrap()
-        .link(postprocessor)
-        .unwrap()
-        .link_terminal(frontend)
-        .unwrap();
-
-    // Node 1
-    let start_node1 = SegmentSource::<SingleIn<String>, ManyOut<Annotated<String>>>::new();
-    let preprocessor = make_preprocessor();
-    let backend = ServiceBackend::from_engine(make_backend_engine());
-    let node1_service = start_node1
-        .link(preprocessor)
-        .unwrap()
-        .link(backend)
-        .unwrap()
-        .link_terminal(start_node1.clone())
-        .unwrap();
-
-    let opts = mock::MockNetworkOptions::default();
-    let (egress, ingress) = mock::MockNetworkTransport::<
-        SingleIn<String>,
-        ManyOut<Annotated<String>>,
-    >::new_egress_ingress(opts);
-
-    // BLOCKED: Cannot attach egress because Engine<T,U,E> = Arc<dyn AsyncEngine<...>>
-    // but AsyncEngineStream cannot be Sync (by design), preventing trait object creation
-    // end_node_0.attach(egress).unwrap();
-    // Commented out since attach is blocked
-    // ingress.segment(node1_service).unwrap();
-    // tokio::spawn(ingress.execute());
-    // let mut stream = node0_service
-    //     .generate("test".to_string().into())
-    //     .await
-    //     .unwrap();
-    // let mut counter = 0;
-    // while let Some(_output) = stream.next().await {
-    //     counter += 1;
-    // }
-    // assert_eq!(counter, 20);
-
-    println!(
-        "Test blocked: SegmentSink::attach requires Arc<dyn AsyncEngine> but AsyncEngineStream cannot be Sync"
-    );
 }
 
 // Node 0:
