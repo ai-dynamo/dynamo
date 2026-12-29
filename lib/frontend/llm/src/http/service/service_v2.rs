@@ -26,7 +26,7 @@ use crate::frontend_input::{
 };
 use crate::grpc::service::kserve::{
     has_kserve_ready_model, is_kserve_model_ready, is_named_kserve_model_ready,
-    kserve_model_readiness,
+    kserve_model_readiness, model_readiness_for_metrics,
 };
 use anyhow::Result;
 use derive_builder::Builder;
@@ -1622,6 +1622,12 @@ impl HttpServiceConfigBuilder {
         let config: HttpServiceConfig = self.build_internal()?;
         let core = FrontendCore::new(FrontendCoreConfig {
             metrics_prefix: config.metrics_config.prefix(),
+            model_readiness: match &config.model_readiness_policy {
+                ModelReadinessPolicy::Http => None,
+                ModelReadinessPolicy::Kserve(template) => {
+                    Some(model_readiness_for_metrics(template.as_ref()))
+                }
+            },
             cancel_token: config.cancel_token.clone(),
             discovery: config.discovery.clone(),
             runtime_metrics: config.drt_metrics.clone(),
