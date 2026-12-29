@@ -47,7 +47,7 @@ for the complete per-platform inventory and runtime configuration.
 
 ## Quick start
 
-For GB300, skip the B200 commands below. Choose [vLLM](vllm/README.md#gb300) and its
+For GB300, choose [vLLM](vllm/README.md#gb300) or its
 [benchmark](perf/README.md#gb300), or [TensorRT-LLM](trtllm/README.md#gb300) and its
 [benchmark](perf/README.md#gb300-tensorrt-llm).
 
