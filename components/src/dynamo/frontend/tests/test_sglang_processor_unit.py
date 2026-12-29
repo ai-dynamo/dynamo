@@ -28,6 +28,7 @@ from _routed_engine_fakes import reported_tokens as _reported_tokens
 from _thinking_parity import RESOLVED_DISABLED, RESOLVED_ENABLED, THINKING_PARITY_CASES
 from _tool_guidance_parity import (
     TOOL_GUIDANCE_PARITY_CASES,
+    ToolChoice,
     assistant_response_format,
     classify_guidance_source,
     parity_tool,
@@ -3099,6 +3100,85 @@ class TestBuildToolCallGuidedDecoding:  # FRONTEND.3 — guided-decoding setup f
 
         assert isinstance(guided, dict)
         assert "json" in guided
+
+    @pytest.mark.parametrize("keyword", ["definitions", "$defs"])
+    @pytest.mark.parametrize("tool_choice", ["required", "named"])
+    def test_forced_tool_schema_keeps_local_definitions_resolvable(
+        self,
+        tool_choice: ToolChoice,
+        keyword: str,
+        tool_grammar_compiler: xgr.GrammarCompiler,
+    ) -> None:
+        weather = parity_tool()
+        params = weather["function"]["parameters"]
+        params[keyword] = {"City": {"type": "string"}}
+        params["properties"] = {
+            "city": {"$ref": f"#/{keyword}/City"},
+            "default": {"$ref": f"#/{keyword}/City"},
+        }
+        tools = [weather]
+        if tool_choice == "named":
+            # Neither an unrelated tool nor a later duplicate supplies the schema.
+            duplicate = copy.deepcopy(weather)
+            duplicate["function"]["parameters"][keyword]["City"] = {"type": "integer"}
+            other = copy.deepcopy(duplicate)
+            other["function"]["name"] = "get_forecast"
+            tools = [other, weather, duplicate]
+
+        original = copy.deepcopy(tools)
+        guided = build_tool_call_guided_decoding(
+            {"tools": tools, "tool_choice": tool_choice_value(tool_choice)},
+            tool_call_parser_name=None,
+            sglang_tools=convert_tools(tools),
+        )
+        assert tools == original
+        assert guided is not None
+        compiled = tool_grammar_compiler.compile_json_schema(json.dumps(guided["json"]))
+        assert xgr.GrammarMatcher(compiled).accept_string(
+            '[{"name":"get_weather","parameters":{"city":"Boston"}}]'
+        )
+        assert not xgr.GrammarMatcher(compiled).accept_string(
+            '[{"name":"get_weather","parameters":{"city":1}}]'
+        )
+
+    @pytest.mark.parametrize("other", [True, 1, "Boston"])
+    def test_forced_tool_schema_merges_only_matching_definitions(
+        self, other: object, tool_grammar_compiler: xgr.GrammarCompiler
+    ) -> None:
+        tools = [parity_tool(), parity_tool()]
+        tools[1]["function"]["name"] = "get_forecast"
+        for tool, value in zip(tools, (True, other), strict=True):
+            params = tool["function"]["parameters"]
+            params["definitions"] = {"City": {"const": value}}
+            params["properties"]["city"] = {"$ref": "#/definitions/City"}
+
+        guided = build_tool_call_guided_decoding(
+            {"tool_choice": "required", "tools": tools},
+            tool_call_parser_name=None,
+            sglang_tools=convert_tools(tools),
+        )
+        assert guided is not None
+        if other is True:
+            compiled = tool_grammar_compiler.compile_json_schema(
+                json.dumps(guided["json"])
+            )
+            assert xgr.GrammarMatcher(compiled).accept_string(
+                '[{"name":"get_forecast","parameters":{"city":true}}]'
+            )
+            assert not xgr.GrammarMatcher(compiled).accept_string(
+                '[{"name":"get_forecast","parameters":{"city":1}}]'
+            )
+        else:
+            assert "definitions" not in guided["json"]
+
+    def test_forced_tool_schema_preserves_existing_root_definitions(self) -> None:
+        tool = parity_tool()
+        tool["function"]["parameters"]["$defs"] = {"City": {"type": "string"}}
+        tools = convert_tools([tool])
+        assert tools
+        schema = {"$defs": {"Existing": {"type": "integer"}}}
+        result = sglang_prepost_module._with_root_definitions(schema, tools)
+        assert result["$defs"] == {"Existing": {"type": "integer"}}
 
     def test_named_closed_zero_arg_tool_uses_exact_regex_guidance(self):
         tools = convert_tools(

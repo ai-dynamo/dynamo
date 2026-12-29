@@ -595,6 +595,44 @@ def _enforce_function_strict_level(parser: FunctionCallParser) -> None:
         parser.tool_strict_level = function_level
 
 
+def _merged_tool_definitions(
+    tools: list[SglangTool], keyword: str
+) -> dict[str, Any] | None:
+    """The tools' ``keyword`` definitions merged by name; None on a conflict."""
+    merged: dict[str, Any] = {}
+    for tool in tools:
+        parameters = tool.function.parameters
+        defs = parameters.get(keyword) if isinstance(parameters, dict) else None
+        if not isinstance(defs, dict):
+            continue
+        for name, definition in defs.items():
+            # Python equality treats JSON true as 1, even inside const or enum.
+            if name not in merged:
+                merged[name] = definition
+            elif json.dumps(merged[name], sort_keys=True) != json.dumps(
+                definition, sort_keys=True
+            ):
+                return None
+    return merged
+
+
+def _with_root_definitions(schema: Any, tools: list[SglangTool]) -> Any:
+    """Add the forced tools' ``$defs`` and ``definitions`` at the schema root.
+
+    SGLang 1.0.0's get_json_schema_constraint nests the parameters but hoists only
+    ``$defs``, and only for ``required``, so a tool's ``#/definitions/...`` or
+    (under a named choice) ``#/$defs/...`` reference would not resolve. A keyword
+    the schema already has, or whose names conflict across tools, is left as is.
+    """
+    if not isinstance(schema, dict):
+        return schema
+    root = dict(schema)
+    for keyword in ("$defs", "definitions"):
+        if keyword not in root and (merged := _merged_tool_definitions(tools, keyword)):
+            root[keyword] = merged
+    return root
+
+
 def build_tool_call_guided_decoding(
     request: dict[str, Any],
     *,
@@ -746,19 +784,23 @@ def build_tool_call_guided_decoding(
         if named_closed_zero_arg_tool(request) is not None:
             return {"regex": r"\{\}"}
 
-        # get_json_schema_constraint branches on isinstance(tool_choice,
-        # ToolChoice) for the named-function case — passing our raw dict
-        # would silently fall through and return None, disabling guided
-        # decoding and letting the model omit required fields.
-        constraint = (
-            "json_schema",
-            _call_with_optional_parallel_tool_calls(
-                get_json_schema_constraint,
-                sglang_tools,
-                sglang_tool_choice,
-                parallel_tool_calls=parallel_tool_calls,
-            ),
+        forced_tools = sglang_tools
+        if is_named_choice:
+            # SGLang nests only the first matching tool's parameters.
+            forced_tools = []
+            for tool in sglang_tools:
+                if tool.function.name == sglang_tool_choice.function.name:
+                    forced_tools.append(tool)
+                    break
+
+        # The named branch in SGLang requires a ToolChoice, not the raw dict.
+        schema = _call_with_optional_parallel_tool_calls(
+            get_json_schema_constraint,
+            forced_tools,
+            sglang_tool_choice,
+            parallel_tool_calls=parallel_tool_calls,
         )
+        constraint = ("json_schema", _with_root_definitions(schema, forced_tools))
     return _serialize_tool_constraint(constraint)
 
 
