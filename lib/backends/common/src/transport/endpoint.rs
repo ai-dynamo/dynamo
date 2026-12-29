@@ -87,9 +87,7 @@ impl HttpEndpoint {
         match url.host() {
             Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
             Some(url::Host::Ipv6(ip)) => ip.to_canonical().is_loopback(),
-            Some(url::Host::Domain(name)) => {
-                name.trim_end_matches('.').eq_ignore_ascii_case("localhost")
-            }
+            Some(url::Host::Domain(name)) => matches!(name, "localhost" | "localhost."),
             None => false,
         }
     }
@@ -325,6 +323,7 @@ mod tests {
             ("http://[::ffff:127.0.0.1]:8000", true),
             ("http://[::ffff:192.0.2.1]:8000", false),
             ("https://LOCALHOST.:8000/triton", true),
+            ("http://localhost..:8000", false),
             ("https://triton.example:8000", false),
         ] {
             let endpoint = HttpEndpoint::parse(url, "--http-endpoint").unwrap();

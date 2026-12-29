@@ -6,6 +6,7 @@
 mod codec;
 
 use std::collections::BTreeSet;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use dynamo_backend_common::error::{
     backend_error, cannot_connect, connection_timeout, invalid_argument,
@@ -47,9 +48,16 @@ impl HttpClient {
         let mut builder =
             reqwest::Client::builder().connect_timeout(transport.connect_attempt_timeout);
         if endpoint.is_loopback() {
+            // Keep direct requests and redirects on loopback regardless of system DNS.
+            let loopback = [
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
+            ];
             let default_policy = reqwest::redirect::Policy::default();
             builder = builder
                 .no_proxy()
+                .resolve_to_addrs("localhost", &loopback)
+                .resolve_to_addrs("localhost.", &loopback)
                 .redirect(reqwest::redirect::Policy::custom(move |attempt| {
                     if HttpEndpoint::is_loopback_url(attempt.url()) {
                         default_policy.redirect(attempt)
