@@ -15,6 +15,7 @@
 
 import json
 import logging
+import math
 import os
 import random
 import subprocess
@@ -251,12 +252,19 @@ def get_prefill_ttft(
                 * (AIPERF_PREFILL_BENCHMARK_OSL - 1)
                 * (attn_dp_num_req_ratio - 1)
             )
-            return max_ttft / float(attn_dp_num_req_ratio)
+            ttft = max_ttft / float(attn_dp_num_req_ratio)
         except (KeyError, TypeError, ValueError):
             logger.warning(
                 "Failed to extract max TTFT from AIPerf result for DEP prefill"
             )
             return None
+        # the estimated decoding time can exceed the measured TTFT
+        if not math.isfinite(ttft) or ttft <= 0:
+            logger.warning(
+                f"Skipping DEP prefill sample at isl={isl}: corrected TTFT is {ttft} ms"
+            )
+            return None
+        return ttft
 
     # Default path (non-DEP): use AIPerf's TTFT metric
     aiperf_result = benchmark_prefill(

@@ -12,6 +12,7 @@ from dynamo.profiler.utils.aiperf import (
     _get_common_aiperf_cmd,
     benchmark_decode,
     benchmark_prefill,
+    get_prefill_ttft,
 )
 
 pytestmark = [
@@ -143,3 +144,26 @@ def test_benchmark_decode_stops_when_warmup_fails(caplog):
     assert "AIPerf warm-up failed with error code: 1" in caplog.text
     assert "stdout: warmup rejected" in caplog.text
     assert "stderr: warmup failed" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "max_ttft, expected",
+    [(400.0, 40.0), (240.0, None), (200.0, None), (float("nan"), None)],
+    ids=["positive", "zero", "negative", "nan"],
+)
+def test_dep_prefill_ttft_skips_unusable_samples(caplog, max_ttft, expected):
+    result = {
+        "time_to_first_token": {"max": max_ttft},
+        "inter_token_latency": {"avg": 20.0},
+    }
+
+    with (
+        patch("dynamo.profiler.utils.aiperf.benchmark_prefill", return_value=result),
+        caplog.at_level(logging.WARNING, logger="dynamo.profiler.utils.aiperf"),
+    ):
+        ttft = get_prefill_ttft(
+            100, "artifacts", "test-model", "test-tokenizer", attention_dp_size=2
+        )
+
+    assert ttft == (None if expected is None else pytest.approx(expected))
+    assert ("isl=100" in caplog.text) == (expected is None)
