@@ -70,7 +70,7 @@ use dynamo_router_host::{
 use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_state_sync::indexer::KvEventSourceRequirement;
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum ModelManagerError {
     #[error("Model not found: {0}")]
     ModelNotFound(String),
@@ -97,14 +97,17 @@ pub enum ModelManagerError {
 /// implausible while keeping the value readable in Grafana dropdowns.
 pub const UNKNOWN_METRIC_MODEL: &str = "unknown_model";
 
+type DefaultFrameModel = OnceLock<Result<Arc<Model>, ModelManagerError>>;
+
 #[derive(Default)]
 pub struct CommittedCatalog {
     pub(crate) models: Arc<HashMap<String, Arc<Model>>>,
     cards: Arc<HashMap<String, Arc<ModelDeploymentCard>>>,
     pub(crate) aliases: Arc<HashMap<String, String>>,
     pub(crate) runtime_lora_groups: Option<Arc<HashSet<String>>>,
-    /// See [`Self::action_policies`].
-    action_policies: OnceLock<Vec<Arc<Model>>>,
+    action_policies: DefaultFrameModel,
+    realtime_frames: DefaultFrameModel,
+    speech_frames: DefaultFrameModel,
 }
 
 impl CommittedCatalog {
@@ -112,22 +115,30 @@ impl CommittedCatalog {
         self.aliases.get(name).map_or(name, String::as_str)
     }
 
-    /// The primary models with an action engine: what a session that names no policy
-    /// chooses among. Finding them walks the whole catalog, so the first such session
-    /// does it and the catalog keeps the result; a committed catalog does not change. A
-    /// frontend with no such session never pays for it.
-    fn action_policies(&self) -> &[Arc<Model>] {
-        self.action_policies.get_or_init(|| {
-            // The engine test first: it is false for nearly every entry, and the
-            // alias lookup hashes the name.
-            self.models
-                .iter()
-                .filter(|(name, model)| {
-                    model.has_action_engine() && !self.aliases.contains_key(*name)
-                })
-                .map(|(_, model)| model.clone())
-                .collect()
-        })
+    // Cache the result per catalog, including missing and ambiguous defaults.
+    // The chosen model still checks live worker readiness on every connection.
+    fn default_frame_model(&self, model_type: ModelType) -> Result<&Model, ModelManagerError> {
+        let find = || {
+            // Unavailable models still count. Never switch models just because one is down.
+            let mut candidates = self.models.iter().filter(|(name, model)| {
+                model.has_frame_engine(model_type) && !self.aliases.contains_key(*name)
+            });
+            match candidates.next() {
+                None => Err(ModelManagerError::NoModelRegistered),
+                Some((_, model)) if candidates.next().is_none() => Ok(model),
+                Some(_) => Err(ModelManagerError::ModelNameRequired),
+            }
+        };
+        let cache = match model_type {
+            ModelType::Actions => &self.action_policies,
+            ModelType::Realtime => &self.realtime_frames,
+            ModelType::Audios => &self.speech_frames,
+            _ => return find().map(Arc::as_ref),
+        };
+        cache
+            .get_or_init(|| find().cloned())
+            .as_deref()
+            .map_err(Clone::clone)
     }
 
     pub(crate) fn get_model(&self, name: &str) -> Option<&Model> {
@@ -313,6 +324,8 @@ impl ModelManager {
             aliases: Arc::new(aliases),
             runtime_lora_groups,
             action_policies: OnceLock::new(),
+            realtime_frames: OnceLock::new(),
+            speech_frames: OnceLock::new(),
         }));
     }
 
@@ -1432,23 +1445,8 @@ impl ModelManager {
                 .models
                 .get(name)
                 .ok_or_else(|| ModelManagerError::ModelNotFound(name.to_owned()))?
-        } else if model_type == ModelType::Actions {
-            match catalog.action_policies() {
-                [] => return Err(ModelManagerError::NoModelRegistered),
-                [only] => only,
-                _ => return Err(ModelManagerError::ModelNameRequired),
-            }
         } else {
-            let mut candidates = catalog.models.iter().filter(|(name, model)| {
-                model.has_frame_engine(model_type) && !catalog.aliases.contains_key(*name)
-            });
-            let (_, model) = candidates
-                .next()
-                .ok_or(ModelManagerError::NoModelRegistered)?;
-            if candidates.next().is_some() {
-                return Err(ModelManagerError::ModelNameRequired);
-            }
-            model
+            catalog.default_frame_model(model_type)?
         };
         let engine = model.get_frame_engine(model_type)?;
         Ok((catalog.canonical_name(model.name()).to_owned(), engine))
@@ -4198,6 +4196,28 @@ mod tests {
 
         let names = mm.model_display_names();
         assert!(names.contains("llama"));
+    }
+
+    #[test]
+    fn realtime_alias_selects_frames_without_becoming_an_unnamed_candidate() {
+        let manager = ModelManager::new();
+        let mut card = ModelDeploymentCard::with_name_only("primary");
+        card.model_type = ModelType::Realtime;
+        card.worker_type = Some(WorkerType::Aggregated);
+        card.enable_frame_input();
+        let mut workers = WorkerSet::new("primary".into(), card.mdcsum().to_string(), card);
+        workers.frame_engine = Some(Arc::new(UncalledEngine));
+        assert!(manager.register_alias("alias", "primary"));
+        assert!(manager.add_worker_set_arc("alias", "primary", Arc::new(workers)));
+        assert!(
+            manager
+                .select_frame_engine(Some("alias"), ModelType::Realtime)
+                .is_ok()
+        );
+        assert!(matches!(
+            manager.select_frame_engine(None, ModelType::Realtime),
+            Err(ModelManagerError::NoModelRegistered)
+        ));
     }
 
     #[test]
