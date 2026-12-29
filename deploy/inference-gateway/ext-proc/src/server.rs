@@ -2138,7 +2138,7 @@ mod tests {
     }
 
     /// A request the router drops gets the overload status, which Envoy's own `StatusCode` enum
-    /// does not have; an expired deadline gets 429.
+    /// does not have; an expired deadline gets 429. As on the Frontend, neither has `Retry-After`.
     #[test]
     fn router_rejections_answer_with_the_frontend_statuses() {
         use crate::proto::envoy::service::ext_proc::v3::processing_response::Response;
@@ -2165,6 +2165,7 @@ mod tests {
             };
             assert_eq!(response.status.expect("status is set").code, status);
             assert_eq!(response.body, body.as_bytes());
+            assert_eq!(response.headers, None);
         }
     }
 
