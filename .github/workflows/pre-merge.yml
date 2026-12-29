@@ -74,7 +74,7 @@ jobs:
 
   pre-merge-status-check:
     runs-on: ubuntu-24.04
-    needs: [changed-files, pre-commit, planner-gym, recipe-check, api-docs, fern-check, fern-broken-links, docs-lint, operator, global-discovery-mcs, rust-tests, rust-feature-builds, rust-clippy, docs-website-composition]
+    needs: [changed-files, pre-commit, planner-gym, recipe-check, api-docs, fern-check, fern-broken-links, docs-lint, operator, global-discovery-mcs, global-discovery-mcs-chart, rust-tests, rust-feature-builds, rust-clippy, docs-website-composition]
     if: always()
     steps:
       - name: "Check all dependent jobs"
@@ -192,6 +192,10 @@ jobs:
           'pytest-asyncio>=1.0' \
           'pytest-benchmark>=4' \
           'fsspec'
+    - name: Fetch published docs-website nav
+      # test_docs_routes.py checks unversioned redirects against the published
+      # Latest nav on docs-website; without the ref that guard would skip.
+      run: git fetch --no-tags --depth=1 origin docs-website:refs/remotes/origin/docs-website
     - name: Test generated API references
       # docs/fern/scripts/tests is an explicit path so it opts back into
       # collection despite the pyproject's docs/* ignore-glob (which keeps
@@ -204,7 +208,8 @@ jobs:
           docs/fern/scripts/tests/test_api_reference_regressions.py \
           docs/fern/scripts/tests/test_api_freshness.py \
           docs/fern/scripts/tests/test_relink_shared_reference.py \
-          docs/fern/scripts/tests/test_resolve_translation_links.py
+          docs/fern/scripts/tests/test_resolve_translation_links.py \
+          docs/fern/scripts/tests/test_docs_routes.py
     - name: Generate API references from source
       # The Python/Rust references are publish-time artifacts (generated in
       # fern-docs.yml against the branch being published), not committed
@@ -272,6 +277,10 @@ jobs:
     - name: Validate Fern configuration
       working-directory: docs/fern
       run: fern check
+    - name: Test version-aware docs links
+      # test_docs_href.mjs imports components/docsHref.ts directly; Node 22
+      # runs TypeScript with --experimental-strip-types and no build step.
+      run: node --experimental-strip-types --test docs/fern/scripts/test_docs_href.mjs
     - name: Cache the npm store for esbuild
       if: needs.changed-files.outputs.fern_components == 'true'
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
@@ -455,6 +464,22 @@ jobs:
       run: |
         docker version
         make test-integration
+
+  global-discovery-mcs-chart:
+    name: Global Discovery MCS Helm Chart
+    needs: changed-files
+    if: needs.changed-files.outputs.global_discovery_mcs == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+    - name: Set up Helm
+      uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e  # v5.1.0
+      with:
+        version: 'v3.22.2'  # match deploy/operator/Makefile HELM_VERSION
+    - name: Lint and test Helm chart
+      run: make -C deploy/helm/charts/global-discovery-mcs lint test
 
   rust-tests:
     needs: changed-files

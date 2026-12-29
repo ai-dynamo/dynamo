@@ -1019,7 +1019,7 @@ def render_releases_data(data: dict) -> str:
         # Keep MDX links in the reader's docs version. JSON and Atom need
         # absolute URLs because they are consumed outside the site.
         if notes := re.fullmatch(
-            r"/dynamo/dev/reference/releases/(v\d+-\d+-\d+)(#.*)?",
+            r"/dynamo/(?:dev/)?reference/releases/(v\d+-\d+-\d+)(#.*)?",
             rel.get("notesHref") or "",
         ):
             link = f"releases/dynamo-{notes[1]}.mdx{notes[2] or ''}"
@@ -1230,7 +1230,10 @@ def build_atom(data: dict) -> str:
     dated.sort(key=lambda item: (item[0], -item[1]), reverse=True)
 
     feed_updated = dated[0][0] + "T00:00:00Z"
-    notes_index = f"{PROD_BASE}/dev/reference/releases"
+    # The feed <id> is a permanent identifier, so it keeps the URL the feed
+    # first shipped with. The alternate link points readers at Latest.
+    feed_id = f"{PROD_BASE}/dev/reference/releases"
+    notes_index = f"{PROD_BASE}/reference/releases"
 
     lines = [
         '<?xml version="1.0" encoding="utf-8"?>',
@@ -1244,7 +1247,7 @@ def build_atom(data: dict) -> str:
         "-->",
         '<feed xmlns="http://www.w3.org/2005/Atom">',
         "  <title>NVIDIA Dynamo releases</title>",
-        f"  <id>{xml_escape(notes_index)}</id>",
+        f"  <id>{xml_escape(feed_id)}</id>",
         f'  <link rel="alternate" href="{xml_escape(notes_index)}"/>',
         f"  <updated>{feed_updated}</updated>",
         "  <author><name>NVIDIA Dynamo</name></author>",

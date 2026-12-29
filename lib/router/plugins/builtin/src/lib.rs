@@ -10,6 +10,7 @@
 //! dynamo-kv-router.
 
 mod default;
+mod duru;
 mod output_length;
 pub mod router_modes;
 mod sita;
@@ -54,6 +55,7 @@ pub fn register(registry: &mut RouterPluginRegistry) -> Result<(), RouterPluginR
     sita::register(registry)?;
     two_tier_cost_fn::register(registry)?;
     thunderagent::register(registry)?;
+    duru::register(registry)?;
     output_length::register(registry)?;
     Ok(())
 }

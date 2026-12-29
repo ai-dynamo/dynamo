@@ -50,6 +50,9 @@ pub(crate) struct DiscoveredEngine {
     pub(crate) max_batched_tokens: Option<u64>,
     pub(crate) tool_call_parser: Option<String>,
     pub(crate) reasoning_parser: Option<String>,
+    /// Whether only requests with the same `cache_salt` share prefix-cache
+    /// entries. An engine that doesn't say so may ignore the salt.
+    pub(crate) supports_cache_salt: bool,
     /// The engine's validated `GetLoad` answer at startup, when it reports
     /// load; the sidecar polls load only for such an engine.
     pub(crate) load: Option<pb::LoadInfo>,
@@ -123,6 +126,10 @@ impl DiscoveredEngine {
             max_batched_tokens: capacity.max_batched_tokens.filter(|count| *count > 0),
             tool_call_parser: non_empty(model.tool_call_parser),
             reasoning_parser: non_empty(model.reasoning_parser),
+            supports_cache_salt: model
+                .generation
+                .and_then(|generation| generation.supports_cache_salt)
+                .unwrap_or(false),
             load: None,
         })
     }
