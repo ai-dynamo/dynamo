@@ -6,6 +6,8 @@
 
 use std::borrow::Cow;
 
+use axum::http::StatusCode;
+
 use crate::proto::envoy::config::core::v3::{
     HeaderMap, HeaderValue, HeaderValueOption, header_value_option::HeaderAppendAction,
 };
@@ -13,7 +15,7 @@ use crate::proto::envoy::service::ext_proc::v3::{
     BodyMutation, BodyResponse, CommonResponse, HeaderMutation, HeadersResponse, ImmediateResponse,
     ProcessingResponse, StreamedBodyResponse, TrailersResponse,
 };
-use crate::proto::envoy::r#type::v3::{HttpStatus, StatusCode};
+use crate::proto::envoy::r#type::v3::HttpStatus;
 
 /// EPP protocol constants from GAIE proposal 004-endpoint-picker-protocol
 /// (<https://github.com/kubernetes-sigs/gateway-api-inference-extension>).
@@ -290,14 +292,15 @@ pub fn build_response_trailer_response() -> ProcessingResponse {
     }
 }
 
-/// Build an ImmediateResponse for error cases.
+/// Build an ImmediateResponse for error cases. The status goes out as a plain number, because
+/// Envoy's own `StatusCode` enum has no 529.
 pub fn build_error_response(status_code: StatusCode, body: Option<&str>) -> ProcessingResponse {
     ProcessingResponse {
         response: Some(
             crate::proto::envoy::service::ext_proc::v3::processing_response::Response::ImmediateResponse(
                 ImmediateResponse {
                     status: Some(HttpStatus {
-                        code: status_code.into(),
+                        code: status_code.as_u16().into(),
                     }),
                     body: body.map(|b| b.as_bytes().to_vec()).unwrap_or_default(),
                     ..Default::default()
@@ -311,7 +314,7 @@ pub fn build_error_response(status_code: StatusCode, body: Option<&str>) -> Proc
 /// Build the eviction response (HTTP 429).
 pub fn build_eviction_response() -> ProcessingResponse {
     build_error_response(
-        StatusCode::TooManyRequests,
+        StatusCode::TOO_MANY_REQUESTS,
         Some("request evicted by flow control"),
     )
 }

@@ -65,6 +65,10 @@ Upgrading? Pick the version you run today to see the dependency migration and th
 
   > **Migrate:** Update exact-match selectors in dashboards and alerts. For worker 123, change `worker_id="123"` to `worker_id="7b"`. During a rolling upgrade, scope per-worker queries to one exporter version because the same digit-only label can identify different workers. See [Metric Labels](../../observability/metric-labels.mdx#runtime-injected-labels).
 
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **The endpoint picker (EPP) returns the frontend's status codes when its KV router refuses a request** ([#14638](https://github.com/ai-dynamo/dynamo/pull/14638)). A request refused because no eligible worker has capacity, or because its policy class is at a queue limit, now gets `DYN_HTTP_OVERLOAD_STATUS_CODE` (529 by default), and one whose deadline passes in the router queue gets 429. The EPP returned 503 with the router's internal error text for all of them. When the prefill router refuses a request, the EPP now fails it; before, it sent the request to aggregated routing.
+
+  > **Migrate:** Update gateway retry policies, clients, and alerts that expect 503 for these requests. To keep 503 for capacity refusals, set `DYN_HTTP_OVERLOAD_STATUS_CODE=503` on the EPP. A request for which no decode or aggregated worker is available still gets 503. `dynamo_epp_router_rejections_total` counts the refusals by reason.
+
 <span className="dynref-badge dynref-badge--blue">Behavioral</span> **The frontend host owns the model catalog, the request metrics, and the system routes for every input.** The HTTP, KServe gRPC, and interactive text frontends now start through one host in `dynamo-llm` that discovers models, builds the routers, registers the frontend metrics, serves `/health`, `/live`, and `/metrics`, and drains requests in flight on shutdown. For a client, the HTTP frontend changes only in when a model route is on (see the table). The KServe gRPC frontend no longer starts an HTTP service with every model route disabled: the host serves its system routes on `--grpc-metrics-port`.
 
 | Area | Before | Now |

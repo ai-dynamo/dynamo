@@ -21,7 +21,7 @@ Start with the checks in [Verify and Monitor the Router](verify-and-monitor-the-
 
 ## Requests Fail with HTTP 529 or 429
 
-The frontend returns 529 for capacity rejections by default, or 429 with `DYN_HTTP_OVERLOAD_STATUS_CODE=429`.
+The frontend returns 529 for capacity rejections by default, or 429 with `DYN_HTTP_OVERLOAD_STATUS_CODE=429`. Behind a Gateway, the endpoint picker (EPP) returns the same statuses and counts them in `dynamo_epp_router_rejections_total`, by `reason`.
 
 | Cause | Check | Fix |
 |---|---|---|

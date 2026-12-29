@@ -44,6 +44,7 @@ use crate::picker::{
     CacheSaltForwarding, Endpoint, EndpointPicker, PickError, PickResult, PickTimings, RequestInfo,
     ResponseUsage, resolve_cache_namespace,
 };
+use crate::rejection::RouterRejection;
 use crate::tokio_runtime::{self, TaskKind};
 
 const BOOKKEEPING_TIMEOUT: Duration = Duration::from_secs(5);
@@ -634,7 +635,6 @@ impl Router {
                 routing_constraints,
             )
             .await
-            .map_err(prefill_reservation_error)
     }
 
     /// Route a decode request. Returns (WorkerWithDpRank, overlap_blocks).
@@ -646,7 +646,7 @@ impl Router {
     /// taints (lifted from `nvext.routing_constraints`); a hard `required_taints`
     /// mismatch excludes a worker from selection.
     ///
-    /// A per-class queue limit rejection surfaces as an error here, the same as
+    /// A per-class queue limit rejection surfaces as a typed error here, the same as
     /// it does for the integrated frontend.
     #[allow(clippy::too_many_arguments)]
     pub async fn route_decode(
@@ -682,8 +682,7 @@ impl Router {
                 allowed_worker_ids,
                 routing_constraints,
             )
-            .await
-            .map_err(decode_query_error)?;
+            .await?;
 
         match outcome {
             FindBestMatchOutcome::Routed {
@@ -691,9 +690,7 @@ impl Router {
                 overlap_blocks,
                 ..
             } => Ok((worker, overlap_blocks)),
-            FindBestMatchOutcome::QueueRejected { rejection } => {
-                Err(anyhow::anyhow!("Decode query failed: {rejection}"))
-            }
+            FindBestMatchOutcome::QueueRejected { rejection } => Err(rejection.into()),
         }
     }
 
@@ -883,52 +880,46 @@ fn is_invalid_argument(error: &anyhow::Error) -> bool {
         .is_some_and(|error| error.error_type() == ErrorType::InvalidArgument)
 }
 
-/// Wraps a decode-router error for [`Router::route_decode`]. An invalid-argument error keeps
-/// its type so [`decode_pick_error`] can report it as invalid input.
-fn decode_query_error(error: anyhow::Error) -> anyhow::Error {
-    if is_invalid_argument(&error) {
-        error
-    } else {
-        anyhow::anyhow!("Decode query failed: {:?}", error)
+/// The pick error for a request the router turned down on either hop: an invalid argument, or a
+/// refusal for lack of capacity. `None` for any other failure.
+fn refused_pick(error: &anyhow::Error, request_id: &str) -> Option<PickError> {
+    if is_invalid_argument(error) {
+        return Some(PickError::InvalidRequest(error.to_string()));
     }
+    RouterRejection::from_router_error(error)
+        .map(|rejection| rejection.into_pick_error(error, request_id))
 }
 
-/// Maps a [`Router::route_decode`] error to the pick error.
-fn decode_pick_error(error: anyhow::Error) -> PickError {
-    if is_invalid_argument(&error) {
-        PickError::InvalidRequest(error.to_string())
-    } else {
-        PickError::RoutingFailed(error.to_string())
+/// Maps a [`Router::route_decode`] error to the pick error. Of the router's own text, the client
+/// gets only that of an invalid argument.
+fn decode_pick_error(error: anyhow::Error, request_id: &str) -> PickError {
+    if let Some(refused) = refused_pick(&error, request_id) {
+        return refused;
     }
+    if dynamo_error::request_was_unavailable(error.as_ref()) {
+        tracing::debug!(request_id, error = %format_args!("{error:#}"), "No worker can take the request");
+        return PickError::NoEndpoints;
+    }
+    tracing::warn!(request_id, error = %format_args!("{error:#}"), "Decode routing failed");
+    PickError::RoutingFailed("request could not be routed".to_string())
 }
 
-/// Wraps a prefill-reservation error for [`Router::route_prefill`]. An invalid-argument error
-/// keeps its type so [`prefill_disaggregated`] can fail the pick with it.
-fn prefill_reservation_error(error: anyhow::Error) -> anyhow::Error {
-    if is_invalid_argument(&error) {
-        error
-    } else {
-        anyhow::anyhow!("Prefill reservation failed: {error}")
+/// Whether the pick routes disaggregated after its prefill reservation. A request the prefill
+/// router turned down fails the pick: aggregated routing would take it past the limit that
+/// refused it. Any other prefill error falls back to aggregated routing.
+fn prefill_disaggregated<T>(prefill: &Result<T>, request_id: &str) -> Result<bool, PickError> {
+    let Err(error) = prefill else {
+        return Ok(true);
+    };
+    if let Some(refused) = refused_pick(error, request_id) {
+        return Err(refused);
     }
-}
-
-/// Whether the pick routes disaggregated after its prefill reservation. An invalid-argument
-/// error fails the pick: the request's class was rejected when it entered the prefill class.
-/// Any other prefill error falls back to aggregated routing.
-fn prefill_disaggregated<T>(prefill: &Result<T>) -> Result<bool, PickError> {
-    match prefill {
-        Ok(_) => Ok(true),
-        Err(error) if is_invalid_argument(error) => {
-            Err(PickError::InvalidRequest(error.to_string()))
-        }
-        Err(error) => {
-            tracing::debug!(
-                error = %error,
-                "Prefill routing failed; falling back to aggregated mode"
-            );
-            Ok(false)
-        }
-    }
+    tracing::debug!(
+        request_id,
+        error = %error,
+        "Prefill routing failed; falling back to aggregated mode"
+    );
+    Ok(false)
 }
 
 struct DiscoveredModelBootstrap {
@@ -1691,10 +1682,9 @@ impl EndpointPicker for Router {
         let reservation_id = Uuid::new_v4().to_string();
         let select_started = Instant::now();
 
-        // Try prefill routing first (disaggregated mode).
-        //
-        // If the prefill router is not activated (no prefill workers discovered yet, or the inner
-        // router has been deactivated), fall back to aggregated routing.
+        // Try prefill routing first (disaggregated mode). A request that the prefill router turns
+        // down fails the pick. Any other error, such as an inactive prefill router, falls back to
+        // aggregated routing.
         let prefill_booking = self
             .route_prefill(
                 &format!("epp-prefill/{reservation_id}"),
@@ -1708,7 +1698,7 @@ impl EndpointPicker for Router {
             )
             .await;
 
-        let is_disaggregated = prefill_disaggregated(&prefill_booking)?;
+        let is_disaggregated = prefill_disaggregated(&prefill_booking, &req.request_id)?;
 
         let (decode_worker, _overlap) = self
             .route_decode(
@@ -1722,7 +1712,7 @@ impl EndpointPicker for Router {
                 routing_constraints,
             )
             .await
-            .map_err(decode_pick_error)?;
+            .map_err(|error| decode_pick_error(error, &req.request_id))?;
         let select = select_started.elapsed();
         metrics::observe_stage(Stage::Select, select);
 
@@ -3175,7 +3165,7 @@ mod tests {
     fn only_a_top_level_invalid_argument_decode_error_is_invalid_input() {
         use dynamo_scheduler::host::KvSchedulerError;
 
-        let pick = |error: anyhow::Error| decode_pick_error(decode_query_error(error));
+        let pick = |error: anyhow::Error| decode_pick_error(error, "req");
         let invalid_argument = |message: &str| {
             DynamoError::builder()
                 .error_type(ErrorType::InvalidArgument)
@@ -3191,29 +3181,39 @@ mod tests {
             PickError::InvalidRequest(message) if message == expected
         ));
 
-        // Every other error keeps its wrapper and routing-failure status, including
-        // classifier failures whose plugin cause is an InvalidArgument.
         let overloaded = DynamoError::builder()
             .error_type(ErrorType::ResourceExhausted)
             .message("all eligible workers are overloaded")
             .build();
+        assert!(matches!(
+            pick(overloaded.into()),
+            PickError::Rejected(RouterRejection::Overloaded)
+        ));
+        let unavailable = DynamoError::builder()
+            .error_type(ErrorType::Unavailable)
+            .message("all eligible workers were rejected by policy filters")
+            .build();
+        assert!(matches!(pick(unavailable.into()), PickError::NoEndpoints));
+
+        // Every other error is a routing failure whose text stays in the log, including
+        // classifier failures whose plugin cause is an InvalidArgument.
         let classifier_failure = DynamoError::builder()
             .error_type(ErrorType::Unknown)
             .message("request classifier failed")
             .cause(invalid_argument("plugin rejected the request"))
             .build();
         for error in [
-            anyhow::Error::new(KvSchedulerError::NoEndpoints),
-            anyhow::Error::new(overloaded),
+            anyhow::Error::new(KvSchedulerError::BookingFailed(
+                "internal detail".to_string(),
+            )),
             anyhow::Error::new(KvSchedulerError::RequestClassifierFailed(Arc::new(
                 invalid_argument("plugin rejected the request"),
             ))),
             anyhow::Error::new(classifier_failure),
         ] {
-            let expected = format!("Decode query failed: {error:?}");
             assert!(matches!(
                 pick(error),
-                PickError::RoutingFailed(message) if message == expected
+                PickError::RoutingFailed(message) if message == "request could not be routed"
             ));
         }
     }
@@ -3335,16 +3335,15 @@ mod tests {
                 None,
                 RoutingConstraints::default(),
             )
-            .await
-            .map_err(prefill_reservation_error);
+            .await;
         assert!(matches!(
-            prefill_disaggregated(&reserved),
+            prefill_disaggregated(&reserved, "req"),
             Err(PickError::InvalidRequest(message))
                 if message.ends_with("unknown policy class \"priority\"")
         ));
 
-        // Every other prefill error keeps its message and falls back to aggregated routing,
-        // including a classifier failure whose plugin cause is an InvalidArgument.
+        // An error that is not a refusal falls back to aggregated routing, including a
+        // classifier failure whose plugin cause is an InvalidArgument.
         let plugin_error = DynamoError::builder()
             .error_type(ErrorType::InvalidArgument)
             .message("plugin rejected the request")
@@ -3356,13 +3355,247 @@ mod tests {
                 plugin_error,
             ))),
         ] {
-            let expected = format!("Prefill reservation failed: {error}");
-            let wrapped = prefill_reservation_error(error);
-            assert_eq!(wrapped.to_string(), expected);
             assert!(matches!(
-                prefill_disaggregated(&Err::<(), _>(wrapped)),
+                prefill_disaggregated(&Err::<(), _>(error), "req"),
                 Ok(false)
             ));
         }
+    }
+
+    /// A [`Router`] over real decode and prefill routers with one worker each, discovered in
+    /// process instead of from a cluster.
+    struct LocalPools {
+        router: Router,
+        drt: DistributedRuntime,
+        _policy: tempfile::NamedTempFile,
+    }
+
+    impl LocalPools {
+        async fn start(policy: &str, with_prefill: bool) -> Self {
+            use dynamo_kv_router::config::KvRouterConfig;
+            use dynamo_runtime::discovery::DiscoverySpec;
+            use dynamo_runtime::distributed::DistributedConfig;
+
+            const BLOCK_SIZE: u32 = 16;
+            let policy_file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(policy_file.path(), policy).unwrap();
+
+            let runtime = Runtime::from_current().unwrap();
+            let drt = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+                .await
+                .unwrap();
+            let namespace = format!("epp-local-pools-{}", Uuid::new_v4());
+            let endpoint = |component: &str| {
+                drt.namespace(namespace.clone())
+                    .unwrap()
+                    .component(component.to_string())
+                    .unwrap()
+                    .endpoint("generate")
+            };
+            let decode_role = if with_prefill {
+                WorkerType::Decode
+            } else {
+                WorkerType::Aggregated
+            };
+            let mut card = ModelDeploymentCard::load_from_disk(
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../lib/frontend/llm/tests/data/sample-models/mock-llama-3.1-8b-instruct"
+                ),
+                None,
+            )
+            .unwrap();
+            card.set_name("test-model");
+            card.kv_cache_block_size = BLOCK_SIZE;
+            for (component, role) in [("decode", decode_role), ("prefill", WorkerType::Prefill)] {
+                if role == WorkerType::Prefill && !with_prefill {
+                    continue;
+                }
+                card.worker_type = Some(role);
+                endpoint(component)
+                    .register_endpoint_instance()
+                    .await
+                    .unwrap();
+                let spec = DiscoverySpec::from_model(
+                    namespace.clone(),
+                    component.to_string(),
+                    "generate".to_string(),
+                    &card,
+                )
+                .unwrap();
+                drt.discovery().register(spec).await.unwrap();
+            }
+
+            // From here on, as `Router::from_discovery` builds the routers.
+            let config = KvRouterConfig {
+                use_kv_events: false,
+                skip_initial_worker_wait: true,
+                router_policy_config: Some(policy_file.path().display().to_string()),
+                ..Default::default()
+            };
+            let model_manager = Arc::new(ModelManager::new());
+            let decode_router = model_manager
+                .managed_kv_router_for_with_worker_role(
+                    &endpoint("decode"),
+                    BLOCK_SIZE,
+                    Some(config.clone()),
+                    None,
+                    Some(decode_role),
+                    WORKER_TYPE_DECODE,
+                    Some("test-model".to_string()),
+                    0,
+                )
+                .await
+                .unwrap();
+            let (prefill_tx, prefill_rx) = tokio::sync::oneshot::channel();
+            let prefill_router = PrefillRouter::new(
+                prefill_rx,
+                model_manager,
+                RouterMode::KV,
+                BLOCK_SIZE,
+                Some(KvRouterConfig {
+                    router_track_active_blocks: false,
+                    ..config
+                }),
+                None,
+                None,
+                dynamo_router_host::session_affinity::SessionAffinityMode::Hard,
+                "test-model".to_string(),
+                namespace.clone(),
+                decode_router.load_context().load_thresholds(),
+                drt.child_token(),
+            );
+            if with_prefill {
+                prefill_tx.send(endpoint("prefill")).unwrap();
+            }
+
+            let mut worker_index = WorkerEndpointIndex::new(false);
+            worker_index
+                .endpoints
+                .insert(drt.connection_id(), "10.0.0.1:8000".to_string());
+            let router = Router {
+                prefill_router,
+                prefill_bookings: DashMap::new(),
+                decode_router,
+                preprocessor: OpenAIPreprocessor::new(card).unwrap(),
+                runtime,
+                worker_index: Arc::new(RwLock::new(worker_index)),
+                pod_store_ready: Arc::new(AtomicBool::new(true)),
+                served_model: "test-model".to_string(),
+            };
+            let pools = Self {
+                router,
+                drt,
+                _policy: policy_file,
+            };
+            Self::until_routed(async || {
+                let constraints = RoutingConstraints::default();
+                pools
+                    .router
+                    .route_decode(&[7], false, None, 0.0, 0, None, None, constraints)
+                    .await
+            })
+            .await;
+            pools
+        }
+
+        /// Retries `route` until its router has found the worker.
+        async fn until_routed<T>(route: impl AsyncFn() -> Result<T>) -> T {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Ok(routed) = route().await {
+                        return routed;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the router finds its worker within 5 s")
+        }
+
+        /// Keeps the prefill worker busy.
+        async fn hold_prefill(&self) -> PrefillReservation {
+            Self::until_routed(async || {
+                let constraints = RoutingConstraints::default();
+                self.router
+                    .route_prefill("held", &[7; 64], None, 0.0, 0, None, None, constraints)
+                    .await
+            })
+            .await
+        }
+
+        /// Picks for one chat request and returns the routing mode it was sent with.
+        async fn pick(&self) -> Result<String, PickError> {
+            let request = RequestInfo {
+                request_id: "req".to_string(),
+                headers: vec![],
+                body: r#"{"model":"test-model","messages":[{"role":"user","content":"hello"}]}"#
+                    .into(),
+                model: "test-model".to_string(),
+                candidate_subset: vec![],
+            };
+            let picked = self.router.pick(&request, &[]).await?;
+            let mode = picked
+                .headers
+                .into_iter()
+                .find(|(name, _)| name == "x-dynamo-routing-mode");
+            Ok(mode.expect("every pick names its routing mode").1)
+        }
+    }
+
+    impl Drop for LocalPools {
+        fn drop(&mut self) {
+            self.drt.shutdown();
+        }
+    }
+
+    /// What the client gets when the prefill router refuses the request, and when the decode
+    /// router does. Under the only class a worker is busy while it has any prompt in prefill;
+    /// `limit` says what then becomes of a request.
+    async fn refusals(limit: &str) -> [RouterRejection; 2] {
+        let policy = format!(
+            "policy_classes:\n  - name: only\n    quantum: 1\n    prefill_busy_threshold_frac: 0.0\n{limit}"
+        );
+        let refusal = |picked: Result<String, PickError>| match picked {
+            Err(PickError::Rejected(rejection)) => rejection,
+            other => panic!("the pick must be refused, got {other:?}"),
+        };
+
+        // The decode worker is idle, so falling back to aggregated routing would succeed.
+        let pools = LocalPools::start(&policy, true).await;
+        let held = pools.hold_prefill().await;
+        let by_prefill = refusal(pools.pick().await);
+        held.release().await.unwrap();
+        assert_eq!(
+            pools.pick().await.expect("the refused pick booked nothing"),
+            "disaggregated"
+        );
+
+        let pools = LocalPools::start(&policy, false).await;
+        assert_eq!(
+            pools.pick().await.expect("the worker is idle"),
+            "aggregated"
+        );
+        let by_decode = refusal(pools.pick().await);
+
+        [by_prefill, by_decode]
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_full_queue_on_either_hop_fails_the_pick() {
+        assert_eq!(
+            refusals("    request_queue_limit_per_worker: 0\n").await,
+            [RouterRejection::QueueRejected; 2]
+        );
+    }
+
+    /// Whether an expired budget counts as overload or as an expired deadline is the router's
+    /// choice, so this only checks that the EPP follows it alike on both hops.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_expired_queue_budget_on_either_hop_fails_the_pick() {
+        let [by_prefill, by_decode] =
+            refusals("    slo_ttft_ms: 500\n    controlled_delay: true\n").await;
+        assert_eq!(by_prefill, by_decode);
+        assert_ne!(by_prefill, RouterRejection::QueueRejected);
     }
 }

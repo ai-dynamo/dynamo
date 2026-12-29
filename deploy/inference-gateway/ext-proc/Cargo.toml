@@ -16,6 +16,8 @@ name = "dynamo-ext-proc"
 path = "src/bin/dynamo-ext-proc.rs"
 
 [dependencies]
+dynamo-admission = { workspace = true }
+dynamo-error = { workspace = true, features = ["http"] }
 dynamo-metrics = { workspace = true }
 dynamo-discovery = { workspace = true }
 dynamo-router-host = { workspace = true }

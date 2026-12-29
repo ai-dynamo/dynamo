@@ -14,6 +14,8 @@ use dynamo_llm::http::service::metadata::MetadataHeaderError;
 
 use dynamo_frontend_protocols::nvext::{HEADER_TENANT_ID, last_non_empty_trimmed_value};
 
+use crate::rejection::RouterRejection;
+
 /// A model server pod endpoint available for serving requests.
 #[derive(Debug, Clone)]
 pub struct Endpoint {
@@ -232,6 +234,9 @@ pub enum PickError {
     /// multiplexing means the connection cap does not bound concurrent requests.
     #[error("endpoint picker overloaded")]
     Overloaded,
+    /// The router refused the request for lack of capacity → [`RouterRejection::status`].
+    #[error(transparent)]
+    Rejected(RouterRejection),
 }
 
 #[cfg(test)]

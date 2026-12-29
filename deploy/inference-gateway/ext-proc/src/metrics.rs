@@ -20,9 +20,11 @@ use axum::{
 };
 use dynamo_metrics::request::generate_log_buckets;
 use prometheus::{
-    Encoder, Histogram, HistogramOpts, HistogramVec, Registry, TEXT_FORMAT, TextEncoder,
+    Encoder, Histogram, HistogramOpts, HistogramVec, IntCounterVec, Opts, Registry, TEXT_FORMAT,
+    TextEncoder,
 };
 
+use crate::rejection::RouterRejection;
 use crate::tokio_runtime::TaskKind;
 
 /// Port the `/metrics` endpoint binds to unless `DYN_EPP_METRICS_PORT` says
@@ -56,6 +58,11 @@ const UNKNOWN_MODEL: &str = "unknown";
 pub fn set_served_model(model: impl Into<String>) {
     if let Err(ignored) = SERVED_MODEL.set(model.into()) {
         tracing::debug!(%ignored, "Served model label already bound; ignoring rebind");
+        return;
+    }
+    // Zeros before the first request, so an alert's `rate()` sees the first refusal.
+    for rejection in RouterRejection::ALL {
+        ROUTER_REJECTIONS.with_label_values(&[served_model_label(), rejection.as_str()]);
     }
 }
 
@@ -92,6 +99,28 @@ pub fn observe_cached_tokens(cached_tokens: u64) {
     CACHED_TOKENS
         .with_label_values(&[served_model_label()])
         .observe(cached_tokens as f64);
+}
+
+static ROUTER_REJECTIONS: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    let counter = IntCounterVec::new(
+        Opts::new(
+            "dynamo_epp_router_rejections_total",
+            "Requests the KV router refused for lack of capacity, by reason",
+        ),
+        &["model", "reason"],
+    )
+    .expect("router_rejections counter options are statically valid");
+    REGISTRY
+        .register(Box::new(counter.clone()))
+        .expect("router_rejections_total is the only registrant of its name");
+    counter
+});
+
+/// Count one refused request, against the model bound by [`set_served_model`].
+pub(crate) fn inc_router_rejection(rejection: RouterRejection) {
+    ROUTER_REJECTIONS
+        .with_label_values(&[served_model_label(), rejection.as_str()])
+        .inc();
 }
 
 /// One step of routing a request, timed in `dynamo_epp_stage_duration_seconds`.
@@ -299,6 +328,7 @@ pub(crate) fn event_loop_delays_recorded() -> u64 {
 /// labeled family shows in a scrape once it has a series.
 fn register_all() {
     LazyLock::force(&CACHED_TOKENS);
+    LazyLock::force(&ROUTER_REJECTIONS);
     LazyLock::force(&STAGE_SECONDS);
     LazyLock::force(&TASK_POLL_SECONDS);
     LazyLock::force(&TASK_SCHEDULE_DELAY_SECONDS);
@@ -333,6 +363,7 @@ async fn render() -> impl IntoResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::picker::PickError;
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
     /// The label and the histogram are process-wide, so tests bind the same
@@ -343,8 +374,9 @@ mod tests {
     static SERIALIZE: Mutex<()> = Mutex::new(());
 
     fn bind_test_model() -> MutexGuard<'static, ()> {
+        let guard = SERIALIZE.lock().unwrap_or_else(PoisonError::into_inner);
         set_served_model(TEST_MODEL);
-        SERIALIZE.lock().unwrap_or_else(PoisonError::into_inner)
+        guard
     }
 
     /// `(count, sum)` currently recorded against [`TEST_MODEL`].
@@ -396,6 +428,46 @@ mod tests {
             .get_metric()
             .len();
         assert_eq!(series, 1, "the model label must not vary per request");
+    }
+
+    /// An alert's `rate()` misses a counter's first increment unless the series is there before.
+    #[test]
+    fn every_refusal_reason_has_a_series_once_the_model_is_bound() {
+        let _guard = bind_test_model();
+        let reasons: std::collections::HashSet<String> = REGISTRY
+            .gather()
+            .iter()
+            .find(|family| family.name() == "dynamo_epp_router_rejections_total")
+            .expect("counter is registered")
+            .get_metric()
+            .iter()
+            .map(|metric| metric.get_label())
+            .filter(|labels| labels.iter().any(|label| label.value() == TEST_MODEL))
+            .flatten()
+            .filter(|label| label.name() == "reason")
+            .map(|label| label.value().to_string())
+            .collect();
+        assert_eq!(
+            reasons,
+            ["overloaded", "queue_rejected", "deadline_exceeded"]
+                .map(str::to_string)
+                .into()
+        );
+    }
+
+    #[test]
+    fn a_refusal_is_counted_and_keeps_its_reason() {
+        let _guard = bind_test_model();
+        let counter = ROUTER_REJECTIONS.with_label_values(&[TEST_MODEL, "overloaded"]);
+        let before = counter.get();
+
+        let error = RouterRejection::Overloaded.into_pick_error(&"router detail", "req");
+
+        assert!(matches!(
+            error,
+            PickError::Rejected(RouterRejection::Overloaded)
+        ));
+        assert!(counter.get() > before);
     }
 
     #[tokio::test]
