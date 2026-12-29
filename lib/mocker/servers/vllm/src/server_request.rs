@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use dynamo_mocker::common::protocols::DirectRequest;
 use dynamo_mocker::live::{DeterministicTokenGenerator, stable_request_uuid};
-use dynamo_vllm_sidecar::proto as pb;
+use dynamo_vllm::proto as pb;
 use prost_types::{ListValue, Struct, Value, value::Kind};
 use tonic::Status;
 use uuid::Uuid;
@@ -18,7 +18,7 @@ use super::{BoxedStatusResult, DP_RANK, MockerServerConfig, ServerMode};
 pub(super) const DEFAULT_MAX_NEW_TOKENS: u32 = 20;
 // Bound the request-owned synthetic token plan independently of LiveEngine's
 // fixed per-request delivery buffer.
-pub(super) const MAX_NEW_TOKENS: u32 = 32_768;
+pub(super) const MAX_NEW_TOKENS: u32 = 1_000_000;
 const MAX_CANDIDATES: usize = 20;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -77,6 +77,13 @@ impl PreparedRequest {
         block_size: usize,
         max_model_len: Option<u32>,
     ) -> BoxedStatusResult<Self> {
+        if !config.supports_multimodal && !request.media.is_empty() {
+            return Err(Status::unimplemented(
+                "media is disabled; start the mock server with --supports-multimodal",
+            )
+            .into());
+        }
+        validate_media(&request.media)?;
         if !request.lora_name.is_empty() {
             return Err(Status::unimplemented("LoRA is not supported by the mock server").into());
         }
@@ -132,7 +139,7 @@ impl PreparedRequest {
             request
                 .kv
                 .as_ref()
-                .and_then(|kv| kv.kv_transfer_params.as_ref()),
+                .and_then(|kv| kv.kv_transfer_params_encoding.as_ref()),
         )?;
         match (config.mode, transfer_role) {
             (ServerMode::Aggregated, KvTransferRole::Prefill | KvTransferRole::Decode) => {
@@ -283,6 +290,7 @@ impl PreparedRequest {
             logprobs,
             ranks,
             candidate_tokens,
+            ..Default::default()
         }
     }
 
@@ -291,6 +299,7 @@ impl PreparedRequest {
         token_ids: &[u32],
         total_output_tokens: usize,
         terminal: bool,
+        cached_tokens: Option<usize>,
     ) -> pb::SequenceOutput {
         let stop_token = self
             .stop_token
@@ -341,23 +350,32 @@ impl PreparedRequest {
                     pb::finish_info::FinishReason::Length
                 } as i32,
                 stop_reason: stop_token.map(pb::finish_info::StopReason::StopTokenId),
-                kv_transfer_params: (self.mode == ServerMode::Prefill).then(|| self.handoff()),
+                kv_transfer_params: (self.mode == ServerMode::Prefill)
+                    .then(|| self.handoff(cached_tokens)),
                 ec_transfer_params: None,
+                num_cached_tokens: cached_tokens.map(|count| count as u32),
+                ..Default::default()
             }),
+            ..Default::default()
         }
     }
 
-    pub(super) fn aborted_output(&self, token_ids: &[u32]) -> pb::SequenceOutput {
-        let mut output = self.sequence_output(token_ids, token_ids.len(), false);
+    pub(super) fn aborted_output(
+        &self,
+        token_ids: &[u32],
+        cached_tokens: Option<usize>,
+    ) -> pb::SequenceOutput {
+        let mut output = self.sequence_output(token_ids, token_ids.len(), false, None);
         output.finish_info = Some(pb::FinishInfo {
             num_output_tokens: token_ids.len() as u32,
             finish_reason: pb::finish_info::FinishReason::Aborted as i32,
+            num_cached_tokens: cached_tokens.map(|count| count as u32),
             ..Default::default()
         });
         output
     }
 
-    pub(super) fn handoff(&self) -> Struct {
+    pub(super) fn handoff(&self, cached_tokens: Option<usize>) -> Struct {
         let remote_block_ids = self
             .prompt_tokens
             .chunks(self.block_size)
@@ -366,7 +384,7 @@ impl PreparedRequest {
                 kind: Some(Kind::NumberValue(index as f64)),
             })
             .collect();
-        Struct {
+        let mut handoff = Struct {
             fields: BTreeMap::from([
                 ("do_remote_decode".to_string(), bool_value(false)),
                 ("do_remote_prefill".to_string(), bool_value(true)),
@@ -380,6 +398,20 @@ impl PreparedRequest {
                 ),
                 ("remote_host".to_string(), string_value("127.0.0.1")),
                 ("remote_port".to_string(), number_value(0.0)),
+                ("tp_size".to_string(), number_value(1.0)),
+                ("dcp_size".to_string(), number_value(1.0)),
+                ("pp_size".to_string(), number_value(1.0)),
+                (
+                    "remote_num_tokens".to_string(),
+                    number_value(self.prompt_tokens.len() as f64),
+                ),
+                ("remote_blocks_expiry_time".to_string(), number_value(0.0)),
+                ("remote_lease_extension".to_string(), number_value(0.0)),
+                (
+                    "remote_registration_generation".to_string(),
+                    number_value(0.0),
+                ),
+                ("transfer_mode".to_string(), string_value("pull")),
                 (
                     "remote_block_ids".to_string(),
                     Value {
@@ -397,14 +429,71 @@ impl PreparedRequest {
                     string_value(self.request_id.clone()),
                 ),
             ]),
+        };
+        if let Some(cached_tokens) = cached_tokens {
+            handoff.fields.insert(
+                "remote_prefill_cached_tokens".to_string(),
+                number_value(cached_tokens as f64),
+            );
         }
+        handoff
     }
 }
 
+/// Check the media envelope without fetching, decoding, or retaining its payload.
+/// Image features do not change the mock's token accounting or synthetic output.
+fn validate_media(media: &[pb::MediaItem]) -> BoxedStatusResult<()> {
+    use pb::media_item::Source;
+
+    for item in media {
+        match pb::Modality::try_from(item.modality) {
+            Ok(pb::Modality::Image) => {}
+            Ok(pb::Modality::Audio | pb::Modality::Video) => {
+                return Err(
+                    Status::invalid_argument("the mock server supports image media only").into(),
+                );
+            }
+            Ok(pb::Modality::Unspecified) | Err(_) => {
+                return Err(
+                    Status::invalid_argument("media modality must be specified and valid").into(),
+                );
+            }
+        }
+        let has_payload = match item.source.as_ref() {
+            Some(Source::Url(value) | Source::DataUri(value)) => !value.trim().is_empty(),
+            Some(Source::RawBytes(value)) => !value.is_empty(),
+            Some(Source::Features(value)) => {
+                !value.identifier.trim().is_empty()
+                    && value.length > 0
+                    && value.kwargs.as_ref().is_some_and(|data| !data.is_empty())
+            }
+            None => false,
+        };
+        if !has_payload {
+            return Err(Status::invalid_argument(
+                "image media requires a non-empty source; features require kwargs, identifier, and length",
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
 impl KvTransferRole {
-    fn classify(params: Option<&Struct>) -> BoxedStatusResult<Self> {
+    fn classify(
+        params: Option<&pb::kv_cache_parameters::KvTransferParamsEncoding>,
+    ) -> BoxedStatusResult<Self> {
         let Some(params) = params else {
             return Ok(Self::Aggregated);
+        };
+        let params = match params {
+            pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams(s) => s,
+            pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParamsJson(_) => {
+                return Err(Status::unimplemented(
+                    "kv_transfer_params_json is not supported by the Mocker server",
+                )
+                .into());
+            }
         };
         let remote_decode = optional_bool(params, "do_remote_decode")?;
         let remote_prefill = optional_bool(params, "do_remote_prefill")?;
@@ -461,14 +550,14 @@ fn selected_logprob(token_id: u32) -> f32 {
 fn candidate_info(selected: u32, request: Option<&pb::CandidateTokens>) -> pb::CandidateTokenInfo {
     let ids: Vec<u32> = match request.and_then(|request| request.select.as_ref()) {
         None => Vec::new(),
-        Some(pb::candidate_tokens::Select::TopN(count)) => (1..=(*count as usize)
+        Some(pb::candidate_tokens::Select::TopN(count)) => (0..(*count as usize)
             .min(MAX_CANDIDATES))
             .map(|offset| selected.wrapping_add(offset as u32))
             .collect(),
         Some(pb::candidate_tokens::Select::TokenIds(ids)) => {
             ids.ids.iter().copied().take(MAX_CANDIDATES).collect()
         }
-        Some(pb::candidate_tokens::Select::All(true)) => (1..=MAX_CANDIDATES)
+        Some(pb::candidate_tokens::Select::All(true)) => (0..MAX_CANDIDATES)
             .map(|offset| selected.wrapping_add(offset as u32))
             .collect(),
         Some(pb::candidate_tokens::Select::All(false)) => Vec::new(),
@@ -479,8 +568,8 @@ fn candidate_info(selected: u32, request: Option<&pb::CandidateTokens>) -> pb::C
             .enumerate()
             .map(|(index, id)| pb::candidate_token_info::TokenInfo {
                 id,
-                logprob: selected_logprob(selected) - 0.1 * (index + 1) as f32,
-                rank: index as u32 + 2,
+                logprob: selected_logprob(selected) - 0.1 * index as f32,
+                rank: index as u32 + 1,
             })
             .collect(),
     }

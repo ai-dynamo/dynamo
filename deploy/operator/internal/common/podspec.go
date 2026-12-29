@@ -16,3 +16,20 @@ func FindContainerByName(containers []corev1.Container, name string) *corev1.Con
 	}
 	return nil
 }
+
+// HuggingFaceTokenSecret is the conventional namespace-local model download credential.
+const HuggingFaceTokenSecret = "hf-token-secret"
+
+// HuggingFaceTokenEnv returns the optional binding for the conventional Hugging Face credential.
+func HuggingFaceTokenEnv() corev1.EnvVar {
+	return corev1.EnvVar{
+		Name: "HF_TOKEN",
+		ValueFrom: &corev1.EnvVarSource{
+			SecretKeyRef: &corev1.SecretKeySelector{
+				Name:     HuggingFaceTokenSecret,
+				Key:      "HF_TOKEN",
+				Optional: new(true),
+			},
+		},
+	}
+}

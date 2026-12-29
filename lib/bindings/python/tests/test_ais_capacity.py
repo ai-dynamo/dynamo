@@ -75,7 +75,7 @@ def test_normalize_quant_mode(value, expected):
 
 
 def test_resolve_quant_mode_per_field():
-    common = pytest.importorskip("aisimulate_core.sdk.common")
+    common = pytest.importorskip("aisim_core.sdk.common")
 
     assert _resolve_quant_mode("gemm", "int4") == common.GEMMQuantMode.int4_wo
     assert _resolve_quant_mode("gemm", "fp8") == common.GEMMQuantMode.fp8
@@ -89,7 +89,7 @@ def test_resolve_quant_mode_per_field():
 
 
 def test_resolve_quant_mode_rejects_unsupported_per_field():
-    pytest.importorskip("aisimulate_core.sdk.common")
+    pytest.importorskip("aisim_core.sdk.common")
 
     # `int4` -> `int4_wo` is valid for GEMM/MoE but not for KV cache or FMHA,
     # which have narrower vocabularies. The error must name the field and the
@@ -119,7 +119,7 @@ class _CanonicalEstimator:
 
 @pytest.fixture
 def canonical_estimator(monkeypatch):
-    from aisimulate_core.sdk.rust_engine_step import RustForwardPassPerfModel
+    from aisim_core.sdk.rust_engine_step import RustForwardPassPerfModel
 
     created = []
 
@@ -178,24 +178,28 @@ def test_session_decode_preserves_stride_kv_and_verification_width(
     ]
 
 
-def test_session_rejects_cold_regression(monkeypatch):
-    from aisimulate_core.sdk.rust_engine_step import RustForwardPassPerfModel
+@pytest.mark.parametrize(
+    "warning", [None, "Run aisim data fetch --category model-config --model org/model"]
+)
+def test_session_rejects_cold_regression(monkeypatch, warning):
+    from aisim_core.sdk.rust_engine_step import RustForwardPassPerfModel
 
     from dynamo._internal.ais import AisSession
 
     class Cold(_CanonicalEstimator):
         def diagnostics(self):
-            return {"readiness": "insufficient_data"}
+            return {"readiness": "insufficient_data", "last_warning": warning}
 
     monkeypatch.setattr(RustForwardPassPerfModel, "best_available", Cold)
-    with pytest.raises(ValueError, match="cold fpm_regression"):
+    with pytest.raises(ValueError, match="cold fpm_regression") as exc:
         AisSession(config={"model": "model", "estimation_mode": "fpm_regression"})
+    assert str(exc.value).endswith(warning or "before use")
 
 
 @pytest.mark.parametrize("nextn,attention_dp", [(0, 1), (2, 1), (0, 2), (2, 2)])
 def test_canonical_session_matches_native_static_query_oracle(nextn, attention_dp):
     # Only packaged model metadata/performance tables are loaded, no weights or GPU.
-    from aisimulate_core.sdk.engine import EngineHandle
+    from aisim_core.sdk.engine import EngineHandle
 
     from dynamo._internal.ais import AisSession
 
@@ -229,7 +233,7 @@ def test_canonical_session_matches_native_static_query_oracle(nextn, attention_d
 
 
 def test_canonical_capacity_forwards_scheduler_options(monkeypatch):
-    import aisimulate.capacity
+    import aisim.capacity
 
     from dynamo._internal.ais import estimate_canonical_num_gpu_blocks
 
@@ -239,9 +243,7 @@ def test_canonical_capacity_forwards_scheduler_options(monkeypatch):
         calls.append(raw)
         return {**raw, "num_gpu_blocks": 123}
 
-    monkeypatch.setattr(
-        aisimulate.capacity, "materialize_aic_num_gpu_blocks", materialize
-    )
+    monkeypatch.setattr(aisim.capacity, "materialize_aic_num_gpu_blocks", materialize)
     config = {
         "model": "model",
         "system": "h200_sxm",
@@ -268,3 +270,37 @@ def test_canonical_capacity_forwards_scheduler_options(monkeypatch):
             },
         }
     ]
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+@pytest.mark.parametrize("resolved", [False, True])
+def test_resolved_capacity_skips_pin_verification(monkeypatch, resolved, pinned):
+    import aisim.capacity
+    from aisim_core.data.ensure import ensuring
+
+    from dynamo._internal import ais
+
+    resolver_calls = []
+    prepared = []
+
+    def resolve(config):
+        resolver_calls.append(config)
+        return dict(config)
+
+    def materialize(raw):
+        prepared.append(ensuring())
+        return {**raw, "num_gpu_blocks": 123}
+
+    monkeypatch.delenv("AISIM_DATASET", raising=False)
+    if pinned:
+        monkeypatch.setenv("AISIM_DATA_LOCAL", "/pinned")
+    else:
+        monkeypatch.delenv("AISIM_DATA_LOCAL", raising=False)
+    monkeypatch.setattr(ais, "resolve_config_systems_paths", resolve)
+    monkeypatch.setattr(aisim.capacity, "materialize_aic_num_gpu_blocks", materialize)
+    config = {"model": "model", "system": "h200_sxm", "backend": "vllm"}
+    assert ais.estimate_canonical_num_gpu_blocks(config, resolved=resolved) == 123
+    assert len(resolver_calls) == (0 if resolved else 1)
+    # Only a verified environment pin skips best_available's own dataset lookup.
+    assert prepared == [resolved and pinned]
+    assert not ensuring()

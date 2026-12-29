@@ -1,0 +1,484 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# GLM-5.3-Flash NVFP4 on GB200: disaggregated 2P1D, TP4/EP4 per worker on one 4-GPU node,
+# EAGLE MTP on decode, agentic traffic. KV moves between workers with Mooncake over multi-node
+# NVLink, so both workers claim a channel from the ComputeDomain declared at the end of this file,
+# and pod affinity on nvidia.com/gpu.clique keeps the three worker Pods in one NVLink clique.
+#
+# Input modalities are text and images. Video is unavailable on the SGLang disaggregated path.
+#
+# Each worker downloads RadixArk/GLM-5.3-Flash-NVFP4 at revision f46cf340d35a into an emptyDir
+# Hugging Face cache, so completed files survive container restarts.
+#
+# Prerequisites:
+#   - Dynamo Platform 1.8.0 installed
+#   - NVIDIA DRA driver with the ComputeDomain CRD (resource.nvidia.com/v1beta1) installed
+#   - GB200 nodes labeled with nvidia.com/gpu.clique
+#   - An arm64 node for the frontend, which does not tolerate the nvidia.com/gpu taint
+#   - HF_TOKEN secret created:
+#       kubectl create secret generic hf-token-secret \
+#         --from-literal=HF_TOKEN=<your-token> -n <namespace>
+#
+
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: glm53-flash-sglang-disagg-gb200-certified
+spec:
+  backendFramework: sglang
+  components:
+    - name: Frontend
+      type: frontend
+      runtimeVersionOverride: "1.8.0"
+      replicas: 1
+      podTemplate:
+        spec:
+          nodeSelector:
+            kubernetes.io/arch: arm64
+          tolerations:
+            - key: kubernetes.io/arch
+              operator: Equal
+              value: arm64
+              effect: NoSchedule
+          containers:
+            - name: main
+              image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend-enterprise:1.8.0
+              imagePullPolicy: IfNotPresent
+              command:
+                - python3
+              args:
+                - -m
+                - dynamo.frontend
+                - --http-host
+                - 0.0.0.0
+                - --http-port
+                - "8000"
+                - --trust-remote-code
+                - --kv-cache-block-size
+                - "64"
+              env:
+                - name: DYN_TCP_MAX_MESSAGE_SIZE
+                  value: "2147483648"
+                - name: DYN_MM_MAX_DATA_URL_MB
+                  value: "1024"
+                - name: DYN_HTTP_BODY_LIMIT_MB
+                  value: "1024"
+                - name: DYN_ROUTER_MODE
+                  value: kv
+                - name: HF_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: hf-token-secret
+                      key: HF_TOKEN
+                      optional: true
+              ports:
+                - name: http
+                  containerPort: 8000
+              livenessProbe:
+                httpGet:
+                  path: /live
+                  port: 8000
+                periodSeconds: 30
+                timeoutSeconds: 30
+                failureThreshold: 10
+                successThreshold: 1
+              readinessProbe:
+                httpGet:
+                  path: /health
+                  port: 8000
+                periodSeconds: 30
+                timeoutSeconds: 30
+                failureThreshold: 10
+                successThreshold: 1
+              resources:
+                requests:
+                  cpu: "4"
+                  memory: 16Gi
+    - name: PrefillWorker
+      type: prefill
+      runtimeVersionOverride: "1.8.0"
+      replicas: 2
+      sharedMemorySize: 64Gi
+      podTemplate:
+        metadata:
+          labels:
+            dynamo-recipe-worker: glm53-flash-sglang-disagg-gb200-certified
+        spec:
+          resourceClaims:
+            - name: compute-domain-channel
+              resourceClaimTemplateName: glm53-flash-sglang-disagg-gb200-certified-channel
+          affinity:
+            podAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - labelSelector:
+                    matchLabels:
+                      dynamo-recipe-worker: glm53-flash-sglang-disagg-gb200-certified
+                  topologyKey: nvidia.com/gpu.clique
+          nodeSelector:
+            kubernetes.io/arch: arm64
+            nvidia.com/gpu.product: NVIDIA-GB200
+          tolerations:
+            - key: kubernetes.io/arch
+              operator: Equal
+              value: arm64
+              effect: NoSchedule
+            - key: nvidia.com/gpu
+              operator: Equal
+              value: present
+              effect: NoSchedule
+          containers:
+            - name: main
+              image: nvcr.io/nvidia/ai-dynamo/sglang-runtime-enterprise:1.8.0
+              imagePullPolicy: IfNotPresent
+              command:
+                - python3
+              args:
+                - -m
+                - dynamo.sglang
+                - --trust-remote-code
+                - --enable-multimodal
+                - --mm-enable-dp-encoder
+                - --model-path
+                - $(MODEL_NAME)
+                - --revision
+                - f46cf340d35a22d0d83d0c1dac8957cf2b1bcd35
+                - --served-model-name
+                - $(SERVED_MODEL_NAME)
+                - --quantization
+                - modelopt_fp4
+                - --tp-size
+                - "4"
+                - --dsa-prefill-backend
+                - trtllm
+                - --dsa-decode-backend
+                - trtllm
+                - --kv-cache-dtype
+                - fp8_e4m3
+                - --moe-runner-backend
+                - flashinfer_trtllm
+                - --mem-fraction-static
+                - "0.7"
+                - --host
+                - 0.0.0.0
+                - --port
+                - "30000"
+                - --chunked-prefill-size
+                - "16384"
+                - --cuda-graph-backend-prefill
+                - breakable
+                - --dyn-reasoning-parser
+                - glm45
+                - --dyn-tool-call-parser
+                - glm47
+                - --enable-metrics
+                - --linear-attn-decode-backend
+                - triton
+                - --linear-attn-prefill-backend
+                - ptx_kda
+                - --mamba-ssm-dtype
+                - float32
+                - --max-prefill-tokens
+                - "16384"
+                - --page-size
+                - "64"
+                - --weight-loader-prefetch-checkpoints
+                - --enable-nccl-nvls
+                - --max-running-requests
+                - "64"
+                - --ep-size
+                - "4"
+                - --disaggregation-transfer-backend
+                - mooncake
+                - --disaggregation-bootstrap-port
+                - "30001"
+                - --cuda-graph-backend-decode
+                - disabled
+                - --mamba-full-memory-ratio
+                - "0.5"
+                - --enable-hierarchical-cache
+                - --hicache-size
+                - "100"
+                - --disaggregation-mode
+                - prefill
+                - --kv-events-config
+                - '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:5557","topic":"kv-events"}'
+              env:
+                - name: MODEL_NAME
+                  value: RadixArk/GLM-5.3-Flash-NVFP4
+                - name: SERVED_MODEL_NAME
+                  value: RadixArk/GLM-5.3-Flash-NVFP4
+                - name: HF_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: hf-token-secret
+                      key: HF_TOKEN
+                      optional: true
+                - name: HF_HUB_CACHE
+                  value: /hf-cache
+                - name: DYN_HEALTH_CHECK_REQUEST_TIMEOUT
+                  value: "300"
+                - name: NCCL_NVLS_ENABLE
+                  value: "1"
+                - name: NCCL_CUMEM_ENABLE
+                  value: "1"
+                - name: SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2
+                  value: "1"
+                - name: NCCL_MNNVL_ENABLE
+                  value: "1"
+                - name: SGLANG_ENABLE_CUSTOM_ALL_REDUCE_V2_MULTINODE
+                  value: "1"
+                - name: SGLANG_MOONCAKE_CUSTOM_MEM_POOL
+                  value: NVLINK
+                - name: MC_FORCE_MNNVL
+                  value: "true"
+              ports:
+                - name: system
+                  containerPort: 9090
+                - name: bootstrap
+                  containerPort: 30001
+              # Covers the checkpoint download into the emptyDir cache on first start (up to 4 h).
+              startupProbe:
+                httpGet:
+                  path: /live
+                  port: system
+                periodSeconds: 60
+                timeoutSeconds: 20
+                failureThreshold: 240
+              livenessProbe:
+                httpGet:
+                  path: /live
+                  port: system
+                periodSeconds: 5
+                timeoutSeconds: 4
+                failureThreshold: 60
+              resources:
+                claims:
+                  - name: compute-domain-channel
+                requests:
+                  cpu: "16"
+                  memory: 448Gi
+                  ephemeral-storage: 384Gi
+                  nvidia.com/gpu: "4"
+                limits:
+                  nvidia.com/gpu: "4"
+              securityContext:
+                runAsUser: 0
+                runAsGroup: 0
+                capabilities:
+                  add:
+                    - IPC_LOCK
+                    - SYS_PTRACE
+                    - SYS_RESOURCE
+              volumeMounts:
+                - name: hf-cache
+                  mountPath: /hf-cache
+          volumes:
+            - name: hf-cache
+              emptyDir: {}
+    - name: DecodeWorker
+      type: decode
+      runtimeVersionOverride: "1.8.0"
+      replicas: 1
+      sharedMemorySize: 64Gi
+      podTemplate:
+        metadata:
+          labels:
+            dynamo-recipe-worker: glm53-flash-sglang-disagg-gb200-certified
+        spec:
+          resourceClaims:
+            - name: compute-domain-channel
+              resourceClaimTemplateName: glm53-flash-sglang-disagg-gb200-certified-channel
+          affinity:
+            podAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - labelSelector:
+                    matchLabels:
+                      dynamo-recipe-worker: glm53-flash-sglang-disagg-gb200-certified
+                  topologyKey: nvidia.com/gpu.clique
+          nodeSelector:
+            kubernetes.io/arch: arm64
+            nvidia.com/gpu.product: NVIDIA-GB200
+          tolerations:
+            - key: kubernetes.io/arch
+              operator: Equal
+              value: arm64
+              effect: NoSchedule
+            - key: nvidia.com/gpu
+              operator: Equal
+              value: present
+              effect: NoSchedule
+          containers:
+            - name: main
+              image: nvcr.io/nvidia/ai-dynamo/sglang-runtime-enterprise:1.8.0
+              imagePullPolicy: IfNotPresent
+              command:
+                - python3
+              args:
+                - -m
+                - dynamo.sglang
+                - --trust-remote-code
+                - --enable-multimodal
+                - --mm-enable-dp-encoder
+                - --model-path
+                - $(MODEL_NAME)
+                - --revision
+                - f46cf340d35a22d0d83d0c1dac8957cf2b1bcd35
+                - --served-model-name
+                - $(SERVED_MODEL_NAME)
+                - --quantization
+                - modelopt_fp4
+                - --tp-size
+                - "4"
+                - --dsa-prefill-backend
+                - trtllm
+                - --dsa-decode-backend
+                - trtllm
+                - --kv-cache-dtype
+                - fp8_e4m3
+                - --moe-runner-backend
+                - flashinfer_trtllm
+                - --speculative-algorithm
+                - EAGLE
+                - --speculative-num-steps
+                - "3"
+                - --speculative-eagle-topk
+                - "1"
+                - --speculative-num-draft-tokens
+                - "4"
+                - --mem-fraction-static
+                - "0.82"
+                - --cuda-graph-max-bs-decode
+                - "128"
+                - --host
+                - 0.0.0.0
+                - --port
+                - "30000"
+                - --chunked-prefill-size
+                - "16384"
+                - --cuda-graph-backend-prefill
+                - breakable
+                - --dyn-reasoning-parser
+                - glm45
+                - --dyn-tool-call-parser
+                - glm47
+                - --enable-metrics
+                - --linear-attn-decode-backend
+                - triton
+                - --linear-attn-prefill-backend
+                - ptx_kda
+                - --linear-attn-verify-backend
+                - triton
+                - --mamba-ssm-dtype
+                - float32
+                - --max-prefill-tokens
+                - "16384"
+                - --page-size
+                - "64"
+                - --weight-loader-prefetch-checkpoints
+                - --enable-nccl-nvls
+                - --max-running-requests
+                - "128"
+                - --enable-linear-replayssm-spec
+                - --disaggregation-transfer-backend
+                - mooncake
+                - --disaggregation-bootstrap-port
+                - "30001"
+                - --disaggregation-mode
+                - decode
+                - --kv-events-config
+                - '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:5557","topic":"kv-events"}'
+              env:
+                - name: MODEL_NAME
+                  value: RadixArk/GLM-5.3-Flash-NVFP4
+                - name: SERVED_MODEL_NAME
+                  value: RadixArk/GLM-5.3-Flash-NVFP4
+                - name: HF_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: hf-token-secret
+                      key: HF_TOKEN
+                      optional: true
+                - name: HF_HUB_CACHE
+                  value: /hf-cache
+                - name: DYN_HEALTH_CHECK_REQUEST_TIMEOUT
+                  value: "300"
+                - name: NCCL_NVLS_ENABLE
+                  value: "1"
+                - name: NCCL_CUMEM_ENABLE
+                  value: "1"
+                - name: SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2
+                  value: "1"
+                - name: NCCL_MNNVL_ENABLE
+                  value: "1"
+                - name: SGLANG_ENABLE_CUSTOM_ALL_REDUCE_V2_MULTINODE
+                  value: "1"
+                - name: SGLANG_MOONCAKE_CUSTOM_MEM_POOL
+                  value: NVLINK
+                - name: MC_FORCE_MNNVL
+                  value: "true"
+              ports:
+                - name: system
+                  containerPort: 9090
+              # Covers the checkpoint download into the emptyDir cache on first start (up to 4 h).
+              startupProbe:
+                httpGet:
+                  path: /live
+                  port: system
+                periodSeconds: 60
+                timeoutSeconds: 20
+                failureThreshold: 240
+              livenessProbe:
+                httpGet:
+                  path: /live
+                  port: system
+                periodSeconds: 5
+                timeoutSeconds: 4
+                failureThreshold: 60
+              resources:
+                claims:
+                  - name: compute-domain-channel
+                requests:
+                  cpu: "16"
+                  memory: 256Gi
+                  ephemeral-storage: 384Gi
+                  nvidia.com/gpu: "4"
+                limits:
+                  nvidia.com/gpu: "4"
+              securityContext:
+                runAsUser: 0
+                runAsGroup: 0
+                capabilities:
+                  add:
+                    - IPC_LOCK
+                    - SYS_PTRACE
+                    - SYS_RESOURCE
+              volumeMounts:
+                - name: hf-cache
+                  mountPath: /hf-cache
+          volumes:
+            - name: hf-cache
+              emptyDir: {}
+---
+apiVersion: resource.nvidia.com/v1beta1
+kind: ComputeDomain
+metadata:
+  name: glm53-flash-sglang-disagg-gb200-certified
+spec:
+  numNodes: 0
+  channel:
+    allocationMode: Single
+    resourceClaimTemplate:
+      name: glm53-flash-sglang-disagg-gb200-certified-channel

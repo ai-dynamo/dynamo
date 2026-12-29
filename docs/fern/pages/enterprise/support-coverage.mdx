@@ -21,7 +21,7 @@ Critical and High severity CVEs affecting the supported artifacts are prioritize
 
 Defect fixes ship as new releases on the supported release line. NVIDIA does not backport fixes to earlier releases and does not cut on-demand off-cycle releases in response to individual cases. Cadence follows the standard Dynamo release train.
 
-Bug-fix patch releases on the supported line inherit the release line's support scope once their artifacts are published through the enterprise channel and listed under [Supported Artifacts](supported-artifacts.mdx). A patch does not always carry a full QA validation pass. Design changes and new feature work land in the next release, not in a patch.
+Bug-fix patch releases on the supported line inherit the release line's support scope once their artifacts are published through the enterprise channel and listed under [Supported Artifacts](../reference/general/enterprise-supported-artifacts.mdx). A patch does not always carry a full QA validation pass. Design changes and new feature work land in the next release, not in a patch.
 
 ## Hardware Scope
 
@@ -29,7 +29,7 @@ Support covers the hardware, operating systems, and architectures listed in the 
 
 ## Lifecycle and End-of-Life
 
-Dynamo Enterprise Support is an NVAIE Feature Branch and follows the [NVIDIA AI Enterprise Lifecycle Policy](https://docs.nvidia.com/ai-enterprise/lifecycle/latest/index.html) under the terms for [Application Layer Software](https://docs.nvidia.com/ai-enterprise/lifecycle/latest/application-software.html). These terms apply to all six supported artifacts. The Dynamo Kubernetes Operator and the platform Helm chart are application-specific components versioned in lockstep with each Dynamo release; they follow the Dynamo product lifecycle, not the [Infrastructure Branch lifecycle](https://docs.nvidia.com/ai-enterprise/lifecycle/latest/infrastructure-software.html) that covers cluster-wide components such as the GPU Operator.
+Dynamo Enterprise Support is an NVAIE Feature Branch and follows the [NVIDIA AI Enterprise Lifecycle Policy](https://docs.nvidia.com/ai-enterprise/lifecycle/latest/index.html) under the terms for [Application Layer Software](https://docs.nvidia.com/ai-enterprise/lifecycle/latest/application-software.html). These terms apply to all supported artifacts. The Dynamo Kubernetes Operator and the platform Helm chart are application-specific components versioned in lockstep with each Dynamo release; they follow the Dynamo product lifecycle, not the [Infrastructure Branch lifecycle](https://docs.nvidia.com/ai-enterprise/lifecycle/latest/infrastructure-software.html) that covers cluster-wide components such as the GPU Operator.
 
 Each Feature Branch is supported for one month, and NVIDIA publishes a new Feature Branch monthly. Dynamo feature releases follow roughly the same monthly cadence, so each one supersedes the previous Feature Branch and carries support forward. Bug fixes and security updates ship in subsequent releases rather than as backports to an earlier one. Because Feature Branch releases are superseded monthly, the NGC catalog collection reflects the current Feature Branch release rather than an archive of prior ones.
 

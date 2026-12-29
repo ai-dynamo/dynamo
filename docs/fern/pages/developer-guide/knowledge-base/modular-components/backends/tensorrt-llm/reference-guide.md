@@ -18,7 +18,7 @@ To set the thinking mode used when a request omits an explicit control, pass
 `--dyn-default-thinking-mode enabled|disabled` to the TensorRT-LLM worker or
 set `DYN_DEFAULT_THINKING_MODE`. Request-level thinking controls, including
 adaptive thinking, take precedence. See
-[Deployment-Level Thinking Default](../../../../../use-cases/tool-calling-and-reasoning/reasoning-parsing.md#deployment-level-thinking-default).
+[Deployment-Level Thinking Default](../../../../../use-cases/tool-calling-and-reasoning/reasoning-parsing.mdx#deployment-level-thinking-default).
 
 ## Building a Custom Container
 
@@ -66,11 +66,11 @@ TensorRT-LLM documents `n`/`best_of` behavior and validates this guard as greedy
 
 ## Multimodal Support
 
-Dynamo with the TensorRT-LLM backend supports multimodal models, enabling you to process both text and images (or pre-computed embeddings) in a single request. For detailed setup instructions, example requests, and best practices, see the [TensorRT-LLM Multimodal Guide](multimodal.md).
+Dynamo with the TensorRT-LLM backend supports multimodal models, enabling you to process both text and images (or pre-computed embeddings) in a single request. For detailed setup instructions, example requests, and best practices, see the [TensorRT-LLM Multimodal Guide](../multimodal.mdx).
 
-## Diffusion Support (Experimental)
+## Diffusion Support
 
-Dynamo supports video and image generation using diffusion models through TensorRT-LLM. For requirements, supported models, API usage, and configuration options, see the [Text-to-Image](../../../../../use-cases/diffusion/workflows/text-to-image.md#tensorrt-llm) and [Text-to-Video](../../../../../use-cases/diffusion/workflows/text-to-video.md#tensorrt-llm) guides.
+**Experimental.** Dynamo supports video and image generation using diffusion models through TensorRT-LLM. For requirements, supported models, API usage, and configuration options, see the [Text-to-Image](../../../../../use-cases/diffusion/workflows/text-to-image.md#tensorrt-llm) and [Text to Video (T2V)](../../../../../use-cases/diffusion/workflows/text-to-video.md#tensorrt-llm) guides.
 
 ## Logits Processing
 
@@ -82,7 +82,7 @@ TensorRT-LLM supports attention data parallelism for models like DeepSeek, enabl
 
 ## Observability
 
-TensorRT-LLM exposes Prometheus metrics for monitoring inference performance. For detailed metrics reference, collection setup, and Grafana integration, see the [Observability Guide](observability.md).
+TensorRT-LLM exposes Prometheus metrics for monitoring inference performance. For detailed metrics reference, collection setup, and Grafana integration, see the [Observability Guide](../observability.mdx).
 
 ## Disabling Python Cyclic GC for high concurrency benchmarks
 

@@ -15,10 +15,10 @@
  * at publish (#11952) -- production ships no main.css <link> at all. Same
  * pattern as ReferenceStyles.tsx and RecipeStyles.tsx.
  *
- * main.css content does still reach production, mirrored verbatim into
- * CustomFooter.tsx's SITE_CSS by sync_site_css.py, and that block does render
- * on these pages. It is not somewhere to put landing rules, though: it is
- * generated, so any hand edit is overwritten on the next sync.
+ * The theme also replaces the custom footer, so the main.css mirror in
+ * CustomFooter.tsx's SITE_CSS does not reach these pages either. That holds
+ * for custom properties too: a variable defined only in main.css resolves to
+ * nothing in production and silently drops every declaration that reads it.
  *
  * Injected via dangerouslySetInnerHTML, like RecipeStyles.tsx, not as a text
  * child like ReferenceStyles.tsx. A text child is escaped on render, which
@@ -104,12 +104,19 @@ article:has(.dynamo-welcome)::before {
 }
 
 /* Turn Fern's generated title and subtitle into the first half of the hero. */
-article:has(.dynamo-welcome) > header {
+article:has(.dynamo-welcome) > header,
+article:has(.dynamo-welcome) > header:has(> astro-island > .fern-breadcrumbs-sticky-scope) {
+  display: block;
   margin: 0;
   /* The extra top padding reserves the space the mark below occupies, since
      the mark is taken out of the flow to sit above the heading. */
   padding: calc(clamp(3rem, 6vh, 4.5rem) + 92px + 1.45rem) 1rem 0;
   text-align: center;
+}
+
+/* Position the mark against the article, not Fern's inline image wrapper. */
+article:has(.dynamo-welcome) span.relative:has(.dynamo-welcome__mark) {
+  position: static;
 }
 
 /* The Dynamo mark, rendered as an <img> from the page MDX. It cannot be a
@@ -124,6 +131,7 @@ article:has(.dynamo-welcome) .dynamo-welcome__mark {
   transform: translateX(-50%);
   display: block;
   width: 92px;
+  max-width: none;
   height: 92px;
   margin: 0;
   border: 1px solid rgba(118, 185, 0, 0.4);
@@ -141,7 +149,9 @@ article:has(.dynamo-welcome) .dynamo-welcome__mark {
   box-shadow: 0 18px 46px rgba(0, 0, 0, 0.42);
 }
 
-article:has(.dynamo-welcome) > header .fern-breadcrumb {
+article:has(.dynamo-welcome) > header .fern-breadcrumbs-row,
+article:has(.dynamo-welcome) > header .fern-breadcrumb,
+article:has(.dynamo-welcome) > header .fern-breadcrumbs-sticky-scope::after {
   display: none;
 }
 
@@ -1424,7 +1434,8 @@ article:has(.dynamo-welcome) > header .fern-page-subtitle p {
     padding-inline: 0.75rem;
   }
 
-  article:has(.dynamo-welcome) > header {
+  article:has(.dynamo-welcome) > header,
+  article:has(.dynamo-welcome) > header:has(> astro-island > .fern-breadcrumbs-sticky-scope) {
     padding-top: calc(2.75rem + 60px + 1rem);
   }
 
@@ -1584,10 +1595,30 @@ article:has(.dynamo-welcome) > header .fern-page-subtitle p {
   }
 }
 
+/* hide-toc removes the TOC aside that normally holds the right page margin,
+   so the content wrapper runs to the viewport edge and the centered article
+   drifts right of the header on wide screens. Reserve that margin the way
+   Fern's reference layout does. Keyed on #fern-toc because Fern renders that
+   aside before the content wrapper, out of reach of a sibling combinator. */
+.fern-main:not(:has(> #fern-toc)) .fern-layout-guide:has(.dynamo-community-page) {
+  padding-right: calc(var(--page-padding, 2rem) + var(--aside-offset, 0px));
+}
+
 article:has(.dynamo-community-page) {
   width: 100% !important;
   max-width: 1200px !important;
   margin-inline: auto;
+}
+
+/* Defined here rather than in main.css, which production never loads. */
+.dynamo-community-page {
+  --dynamo-community-green: #76b900;
+  --dynamo-community-green-bright: #8ed600;
+  --dynamo-community-ink: var(--grayscale-a12);
+  --dynamo-community-muted: var(--grayscale-a10);
+  --dynamo-community-rule: color-mix(in srgb, var(--grayscale-a12) 14%, transparent);
+  --dynamo-community-soft: #f3f4f3;
+  --dynamo-community-titlebar-text: #555755;
 }
 
 .dark .dynamo-community-page {
@@ -2171,17 +2202,6 @@ article:has(.dynamo-community-page) { margin-bottom: 0; }
 
   article:has(.dynamo-welcome) {
     padding-inline: 0.75rem;
-  }
-
-  article:has(.dynamo-welcome) > header {
-    padding-top: 2.75rem;
-  }
-
-  article:has(.dynamo-welcome) > header::before {
-    width: 60px;
-    height: 60px;
-    margin-bottom: 1rem;
-    border-radius: 14px;
   }
 
   article:has(.dynamo-welcome) > header .fern-page-heading {

@@ -32,6 +32,9 @@ Usage:
     python -m dynamo.common.recv_forward_pass_metrics \\
         --namespace dynamo --output fpm.jsonl --flush-interval 1
 
+The default on_change publication mode skips some frames. For per-pass capture,
+set DYN_FPM_PUBLISH_MODE=full on each worker before startup.
+
 Output is compact JSONL: {"received_at_ns": <Unix nanoseconds>, "metrics": <FPM>}.
 The timestamp is taken by the receiver, not the engine. --log-metrics also prints
 each message when recording. Flush writes Python buffers, not fsync; SIGKILL or

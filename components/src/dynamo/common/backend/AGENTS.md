@@ -144,7 +144,7 @@ integrations use their own entry points or sidecar services.
 worker's role. Default `DisaggregationMode.AGGREGATED` keeps existing
 callers unchanged.
 
-What the **runtime** does with the mode (Rust `Worker` in `lib/backend-common`):
+What the **runtime** does with the mode (Rust `Worker` in `lib/backends/common`):
 
 - `Prefill` → register with `ModelType.Prefill` (legacy marker bit, no
   OpenAI surface — dual-emitted for cross-version compat) and
@@ -273,12 +273,12 @@ spans should be.
 | `engine.py` | `BaseEngine` lifecycle ABC + `LLMEngine` / `RawEngine` modality subclasses (`DiffusionEngine` is a `RawEngine` subclass) -- the interface engines implement. |
 | `publisher.py` | `ComponentSnapshot` dataclass (the push payload). The `SnapshotPublisher` itself is a Rust-owned object exposed as `dynamo._core.backend.SnapshotPublisher`. |
 | `metrics.py` | Prometheus integration helpers. `register_global_registry` / `register_engine_registry` are engine-facing (vendor-registry bridge inside `register_prometheus`). `ensure_prometheus_multiproc_dir` / `gather_with_labels` remain engine-side utilities. |
-| `worker.py` | `Worker` -- thin shim over `dynamo._core.backend.Worker`; lifecycle state machine and signal handling live in Rust (`lib/backend-common`) |
+| `worker.py` | `Worker` -- thin shim over `dynamo._core.backend.Worker`; lifecycle state machine and signal handling live in Rust (`lib/backends/common`) |
 | `run.py` | Common entry point -- `run(engine_cls)` used by each backend's main (e.g. `sample_main.py`) |
 | `logprobs.py` | Shared logprob helpers: `parse_logprob_options`, `extract_from_completion_output` (vLLM/TRT-LLM shape), `extract_from_sglang_meta` + `build_sglang_logprob_kwargs` (SGLang incremental-array shape). The backend request handlers delegate here. |
 | `sample_engine.py` | Reference engine -- use as template and for testing |
 
-The Rust `Worker` (in `lib/backend-common/src/worker.rs`) owns:
+The Rust `Worker` (in `lib/backends/common/src/worker.rs`) owns:
   - Lifecycle state machine (Init → Running → Stopped)
   - SIGTERM/SIGINT handling and graceful shutdown orchestration
     (discovery unregister → grace period → drain → cleanup)

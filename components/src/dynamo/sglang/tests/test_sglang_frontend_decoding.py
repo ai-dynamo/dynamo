@@ -3,6 +3,7 @@
 
 import asyncio
 import gc
+import inspect
 import json
 import weakref
 from contextlib import asynccontextmanager
@@ -21,7 +22,9 @@ from dynamo.common.memory.multimodal_embedding_cache_manager import (
 )
 from dynamo.common.multimodal import TransferRequest
 from dynamo.llm import HttpError
+from dynamo.sglang import _compat
 from dynamo.sglang.backend_args import DynamoSGLangConfig
+from dynamo.sglang.request_handlers.handler_base import BaseWorkerHandler
 from dynamo.sglang.request_handlers.llm.decode_handler import (
     DecodeWorkerHandler,
     FrontendDecodedVideo,
@@ -439,14 +442,17 @@ def _new_decode_handler(*, enable_frontend_decoding: bool):
     handler.enable_trace = False
     handler.serving_mode = DisaggregationMode.AGGREGATED
     handler.config = SimpleNamespace(
-        server_args=SimpleNamespace(served_model_name="test-model")
+        server_args=SimpleNamespace(served_model_name="test-model"),
+        dynamo_args=SimpleNamespace(enable_rl=False),
     )
+    handler._default_sampling_params = {}
     handler._routed_experts_kwargs = {}
     handler._enable_frontend_decoding = enable_frontend_decoding
     handler._first_token_source = None
     handler._image_loader = None
     handler._video_loader = None
     handler._mm_hashes_supported = False
+    handler._mm_routing_labels_supported = False
 
     @asynccontextmanager
     async def no_cancellation_monitor(*args, **kwargs):
@@ -517,6 +523,7 @@ async def test_aggregated_fd_off_passes_media_url_strings():
 async def test_aggregated_forwards_grouped_mm_hashes_in_sglang_item_order():
     handler = _new_decode_handler(enable_frontend_decoding=False)
     handler._mm_hashes_supported = True
+    handler._mm_routing_labels_supported = False
     captured: Dict[str, Any] = {}
 
     async def fake_async_generate(**kwargs):
@@ -542,6 +549,107 @@ async def test_aggregated_forwards_grouped_mm_hashes_in_sglang_item_order():
         pass
 
     assert captured["mm_hashes"] == ["image-a", "video-a"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode",
+    [
+        DisaggregationMode.AGGREGATED,
+        DisaggregationMode.PREFILL,
+        DisaggregationMode.DECODE,
+    ],
+)
+@pytest.mark.parametrize(
+    "labels_case",
+    ["supported", "unsupported", "malformed", "namespace_missing", "events_disabled"],
+)
+async def test_handlers_forward_scoped_routing_labels(
+    mode, labels_case, unused_tcp_port, monkeypatch
+):
+    handler = (
+        _new_prefill_handler()
+        if mode == DisaggregationMode.PREFILL
+        else _new_decode_handler(enable_frontend_decoding=False)
+    )
+    handler.serving_mode = mode
+    captured: Dict[str, Any] = {}
+
+    async def fake_async_generate(**kwargs):
+        if labels_case == "unsupported":
+            assert "mm_routing_labels" not in kwargs
+        captured.update(kwargs)
+        return _empty_stream()
+
+    # Declare the engine's optional arguments; an older engine lacks the labels.
+    # The recorder still captures the complete handler call.
+    accepted = ["cache_salt"]
+    if labels_case != "unsupported":
+        accepted.append("mm_routing_labels")
+    fake_async_generate.__signature__ = inspect.Signature(
+        [
+            inspect.Parameter(name, inspect.Parameter.KEYWORD_ONLY, default=None)
+            for name in accepted
+        ]
+    )
+    engine = SimpleNamespace(
+        async_generate=fake_async_generate,
+        tokenizer_manager=SimpleNamespace(mm_processor=object()),
+    )
+    monkeypatch.delenv("SGLANG_MM_SKIP_COMPUTE_HASH", raising=False)
+    monkeypatch.setattr(
+        _compat,
+        "BlockStored",
+        SimpleNamespace(
+            __struct_fields__=(
+                () if labels_case == "namespace_missing" else ("request_cache_salt",)
+            )
+        ),
+    )
+    handler.config.serving_mode = mode
+    handler.config.dynamo_args.max_output_tokens = None
+    handler.config.dynamo_args.use_sglang_tokenizer = False
+    handler.config.server_args.kv_events_config = (
+        None if labels_case == "events_disabled" else '{"format": "dynamo"}'
+    )
+    BaseWorkerHandler.__init__(handler, engine, handler.config)
+    handler._mm_hashes_supported = False
+    salt = "tenant-a"
+    request = {
+        "token_ids": [1, 2, 3],
+        "routing": {"cache_salt": salt},
+        "bootstrap_info": {
+            "bootstrap_host": "prefill.invalid",
+            "bootstrap_port": unused_tcp_port,
+            "bootstrap_room": 7,
+        },
+        "multi_modal_data": {
+            "image_url": ["https://example.com/a.jpg"],
+            "video_url": ["https://example.com/a.mp4"],
+        },
+        "extra_args": {
+            "mm_hashes_by_modality": {
+                "video": ["video-a"],
+                "image": ["image-a"] if labels_case != "malformed" else [12],
+            }
+        },
+    }
+    routed_request = (
+        {"request": request, "sampling_params": {}}
+        if mode == DisaggregationMode.PREFILL
+        else request
+    )
+    async for _ in handler.generate(routed_request, _Context()):
+        pass
+
+    assert captured["cache_salt"] == salt
+    assert captured["image_data"] == ["https://example.com/a.jpg"]
+    assert captured["video_data"] == ["https://example.com/a.mp4"]
+    if labels_case == "supported":
+        assert captured["mm_routing_labels"] == ["image-a", "video-a"]
+    else:
+        assert "mm_routing_labels" not in captured
+    assert "mm_hashes" not in captured
 
 
 @pytest.mark.asyncio
@@ -696,7 +804,8 @@ def _enable_session_radix_cache(handler: Any) -> None:
     handler.config = SimpleNamespace(
         server_args=SimpleNamespace(
             served_model_name="test-model", enable_session_radix_cache=True
-        )
+        ),
+        dynamo_args=SimpleNamespace(enable_rl=False),
     )
 
 
@@ -713,8 +822,10 @@ def _new_prefill_handler() -> PrefillWorkerHandler:
             reasoning_parser="qwen3",
             skip_tokenizer_init=False,
             grammar_backend="xgrammar",
-        )
+        ),
+        dynamo_args=SimpleNamespace(enable_rl=False),
     )
+    handler._default_sampling_params = {}
     handler.bootstrap_host = "127.0.0.1"
     handler.bootstrap_port = 1234
     handler._generate_bootstrap_room = lambda: 7

@@ -44,13 +44,7 @@ not required.
 
 ## Workflow
 
-```mermaid
-flowchart LR
-    W["Workload trace or synthetic workload"] --> R["aisimulate predict"]
-    R --> S["aisimulate recommend"]
-    S --> C["Candidate configs"]
-    C --> G["Real-GPU validation"]
-```
+![A workload trace or synthetic workload goes into aisimulate predict, which runs one configuration to check the workload shape and engine configuration. aisimulate recommend then searches parallelism, worker split, router settings, SLO constraints and GPU budget, and returns a shortlist of candidate configurations. You validate the shortlist with AIPerf on real GPUs before production rollout.](../../../../assets/img/simulation-dynosim-workflow.svg)
 
 Start with `aisimulate predict --stack dynamo` to verify the workload shape and engine configuration.
 Use `aisimulate recommend --stack dynamo` to search the design space. Launch live Mocker workers
@@ -73,7 +67,7 @@ decode work should take for supported model/backend/GPU combinations.
 | Sweep topology and router choices under SLA/GPU constraints | [Sweep DynoSim Configurations](dynosim-sweeps.mdx) |
 | Run live Mocker workers on Kubernetes | [Simulate a Kubernetes Deployment](../../../kubernetes/operations/simulation-with-dynosim/mocker-live-simulation.mdx) |
 | Run live Mocker workers locally | [Simulate a Local Deployment](mocker-live-simulation.mdx) |
-| Study Planner scaling decisions against a trace | [Benchmark Planner Decisions](../../../kubernetes/operations/simulation-with-dynosim/dynosim-planner-replay.mdx) |
+| Study Planner scaling decisions against a trace | [Simulate Planner Decisions with AISimulate](../../../developer-guide/knowledge-base/modular-components/planner/aisimulate-planner-replay.mdx) |
 | Generate a deployable Kubernetes config from model/SLA intent | [Auto Deployment](../../../kubernetes/auto-deployment/overview.mdx) |
 
 DynoSim narrows the search space; it does not replace real-hardware validation. Use it to move quickly, find promising candidates, and understand failure modes before spending cluster time.

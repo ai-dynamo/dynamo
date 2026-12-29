@@ -6,7 +6,17 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from time import monotonic
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Awaitable,
+    Callable,
+    Coroutine,
+    List,
+    Optional,
+    Tuple,
+)
 from urllib.parse import urlparse
 
 import sglang as sgl
@@ -20,17 +30,23 @@ if TYPE_CHECKING:
 
 from dynamo.common.utils.prometheus import (
     LLMBackendMetrics,
+    get_extra_metric_prefixes,
     register_engine_metrics_callback,
 )
 from dynamo.llm import KvEventPublisher, WorkerMetricsPublisher
 from dynamo.runtime import Endpoint
-from dynamo.sglang._compat import override_server_args
+from dynamo.sglang._compat import (
+    override_server_args,
+    resolved_server_args,
+    sglang_mm_routing_mode,
+)
 from dynamo.sglang._disagg import SGLANG_WORKER_GROUP_ID_KEY, get_sglang_worker_group_id
 from dynamo.sglang.args import Config
 from dynamo.sglang.capacity import (
     kv_event_block_size,
     kv_metrics_block_values,
     local_dp_rank_bounds,
+    local_fpm_rank_groups,
     publishes_kv_events,
 )
 from dynamo.sglang.gateway import (
@@ -38,6 +54,8 @@ from dynamo.sglang.gateway import (
     metrics_fanout_endpoint,
     owns_engine_metrics,
 )
+from dynamo.sglang.nixl_telemetry import scheduler_metrics_ipc_name
+from dynamo.sglang.state_agent import inventory_sources
 
 
 def get_local_dp_rank_range(server_args) -> range:
@@ -50,7 +68,9 @@ def set_forward_pass_metrics_worker_id(
     server_args, generate_endpoint: Endpoint
 ) -> None:
     """Inject the endpoint instance identity and IPC path into SGLang before engine init."""
-    if not getattr(server_args, "enable_forward_pass_metrics", False):
+    if not getattr(
+        resolved_server_args(server_args), "enable_forward_pass_metrics", False
+    ):
         return
 
     import tempfile
@@ -265,7 +285,7 @@ class DynamoSglangPublisher:
             self._ctx = zmq.asyncio.Context()
             self._sock, self._fanout = _open_metrics_sockets(
                 self._ctx,
-                self.engine.port_args.metrics_ipc_name,
+                scheduler_metrics_ipc_name(self.server_args, self.engine.port_args),
                 metrics_fanout_endpoint(),
                 self._publishes_engine_gauges,
             )
@@ -385,6 +405,10 @@ class DynamoSglangPublisher:
             List of KvEventPublisher instances if KV event publishing is enabled,
             empty list otherwise.
         """
+        if inventory_sources(self.engine):
+            # The versioned state agent consumes the mixed framework/KVCR
+            # stream. The legacy normalizer rejects independently owned events.
+            return []
         if self.dynamo_args.use_kv_events and not publishes_kv_events(self.server_args):
             logging.info(
                 "Non-leader node (node_rank=%s) shares the leader's single KV "
@@ -400,6 +424,11 @@ class DynamoSglangPublisher:
                     "sglang kv_events_config is set but missing 'endpoint'"
                 )
             connect_ip = kv_event_connect_ip(base_ep)
+            # Event tokens carry SGLang's own multimodal pad values on builds
+            # with sgl-project/sglang#43043; the normalizer maps labeled spans
+            # and excludes the rest.
+            # Accepted caller hashes also produce wide values on non-Kimi models.
+            mm_routing = sglang_mm_routing_mode(self.engine, self.server_args)
 
             # Determine DP attention configuration
             dp_ranks = get_local_dp_rank_range(self.server_args)
@@ -436,6 +465,9 @@ class DynamoSglangPublisher:
                     enable_local_indexer=self.dynamo_args.enable_local_indexer,
                     dp_rank=dp_rank,
                     kv_state_endpoint=self.dynamo_args.kv_state_endpoint,
+                    engine_owned_mm_identity=mm_routing.engine_owned_mm_identity,
+                    mm_request_cache_scope=mm_routing.request_cache_scope,
+                    idempotent_stores=True,
                 )
                 self.kv_publishers.append(publisher)
 
@@ -467,30 +499,13 @@ class DynamoSglangPublisher:
             )
             return []
 
-        # FPM uses per-scheduler IPC endpoints suffixed by dp_rank.
-        # Unlike KV events (per-request, routed), every scheduler emits FPM
-        # independently — subscribe to all local DP ranks.
-        dp_size = getattr(self.server_args, "dp_size", 1) or 1
-        enable_dp_attention = getattr(self.server_args, "enable_dp_attention", False)
-        nnodes = getattr(self.server_args, "nnodes", 1) or 1
-        node_rank = getattr(self.server_args, "node_rank", 0) or 0
-
-        if enable_dp_attention and nnodes > 1:
-            local_dp_size = dp_size // nnodes if nnodes > 0 else dp_size
-            dp_start = node_rank * local_dp_size
-            dp_ranks = range(dp_start, dp_start + local_dp_size)
-        else:
-            dp_ranks = range(dp_size)
-
         relays = []
-        for dp_rank in dp_ranks:
-            zmq_ep = f"{ipc_name}.{dp_rank}"
-            relay = FpmEventRelay(
-                endpoint=self.generate_endpoint,
-                zmq_endpoint=zmq_ep,
+        for ranks in local_fpm_rank_groups(self.server_args):
+            sockets = [f"{ipc_name}.{rank}" for rank in ranks]
+            relay = FpmEventRelay.for_ranks(
+                self.generate_endpoint, ranks.start, sockets
             )
             relays.append(relay)
-            logging.info(f"FPM relay for dp_rank={dp_rank} subscribing to {zmq_ep}")
         self.fpm_relays = relays
         return self.fpm_relays
 
@@ -527,12 +542,13 @@ def setup_prometheus_registry(
     registry = CollectorRegistry()
     multiprocess.MultiProcessCollector(registry)
 
-    # Register callback for SGLang metrics (sglang:* prefixed)
+    # Register callback for SGLang metrics (sglang:* prefixed, plus any extra
+    # prefixes from DYN_EXTRA_METRIC_PREFIXES)
     # Auto-label injection: hierarchy labels are added automatically
     register_engine_metrics_callback(
         endpoint=generate_endpoint,
         registry=registry,
-        metric_prefix_filters=["sglang:"],
+        metric_prefix_filters=["sglang:", *get_extra_metric_prefixes()],
         namespace_name=config.dynamo_args.namespace,
         component_name=config.dynamo_args.component,
         endpoint_name=config.dynamo_args.endpoint,
@@ -646,7 +662,103 @@ async def setup_sgl_metrics(
     return publisher, task, metrics_labels
 
 
+# Teardown is never abandoned, so a metrics task that ignores cancel() can hang
+# shutdown. Warn on this interval so it is visible rather than silent.
+_TEARDOWN_WARN_INTERVAL_S = 30.0
+
+
+async def cancel_metrics_task(metrics_task: asyncio.Task) -> None:
+    """Cancel the metrics task and wait for it to finish unwinding.
+
+    ``await metrics_task`` cannot tell the task's own cancellation from the
+    caller's. ``asyncio.wait`` never raises on behalf of the task it waits on,
+    so any ``CancelledError`` escaping here is the caller's.
+    """
+    metrics_task.cancel()
+    await asyncio.wait([metrics_task])
+    if metrics_task.cancelled():
+        logging.info("Metrics task successfully cancelled")
+        return
+    exc = metrics_task.exception()
+    if exc is not None:
+        raise exc
+
+
+async def run_to_completion(coro: Coroutine[Any, Any, None]) -> bool:
+    """Run ``coro`` to completion even if the calling task is cancelled.
+
+    Returns ``True`` when cancellation targeted the caller while it waited or
+    the inner task itself finished cancelled. Never raises ``CancelledError``;
+    the caller decides whether and when to re-raise.
+    """
+    task = asyncio.ensure_future(coro)
+    outer_cancelled = False
+    t0 = monotonic()
+    next_warn_at = _TEARDOWN_WARN_INTERVAL_S
+    while not task.done():
+        try:
+            await asyncio.wait([task], timeout=_TEARDOWN_WARN_INTERVAL_S)
+        except asyncio.CancelledError:
+            # No Task.uncancel(); it is 3.11+ and requires-python is >=3.10.
+            # Revisit if a caller above starts using TaskGroup or asyncio.timeout.
+            outer_cancelled = True
+        # Elapsed time, checked unconditionally: repeated cancellation
+        # would otherwise keep resetting asyncio.wait's timer before it fires.
+        elapsed = monotonic() - t0
+        if not task.done() and elapsed >= next_warn_at:
+            logging.warning("Worker teardown still running after %.0fs", elapsed)
+            next_warn_at += _TEARDOWN_WARN_INTERVAL_S
+    if task.cancelled():
+        logging.error("Worker teardown was itself cancelled; cleanup is incomplete")
+        return True
+    exc = task.exception()
+    if exc is not None:
+        raise exc
+    return outer_cancelled
+
+
+async def finish_worker_teardown(
+    metrics_task: asyncio.Task,
+    cleanup: Callable[[], None],
+    run_deferred_handlers: Callable[[], Awaitable[None]] | None = None,
+    *,
+    body_failed: bool = False,
+) -> None:
+    """Run worker teardown to completion, then honour any cancellation.
+
+    When ``body_failed`` is true, caller cancellation and metrics-task failure
+    do not replace the propagating body error. Cleanup and deferred-handler
+    failures still propagate.
+    """
+
+    async def _teardown() -> None:
+        metrics_exc: Exception | None = None
+        try:
+            await cancel_metrics_task(metrics_task)
+        except Exception as exc:
+            logging.exception("Metrics task failed during teardown; continuing")
+            metrics_exc = exc
+        cleanup()
+        if run_deferred_handlers is not None:
+            logging.info("Running deferred handlers")
+            await run_deferred_handlers()
+        # Surfaced only once cleanup is done, and never over a body failure.
+        if metrics_exc is not None and not body_failed:
+            raise metrics_exc
+
+    outer_cancelled = await run_to_completion(_teardown())
+    if outer_cancelled:
+        if body_failed:
+            logging.warning(
+                "Worker cancelled during teardown; an earlier exception is "
+                "already propagating"
+            )
+        else:
+            raise asyncio.CancelledError
+
+
 async def handle_non_leader_node(
+    runtime,
     engine: sgl.Engine,
     publisher: DynamoSglangPublisher,
     metrics_task: asyncio.Task,
@@ -656,15 +768,24 @@ async def handle_non_leader_node(
 
     Non-leader nodes run scheduler processes but don't handle requests directly.
     They still need:
-    - KV event publishing (subscribe to local DP ranks, forward to NATS)
+    - KV event publishing for local DP-attention ranks
     - Metrics collection from local schedulers
     - Prometheus metrics exposure
+
+    Native SGLang starts the non-zero-rank dummy health server only after
+    scheduler initialization reports ready. Dynamo disables that dummy server via
+    ``SGLANG_BLOCK_NONZERO_RANK_CHILDREN=0`` so the Engine constructor can
+    return; reaching this function means that same scheduler-ready barrier has
+    already passed. Mark the Dynamo system health ready here to preserve the
+    native rank-local readiness contract.
     """
     logging.info(
-        f"Non-leader node detected (node_rank={engine.server_args.node_rank}). "
-        "Running with metrics and KV event publishing for local DP ranks."
+        "Non-leader node detected (node_rank=%s). "
+        "Running rank-local readiness and metrics.",
+        engine.server_args.node_rank,
     )
 
+    runtime.set_health_status(True)
     try:
         if publisher.dynamo_args.use_kv_events and publishes_kv_events(
             publisher.server_args
@@ -680,9 +801,9 @@ async def handle_non_leader_node(
 
         await asyncio.Event().wait()
     finally:
-        metrics_task.cancel()
         try:
-            await metrics_task
-        except asyncio.CancelledError:
-            pass
-        publisher.cleanup()
+            await finish_worker_teardown(
+                metrics_task, publisher.cleanup, body_failed=True
+            )
+        finally:
+            runtime.set_health_status(False)
