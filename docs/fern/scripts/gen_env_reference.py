@@ -25,8 +25,11 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent.parent.parent
 DEFAULT_SOURCE = REPO_ROOT / "lib" / "env-names" / "src" / "lib.rs"
+# Deliberately outside reference/general/: that directory is shared
+# across released doc versions, and this registry snapshot must stay
+# frozen with the release it was generated from.
 DEFAULT_OUTPUT = (
-    SCRIPT_DIR.parent / "pages" / "reference" / "general" / "environment-variables.mdx"
+    SCRIPT_DIR.parent / "pages" / "reference" / "environment-variables.mdx"
 )
 
 # Registry entries that are not user-settable environment variables.
@@ -39,6 +42,7 @@ EXCLUDED_NAMES = frozenset({"DYN_COMPUTE_", "DYN_HISTOGRAM_"})
 
 _MODULE_RE = re.compile(r"^\s*pub mod (\w+) \{$")
 _CONST_RE = re.compile(r'pub const (\w+): &str =\s*"([^"]*)";', re.S)
+_ALIAS_RE = re.compile(r"pub const (\w+): &str =\s*[\w:]+;")
 
 
 @dataclass
@@ -62,6 +66,8 @@ def _join_doc(lines: list[str]) -> str:
     # expression. Backtick code spans keep their contents verbatim.
     parts = text.split("`")
     for i in range(0, len(parts), 2):
+        # MDX has no autolinks; a Markdown link keeps the same URL.
+        parts[i] = re.sub(r"<(https?://[^>\s]+)>", r"[\1](\1)", parts[i])
         parts[i] = parts[i].replace("|", "\\|").replace("{", "\\{").replace("}", "\\}")
     return "`".join(parts)
 
@@ -82,10 +88,9 @@ def parse_registry(source: str) -> list[Module]:
             pending_const.append(stripped)
             if ";" not in stripped:
                 continue
-            match = _CONST_RE.search(" ".join(pending_const))
+            declaration = " ".join(pending_const)
             pending_const = []
-            if match is not None:
-                _add_variable(by_path, stack, match.group(2), pending_doc)
+            _handle_const(by_path, stack, declaration, pending_doc)
             pending_doc = []
             continue
         if stripped.startswith("///"):
@@ -104,11 +109,7 @@ def parse_registry(source: str) -> list[Module]:
             continue
         if stripped.startswith("pub const "):
             if ";" in stripped:
-                # A non-literal value is an alias for another constant, not
-                # a new variable, so only literal names are documented.
-                match = _CONST_RE.search(stripped)
-                if match is not None:
-                    _add_variable(by_path, stack, match.group(2), pending_doc)
+                _handle_const(by_path, stack, stripped, pending_doc)
                 pending_doc = []
             else:
                 pending_const = [stripped]
@@ -122,6 +123,26 @@ def parse_registry(source: str) -> list[Module]:
             pending_doc = []
 
     return [m for m in modules if m.variables]
+
+
+def _handle_const(
+    by_path: dict[tuple[str, ...], Module],
+    stack: list[str],
+    declaration: str,
+    doc: list[str],
+) -> None:
+    """Document a literal constant; skip aliases; reject anything else.
+
+    An alias (``= OTHER_CONST;``) names an already-documented variable.
+    Any other initializer (``concat!(...)`` and friends) defines a name
+    this parser cannot read, so fail loudly instead of silently dropping
+    a registry variable from the page.
+    """
+    match = _CONST_RE.search(declaration)
+    if match is not None:
+        _add_variable(by_path, stack, match.group(2), doc)
+    elif _ALIAS_RE.search(declaration) is None:
+        raise ValueError(f"unsupported registry constant: {declaration}")
 
 
 def _add_variable(
@@ -177,7 +198,7 @@ def render(modules: list[Module]) -> str:
         "grouped by registry module. It is generated from that file, and CI fails",
         "when it is stale, so a variable added to the registry cannot ship",
         "undocumented. For guidance on the observability variables, see",
-        "[Environment Variables](../observability/environment-variables.mdx).",
+        "[Environment Variables](observability/environment-variables.mdx).",
         "",
         "Variables read directly from the environment outside the registry are not",
         "listed here.",

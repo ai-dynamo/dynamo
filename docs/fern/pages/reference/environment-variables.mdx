@@ -12,7 +12,7 @@ This page lists every user-facing environment variable registered in
 grouped by registry module. It is generated from that file, and CI fails
 when it is stale, so a variable added to the registry cannot ship
 undocumented. For guidance on the observability variables, see
-[Environment Variables](../observability/environment-variables.mdx).
+[Environment Variables](observability/environment-variables.mdx).
 
 Variables read directly from the environment outside the registry are not
 listed here.
@@ -44,7 +44,7 @@ OTLP (OpenTelemetry Protocol) tracing and logging configuration
 | `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` | OTLP exporter transport protocol for traces. Defaults to OTEL_EXPORTER_OTLP_PROTOCOL. |
 | `OTEL_EXPORTER_OTLP_LOGS_PROTOCOL` | OTLP exporter transport protocol for logs. Defaults to OTEL_EXPORTER_OTLP_PROTOCOL. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | Generic OTLP exporter endpoint URL used when signal-specific endpoints are unset. |
-| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | OTLP exporter endpoint URL for traces Spec: <https://opentelemetry.io/docs/specs/otel/protocol/exporter/> |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | OTLP exporter endpoint URL for traces Spec: [https://opentelemetry.io/docs/specs/otel/protocol/exporter/](https://opentelemetry.io/docs/specs/otel/protocol/exporter/) |
 | `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` | OTLP exporter endpoint URL for logs. Falls back to OTEL_EXPORTER_OTLP_ENDPOINT or the protocol default when unset. |
 | `OTEL_TRACES_SAMPLE_RATIO` | Trace sampling ratio used when set. Example: "0.01" samples roughly 1% of traces. |
 | `OTEL_SERVICE_NAME` | Service name for OTLP traces and logs |

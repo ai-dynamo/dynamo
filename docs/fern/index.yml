@@ -1719,8 +1719,10 @@ navigation:
         slug: releases-data
         hidden: true
 
+      # Outside reference/general/ on purpose: that group is shared into
+      # released versions, and this registry snapshot is per-release.
       - page: All Environment Variables
-        path: pages/reference/general/environment-variables.mdx
+        path: pages/reference/environment-variables.mdx
         slug: environment-variables
 
       # ==================== API Reference ====================

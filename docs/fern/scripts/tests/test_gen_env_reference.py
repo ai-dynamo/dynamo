@@ -57,6 +57,31 @@ def test_render_escapes_table_pipes_and_doc_links() -> None:
     assert "DYN_SOAK" not in page
 
 
+def test_autolink_becomes_markdown_link_outside_code_spans() -> None:
+    source = """
+/// M
+pub mod m {
+    /// Spec: <https://example.com/x> and `<https://keep.me>`.
+    pub const DYN_X: &str = "DYN_X";
+}
+"""
+    page = gen_env_reference.render(gen_env_reference.parse_registry(source))
+    assert "[https://example.com/x](https://example.com/x)" in page
+    assert "`<https://keep.me>`" in page
+
+
+def test_unsupported_initializer_fails_instead_of_silent_skip() -> None:
+    source = """
+/// M
+pub mod m {
+    /// Doc.
+    pub const DYN_X: &str = concat!("DYN_", "X");
+}
+"""
+    with pytest.raises(ValueError, match="unsupported registry constant"):
+        gen_env_reference.parse_registry(source)
+
+
 def test_undocumented_variable_fails() -> None:
     source = 'pub mod x {\n    pub const DYN_X: &str = "DYN_X";\n}\n'
     with pytest.raises(ValueError, match="DYN_X has no doc comment"):
