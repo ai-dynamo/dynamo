@@ -594,7 +594,10 @@ impl<C: WorkerConfigLike> CandidateRowSource for SelectionRowSource<'_, C> {
         &self,
         inputs: WorkerInputs,
     ) -> Option<dynamo_worker_selection::experimental::prefill_ranks::PrefillRanks<'_>> {
-        let mut rows = FxHashMap::default();
+        let capacity = self
+            .eligibility
+            .prefill_rank_capacity_hint(self.workers.len());
+        let mut rows = FxHashMap::with_capacity_and_hasher(capacity, Default::default());
         let reads_load = inputs.contains(WorkerInputs::LOAD);
         let reads_cache = inputs.contains(WorkerInputs::CACHE);
         let device_matches = &self.request.overlap.tier_overlap_blocks.device;

@@ -28,6 +28,7 @@ use dynamo_scheduler::SchedulingRequest;
 use dynamo_scheduler::{DefaultWorkerSelector, WorkerSelectionInput, WorkerSelector};
 use dynamo_scheduler::{RoutingConstraints, WorkerConfigLike};
 use dynamo_slot_tracker::WorkerLoadProjection;
+use dynamo_worker_selection::experimental::prefill_ranks::prefill_ranks;
 use dynamo_worker_selection::experimental::resident_blocks::{RESIDENT_BLOCKS, ResidentBlocks};
 use dynamo_worker_selection::host::{CallerHints, SelectionConfigHostExt};
 use dynamo_worker_selection::{
@@ -40,6 +41,7 @@ use rustc_hash::FxHashMap;
 #[derive(Default)]
 struct BenchWorkerConfig {
     taints: HashSet<String>,
+    max_num_batched_tokens: Option<u64>,
 }
 
 impl WorkerConfigLike for BenchWorkerConfig {
@@ -52,7 +54,7 @@ impl WorkerConfigLike for BenchWorkerConfig {
     }
 
     fn max_num_batched_tokens(&self) -> Option<u64> {
-        None
+        self.max_num_batched_tokens
     }
 
     fn total_kv_blocks(&self) -> Option<u64> {
@@ -239,7 +241,13 @@ fn fixture_with_preferred_taints(
         } else {
             HashSet::new()
         };
-        workers.insert(worker_id, BenchWorkerConfig { taints });
+        workers.insert(
+            worker_id,
+            BenchWorkerConfig {
+                taints,
+                ..Default::default()
+            },
+        );
         effective_overlap_blocks.insert(worker, cached_tokens as f64 / 16.0);
         effective_cached_tokens.insert(worker, cached_tokens);
         worker_loads.insert(
@@ -336,6 +344,55 @@ fn worker_selection(c: &mut Criterion) {
             group.finish();
         }
     }
+}
+
+struct PrefillRankPicker(WorkerInputs);
+
+impl WorkerPicker for PrefillRankPicker {
+    fn required_worker_inputs(&self) -> WorkerInputs {
+        self.0
+    }
+
+    fn pick(
+        &self,
+        request: &WorkerSelectionRequest<'_>,
+        input: WorkerInputView<'_>,
+    ) -> Result<usize, WorkerSelectionPolicyError> {
+        black_box(prefill_ranks(input));
+        LowestCostPicker.pick(request, input)
+    }
+}
+
+fn prefill_rank_view(c: &mut Criterion) {
+    const RANKS: usize = 10_000;
+    let (mut workers, mut request) = fixture(RANKS);
+    for (&id, config) in &mut workers {
+        config.max_num_batched_tokens = Some(8192);
+        request
+            .overlap
+            .tier_overlap_blocks
+            .device
+            .insert(WorkerWithDpRank::from_worker_id(id), id as usize % 32);
+    }
+    // Only 100 ranks can dispatch, but the view must include all 10,000.
+    let overloaded: HashSet<_> = (100..RANKS as WorkerId).collect();
+    let eligibility = request.eligibility_with_overloaded(Some(&overloaded));
+    let base = WorkerInputs::LOAD | WorkerInputs::CACHE;
+    let mut group = c.benchmark_group("prefill_rank_view/10_000/99pct_overloaded");
+    for (name, inputs) in [
+        ("disabled", base),
+        ("enabled", base | WorkerInputs::PREFILL_RANKS),
+    ] {
+        let policy =
+            WorkerSelectionPolicy::new("prefill", vec![], Box::new(PrefillRankPicker(inputs)));
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                let input = WorkerSelectionInput::configured(&workers, &request, eligibility, 16);
+                black_box(policy.select_worker(input).unwrap())
+            })
+        });
+    }
+    group.finish();
 }
 
 fn custom_worker_selection(c: &mut Criterion) {
@@ -758,6 +815,7 @@ criterion_group!(
     benches,
     worker_selection,
     custom_worker_selection,
+    prefill_rank_view,
     unused_preferred_taint_metadata,
     resident_blocks_read,
     resident_blocks_write,

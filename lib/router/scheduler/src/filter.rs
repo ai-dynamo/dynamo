@@ -392,6 +392,22 @@ impl<'a> RoutingEligibility<'a> {
         })
     }
 
+    // Estimate the pre-overload rank count without a second walk. Most workers have
+    // one rank. A required taint can select a small pool, so grow on demand there.
+    pub(super) fn prefill_rank_capacity_hint(&self, worker_count: usize) -> usize {
+        if self.pinned_worker.is_some() || self.affinity_target.is_some() {
+            return 1;
+        }
+        if !self.routing_constraints.required_taints.is_empty() {
+            return 0;
+        }
+        let allowed = self.allowed_worker_ids.map_or(worker_count, HashSet::len);
+        let available = self
+            .available_worker_ids
+            .map_or(worker_count, WorkerIdSet::len);
+        worker_count.min(allowed).min(available)
+    }
+
     pub fn for_each_eligible_worker_rank<'w, C, F>(
         &self,
         workers: &'w HashMap<WorkerId, C>,
