@@ -28,7 +28,7 @@ on:
         type: string
         default: '0'
       containers:
-        description: 'Containers to stage: all | none | csv of vllm[:runtime|:efa|:enterprise],sglang[:runtime|:efa|:enterprise],trtllm[...],frontend,operator,planner,sidecar. A bare vllm means runtime and efa; all also includes the enterprise images when the branch builds them.'
+        description: 'Containers to stage: all | none | csv of vllm[:runtime|:efa|:enterprise],sglang[:runtime|:efa|:enterprise],trtllm[...],frontend,operator,planner,sidecar,global-discovery-mcs. A bare vllm means runtime and efa; all also includes the enterprise and global-discovery-mcs images when the branch builds them.'
         required: false
         type: string
         default: all
@@ -200,7 +200,7 @@ jobs:
 
           FRAMEWORKS = {"vllm", "sglang", "trtllm"}
           VARIANTS = {"runtime", "efa"}
-          COMPONENTS = {"frontend", "operator", "planner", "sidecar"}
+          COMPONENTS = {"frontend", "operator", "planner", "sidecar", "global-discovery-mcs"}
           WHEEL_TOKENS = {"ai-dynamo", "ai-dynamo-runtime"}
           HELM_TOKENS = {"platform"}
 
@@ -376,6 +376,27 @@ jobs:
           fi
           if ctr_selected sglang-enterprise && { [ "${CSET}" != "all" ] || [ "${ENTERPRISE_SGLANG_ON_BRANCH}" = "true" ]; }; then
             TAGS+=("${SHA}-sglang-runtime-enterprise")
+          fi
+          # post-merge-ci.yml builds <sha>-global-discovery-mcs only on branches
+          # cut after its global-discovery-mcs job was added. Same rule as the
+          # enterprise images: wait for it by name, or under "all" when the branch
+          # builds it; only a 404 means absent.
+          MCS_ON_BRANCH=false
+          if [ "${CSET}" = "all" ]; then
+            MCS_HTTP=$(curl -sS --retry 5 --retry-delay 2 -o "${RUNNER_TEMP}/post-merge-ci.yml" -w '%{http_code}' \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github.raw" \
+              "https://api.github.com/repos/${REPO}/contents/.github/workflows/post-merge-ci.yml?ref=${SHA}") || MCS_HTTP=000
+            case "${MCS_HTTP}" in
+              200)
+                if grep -q "^  global-discovery-mcs:" "${RUNNER_TEMP}/post-merge-ci.yml"; then MCS_ON_BRANCH=true; fi
+                ;;
+              404) ;;
+              *) echo "::error::could not read post-merge-ci.yml at ${SHA} (HTTP ${MCS_HTTP})"; exit 1 ;;
+            esac
+          fi
+          if ctr_selected global-discovery-mcs && { [ "${CSET}" != "all" ] || [ "${MCS_ON_BRANCH}" = "true" ]; }; then
+            TAGS+=("${SHA}-global-discovery-mcs")
           fi
           if [ "${WHEELS:-all}" != "none" ]; then TAGS+=("${SHA}-dynamo-runtime"); fi
           if [ "${CRATES:-all}" != "none" ]; then TAGS+=("${SHA}-dynamo-runtime-test"); fi
