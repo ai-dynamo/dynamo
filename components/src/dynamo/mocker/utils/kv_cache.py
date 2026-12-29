@@ -165,7 +165,11 @@ def compute_kv_bytes_per_token(
     num_kv_heads = _config_get(config, "num_key_value_heads", "num_kv_heads")
     if num_kv_heads is None:
         num_kv_heads = num_attention_heads
-    head_dim = hidden_size // num_attention_heads
+    # Gemma 2/3, Qwen3 and others size heads independently of
+    # hidden_size // num_attention_heads and declare head_dim explicitly.
+    head_dim = _config_get(config, "head_dim")
+    if not isinstance(head_dim, int) or isinstance(head_dim, bool) or head_dim <= 0:
+        head_dim = hidden_size // num_attention_heads
     dtype_bytes = get_kv_cache_dtype_bytes(config, kv_cache_dtype)
     kv_bytes = num_layers * 2 * num_kv_heads * head_dim * dtype_bytes
     logger.debug(
