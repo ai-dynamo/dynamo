@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::env::var;
 use std::future::Future;
@@ -23,9 +24,13 @@ use crate::frontend_input::{
     default_admin_host, default_admin_port, default_rl_port, log_http_response, rl_routes,
     spawn_admin_listener, spawn_admin_on_listener, spawn_rl_listener, system_trace_layer,
 };
+use crate::grpc::service::kserve::{
+    has_kserve_ready_model, is_kserve_model_ready, is_named_kserve_model_ready,
+    kserve_model_readiness,
+};
 use anyhow::Result;
 use derive_builder::Builder;
-use dynamo_discovery::ModelManager;
+use dynamo_discovery::{CommittedCatalog, Model, ModelManager, ModelReadiness, WorkerSet};
 use dynamo_http_server::lifecycle::{
     InflightPermit, ServiceObserver, ServiceStage, echo_request_id_header, track_inflight_response,
 };
@@ -354,13 +359,14 @@ pub struct State {
     discovery_client: Arc<dyn Discovery>,
     service_observer: Arc<ServiceObserver>,
     flags: StateFlags,
+    model_readiness_policy: ModelReadinessPolicy,
     cancel_token: CancellationToken,
     // Frontend API behavior read by request handlers after the service is built.
     runtime_lora_config: RuntimeLoraConfig,
     frontend_api_config: FrontendApiConfig,
     responses_api_enabled: bool,
     anthropic_api_enabled: bool,
-    generate_api_enabled: bool,
+    generate_capabilities: Vec<&'static str>,
     nvext_enabled: bool,
     sse_keep_alive: Option<Duration>,
     streaming_backend_error_check: BackendErrorCheck,
@@ -418,13 +424,21 @@ fn bounded_systemone_limit(env_name: &'static str, default: usize, maximum: usiz
     }
 }
 
+#[derive(Clone, Default)]
+enum ModelReadinessPolicy {
+    #[default]
+    Http,
+    Kserve(Option<RequestTemplate>),
+}
+
 /// Typed config needed only to construct HTTP shared state.
 struct StateConfig {
+    model_readiness_policy: ModelReadinessPolicy,
     runtime_lora_config: RuntimeLoraConfig,
     frontend_api_config: FrontendApiConfig,
     responses_api_enabled: bool,
     anthropic_api_enabled: bool,
-    generate_api_enabled: bool,
+    generate_capabilities: Vec<&'static str>,
     nvext_enabled: bool,
     sse_keep_alive: Option<Duration>,
     streaming_backend_error_check: BackendErrorCheck,
@@ -694,12 +708,13 @@ impl State {
                 systemone_endpoints_enabled: AtomicBool::new(false),
                 batch_endpoints_enabled: AtomicBool::new(false),
             },
+            model_readiness_policy: config.model_readiness_policy,
             cancel_token: frontend.cancel_token().clone(),
             runtime_lora_config: config.runtime_lora_config,
             frontend_api_config: config.frontend_api_config,
             responses_api_enabled: config.responses_api_enabled,
             anthropic_api_enabled: config.anthropic_api_enabled,
-            generate_api_enabled: config.generate_api_enabled,
+            generate_capabilities: config.generate_capabilities,
             sse_keep_alive: config.sse_keep_alive,
             streaming_backend_error_check: config.streaming_backend_error_check,
             migration_limit: config.migration_limit,
@@ -778,47 +793,107 @@ impl State {
         self.service_observer.is_ready()
     }
 
-    /// Check the model's local HTTP routes independently of process readiness.
-    /// Every registered HTTP engine must have its corresponding route enabled.
-    pub(crate) fn model_http_routes_ready(&self, model: &dynamo_discovery::Model) -> bool {
-        let routes = [
-            (model.has_chat_engine(), EndpointType::Chat),
-            (
-                model.has_chat_engine() && self.responses_api_enabled,
-                EndpointType::Responses,
-            ),
-            (
-                model.has_chat_engine() && self.anthropic_api_enabled,
-                EndpointType::AnthropicMessages,
-            ),
-            (model.has_completions_engine(), EndpointType::Completion),
-            (model.has_embeddings_engine(), EndpointType::Embedding),
-            (model.has_classify_engine(), EndpointType::Classify),
-            (model.has_pooling_engine(), EndpointType::Pooling),
-            (model.has_rerank_engine(), EndpointType::Rerank),
-            (model.has_images_engine(), EndpointType::Images),
-            (model.has_videos_engine(), EndpointType::Videos),
-            (model.has_audios_engine(), EndpointType::Audios),
-            (
-                model.has_transcriptions_engine(),
-                EndpointType::Transcriptions,
-            ),
-            (model.has_realtime_engine(), EndpointType::Realtime),
-            (model.has_action_engine(), EndpointType::Actions),
-            (
-                model.has_decision_engine() && self.systemone_enabled(),
-                EndpointType::SystemOne,
-            ),
-            (
-                model.has_generate_engine()
-                    && (self.generate_api_enabled || !self.systemone_enabled()),
-                EndpointType::Generate,
-            ),
-        ];
-        routes.iter().any(|(has_engine, _)| *has_engine)
-            && routes
+    fn worker_set_http_ready(&self, worker_set: &WorkerSet) -> bool {
+        let routes = worker_set.engine_model_types().as_endpoint_types();
+        let mut routes = routes
+            .into_iter()
+            .filter(|endpoint| match endpoint {
+                EndpointType::Responses => self.responses_api_enabled,
+                EndpointType::AnthropicMessages => self.anthropic_api_enabled,
+                _ => true,
+            })
+            .peekable();
+
+        let systemone = self.systemone_enabled() && worker_set.has_decision_engine();
+        let generate = worker_set.has_generate_engine()
+            && self
+                .generate_capabilities
                 .iter()
-                .all(|(has_engine, endpoint)| !*has_engine || self.flags.get(endpoint))
+                .any(|capability| worker_set.supports_runtime_capability(capability));
+
+        (routes.peek().is_some() || systemone || generate)
+            && routes.all(|endpoint| self.flags.get(&endpoint))
+            && (!systemone || self.flags.get(&EndpointType::SystemOne))
+            && (!generate || self.flags.get(&EndpointType::Generate))
+    }
+
+    /// Whether one routable worker set has all of its applicable HTTP routes ready.
+    pub(crate) fn model_http_routes_ready(&self, model: &Model) -> bool {
+        model.has_ready_worker_set(|workers| self.worker_set_http_ready(workers))
+    }
+
+    pub(super) fn is_model_serving_ready(
+        &self,
+        catalog: &CommittedCatalog,
+        name: &str,
+        model: &Model,
+    ) -> bool {
+        match &self.model_readiness_policy {
+            ModelReadinessPolicy::Http => self.model_http_routes_ready(model),
+            ModelReadinessPolicy::Kserve(template) if name.is_empty() => {
+                is_kserve_model_ready(catalog, name, template.as_ref())
+            }
+            ModelReadinessPolicy::Kserve(_) => is_named_kserve_model_ready(model),
+        }
+    }
+
+    pub(super) fn serving_ready_models<'a>(
+        &'a self,
+        catalog: &'a CommittedCatalog,
+    ) -> impl Iterator<Item = &'a str> {
+        catalog
+            .request_models()
+            .filter(|(name, model)| self.is_model_serving_ready(catalog, name, model))
+            .map(|(name, _)| name)
+    }
+
+    pub(super) fn model_readiness(
+        &self,
+        catalog: &CommittedCatalog,
+        model: &Model,
+    ) -> ModelReadiness {
+        const HTTP_REASON: &str = "model HTTP inference routes are not ready";
+        let mut readiness = match &self.model_readiness_policy {
+            ModelReadinessPolicy::Kserve(template) => {
+                kserve_model_readiness(catalog, model, template.as_ref())
+            }
+            ModelReadinessPolicy::Http => {
+                let has_engine = Cell::new(false);
+                let mut readiness = model.readiness(
+                    |workers| {
+                        if workers.has_any_serving_engine() {
+                            has_engine.set(true);
+                        }
+                        self.worker_set_http_ready(workers)
+                    },
+                    HTTP_REASON,
+                );
+                if readiness.reason.as_deref() == Some(HTTP_REASON) && !has_engine.get() {
+                    readiness.reason = Some("model has no usable serving engine".into());
+                }
+                readiness
+            }
+        };
+        if !self.is_ready()
+            && readiness
+                .namespaces
+                .values()
+                .any(|namespace| namespace.ready)
+        {
+            readiness.ready = false;
+            readiness.reason = Some(format!("frontend is {}", self.service_stage()));
+        }
+        readiness
+    }
+
+    pub(super) fn has_any_serving_ready_model(&self) -> bool {
+        let catalog = self.manager().catalog_snapshot();
+        match &self.model_readiness_policy {
+            ModelReadinessPolicy::Http => self.serving_ready_models(&catalog).next().is_some(),
+            ModelReadinessPolicy::Kserve(template) => {
+                has_kserve_ready_model(&catalog, template.as_ref())
+            }
+        }
     }
 
     pub fn start_draining(&self) {
@@ -1079,6 +1154,9 @@ pub struct HttpServiceConfig {
 
     #[builder(default = "None")]
     request_template: Option<RequestTemplate>,
+
+    #[builder(default, setter(custom))]
+    model_readiness_policy: ModelReadinessPolicy,
 
     #[builder(default = "None")]
     discovery: Option<Arc<dyn Discovery>>,
@@ -1492,6 +1570,11 @@ struct BuiltHttpTransport {
 }
 
 impl HttpServiceConfigBuilder {
+    pub(crate) fn kserve_model_readiness(mut self, template: Option<RequestTemplate>) -> Self {
+        self.model_readiness_policy = Some(ModelReadinessPolicy::Kserve(template));
+        self
+    }
+
     pub fn add_frontend_route_extension<F>(mut self, extension: F) -> Self
     where
         F: Fn(FrontendExtensionContext) -> anyhow::Result<FrontendRouteSet> + Send + Sync + 'static,
@@ -1635,11 +1718,15 @@ impl HttpServiceConfigBuilder {
         let state = Arc::new(State::from_frontend(
             frontend,
             StateConfig {
+                model_readiness_policy: config.model_readiness_policy.clone(),
                 runtime_lora_config,
                 frontend_api_config,
                 responses_api_enabled: config.enable_responses_endpoints,
                 anthropic_api_enabled: anthropic_endpoints_enabled,
-                generate_api_enabled: !generate_routes.is_empty(),
+                generate_capabilities: generate_routes
+                    .iter()
+                    .map(|(_, format)| format.capability())
+                    .collect(),
                 nvext_enabled,
                 sse_keep_alive: config.sse_keep_alive,
                 streaming_backend_error_check: config.streaming_backend_error_check,
@@ -1676,7 +1763,12 @@ impl HttpServiceConfigBuilder {
 
         // System routes (health, metrics, route extensions, models) — debug-level spans
         let mut system_routes = vec![
-            (embedded_system.docs, embedded_system.router),
+            (embedded_system.docs, {
+                let state = state.clone();
+                embedded_system
+                    .router
+                    .with_state(Arc::new(move || state.has_any_serving_ready_model()))
+            }),
             if anthropic_endpoints_enabled {
                 super::anthropic::anthropic_models_router(
                     state.clone(),

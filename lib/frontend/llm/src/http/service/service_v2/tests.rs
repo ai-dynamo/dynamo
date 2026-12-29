@@ -499,11 +499,12 @@ async fn runtime_lora_preflight_handles_annotation_prefixes_for_chat_and_complet
             let state = Arc::new(State::from_frontend(
                 core.handle(),
                 StateConfig {
+                    model_readiness_policy: ModelReadinessPolicy::Http,
                     runtime_lora_config: RuntimeLoraConfig { enabled: true },
                     frontend_api_config: FrontendApiConfig::default(),
                     anthropic_api_enabled: false,
                     responses_api_enabled: false,
-                    generate_api_enabled: false,
+                    generate_capabilities: Vec::new(),
                     nvext_enabled: true,
                     sse_keep_alive: None,
                     streaming_backend_error_check: check,
@@ -814,22 +815,35 @@ async fn model_readiness_waits_for_topology_engine_and_routes() {
 async fn model_readiness_rejects_tensor_only_without_blocking_other_models() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let service = HttpService::builder().port(port).build().unwrap();
+    let service = HttpService::builder()
+        .port(port)
+        .enable_chat_endpoints(true)
+        .enable_responses_endpoints(false)
+        .enable_anthropic_endpoints(false)
+        .build()
+        .unwrap();
     let state = service.state_clone();
     let control = service.clone();
     state
         .manager()
         .add_tensor_model("tensor-only", "worker", Arc::new(ReadinessOnlyEngine))
         .unwrap();
+    let mut card = dynamo_model_card::model_card::ModelDeploymentCard::default();
+    card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Decode);
+    card.needs = vec![vec![
+        dynamo_router_protocol::worker_type::WorkerType::Prefill,
+    ]];
+    let mut incomplete = dynamo_discovery::WorkerSet::new("disagg".into(), "decode".into(), card);
+    let chat_engine = Arc::new(dynamo_discovery::engines::StreamingEngineAdapter::new(
+        dynamo_discovery::engines::make_echo_engine(),
+    ));
+    incomplete.set_chat_engine(chat_engine.clone());
     state
         .manager()
-        .add_chat_completions_model(
-            "http-model",
-            "worker",
-            Arc::new(dynamo_discovery::engines::StreamingEngineAdapter::new(
-                dynamo_discovery::engines::make_echo_engine(),
-            )),
-        )
+        .add_worker_set("tensor-only", "decode", incomplete);
+    state
+        .manager()
+        .add_chat_completions_model("http-model", "worker", chat_engine)
         .unwrap();
     control
         .enable_model_endpoint(EndpointType::Chat, true)
@@ -842,6 +856,45 @@ async fn model_readiness_rejects_tensor_only_without_blocking_other_models() {
     });
     let client = reqwest::Client::new();
     let base = format!("http://127.0.0.1:{port}");
+    let health_path = crate::frontend_input::health::configured_health_path();
+    let require_model = format!("{health_path}?require_model=true");
+    control
+        .enable_model_endpoint(EndpointType::Chat, false)
+        .unwrap();
+    assert_eq!(
+        get_status(port, &require_model).await,
+        reqwest::StatusCode::SERVICE_UNAVAILABLE
+    );
+    control
+        .enable_model_endpoint(EndpointType::Chat, true)
+        .unwrap();
+    assert_eq!(
+        get_status(port, &require_model).await,
+        reqwest::StatusCode::OK
+    );
+
+    let listing: serde_json::Value = client
+        .get(format!("{base}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listing["data"].as_array().unwrap().len(), 1);
+    assert_eq!(listing["data"][0]["id"], "http-model");
+    assert_eq!(
+        client
+            .get(format!("{base}/v1/models/tensor-only"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::SERVICE_UNAVAILABLE
+    );
+
     let response = client
         .get(format!("{base}/v1/models/tensor-only/ready"))
         .send()
@@ -1025,19 +1078,36 @@ async fn check_derived_route_readiness(endpoint: EndpointType) {
         let (service, port, handle) =
             spawn_derived_route_readiness_service(responses, anthropic).await;
         let path = "/v1/models/derived-chat/ready";
+        let health_path = crate::frontend_input::health::configured_health_path();
+        let health = format!("{health_path}?require_model=true");
+        let lifecycle_only = format!("{health_path}?require_model=false");
+
         assert_eq!(get_status(port, path).await, reqwest::StatusCode::OK);
+        assert_eq!(get_status(port, &health).await, reqwest::StatusCode::OK);
+
         service.enable_model_endpoint(endpoint, false).unwrap();
-        assert_eq!(
-            get_status(port, path).await,
-            if configured {
-                reqwest::StatusCode::SERVICE_UNAVAILABLE
-            } else {
-                reqwest::StatusCode::OK
-            }
-        );
+        let expected = if configured {
+            reqwest::StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            reqwest::StatusCode::OK
+        };
         assert!(service.model_endpoint_enabled(EndpointType::Chat));
+        assert_eq!(get_status(port, path).await, expected);
+        assert_eq!(get_status(port, &health).await, expected);
+        assert_eq!(
+            get_status(port, &lifecycle_only).await,
+            reqwest::StatusCode::OK
+        );
+
         service.enable_model_endpoint(endpoint, true).unwrap();
         assert_eq!(get_status(port, path).await, reqwest::StatusCode::OK);
+        assert_eq!(get_status(port, &health).await, reqwest::StatusCode::OK);
+
+        service.state().start_draining();
+        assert_eq!(
+            get_status(port, &health).await,
+            reqwest::StatusCode::SERVICE_UNAVAILABLE
+        );
         handle.abort();
     }
 }
@@ -2014,7 +2084,15 @@ async fn test_disabled_anthropic_endpoint_returns_anthropic_envelope() {
 #[serial_test::serial]
 async fn test_disabled_generate_endpoints_return_format_error_body() {
     install_readiness_formats();
-    let (port, state, handle) = spawn_service(|builder| builder.enable_engine_apis(true)).await;
+    let (port, state, handle) = temp_env::async_with_vars(
+        [
+            (dynamo_generate_format::FORMAT_ENV, None::<&str>),
+            (HTTP_SVC_VLLM_GENERATE_PATH_ENV, None),
+            (HTTP_SVC_SGLANG_GENERATE_PATH_ENV, None),
+        ],
+        async { spawn_service(|builder| builder.enable_engine_apis(true)).await },
+    )
+    .await;
     state.flags.set(&EndpointType::Generate, false);
 
     let client = reqwest::Client::new();
@@ -2447,6 +2525,7 @@ fn generate_capabilities_follow_startup_gates() {
     install_readiness_formats();
     temp_env::with_vars(
         [
+            (dynamo_generate_format::FORMAT_ENV, None),
             (VLLM_ENABLE_INFERENCE_V1_GENERATE_ENV, None::<&str>),
             (SGLANG_ENABLE_GENERATE_ENV, None),
         ],
@@ -2744,6 +2823,16 @@ fn systemone_does_not_bypass_disabled_public_generate_route() {
         .build()
         .unwrap();
     let state = service.state_clone();
+    let mut card = dynamo_model_card::model_card::ModelDeploymentCard::default();
+    card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated);
+    let mut workers = dynamo_discovery::WorkerSet::new("test-ns".into(), "worker".into(), card);
+    workers.set_generate_engine(Arc::new(ReadinessOnlyEngine));
+    state
+        .manager()
+        .add_worker_set("unsupported-generate", "test-ns", workers);
+    let unsupported = state.manager().get_model("unsupported-generate").unwrap();
+    assert!(!state.model_http_routes_ready(&unsupported));
+
     state
         .manager()
         .add_generate_model("generate-model", "worker", Arc::new(ReadinessOnlyEngine))
@@ -2766,6 +2855,7 @@ fn generate_route_paths_use_overrides() {
             (HTTP_SVC_VLLM_GENERATE_PATH_ENV, Some("/native/vllm")),
             (SGLANG_ENABLE_GENERATE_ENV, Some("1")),
             (HTTP_SVC_SGLANG_GENERATE_PATH_ENV, Some("/native/sglang")),
+            (dynamo_generate_format::FORMAT_ENV, None),
         ],
         || {
             let service = HttpService::builder().build().unwrap();
