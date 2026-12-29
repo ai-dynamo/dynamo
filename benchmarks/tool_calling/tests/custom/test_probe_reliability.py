@@ -16,7 +16,14 @@ sys.path.insert(0, str(ROOT.parent))
 import tool_calling_probe as probe  # noqa: E402
 import tool_calling_static_report as static_report  # noqa: E402
 
-ALWAYS_REASONING_PROFILES = ("gpt_oss", "muse_glimmer", "qwen3_coder_xml")
+ALWAYS_REASONING_PROFILES = ("gpt_oss", "muse_glimmer")
+GUIDED_OUTPUT_CASE_IDS = {
+    "regression_guided_json_answer_in_content",
+    "regression_guided_choice_answer_in_content",
+    "regression_guided_regex_answer_in_content",
+    "regression_guided_grammar_answer_in_content",
+    "regression_response_format_answer_in_content",
+}
 
 
 def qualification_custom_config() -> dict:
@@ -49,7 +56,12 @@ def capability_case_ids() -> tuple[str, ...]:
 
 
 def catalog_case_ids(profile: str = "generic") -> set[str]:
-    return {*qualification_case_ids(profile), *capability_case_ids()}
+    direct_ids = (
+        GUIDED_OUTPUT_CASE_IDS if profile in ("glm5", "glm47", "minimax_m2") else set()
+    )
+    if profile == "muse_glimmer":
+        direct_ids = {"regression_muse_marker_string_stays_one_argument"}
+    return {*qualification_case_ids(profile), *capability_case_ids(), *direct_ids}
 
 
 def case_by_id(cases: tuple[probe.Case, ...], case_id: str) -> probe.Case:
@@ -126,27 +138,28 @@ def test_minimax_models_resolve_by_generation() -> None:
     )
 
 
-def test_guided_answers_are_selected_only_for_customer_parser_families() -> None:
-    guided_ids = {
-        "regression_guided_json_answer_in_content",
-        "regression_guided_choice_answer_in_content",
-        "regression_guided_regex_answer_in_content",
-        "regression_guided_grammar_answer_in_content",
-        "regression_response_format_answer_in_content",
-    }
+def test_guided_answers_remain_available_only_for_customer_parser_families() -> None:
     config = qualification_custom_config()
     assert config["modes"] == ["nonstream", "stream"]
-    assert guided_ids.isdisjoint(config["generic_cases"])
+    assert GUIDED_OUTPUT_CASE_IDS.isdisjoint(config["generic_cases"])
 
     for profile in probe.INLINE_CASE_PROFILES:
-        selected_ids = qualification_case_ids(profile)
-        selected = probe.select_cases(
-            probe.build_cases(profile), ",".join(selected_ids)
+        assert GUIDED_OUTPUT_CASE_IDS.isdisjoint(qualification_case_ids(profile))
+        guided_cases = tuple(
+            case
+            for case in probe.build_cases(profile)
+            if case.case_id in GUIDED_OUTPUT_CASE_IDS
         )
-        actual = {case.case_id for case in selected} & guided_ids
+        actual = {case.case_id for case in guided_cases}
         assert actual == (
-            guided_ids if profile in ("glm5", "glm47", "minimax_m2") else set()
+            GUIDED_OUTPUT_CASE_IDS
+            if profile in ("glm5", "glm47", "minimax_m2")
+            else set()
         ), profile
+        assert all(
+            case.required_capabilities == ("guided_reasoning_three_parsers",)
+            for case in guided_cases
+        )
 
 
 def test_qwen36_27b_uses_shared_cases_and_qwen_parser_regressions() -> None:

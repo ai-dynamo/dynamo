@@ -107,29 +107,7 @@
           ],
           "muse_glimmer": [
             "regression_muse_bounded_string_two_characters",
-            "regression_muse_quoted_string_decoded_constraints",
-            "regression_muse_marker_string_stays_one_argument"
-          ],
-          "glm5": [
-            "regression_guided_choice_answer_in_content",
-            "regression_guided_grammar_answer_in_content",
-            "regression_guided_json_answer_in_content",
-            "regression_guided_regex_answer_in_content",
-            "regression_response_format_answer_in_content"
-          ],
-          "glm47": [
-            "regression_guided_choice_answer_in_content",
-            "regression_guided_grammar_answer_in_content",
-            "regression_guided_json_answer_in_content",
-            "regression_guided_regex_answer_in_content",
-            "regression_response_format_answer_in_content"
-          ],
-          "minimax_m2": [
-            "regression_guided_choice_answer_in_content",
-            "regression_guided_grammar_answer_in_content",
-            "regression_guided_json_answer_in_content",
-            "regression_guided_regex_answer_in_content",
-            "regression_response_format_answer_in_content"
+            "regression_muse_quoted_string_decoded_constraints"
           ]
         },
         "capability_cases": {

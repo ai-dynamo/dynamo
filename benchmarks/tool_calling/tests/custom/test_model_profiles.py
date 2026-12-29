@@ -38,7 +38,9 @@ MODEL_NAMES = {
     "kimi_k3": "moonshotai/Kimi-K3",
     "muse_glimmer": "meta-models/Muse-Glimmer-30B",
 }
-TEMPLATE_DEFAULT_PROFILES = ("muse_glimmer", "qwen3_coder_xml")
+TEMPLATE_DEFAULT_PROFILES = ("muse_glimmer",)
+SWITCHABLE_CONTROL_PROFILES = ("generic", "qwen3_coder_xml")
+MARKER_HISTORY_PROFILES = ("muse_glimmer", "qwen3_coder_xml")
 
 
 def shared_cases(profile: str) -> tuple[probe.Case, ...]:
@@ -188,13 +190,17 @@ def test_runner_respects_family_controls_and_keeps_other_contract_fields(
     observed: dict[str, tuple[probe.Case, ...]] = {}
 
     def capture_cases() -> int:
-        for profile in (*TEMPLATE_DEFAULT_PROFILES, "gpt_oss", "generic"):
+        for profile in (
+            *TEMPLATE_DEFAULT_PROFILES,
+            "gpt_oss",
+            *SWITCHABLE_CONTROL_PROFILES,
+        ):
             observed[profile] = static_report.probe.build_cases(profile)
         return 0
 
     contract = {
-        "enabled": {"enable_thinking": True},
-        "disabled": {"enable_thinking": False},
+        "enabled": {"enable_thinking": True, "preserve_thinking": True},
+        "disabled": {"enable_thinking": False, "preserve_thinking": False},
         "capabilities": ["vision"],
         "provenance": {"dynamo_sha": "dynamo-build"},
         "parser_configuration": {"chat_processor": "dynamo"},
@@ -219,10 +225,8 @@ def test_runner_respects_family_controls_and_keeps_other_contract_fields(
         == 0
     )
 
-    for profile in (*TEMPLATE_DEFAULT_PROFILES, "gpt_oss"):
-        for case in observed[profile]:
-            kwargs = (case.request_overrides or {}).get("chat_template_kwargs", {})
-            assert not kwargs, (profile, case.case_id, kwargs)
+    for cases in observed.values():
+        for case in cases:
             assert case.available_capabilities == ("vision",)
             assert case.runtime_provenance == {
                 "dynamo_sha": "dynamo-build",
@@ -230,20 +234,25 @@ def test_runner_respects_family_controls_and_keeps_other_contract_fields(
             }
             assert case.schema_mode == "strict"
 
-    enabled = next(
-        case
-        for case in observed["generic"]
-        if case.case_id == "customer_required_forces_weather"
-    )
-    disabled = next(
-        case
-        for case in observed["generic"]
-        if case.case_id == "customer_required_forces_weather_thinking_disabled"
-    )
-    assert enabled.request_overrides["chat_template_kwargs"]["enable_thinking"] is True
-    assert (
-        disabled.request_overrides["chat_template_kwargs"]["enable_thinking"] is False
-    )
+    for profile in (*TEMPLATE_DEFAULT_PROFILES, "gpt_oss"):
+        for case in observed[profile]:
+            kwargs = (case.request_overrides or {}).get("chat_template_kwargs", {})
+            assert not kwargs, (profile, case.case_id, kwargs)
+
+    for profile in SWITCHABLE_CONTROL_PROFILES:
+        enabled = next(
+            case
+            for case in observed[profile]
+            if case.case_id == "customer_required_forces_weather"
+        )
+        disabled = next(
+            case
+            for case in observed[profile]
+            if case.case_id == "customer_required_forces_weather_thinking_disabled"
+        )
+        for key in ("enable_thinking", "preserve_thinking"):
+            assert enabled.request_overrides["chat_template_kwargs"][key] is True
+            assert disabled.request_overrides["chat_template_kwargs"][key] is False
 
 
 @pytest.mark.parametrize("profile", TEMPLATE_DEFAULT_PROFILES)
@@ -266,7 +275,55 @@ def test_always_on_models_keep_shared_request_fields_without_thinking_controls(
             assert payload["max_completion_tokens"] == 24
 
 
-@pytest.mark.parametrize("profile", TEMPLATE_DEFAULT_PROFILES)
+@pytest.mark.parametrize("stream", (False, True))
+def test_qwen_xml_shared_cases_use_switchable_reasoning_controls(stream: bool) -> None:
+    cases = {case.case_id: case for case in shared_cases("qwen3_coder_xml")}
+    for case_id, expected in (
+        ("customer_required_forces_weather", True),
+        ("customer_required_forces_weather_thinking_disabled", False),
+        ("required_max_completion_tokens_alias_truncates", False),
+    ):
+        case = cases[case_id]
+        payload = probe.build_payload(
+            case,
+            model=MODEL_NAMES["qwen3_coder_xml"],
+            stream=stream,
+            temperature=0.0,
+            default_max_tokens=4096,
+        )
+        assert payload["chat_template_kwargs"] == {
+            "enable_thinking": expected,
+            "thinking": expected,
+        }
+        assert case.expect_reasoning is expected
+        if case_id == "required_max_completion_tokens_alias_truncates":
+            assert "max_tokens" not in payload
+            assert payload["max_completion_tokens"] == 24
+
+
+@pytest.mark.parametrize(
+    "case_id",
+    (
+        "customer_truncated_tool_markup_hidden",
+        "required_truncated_call_reports_length",
+        "required_max_completion_tokens_alias_truncates",
+    ),
+)
+def test_qwen_xml_tool_truncation_rejects_reasoning_only_output(case_id: str) -> None:
+    case = next(
+        case for case in shared_cases("qwen3_coder_xml") if case.case_id == case_id
+    )
+    result = probe.ChatResult(
+        reasoning_content="The budget expired before a tool call.",
+        finish_reason="length",
+    )
+
+    errors, _ = probe.validate_result(case, result)
+
+    assert "unexpected_reasoning_content" in {error["kind"] for error in errors}
+
+
+@pytest.mark.parametrize("profile", MARKER_HISTORY_PROFILES)
 @pytest.mark.parametrize("field", ("content", "reasoning_content"))
 def test_model_reserved_markers_are_rejected_in_both_output_channels(
     profile: str, field: str
@@ -301,7 +358,7 @@ def test_muse_marker_settings_cover_recipient_framing_and_atem() -> None:
         assert probe.model_case_profile(name) == "muse_glimmer"
 
 
-@pytest.mark.parametrize("profile", TEMPLATE_DEFAULT_PROFILES)
+@pytest.mark.parametrize("profile", MARKER_HISTORY_PROFILES)
 def test_shared_agent_case_forwards_reasoning_and_tool_result_history(
     profile: str, monkeypatch
 ) -> None:

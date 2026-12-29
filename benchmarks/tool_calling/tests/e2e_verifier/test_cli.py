@@ -118,14 +118,14 @@ def test_custom_selection_appends_matching_model_specific_cases() -> None:
         ("Qwen/Qwen3.6-35B-A3B", "qwen3_coder", 2, 0.0),
         ("Qwen/Qwen3.6-27B", "qwen3_coder_xml", 2, 0.0),
         ("Qwen/Qwen3.5-0.8B", "qwen3_5", 0, 0.0),
-        ("z-ai/GLM-5.3-Flash", "glm5", 5, 0.0),
-        ("z-ai/GLM-4.7", "glm47", 5, 0.0),
-        ("MiniMaxAI/MiniMax-M2.7", "minimax_m2", 5, 0.0),
+        ("z-ai/GLM-5.3-Flash", "glm5", 0, 0.0),
+        ("z-ai/GLM-4.7", "glm47", 0, 0.0),
+        ("MiniMaxAI/MiniMax-M2.7", "minimax_m2", 0, 0.0),
         ("nvidia/MiniMax-M3-NVFP4", "minimax_m3", 0, 0.0),
         ("openai/gpt-oss-120b", "gpt_oss", 0, 0.0),
         ("moonshotai/Kimi-K2.6", "kimi_k2", 2, 0.0),
         ("moonshotai/Kimi-K3", "kimi_k3", 0, 0.0),
-        ("meta-models/Muse-Glimmer-30B", "muse_glimmer", 3, 1.0),
+        ("meta-models/Muse-Glimmer-30B", "muse_glimmer", 2, 1.0),
     ],
 )
 def test_all_model_families_share_generic_cases_and_bounded_regressions(
@@ -148,6 +148,48 @@ def test_all_model_families_share_generic_cases_and_bounded_regressions(
     assert selection["record_count"] == (72 + family_case_count) * 2
     assert selection["temperature"] == temperature
     assert len(selection_hash) == 64
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_custom_exclusions_are_rejected_before_execution(
+    tmp_path: Path, monkeypatch, capsys, dry_run: bool
+) -> None:
+    profiles = json.loads(DEFAULT_PROFILES.read_text())
+    profiles["profiles"]["qualification"]["custom"]["exclude_cases"] = [
+        "plain_no_tools"
+    ]
+    profiles_path = tmp_path / "profiles.json"
+    profiles_path.write_text(json.dumps(profiles))
+    output_dir = tmp_path / "results"
+
+    def unexpected_execution(*_args, **_kwargs):
+        pytest.fail("an unsupported exclusion must fail before launching the suite")
+
+    monkeypatch.setattr(
+        "benchmarks.tool_calling.e2e_verifier.cli._run_command", unexpected_execution
+    )
+
+    exit_code = main(
+        [
+            "--suite",
+            "custom",
+            "--profiles",
+            str(profiles_path),
+            "--base-url",
+            "https://example.invalid/v1",
+            "--model",
+            "google/gemma-4-31B-it",
+            "--runtime",
+            "dynamo-vllm",
+            "--output-dir",
+            str(output_dir),
+            *(["--dry-run"] if dry_run else []),
+        ]
+    )
+
+    assert exit_code == 2
+    assert "does not support exclude_cases" in capsys.readouterr().err
+    assert not (output_dir / "suite-result.json").exists()
 
 
 @pytest.mark.parametrize(
@@ -252,7 +294,7 @@ def test_text_only_selection_hashes_are_unchanged_by_capability_groups() -> None
     ("group", "message"),
     [
         ("generic", "both generic and capability-gated"),
-        ("model_specific", "both glm5 model-specific and capability-gated"),
+        ("model_specific", "both qwen3_coder model-specific and capability-gated"),
     ],
 )
 def test_capability_cases_cannot_also_be_unconditional(
@@ -268,7 +310,9 @@ def test_capability_cases_cannot_also_be_unconditional(
     else:
         config = {
             **custom,
-            "capability_cases": {"vision": [custom["model_specific_cases"]["glm5"][0]]},
+            "capability_cases": {
+                "vision": [custom["model_specific_cases"]["qwen3_coder"][0]]
+            },
         }
 
     with pytest.raises(ValueError, match=message):
@@ -679,11 +723,11 @@ def test_muse_custom_dry_run_uses_shared_matrix(tmp_path: Path) -> None:
     case_ids = command[command.index("--cases") + 1].split(",")
     assert selection["resolved_case_profile"] == "muse_glimmer"
     assert selection["case_ids"] == case_ids
-    assert len(case_ids) == 75
-    assert selection["record_count"] == 150
+    assert len(case_ids) == 74
+    assert selection["record_count"] == 148
     assert command[command.index("--temperature") + 1] == "1.0"
     assert result["coverage"]["generic_case_count"] == 72
-    assert result["coverage"]["model_specific_case_count"] == 3
+    assert result["coverage"]["model_specific_case_count"] == 2
     assert result["coverage"]["complete_profile_case_count"] == 0
     assert result["coverage"]["resolved_temperature"] == 1.0
 

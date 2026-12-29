@@ -370,6 +370,20 @@ def json_dumps(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True)
 
 
+def _argument_string_literals(value: Any) -> tuple[str, ...]:
+    if isinstance(value, str):
+        return (value,)
+    if isinstance(value, dict):
+        values = value.values()
+    elif isinstance(value, list):
+        values = value
+    else:
+        return ()
+    return tuple(
+        literal for item in values for literal in _argument_string_literals(item)
+    )
+
+
 def _normalize_string_values(value: Any) -> Any:
     """Normalize prose-like string leaves without weakening typed values."""
     if isinstance(value, str):
@@ -5002,6 +5016,32 @@ def validate_result(
                 )
             )
 
+    reasoning_for_marker_checks = result.reasoning_content or ""
+    if (
+        case.forbidden_output_fragments
+        and case.expected_tool_calls
+        and len(decoded_calls) == len(result.tool_calls)
+    ):
+        exact_expected_calls = Counter(
+            (str(call.get("name") or ""), json_dumps(call.get("arguments") or {}))
+            for call in case.expected_tool_calls
+        )
+        exact_actual_calls = Counter(
+            (name, json_dumps(arguments)) for name, arguments in decoded_calls
+        )
+        if exact_actual_calls == exact_expected_calls:
+            # Correct calls may quote literal argument data in their reasoning.
+            literals = _argument_string_literals(
+                [call.get("arguments") or {} for call in case.expected_tool_calls]
+            )
+            for literal in sorted(set(literals), key=len, reverse=True):
+                if any(
+                    fragment in literal for fragment in case.forbidden_output_fragments
+                ):
+                    reasoning_for_marker_checks = reasoning_for_marker_checks.replace(
+                        literal, "\0" * len(literal)
+                    )
+
     for fragment in case.forbidden_output_fragments:
         if fragment in (result.content or ""):
             errors.append(
@@ -5010,7 +5050,7 @@ def validate_result(
                     f"content contains reserved marker {fragment!r}",
                 )
             )
-        if fragment in (result.reasoning_content or ""):
+        if fragment in reasoning_for_marker_checks:
             errors.append(
                 error(
                     "reserved_marker_leaked_to_reasoning",

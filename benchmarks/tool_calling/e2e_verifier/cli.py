@@ -242,6 +242,11 @@ def _capability_groups(
 def _custom_selection(
     config: Mapping[str, Any], model: str, capabilities: Sequence[str] = ()
 ) -> tuple[dict[str, Any], str]:
+    if config.get("exclude_cases"):
+        raise ValueError(
+            "custom qualification does not support exclude_cases; "
+            "all selected qualification cases must run"
+        )
     generic_case_ids = _case_id_group(
         config.get("generic_cases"), label="fixed generic"
     )
@@ -497,9 +502,6 @@ def _custom_command(
     cases = tuple(str(value) for value in selection["case_ids"])
     if cases:
         command.extend(("--cases", ",".join(cases)))
-    exclude_cases = tuple(str(value) for value in (config.get("exclude_cases") or ()))
-    if exclude_cases:
-        command.extend(("--exclude-cases", ",".join(exclude_cases)))
     return command
 
 

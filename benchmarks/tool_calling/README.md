@@ -180,6 +180,10 @@ The exact selections, budgets, concurrency, and evaluator image digests live in
 planning estimates. The observed duration depends on model reasoning, endpoint
 load, and request timeouts.
 
+Qualification requires the complete selected matrix. Nonempty `exclude_cases`
+overrides are rejected before execution; use a direct diagnostic run for a
+smaller selection.
+
 ## Custom flow
 
 Custom tests exercise OpenAI Chat Completions request and response contracts,
@@ -207,10 +211,10 @@ tool-result images that the template rendered no slot for. No case needs
 family-specific template arguments, and each request carries at most four
 images.
 
-Qualification selects 72 generic cases, 74 for Kimi K2, 77 for GLM, 77 for
-MiniMax M2, 74 for Qwen Coder, 75 for Muse, and 74 for Qwen XML.
-A deployment that declares `vision` adds the eight image
-cases to any of these. Each case runs in both modes.
+Qualification selects 72 shared cases for every family, with two additional
+cases for Kimi K2, Qwen Coder, Qwen XML, and Muse, making 74 for those profiles.
+A deployment that declares `vision` adds eight image cases to any profile.
+Each case runs in both modes.
 A model is not required to generate
 multiple calls just because parallel calls are permitted; image-order cases
 start with fixed historical call IDs.
@@ -268,6 +272,10 @@ delimiter round-trip case additionally requires
 `capabilities:["muse_delimiter_string_roundtrip"]`: only enable it when the
 deployed parser promises that representation. Until that policy is settled,
 rejecting delimiter-admitting schemas can be a safe implementation choice.
+This case remains available for targeted diagnostics and is excluded from
+fixed qualification selections. Its reasoning may quote the exact requested
+literal only after the expected tool call and arguments arrive. Unrelated
+markup and marker text leaked into `content` still fail validation.
 
 Five additional cases in `custom/regression_cases.py` cover
 [dynamo #18527](https://github.com/ai-dynamo/dynamo/issues/18527)
@@ -275,8 +283,9 @@ and the proposed fix in [#18718](https://github.com/ai-dynamo/dynamo/pull/18718)
 They exercise top-level `guided_json`, `guided_choice`, `guided_regex`,
 `guided_grammar`, and one equivalent `response_format` control. Together with
 the 24 cases above, the regression additions contain 29 distinct cases.
-Only GLM and MiniMax M2 qualification profiles add these five cases, each in
-streaming and nonstreaming mode.
+The guided cases are available for targeted GLM and MiniMax M2 diagnostics;
+fixed qualification selections exclude them because they require a specific
+deployment configuration.
 
 The guided cases preserve the customer's request defaults: no tools, no tool
 choice, no thinking-control kwargs, no explicit temperature, and a 256-token
@@ -297,6 +306,22 @@ top-level `parser_configuration` in the request contract:
 Missing or mismatched configuration produces an explicit inconclusive record
 without dispatch. CPU checks validate the cases and verifier behavior;
 confirming the production fix requires targeted runs after redeployment.
+
+For example, run the guided JSON case against a matching GLM deployment:
+
+```bash
+python3 benchmarks/tool_calling/custom_runner.py \
+  --custom-root benchmarks/tool_calling/custom \
+  --request-contract-json '{"capabilities":["guided_reasoning_three_parsers"],"parser_configuration":{"chat_processor":"dynamo","dynamo_reasoning_parser":"glm45","dynamo_tool_call_parser":"glm47","native_reasoning_parser":"glm45"}}' \
+  -- --base-url 'http://<host>:<port>/v1' --model '<exact-served-model-id>' \
+  --case-profile glm5 --allow-other-base-url --no-auth \
+  --cases regression_guided_json_answer_in_content \
+  --site-dir /tmp/guided-output-report --output-root /tmp/guided-output-runs
+```
+
+Use fresh output directories and omit `--no-auth` when the endpoint requires
+credentials; the direct runner reads `NVIDIA_API_KEY` by default. These
+diagnostics produce their own report and do not replace a qualification score.
 
 Response readers accept both `reasoning` and `reasoning_content` in messages,
 streaming deltas, and provider fields. Matching aliases are read once;
@@ -373,7 +398,7 @@ Applicability and provenance are separate:
 - **Model-specific** cases run only for the resolved model profile. Kimi K2
   currently adds two multi-turn cases.
 - **Family configuration** adapts request controls and expectations without
-  replacing the baseline. Muse adds three regressions, for 75 cases and 150
+  replacing the baseline. Muse adds two regressions, for 74 cases and 148
   records, and uses always-on reasoning without thinking-control kwargs.
 - A `customer_` prefix identifies a customer regression. A customer case can
   be generic or model-specific.

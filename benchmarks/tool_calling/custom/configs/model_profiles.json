@@ -231,11 +231,21 @@
       "temperature": 1.0
     },
     "qwen3_coder_xml": {
-      "reasoning_mode": "always_on",
-      "enabled_request": {},
-      "disabled_request": {},
-      "disabled_expectation": null,
-      "accepts_template_controls": false,
+      "reasoning_mode": "switchable",
+      "enabled_request": {
+        "chat_template_kwargs": {
+          "enable_thinking": true,
+          "thinking": true
+        }
+      },
+      "disabled_request": {
+        "chat_template_kwargs": {
+          "enable_thinking": false,
+          "thinking": false
+        }
+      },
+      "disabled_expectation": false,
+      "accepts_template_controls": true,
       "forbidden_output_fragments": [
         "<parameter=",
         "</parameter>",
